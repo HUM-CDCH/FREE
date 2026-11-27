@@ -94,7 +94,7 @@ model {
       description 'Recipe-specific record boundaries and source ranges for recipe Catalog Extraction; stored under the parse run.'
       technology 'Python'
       link https://github.com/HUM-CDCH/FREE/tree/dev/apps/parsing_service/src/kei_exp/kie 'Recipe and passage source'
-      link https://github.com/HUM-CDCH/FREE/blob/dev/apps/parsing_service/docs/extraction-experiments.md#the-recipe-catalog 'Recipe Catalog contract'
+      link https://github.com/HUM-CDCH/FREE/blob/dev/apps/parsing_service/docs/extraction-experiments.md#catalog-choices 'Recipe Catalog contract'
     }
     extraction = component 'Extraction strategies and grounding' {
       description 'Article, generic Catalog, recipe Catalog and unified Catalog; capture model calls, ground values and retain typed snapshots.'

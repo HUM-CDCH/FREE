@@ -41,7 +41,7 @@ const nuextract = dependencies({
 })
 const nuextractAlone = dependencies({ schemaSuggestion: { connectionId: VLLM, modelId: 'numind/NuExtract3-FP8' }, interaction: null })
 
-const input = { document: { file: null, pages: null, markdown: '# Register\n\n42 burials.' }, instruction: 'Revise the schema…' }
+const input = { document: { pages: null, markdown: '# Register\n\n42 burials.' }, instruction: 'Revise the schema…' }
 const question = { message: 'How many burials are there?', context: 'The researcher\'s current extraction schema:\n{}', history: [] }
 const sent = (call: number) => JSON.stringify(generateTextMock.mock.calls[call]![0])
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { adaptedCorrection, correctionSourceContext, correctionValueFits, fieldMeaning, modelDigest, resolvedValue, selectFeedback } from './durable-feedback.js'
+import { adaptedCorrection, correctionSourceContext, correctionValueFits, fieldMeaning, modelDigest, resolvedValue } from './durable-feedback.js'
 import type { SchemaNode } from './schema.js'
 import sourceFixture from '../../../apps/studio/src/assets/parsed_document.v2.json' with {type:'json'}
 import { decodeParsedDocument } from './parsed-document.js'
@@ -44,9 +44,6 @@ test('an ungrounded correction retains the entire source without manufacturing l
   const context=correctionSourceContext(source,markdown,saved,[])
   assert.deepEqual(context.source,{scope:'document',text:markdown})
   assert.deepEqual(context.correctionEvidence,[])
-  const candidate={id:'correction',fieldId:text.id,meaning:fieldMeaning(text),node:text,value:'Corrected',sourceContext:JSON.stringify(context),grounded:false}
-  assert.deepEqual(selectFeedback({nodes:[text],candidates:[candidate],fits:()=>false}).omissions,[{id:'correction',reason:'budget'}])
-  assert.deepEqual(selectFeedback({nodes:[text],candidates:[candidate],fits:()=>true}).examples,[candidate])
 })
 test('model-anchor context remains separate from optional researcher Evidence',()=> {
   const anchor=source.evidence_index.anchors[0]
@@ -77,12 +74,12 @@ test('value boxes never reach correction guidance: the bytes match those of a li
   assert.ok(!placed.includes('value_boxes'))
 })
 test('compatibility preserves renames and excludes changed meaning or type for each target', () => {
-  const candidate = {id:'c1',fieldId:text.id,meaning:fieldMeaning(text),value:'A corrected title',sourceContext:'Own source',grounded:false,node:text}
-  const select = (node:SchemaNode) => selectFeedback({nodes:[node],candidates:[candidate],fits:()=>true})
-  assert.deepEqual(select({...text,name:'work_title'}).examples,[candidate])
-  assert.equal(select({id:text.id,name:text.name,description:text.description,type:'number'}).examples.length,0)
-  assert.equal(select({...text,description:'A person name'}).omissions[0].reason,'incompatible')
-  assert.deepEqual(select(text).examples,[candidate])
+  const value = 'A corrected title'
+  const adapted = (node:SchemaNode) => adaptedCorrection(text,node,value)
+  assert.equal(adapted({...text,name:'work_title'}),value)
+  assert.equal(adapted({id:text.id,name:text.name,description:text.description,type:'number'}),undefined)
+  assert.equal(adapted({...text,description:'A person name'}),undefined)
+  assert.equal(adapted(text),value)
 })
 test('boolean, array and object corrections use the producing field contract', () => {
   assert.equal(correctionValueFits({id:'b',name:'flag',type:'boolean'},false),true)
@@ -98,11 +95,6 @@ test('nested renames and presentation order preserve meaning and adapt typed obj
   assert.deepEqual(adaptedCorrection(original,renamed,[{title:'Book',included:false}]),[{work_title:'Book',selected:false}])
   assert.equal(adaptedCorrection(original,{...renamed,children:[{id:text.id,name:text.name,description:text.description,type:'number'}]},[{title:'Book',included:false}]),undefined)
 })
-test('oversize examples are omitted whole with a reason', () => {
-  const candidate = {id:'c1',fieldId:text.id,meaning:fieldMeaning(text),value:'Long text',sourceContext:'Own source',grounded:false,node:text}
-  assert.deepEqual(selectFeedback({nodes:[text],candidates:[candidate],fits:()=>false}),{examples:[],omissions:[{id:'c1',reason:'budget'}]})
-})
-
 test('child ordering uses the same UTF-8 order as the Python planner',()=> {
   const node:SchemaNode={id:'person',name:'person',type:'object',children:[{id:'Z',name:'name',type:'string'},{id:'a',name:'age',type:'integer'}]}
   assert.equal(fieldMeaning(node),'f9283904936a43435df32890e041320ea421d6b269ae281ca876ebc11e659626')

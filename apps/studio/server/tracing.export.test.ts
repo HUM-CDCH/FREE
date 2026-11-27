@@ -46,7 +46,7 @@ afterAll(async () => {
 
 it('exports valid OTLP with opted-in input and error types, without echoed credentials or refusal bodies', async () => {
   await expect(generateSchemaWithModel({ researcherAccountId: 'trace-audit' }, {
-    document: { file: null, markdown: 'Grounded source text', pages: null }, instruction: '',
+    document: { markdown: 'Grounded source text', pages: null }, instruction: '',
   }, {
     profile: 'general', jsonOutput: 'native', temperatureSupported: true,
     model: createOpenAICompatible({ name: 'trace-export-audit', baseURL: `${baseURL}/v1`, apiKey: SECRET }).chatModel('audit'),

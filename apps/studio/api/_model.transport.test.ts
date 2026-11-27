@@ -7,7 +7,7 @@ import { withThinkingOff } from './_provider.js'
 
 const TEMPLATE = '{"_description":"One catalogue entry","title":"string"}'
 const CALLER = { researcherAccountId: '51000000-0000-4000-8009-00000000000b' }
-const input = { document: { file: null, markdown: 'Grounded', pages: null }, instruction: '' }
+const input = { document: { markdown: 'Grounded', pages: null }, instruction: '' }
 
 function completion(content: string): Response {
   return new Response(JSON.stringify({
@@ -102,7 +102,7 @@ it.each([
   const provider = createOpenAICompatible({ name: 'generation-logging', baseURL: 'https://audit.invalid/v1', apiKey, fetch })
 
   const failure = await generateSchemaWithModel(CALLER, {
-    document: { file: null, pages: null, markdown: '# planted-document' },
+    document: { pages: null, markdown: '# planted-document' },
     instruction: 'planted-question',
   }, { profile: 'general', model: provider.chatModel('audit'), jsonOutput: 'prompt', temperatureSupported: true })
     .then(() => { throw new Error('expected the generation to fail') }, (error: unknown) => error)

@@ -9,7 +9,6 @@
     "./batch": "./src/batch.ts",
     "./extraction-method": "./src/extraction-method.ts",
     "./kei-handoff": "./src/kei-handoff.ts",
-    "./kei-stand-in": "./src/testing/kei-stand-in.ts",
     "./kei-stand-in-client": "./src/testing/kei-stand-in-client.ts",
     "./parsed-document": "./src/parsed-document.ts",
     "./schema": "./src/schema.ts",
@@ -35,7 +34,6 @@
   "devDependencies": {
     "@types/node": "^24.13.2",
     "@types/pg": "^8.21.0",
-    "fflate": "^0.8.3",
     "pg": "8.22.0",
     "tsx": "^4.23.4",
     "typescript": "~6.0.3"

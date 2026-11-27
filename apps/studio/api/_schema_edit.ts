@@ -177,8 +177,8 @@ export async function proposeSchemaEdit(
 
   const input = {
     document: source
-      ? { file: null, pages: null, markdown: source.markdown, pageSpans: source.pageSpans }
-      : { file: null, pages: null, markdown: NO_SOURCE },
+      ? { pages: null, markdown: source.markdown, pageSpans: source.pageSpans }
+      : { pages: null, markdown: NO_SOURCE },
     instruction: schemaRevisionInstruction(definition, instruction, options.history),
     edit: true as const,
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),

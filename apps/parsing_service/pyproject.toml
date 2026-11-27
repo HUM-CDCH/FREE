@@ -21,7 +21,6 @@ dependencies = [
     "pyyaml>=6.0.3",
     "surya-ocr>=0.22.1",
     "torch>=2.14.0",
-    "torchaudio>=2.11.0",
     "torchvision>=0.29.0",
     "uvicorn[standard]>=0.53.0",
     "psycopg[binary]>=3.2",
@@ -48,7 +47,6 @@ override-dependencies = ["opencv-python; sys_platform == 'never'"]
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
 torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
-torchaudio = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

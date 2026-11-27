@@ -6,7 +6,6 @@ import {
   generateText,
 } from 'ai'
 import { z } from 'zod'
-import type { DocumentFilePart } from './_pdf.js'
 import {
   ApiError,
   asModelOperationError,
@@ -35,7 +34,7 @@ const NUEXTRACT_MAX_TOKENS = 8192
  */
 const MAX_NUEXTRACT_RESPONSE_BYTES = 4 * 1024 * 1024
 
-export type DocumentContentPart = DocumentFilePart | { readonly type: 'text'; readonly text: string }
+export type DocumentContentPart = { readonly type: 'text'; readonly text: string }
 type NuExtractMode = 'template-generation'
 /** Whose configuration and keys a model call uses: the Project Context's owner. Background and (from M4/M5) workflow
  *  calls carry only this ID and resolve the rest when the call runs. */
@@ -185,7 +184,7 @@ async function generateWithNuExtract(
   const url = appendProviderResource(target.baseUrl, 'chat/completions')
   const requestBody = JSON.stringify({
     model: target.modelId,
-    messages: [{ role: 'user', content: input.documentParts.map(chatContentPart) }],
+    messages: [{ role: 'user', content: input.documentParts }],
     chat_template_kwargs: { mode: input.mode, ...THINKING_OFF },
     temperature: input.temperature ?? NON_THINKING_TEMPERATURE,
     max_tokens: NUEXTRACT_MAX_TOKENS,
@@ -244,14 +243,6 @@ async function generateWithNuExtract(
     })
     return { response: choice.message.content }
   })
-}
-
-function chatContentPart(part: DocumentContentPart) {
-  if (part.type === 'text') return { type: 'text', text: part.text }
-  const data = typeof part.data === 'string'
-    ? (part.data.split(',', 2)[1] ?? part.data)
-    : Buffer.from(part.data).toString('base64')
-  return { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${data}` } }
 }
 
 const chatCompletionSchema = z.object({

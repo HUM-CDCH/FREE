@@ -85,7 +85,7 @@ async function suggestFromWindows(
     for (const [index, window] of schemaSourceWindows(markdown).entries()) {
       suggestions.push(await modelStep(ports.steps, `suggestWindow:${index + 1}`, async (signal) => {
         const generated = await ports.generate(caller, {
-          document: { file: null, pages: null, markdown: window },
+          document: { pages: null, markdown: window },
           instruction: input.instruction,
           window: true,
           ...(input.temperature === null ? {} : { temperature: input.temperature }),

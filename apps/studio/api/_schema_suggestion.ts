@@ -1,5 +1,4 @@
 import type { DocumentInput } from './_document.js'
-import { documentFileParts } from './_pdf.js'
 import { schemaPrompt, schemaSourceExcerpts } from './_schema.js'
 import { ApiError } from './_http.js'
 import { parseJsonObject } from './_model_output.js'
@@ -45,18 +44,14 @@ async function documentContentParts(document: DocumentInput): Promise<{
   readonly parts: readonly DocumentContentPart[]
   readonly pages: number | null
 }> {
-  if (document.markdown) {
-    return { parts: [{ type: 'text', text: document.markdown }], pages: document.pages }
+  if (!document.markdown) {
+    throw new ApiError(400, 'invalid_request', "No document content: provide 'document_markdown'")
   }
-  if (!document.file) {
-    throw new ApiError(400, 'invalid_request', "No document content: provide a 'file' or 'document_markdown'")
-  }
-  const fileParts = await documentFileParts(document.file)
-  return { parts: fileParts.parts, pages: fileParts.pages }
+  return { parts: [{ type: 'text', text: document.markdown }], pages: document.pages }
 }
 
 /** Complete single-source suggestion: prepare source, resolve route, call model, interpret the schema. The result
- *  declares what of the source the model received (`sourceCoverage`); a file is sent whole. */
+ *  declares what of the source the model received (`sourceCoverage`). */
 export function generateSchemaWithModel(...call: Parameters<typeof suggestSchema>): ReturnType<typeof suggestSchema> {
   return traceModelCall('schema-suggestion', () => suggestSchema(...call), (result) => result.template)
 }
@@ -147,7 +142,7 @@ export async function combineSchemas(
   recordScope?: RecordScope | null,
 ): Promise<SuggestedSchema> {
   const generated = await generate(caller, {
-    document: { file: null, markdown: text, pages: null },
+    document: { markdown: text, pages: null },
     instruction: mode === 'union' ? unionInstruction(recordScope) : MERGE_INSTRUCTION,
     window: true,
     ...(temperature === undefined ? {} : { temperature }),
@@ -175,7 +170,7 @@ export async function suggestBatchSource(
   generate: typeof generateSchemaWithModel = generateSchemaWithModel,
 ): Promise<SchemaDefinition> {
   const generated = await generate(caller, {
-    document: { file: null, markdown: window, pages: null },
+    document: { markdown: window, pages: null },
     instruction: SOURCE_SUGGESTION_INSTRUCTION,
     window: true,
     signal,

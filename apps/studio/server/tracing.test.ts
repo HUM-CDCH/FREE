@@ -11,7 +11,7 @@ import { startTracing } from './tracing.js'
 const SECRET = 'sk-trace-audit-0123456789'
 const TEMPLATE = '{"_description":"One catalogue entry","title":"string"}'
 const CALLER = { researcherAccountId: '51000000-0000-4000-8009-00000000000b' }
-const input = { document: { file: null, markdown: 'Grounded source text', pages: null }, instruction: '' }
+const input = { document: { markdown: 'Grounded source text', pages: null }, instruction: '' }
 
 // Every span reaches this exporter, which then fails like an unreachable collector: calls must still succeed.
 const spans: ReadableSpan[] = []

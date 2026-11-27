@@ -28,7 +28,6 @@ const liveConnection: ModelConnection = {
 }
 
 const register = {
-  file: null,
   markdown:
     'Excavation register. Grave 8 is oriented east-west and measures 1.72 metres long. Grave 13 is oriented north-south and measures 1.64 metres long.',
   pages: 1,

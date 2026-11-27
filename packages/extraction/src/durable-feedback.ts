@@ -60,29 +60,6 @@ export function adaptedCorrection(source:SchemaNode,target:SchemaNode,value:unkn
 export function correctionValueFits(node: SchemaNode, value: unknown): boolean {
   return value !== undefined && schemaNodesToZod([node]).safeParse({ [node.name]: value }).success
 }
-export type FeedbackExample = {
-  id: string; fieldId: string; meaning: string; value: unknown; sourceContext: string; grounded: boolean; node: SchemaNode
-}
-export function selectFeedback(input: {
-  nodes: readonly SchemaNode[]; candidates: readonly FeedbackExample[];
-  fits: (examples: readonly FeedbackExample[]) => boolean
-}): { examples: FeedbackExample[]; omissions: { id: string; reason: 'incompatible' | 'budget' }[] } {
-  const target = new Map<string, SchemaNode>()
-  const visit = (nodes: readonly SchemaNode[]) => {
-    for (const node of nodes) { target.set(node.id, node); if (node.children) visit(node.children) }
-  }
-  visit(input.nodes)
-  const examples: FeedbackExample[] = [], omissions: { id: string; reason: 'incompatible' | 'budget' }[] = []
-  for (const candidate of input.candidates) {
-    const node = target.get(candidate.fieldId)
-    if (!node || fieldMeaning(node) !== candidate.meaning || adaptedCorrection(candidate.node,node,candidate.value)===undefined) {
-      omissions.push({ id: candidate.id, reason: 'incompatible' }); continue
-    }
-    if (!input.fits([...examples, candidate])) { omissions.push({ id: candidate.id, reason: 'budget' }); continue }
-    examples.push(candidate)
-  }
-  return { examples, omissions }
-}
 
 const hash = (body: unknown) => createHash('sha256').update(stableJson(body)).digest('hex')
 /** What a decision reviewed: the model value and, for a Value Disagreement, each place's set of readings, never where

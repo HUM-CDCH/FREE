@@ -20,7 +20,7 @@ vi.mock('ai', async (importOriginal) => {
 })
 
 const CALLER = { researcherAccountId: '51000000-0000-4000-8009-00000000000a' }
-const document = { file: null, markdown: 'Grave 1', pages: null }
+const document = { markdown: 'Grave 1', pages: null }
 const nuextractTarget: NuExtractExecutionTarget = {
   profile: 'nuextract',
   modelId: 'numind/NuExtract3-FP8',

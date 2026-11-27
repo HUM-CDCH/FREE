@@ -78,7 +78,7 @@ pnpm architecture:build
 
 The static build is written to `artifacts/architecture/site/`, uses hash
 navigation and can be served by a static HTTP server. Generated output stays
-ignored. These commands use the existing workspace dependency.
+ignored. These commands fetch the pinned LikeC4 version on demand (`pnpm dlx`).
 
 ## Source coverage
 
@@ -107,7 +107,7 @@ tooling, credentials, model caches and scratch files are outside the map.
 | `apps/parsing_service/src/kei_exp/kie/stages`, page/rendering/geometry helpers | `parsing_service.parser.ingest` | [Ingestion stages](../../apps/parsing_service/src/kei_exp/kie/stages/), [page and spread cuts](../../apps/parsing_service/docs/ingest-cuts.md) |
 | `apps/parsing_service/src/kei_exp/transcription` | `parsing_service.parser.transcription` | [Native text and OCR adapters](../../apps/parsing_service/src/kei_exp/transcription/) |
 | `apps/parsing_service/src/kei_exp` result, runs, files, reuse and diagnostics | `parsing_service.parser.canonical`, `parsing_service.task_cache` | [Canonical publication](../../apps/parsing_service/src/kei_exp/result.py), [reuse](../../apps/parsing_service/src/kei_exp/reuse.py), [Evidence vocabulary](../../apps/parsing_service/CONTEXT.md) |
-| `apps/parsing_service/src/kei_exp/kie` recipes, boundaries and passages | `parsing_service.parser.segmentation` | [Recipe Catalog contract](../../apps/parsing_service/docs/extraction-experiments.md#the-recipe-catalog) |
+| `apps/parsing_service/src/kei_exp/kie` recipes, boundaries and passages | `parsing_service.parser.segmentation` | [Recipe Catalog contract](../../apps/parsing_service/docs/extraction-experiments.md#catalog-choices) |
 | `apps/parsing_service/src/kei_exp/kie/extract` | `parsing_service.parser.extraction` | [Local Mermaid pipeline, stage ownership and model-call map](../../apps/parsing_service/docs/extraction-experiments.md) |
 | `apps/parsing_service/model_servers/gliformer`, `nuextract.template.jinja` | `parsing_service.gliformer`, `parsing_service.models` | [GLiFormer API](../../apps/parsing_service/model_servers/gliformer/README.md), [NuExtract template](../../nuextract.template.jinja) |
 | `apps/parsing_service/experiments`, `evaluate_table_cells.py` | `repository.studies`, `repository.synthetic`, `repository.evaluation` | [Study protocols](../../apps/parsing_service/experiments/extraction/), [synthetic benchmark](../../apps/parsing_service/experiments/synthetic_pdf/README.md) |

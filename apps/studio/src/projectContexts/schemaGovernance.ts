@@ -1,10 +1,5 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import {
-  schemaIssueFlagListResponseSchema,
-  schemaIssueFlagResponseSchema,
-  type SchemaIssueFlagRequest,
-} from '../../shared/schemaIssueFlag.contract'
-import {
   stabiliseSchemaRevisionResponseSchema,
   type StabiliseSchemaRevisionRequest,
 } from '../../shared/stabiliseSchemaRevision.contract'
@@ -56,31 +51,4 @@ export async function stabiliseSchemaRevision(
       signal,
     }),
   )
-}
-
-export async function listOpenSchemaIssueFlags(
-  projectContextId: string,
-  schemaRevisionId: string,
-  signal?: AbortSignal,
-) {
-  const query = new URLSearchParams({ projectContextId, schemaRevisionId })
-  return schemaIssueFlagListResponseSchema.parse(
-    await read(`/api/schema_issue_flags?${query}`, { signal }),
-  ).flags
-}
-
-/** Flags one schema field as problematic, scoped to the given Schema
- *  Revision. Idempotent per `(schemaRevisionId, fieldPath)`. */
-export async function flagSchemaField(
-  request: SchemaIssueFlagRequest,
-  signal?: AbortSignal,
-) {
-  return schemaIssueFlagResponseSchema.parse(
-    await read('/api/schema_issue_flags', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(request),
-      signal,
-    }),
-  ).flag
 }
