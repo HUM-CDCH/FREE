@@ -106,10 +106,12 @@ def test_scorer_probes_token_limit_and_pads_only_fitting_pairs(monkeypatch):
         def pad(self, tokens, *, padding, return_tensors):
             assert [len(each["input_ids"]) for each in tokens] == [512, 1]
             assert padding and return_tensors == "pt"
-            return {"input_ids": torch.zeros((2, 512))}
+            mask = torch.arange(512)[None, :] < torch.tensor([512, 1])[:, None]
+            return {"input_ids": torch.zeros((2, 512)), "attention_mask": mask}
 
-    def model(*, input_ids):
+    def model(*, input_ids, attention_mask):
         assert input_ids.shape == (2, 512)
+        assert attention_mask.sum(dim=1).tolist() == [512, 1]
         return SimpleNamespace(logits=torch.tensor([[0.0, 2.0, 0.0], [2.0, 0.0, 0.0]]))
 
     monkeypatch.setattr(support, "_load", lambda: (Tokenizer(), model, 1))
@@ -157,18 +159,26 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     assert "Support check unavailable (RuntimeError)" in caplog.text
     assert "private document text" not in caplog.text
 
+    monkeypatch.setattr(support, "assess_support", lambda values, evidence: real_assess(
+        values, evidence, score=lambda _: [0.7]))
+    caplog.clear()
     job["source"]["generation"] = "different"
     review.process_assessment(pool, "extraction", 3, "lease")
     assert pool.rows[1]["status"] == "unavailable"
+    assert "Support check source generation unavailable" in caplog.text
 
     job["source"]["generation"] = "generation"
     job["lastAttempt"] = True
 
-    def unexpected(_):
-        raise AssertionError("the last attempt must avoid reading the parse for support scoring")
+    reads = []
 
-    monkeypatch.setattr(passages, "load", unexpected)
+    def record_read(path):
+        reads.append(path)
+        return source()
+
+    monkeypatch.setattr(passages, "load", record_read)
     review.process_assessment(pool, "extraction", 3, "lease")
+    assert reads == []
     assert pool.rows[0] == {"technique": "token"}
     assert pool.rows[1]["status"] == "unavailable"
 
