@@ -1028,7 +1028,14 @@ def test_article_keeps_the_producer_of_carried_document_fields():
     assert list(lease.publications.values())[-1]["coverage"]["finalizedAttempt"]["complete"]
 
 
-def test_article_adoption_completes_a_confirmed_provisional_document_field():
+@pytest.mark.parametrize(("first_title", "reread_title", "expected_processing"), [
+    pytest.param("First title", "First title", "saved", id="confirmed-title"),
+    pytest.param(None, None, "absent", id="confirmed-absence"),
+    pytest.param("First title", None, None, id="preserved-historical-title"),
+])
+def test_article_adoption_completes_a_confirmed_provisional_document_field(
+    first_title, reread_title, expected_processing,
+):
     schema = SCHEMA.model_copy(update={"nodes": [node for node in SCHEMA.nodes if node.value_source != "source-filename"]})
     request = run.ExtractRequest(schema=schema, options={"strategy": "article", "article": {
         "context": "bounded", "context_tokens": 8192, "grounding": "off"}})
@@ -1039,11 +1046,13 @@ def test_article_adoption_completes_a_confirmed_provisional_document_field():
         return run.dispatch(None, router.runtime.filter_evidence(source), request, router,
                             counter={"fields": counter, "reasoning": counter})
 
-    def answer(system, user, schema):
-        return {"title": "First title"} if "title" in schema["properties"] else {"site": "Hill"}
+    def model(title):
+        def answer(system, user, schema):
+            return {"title": title} if "title" in schema["properties"] else {"site": "Hill"}
+        return CountingChat(answer)
 
-    first_model = CountingChat(answer)
-    _, _, answered = drive(lease, first_model, extract, chunks=1, until=lambda replied: bool(replied))
+    first_model = model(first_title)
+    _, _, answered = drive(lease, first_model, extract, chunks=1, until=bool)
     assert answered == ["document"]
     lease.intent = "PAUSE"
     with pytest.raises(Boundary):
@@ -1051,7 +1060,8 @@ def test_article_adoption_completes_a_confirmed_provisional_document_field():
 
     snapshot_id, snapshot = next(reversed(lease.publications.items()))
     (provisional,) = snapshot["values"]
-    assert provisional["modelValue"] == "First title"
+    assert provisional["modelValue"] == first_title
+    assert provisional["processing"] == ("unprocessed" if first_title is None else "saved")
     assert provisional["grounding"] == "provisional"
     assert not snapshot["coverage"]["completedDocumentFields"]
     assert not snapshot["coverage"]["completedScopes"]
@@ -1065,22 +1075,27 @@ def test_article_adoption_completes_a_confirmed_provisional_document_field():
     lease.intent = "RUN"
     lease.plans.clear()
 
-    new_model = CountingChat(answer)
+    new_model = model(reread_title)
     new_model.model = "fake/replacement"
     lease.state["effective"]["models"]["fields"] = {"model": new_model.model}
     result = finish(lease, new_model, extract)
 
     reads = [call["user"] for call in new_model.calls if "title" in call["schema"]["properties"]]
     assert len(reads) == 2 and all(f"{word} part." in read for word, read in zip(("First", "Second"), reads))
-    assert result["records"][0]["title"] == "First title"
+    assert result["records"][0]["title"] == reread_title
     confirmed = [(value, saved["coverage"]) for saved in lease.publications.values() for value in saved["values"]
                  if value["fieldId"] == "title" and value["selectionId"] == lease.state["selection"]["id"]]
-    assert confirmed
-    for value, coverage in confirmed:
-        assert value["id"] == provisional["id"]
-        assert value["modelValue"] == "First title"
-        assert value["grounding"] == "ungrounded" and value["processing"] == "saved"
-        assert value["lineage"] == [f"{snapshot_id}:{provisional['id']}"]
-        assert coverage["completedDocumentFields"] == {value["id"]: True}
+    if expected_processing is None:
+        assert not confirmed
+        assert all(provisional["id"] not in saved["coverage"].get("completedDocumentFields", {})
+                   for saved in lease.publications.values())
+    else:
+        assert confirmed
+        for value, coverage in confirmed:
+            assert value["id"] == provisional["id"]
+            assert value["modelValue"] == reread_title
+            assert value["grounding"] == "ungrounded" and value["processing"] == expected_processing
+            assert value["lineage"] == [f"{snapshot_id}:{provisional['id']}"]
+            assert coverage["completedDocumentFields"] == {value["id"]: True}
     assert lease.historical["snapshot"]["values"] == lease.publications[snapshot_id]["values"] == [provisional]
     assert list(lease.publications.values())[-1]["coverage"]["finalizedAttempt"]["complete"] is True

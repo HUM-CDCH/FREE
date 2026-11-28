@@ -111,7 +111,7 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
             # An identical completed rereading still finishes a provisional document field.
             confirms_document = (
                 complete and scope == "document-fields" and node.get("valueSource") == "document"
-                and value is not None and value == old["modelValue"]
+                and node["name"] in produced and value == old["modelValue"]
                 and old["grounding"] == "provisional" and not completed_document_fields.get(old["id"])
                 and field_meaning(old["node"]) == field_meaning(node)
             )
