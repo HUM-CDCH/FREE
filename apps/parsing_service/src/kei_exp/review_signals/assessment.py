@@ -1,4 +1,4 @@
-"""Judge the populated scalar occurrences in one immutable Catalog snapshot."""
+"""Judge the populated scalar occurrences in one immutable extraction snapshot."""
 from __future__ import annotations
 
 import math
@@ -63,8 +63,8 @@ def judgment(scalar, technique, version, threshold, score, reason, digest):
 
 
 def assess(snapshot):
-    if snapshot["strategy"] != "CATALOG" or snapshot["final"] is not True:
-        raise ValueError("Review scoring requires a completed Catalog snapshot")
+    if snapshot["strategy"] not in ("ARTICLE", "CATALOG") or snapshot["final"] is not True:
+        raise ValueError("Review scoring requires a completed Article or Catalog snapshot")
     scalars = list(occurrences(snapshot["values"]))
     tokens = {(entry["valueId"], tuple(entry["path"])): entry for entry in snapshot["tokenSignals"]}
     # The last durable attempt must survive even a native crash in the encoder on every previous attempt.

@@ -2,24 +2,28 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { Client, Pool } from 'pg'
+import { REFERENCE_ARTICLE } from './extraction-method.js'
 import { CATALOG_TREE, migrate, provisionDatabase, seedResearchPins } from '../../db/src/postgres-fixture.js'
 import { createDurableRepository, DurableNotFound, initializeDurableExtraction } from './durable-repository.js'
 
-test('assessment publication, lease recovery, pinned page reads and deletion', async t => {
+for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessment publication, lease recovery, pinned page reads and deletion`, async t => {
   const target=await provisionDatabase(process.env.EXTRACTION_TEST_DATABASE_URL!,`free_test_review_assessment_${randomUUID().slice(0,8)}`)
   const db=new Client({connectionString:target.url}), pool=new Pool({connectionString:target.url})
   t.after(async()=>{await pool.end(); await db.end(); await target.drop()})
   await migrate(target.url)
   await db.connect()
   const pins=await seedResearchPins(db), document=pins.documents.d1, id=randomUUID()
-  const schemaRevisionId=pins.revisions.catalog, requestedSettings={unified:{defaults:12}}
+  const catalog=strategy==='CATALOG'
+  const schemaRevisionId=catalog?pins.revisions.catalog:pins.revisions.article
+  const requestedSettings=catalog?{unified:{defaults:12}}:{article:REFERENCE_ARTICLE}
+  const stage=catalog?'entry':'record'
   const tree={...CATALOG_TREE,schemaNodes:[...CATALOG_TREE.schemaNodes,{id:'counts',name:'counts',type:'array',itemType:'integer'}]}
   const {preprocessId}=(await db.query('SELECT "preprocessId" FROM public."sourceRepresentationRevision" WHERE id=$1',[document.sourceRepresentationRevisionId])).rows[0]
   await db.query(`INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,"requestedSettings")
-    VALUES ($1,$2,$3,$4,'CATALOG',$5)`,[id,document.sourceDocumentId,document.sourceRepresentationRevisionId,schemaRevisionId,requestedSettings])
+    VALUES ($1,$2,$3,$4,$5,$6)`,[id,document.sourceDocumentId,document.sourceRepresentationRevisionId,schemaRevisionId,strategy,requestedSettings])
   await db.query('BEGIN')
   await initializeDurableExtraction(db as never,id,{projectContextId:pins.projectContextId,sourceRepresentationRevisionId:document.sourceRepresentationRevisionId,
-    schemaRevisionId,schemaTree:tree,strategy:'CATALOG',preprocessId,requestedModels:null,requestedSettings})
+    schemaRevisionId,schemaTree:tree,strategy,preprocessId,requestedModels:null,requestedSettings})
   await db.query('COMMIT')
   const head=(await db.query('SELECT * FROM extraction_runtime.head WHERE id=$1',[id])).rows[0]
   const call=async(name:string,args:unknown[]) => (await db.query(`SELECT extraction_runtime.${name}(${args.map((_,i)=>`$${i+1}`).join(',')}) AS result`,args)).rows[0].result
@@ -28,12 +32,12 @@ test('assessment publication, lease recovery, pinned page reads and deletion', a
   const model='nvidia/Qwen3.8-27B-NVFP4', captureId=randomUUID()
   const provider={key:'fields',model,adapter:'instruct',adapterVersion:1,url:'http://model.test/v1',timeout:60,maxTokens:100}
   await call('resolve_selection',[...auth,{models:{fields:provider,reasoning:provider},options:{},planner:1,
-    protocols:{calls:1,source:'records',reviewToken:{version:1,model,topLogprobs:5}}}])
-  const plan=await call('publish_plan',[...auth,randomUUID(),'entry',{plannerVersion:1,selectionId:head.selectionId,
+    protocols:{calls:1,source:catalog?'records':'document',reviewToken:{version:1,model,topLogprobs:5}}}])
+  const plan=await call('publish_plan',[...auth,randomUUID(),stage,{plannerVersion:1,selectionId:head.selectionId,
     sourceGeneration:source.generation,units:[{key:'entry-1'}],coverage:{}}])
-  await call('capture_unit',[...auth,captureId,'entry-1',{stage:'entry',scope:'entry',ordinal:0,planDigest:plan.digest,role:'fields'}])
+  await call('capture_unit',[...auth,captureId,'entry-1',{stage,scope:'entry',ordinal:0,planDigest:plan.digest,role:'fields'}])
   const request={provider,composer:1,tokenizer:{model},budget:{counted:10,context:512,reserve:100},examples:[],omissions:[],
-    body:{stage:'entry',record:0,system:'read',user:'page',schema:{},max_tokens:100,max_whitespace:null,
+    body:{stage,record:0,system:'read',user:'page',schema:{},max_tokens:100,max_whitespace:null,
       httpRequest:{model,messages:[{role:'user',content:'page'}],max_tokens:100,logprobs:true,top_logprobs:5}}}
   const wrong={...request,body:{...request.body,httpRequest:{...request.body.httpRequest,top_logprobs:6}}}
   await assert.rejects(call('finalize_input',[...auth,captureId,wrong]),/invalid captured chat request/)
@@ -48,8 +52,25 @@ test('assessment publication, lease recovery, pinned page reads and deletion', a
     selectionId:head.selectionId,schemaRevisionId,node,modelValue:i?[0,2]:'Marie',processing:'saved',grounding:'ungrounded',evidence:[],lineage:[]}))
   const finalId=randomUUID(), finalizedAttempt={attemptId:head.attemptId,generation:1,selectionId:head.selectionId,complete:true}
   const repository=createDurableRepository(pins.accountId,pool)
-  await publish(randomUUID(),values,{})
+  const intermediate=randomUUID()
+  await publish(intermediate,values,{})
   assert.equal(await call('claim_review_assessment',[randomUUID()]),null)
+  await assert.rejects(call('stage_review_tokens',[...auth,intermediate,'[]']),/stage must precede publication/)
+  // A pre-upgrade worker may already have published a complete or partial final without a token stage.
+  // Replaying that same publication must never attach token inputs after the snapshot was visible.
+  for (const complete of [false,true]) {
+    await db.query('BEGIN')
+    await publish(finalId,[],{finalizedAttempt:{...finalizedAttempt,complete}})
+    assert.equal((await db.query('SELECT count(*)::int n FROM extraction_runtime."reviewJob"')).rows[0].n,complete?1:0)
+    await db.query('SAVEPOINT invalid_origin')
+    await assert.rejects(tokenStage([{...staged[0],sources:[{captureId:randomUUID(),inputDigest:input.digest}]}]),/invalid token assessment origin/)
+    await db.query('ROLLBACK TO SAVEPOINT invalid_origin')
+    assert.equal(await tokenStage(),true)
+    assert.equal((await db.query('SELECT count(*)::int n FROM extraction_runtime."reviewTokenStage"')).rows[0].n,0)
+    await publish(finalId,[],{finalizedAttempt:{...finalizedAttempt,complete}})
+    await db.query('ROLLBACK')
+  }
+  await assert.rejects(call('stage_review_tokens',[id,head.attemptId,epoch+1,finalId,'[]']),/stale execution authorization/)
   await db.query('BEGIN')
   await tokenStage()
   await publish(finalId,[],{finalizedAttempt})
@@ -61,6 +82,8 @@ test('assessment publication, lease recovery, pinned page reads and deletion', a
   await tokenStage()
   await publish(finalId,[],{finalizedAttempt})
   await publish(finalId,[],{finalizedAttempt})
+  assert.equal(await tokenStage(),true)
+  await assert.rejects(tokenStage([]),/stage must precede publication/)
   const pending=await repository.page(id,{limit:1})
   assert.equal(pending.assessmentVersion,0)
   assert.equal(pending.next?.assessmentVersion,0)
@@ -70,7 +93,7 @@ test('assessment publication, lease recovery, pinned page reads and deletion', a
   assert.deepEqual(await take(lease),claimed)
   assert.equal(await take(randomUUID()),null)
   const read=(lease:string)=>call('read_review_assessment',[id,2,lease])
-  assert.equal((await read(lease)).strategy,'CATALOG')
+  assert.equal((await read(lease)).strategy,strategy)
   assert.equal((await read(lease)).values.length,2)
   assert.deepEqual((await read(lease)).tokenSignals,staged)
   assert.equal(await call('renew_review_assessment',[id,2,lease]),true)

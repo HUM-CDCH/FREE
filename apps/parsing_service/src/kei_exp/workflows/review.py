@@ -1,4 +1,4 @@
-"""Consume final Catalog snapshots on the worker slot. DBOS records only identities."""
+"""Consume completed extraction snapshots on the worker slot. DBOS records only identities."""
 from __future__ import annotations
 
 import logging

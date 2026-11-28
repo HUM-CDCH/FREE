@@ -123,14 +123,16 @@ run would lose its result.
 Root Compose runs the model servers. A configured model server is required for
 scanned OCR and Extraction; native parsing uses Docling locally.
 
-## Catalog review signals
+## Article and Catalog review signals
 
-Set `KEI_REVIEW_SIGNALS=1` on the worker to assess newly completed Catalog
-snapshots. Studio adds each technique's reason to *Check first* after the
-assessment commits. Previous snapshots created before the migration keep
-their recorded review state. Article continues to use its existing review
-order. The worker processes one snapshot at a time outside extraction,
-renews a fenced PostgreSQL lease and retries transient failures.
+Set `KEI_REVIEW_SIGNALS=1` on the worker to assess newly completed Article
+and Catalog snapshots. Both strategies use the same token and embedding
+thresholds. Repeated fields inside an Article list form a comparison group
+just as fields repeated across Catalog records do. Studio adds each reason
+to *Check first* at the path of the saved scalar after the assessment commits.
+Earlier snapshots retain their recorded assessments. The worker processes
+one snapshot at a time, renews a fenced PostgreSQL lease and retries transient
+failures.
 
 Set `KEI_REVIEW_TOP_LOGPROBS=5` to request the chosen token and the five top
 alternatives on supported Qwen output captures. The selection pins the

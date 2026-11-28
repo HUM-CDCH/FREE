@@ -139,15 +139,12 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
     assert set(rows) == {"site", "gilded"}
     lease.state["recordScopes"] = planner.scopes
     publish_final(lease, result)
-    if method == "catalog":
-        snapshot, = lease.token_rows
-        assert "finalizedAttempt" in lease.publications[snapshot]["coverage"]
-        ids = {v["id"] for publication in lease.publications.values() for v in publication["values"]}
-        assert {r["valueId"] for r in lease.token_rows[snapshot]} == ids
-        publish_final(lease, result)
-        assert list(lease.token_rows) == [snapshot]
-    else:
-        assert not lease.token_rows
+    snapshot, = lease.token_rows
+    assert "finalizedAttempt" in lease.publications[snapshot]["coverage"]
+    ids = {v["id"] for publication in lease.publications.values() for v in publication["values"]}
+    assert {r["valueId"] for r in lease.token_rows[snapshot]} == ids
+    publish_final(lease, result)
+    assert list(lease.token_rows) == [snapshot]
     assert all("reviewTokenSignals" not in str(publication) for publication in lease.publications.values())
 
 
@@ -287,3 +284,96 @@ def test_catalog_scores_only_freshly_published_occurrences_and_unique_proposals(
         assert lease.latest[old_id]["selectionId"] == lease.state["selection"]["id"]
     else:
         assert not by_path and lease.latest[old_id]["selectionId"] == old_value["selectionId"]
+
+
+def test_article_stages_only_fresh_subtrees_after_historical_adoption():
+    """The first new copy of an equal list item follows the historical prefix. An identical scalar,
+    a historical conflict, and a held Value Disagreement retain none of that new reading's probabilities."""
+    from uuid import uuid4
+    from kei_exp.kie.extract.retained import publish_values
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, conformed_reading, reading_rows
+
+    tree = {"recordDescription": "A document", "recordScope": "document", "schemaNodes": [
+        {"id": "section-id", "name": "section", "type": "object", "children": [
+            {"id": name + "-id", "name": name, "type": "string"} for name in ("same", "conflict", "fresh", "held")
+        ] + [{"id": "items-id", "name": "items", "type": "array", "children": [
+            {"id": "labels-id", "name": "labels", "type": "array", "itemType": "string"}]}]}]}
+    class Lease(MemoryLease):
+        def call(self, name, *args):
+            if name == "stage_review_tokens":
+                self.rows = args[1]
+                return True
+            return super().call(name, *args)
+    lease = Lease(tree)
+    past = {"same": "Stable", "conflict": "Old", "fresh": None, "held": None,
+            "items": [{"labels": ["Repeat", "Repeat"]}]}
+    current = {"same": "Stable", "conflict": "Different", "fresh": "New", "held": "Choice",
+               "items": [{"labels": ["Repeat", "Repeat"]}, {"labels": ["Tail"]}]}
+    earlier = publish_values(lease, {"section": past}, "document", complete=True, disagreements=[
+        {"path": ["section-id", "held-id"], "alternatives": [{"value": "Choice"}, {"value": "Alternate"}]}])
+    old, = earlier["values"]
+    lease.historical = {"snapshot": {"id": str(uuid4()), "values": [old]}}
+    lease.state["selection"]["id"] = str(uuid4())
+    raw = {"section": current}
+    text = json.dumps(raw)
+    captured = CapturedAnswer(raw, str(uuid4()), capture_evidence(text, {"content": probabilities(text)}), "f" * 64)
+    signals = reading_rows(conformed_reading(captured, raw), 0)
+    result = {"strategy": "article", "records": [raw], "calls": [], "issues": [], "reviewTokenSignals": signals}
+    publish_final(lease, result)
+    observed = {tuple(r["path"][3:]): r for r in lease.rows}
+    assert set(observed) == {("fresh",), ("items", 1, "labels", 0), ("items", 1, "labels", 1), ("items", 2, "labels", 0)}
+    for published_index, local_index, label in ((1, 0, 0), (1, 0, 1), (2, 1, 0)):
+        staged = observed[("items", published_index, "labels", label)]
+        source = ["section", "items", local_index, "labels", label]
+        original = next(r for r in signals if r["path"][2:] == source)
+        assert staged["valueId"] == old["id"] and staged["sources"][0]["path"] == source
+        assert staged["inputDigest"] == original["inputDigest"] and staged["score"] == original["score"]
+    saved = [value for publication in lease.publications.values() for value in publication["values"]][-1]
+    assert saved["modelValue"]["items"] == [*past["items"], *current["items"]]
+    assert saved["modelValue"]["held"] is None and saved["modelValue"]["conflict"] == "Old"
+
+    lease.attempt = str(uuid4())
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.historical["manifest"] = {"coverage": {"reprocessValueIds": [old["id"]]}}
+    publish_final(lease, result)
+    assert lease.rows == [{**r, "valueId": old["id"]} for r in signals]
+
+
+def test_article_arbitration_drops_the_first_equal_item_and_scores_the_kept_capture():
+    from uuid import uuid4
+    from tests.test_article_resolution import ITEM, assembled, labelling, valid
+    from kei_exp.kie.extract.routing import value_origins
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, conformed_reading, merged_reading, reading_rows
+
+    raw = {"finds": [ITEM]}
+    text = json.dumps(raw)
+    content = capture_evidence(text, {"content": probabilities(text)})
+    reads = [CapturedAnswer(raw, str(uuid4()), content, digest * 64) for digest in ("a", "b")]
+    readings = [conformed_reading(answer, raw) for answer in reads]
+    (root, _, _, _, attempts, _), sources = assembled(readings, valid(labelling(L1={"I1": "REPEAT"})))
+    assert attempts[-1].ok and root == raw
+    origins = value_origins(readings, root, item_sources=sources)
+    rows = reading_rows(merged_reading(readings, root, origins), 0)
+    assert len(rows) == 3
+    for row in rows:
+        only, = row["sources"]
+        assert only["captureId"] == reads[1].capture_id and only["inputDigest"] == "b" * 64
+        assert row["score"] > 0 and only["path"] == row["path"][2:]
+
+
+def test_article_integer_coercion_has_no_token_score_for_the_transformed_value():
+    from uuid import uuid4
+    from kei_exp.kie.extract.article import _typed_reading
+    from kei_exp.kie.extract.schema import Schema, conform
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, conformed_reading, reading_rows
+
+    raw = {"count": 4.0}
+    text = json.dumps(raw)
+    capture = CapturedAnswer(raw, str(uuid4()), capture_evidence(text, {"content": probabilities(text)}), "d" * 64)
+    schema = Schema.model_validate({"recordDescription": "Article", "schemaNodes": [
+        {"id": "count-id", "name": "count", "type": "integer"}]})
+    reading, issues = _typed_reading(conformed_reading(capture, conform(capture, schema.nodes)), schema.nodes)
+    row, = reading_rows(reading, 0)
+    assert not issues and type(row["modelValue"]) is int
+    assert row["reason"] == "coerced" and row["score"] is None
+    assert row["sources"][0]["captureId"] == capture.capture_id
