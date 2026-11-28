@@ -52,38 +52,81 @@ def schemas() -> dict:
     }
 
 
-def values(spec: dict, template: dict) -> tuple[dict, list[dict]]:
+def values(spec: dict, template: dict, locale: dict) -> tuple[dict, list[dict], dict]:
+    """Gold metadata and records, and per-record extras that are printed but are not gold (difficulty)."""
     rng = random.Random(spec["seed"])
     count = spec.get("records", 2)
     if type(count) is not int or not 1 <= count <= 1000:
         raise ValueError("records must be an integer in 1..1000")
     prefix = f"{rng.randrange(100000, 999999)}"
     metadata = {"document_id": f"SUR-{prefix}", "collection_title": template["title"], "edition": 2024}
-    titles = ["River register", "Workshop ledger", "Harbour inventory", "Market notebook"]
+    titles, themes = locale["titles"], locale["themes"]
     records = []
     missing = spec.get("missing_year_every", 0)
     if type(missing) is not int or missing < 0:
         raise ValueError("missing_year_every must be a nonnegative integer")
+    rows = spec.get("observations", 2)
+    if type(rows) is not int or not 1 <= rows <= 8:
+        raise ValueError("observations must be an integer in 1..8")
     for n in range(count):
         records.append({
             "record_id": f"OBJ-{prefix}-{n + 1:03}", "title": f"{titles[n % len(titles)]} {n + 1}",
             "year": None if missing and (n + 1) % missing == 0 else 1810 + rng.randrange(80),
-            "holding": {"institution": "Riverton Archive" if spec.get("repeat_values") else f"Archive {n + 1}",
+            "holding": {"institution": locale["institution_shared"] if spec.get("repeat_values")
+                        else locale["institution"].format(n=n + 1),
                         "box": f"B{rng.randrange(100, 999)}"},
-            "themes": ["trade", ["waterways", "craft", "shipping", "markets"][n % 4]],
+            "themes": [themes[0], themes[1:5][n % 4]],
             "observations": [{"sample_id": f"S{k + 1}", "count": 42 if spec.get("repeat_values") else rng.randrange(10, 90)}
-                             for k in range(2)],
+                             for k in range(rows)],
         })
-    return metadata, records
+    return metadata, records, difficult(spec, records, locale)
+
+
+def difficult(spec: dict, records: list[dict], locale: dict) -> dict:
+    """Harder, still correct, gold and printed near-miss values, drawn from their own stream so a document without
+    these settings renders exactly as before."""
+    extra = random.Random(f"{spec['seed']}:difficulty")
+    notes, rare = {}, []
+    if spec.get("similar_neighbors"):
+        # Each odd record copies its predecessor's title stem, holding and counts, with one small change each.
+        for n in range(1, len(records), 2):
+            before, record = records[n - 1], records[n]
+            record["title"] = before["title"].rsplit(" ", 1)[0] + f" {n + 1}"
+            record["holding"]["institution"] = before["holding"]["institution"]
+            digits = before["holding"]["box"][1:]
+            swapped = digits[0] + digits[2] + digits[1]
+            record["holding"]["box"] = "B" + (swapped if swapped != digits else str(int(digits) % 899 + 101))
+            if before["year"] is not None and record["year"] is not None:
+                record["year"] = before["year"] + 1
+            for mine, theirs in zip(record["observations"], before["observations"], strict=True):
+                mine["count"] = theirs["count"]
+            record["observations"][-1]["count"] += 1
+    if spec.get("distractors"):
+        for n, record in enumerate(records):
+            box = record["holding"]["box"]
+            while box == record["holding"]["box"]:
+                box = f"B{extra.randrange(100, 999)}"
+            notes[n] = locale["distractor"].format(box=box, year=(record["year"] or 1850) + extra.randrange(1, 30))
+    count = spec.get("rare_values", 0)
+    if type(count) is not int or not 0 <= count <= len(records):
+        raise ValueError("rare_values must be an integer in 0..records")
+    for n in sorted(extra.sample(range(len(records)), count)):
+        record = records[n]
+        record["title"] = locale["rare_titles"][len(rare) % len(locale["rare_titles"])]
+        record["holding"]["box"] = f"B{extra.randrange(10, 99)}a"
+        if record["year"] is not None:
+            record["year"] = 1600 + extra.randrange(100)
+        rare.append(record["record_id"])
+    return {"notes": notes, "rare": rare}
 
 
 class Renderer:
     """A small ReportLab renderer; annotations are made at the same write as each value."""
-    def __init__(self, path: Path, template: dict):
+    def __init__(self, path: Path, template: dict, locale: dict):
         self.canvas = Canvas(str(path), pagesize=A4, invariant=1, pageCompression=1)
         self.canvas.setTitle(template["title"])
         self.canvas.setCreator("FREE synthetic PDF benchmark")
-        self.template, self.annotations, self.page = template, [], 0
+        self.template, self.locale, self.annotations, self.page = template, locale, [], 0
         self.placement = "primary"
         self.x, self.y, self.width = 48.0, HEIGHT - 100, WIDTH - 96
         self.new_page()
@@ -94,12 +137,12 @@ class Renderer:
         self.page += 1
         self.canvas.setFillColorRGB(0.15, 0.24, 0.31)
         self.canvas.setFont("Helvetica-Bold", 11)
-        self.canvas.drawString(48, HEIGHT - 45, "RIVERTON ARCHIVES / RESEARCH SERIES")
+        self.canvas.drawString(48, HEIGHT - 45, self.locale["header"])
         self.canvas.setStrokeColorRGB(0.65, 0.7, 0.74)
         self.canvas.line(48, HEIGHT - 58, WIDTH - 48, HEIGHT - 58)
         self.canvas.setFont("Helvetica", 8)
-        self.canvas.drawString(48, 30, "Synthetic research material - no historical claims")
-        self.canvas.drawRightString(WIDTH - 48, 30, f"Page {self.page}")
+        self.canvas.drawString(48, 30, self.locale["footer"])
+        self.canvas.drawRightString(WIDTH - 48, 30, self.locale["page"].format(n=self.page))
         self.canvas.setFillColorRGB(0, 0, 0)
         self.y = HEIGHT - 90
 
@@ -132,42 +175,55 @@ class Renderer:
         self.draw_value(record_id, path, value, prefix)
         self.y -= 26
 
-    def record(self, record: dict, *, cross_page=False):
-        rid = record["record_id"]
+    def record(self, record: dict, *, cross_page=False, note=None, split_rows=False):
+        rid, labels = record["record_id"], self.locale["labels"]
         self.draw_value(rid, ["record_id"], rid, self.template["entry_label"] + " / ", font="Helvetica-Bold", size=10)
         self.y -= 28
-        self.field(rid, ["title"], record["title"], "Title: ")
+        self.field(rid, ["title"], record["title"], labels["title"])
         if record["year"] is not None:
-            self.field(rid, ["year"], record["year"], "Recorded year: ")
+            self.field(rid, ["year"], record["year"], labels["year"])
         else:
-            self.paragraph("The object's year is not recorded.")
-        self.field(rid, ["holding", "institution"], record["holding"]["institution"], "Holding institution: ")
-        self.field(rid, ["holding", "box"], record["holding"]["box"], "Archival box: ")
+            self.paragraph(self.locale["year_missing"])
+        self.field(rid, ["holding", "institution"], record["holding"]["institution"], labels["institution"])
+        self.field(rid, ["holding", "box"], record["holding"]["box"], labels["box"])
+        if note is not None:
+            self.paragraph(note)
         if cross_page:
             self.new_page()
-            self.paragraph(f"Continuation of object {rid}. The themes and sample observations below belong to it.")
+            self.paragraph(self.locale["continuation"].format(rid=rid))
         for n, theme in enumerate(record["themes"]):
-            self.field(rid, ["themes", n], theme, "Theme: ")
-        self.paragraph("Sample observations (counts)")
-        if self.y < 140:
+            self.field(rid, ["themes", n], theme, labels["theme"])
+        self.paragraph(self.locale["observations"])
+        rows = list(enumerate(record["observations"]))
+        half = (len(rows) + 1) // 2 if split_rows and len(rows) > 1 else len(rows)
+        self.table(rid, rows[:half])
+        if half < len(rows):
+            self.new_page()
+            self.paragraph(self.locale["table_continuation"].format(rid=rid))
+            self.table(rid, rows[half:])
+
+    def table(self, rid, rows):
+        if self.y < 140 + 24 * max(0, len(rows) - 2):
             self.new_page()
         top, cell_width = self.y + 10, min(110, self.width / 2)
         self.canvas.setFont("Helvetica-Bold", 9)
-        for col, label in enumerate(("Sample ID", "Count")):
+        for col, label in enumerate(self.locale["columns"]):
             self.canvas.drawString(self.x + col * cell_width + 8, self.y - 6, label)
-        for row in range(3):
+        for row in range(len(rows) + 1):
             for col in range(2):
                 self.canvas.rect(self.x + col * cell_width, top - (row + 1) * 24, cell_width, 24, fill=0)
-        for row, observation in enumerate(record["observations"]):
+        for line, (row, observation) in enumerate(rows):
             for col, field in enumerate(("sample_id", "count")):
                 self.draw_value(rid, ["observations", row, field], observation[field],
-                                x=self.x + col * cell_width + 8, y=top - (row + 2) * 24 + 7, kind="table", size=9)
-        self.y = top - 3 * 24 - 35
+                                x=self.x + col * cell_width + 8, y=top - (line + 2) * 24 + 7, kind="table", size=9)
+        self.y = top - (len(rows) + 1) * 24 - 35
 
 
 def generate(spec: dict, directory: Path) -> dict:
     allowed = {"id", "template", "seed", "records", "layout", "cross_page", "repeat_values", "missing_year_every",
-               "repeat_entries", "padding_pages", "contradiction", "raster_dpi", "blur_radius"}
+               "repeat_entries", "padding_pages", "contradiction", "raster_dpi", "blur_radius", "locale",
+               "observations", "similar_neighbors", "distractors", "rare_values", "split_rows",
+               "ocr_substitutions"}
     if set(spec) - allowed:
         raise ValueError(f"unknown document settings: {sorted(set(spec) - allowed)}")
     identifier(spec["id"])
@@ -175,24 +231,26 @@ def generate(spec: dict, directory: Path) -> dict:
         raise ValueError("select an article/catalog template and an integer seed")
     if spec.get("layout", "single") not in {"single", "columns"}:
         raise ValueError("layout must be single or columns")
-    for name in ("cross_page", "repeat_values", "contradiction"):
+    for name in ("cross_page", "repeat_values", "contradiction", "similar_neighbors", "distractors", "split_rows"):
         if name in spec and type(spec[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
-    for name in ("repeat_entries", "padding_pages"):
+    for name in ("repeat_entries", "padding_pages", "ocr_substitutions"):
         if type(spec.get(name, 0)) is not int or not 0 <= spec.get(name, 0) <= 100:
             raise ValueError(f"{name} must be an integer in 0..100")
+    locales = read(TEMPLATES / "locales.json")
+    if spec.get("locale", "en") not in locales:
+        raise ValueError(f"locale must be one of {sorted(locales)}")
+    locale = locales[spec.get("locale", "en")]
     directory.mkdir(parents=True, exist_ok=False)
-    template = read(TEMPLATES / (spec["template"] + ".json"))
-    metadata, records = values(spec, template)
+    template = {**read(TEMPLATES / (spec["template"] + ".json")), **locale.get(spec["template"], {})}
+    metadata, records, extras = values(spec, template, locale)
     native = directory / "source.native.pdf"
-    renderer = Renderer(native, template)
-    for field, prefix in (("collection_title", "Collection title: "), ("document_id", "Document reference: "),
-                          ("edition", "Edition year: ")):
-        renderer.field(None, [field], metadata[field], prefix)
+    renderer = Renderer(native, template, locale)
+    for field in ("collection_title", "document_id", "edition"):
+        renderer.field(None, [field], metadata[field], locale["labels"][field])
     renderer.paragraph(template["introduction"])
     if template["narrative"]:
-        renderer.paragraph("Methods: each object was described independently. Tables list sample counts, "
-                           "and themes record the survey's descriptive categories.")
+        renderer.paragraph(locale["methods"])
     columns = spec.get("layout") == "columns"
     if columns:
         renderer.new_page()
@@ -204,26 +262,24 @@ def generate(spec: dict, directory: Path) -> dict:
             renderer.x, renderer.y = 48 + (n % 2) * (renderer.width + 20), HEIGHT - 90
         elif renderer.y < 420:
             renderer.new_page()
-        renderer.record(record, cross_page=bool(spec.get("cross_page") and n == 0))
+        renderer.record(record, cross_page=bool(spec.get("cross_page") and n == 0), note=extras["notes"].get(n),
+                        split_rows=bool(spec.get("split_rows") and n == 0))
     renderer.x, renderer.width = 48, WIDTH - 96
     for page in range(spec.get("padding_pages", 0)):
         renderer.new_page()
         for n in range(12):
-            renderer.paragraph(f"Context note {page + 1}.{n + 1}. This background section discusses archival "
-                               "handling, descriptive conventions, preservation and provenance. It contains "
-                               "no further object entries or sample observations. Local cataloguing practice "
-                               "distinguishes physical objects from the samples listed within their tables.")
+            renderer.paragraph(locale["padding"].format(page=page + 1, n=n + 1))
     for n in range(spec.get("repeat_entries", 0)):
         renderer.placement = "reprint"
         renderer.new_page()
-        renderer.paragraph("Repeated reference entry. The Object ID identifies the same archival object.")
-        renderer.record(records[n % len(records)])
+        renderer.paragraph(locale["reprint"])
+        renderer.record(records[n % len(records)], note=extras["notes"].get(n % len(records)))
     contradictions = {}
     if spec.get("contradiction"):
         renderer.placement = "conflict"
         renderer.new_page()
-        renderer.paragraph("A second edition statement is reproduced without resolving the disagreement.")
-        renderer.field(None, ["edition"], 2025, "Edition year: ")
+        renderer.paragraph(locale["conflict"])
+        renderer.field(None, ["edition"], 2025, locale["labels"]["edition"])
         contradictions["edition"] = [2024, 2025]
         metadata["edition"] = None
     renderer.canvas.save()
@@ -247,6 +303,9 @@ def generate(spec: dict, directory: Path) -> dict:
              "contradictions": contradictions, "annotations": renderer.annotations,
              "array_identities": {"items": "record_id", "observations": "sample_id"},
              "pdf_sha256": digest(source.read_bytes()), "native_pdf_sha256": digest(native.read_bytes())}
+    if extras["notes"] or extras["rare"]:
+        truth["difficulty"] = {"distractor_notes": {records[n]["record_id"]: note for n, note in extras["notes"].items()},
+                               "rare_records": extras["rare"]}
     truth["expected"] = {strategy: {"records": expected(truth, strategy)} for strategy in truth["schemas"]}
     validation = validate_truth(truth, native)
     write_new(directory / "truth.json", truth)

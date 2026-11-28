@@ -1,0 +1,117 @@
+{
+  "seed": 20261128,
+  "documents": [
+    {
+      "id": "catalog-en",
+      "template": "catalog",
+      "locale": "en",
+      "seed": 101,
+      "records": 24,
+      "similar_neighbors": true,
+      "distractors": true,
+      "rare_values": 3,
+      "repeat_entries": 1,
+      "cross_page": true,
+      "observations": 3,
+      "ocr_substitutions": 15
+    },
+    {
+      "id": "catalog-da",
+      "template": "catalog",
+      "locale": "da",
+      "seed": 102,
+      "records": 24,
+      "layout": "columns",
+      "similar_neighbors": true,
+      "split_rows": true,
+      "ocr_substitutions": 15
+    },
+    {
+      "id": "catalog-de",
+      "template": "catalog",
+      "locale": "de",
+      "seed": 103,
+      "records": 20,
+      "repeat_values": true,
+      "missing_year_every": 4,
+      "distractors": true,
+      "rare_values": 2
+    },
+    {
+      "id": "catalog-sv",
+      "template": "catalog",
+      "locale": "sv",
+      "seed": 104,
+      "records": 30,
+      "similar_neighbors": true,
+      "ocr_substitutions": 25
+    },
+    {
+      "id": "catalog-fr",
+      "template": "catalog",
+      "locale": "fr",
+      "seed": 108,
+      "records": 20,
+      "split_rows": true,
+      "repeat_entries": 1,
+      "ocr_substitutions": 15
+    },
+    {
+      "id": "article-en",
+      "template": "article",
+      "locale": "en",
+      "seed": 105,
+      "records": 4,
+      "contradiction": true,
+      "ocr_substitutions": 20
+    },
+    {
+      "id": "article-fr",
+      "template": "article",
+      "locale": "fr",
+      "seed": 106,
+      "records": 3,
+      "similar_neighbors": true,
+      "padding_pages": 2
+    },
+    {
+      "id": "article-nb",
+      "template": "article",
+      "locale": "nb",
+      "seed": 107,
+      "records": 3,
+      "distractors": true,
+      "rare_values": 1,
+      "ocr_substitutions": 20
+    }
+  ],
+  "providers": [
+    {
+      "id": "qwen27b",
+      "base_url_env": "FREE_BENCH_BASE_URL",
+      "model": "nvidia/Qwen3.8-27B-NVFP4",
+      "context_tokens": 32768,
+      "timeout": 300,
+      "max_tokens": 4096,
+      "logprobs": true
+    }
+  ],
+  "methods": [
+    {
+      "id": "article-full",
+      "options": {
+        "strategy": "article",
+        "article": {
+          "context": "full",
+          "grounding": "semantic"
+        }
+      }
+    },
+    {
+      "id": "catalog",
+      "options": {
+        "strategy": "catalog"
+      }
+    }
+  ]
+}

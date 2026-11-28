@@ -201,12 +201,13 @@ def bind_gold(truth: dict, evidence: Evidence, strategy: str, gold: dict) -> dic
             source_paths = [("records", 0, "items", n, *path) if strategy == "article" else ("records", n, *path)]
         keys = [gold["paths"][path] for path in source_paths if path in gold["paths"] and gold["paths"][path] in populated]
         locations = annotation_locations(annotation, evidence)
-        for key in keys:
+        for key in keys if locations else ():  # a value the parse lost is unlocated, not located nowhere
             found[key].update(locations)
     return found
 
 
-def evaluate(truth: dict, artifact: dict, evidence: Evidence) -> dict:
+def claim_verdicts(truth: dict, artifact: dict, evidence: Evidence) -> dict:
+    """Gold and predicted claims and each link's verdict, shared by `evaluate` and per-scalar labelling."""
     strategy = artifact["strategy"]
     wanted = expected(truth, strategy)
     gold = project(wanted, strategy, truth["array_identities"])
@@ -223,6 +224,7 @@ def evaluate(truth: dict, artifact: dict, evidence: Evidence) -> dict:
         for place in places:
             inverse[(place, gold_claims.get(key))].add(key)
     source_valid, attributed, supported, ambiguous, coarse = 0, 0, set(), 0, 0
+    ambiguous_keys = set()
     malformed, eligible_links, object_links, metadata_links = 0, 0, 0, 0
     object_correct, metadata_correct = 0, 0
     proofs = {tuple(proof["path"]): proof for proof in artifact.get("quoted_support", [])}
@@ -254,6 +256,8 @@ def evaluate(truth: dict, artifact: dict, evidence: Evidence) -> dict:
             same_claim = {k[3:] if k[0] == "metadata" else k for k in possible}
             unambiguous = len(same_claim) == 1
             ambiguous += int(valid and key in possible and not unambiguous)
+            if valid and key in possible and not unambiguous:
+                ambiguous_keys.add(key)
             coarse += int(valid and passage.table is not None and cell is None)
             correct = valid and proof_supports_value and key in matching_claims and key in possible and unambiguous
             attributed += int(correct)
@@ -264,6 +268,23 @@ def evaluate(truth: dict, artifact: dict, evidence: Evidence) -> dict:
         except (KeyError, TypeError, ValueError):
             malformed += 1
             continue
+    return {"strategy": strategy, "gold": gold, "actual": actual, "matched": matched,
+            "metadata_matched": metadata_matched, "bindings": bindings, "gold_claims": gold_claims,
+            "matching_claims": matching_claims, "supported": supported, "ambiguous_keys": ambiguous_keys,
+            "source_valid": source_valid, "attributed": attributed, "ambiguous": ambiguous, "coarse": coarse,
+            "malformed": malformed, "eligible_links": eligible_links, "object_links": object_links,
+            "metadata_links": metadata_links, "object_correct": object_correct,
+            "metadata_correct": metadata_correct}
+
+
+def evaluate(truth: dict, artifact: dict, evidence: Evidence) -> dict:
+    claims = claim_verdicts(truth, artifact, evidence)
+    (strategy, gold, actual, matched, metadata_matched, bindings, gold_claims, supported, source_valid, attributed,
+     ambiguous, coarse, malformed, eligible_links, object_links, metadata_links, object_correct, metadata_correct) = (
+        claims[name] for name in ("strategy", "gold", "actual", "matched", "metadata_matched", "bindings",
+                                  "gold_claims", "supported", "source_valid", "attributed", "ambiguous", "coarse",
+                                  "malformed", "eligible_links", "object_links", "metadata_links", "object_correct",
+                                  "metadata_correct"))
     members_wanted = sum(sum(counts.values()) for counts in gold["arrays"].values())
     members_actual = sum(sum(counts.values()) for counts in actual["arrays"].values())
     members_matched = sum(sum((counts & actual["arrays"].get(key, Counter())).values()) for key, counts in gold["arrays"].items())

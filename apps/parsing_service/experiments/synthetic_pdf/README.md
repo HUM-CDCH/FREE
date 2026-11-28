@@ -97,8 +97,14 @@ The existing harness's `manifest.write_new`, `study.Capture` and
 `replay_reference.Captured` preserve requests/replies and refuse replacement.
 The runner observes `OpenAIChat.complete` only during a sequential extraction;
 it preserves exact adapter instances, including production whitespace recovery.
-It saves HTTP request bodies and every admission token probe, including probes
-for refused contexts. Replay checks logical requests, HTTP bodies, saved token
+It saves each call's HTTP request body as first built (not the body of the
+unconstrained retry `llm` sends after a refused grammar) and every admission token
+probe, including probes for refused contexts. A provider registered with
+`"logprobs": true` asks for the chosen tokens' log-probabilities; each reply's
+`*.logprobs.json` keeps their bytes, the reply's SHA-256 and how many leading
+tokens spell its text (a trailing stop token is extra), and replay checks the
+reply digest. A production run directory holds `input.pdf`, so each parse does too:
+value marks are placed from it. Replay checks logical requests, HTTP bodies, saved token
 probes, generation and output equality, except top-level wall-clock fields. It
 performs no generation or tokenizer HTTP calls. Replay time is not model speed.
 
@@ -119,7 +125,8 @@ original values, identities and evidence placements are retained in `truth.json`
 
 At each draw, the renderer records the field path, value, page, quote and value
 bounding box in top-left PDF points. Validation checks FREE's schema plus its
-strict JSON schema, coverage of every populated field, and independent PDFium
+strict JSON schema, coverage of every populated field (booleans excepted: `stages.leaves`
+skips them), and independent PDFium
 text extraction inside every recorded box. Rendering uses ReportLab's invariant
 mode and a local seeded RNG; identical settings and pinned dependencies produce
 identical PDF bytes. Missing values are explicitly null and have no value
@@ -138,6 +145,13 @@ This truth format is version 2; the PDF drawing operations are unchanged.
 | `padding_pages: N` | Background pages increasing length and token windows; actual page count is recorded |
 | `contradiction` | Conflicting document edition statements, null expected edition and both alternatives |
 | `raster_dpi`, `blur_radius` | Image-only PDF at controlled resolution/blur; retain native PDF and its evidence |
+| `locale` | Printed labels, headers and vocabulary in `en` (default, byte-identical to earlier datasets), `da`, `de`, `sv`, `nb` or `fr` ([locales.json](templates/locales.json)) |
+| `observations: N` | 1..8 observation rows per object (default 2) |
+| `similar_neighbors` | Each odd object copies its predecessor's title stem, institution and counts, with a swapped box, the next year and one count changed |
+| `distractors` | Beside every object, a localized note naming a different box and year |
+| `rare_values: N` | N objects with rare but correct titles, `B##a` boxes and 1600s years |
+| `split_rows` | The first object's observation table continues on a new page after a localized continuation line |
+| `ocr_substitutions: N` | After parsing, N% of printed primary text values get one OCR-confusable character replaced at their own occurrence; page hashes and digest are resealed and `parse/misreadings.json` lists each change |
 
 Window overlap is an extraction setting: Article's production `overlap_passages`
 or the Catalog method's own discovery/window settings. A selected bounded method
