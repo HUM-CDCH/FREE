@@ -13,7 +13,7 @@ from kei_exp.kie.extract import run
 from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall
 from kei_exp.kie.extract.llm import OpenAIChat
 from kei_exp.kie.extract.models import Router
-from kei_exp.kie.extract.retained import _published_token_rows, publish_final
+from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.token_lineage import MODEL, capability, capture_evidence, checkpoint_answer, conformed_reading
 from kei_exp.workflows import durable_extract as worker
 from tests.test_durable_extraction import Counter, MemoryLease
@@ -146,13 +146,6 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
         assert {r["valueId"] for r in lease.token_rows[snapshot]} == ids
         publish_final(lease, result)
         assert list(lease.token_rows) == [snapshot]
-        lease.historical = {"snapshot": {"values": [{"id": row["valueId"], "modelValue": row["modelValue"]}
-                                                    for row in lease.token_rows[snapshot]]}}
-        assert not _published_token_rows(lease, result, tree["schemaNodes"], planner.scopes)
-        changed = lease.historical["snapshot"]["values"][0]
-        changed["modelValue"] = "previous value"
-        fresh, = _published_token_rows(lease, result, tree["schemaNodes"], planner.scopes)
-        assert fresh["valueId"] == changed["id"]
     else:
         assert not lease.token_rows
     assert all("reviewTokenSignals" not in str(publication) for publication in lease.publications.values())
@@ -226,3 +219,71 @@ def test_replayed_token_scores_require_an_accepted_reply(fallback):
     assert attempts[-1].ok and isinstance(answer, CapturedAnswer)
     origin = answer.source(("title",), "Read title")
     assert origin["captureId"] == capture["id"] and origin["mean"] > 0
+
+
+@pytest.mark.parametrize("history,score_titles", [
+    ("provisional", True), ("completed", False), ("changed", True), ("reprocess", True),
+])
+def test_catalog_scores_only_freshly_published_occurrences_and_unique_proposals(history, score_titles):
+    """An identical reading confirms a provisional document value, but a completed one is carried.
+    Two equal array items have different raw locations and scores. An uncited scalar proposal enters the
+    publication when its single typed candidate is retained."""
+    from copy import deepcopy
+    from uuid import uuid4
+    from kei_exp.kie.extract.retained import publish_values
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, signal_row
+
+    class Lease(MemoryLease):
+        # Production returns the full cumulative snapshot including values carried by an earlier request.
+        def call(self, name, *args):
+            if name == "stage_review_tokens":
+                self.signals = args[1]
+                return True
+            reply = super().call(name, *args)
+            if name == "publish_snapshot":
+                for value in args[2]:
+                    self.latest[value["id"]] = value
+                return {"values": list(self.latest.values())}
+            return reply
+
+    tree = {"recordDescription": "Entry", "schemaNodes": [
+        {"id": "titles", "name": "titles", "type": "array", "itemType": "string", "valueSource": "document"},
+        {"id": "reference", "name": "ref", "type": "string"}]}
+    lease = Lease(tree)
+    lease.latest = {}
+    old_titles = ["Earlier"] if history == "changed" else ["Echo", "Echo"]
+    prior = publish_values(lease, {"titles": old_titles}, "document-fields", field_ids={"titles"},
+                           complete=history != "provisional")
+    old_value, = prior["values"]
+    old_id = old_value["id"]
+    lease.historical = {"snapshot": {"id": str(uuid4()), "values": deepcopy(prior["values"]),
+        "coverage": {"completedDocumentFields": {old_id: True} if history != "provisional" else {}}},
+        "manifest": {"coverage": {"reprocessValueIds": [old_id] if history == "reprocess" else []}}}
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.state["recordScopes"] = {"0": [{"segment": "s1", "start": 0, "end": 8}]}
+
+    raw = {"titles": [{"value": "Echo"}, {"value": "Echo"}], "ref": {"value": "T42"}}
+    text = json.dumps(raw)
+    captured = CapturedAnswer(raw, str(uuid4()), capture_evidence(text, {"content": probabilities(text)}), "b" * 64)
+    def reading(path, source, value):
+        return signal_row(("records", 0, *path), value, [captured.source(source, value)])
+    signals = [reading(("titles", i), ("titles", i, "value"), "Echo") for i in range(2)]
+    signals.append(reading(("ref",), ("ref", "value"), "T42"))
+    # Identical spelling cannot attach a score to an occurrence absent from the published list.
+    signals.append(reading(("titles", 2), ("titles", 0, "value"), "Echo"))
+    result = {"strategy": "catalog", "records": [{"titles": ["Echo", "Echo"], "ref": None}],
+              "proposed": [{"path": ["records", 0, "ref"], "value": "T42"}], "reviewTokenSignals": signals}
+    publish_final(lease, result)
+    by_path = {tuple(row["path"][2:]): row for row in lease.signals}
+    ref = by_path.pop(("ref",))
+    assert ref["score"] > 0 and lease.latest[ref["valueId"]]["modelValue"] == "T42"
+    assert lease.latest[ref["valueId"]]["evidence"] == []
+    if score_titles:
+        assert set(by_path) == {("titles", 0), ("titles", 1)}
+        first, second = (by_path[("titles", i)] for i in range(2))
+        assert first["valueId"] == second["valueId"] == old_id and first["score"] != second["score"]
+        assert [first["sources"][0]["path"], second["sources"][0]["path"]] == [
+            ["titles", 0, "value"], ["titles", 1, "value"]]
+        assert lease.latest[old_id]["selectionId"] == lease.state["selection"]["id"]
+    else:
+        assert not by_path and lease.latest[old_id]["selectionId"] == old_value["selectionId"]
