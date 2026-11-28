@@ -7,7 +7,8 @@ def job():
     return {
         "strategy": "CATALOG", "final": True,
         "values": [
-            {"id": "a", "processing": "saved", "path": path, "node": {"name": "archive"},
+            {"id": "a", "processing": "saved", "path": path, "node": {"id": "a0", "name": "archive", "children": [
+                 {"id": "a1", "name": "title"}, {"id": "a2", "name": "count"}, {"id": "a3", "name": "present"}]},
              "modelValue": {"title": ["A", "", None], "count": 0, "present": False}},
             {"id": "b", "processing": "unprocessed", "modelValue": None},
         ],
@@ -22,7 +23,7 @@ def job():
 def test_snapshot_keeps_typed_occurrences_and_distinct_unavailable_reasons(monkeypatch):
     def distances(items, *, retry_exhausted):
         assert not retry_exhausted
-        assert items == [(("archive", "title"), "A"), (("archive", "count"), 0), (("archive", "present"), False)]
+        assert items == [(("a0", "a1"), "A"), (("a0", "a2"), 0), (("a0", "a3"), False)]
         return [embedding.EmbeddingResult(None, "population", "f" * 64)] * 3
 
     monkeypatch.setattr(embedding, "score_snapshot", distances)
@@ -83,3 +84,28 @@ def test_unreadable_local_encoder_preserves_real_token_readings(tmp_path, monkey
     rows = assessment.assess(data)
     assert rows[0]["label"] == 0
     assert rows[1]["reason"] == "model_unavailable"
+
+
+def test_cohorts_follow_schema_identity_across_field_renames_and_reused_names():
+    def value(key, field_id, name, child_id):
+        return {"id": key, "processing": "saved", "path": ["records", 0, name],
+                "node": {"id": field_id, "name": name, "children": [{"id": child_id, "name": "code"}]},
+                "modelValue": [{"code": "ABC"}] * 5}
+
+    values = [value("v1", "inventory", "shelfmark", "identifier"),
+              value("v2", "inventory", "location", "identifier"),
+              value("v3", "category", "shelfmark", "identifier"),
+              value("v4", "inventory", "shelfmark", "category-code")]
+    for v in values:
+        v["modelValue"][0] = {**v["modelValue"][0], "unmapped": False}
+    scalars = list(assessment.occurrences(values))
+    counts = {}
+    for scalar in scalars:
+        counts[scalar.field] = counts.get(scalar.field, 0) + 1
+    assert counts == {("inventory", "identifier"): 10, ("category", "identifier"): 5,
+                      ("inventory", "category-code"): 5, None: 4}
+    assert scalars[6].path == ("records", 0, "location", 0, "code")
+    rows = embedding.score_snapshot([(s.field, s.value) for s in scalars], retry_exhausted=True)
+    assert rows[0].reason == "retry_budget_exhausted"
+    assert rows[1].reason == "unknown_field"
+    assert rows[12].reason == "population"

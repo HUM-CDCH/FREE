@@ -15,7 +15,7 @@ from kei_exp.canonical import canonical_json
 
 MODEL = "intfloat/multilingual-e5-base"
 REVISION = "d128750597153bb5987e10b1c3493a34e5a4502a"
-VERSION = f"{MODEL}@{REVISION}/query-fp32-mean-l2-round6-k3-mad-min10-v1"
+VERSION = f"{MODEL}@{REVISION}/query-fp32-mean-l2-round6-k3-mad-min10-field-ids-v2"
 THRESHOLD = 2.985074423911078
 MINIMUM_POPULATION = 10
 NEIGHBOURS = 3
@@ -24,7 +24,7 @@ BATCH_SIZE = 32
 _model_lock = Lock()
 
 type Scalar = str | bool | int | float
-type Reason = Literal["population", "input_limit", "neighbours", "model_unavailable", "retry_budget_exhausted"]
+type Reason = Literal["population", "input_limit", "neighbours", "model_unavailable", "retry_budget_exhausted", "unknown_field"]
 
 
 @dataclass(frozen=True)
@@ -108,9 +108,9 @@ def _field_scores(vectors: list[np.ndarray | None]) -> list[tuple[float | None, 
     return result
 
 
-def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]], *, retry_exhausted: bool = False) -> list[EmbeddingResult]:
-    """Score in caller order. A Field path contains names only and each saved occurrence contributes once."""
-    fields: dict[tuple[str, ...], list[int]] = defaultdict(list)
+def score_snapshot(items: Sequence[tuple[tuple[str, ...] | None, Scalar]], *, retry_exhausted: bool = False) -> list[EmbeddingResult]:
+    """Score in caller order. A Field path contains stable schema node IDs and each saved occurrence contributes once."""
+    fields: dict[tuple[str, ...] | None, list[int]] = defaultdict(list)
     texts: list[str] = []
     value_hashes = []
     for index, (field, value) in enumerate(items):
@@ -118,7 +118,8 @@ def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]], *, retry_exh
         spelling = ("true" if value else "false") if isinstance(value, bool) else str(value)
         texts.append("query: " + spelling)
         value_hashes.append(sha256(canonical_json([value])).hexdigest())
-    eligible = [texts[i] for indices in fields.values() if len(indices) >= MINIMUM_POPULATION for i in indices]
+    eligible = [texts[i] for field, indices in fields.items()
+                if field is not None and len(indices) >= MINIMUM_POPULATION for i in indices]
     encoded = {}
     if eligible and not retry_exhausted:
         with _model_lock:
@@ -130,8 +131,10 @@ def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]], *, retry_exh
     results: dict[int, EmbeddingResult] = {}
     for field, indices in fields.items():
         # A same-Field change can alter every score. Multiplicity matters, document order does not.
-        cohort = sha256(canonical_json([VERSION, list(field), sorted(value_hashes[i] for i in indices)])).hexdigest()
-        if len(indices) < MINIMUM_POPULATION:
+        cohort = sha256(canonical_json([VERSION, field, sorted(value_hashes[i] for i in indices)])).hexdigest()
+        if field is None:
+            scores = [(None, "unknown_field")] * len(indices)
+        elif len(indices) < MINIMUM_POPULATION:
             scores = [(None, "population")] * len(indices)
         elif retry_exhausted:
             scores = [(None, "retry_budget_exhausted")] * len(indices)

@@ -15,24 +15,28 @@ TOKEN_THRESHOLD = 0.0007239653184273701
 class Scalar:
     value_id: str
     path: tuple[str | int, ...]
-    field: tuple[str, ...]
+    field: tuple[str, ...] | None
     value: str | int | float | bool
 
 
 def occurrences(values):
-    def leaves(value_id, item, path, field):
+    def leaves(value_id, item, path, node, field):
         if isinstance(item, dict):
-            for name, child in item.items():
-                yield from leaves(value_id, child, (*path, name), (*field, name))
+            children = {child["name"]: child for child in (node.get("children") or [])} if node else {}
+            for name, child_value in item.items():
+                child = children.get(name)
+                child_field = (*field, child["id"]) if field is not None and child else None
+                yield from leaves(value_id, child_value, (*path, name), child, child_field)
         elif isinstance(item, list):
-            for index, child in enumerate(item):
-                yield from leaves(value_id, child, (*path, index), field)
+            for index, child_value in enumerate(item):
+                yield from leaves(value_id, child_value, (*path, index), node, field)
         elif item is not None and item != "":
             yield Scalar(value_id, path, field, item)
 
     for value in values:
         if value["processing"] == "saved":
-            yield from leaves(value["id"], value["modelValue"], tuple(value["path"]), (value["node"]["name"],))
+            node = value["node"]
+            yield from leaves(value["id"], value["modelValue"], tuple(value["path"]), node, (node["id"],))
 
 
 def token_reading(scalar, signal):
