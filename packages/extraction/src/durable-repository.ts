@@ -219,18 +219,24 @@ async function latestAssessment(client: PoolClient, extractionId: string, snapsh
 /** A page reads one immutable assessment. Keep model scores and capture identities inside the worker boundary. */
 async function assessPage<T extends DurableValue>(client: PoolClient,snapshotId: string,version: number,values:T[]): Promise<T[]> {
   if (!version || !values.length) return values
-  const {rows} = await client.query<{valueId:string; judgments:unknown}>(`SELECT j."valueId",jsonb_agg(
-    jsonb_build_object('technique',judgment->'technique','path',judgment->'path','status',judgment->'status','label',judgment->'label')
+  const {rows} = await client.query<{valueId:string; judgments:unknown; support:unknown; model:unknown}>(`SELECT j."valueId",
+    jsonb_agg(jsonb_build_object('technique',judgment->'technique','path',judgment->'path','status',judgment->'status','label',judgment->'label')
       || CASE WHEN jsonb_typeof(judgment->'reason')='string' THEN jsonb_build_object('reason',judgment->'reason') ELSE '{}'::jsonb END
-      ORDER BY j.ordinal) AS judgments FROM extraction_runtime."reviewJudgment" j
+      ORDER BY j.ordinal) FILTER (WHERE judgment->>'technique' <> 'support') AS judgments,
+    jsonb_agg(judgment - ARRAY['technique','model'] ORDER BY j.ordinal)
+      FILTER (WHERE judgment->>'technique' = 'support') AS support,
+    (jsonb_agg(judgment->'model' ORDER BY j.ordinal) FILTER (WHERE judgment->>'technique' = 'support'))->0 AS model
+    FROM extraction_runtime."reviewJudgment" j
     JOIN extraction_runtime."reviewAssessment" a ON a.id=j."assessmentId"
     WHERE a."snapshotId"=$1 AND a.version=$2 AND j."valueId"=ANY($3::text[]) GROUP BY j."valueId"`,
     [snapshotId,version,values.map(v=>v.id)])
-  const byValue=new Map(rows.map(row=>[row.valueId,row.judgments]))
+  const byValue=new Map(rows.map(row=>[row.valueId,row]))
   return values.map(value=>{
-    const judgments=byValue.get(value.id)
-    if (!judgments) return value
-    const check=valueCheckSchema.parse({protocol:2,judgments,...(value.check?.protocol===1?{support:value.check}:{})})
+    const assessed=byValue.get(value.id)
+    if (!assessed) return value
+    const support=value.check?.protocol===1?value.check
+      : assessed.support?{protocol:1,model:assessed.model,judgments:assessed.support}:undefined
+    const check=valueCheckSchema.parse({protocol:2,judgments:assessed.judgments,...(support?{support}:{})})
     return {...value,check}
   })
 }

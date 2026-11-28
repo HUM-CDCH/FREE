@@ -35,9 +35,11 @@ FREE's normative product and safety contract is:
    Catalog extractions use the same two signals for Studio’s *Check first*
    order. One identifies a model reading with uncertain output tokens. The other
    identifies an unusual value among the same Field’s readings in this Extraction.
-   Studio also identifies a scalar both techniques could not assess. Each reason
-   belongs to its result snapshot and scalar path. An arriving assessment
-   preserves the researcher's open edit.
+   Studio also identifies a scalar both techniques could not assess. Deployments
+   can also enable a local model that compares a saved Catalog value with its
+   linked Evidence and can abstain if the Evidence or model input is unavailable.
+   Each reason belongs to its result snapshot and scalar path. An arriving
+   assessment preserves the researcher's open edit.
    Approve, reject and typed edit decisions are revisioned corrections
    of stable saved values, saved in numbered Project decision versions; a value
    the extraction found nothing for can only be filled in, by an edit. An
