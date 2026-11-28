@@ -144,6 +144,7 @@ ambiguous provenance yield a token abstention.
 
 ### Catalog support check
 
+Apply the `review_support_check` database migration before enabling the check.
 Set `KEI_REVIEW_SUPPORT=1` with `KEI_REVIEW_SIGNALS=1` on the worker to
 score the original values of newly assessed Catalog snapshots against their
 linked Evidence. The worker reads the pinned parse generation and gives the
@@ -151,7 +152,8 @@ local multilingual entailment model the cited text, its recorded context and
 the Field's saved scalar. The check uses the highest entailment probability
 across the linked passages, with a provisional threshold of 0.5. It abstains
 when Evidence is missing, when any input exceeds 512 tokens or when the
-check is unavailable.
+check is unavailable. The benchmark used a different claim template, so its
+threshold measurements apply to that template.
 
 The assessment stores these judgments separately from the immutable result.
 Studio receives them as a protocol 1 `check.support` alongside token and

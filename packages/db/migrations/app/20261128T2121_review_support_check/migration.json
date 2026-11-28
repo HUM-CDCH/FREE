@@ -4,6 +4,6 @@
   "providedInvariants": [
     "extraction-runtime.review-support-check"
   ],
-  "createdAt": "2026-11-28T20:40:54.945Z",
-  "migrationHash": "sha256:a2fe5b5ca4d7a97fe083597e362f2d11e33e74b2845e5a4792caa880f5867ca9"
+  "createdAt": "2026-11-28T21:21:00.000Z",
+  "migrationHash": "sha256:8a323dbac48611e14c1367c91e87a1a3b593b3d3798dafa74f8cd95f5374413c"
 }

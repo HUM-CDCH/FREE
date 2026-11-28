@@ -91,7 +91,33 @@ def test_limit_missing_location_and_inference_abstentions():
     assert support.assess_support([filename], source(), score=unexpected) == {}
 
 
-def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_source_pin(monkeypatch, tmp_path):
+def test_scorer_probes_token_limit_and_pads_only_fitting_pairs(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    class Tokenizer:
+        def __call__(self, premises, claims, **options):
+            assert premises == ["yes", "over", "no"]
+            assert claims == ["claim"] * 3
+            assert options == {"truncation": True, "max_length": 513, "return_attention_mask": False}
+            return {"input_ids": [[1] * 512, [2] * 513, [3]]}
+
+        def pad(self, tokens, *, padding, return_tensors):
+            assert [len(each["input_ids"]) for each in tokens] == [512, 1]
+            assert padding and return_tensors == "pt"
+            return {"input_ids": torch.zeros((2, 512))}
+
+    def model(*, input_ids):
+        assert input_ids.shape == (2, 512)
+        return SimpleNamespace(logits=torch.tensor([[0.0, 2.0, 0.0], [2.0, 0.0, 0.0]]))
+
+    monkeypatch.setattr(support, "_load", lambda: (Tokenizer(), model, 1))
+    yes, over, no = support._scores([("yes", "claim"), ("over", "claim"), ("no", "claim")])
+    assert yes > support.THRESHOLD and over is None and no < support.THRESHOLD
+
+
+def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_source_pin(monkeypatch, tmp_path, caplog):
     from kei_exp import runs
 
     linked = value("year", 1880, {"segment": "p1_s0", "path": []})
@@ -120,6 +146,17 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     assert [row["technique"] for row in pool.rows] == ["token", "support"]
     assert pool.rows[1]["label"] == 1
 
+    def broken_inference(_):
+        raise RuntimeError("private document text")
+
+    monkeypatch.setattr(support, "assess_support", lambda values, evidence: real_assess(
+        values, evidence, score=broken_inference))
+    review.process_assessment(pool, "extraction", 3, "lease")
+    assert pool.rows[0] == {"technique": "token"}
+    assert pool.rows[1]["status"] == "unavailable"
+    assert "Support check unavailable (RuntimeError)" in caplog.text
+    assert "private document text" not in caplog.text
+
     job["source"]["generation"] = "different"
     review.process_assessment(pool, "extraction", 3, "lease")
     assert pool.rows[1]["status"] == "unavailable"
@@ -141,6 +178,12 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     assert pool.rows == [{"technique": "token"}]
 
     job["strategy"] = "CATALOG"
+    saved_source = job.pop("source")
+    review.process_assessment(pool, "extraction", 3, "lease")
+    assert pool.rows == [{"technique": "token"}]
+    assert "Support check migration has not been applied" in caplog.text
+
+    job["source"] = saved_source
     monkeypatch.delenv("KEI_REVIEW_SUPPORT")
     review.process_assessment(pool, "extraction", 3, "lease")
     assert pool.rows == [{"technique": "token"}]

@@ -17,22 +17,29 @@ logger = logging.getLogger(__name__)
 
 def _support_judgments(job):
     from kei_exp import runs
-    from kei_exp.kie.passages import EvidenceUnavailable, load
+    from kei_exp.kie.passages import load
     from kei_exp.review_signals.support import assess_support
 
-    source = job.get("source") or {}
-    evidence = None
-    # The last lease can still record abstentions after repeated native model failures.
-    directory = runs.directory_of(source["runId"]) if source.get("runId") and not job.get("lastAttempt") else None
-    if directory is not None:
-        try:
-            loaded = load(directory)
-            if loaded.generation == source.get("generation"):
-                evidence = loaded
-        except EvidenceUnavailable:
-            pass
+    if "source" not in job:
+        logger.warning("Support check migration has not been applied")
+        return []
+    source = job["source"] or {}
     values = [value for value in job["values"] if (value.get("check") or {}).get("protocol") != 1]
-    checks = assess_support(values, evidence)
+    checks = None
+    # The last lease can still record abstentions after repeated native model failures.
+    if not job.get("lastAttempt"):
+        try:
+            directory = runs.directory_of(source["runId"]) if source.get("runId") else None
+            evidence = load(directory) if directory is not None else None
+            if evidence is not None and evidence.generation == source.get("generation"):
+                checks = assess_support(values, evidence)
+            else:
+                logger.warning("Support check source generation unavailable")
+        except Exception as error:
+            # An optional check may fail without losing the token and embedding judgments.
+            logger.warning("Support check unavailable (%s)", type(error).__name__)
+    if checks is None:
+        checks = assess_support(values, None)
     return [{**judgment, "valueId": value_id, "technique": "support", "model": check["model"]}
             for value_id, check in checks.items() for judgment in check["judgments"]]
 

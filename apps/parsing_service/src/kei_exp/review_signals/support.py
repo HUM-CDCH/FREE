@@ -1,6 +1,7 @@
 """Treat linked Evidence as a premise and the saved scalar as a claim for review."""
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from functools import lru_cache
 from hashlib import sha256
@@ -10,6 +11,8 @@ from math import isfinite
 from kei_exp.canonical import canonical_json
 from kei_exp.kie.passages import Evidence
 from kei_exp.review_signals.assessment import occurrences
+
+logger = logging.getLogger(__name__)
 
 MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
 REVISION = "b5113eb38ab63efdd7f280f8c144ea8b13f978ce"
@@ -135,8 +138,10 @@ def assess_support(values, evidence: Evidence | None, *, score=_scores):
         linked = links[scalar.value_id, scalar.path]
         if not linked:
             continue
-        premises = list(dict.fromkeys(_premise(link, passages) for link in linked))
         judgment["status"] = "unavailable"
+        if not passages:
+            continue
+        premises = list(dict.fromkeys(_premise(link, passages) for link in linked))
         if None in premises:
             continue
         claim = _claim(scalar.path[len(value["path"]) - 1:], scalar.value)
@@ -149,7 +154,8 @@ def assess_support(values, evidence: Evidence | None, *, score=_scores):
         return checks
     try:
         scores = dict(zip(pairs, score(list(pairs)), strict=True))
-    except ModelUnavailable:
+    except ModelUnavailable as error:
+        logger.warning("Support check model unavailable (%s)", type(error.__cause__ or error).__name__)
         return checks
     for judgment, inputs in pending:
         probabilities = [scores[pair] for pair in inputs]

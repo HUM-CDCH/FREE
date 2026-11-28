@@ -2,7 +2,7 @@
   {
     "id": "extraction-runtime.review-support-check",
     "invariantId": "extraction-runtime.review-support-check",
-    "label": "Publish optional Support Checks alongside Review Assessments",
+    "label": "Publish optional support judgments alongside review assessments",
     "operationClass": "data",
     "target": {
       "id": "postgres",
@@ -21,8 +21,8 @@
     ],
     "postcheck": [
       {
-        "description": "Review assessment accepts support judgments",
-        "sql": "SELECT strpos(pg_get_functiondef('extraction_runtime.finish_review_assessment(uuid,integer,uuid,jsonb)'::regprocedure),'support_eligible')>0 AS ok"
+        "description": "Review assessment exposes the pinned source and accepts support judgments",
+        "sql": "SELECT\n          strpos(pg_get_functiondef('extraction_runtime.read_review_assessment(uuid,integer,uuid)'::regprocedure), 'sourcePin')>0\n          AND strpos(pg_get_functiondef('extraction_runtime.finish_review_assessment(uuid,integer,uuid,jsonb)'::regprocedure), 'support_eligible')>0 AS ok"
       }
     ]
   }
