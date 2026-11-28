@@ -87,6 +87,7 @@ services:
     environment:
       <<: [*parsing-environment, *tracing-environment]
       KEI_REVIEW_SIGNALS: "${KEI_REVIEW_SIGNALS:-0}"
+      KEI_REVIEW_SUPPORT: "${KEI_REVIEW_SUPPORT:-0}"
       KEI_REVIEW_TOP_LOGPROBS: "${KEI_REVIEW_TOP_LOGPROBS:-0}"
     command: ["kei-worker", "worker"]
     # Restarting only the API leaves the worker's admitted conversions alive.

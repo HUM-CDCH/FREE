@@ -90,7 +90,7 @@ test('a producer link keeps the value boxes the Parsing Service writes and proje
   assert.equal(producerSchema.safeParse({ ...fixture.article, value_boxes_pt: [[1, 1, 1, 2]] }).success, false)
 })
 
-test('a saved value keeps the support check the Parsing Service writes, and stays valid without one', () => {
+test('a saved value accepts a protocol 1 support check and stays valid without one', () => {
   const fixture = JSON.parse(readFileSync(new URL('../../../apps/parsing_service/tests/fixtures/contracts/value-check.json', import.meta.url), 'utf8'))
   const saved = (node: { id: string; name: string }, modelValue: unknown) => ({ id: `${node.id}-value`, recordId: 'record', fieldId: node.id,
     path: ['records', 0, node.name], selectionId: '11111111-1111-4111-8111-111111111111',

@@ -15,6 +15,28 @@ from kei_exp.workflows.durable_extract import coordinator
 logger = logging.getLogger(__name__)
 
 
+def _support_judgments(job):
+    from kei_exp import runs
+    from kei_exp.kie.passages import EvidenceUnavailable, load
+    from kei_exp.review_signals.support import assess_support
+
+    source = job.get("source") or {}
+    evidence = None
+    # The last lease can still record abstentions after repeated native model failures.
+    directory = runs.directory_of(source["runId"]) if source.get("runId") and not job.get("lastAttempt") else None
+    if directory is not None:
+        try:
+            loaded = load(directory)
+            if loaded.generation == source.get("generation"):
+                evidence = loaded
+        except EvidenceUnavailable:
+            pass
+    values = [value for value in job["values"] if (value.get("check") or {}).get("protocol") != 1]
+    checks = assess_support(values, evidence)
+    return [{**judgment, "valueId": value_id, "technique": "support", "model": check["model"]}
+            for value_id, check in checks.items() for judgment in check["judgments"]]
+
+
 def process_assessment(pool, extraction, snapshot, lease):
     from kei_exp.review_signals.assessment import assess
 
@@ -38,6 +60,8 @@ def process_assessment(pool, extraction, snapshot, lease):
     heartbeat.start()
     try:
         judgments = assess(job)
+        if job["strategy"] == "CATALOG" and os.environ.get("KEI_REVIEW_SUPPORT") == "1":
+            judgments.extend(_support_judgments(job))
         if not lost.is_set():
             pool.call("finish_review_assessment", extraction, snapshot, lease, judgments)
     except Exception as error:

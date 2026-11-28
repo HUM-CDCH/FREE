@@ -94,6 +94,7 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   assert.equal(await take(randomUUID()),null)
   const read=(lease:string)=>call('read_review_assessment',[id,2,lease])
   assert.equal((await read(lease)).strategy,strategy)
+  assert.deepEqual((await read(lease)).source,{runId:source.runId,generation:source.generation})
   assert.equal((await read(lease)).values.length,2)
   assert.deepEqual((await read(lease)).tokenSignals,staged)
   assert.equal(await call('renew_review_assessment',[id,2,lease]),true)
@@ -114,8 +115,18 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   await assert.rejects(done(replacement,judgments.slice(1)),/incomplete/)
   await assert.rejects(done(replacement,[...judgments,judgments[0]]),/incomplete/)
   await assert.rejects(done(replacement,[...judgments.slice(0,-1),{...judgments.at(-1),path:['records',0,'counts','1']}]),/invalid scalar/)
-  assert.equal(await done(replacement,judgments),true)
-  assert.equal(await done(replacement,judgments),true)
+  const supportModel={model:'example/checker',revision:'revision'}
+  const support=scalars.map(scalar=>({...scalar,technique:'support',status:'ok',label:0,input:'b'.repeat(64),model:supportModel}))
+  if (catalog) {
+    await assert.rejects(done(replacement,[...judgments,...support.slice(1)]),/incomplete review assessment/)
+    await assert.rejects(done(replacement,[...judgments,...support,{...support[0],input:'bad'}]),/invalid review judgment/)
+  } else {
+    await assert.rejects(done(replacement,[...judgments,...support]),/incomplete review assessment/)
+  }
+  const allJudgments=catalog?[...judgments,...support]:judgments
+  assert.equal(await done(replacement,allJudgments),true)
+  assert.equal(await done(replacement,allJudgments),true)
+  assert.equal(await done(replacement,judgments),!catalog)
   assert.equal(await done(replacement,[]),false)
   assert.equal((await repository.read(id)).assessmentVersion,1)
   const old=await repository.page(id,pending.next!)
@@ -125,6 +136,9 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   const check=named.values[0]?.check
   assert.equal(check?.protocol,2)
   assert.equal(check?.judgments.length,4)
+  assert.deepEqual(check?.support,catalog?{protocol:1,model:supportModel,judgments:support.slice(1).map(
+    ({valueId: _id,model: _model,technique: _technique,...judgment})=>judgment)}:undefined)
+  assert.ok(check?.judgments.every(j=>j.technique==='token'||j.technique==='embedding'))
   assert.ok(check?.judgments.every(j=>!('inputDigest' in j)&&!('score' in j)))
   assert.deepEqual(named.values[0]?.modelValue,[0,2])
   const stored=(await db.query('SELECT values FROM extraction_runtime.snapshot WHERE id=$1',[finalId])).rows[0].values
@@ -133,7 +147,7 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   await assert.rejects(createDurableRepository(randomUUID(),pool).page(id,{valueId:'counts',assessmentVersion:1}),DurableNotFound)
   await db.query('UPDATE extraction_runtime.head SET deleted=true,"leaseUntil"=NULL WHERE id=$1',[id])
   assert.equal(await read(replacement),null)
-  assert.equal(await done(replacement,judgments),false)
+  assert.equal(await done(replacement,allJudgments),false)
   await assert.rejects(repository.page(id),DurableNotFound)
   const graph=await call('read_deleted_graph',[id,head.fence])
   assert.deepEqual(graph.reviewWorkflows.sort(),[lease,replacement].map(l=>`kei-review:${l}`).sort())
