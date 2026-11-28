@@ -248,10 +248,19 @@ it stays openable and exportable when paused, failed or stopped. A Batch
 Extraction's review grid shows side by side the latest values of each member
 that has saved some and has completed once or is paused, stopped or failed;
 each decision there is a correction of one value, and each member's
-review is finalized on its own (ADR 0030). An export follows each field that has a Value
-Disagreement with a review column and an alternatives column; XLSX also lists
-each alternative and where it was read on a Disagreements sheet. Typed columns
-stay typed.
+review is finalized on its own (ADR 0030). A spreadsheet export follows each field
+that has a Value Disagreement with a review column and an alternatives column;
+XLSX also lists each alternative and where it was read on a Disagreements
+sheet, and JSON lists each disagreement beside `records` and `document` in a
+`disagreements` array with its review status, typed alternatives and where each
+was read. The array is omitted when there are no Value Disagreements. Each entry's
+`record` is a zero-based index into `records` or `null` for `document`. In that
+object, `field` is the exported property name and `path` gives the sequence of
+JSON property names relative to that field. For example, `["a.b"]` addresses the
+literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
+addresses the entire field value. `part` is a dotted display label. An internal
+path that cannot be resolved against the producing schema fails the JSON export.
+Typed columns and JSON fields stay typed.
 
 ## Pipeline reference
 
