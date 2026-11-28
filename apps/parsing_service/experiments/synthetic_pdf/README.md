@@ -103,7 +103,9 @@ probe, including probes for refused contexts. A provider registered with
 `"logprobs": true` asks for the chosen tokens' log-probabilities; each reply's
 `*.logprobs.json` keeps their bytes, the reply's SHA-256 and how many leading
 tokens spell its text (a trailing stop token is extra), and replay checks the
-reply digest. A production run directory holds `input.pdf`, so each parse does too:
+reply digest. Such a provider also asks for each token's 5 most likely
+alternatives, kept as `top` (`"top_logprobs": n`, 1–20, sets another count); a run
+registered before this replays with its own request bodies. A production run directory holds `input.pdf`, so each parse does too:
 value marks are placed from it. Replay checks logical requests, HTTP bodies, saved token
 probes, generation and output equality, except top-level wall-clock fields. It
 performs no generation or tokenizer HTTP calls. Replay time is not model speed.

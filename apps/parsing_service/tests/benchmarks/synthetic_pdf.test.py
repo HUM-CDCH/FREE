@@ -526,3 +526,32 @@ def test_misreadings_change_one_character_of_the_annotated_occurrence_and_reseal
     assert manifest["pages"]["1"]["sha256"] == hashlib.sha256(raw).hexdigest()
     assert manifest["digest"] == result_digest({1: hashlib.sha256(raw).hexdigest()})
 
+
+def test_top_logprobs_are_requested_only_when_registered_and_sealed_in_the_body(tmp_path):
+    chat = OpenAIChat(url="http://localhost/v1/chat/completions", model="model")
+    tokens = [{"token": "{}", "logprob": -0.5, "bytes": list(b"{}"),
+               "top_logprobs": [{"token": "{}", "logprob": -0.5, "bytes": list(b"{}")},
+                                {"token": "[", "logprob": -1.2, "bytes": list(b"[")}]}]
+    choice = {"message": {"content": "{}"}, "finish_reason": "stop", "logprobs": {"content": tokens}}
+    response = SimpleNamespace(raise_for_status=lambda: None, status_code=200,
+                               json=lambda: {"choices": [choice], "usage": {"prompt_tokens": 5, "completion_tokens": 1}})
+    request = {"system": "S", "user": "U", "schema": None}
+    with patch("requests.post", return_value=response) as post, capture_calls(
+            {"fields": chat}, {"fields": Capture(chat, tmp_path, "fields")}, tmp_path, logprobs=True, top_logprobs=2):
+        chat.complete(**request)
+    assert post.call_args.kwargs["json"]["top_logprobs"] == 2
+    assert read(tmp_path / "fields-0001.logprobs.json")["tokens"][0]["top"][1] == {"bytes": list(b"["), "logprob": -1.2}
+    with (pytest.raises(ValueError, match="request body changed"),
+          capture_calls({"fields": chat}, {"fields": Captured(tmp_path, "fields", "model", 8192)}, tmp_path,
+                        offline=True, logprobs=True)):
+        chat.complete(**request)
+
+
+def test_a_logprobs_provider_registers_five_alternatives_unless_it_names_another_count(monkeypatch):
+    from experiments.synthetic_pdf.run import provider_settings
+
+    monkeypatch.setenv("BASE", "http://localhost/")
+    plain = {"id": "p", "base_url_env": "BASE", "model": "m"}
+    assert "top_logprobs" not in provider_settings(plain)
+    assert provider_settings({**plain, "logprobs": True})["top_logprobs"] == 5
+    assert provider_settings({**plain, "logprobs": True, "top_logprobs": 2})["top_logprobs"] == 2

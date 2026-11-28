@@ -64,6 +64,10 @@ def validate_config(config: dict):
             raise ValueError(f"duplicate IDs in {section}")
     if any(type(provider.get("logprobs", False)) is not bool for provider in config["providers"]):
         raise ValueError("provider logprobs must be a boolean")
+    for provider in config["providers"]:
+        top = provider.get("top_logprobs")
+        if top is not None and (type(top) is not int or not 1 <= top <= 20 or provider.get("logprobs") is not True):
+            raise ValueError("provider top_logprobs must be an integer in 1..20, with logprobs")
     if type(config.get("repeats", 1)) is not int or config.get("repeats", 1) < 1:
         raise ValueError("repeats must be a positive integer")
     if type(config["seed"]) is not int:
@@ -219,7 +223,7 @@ def spelling(tokens, text: bytes) -> int | None:
 
 
 @contextmanager
-def capture_calls(chats: dict, captures: dict, directory: Path, *, offline=False, logprobs=False):
+def capture_calls(chats: dict, captures: dict, directory: Path, *, offline=False, logprobs=False, top_logprobs=None):
     # Production only permits whitespace recovery on exact OpenAIChat instances. Observe the method for this
     # sequential run without changing those instances; dataclasses.replace preserves each role's headers object.
     roles = {id(chat.headers): role for role, chat in chats.items()}
@@ -229,14 +233,19 @@ def capture_calls(chats: dict, captures: dict, directory: Path, *, offline=False
     current = {}
 
     def request_body(client, **request):
-        return {**original_body(client, **request), "logprobs": True}
+        # Only a provider registered with top_logprobs asks for them: older captures replay with their own bodies.
+        return {**original_body(client, **request), "logprobs": True,
+                **({"top_logprobs": top_logprobs} if top_logprobs else {})}
 
     def reply(response, started, attempts):
         # Both the constrained call and its unconstrained retry end here; only the successful response is read.
         result = original_reply(response, started, attempts)
         content = (response.json()["choices"][0].get("logprobs") or {}).get("content")
-        tokens = None if content is None else [{"bytes": token.get("bytes"), "logprob": token.get("logprob")}
-                                                for token in content]
+        tokens = None if content is None else [
+            {"bytes": token.get("bytes"), "logprob": token.get("logprob"),
+             **({"top": [{"bytes": other.get("bytes"), "logprob": other.get("logprob")}
+                         for other in token.get("top_logprobs") or []]} if top_logprobs else {})}
+            for token in content]
         write_new(current["prefix"].with_suffix(".logprobs.json"),
                   {"content_sha256": digest(result.text.encode()), "tokens": tokens,
                    "text_tokens": spelling(tokens, result.text.encode())})
@@ -295,6 +304,8 @@ def provider_settings(config: dict) -> dict:
     # Credentials stay in memory. Only the names of credential environment variables enter the configuration.
     provider = {**config, "base_url": os.environ[config["base_url_env"]].rstrip("/")}
     provider["model"] = os.environ[config["model_env"]] if "model_env" in config else config["model"]
+    if provider.get("logprobs"):  # registered with the run, so its replay asks the same; older receipts lack it
+        provider.setdefault("top_logprobs", 5)
     return provider
 
 
@@ -349,7 +360,8 @@ def run(root: Path, output: Path):
                 chats[role] = client
                 counters[role] = Probes(directory / "tokens" / role, counter)
                 write_new(directory / f"{role}-counter.json", {"identity": counter.identity(), "context": counter.context_tokens})
-            with capture_calls(chats, captures, directory / "calls", logprobs=provider.get("logprobs", False)):
+            with capture_calls(chats, captures, directory / "calls", logprobs=provider.get("logprobs", False),
+                               top_logprobs=provider.get("top_logprobs")):
                 artifact = extract(source / "parse", ExtractRequest.model_validate(request), Router(**chats),
                                    counter=counters, generation=evidence.generation)
             write_new(directory / "artifact.json", artifact)
@@ -408,7 +420,8 @@ def replay(root: Path, output: Path, report: Path):
                                     timeout=provider.get("timeout", 300), max_tokens=provider.get("max_tokens", 4096))
             counters[role] = Probes(directory / "tokens" / role, identity=saved["identity"], context=saved["context"])
         logprobs = provider.get("logprobs", False)
-        with capture_calls(chats, captures, directory / "calls", offline=True, logprobs=logprobs):
+        with capture_calls(chats, captures, directory / "calls", offline=True, logprobs=logprobs,
+                           top_logprobs=provider.get("top_logprobs")):
             actual = extract(root / "documents" / cell["document"] / "parse", ExtractRequest.model_validate(receipt["request"]),
                              Router(**chats), counter=counters, generation=receipt["generation"])
         if json.loads(json.dumps(stable(actual))) != stable(read(directory / "artifact.json")):

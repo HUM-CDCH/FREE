@@ -378,7 +378,8 @@ def replay(dataset: Path, cell: Path, tracer: Tracer, scope) -> dict:
                                 timeout=provider.get("timeout", 300), max_tokens=provider.get("max_tokens", 4096))
         counters[role] = Probes(cell / "tokens" / role, identity=saved["identity"], context=saved["context"])
     document = receipt["cell"]["document"]
-    with capture_calls(chats, captures, cell / "calls", offline=True, logprobs=provider.get("logprobs", False)), scope:
+    with capture_calls(chats, captures, cell / "calls", offline=True, logprobs=provider.get("logprobs", False),
+                       top_logprobs=provider.get("top_logprobs")), scope:
         artifact = extract(dataset / "documents" / document / "parse", ExtractRequest.model_validate(receipt["request"]),
                            Router(**chats), counter=counters, generation=receipt["generation"])
     if any(capture.index != len(capture.calls) for capture in captures.values()):
