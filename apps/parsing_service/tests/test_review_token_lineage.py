@@ -30,10 +30,17 @@ def response(data):
     class Response:
         status_code = 200
         headers = {"content-type": "application/json"}
-        raise_for_status = lambda self: None
-        json = lambda self: data
-        __enter__ = lambda self: self
-        __exit__ = lambda self, *_: None
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
     return Response()
 
 
