@@ -1,3 +1,6 @@
+import numpy as np
+import pytest
+
 from kei_exp.review_signals import assessment, embedding
 from kei_exp.workflows import review
 
@@ -109,3 +112,38 @@ def test_cohorts_follow_schema_identity_across_field_renames_and_reused_names():
     assert rows[0].reason == "retry_budget_exhausted"
     assert rows[1].reason == "unknown_field"
     assert rows[12].reason == "population"
+
+
+def test_article_list_and_catalog_records_use_the_same_two_signals(monkeypatch):
+    topic = {"id": "topic", "name": "topic", "type": "string"}
+    readings = ["ordinary"] * 9 + ["unusual"]
+    catalog = [{"id": str(i), "path": ["records", i, "topic"], "node": topic, "processing": "saved", "modelValue": word}
+               for i, word in enumerate(readings)]
+    article = [{"id": "entries", "path": ["records", 0, "entries"], "node": {"id": "entries", "name": "entries", "type": "array", "children": [topic]},
+                "processing": "saved", "modelValue": [{"topic": word} for word in readings]}]
+
+    def encode(texts):
+        assert set(texts) == {"query: ordinary", "query: unusual"}
+        return {"query: ordinary": np.array([1., 0.]), "query: unusual": np.array([0., 1.])}
+
+    monkeypatch.setattr(embedding, "_encode", encode)
+
+    def result(strategy, values):
+        captures = [{"valueId": scalar.value_id, "path": list(scalar.path), "modelValue": scalar.value,
+                     "score": assessment.TOKEN_THRESHOLD if i == 0 else 0.0, "inputDigest": "a" * 64}
+                    for i, scalar in enumerate(assessment.occurrences(values))]
+        return assessment.assess({"strategy": strategy, "final": True, "values": values, "tokenSignals": captures})
+
+    by_record, by_member = result("CATALOG", catalog), result("ARTICLE", article)
+    assert by_member[-1]["path"] == ["records", 0, "entries", 9, "topic"]
+    assert by_record[-1]["path"] == ["records", 9, "topic"]
+    for key in ("technique", "version", "score", "status", "label"):
+        assert [row[key] for row in by_member] == [row[key] for row in by_record]
+    flags = [(i, row["technique"]) for i, row in enumerate(by_member) if row["label"] == 0]
+    assert flags == [(0, "token"), (19, "embedding")]
+
+
+@pytest.mark.parametrize("strategy", ["ARTICLE", "CATALOG"])
+def test_incremental_snapshots_are_ineligible_for_review_assessment(strategy):
+    with pytest.raises(ValueError, match="completed"):
+        assessment.assess({"strategy": strategy, "final": False})

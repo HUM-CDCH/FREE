@@ -40,7 +40,9 @@ def plan_records(router, stage, scopes, *, partial=False):
         router.runtime.plan_records(stage,scopes,partial=partial)
 
 
-def merge_contribution(node, earlier, later, conflicts, held=None, path=()):
+def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, fresh_subtrees=None, names=()):
+    """Merge one adopted Article value. On request, record (reading path, published path) for each
+    complete subtree actually taken from the new reading. Conflict paths use schema IDs; reading paths use names."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
         if later is not None and later not in held[path]:
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
@@ -48,11 +50,16 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=()):
     if later is None or later == earlier:
         return earlier
     if earlier is None:
+        if fresh_subtrees is not None:
+            fresh_subtrees.append((names, names))
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
-                    conflicts, held, (*path,child["id"])) for child in node.get("children", [])}
+                    conflicts, held, (*path, child["id"]), fresh_subtrees=fresh_subtrees, names=(*names, child["name"]))
+                for child in node.get("children", [])}
     if node["type"] == "array":
+        if fresh_subtrees is not None:
+            fresh_subtrees.extend(((*names, i), (*names, len(earlier) + i)) for i in range(len(later)))
         return [*earlier, *later]
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
     return earlier
@@ -66,7 +73,7 @@ def _at(node, value, path):
     return value
 
 
-def adopted(node, earlier, carried, later, fresh):
+def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
     """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
     it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
     value."""
@@ -80,7 +87,7 @@ def adopted(node, earlier, carried, later, fresh):
         else:
             conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
                           for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
-    return merge_contribution(node, earlier, later, conflicts, held), [*carried, *kept], conflicts
+    return merge_contribution(node, earlier, later, conflicts, held, fresh_subtrees=fresh_subtrees), [*carried, *kept], conflicts
 
 
 def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=False, primary=(), field_ids=None, metadata=None,
@@ -97,7 +104,7 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
     completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
-    values, proposals = [], {}
+    values, proposals, adopted_subtrees = [], {}, {}
     for node in raw["schemaNodes"]:
         if field_ids is not None and node["id"] not in field_ids:
             continue
@@ -124,8 +131,11 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
             if confirms_document or field_meaning(old["node"]) == field_meaning(node):
                 conflicts = []
                 if scope == "document":
-                    value, disagreement, conflicts = adopted(node, adapt_value(old["node"], node, old["modelValue"]),
-                                                             old.get("disagreement", []), value, disagreement)
+                    if published_values is not None:
+                        adopted_subtrees[node["id"]] = []
+                    value, disagreement, conflicts = adopted(
+                        node, adapt_value(old["node"], node, old["modelValue"]), old.get("disagreement", []),
+                        value, disagreement, fresh_subtrees=adopted_subtrees.get(node["id"]))
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
                 if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
@@ -161,7 +171,7 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
     snapshot = lease.call("publish_snapshot", identity, selection["id"], values, coverage)
     if published_values is not None:
         # The SQL snapshot includes carried values. Only this local delta was selected for publication.
-        published_values.extend(values)
+        published_values.extend((value, adopted_subtrees.get(value["fieldId"], [((), ())])) for value in values)
     return snapshot
 
 
@@ -215,20 +225,30 @@ def _reviewable_scalars(fields, nodes, proposals, record):
 
 
 def _published_token_rows(signals, published_values):
-    """Attach exact captured occurrences to the Catalog values this compilation actually published.
-    This includes a new reading confirming a provisional document field. Carried fields have no publication
-    delta; filenames have no model capture. Catalog publishes a changed top-level value in full."""
+    """Join fresh extraction occurrences to their typed published paths and value IDs. New values and
+    confirmed provisional document fields use the complete reading. Adopted Article fields only use the
+    subtrees the merger took from the reading, including the new indices for appended items."""
     from kei_exp.kie.extract.token_lineage import scalar_leaves
-    occurrences = {path: (value["id"], scalar)
-                   for value in published_values if value["node"].get("valueSource") != "source-filename"
-                   for path, scalar in scalar_leaves(value["modelValue"], tuple(value["path"]))}
+    occurrences = {}
+    for value, subtrees in published_values:
+        if value["node"].get("valueSource") == "source-filename":
+            continue
+        root = tuple(value["path"])
+        for source, target in subtrees:
+            subtree = value["modelValue"]
+            for step in target:
+                subtree = subtree[step]
+            for suffix, scalar in scalar_leaves(subtree):
+                occurrences[(*root, *source, *suffix)] = (value["id"], [*root, *target, *suffix], scalar)
     rows = []
     for row in signals:
+        if any(type(step) not in (str, int) for step in row["path"]):
+            continue
         occurrence = occurrences.get(tuple(row["path"]))
         if occurrence is not None:
-            value_id, scalar = occurrence
+            value_id, path, scalar = occurrence
             if type(row["modelValue"]) is type(scalar) and row["modelValue"] == scalar:
-                rows.append({**row, "valueId": value_id})
+                rows.append({**row, "valueId": value_id, "path": path})
     return rows
 
 
@@ -236,7 +256,7 @@ def publish_final(lease, result):
     records = result["records"]
     metadata = {key: value for key, value in result.items() if key not in ("records", "reviewTokenSignals")}
     raw_nodes = lease.state["selection"]["schemaTree"]["schemaNodes"]
-    signals = result.get("reviewTokenSignals") if result.get("strategy") == "catalog" else None
+    signals = result.get("reviewTokenSignals")
     published_values = [] if signals else None
     document_sources = ("document", "source-filename")
     if result.get("strategy") == "article" and (

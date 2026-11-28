@@ -314,6 +314,74 @@ test('a completed assessment reaches the live Catalog review and survives reopen
   } finally {await fixture.close()}
 })
 
+for (const strategy of ['ARTICLE', 'CATALOG'] as const) {
+  test(`nested ${strategy} signals lead to their scalar Evidence and a whole-value decision`, async ({ page }) => {
+    const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+    try {
+      const source = decodeParsedDocument(await (await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source`)).json())
+      const anchor = source.evidence_index.anchors[0]!, occurrence = anchor.producer_observations[0]!
+      const { x0, y0, x1, y1 } = occurrence.bbox
+      const valueId = strategy === 'ARTICLE' ? 'details' : 'record-0:details'
+      const path = (index: number) => ['records', 0, 'details', 'readings', index]
+      // Equal readings at three paths have different judgments; the fourth has no Evidence.
+      const saved = { readings: ['Unit 7', 'Unit 7', 'Unit 7', 'Unknown'] }
+      const { id } = await savedExtraction(fixture, [{ id: 'details', name: 'details', type: 'object', children: [
+        { id: 'readings', name: 'readings', type: 'array', itemType: 'string' },
+      ] }], [saved], 'COMPLETED', {
+        ...(strategy === 'CATALOG' ? { records: [[saved]] } : {}),
+        finishedPublication: true,
+        modelEvidence: { [valueId]: [0, 1, 2].map(index => ({
+          anchorId: anchor.anchor_id, occurrenceIds: [occurrence.occurrence_id],
+          producer: { path: path(index), segment: 'p1_s0', page: 1, bbox_pt: [x0, y0, x1, y1], verbatim: true, linked_by: 'lexical', precision: 'segment' },
+        })) },
+      })
+      const lease = randomUUID()
+      expect((await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job', [lease])).rows[0].job)
+        .toEqual({ extractionId: id, snapshotVersion: 1 })
+      const judgments = [1, 0, null, 0].flatMap((label, index) => ['token', 'embedding'].map(technique => ({
+        valueId, path: path(index), technique, version: 'fixture-v1',
+        ...(label === null ? { status: 'unavailable', label, reason: 'unavailable' }
+          : { status: 'ok', label, score: label === 0 ? 0.9 : 0.1, inputDigest: 'a'.repeat(64) }),
+      })))
+      expect((await pool.query('SELECT extraction_runtime.finish_review_assessment($1,1,$2,$3) AS done',
+        [id, lease, JSON.stringify(judgments)])).rows[0].done).toBe(true)
+
+      await page.goto(`${fixture.url}?extractionId=${id}`)
+      await openRailView(page, 'Results')
+      const first = page.getByRole('region', { name: 'Check first' })
+      const rows = first.getByRole('button', { name: /^To check details › readings › #/ })
+      await expect(rows).toHaveCount(3)
+      await expect(rows.nth(0)).toHaveAccessibleName(/#4.*Source not found/)
+      await expect(rows.nth(1)).toHaveAccessibleName(/#3.*No automatic signal available/)
+      await expect(rows.nth(2)).toHaveAccessibleName(/#2.*Uncertain model reading/)
+      const review = page.getByRole('region', { name: 'Review details' })
+      await rows.nth(2).click()
+      await expect(review.getByRole('button', { name: 'details › readings › #2: Unit 7', pressed: true })).toBeVisible()
+      await expect(review.getByText('Uncertain model reading.', { exact: true })).toBeVisible()
+      await expect(review.getByText('Unusual value for this field.', { exact: true })).toBeVisible()
+      await expect(page.locator(`.evidence-mark.selected[data-occurrence-id="${occurrence.occurrence_id}"]`).first()).toBeVisible()
+      await expect(review.getByRole('button', { name: 'Approve value', exact: true })).toBeVisible()
+      await expect(review.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0)
+
+      await page.getByRole('button', { name: 'Review one by one', exact: true }).click()
+      await expect(review.getByText('Uncertain model reading.', { exact: true })).toBeVisible()
+      await expect(review.getByText('Unusual value for this field.', { exact: true })).toBeVisible()
+      await review.getByRole('button', { name: 'details › readings › #3: Unit 7' }).click()
+      await expect(review.getByText('No automatic signal available.', { exact: true })).toBeVisible()
+      await expect(review.getByText('Uncertain model reading.', { exact: true })).toHaveCount(0)
+      const api = `/api/extractions/${id}/durable/values/${encodeURIComponent(valueId)}`
+      const result = async () => (await (await page.request.get(api)).json()).values[0]
+      expect((await result()).correction).toBeNull()
+      await review.getByRole('button', { name: /^Approve value and next/ }).click()
+      await expect.poll(async () => (await result()).correction?.decision.action).toBe('APPROVED')
+      await page.reload()
+      const retained = await result()
+      expect(retained.modelValue).toEqual(saved)
+      expect(retained.approvedCells ?? []).toEqual([])
+    } finally { await fixture.close() }
+  })
+}
+
 test('one-by-one review preserves drafts, source status and priority order across late reads and reload', async ({ page }) => {
   const fixture = await prepareInteractiveDocument(page, { hasKey: false })
   try {
