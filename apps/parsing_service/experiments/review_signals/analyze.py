@@ -246,8 +246,33 @@ def alone(rows: list[dict], technique: str) -> list[dict]:
 
 
 def oracle_order(rows: list[dict], endpoint: str) -> list[int]:
-    """Attainable upper bound order for `endpoint`: positives first, then negatives, in document order."""
-    return [i for i, row in enumerate(rows) if row[endpoint]] + [i for i, row in enumerate(rows) if not row[endpoint]]
+    """A walk for the oracle's area: positives first, their values densest in errors per scalar first, then negatives.
+    Its per-budget counts are replaced by `attainable`, which can choose a different set of values at each budget."""
+    leaves, found = {}, {}
+    for row in rows:
+        leaves[row["value"]] = leaves.get(row["value"], 0) + 1
+        found[row["value"]] = found.get(row["value"], 0) + bool(row[endpoint])
+    positives = sorted((i for i, row in enumerate(rows) if row[endpoint]),
+                       key=lambda i: -found[rows[i]["value"]] / leaves[rows[i]["value"]])
+    return positives + [i for i, row in enumerate(rows) if not row[endpoint]]
+
+
+def attainable(rows: list[dict], endpoint: str) -> dict:
+    """The most `endpoint` errors any whole-action review finds within each budget: a 0/1 knapsack over values, each
+    costing its scalars and worth its errors (approving correct cells alone finds nothing)."""
+    cost, worth = {}, {}
+    for row in rows:
+        cost[row["value"]] = cost.get(row["value"], 0) + 1
+        worth[row["value"]] = worth.get(row["value"], 0) + bool(row[endpoint])
+    result = {}
+    for share in BUDGETS:
+        budget = math.ceil(share * len(rows))
+        best = [0] * (budget + 1)
+        for value, errors in worth.items():
+            for spent in range(budget, cost[value] - 1, -1) if errors else ():
+                best[spent] = max(best[spent], best[spent - cost[value]] + errors)
+        result[f"{endpoint}@{share}"] = best[budget]
+    return result
 
 
 def hint_order(rows: list[dict], hint: str) -> list[int]:
@@ -309,12 +334,17 @@ def _auroc_ap(scored_pairs: list[tuple[float, bool]]) -> tuple[float | None, flo
     if not pos or not neg:
         return None, None
     auroc = sum(1.0 if p > n else 0.5 if p == n else 0.0 for p in pos for n in neg) / (len(pos) * len(neg))
-    ranked = sorted(scored_pairs, key=lambda pair: -pair[0])
-    hits, ap_sum = 0, 0.0
-    for rank, (_, y) in enumerate(ranked, 1):
-        if y:
-            hits += 1
-            ap_sum += hits / rank
+    # Tied scores form one threshold: their positives share the precision at the end of the tie, never row order.
+    groups = {}
+    for score, y in scored_pairs:
+        size, hits = groups.get(score, (0, 0))
+        groups[score] = (size + 1, hits + y)
+    seen = found = 0
+    ap_sum = 0.0
+    for score in sorted(groups, reverse=True):
+        size, hits = groups[score]
+        seen, found = seen + size, found + hits
+        ap_sum += hits * found / seen
     return auroc, ap_sum / len(pos)
 
 
@@ -462,7 +492,7 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
     for technique in TECHNIQUES:
         values = sorted(r[technique] for n in tune for r in rows[n] if r[technique] is not None)
         candidates = sorted({values[min(len(values) - 1, math.ceil(q * (len(values) - 1)))] for q in QUANTILES}
-                            | ({values[-1]} if values else set())) + [math.inf]
+                            | {values[-1]}) + [math.inf] if values else [math.inf]
         arms = {f"{technique}@{n}": c for n, c in enumerate(candidates)}
         documents = {name: harness_document(built[name], rows[name], {
             arm: {"checks": check(rows[name], flags_of(rows[name], {technique: threshold}, [technique]))}
@@ -525,8 +555,8 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
         for arm, actions in orders.items():
             result["arms"][arm] = {**measured(own, actions, "error"), **measured(own, actions, "wrong")}
         result["arms"]["oracle"] = {
-            **measured(own, ordered(own, oracle_order(own, "error")), "error"),
-            **measured(own, ordered(own, oracle_order(own, "wrong")), "wrong"),
+            **measured(own, ordered(own, oracle_order(own, "error")), "error"), **attainable(own, "error"),
+            **measured(own, ordered(own, oracle_order(own, "wrong")), "wrong"), **attainable(own, "wrong"),
         }
         result["arms"]["random"] = random_arm(own, seed=int(hashlib.sha256(name.encode()).hexdigest()[:8], 16))
         for arm, sorder in scalar_orders.items():

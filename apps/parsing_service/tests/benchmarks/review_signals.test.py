@@ -205,3 +205,19 @@ def test_multiset_quantiles_and_scalar_ranking_oracle_and_sentinel(tmp_path):
     out = sentinel(res_dir)
     pair = out["same provider"]["pairs"][0]
     assert pair["scalar_agreement"] == 0.8 and pair["value_agreement"] == 0.0
+
+
+def test_the_oracle_takes_the_cheaper_values_when_they_hold_more_errors():
+    from experiments.review_signals.analyze import attainable
+
+    big = [{"value": "B", "error": n == 0} for n in range(4)]  # one error among four scalars
+    small = [{"value": f"S{n}", "error": True} for n in range(2)] + [{"value": f"C{n}", "error": False} for n in range(4)]
+    assert attainable(big + small, "error")["error@0.2"] == 2  # ⌈0.2·10⌉ = 2 units buy both single-scalar errors
+
+
+def test_tied_scores_share_one_precision_whatever_their_row_order():
+    from experiments.review_signals.analyze import _auroc_ap
+
+    tied = [(0.0, True), (0.0, False), (0.0, False), (0.0, False)]
+    assert _auroc_ap(tied) == (0.5, 0.25) and _auroc_ap(tied[::-1]) == (0.5, 0.25)
+    assert _auroc_ap([(2.0, True), (1.0, False), (1.0, True)]) == (0.75, (1 / 1 + 1 * 2 / 3) / 2)

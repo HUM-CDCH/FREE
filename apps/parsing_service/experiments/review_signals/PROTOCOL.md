@@ -16,7 +16,7 @@ Fonti: [design_draft.md](../../../../design_draft.md) 636-693, 742-743, 821, 823
 
 ## 3. Fornitura di errori
 - Promozione solo su errori veri del modello:
-  - Catalog di taglia reale, 20–40 record (mediana reale 288 scalari, draft:640); con 2 record (`pilot.json`) gli embedding si astengono quasi ovunque.
+  - Catalog di taglia reale, 20–40 record (mediana reale 288 scalari, draft:640); con 2 record per documento gli embedding si astengono quasi ovunque.
   - Casi difficili: record adiacenti simili, valori ripetuti, intestazioni ripetute, righe a cavallo di pagina, valori rari corretti, letture sbagliate ripetute.
   - OCR: (a) sostituzioni di caratteri iniettate nel parse canonico prima dell'estrazione (proxy controllato, riportato a parte); (b) scansioni degradate con l'OCR reale sul server.
 - Diagnostica fuori promozione: mutazioni dopo l'estrazione (scambio di valore e citazione fra record dello stesso Campo, scambio della sola citazione fra valori uguali, controlli intatti abbinati). Bersagli fissati prima dello scoring; nessun logprob per i valori cambiati.

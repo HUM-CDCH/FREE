@@ -32,13 +32,15 @@ python -m experiments.review_signals prepare DATASET RESULTS WORK --nli-revision
 #      -v HF_CACHE:/hf:ro -v WORK:/work -w /work VLLM_IMAGE models.py inputs.json scores.json
 # 4. Report; TUNING lists the document IDs whose families tune thresholds
 python -m experiments.review_signals report DATASET WORK TUNING
-# 5. Optional sentinel parity check (scalar and whole-value agreement)
-python -m experiments.review_signals sentinel RESULTS
+# 5. Optional sentinel parity check (scalar and whole-value agreement), on a run of
+#    sentinel.json: the same documents with and without log-probabilities, twice each
+python -m experiments.review_signals sentinel SENTINEL_RESULTS
 ```
 
 Work is one unit per original scalar inspected. An action on a whole value
 inspects every scalar of it not yet approved as a table cell, and its errors
-count when the action ends. A table cell approved on its own costs one unit.
+count when the action ends. A table cell approved on its own costs one unit, or
+nothing when its value was already inspected whole.
 Recall at a budget is the share of errors found within that share of the whole
 review's work. The report exposes whole-value Studio recall (`summary`, `macro_summary`,
 with the attainable `oracle` ceiling) alongside unit-cost scalar-level ranking

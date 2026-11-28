@@ -254,7 +254,9 @@ def population(dataset: Path, cell: Path) -> dict:
         doubts, replayed, token_seconds, failure = {}, False, None, f"replay_failed: {type(error).__name__}"
     order = {name: n for n, name in enumerate(node["name"] for node in started["request"]["schema"]["schemaNodes"])}
     population_ = sorted(labelled(truth, artifact, evidence, values, scalars(values)), key=lambda s: (
-        not s["document_field"], s["record"], order.get(s["name"], len(order)), json.dumps(s["path"])))
+        not s["document_field"], s["record"], order.get(s["name"], len(order)),
+        # list indices in numeric order; shortcut: nested keys sort by name, not schema order
+        tuple((0, step, "") if isinstance(step, int) else (1, 0, step) for step in s["path"])))
     ids = identities(population_)
     headings = record_headings(values, passages)
     rows = []

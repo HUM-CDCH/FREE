@@ -153,7 +153,7 @@ This truth format is version 2; the PDF drawing operations are unchanged.
 | `distractors` | Beside every object, a localized note naming a different box and year |
 | `rare_values: N` | N objects with rare but correct titles, `B##a` boxes and 1600s years |
 | `split_rows` | The first object's observation table continues on a new page after a localized continuation line |
-| `ocr_substitutions: N` | After parsing, N% of printed primary text values get one OCR-confusable character replaced at their own occurrence; page hashes and digest are resealed and `parse/misreadings.json` lists each change |
+| `ocr_substitutions: N` | After parsing, N% of the primary text annotations that print an OCR-confusable character are chosen, and each gets one replaced where its quote occurs once in one text segment (table cells and page Markdown stay unchanged; a quote that cannot be placed is listed as skipped); page hashes and digest are resealed and `parse/misreadings.json` lists each change |
 
 Window overlap is an extraction setting: Article's production `overlap_passages`
 or the Catalog method's own discovery/window settings. A selected bounded method

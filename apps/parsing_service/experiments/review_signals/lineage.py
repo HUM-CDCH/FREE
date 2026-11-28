@@ -107,7 +107,8 @@ def json_spans(text: str) -> tuple[dict, set] | None:
 
 
 def token_doubts_pair(sidecar: dict, span: tuple[int, int]) -> tuple[float | None, float | None]:
-    """Mean and maximum negative log-probability of emitted tokens over `span`, weighted by byte overlap."""
+    """Mean negative log-probability of the emitted tokens over `span`, weighted by byte overlap, and the largest of
+    any token overlapping it."""
     start, end = span
     position = total = weight = 0.0
     worst = None

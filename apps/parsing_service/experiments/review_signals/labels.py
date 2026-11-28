@@ -127,7 +127,7 @@ def omissions(truth: dict, artifact: dict, evidence, values: list[dict]) -> dict
 
 
 def labelled(truth: dict, artifact: dict, evidence, values: list[dict], population: list[dict]) -> list[dict]:
-    """`population` (snapshot.scalars) with `error`, its `causes`, the content-only `wrong`, `ambiguous`, and
+    """`population` (snapshot.scalars) with `error`, its `causes`, `wrong` (content or record), `ambiguous`, and
     `ownership_disputed`."""
     aligned, original, disputed = _align(truth, overlaid(artifact, values))
     claims = claim_verdicts(truth, aligned, evidence)
@@ -137,7 +137,7 @@ def labelled(truth: dict, artifact: dict, evidence, values: list[dict], populati
     for scalar in population:
         causes, ambiguous, rid = [], False, None
         position = (scalar["path"][0] if article and scalar["name"] == "items" and scalar["path"] else
-                    None if article else scalar["record"])
+                    None if article or scalar["document_field"] else scalar["record"])  # a document value has no record
         if scalar["document_field"] and artifact["strategy"] == "catalog":
             # One document value however many records repeat it; its publication carries no Evidence links.
             if canonical(scalar["scalar"]) != canonical(truth["metadata"].get(scalar["name"])):
