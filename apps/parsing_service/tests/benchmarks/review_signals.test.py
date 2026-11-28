@@ -201,6 +201,8 @@ def test_multiset_quantiles_and_scalar_ranking_oracle_and_sentinel(tmp_path):
             "strategy": "article",
             "records": [{"items": [{"title": title0}, *({"title": f"T{k}"} for k in range(1, 5))]}],
             "evidence": [],
+            "calls": [],
+            "issues": [],
         }))
     out = sentinel(res_dir)
     pair = out["same provider"]["pairs"][0]
