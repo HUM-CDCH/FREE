@@ -165,7 +165,7 @@ test('retirement adapts Article pins, deletes what no current method reads, and 
 
   assert.deepEqual((await migrate(target.url)).applied,
     ['20261116T0040_retire_legacy_contracts', '20261116T0847_unified_catalog', '20261121T1855_unified_defaults_12',
-      '20261123T1500_retained_article_options', '20261128T1807_review_assessment'])
+      '20261123T1500_retained_article_options', '20261128T1807_review_assessment', '20261128T1822_review_attempt_bound'])
 
   const count = async (sql: string, ids: string[]) => (await client.query(sql, [ids])).rows[0].n
   assert.equal(await count('SELECT count(*)::int AS n FROM public.extraction WHERE id = ANY($1)', retired), 0)

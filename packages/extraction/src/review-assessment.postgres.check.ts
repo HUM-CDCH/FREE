@@ -118,3 +118,64 @@ test('assessment publication, lease recovery, pinned page reads and deletion', a
   for(const table of ['reviewJob','reviewLease','reviewAssessment','reviewJudgment','reviewTokenStage'])
     assert.equal((await db.query(`SELECT count(*)::int n FROM extraction_runtime."${table}"`)).rows[0].n,0)
 })
+
+test('the eighth expired inference lease is terminal and concurrent dispatch moves to another Catalog', async t => {
+  const target=await provisionDatabase(process.env.EXTRACTION_TEST_DATABASE_URL!,`free_test_review_crash_${randomUUID().slice(0,8)}`)
+  const pool=new Pool({connectionString:target.url,max:3,lock_timeout:5000})
+  t.after(async()=>{await pool.end(); await target.drop()})
+  await migrate(target.url)
+
+  // Each completed Catalog enqueues its own job through the production snapshot trigger.
+  async function enqueue() {
+    const extraction=randomUUID(), snapshot=randomUUID(), selection=randomUUID()
+    await pool.query(`INSERT INTO extraction_runtime.head
+      (id,"projectId","sourceRevisionId","sourcePin",strategy,"selectionId",intent,"controlVersion","pendingResume",acknowledgement,
+       fence,"leaseEpoch",generation,"snapshotVersion",deleted)
+      VALUES ($1,$2,$3,'{}','CATALOG',$4,'RUN',0,false,'COMPLETED',1,1,1,1,false)`,[extraction,randomUUID(),randomUUID(),selection])
+    await pool.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage)
+      VALUES ($1,$2,1,$3,$4,'[]',$5)`,[snapshot,extraction,selection,'a'.repeat(64),
+      {finalizedAttempt:{attemptId:randomUUID(),generation:1,selectionId:selection,complete:true}}])
+    return {extraction,snapshot}
+  }
+
+  const take=async(lease:string)=>(await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job',[lease])).rows[0].job
+  const broken=await enqueue(), leases:string[]=[], lastAttempt:boolean[]=[]
+  for (let attempt=1;attempt<=8;attempt++) {
+    const lease=randomUUID()
+    leases.push(lease)
+    assert.deepEqual(await take(lease),{extractionId:broken.extraction,snapshotVersion:1})
+    // Identical dispatch receives the same lease without consuming another attempt.
+    assert.deepEqual(await take(lease),{extractionId:broken.extraction,snapshotVersion:1})
+    const read=(await pool.query('SELECT extraction_runtime.read_review_assessment($1,1,$2) AS job',[broken.extraction,lease])).rows[0].job
+    lastAttempt.push(read.lastAttempt)
+    await pool.query('UPDATE extraction_runtime."reviewJob" SET available=now()-interval \'1 hour\' WHERE "snapshotId"=$1',[broken.snapshot])
+  }
+  const healthy=await enqueue()
+  // Hold the dispatch transaction open: the second connection still sees the old eligible rows,
+  // but must skip both locked jobs. The first dispatch already moved on in that same transaction.
+  const dispatcher=await pool.connect()
+  try {
+    await dispatcher.query('BEGIN')
+    const first=await dispatcher.query('SELECT extraction_runtime.claim_review_assessment($1) AS job',[randomUUID()])
+    assert.deepEqual(first.rows[0].job,{extractionId:healthy.extraction,snapshotVersion:1})
+    assert.equal(await take(randomUUID()),null)
+    await dispatcher.query('COMMIT')
+  } catch (error) {
+    await dispatcher.query('ROLLBACK')
+    throw error
+  } finally {
+    dispatcher.release()
+  }
+  assert.equal(await take(randomUUID()),null)
+  assert.deepEqual(lastAttempt,[false,false,false,false,false,false,false,true])
+  const last=leases[7]!
+  assert.equal(await take(last),null)
+  assert.equal((await pool.query('SELECT extraction_runtime.renew_review_assessment($1,1,$2) AS renewed',[broken.extraction,last])).rows[0].renewed,false)
+  const job=(await pool.query('SELECT state,attempts FROM extraction_runtime."reviewJob" WHERE "snapshotId"=$1',[broken.snapshot])).rows[0]
+  assert.deepEqual(job,{state:'failed',attempts:8})
+  await pool.query('UPDATE extraction_runtime.head SET deleted=true WHERE id=$1',[broken.extraction])
+  const graph=(await pool.query('SELECT extraction_runtime.read_deleted_graph($1,1) AS graph',[broken.extraction])).rows[0].graph
+  assert.deepEqual(graph.reviewWorkflows.sort(),leases.map(id=>`kei-review:${id}`).sort())
+  await pool.query('DELETE FROM extraction_runtime.head WHERE id=$1',[broken.extraction])
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM extraction_runtime."reviewLease" WHERE "snapshotId"=$1',[broken.snapshot])).rows[0].n,0)
+})
