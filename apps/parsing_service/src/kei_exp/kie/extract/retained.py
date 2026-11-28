@@ -94,6 +94,7 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
     record_id = record_identity(source_revision, scope)
     historical = historical if historical is not None else lease.call("historical_coverage")  # fixed per generation
     old_snapshot = historical.get("snapshot") or {}
+    completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
     values, proposals = [], {}
@@ -106,19 +107,28 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
         old = prior.get(node["id"])
         lineage = []
         if old and old["id"] not in reprocess:
+            from kei_exp.kie.extract.durable import field_meaning, adapt_value
+            # An identical completed rereading still finishes a provisional document field.
+            confirms_document = (
+                complete and scope == "document-fields" and node.get("valueSource") == "document"
+                and node["name"] in produced and value == old["modelValue"]
+                and old["grounding"] == "provisional" and not completed_document_fields.get(old["id"])
+                and field_meaning(old["node"]) == field_meaning(node)
+            )
             # Empty remaining-source output never erases a saved contribution; a fresh disagreement is saved.
             # Identical carried values retain their original selection too.
-            if not disagreement and (value is None or (value == old["modelValue"] and not (isinstance(value,list) and scope == "document"))):
+            if not confirms_document and not disagreement and (
+                value is None or (value == old["modelValue"] and not (isinstance(value, list) and scope == "document"))
+            ):
                 continue
-            from kei_exp.kie.extract.durable import field_meaning, adapt_value
-            if field_meaning(old["node"]) == field_meaning(node):
+            if confirms_document or field_meaning(old["node"]) == field_meaning(node):
                 conflicts = []
                 if scope == "document":
                     value, disagreement, conflicts = adopted(node, adapt_value(old["node"], node, old["modelValue"]),
                                                              old.get("disagreement", []), value, disagreement)
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
-                if value == old["modelValue"] and disagreement == old.get("disagreement", []):
+                if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
                     continue
                 lineage = [old_snapshot["id"] + ":" + old["id"]]
         evidence = []
@@ -131,11 +141,12 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
         # grounded. A value published before the run completes stays
         # provisional even with its Evidence shown: adoption re-reads its record.
         grounded = bool(evidence) and node["type"] not in ("object", "array")
+        absent = complete or (scope != "document-fields" and node["name"] in produced)
         values.append({"id": digest([record_id, node["id"]]), "recordId": record_id, "fieldId": node["id"],
                        "path": ["records", record, node["name"]], "selectionId": selection["id"],
                        "schemaRevisionId": selection["schemaRevisionId"], "node": node, "modelValue": value,
                        "evidence": evidence, "grounding": ("grounded" if grounded else "ungrounded") if complete else "provisional",
-                       "processing": "saved" if value is not None or disagreement else "absent" if complete or node["name"] in produced else "unprocessed", "lineage": lineage,
+                       "processing": "saved" if value is not None or disagreement else "absent" if absent else "unprocessed", "lineage": lineage,
                        **({"disagreement": disagreement} if disagreement else {})})
     publication = digest([selection["id"], scope, values, complete, primary, metadata, proposals])
     identity = str(UUID(publication[:32], version=5))
@@ -201,7 +212,14 @@ def publish_final(lease, result):
     records = result["records"]
     metadata = {key: value for key, value in result.items() if key != "records"}
     raw_nodes = lease.state["selection"]["schemaTree"]["schemaNodes"]
-    document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is not None}
+    document_sources = ("document", "source-filename")
+    if result.get("strategy") == "article" and (
+        any(call["stage"] == "document" and not (call["ok"] or call.get("recovered")) for call in result["calls"])
+        or any(issue["code"] == "source_unread" for issue in result["issues"])
+    ):
+        # Assembly has already saved the partial document readings.
+        document_sources = ("source-filename",)
+    document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") in document_sources}
     if records and document_ids:
         publish_values(lease, records[0], "document-fields", complete=True, field_ids=document_ids, metadata=metadata)
     # Record scopes were captured at the producer boundary.
@@ -220,10 +238,11 @@ def publish_final(lease, result):
 
 
 def saved_document(router, fields: dict, *, complete=False):
-    runtime=getattr(router,"runtime",None)
-    if runtime is None:
+    runtime = getattr(router, "runtime", None)
+    if runtime is None or not fields:
         return
-    ids={node["id"] for node in runtime.selection["schemaTree"]["schemaNodes"] if node.get("valueSource") is not None}
+    ids = {node["id"] for node in runtime.selection["schemaTree"]["schemaNodes"]
+           if node.get("valueSource") is not None and node["name"] in fields}
     if ids:
         publish_values(runtime.lease, fields, "document-fields", complete=complete, field_ids=ids)
 
