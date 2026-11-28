@@ -203,7 +203,9 @@ class CapturePlanner:
                     and output.get("calls") and looped(Call(**output["calls"][-1]))
                     and "response_format" in capture["input"]["request"]["body"].get("httpRequest", {})):
                 return self._fallback(capture, key, priority=priority, max_whitespace=MAX_WHITESPACE)
-            return token_lineage.checkpoint_answer(capture), [Call(**call) for call in output["calls"]]
+            # Older failures may have saved a parsed reply. Only the successful attempt owns scalar values and scores.
+            attempts = [Call(**call) for call in output["calls"]]
+            return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), attempts
         if capture["input"] is None:
             counter = counter or self.counters.get(ROLE[stage]) or counter_for(chat)
             reserve = max_tokens if max_tokens is not None else getattr(chat, "max_tokens", 8192)
@@ -269,7 +271,7 @@ class CapturePlanner:
             attempts = [Call(**call) for call in output["calls"]]
             if max_whitespace is not None and all(call.ok or call.recovered for call in attempts):
                 refused = [replace(call, recovered=True) for call in refused]
-            return token_lineage.checkpoint_answer(capture),[*refused,*attempts]
+            return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), [*refused, *attempts]
         if capture["input"] is None:
             request=deepcopy(parent["input"]["request"])
             formatting = request["body"]["httpRequest"].pop("response_format")
@@ -369,5 +371,7 @@ class CapturePlanner:
     def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=()):
         from kei_exp.kie.extract.retained import publish_values
         self.scopes[record] = scope
+        record_fields = {node["id"] for node in self.selection["schemaTree"]["schemaNodes"]
+                         if node.get("valueSource") is None}
         return publish_values(self.lease, fields, scope, record=record, links=links, primary=primary,
-                              historical=self.historical, disagreements=disagreements)
+                              field_ids=record_fields, historical=self.historical, disagreements=disagreements)

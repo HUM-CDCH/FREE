@@ -185,3 +185,44 @@ def test_admitted_selection_keeps_its_capture_capability_across_recovery(monkeyp
     monkeypatch.setenv("KEI_REVIEW_TOP_LOGPROBS", changed)
     worker.effective(lease)
     assert lease.state["effective"]["protocols"] == admitted
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_replayed_token_scores_require_an_accepted_reply(fallback):
+    from dataclasses import asdict
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer
+
+    lease = MemoryLease({"recordDescription": "A document", "schemaNodes": []})
+    chat = OpenAIChat(model=MODEL, max_tokens=32)
+    args = dict(stage="record", record=0, system="Read", user="Title in source", schema={"type": "object"})
+
+    def read():
+        return CapturePlanner(lease, {"fields": Counter()}).complete(chat, **args)
+
+    with pytest.raises(NeedsCall):
+        read()
+    capture, = lease.units.values()
+    if fallback:
+        refused = Call("record", 0, None, None, 0.0, None, False, "format refused", recovered=True)
+        capture["checkpoint"] = {"outputDigest": "refusal", "output": {
+            "formatRefused": True, "calls": [asdict(refused)], "parsed": None}}
+        with pytest.raises(NeedsCall):
+            read()
+        capture = next(unit for unit in lease.units.values() if unit["descriptor"].get("derivedFrom"))
+
+    text = '{"title":"Read title"}'
+    output = {"parsed": json.loads(text), "tokenLogprobs": capture_evidence(text, {"content": probabilities(text)})}
+    refused = Call("record", 0, 999, 8, 0.0, "stop", False, "prompt-count mismatch")
+    capture["failures"][lease.attempt] = {"inputDigest": capture["input"]["digest"],
+                                        "output": {**output, "calls": [asdict(refused)]}}
+    answer, attempts = read()
+    assert answer is None and not attempts[-1].ok
+
+    accepted = Call("record", 0, 12, 8, 0.0, "stop", True)
+    capture["checkpoint"] = {"inputDigest": capture["input"]["digest"],
+                             "output": {**output, "calls": [asdict(accepted)]}}
+    answer, attempts = read()
+    assert attempts[-1].ok and isinstance(answer, CapturedAnswer)
+    origin = answer.source(("title",), "Read title")
+    assert origin["captureId"] == capture["id"] and origin["mean"] > 0
