@@ -273,6 +273,47 @@ test('saved live review survives reload, rejects another owner and exports its f
   } finally {await fixture.close()}
 })
 
+test('a completed assessment reaches the live Catalog review and survives reopening the same snapshot', async ({ page }) => {
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const source=decodeParsedDocument(await (await page.request.get('/api/project-contexts/'+fixture.projectContextId
+      +'/source-representations/'+fixture.sourceRepresentationRevisionId+'/source')).json())
+    const anchor=source.evidence_index.anchors[0]!, occurrence=anchor.producer_observations[0]!
+    const {x0,y0,x1,y1}=occurrence.bbox
+    const path=['records',0,'title'], valueId='record-0:title'
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],[],'COMPLETED',{
+      records:[['Unit 7']],finishedPublication:true,modelEvidence:{[valueId]:[{anchorId:anchor.anchor_id,
+        occurrenceIds:[occurrence.occurrence_id],producer:{path,segment:'p1_s0',page:1,bbox_pt:[x0,y0,x1,y1],
+          verbatim:true,linked_by:'lexical',precision:'segment'}}]}})
+    const url=fixture.url+'?extractionId='+id, api='/api/extractions/'+id+'/durable/values'
+    await page.goto(url)
+    await openRailView(page,'Results')
+    await expect(page.getByRole('button',{name:/^To check title Unit 7/})).toBeVisible()
+    await expect(page.getByRole('region',{name:'Check first'})).toHaveCount(0)
+    const before=await (await page.request.get(api)).json()
+    const lease=randomUUID()
+    expect((await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job',[lease])).rows[0].job)
+      .toEqual({extractionId:id,snapshotVersion:1})
+    const judgments=[
+      {valueId,path,technique:'token',version:'test-token-v1',status:'ok',score:2,label:0,inputDigest:'a'.repeat(64)},
+      {valueId,path,technique:'embedding',version:'test-embedding-v1',status:'unavailable',label:null,reason:'population'},
+    ]
+    expect((await pool.query('SELECT extraction_runtime.finish_review_assessment($1,1,$2,$3) AS done',[id,lease,JSON.stringify(judgments)])).rows[0].done).toBe(true)
+    await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+    const first=page.getByRole('region',{name:'Check first'})
+    await expect(first.getByRole('button',{name:/^To check title Unit 7.*Uncertain model reading/})).toBeVisible()
+    const after=await (await page.request.get(api+'/'+encodeURIComponent(valueId)+'?snapshotVersion=1&assessmentVersion=1')).json()
+    expect([after.snapshotVersion,after.feedbackVersion,after.reviewCounts]).toEqual([1,before.feedbackVersion,before.reviewCounts])
+    expect(after.values[0].check.protocol).toBe(2)
+    expect(after.values[0].correction).toBeNull()
+    await page.reload()
+    await openRailView(page,'Results')
+    await first.getByRole('button',{name:/^To check title Unit 7/}).click()
+    await page.getByRole('button',{name:'Review one by one',exact:true}).click()
+    await expect(page.getByText('Uncertain model reading.',{exact:true})).toBeVisible()
+  } finally {await fixture.close()}
+})
+
 test('one-by-one review preserves drafts, source status and priority order across late reads and reload', async ({ page }) => {
   const fixture = await prepareInteractiveDocument(page, { hasKey: false })
   try {

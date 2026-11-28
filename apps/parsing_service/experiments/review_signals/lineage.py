@@ -9,10 +9,7 @@ whose origin cannot be shown abstains with a reason.
 from __future__ import annotations
 
 import json
-import math
-import re
 import time
-from dataclasses import dataclass
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -25,165 +22,9 @@ from kei_exp.kie.extract.llm import OpenAIChat
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.run import ExtractRequest, extract
 
-_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)  # as llm.parse_json
-_FENCE = re.compile(r"```(?:json)?\s*")  # matched at a position: `\A` would only match at the string's start
-_LITERAL = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null")
-
-
-def json_spans(text: str) -> tuple[dict, set] | None:
-    """The UTF-8 byte span of every scalar payload in a reply, by JSON path: a string's characters inside its quotes,
-    a number's or literal's spelling; null has none. Also the paths a duplicate key makes ambiguous. None when the reply
-    is not one JSON value inside the wrappers `llm.parse_json` removes."""
-    offsets = [0]
-    for character in text:
-        offsets.append(offsets[-1] + len(character.encode()))
-    spans, duplicates = {}, set()
-    at = _THINK.match(text)
-    i = at.end() if at else 0
-    i = len(text) - len(text[i:].lstrip())
-    fence = _FENCE.match(text, i)
-    i = fence.end() if fence else i
-
-    def blank(i):
-        while i < len(text) and text[i] in " \t\r\n":
-            i += 1
-        return i
-
-    def string(i):  # i at the opening quote; returns the index after the closing quote
-        i += 1
-        while text[i] != '"':
-            i += 2 if text[i] == "\\" else 1
-        return i + 1
-
-    def value(i, path):
-        i = blank(i)
-        if text[i] == "{":
-            i, keys = blank(i + 1), set()
-            if text[i] == "}":
-                return i + 1
-            while True:
-                end = string(i)
-                key = json.loads(text[i:end])
-                i = blank(end)
-                if text[i] != ":":
-                    raise ValueError("expected a colon")
-                child = (*path, key)
-                if key in keys:
-                    duplicates.add(child)
-                keys.add(key)
-                i = blank(value(i + 1, child))
-                if text[i] == "}":
-                    return i + 1
-                if text[i] != ",":
-                    raise ValueError("expected a comma")
-                i = blank(i + 1)
-        if text[i] == "[":
-            i, index = blank(i + 1), 0
-            if text[i] == "]":
-                return i + 1
-            while True:
-                i = blank(value(i, (*path, index)))
-                index += 1
-                if text[i] == "]":
-                    return i + 1
-                if text[i] != ",":
-                    raise ValueError("expected a comma")
-                i += 1
-        if text[i] == '"':
-            end = string(i)
-            spans[path] = (offsets[i + 1], offsets[end - 1])
-            return end
-        literal = _LITERAL.match(text, i)
-        if not literal:
-            raise ValueError("not a JSON value")
-        if literal.group() != "null":
-            spans[path] = (offsets[i], offsets[literal.end()])
-        return literal.end()
-
-    try:
-        end = blank(value(i, ()))
-    except (IndexError, ValueError, json.JSONDecodeError):
-        return None
-    rest = text[end:].strip()
-    return (spans, duplicates) if rest in ("", "```") else None
-
-
-@dataclass(frozen=True)
-class TokenScores:
-    mean: float | None = None
-    maximum: float | None = None
-    margin: float | None = None
-    reason: str | None = None
-
-
-def token_scores(sidecar: dict, span: tuple[int, int]) -> TokenScores:
-    """Chosen-token NLL and the largest top-two probability-margin doubt over overlapping tokens."""
-    start, end = span
-    position, total, weight = 0, 0.0, 0.0
-    worst, margins = None, []
-    for token in sidecar["tokens"][:sidecar["text_tokens"]]:
-        size = len(token["bytes"])
-        inside = max(0, min(position + size, end) - max(position, start))
-        position += size
-        if not inside:
-            continue
-        if token["logprob"] is None:
-            return TokenScores(reason="null_logprob")
-        nll = -token["logprob"]
-        weight += inside / size
-        total += inside / size * nll
-        worst = nll if worst is None else max(worst, nll)
-        alternatives = [a.get("logprob") for a in token.get("top") or []]
-        if len(alternatives) < 2 or not all(isinstance(v, (float, int)) and math.isfinite(v) and v <= 0
-                                            for v in alternatives):
-            margins.append(None)
-        else:
-            first, second = sorted(alternatives, reverse=True)[:2]
-            margins.append(1 - (math.exp(first) - math.exp(second)))
-    if not weight:
-        return TokenScores(reason="no_span")
-    return TokenScores(total / weight, worst, max(margins) if None not in margins else None)
-
-
-def token_doubts_pair(sidecar: dict, span: tuple[int, int]) -> tuple[float | None, float | None]:
-    scores = token_scores(sidecar, span)
-    return scores.mean, scores.maximum
-
-
-def token_doubt(sidecar: dict, span: tuple[int, int]) -> float | None:
-    """Mean negative log-probability of the emitted tokens over `span`, each token weighted by the share of its bytes
-    inside it. shortcut: a token straddling two scalars counts for both; abstain on it if compact replies appear."""
-    return token_doubts_pair(sidecar, span)[0]
-
-
-def token_max_doubt(sidecar: dict, span: tuple[int, int]) -> float | None:
-    """Maximum negative log-probability among emitted tokens overlapping `span`."""
-    return token_doubts_pair(sidecar, span)[1]
-
-
-def raw_path(raw, candidate, path) -> tuple | None:
-    """The path in a reply's parsed JSON of the value at `path` in its conformed reading: `conform` drops null and
-    blank members of primitive lists and non-objects of object lists, so list positions are mapped back; None when the
-    reading changed the value (a coercion has no emitted tokens of its own)."""
-    found = []
-    for step in path:
-        if isinstance(step, str):
-            if not isinstance(raw, dict) or not isinstance(candidate, dict) or step not in raw:
-                return None
-            raw, candidate = raw[step], candidate[step]
-            found.append(step)
-        else:
-            if not isinstance(raw, list) or not isinstance(candidate, list) or step >= len(candidate):
-                return None
-            objects = isinstance(candidate[step], dict)
-            kept = [n for n, item in enumerate(raw) if (isinstance(item, dict) if objects else
-                    item is not None and not (isinstance(item, str) and not item.strip()))]
-            if len(kept) != len(candidate):
-                return None
-            raw, candidate = raw[kept[step]], candidate[step]
-            found.append(kept[step])
-    same = raw == candidate and type(raw) is type(candidate)
-    return tuple(found) if same else None
+from kei_exp.kie.extract.token_lineage import (
+    TokenScores, json_spans, raw_path, scalar_leaves, token_doubt, token_doubts_pair, token_max_doubt, token_scores,
+)
 
 
 class Tracer:
@@ -374,18 +215,6 @@ def combine(seen: list[TokenScores]) -> dict:
             "max_doubt": max(s.maximum for s in seen) if not reason else None,
             "margin": max(s.margin for s in seen) if seen and all(s.margin is not None for s in seen) else None,
             "reason": reason, "sources": len(seen)}
-
-
-def scalar_leaves(value, path=()):
-    """Every populated scalar, booleans and zero included (`stages.leaves` skips booleans), null and '' excluded."""
-    if isinstance(value, dict):
-        for name, child in value.items():
-            yield from scalar_leaves(child, (*path, name))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            yield from scalar_leaves(child, (*path, index))
-    elif value is not None and value != "":
-        yield path, value
 
 
 def replay(dataset: Path, cell: Path, tracer: Tracer, scope) -> dict:

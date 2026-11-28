@@ -1,5 +1,5 @@
 {
-  "hash": "sha256:fc21067bccaa9c0a1d7dc4dd05201b0fbf04b197346abc19f290ae15c8d1eb5f",
+  "hash": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
   "invariants": [
     "extraction-runtime.article-resolution-recovery",
     "extraction-runtime.catalog-whitespace-recovery",

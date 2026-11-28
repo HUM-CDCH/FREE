@@ -69,7 +69,8 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   useEffect(()=> {if(state.matches('saved')&&state.context.acknowledgement) onSaved(state.context.acknowledgement)},[state,onSaved])
   const savePending=savingCell||state.matches('saving')||state.matches('undoing')||state.matches('saved')
   useEffect(()=>{if(!savePending)onSaveEnd()},[savePending,onSaveEnd])
-  const row=durableRailRow(state.context.value,document,part)
+  // A new assessment changes the reason shown in an open detail without replacing its decision or draft.
+  const row=durableRailRow({...state.context.value,check:value.check},document,part)
   const busy=savingCell||state.matches('saving')||state.matches('reloading')||state.matches('undoing')
   // An edit is guidance for the model's later calls by default (`reviewDraft`): the researcher's fix reaches its context.
   const decide=(action:'APPROVED'|'EDITED'|'REJECTED'|'PENDING',edited?:unknown)=> {
@@ -462,7 +463,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // are never recorded as `open` and then earned when the settled page arrives.
   const pageBehindState=!pinned&&Boolean(state&&latestPage&&(
     latestPage.snapshotVersion<state.snapshotVersion
-    ||(latestPage.snapshotVersion===state.snapshotVersion&&latestPage.feedbackVersion<state.feedbackVersion)
+    ||(latestPage.snapshotVersion===state.snapshotVersion&&(latestPage.feedbackVersion<state.feedbackVersion
+      ||(latestPage.assessmentVersion??0)<(state.assessmentVersion??0)))
   ))
   const livePage=!pinned||Boolean(loadedCut?.kept)
   // A receipt informs this snapshot's review order only until its value is read at that revision or later.
@@ -566,7 +568,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         return {value,version,feedbackVersion,cutGeneration,openedInHistory:historical}
       })
     }
-    else if(page&&id)void durableRequest<DurablePage>(`${durableRoot(id)}/values/${encodeURIComponent(valueId)}?snapshotVersion=${page.snapshotVersion}&feedbackVersion=${page.feedbackVersion}`).then(result=> {
+    else if(page&&id)void durableRequest<DurablePage>(`${durableRoot(id)}/values/${encodeURIComponent(valueId)}?snapshotVersion=${page.snapshotVersion}&feedbackVersion=${page.feedbackVersion}${page.assessmentVersion===undefined?'':'&assessmentVersion='+page.assessmentVersion}`).then(result=> {
       if(generation!==selectedGeneration.current)return
       const [savedValue]=result.values
       if(savedValue){
@@ -811,6 +813,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const reviewed=reviewState(page)
   const canSave=!readOnly&&!active&&reviewed!=='reviewed'&&page.total>0&&page.reviewCounts.toCheck===0
   const latest=latestPage.snapshotVersion===page.snapshotVersion&&latestPage.feedbackVersion===page.feedbackVersion
+    &&(latestPage.assessmentVersion??0)===(page.assessmentVersion??0)
   // An earlier cut names itself in the status line: the run's word and details stay the latest state's.
   const status=statusLine(state,model,article,reviewed==='reviewed')
   // The header says only that a completed run is completed: its list shows the records. The chat keeps the whole line.
@@ -864,7 +867,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     else if(markValueId(next)!==value.id)selectValue(next)
     else setPart(next)
   }
-  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
+  const openValue=review&&shownVersion&&page.snapshotVersion===review.version?{...review.value,check:shownVersion.check}:review?.value
+  const valueReview=review&&openValue&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={openValue} snapshotVersion={review.version} document={document}
     recordLabel={recordOf(review.value.id)} newer={Boolean(shownVersion)&&!sameValue(review.value,shownVersion!)} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
     order={order} notice={focus?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
     menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical}/>

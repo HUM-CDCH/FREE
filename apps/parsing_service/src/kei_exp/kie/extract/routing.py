@@ -21,7 +21,7 @@ VERSION = 2
 
 
 def value_origins(candidates: Sequence[dict], merged: dict, *, strict: bool = True,
-                  item_sources: dict[tuple, list[dict]] | None = None) -> list[dict]:
+                  item_sources: dict[tuple, list[dict]] | None = None, leaves_of=leaves) -> list[dict]:
     """Map assembled leaves to their actual reply occurrences: list items through `item_sources`, which several
     candidates need; a single candidate keeps its own positions.
 
@@ -67,7 +67,7 @@ def value_origins(candidates: Sequence[dict], merged: dict, *, strict: bool = Tr
     if item_sources is None and len(candidates) > 1:
         raise ValueError("several candidates need item_sources")
     origins = []
-    for path, _ in leaves(merged):
+    for path, _ in leaves_of(merged):
         sources = assembled_sources(path)
         if sources is None:
             sources = [{"unit": unit, "path": original}

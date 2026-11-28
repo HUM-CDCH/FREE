@@ -15,6 +15,7 @@ export type ChipStyle = 'link' | 'rule' | 'doubtful' | 'neutral'
  *  supported. Only the first two move a value up the review order; a check that gave no verdict is no verdict against
  *  the value, and a supported value is checked like any other. */
 export type ReviewPriority = 'unsupported' | 'uncertain' | 'failed' | 'to-verify' | 'supported'
+export type AssessmentReason = 'token' | 'embedding' | 'unavailable'
 type Path = (string | number)[]
 
 export type RailRow = {
@@ -35,6 +36,8 @@ export type RailRow = {
   reason?: string | null
   /** The extracted value's support check, when the backend attempted one. */
   priority?: ReviewPriority | null
+  assessmentReasons?: readonly AssessmentReason[]
+  settledReasons?: ReadonlySet<string>
   /** This review has shown the value's reason to be noise, so it no longer comes first; the reason is still its own. */
   settled?: boolean
   /** Where the value is, said on its row when it is shown away from its record: among the values checked first. */

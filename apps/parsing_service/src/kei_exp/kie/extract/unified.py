@@ -489,6 +489,7 @@ class _Found:
     anchor: tuple | None = None       # that item's occurrence in the entry, when it was located exactly once
     repaired: bool = False            # its quote or value is the source's text a model copied nearly verbatim
     verified: bool = False
+    token_sources: list[dict] = field(default_factory=list, compare=False, repr=False)
 
 
 def _value(node: Node) -> dict:
@@ -565,7 +566,12 @@ class _Checker:
         self.context, self.heading_context = context, heading_context
 
     def reply(self, answer: dict) -> list[_Found]:
-        return [found for node in self.nodes for found in self._field((node.name,), node, answer.get(node.name))]
+        from kei_exp.kie.extract.token_lineage import CapturedAnswer
+        found = [each for node in self.nodes for each in self._field((node.name,), node, answer.get(node.name))]
+        if isinstance(answer, CapturedAnswer):
+            for each in found:
+                each.token_sources = [answer.source((*each.path, "value"), each.value)]
+        return found
 
     def _rejected(self, path, value, reason, item=None, anchor=None) -> _Found:
         return _Found(path, value, None, self.window, kind="rejected", reason=reason, item=item, anchor=anchor)
@@ -1075,6 +1081,7 @@ class _Run:
                                          found.path, self.scalars[found.path],
                                          {"value": found.value, "quote": found.quote}, found.item, found.anchor)
                 if recovered.kind == "candidate":
+                    recovered.token_sources = found.token_sources
                     out.found[index] = recovered
         return [(replace(window, heading=heading), answer) for window, answer in replies]
 
@@ -1247,6 +1254,7 @@ class _Run:
                 first.alternatives += [spans for each in rest for spans in (each.spans, *each.alternatives)
                                        if spans != first.spans and spans not in first.alternatives]
                 for each in rest:
+                    first.token_sources.extend(each.token_sources)
                     out.found.remove(each)
             if len(values) == 1:
                 continue
@@ -1472,6 +1480,27 @@ def _total(values) -> int | None:
     return sum(known) if known else None
 
 
+def _token_rows(work, record, *, document_fields=False):
+    """Winning per-occurrence readings in the published record. An unmatched promotion or several windows with
+    unrecorded contributors abstain, just as in the registered benchmark."""
+    from kei_exp.kie.extract.token_lineage import scalar_leaves, signal_row
+    kept = _kept_in_items(work.found)
+    accepted, proposed = {}, {}
+    for leaf in work.found:
+        if kept(leaf) and not document_fields:
+            accepted.setdefault(leaf.path, []).append(leaf)
+        elif leaf.kind == "proposed" and (document_fields or leaf.item is None):
+            proposed.setdefault(leaf.path, []).append(leaf)
+    for path, value in scalar_leaves(work.values if document_fields else work.record):
+        if work.windows > 1 and (not document_fields or any(type(step) is int for step in path)):
+            yield signal_row(("records", record, *path), value, [{"reason": "several_windows"}])
+            continue
+        contributors = accepted.get(path) or proposed.get(path, [])
+        sources = [source for leaf in contributors if type(leaf.value) is type(value) and leaf.value == value
+                   for source in leaf.token_sources or [{"reason": "no_origin"}]]
+        yield signal_row(("records", record, *path), value, sources)
+
+
 def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: float, execution: dict,
               found: dict, entries: list[_Work], document: _Work | None) -> dict:
     schema = request.schema_
@@ -1551,6 +1580,12 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "tokens": {"input": _total(call.input_tokens for call in calls),
                    "output": _total(call.output_tokens for call in calls)},
     }
+    if not native and any(leaf.token_sources for work in [*entries, *([document] if document else [])]
+                          for leaf in work.found):
+        result["reviewTokenSignals"] = [row for number, entry in enumerate(entries)
+                                         for row in _token_rows(entry, number)]
+        if document and records:
+            result["reviewTokenSignals"].extend(_token_rows(document, 0, document_fields=True))
     if native:
         result["native_fields"] = {"backend": "gliformer", "windows": native_windows}
     result["fingerprint"] = hashlib.sha256(canonical_json({

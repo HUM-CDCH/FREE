@@ -167,10 +167,12 @@ class NuExtractChat:
         return _reply(requests.post(self.url, json=payload, headers=self.headers, timeout=self.timeout), started, ())
 
 
-def _reply(response, started: float, attempts: tuple[str, ...]) -> Reply:
+def _reply(response, started: float, attempts: tuple[str, ...], *, on_content=None) -> Reply:
     response.raise_for_status()
     body = response.json()
     choice = body["choices"][0]
+    if on_content is not None:
+        on_content(choice["message"].get("content") or "", choice.get("logprobs"))
     usage = body.get("usage") or {}
     return Reply(text=choice["message"].get("content") or "", input_tokens=usage.get("prompt_tokens"),
                  output_tokens=usage.get("completion_tokens"), finish=choice.get("finish_reason"),

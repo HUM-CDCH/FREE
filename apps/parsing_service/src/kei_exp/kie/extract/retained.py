@@ -157,7 +157,7 @@ def processing_complete(result):
         all(call.get("ok") or call.get("recovered") for call in result.get("calls", [])))
 
 
-def publish_completion(lease, complete, issues=()):
+def publish_completion(lease, complete, issues=(), *, token_rows=None):
     # Only the final compiler publishes this proof, after all result writes.
     # It also represents successful empty results and carried historical work.
     # The review reads this last snapshot, so it names the run's issues too (never carried to a later snapshot).
@@ -168,6 +168,8 @@ def publish_completion(lease, complete, issues=()):
     if issues:
         coverage["diagnostics"] = {"issues": list(issues)}
     identity = str(UUID(digest(["finalized-attempt", coverage])[:32], version=5))
+    if token_rows is not None:
+        lease.call("stage_review_tokens", identity, token_rows)
     return lease.call("publish_snapshot", identity, selection, [], coverage)
 
 
@@ -197,9 +199,41 @@ def _reviewable_scalars(fields, nodes, proposals, record):
     return fill(fields, nodes)
 
 
+def _published_token_rows(lease, result, nodes, scopes):
+    """Bind fresh captured scalar occurrences to the same identifiers as publish_values. Adopted values retain
+    their previous authorship; their equal spelling or list index in today's reading proves no new origin."""
+    from kei_exp.kie.extract.token_lineage import scalar_leaves
+    historical = lease.call("historical_coverage")
+    prior = {v["id"]: v for v in (historical.get("snapshot") or {}).get("values", [])}
+    reprocessed = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
+    source = lease.state["source"]["sourceRevisionId"]
+    nodes_by_name = {node["name"]: node for node in nodes}
+    scalars = {path: value for i, record in enumerate(result["records"])
+               for path, value in scalar_leaves(record, ("records", i))}
+    rows = []
+    for row in result.get("reviewTokenSignals", []):
+        path = tuple(row["path"])
+        value, node = scalars.get(path), nodes_by_name.get(path[2])
+        if (not node or node.get("valueSource") == "source-filename" or
+                type(value) is not type(row["modelValue"]) or value != row["modelValue"]):
+            continue
+        scope = ("document-fields" if node.get("valueSource") == "document"
+                 else scopes.get(str(path[1]), scopes.get(path[1])))
+        if scope is None:
+            continue
+        value_id = digest([record_identity(source, scope), node["id"]])
+        # Catalog replaces changed values in full. An equal carried value retains its previous selection
+        # (publish_values), even when the current call happened to emit the same text.
+        old = prior.get(value_id)
+        if old and value_id not in reprocessed and result["records"][path[1]][path[2]] == old["modelValue"]:
+            continue
+        rows.append({**row, "valueId": value_id})
+    return rows
+
+
 def publish_final(lease, result):
     records = result["records"]
-    metadata = {key: value for key, value in result.items() if key != "records"}
+    metadata = {key: value for key, value in result.items() if key not in ("records", "reviewTokenSignals")}
     raw_nodes = lease.state["selection"]["schemaTree"]["schemaNodes"]
     document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is not None}
     if records and document_ids:
@@ -216,7 +250,10 @@ def publish_final(lease, result):
             fields = _reviewable_scalars(fields, Schema.model_validate(lease.state["selection"]["schemaTree"]).record_nodes,
                                         result.get("proposed", []), index)
         publish_values(lease, fields, scope, record=index, links=result.get("evidence", []), complete=True, field_ids={node["id"] for node in raw_nodes if node.get("valueSource") is None}, metadata=metadata, disagreements=result.get("disagreements", ()))
-    publish_completion(lease, processing_complete(result), result.get("issues", ()))
+    token_rows = None
+    if result.get("strategy") == "catalog" and result.get("reviewTokenSignals"):
+        token_rows = _published_token_rows(lease, result, raw_nodes, scopes)
+    publish_completion(lease, processing_complete(result), result.get("issues", ()), token_rows=token_rows)
 
 
 def saved_document(router, fields: dict, *, complete=False):

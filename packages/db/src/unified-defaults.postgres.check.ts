@@ -25,7 +25,7 @@ test('stored Unified Catalog pins move from defaults 11 to 12, what a run record
   rmSync(resolve(previous, 'migrations/app', MIGRATION), { recursive: true })
   const ref = JSON.parse(readFileSync(resolve(packageRoot, 'migrations/app/refs/db.json'), 'utf8')) as { hash: string; invariants: string[] }
   writeFileSync(resolve(previous, 'migrations/app/refs/db.json'),
-    JSON.stringify({ hash: ref.hash, invariants: ref.invariants.filter(each => each !== INVARIANT) }))
+    JSON.stringify({ hash: JSON.parse(readFileSync(resolve(packageRoot, 'migrations/app', MIGRATION, 'migration.json'), 'utf8')).from, invariants: ref.invariants.filter(each => each !== INVARIANT) }))
   await migrate(target.url, 'db', previous)
   await client.connect()
   const pins = await seedResearchPins(client)
@@ -91,7 +91,7 @@ test('stored Unified Catalog pins move from defaults 11 to 12, what a run record
   assert.deepEqual({ catalog: await stored(catalog), article: await stored(article) }, before)
   await client.query(`UPDATE extraction_runtime.head SET acknowledgement='COMPLETED' WHERE id=$1`, [article])
 
-  assert.deepEqual((await migrate(target.url)).applied, [MIGRATION])
+  assert.deepEqual((await migrate(target.url)).applied, [MIGRATION,'20261128T1807_review_assessment'])
 
   // Every pin the admitted contract reads names defaults 12; the overrides beside it are kept.
   const after = await stored(catalog), unified = { defaults: 12, overlap: 0 }

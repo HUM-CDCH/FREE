@@ -83,7 +83,14 @@ def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
                     item = None
                 fields[node.name] = item
         return fields
-    return typed_fields(answer, nodes, []), issues
+    fields = typed_fields(answer, nodes, [])
+    from kei_exp.kie.extract.token_lineage import Reading, scalar_leaves
+    if isinstance(answer, Reading):
+        original = dict(scalar_leaves(answer))
+        fields = Reading(fields, {path: answer.sources.get(path, []) if type(value) is type(original.get(path))
+                                  else [{**s, "reason": "coerced"} for s in answer.sources.get(path, [])]
+                                  for path, value in scalar_leaves(fields)})
+    return fields, issues
 
 
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter: dict | None = None,
@@ -174,6 +181,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     result = artifact(evidence, request, chat, started=started, clock=clock,
                       fields=[fields for _, fields in extracted.slices], document=document, links=links,
                       calls=calls, issues=issues)
+    from kei_exp.kie.extract.token_lineage import reading_rows
+    token_rows = reading_rows(extracted.slices[0][1], 0) + reading_rows(document, 0)
+    if token_rows:
+        result["reviewTokenSignals"] = token_rows
     if extracted.disagreements:
         result["disagreements"] = extracted.disagreements
     result["article_version"] = ARTICLE_VERSION
@@ -296,6 +307,11 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     # A coerced value has no origin and is routed by value match and relevance.
     origins = [value_origins(candidates, root, strict=False,
                              item_sources=item_sources if len(candidates) != 1 else None)]
+    from kei_exp.kie.extract.token_lineage import Reading, merged_reading, scalar_leaves
+    if any(isinstance(candidate, Reading) for candidate in candidates):
+        token_origins = value_origins(candidates, root, strict=False, item_sources=item_sources if len(candidates) > 1 else None,
+                                      leaves_of=scalar_leaves)
+        root = merged_reading(candidates, root, token_origins)
     issues += [Issue("conflicting_values", json.dumps(conflict, ensure_ascii=False), 0) for conflict in contested]
     issues += [Issue("possible_repeated_items", json.dumps(repeat, ensure_ascii=False), 0,
                      ("records", 0, *repeat["path"])) for repeat in repeats]

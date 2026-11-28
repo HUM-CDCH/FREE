@@ -113,6 +113,7 @@ namespace extraction_runtime {
     createdAt    Timestamptz6 @default(now())
     head         Head         @relation(fields:[extractionId], references:[id], onDelete: Cascade)
     dispatch     Dispatch?
+    reviewTokenStages ReviewTokenStage[]
 
     @@unique([extractionId, fence])
   }
@@ -209,7 +210,62 @@ namespace extraction_runtime {
     coverage     Json
     head         Head   @relation(fields:[extractionId], references:[id], onDelete: Cascade)
 
+    job          ReviewJob?
+    assessments  ReviewAssessment[]
+
     @@unique([extractionId, version])
+  }
+
+  // Attributed input staged under the producing attempt before its final snapshot exists.
+  model ReviewTokenStage {
+    attemptId  Uuid
+    snapshotId Uuid
+    signals    Json
+    attempt    Attempt @relation(fields:[attemptId], references:[id], onDelete: Cascade)
+
+    @@id([attemptId, snapshotId])
+  }
+
+  model ReviewJob {
+    snapshotId Uuid         @id
+    state      String
+    attempts   Int          @default(0)
+    available  Timestamptz6 @default(now())
+    leaseId    Uuid?
+    snapshot   Snapshot     @relation(fields:[snapshotId], references:[id], onDelete: Cascade)
+
+    leases     ReviewLease[]
+
+    @@index([state, available])
+  }
+
+  // Every dispatched workflow remains addressable for project deletion, even after lease takeover.
+  model ReviewLease {
+    id         Uuid      @id
+    snapshotId Uuid
+    job        ReviewJob @relation(fields:[snapshotId], references:[snapshotId], onDelete: Cascade)
+  }
+
+  model ReviewAssessment {
+    id          Uuid         @id
+    snapshotId  Uuid
+    version     Int
+    digest      String
+    createdAt   Timestamptz6 @default(now())
+    snapshot    Snapshot     @relation(fields:[snapshotId], references:[id], onDelete: Cascade)
+    judgments   ReviewJudgment[]
+
+    @@unique([snapshotId, version])
+  }
+
+  model ReviewJudgment {
+    assessmentId Uuid
+    valueId      String
+    ordinal      Int
+    judgment     Json
+    assessment   ReviewAssessment @relation(fields:[assessmentId], references:[id], onDelete: Cascade)
+
+    @@id([assessmentId, valueId, ordinal])
   }
 
   // The row lock on this head orders committed correction publications and

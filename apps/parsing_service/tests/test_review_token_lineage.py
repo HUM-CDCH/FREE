@@ -1,0 +1,180 @@
+"""The review score follows the raw scalar occurrence through extraction, replay and final publication."""
+import base64
+import hashlib
+import inspect
+import json
+import zlib
+from contextlib import nullcontext
+from json import dumps
+
+import pytest
+
+from kei_exp.kie.extract import run
+from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall
+from kei_exp.kie.extract.llm import OpenAIChat
+from kei_exp.kie.extract.models import Router
+from kei_exp.kie.extract.retained import _published_token_rows, publish_final
+from kei_exp.kie.extract.token_lineage import MODEL, capability, capture_evidence, checkpoint_answer, conformed_reading
+from kei_exp.workflows import durable_extract as worker
+from tests.test_durable_extraction import Counter, MemoryLease
+from tests.test_unified_catalog import Model, evidence, request as catalog_request
+
+
+def probabilities(text):
+    return [{"bytes": [byte], "logprob": -(index + 1) / 100,
+             "top_logprobs": [{"bytes": [byte], "logprob": -0.1}, {"bytes": [9], "logprob": -2}]}
+            for index, byte in enumerate(text.encode())]
+
+
+def response(data):
+    class Response:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+        raise_for_status = lambda self: None
+        json = lambda self: data
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *_: None
+    return Response()
+
+
+def test_captured_unicode_duplicate_keys_and_storage_rewrites():
+    text = '{"items":["",null,"Résumé","Résumé"],"n\\u0000":5,"x":5,"x":6}'
+    content = probabilities(text) + [{"bytes": [0], "logprob": 0, "top_logprobs": []}]
+    raw = capture_evidence(text, {"content": content})
+    data = zlib.decompress(base64.b64decode(raw["zlibBase64"]))
+    assert hashlib.sha256(data).hexdigest() == raw["responseDigest"]
+    assert json.loads(data) == [text, content]
+    from kei_exp.workflows.coordination import _storable
+    answer = checkpoint_answer(_storable({"id": "capture", "checkpoint": {"inputDigest": "f" * 64,
+        "output": {"parsed": json.loads(text), "tokenLogprobs": raw}}}))
+    reading = conformed_reading(answer, {"items": ["Résumé", "Résumé"], "x": 6, "n\ufffd": 5})
+    a, b = (reading.sources[("items", index)][0] for index in range(2))
+    assert a["path"] == ["items", 2] and b["path"] == ["items", 3]
+    assert a["mean"] < b["mean"] and a["margin"] is not None and a["maximum"] > a["mean"]
+    assert reading.sources[("x",)][0]["reason"] == "duplicate_key"
+    assert reading.sources[("n\ufffd",)][0]["reason"] == "coerced"
+    assert capability("5", {"adapter": "instruct", "model": MODEL})
+    assert capability(None, {"adapter": "instruct", "model": MODEL}) is None
+    assert capability("5", {"adapter": "instruct", "model": "another/Qwen"}) is None
+    assert capture_evidence(text, {"content": content[1:]})["reason"] == "unspelled"
+
+
+@pytest.mark.parametrize("method", ["catalog", "article"])
+def test_durable_capture_compilation_and_retry(monkeypatch, method):
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "s", "name": "site", "type": "string"}, {"id": "g", "name": "gilded", "type": "boolean"}]}
+    source = evidence("1. Adorf. Gilded.")
+    request = catalog_request(tree) if method == "catalog" else run.ExtractRequest.model_validate({
+        "schema": tree, "options": {"strategy": "article", "article": {"grounding": "off"}}})
+    model = Model(source) if method == "catalog" else lambda *_: {"site": "Adorf", "gilded": True}
+    client = OpenAIChat(url="http://test/v1/chat/completions", model=MODEL)
+    provider = {"url": client.url, "model": MODEL, "timeout": 10, "maxTokens": client.max_tokens,
+                "adapter": "instruct", "adapterVersion": 1, "key": "instruct"}
+
+    class Lease(MemoryLease):
+        def call(self, name, *args):
+            if name == "read_call":
+                self.active = next(u for u in self.units.values() if u["id"] == args[0])
+                return {**self.active, "intent": "RUN"}
+            if name == "begin_call":
+                return True
+            if name == "commit_output":
+                identity, digest, output = args
+                self.active["checkpoint"] = {"output": output, "inputDigest": digest}
+                return self.active["checkpoint"]
+            if name == "stage_review_tokens":
+                self.token_rows[args[0]] = args[1]
+                return None
+            return super().call(name, *args)
+
+    lease = Lease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    lease.token_rows = {}
+    lease.state["effective"].update(models={role: provider for role in ("fields", "reasoning")},
+                                    protocols={"reviewToken": capability("5", provider)})
+    sent = []
+    def post(url, *, json=None, **kwargs):
+        payload = json
+        logical = lease.active["input"]["request"]
+        body = logical["body"]
+        assert payload.get("logprobs") is (True if body["stage"] in ("document", "entry", "record") else None)
+        assert payload.get("top_logprobs") == (5 if payload.get("logprobs") else None)
+        raw = dumps(model(body["system"], body["user"], body["schema"]))
+        sent.append(body["stage"])
+        return response({"choices": [{"message": {"content": raw}, "finish_reason": "stop",
+            **({"logprobs": {"content": probabilities(raw)}} if payload.get("logprobs") else {})}],
+            "usage": {"prompt_tokens": logical["budget"]["counted"], "completion_tokens": len(raw)}})
+    monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
+    monkeypatch.setattr(worker, "coordinator", lambda: None)
+    monkeypatch.setattr("requests.post", post)
+    invoke = inspect.unwrap(worker.invoke_capture)
+    for _ in range(25):
+        count = Counter()
+        counters = {role: count for role in ("fields", "reasoning")}
+        planner = CapturePlanner(lease, counters)
+        try:
+            result = run.dispatch(None, source, request, Router(client, client, planner), counter=counters)
+        except NeedsCall:
+            for capture in planner.pending:
+                assert invoke("extract", lease.attempt, capture)["ok"]
+                assert invoke("extract", lease.attempt, capture)["ok"]
+            continue
+        break
+    else:
+        pytest.fail("planning never completed")
+    assert sent.count("entry" if method == "catalog" else "record") == 1
+    assert result["records"] == [{"site": "Adorf", "gilded": True}]
+    rows = {row["path"][-1]: row for row in result["reviewTokenSignals"]}
+    for name, row in rows.items():
+        assert row["score"] > 0 and row["maxNll"] >= row["score"] and row["margin"] > 0
+        origin, = row["sources"]
+        assert len(origin["inputDigest"]) == len(origin["responseDigest"]) == len(row["inputDigest"]) == 64
+        assert origin["path"] == ([name, "value"] if method == "catalog" else [name])
+    assert set(rows) == {"site", "gilded"}
+    lease.state["recordScopes"] = planner.scopes
+    publish_final(lease, result)
+    if method == "catalog":
+        snapshot, = lease.token_rows
+        assert "finalizedAttempt" in lease.publications[snapshot]["coverage"]
+        ids = {v["id"] for publication in lease.publications.values() for v in publication["values"]}
+        assert {r["valueId"] for r in lease.token_rows[snapshot]} == ids
+        publish_final(lease, result)
+        assert list(lease.token_rows) == [snapshot]
+        lease.historical = {"snapshot": {"values": [{"id": row["valueId"], "modelValue": row["modelValue"]}
+                                                    for row in lease.token_rows[snapshot]]}}
+        assert not _published_token_rows(lease, result, tree["schemaNodes"], planner.scopes)
+        changed = lease.historical["snapshot"]["values"][0]
+        changed["modelValue"] = "previous value"
+        fresh, = _published_token_rows(lease, result, tree["schemaNodes"], planner.scopes)
+        assert fresh["valueId"] == changed["id"]
+    else:
+        assert not lease.token_rows
+    assert all("reviewTokenSignals" not in str(publication) for publication in lease.publications.values())
+
+
+@pytest.mark.parametrize("initial,changed", [("5", "0"), ("0", "5")])
+def test_admitted_selection_keeps_its_capture_capability_across_recovery(monkeypatch, initial, changed):
+    from copy import deepcopy
+    from kei_exp.kie.extract import models
+    monkeypatch.setitem(models.EXTRACT_MODELS, "instruct", models.ExtractModel(
+        "instruct", MODEL, "http://localhost:8002/v1/chat/completions", "instruct", frozenset({"fields", "reasoning"})))
+    class Lease:
+        saved = None
+        state = {"selection": {"schemaTree": {"recordDescription": "One work", "recordScope": "document",
+            "schemaNodes": [{"id": "s", "name": "site", "type": "string"}]},
+            "resolved": {"options": {"strategy": "article", "models": {"fields": "instruct", "reasoning": "instruct"}}}}}
+
+        def call(self, routine, value):
+            assert routine == "resolve_selection"
+            if value is not None:
+                assert self.saved is None
+                self.saved = {"configuration": deepcopy(value)}
+            return deepcopy(self.saved)
+
+    lease = Lease()
+    monkeypatch.setenv("KEI_REVIEW_TOP_LOGPROBS", initial)
+    worker.effective(lease)
+    admitted = lease.state["effective"]["protocols"]
+    assert ("reviewToken" in admitted) == (initial == "5")
+    monkeypatch.setenv("KEI_REVIEW_TOP_LOGPROBS", changed)
+    worker.effective(lease)
+    assert lease.state["effective"]["protocols"] == admitted

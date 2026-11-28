@@ -7,8 +7,8 @@ import { filledIn, originPages, partName, reviewedValue } from 'extraction/value
 import { linkOrigin } from './linkOrigin'
 import type { DurableState } from './durableExtractionApi'
 import type { StatusLine } from './ResultsHeader'
-import { checkReason } from './reviewQueue'
-import { evidenceCheck, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
+import { reasonNames } from './reviewQueue'
+import { evidenceCheck, type AssessmentReason, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
 
 export type RetainedValue = DurablePage['values'][number]
 
@@ -47,7 +47,19 @@ function byKey<Item>(items: readonly Item[], key: (item: Item) => string) {
 }
 const linksByPath = indexed((links: RetainedValue['links']) => byKey(links, link => JSON.stringify(link.resultPath)))
 const anchorsById = indexed((document: ParsedDocument) => byKey(document.evidence_index.anchors, anchor => anchor.anchor_id))
-const judgmentsByPath = indexed((check: NonNullable<RetainedValue['check']>) => byKey(check.judgments, judgment => JSON.stringify(judgment.path)))
+type Check = NonNullable<RetainedValue['check']>
+const judgmentsByPath = indexed((check: Extract<Check, { protocol: 1 }>) => byKey(check.judgments, judgment => JSON.stringify(judgment.path)))
+const assessmentByPath = indexed((check: Extract<Check, { protocol: 2 }>) => {
+  const groups = byKey(check.judgments, judgment => JSON.stringify(judgment.path))
+  const reasons = new Map<string, AssessmentReason[]>()
+  for (const [path, group] of groups) {
+    const doubts = new Set<AssessmentReason>()
+    for (const judgment of group) if (judgment.label === 0) doubts.add(judgment.technique)
+    if (group.every(judgment => judgment.label === null)) doubts.add('unavailable')
+    reasons.set(path, [...doubts])
+  }
+  return reasons
+})
 
 /** Older links can omit the source text. Look up only the cited passage when checking a printed boolean. */
 export function reviewLinkDoubt(link: EvidenceLink, value: unknown, document: ParsedDocument | null, action?: ReviewAction) {
@@ -130,8 +142,9 @@ function scalarPriority(judged: NonNullable<RetainedValue['check']>['judgments']
 /** What a value's support check says of it, from the check alone; null when no checker judged it. With `path`, that
  *  one part's. */
 export function reviewPriority(check: RetainedValue['check'], path?: readonly (string | number)[]): ReviewPriority | null {
-  if (!check) return null
-  const scalars = path ? [judgmentsByPath(check).get(JSON.stringify(path)) ?? []] : [...judgmentsByPath(check).values()]
+  const support = check?.protocol === 2 ? check.support : check
+  if (!support) return null
+  const scalars = path ? [judgmentsByPath(support).get(JSON.stringify(path)) ?? []] : [...judgmentsByPath(support).values()]
   const found = new Set(scalars.filter(judged => judged.length > 0).map(scalarPriority))
   return PRIORITIES.find(each => found.has(each)) ?? null
 }
@@ -182,6 +195,8 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
   const doubt = link ? reviewLinkDoubt(link, part ? part.value : linkedModelValue(value, link), document, checkedAction) : null
   const origin = link ? linkOrigin(link) : null
   const priority = reviewPriority(value.check, part?.path)
+  const assessmentReasons = value.check?.protocol === 2
+    ? assessmentByPath(value.check).get(JSON.stringify(part?.path ?? value.path)) : undefined
   const composite = !part && (value.node.type === 'object' || value.node.type === 'array')
   // The reason is the extracted value's, read from the model's own link whatever was decided since: an edit shows its
   // correction Evidence and a rejection no doubt, and neither may move the value in the review order.
@@ -202,7 +217,7 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
       : !link ? {label: value.processing === 'absent' ? 'No value' : value.processing === 'saved' ? 'Source not found' : 'Not read yet',
       detail: value.processing === 'saved' ? 'Please check it in the document.'
         : value.processing === 'absent' ? 'Nothing found in the document.' : 'Can be checked once it is read.'} : null,
-    doubt, reason, priority, changed: false, disagreement, page,
+    doubt, reason, priority, assessmentReasons, changed: false, disagreement, page,
     retained: {reviewable: value.processing === 'saved', fillable: value.processing === 'absent',
       attribution: value.historicalCorrection ? 'Your earlier decision no longer fits this value.' : undefined},
   }
@@ -233,7 +248,7 @@ export function durableRailModel(page: DurablePage, document: ParsedDocument | n
       const original = { ...value, correction: null }
       const parts = valueParts(original).filter((part) => part.value != null && part.value !== '')
       if (parts.length > 0) {
-        row.partReasons = [...new Set(parts.map((part) => checkReason(durableRailRow(original, document, part)) ?? ''))]
+        row.partReasons = [...new Set(parts.flatMap((part) => reasonNames(durableRailRow(original, document, part))))]
       }
     }
     if (value.node.valueSource) { documentRows.push(row); continue }

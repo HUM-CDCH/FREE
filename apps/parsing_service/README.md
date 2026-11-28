@@ -123,6 +123,41 @@ run would lose its result.
 Root Compose runs the model servers. A configured model server is required for
 scanned OCR and Extraction; native parsing uses Docling locally.
 
+## Catalog review signals
+
+Set `KEI_REVIEW_SIGNALS=1` on the worker to assess newly completed Catalog
+snapshots. Studio adds each technique's reason to *Check first* after the
+assessment commits. Previous snapshots created before the migration keep
+their recorded review state. Article continues to use its existing review
+order. The worker processes one snapshot at a time outside extraction,
+renews a fenced PostgreSQL lease and retries transient failures.
+
+Set `KEI_REVIEW_TOP_LOGPROBS=5` to request the chosen token and the five top
+alternatives on supported Qwen output captures. The selection pins the
+request for replay. The token reason uses the byte-weighted mean negative
+log probability of the tokens that emitted the exact scalar. Alternate
+tokens are retained for later comparisons. Captures with missing or
+ambiguous provenance yield a token abstention.
+
+### Local review embeddings
+
+The review worker loads multilingual E5 on CPU from the shared model volume on its
+first snapshot with at least ten scalar occurrences of the same Field. The encoder uses
+the pinned safetensors and tokenizer in the Hugging Face hub cache. To provision the
+default Compose volume from a connected environment with the `hf` CLI, run this
+command with write access to the same cache as the worker.
+
+```sh
+HF_HOME=/models/huggingface hf download intfloat/multilingual-e5-base \
+  --revision d128750597153bb5987e10b1c3493a34e5a4502a \
+  model.safetensors config.json tokenizer.json tokenizer_config.json special_tokens_map.json sentencepiece.bpe.model
+```
+
+An air-gapped deployment can copy the revision from an existing cache. All snapshot
+symlinks must resolve inside the worker, including links through shared blob directories.
+The worker reads local files only. A missing model yields the `model_unavailable`
+abstention for eligible Fields. Inference processes at most 32 distinct inputs at once.
+
 ## HTTP and evidence contract
 
 - `convert` takes `{source, source_sha256, source_name, page_source, ingest,

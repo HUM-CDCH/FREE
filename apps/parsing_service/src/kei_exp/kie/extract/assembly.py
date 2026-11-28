@@ -124,7 +124,8 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
         issues += document_issues
         interim=assemble_document(documents,sharing(contexts[:len(documents)]))[0] if len(documents)>1 else documents[0]
         saved_document(chat,{**carried,**interim},complete=all(call.ok or call.recovered for call in calls))
-    document, conflicts, repeats, joined = (assemble_document(documents, sharing(contexts)) if len(documents) > 1
+    item_sources = {}
+    document, conflicts, repeats, joined = (assemble_document(documents, sharing(contexts), item_sources=item_sources) if len(documents) > 1
                                             else (documents[0], [], [], []))
     issues += [Issue("conflicting_document_values", json.dumps(conflict, ensure_ascii=False))
                for conflict in conflicts]
@@ -132,7 +133,14 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
                for repeat in repeats]
     issues += [Issue("overlap_items_joined", json.dumps(join, ensure_ascii=False), None, tuple(join["path"]))
                for join in joined]
-    return {**carried,**document}, conflicts, calls, issues
+    from kei_exp.kie.extract.token_lineage import Reading, merged_reading, scalar_leaves
+    result = {**carried, **document}
+    if any(isinstance(reading, Reading) for reading in documents):
+        from kei_exp.kie.extract.routing import value_origins
+        origins = value_origins(documents, document, strict=False,
+                                item_sources=item_sources if len(documents) > 1 else None, leaves_of=scalar_leaves)
+        result = merged_reading(documents, result, origins)
+    return result, conflicts, calls, issues
 
 
 @dataclass

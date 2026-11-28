@@ -5,6 +5,7 @@ provider request preserves outputs across the coordination/DBOS ack gap.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import asdict
 from time import monotonic
 
@@ -145,8 +146,13 @@ def effective(lease):
     # Nested method serializers own optional fields; exclude_none would remove
     # their keys before Article's serializer can apply its canonical contract.
     frozen_options = {name: value for name, value in request.options.model_dump().items() if value is not None}
+    from kei_exp.kie.extract.token_lineage import capability
+    protocols = {"calls": 1, "source": request.record_scope}
+    token = capability(os.environ.get("KEI_REVIEW_TOP_LOGPROBS"), models["fields"])
+    if token:
+        protocols["reviewToken"] = token
     pinned = lease.call("resolve_selection", {"models": models, "options": frozen_options, "planner": 1,
-                                             "protocols": {"calls": 1, "source": request.record_scope}})
+                                             "protocols": protocols})
     lease.state["effective"] = pinned["configuration"]
     return request, Router(**{role: chat_for(provider) for role, provider in pinned["configuration"]["models"].items()})
 
@@ -218,6 +224,8 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                 if shown:
                     shown.done()
             output = {"parsed": parsed, "calls": [asdict(call) for call in attempts]}
+            if not native and attempts[-1].ok and client.token_scores is not None:
+                output["tokenLogprobs"] = client.token_scores
         except FormatRefused:
             output={"formatRefused":True,"parsed":None,"calls":[asdict(calls.Call(body["stage"],body["record"],None,None,
               0.0,None,False,"structured output format refused",recovered=True))]}
@@ -393,6 +401,7 @@ def delete_quiescent_history(graph, boot_ms, list_statuses, delete_history):
     from kei_exp.workflows.gc import eligible
     identities = [attempt["workflowId"] for attempt in graph["attempts"]]
     identities += [f"kei-call:{attempt['id']}:{capture['id']}" for attempt in graph["attempts"] for capture in graph["captures"]]
+    identities += graph.get("reviewWorkflows", [])
     statuses = {}
     for index in range(0, len(identities), 100):
         statuses.update({status.workflow_id: status for status in list_statuses(identities[index:index + 100])})

@@ -26,11 +26,22 @@ const UNSUPPORTED: ReviewReason = { rank: 3, text: 'The source may not support i
   advice: 'From an automatic check. Often wrong on real documents.', caveat: 'automatic check, often wrong' }
 const DISAGREE: ReviewReason = { rank: 4, text: 'Automatic checks disagree', short: 'checks differ',
   advice: 'Two checks gave opposite answers. Read the passage yourself.', caveat: 'two gave opposite answers' }
+const ASSESSMENT = {
+  token: { rank: 4, text: 'Uncertain model reading', short: 'uncertain reading',
+    advice: 'The extraction model gave part of this reading a low probability. Compare it with the source.', caveat: 'model estimate' },
+  embedding: { rank: 4, text: 'Unusual value for this field', short: 'unusual value',
+    advice: 'This value differs from others in the same field. Check it against the source.', caveat: 'field comparison' },
+  unavailable: { rank: 3, text: 'No automatic signal available', short: 'no signal',
+    advice: 'The available techniques could not assess this value. Check it in the source.', caveat: 'no assessment' },
+} satisfies Record<string, ReviewReason>
+
+export const assessmentNotes = (row: RailRow): ReviewReason[] =>
+  (row.assessmentReasons ?? []).map(technique => ASSESSMENT[technique])
 
 /** The reason a value asks to be checked first, or none. A check that failed, could not run or never ran gives none:
  *  no verdict is not a verdict against the value, so it keeps its document place, as a supported one does. It reads the
  *  extracted value's reason, which a decision leaves as it was, so deciding a value never moves it. */
-export function reviewReason(row: RailRow): ReviewReason | null {
+function sourceReason(row: RailRow): ReviewReason | null {
   if (row.reason === 'Source not found' && !row.disagreement && (row.value === null || typeof row.value !== 'object')) return NO_SOURCE
   // Different readings are a fact to act on, so they outrank a link's doubt: that reason can settle, this one never.
   if (row.disagreement) return READINGS
@@ -41,11 +52,26 @@ export function reviewReason(row: RailRow): ReviewReason | null {
   return null
 }
 
+export function reviewReasons(row: RailRow): ReviewReason[] {
+  const source = sourceReason(row)
+  if (source === NO_SOURCE || source === READINGS) return [source]
+  const reasons = source ? [source] : []
+  reasons.push(...assessmentNotes(row))
+  return reasons.sort((a, b) => a.rank - b.rank)
+}
+export function reviewReason(row: RailRow): ReviewReason | null {
+  const reasons = reviewReasons(row)
+  return reasons.find(reason => !row.settledReasons?.has(reason.text)) ?? reasons[0] ?? null
+}
+export function reasonNames(row: RailRow): string[] {
+  const reasons = reviewReasons(row)
+  return reasons.length ? reasons.map(reason => reason.text) : ['']
+}
 export const checkReason = (row: RailRow) => reviewReason(row)?.text ?? null
 /** The reason as a row says it: an automatic check's with how far to trust it. */
 export const rowReason = (row: RailRow) => {
-  const reason = reviewReason(row)
-  return reason && (reason.caveat ? `${reason.text} · ${reason.caveat}` : reason.text)
+  const reasons = reviewReasons(row)
+  return reasons.length ? reasons.map(reason => reason.caveat ? `${reason.text} · ${reason.caveat}` : reason.text).join(' · ') : null
 }
 /** Whether the value comes first now: it has a reason, and this review has not shown that reason to be noise. */
 export const checkFirst = (row: RailRow) => !row.settled && reviewReason(row) !== null
@@ -130,7 +156,7 @@ export function reviewTallies(items: readonly QueueItem[], here?: ReadonlySet<st
       : row.kind === 'to-check' ? LEFT : row.kind === 'edited' || row.kind === 'rejected' ? WRONG : null
     if (says === null) continue
     whole.set(ownerKey, Math.max(whole.get(ownerKey) ?? FINE, says))
-    for (const reason of row.partReasons?.length ? row.partReasons : [checkReason(row) ?? '']) {
+    for (const reason of row.partReasons?.length ? row.partReasons : reasonNames(row)) {
       const tally = seen.get(reason) ?? { owners: new Set<string>(), left: 0 }
       tally.owners.add(ownerKey)
       if (says === LEFT) tally.left += 1
@@ -150,7 +176,7 @@ export const LEARN_AFTER = 3
  *  shortcut: three is a placeholder, no review decisions exist yet to set it from; calibrate when they do. */
 export function settledReasons(tallies: ReadonlyMap<string, ReasonTally>, kept: ReadonlySet<string>): Set<string> {
   if ((tallies.get('')?.wrong ?? 0) > 0) return new Set()
-  return new Set([NOT_EXACT, UNSUPPORTED, DISAGREE].map((reason) => reason.text).filter((reason) => {
+  return new Set([NOT_EXACT, UNSUPPORTED, DISAGREE, ...Object.values(ASSESSMENT)].map((reason) => reason.text).filter((reason) => {
     const tally = tallies.get(reason)
     return tally !== undefined && !kept.has(reason) && tally.wrong === 0 && tally.fine >= LEARN_AFTER
   }))
@@ -161,7 +187,9 @@ export function settle(model: RailModel, settled: ReadonlySet<string>): RailMode
   if (settled.size === 0) return model
   const mark = (row: RailRow): RailRow => {
     const parts = row.parts?.map(mark)
-    return { ...row, ...(parts ? { parts } : {}), ...(settled.has(checkReason(row) ?? '') ? { settled: true } : {}) }
+    const reasons = reviewReasons(row)
+    return { ...row, ...(parts ? { parts } : {}), settledReasons: settled,
+      ...(reasons.length && reasons.every(reason => settled.has(reason.text)) ? { settled: true } : {}) }
   }
   return { ...model, document: model.document.map(mark), records: model.records.map((record) => ({ ...record, rows: record.rows.map(mark) })) }
 }
