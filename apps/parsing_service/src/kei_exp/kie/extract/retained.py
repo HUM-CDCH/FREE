@@ -94,6 +94,7 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
     record_id = record_identity(source_revision, scope)
     historical = historical if historical is not None else lease.call("historical_coverage")  # fixed per generation
     old_snapshot = historical.get("snapshot") or {}
+    completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
     values, proposals = [], {}
@@ -106,19 +107,28 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
         old = prior.get(node["id"])
         lineage = []
         if old and old["id"] not in reprocess:
+            from kei_exp.kie.extract.durable import field_meaning, adapt_value
+            # An identical completed rereading still finishes a provisional document field.
+            confirms_document = (
+                complete and scope == "document-fields" and node.get("valueSource") == "document"
+                and value is not None and value == old["modelValue"]
+                and old["grounding"] == "provisional" and not completed_document_fields.get(old["id"])
+                and field_meaning(old["node"]) == field_meaning(node)
+            )
             # Empty remaining-source output never erases a saved contribution; a fresh disagreement is saved.
             # Identical carried values retain their original selection too.
-            if not disagreement and (value is None or (value == old["modelValue"] and not (isinstance(value,list) and scope == "document"))):
+            if not confirms_document and not disagreement and (
+                value is None or (value == old["modelValue"] and not (isinstance(value, list) and scope == "document"))
+            ):
                 continue
-            from kei_exp.kie.extract.durable import field_meaning, adapt_value
-            if field_meaning(old["node"]) == field_meaning(node):
+            if confirms_document or field_meaning(old["node"]) == field_meaning(node):
                 conflicts = []
                 if scope == "document":
                     value, disagreement, conflicts = adopted(node, adapt_value(old["node"], node, old["modelValue"]),
                                                              old.get("disagreement", []), value, disagreement)
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
-                if value == old["modelValue"] and disagreement == old.get("disagreement", []):
+                if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
                     continue
                 lineage = [old_snapshot["id"] + ":" + old["id"]]
         evidence = []
