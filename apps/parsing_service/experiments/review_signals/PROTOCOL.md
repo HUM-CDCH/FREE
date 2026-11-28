@@ -12,7 +12,7 @@ Fonti: [design_draft.md](../../../../design_draft.md) 636-693, 742-743, 821, 823
 - Errore se: contenuto sbagliato, record sbagliato (copia in eccesso o occorrenza di un altro record, via `similarity`/`occurrences`), oppure nessuna Evidence collegata lo sostiene (`bind_gold`). I motivi sovrapposti si conservano.
 - Endpoint primario: tutti e tre i motivi. Secondario: solo contenuto o record, perché «Evidence assente» coincide con un indizio.
 - Omissioni: report separato, fuori dall'ordine.
-- Casi ambigui (binding grossolani, perdita OCR, parafrasi): adjudication manuale → DOMANDA.
+- Casi ambigui (binding grossolani, perdita OCR, parafrasi): giudizio cieco dell’autore, applicato prima della taratura (§§9–10).
 
 ## 3. Fornitura di errori
 - Promozione solo su errori veri del modello:
@@ -20,14 +20,14 @@ Fonti: [design_draft.md](../../../../design_draft.md) 636-693, 742-743, 821, 823
   - Casi difficili: record adiacenti simili, valori ripetuti, intestazioni ripetute, righe a cavallo di pagina, valori rari corretti, letture sbagliate ripetute.
   - OCR: (a) sostituzioni di caratteri iniettate nel parse canonico prima dell'estrazione (proxy controllato, riportato a parte); (b) scansioni degradate con l'OCR reale sul server.
 - Diagnostica fuori promozione: mutazioni dopo l'estrazione (scambio di valore e citazione fra record dello stesso Campo, scambio della sola citazione fra valori uguali, controlli intatti abbinati). Bersagli fissati prima dello scoring; nessun logprob per i valori cambiati.
-- Lingue: famiglie di template in inglese, danese e altre → DOMANDA.
+- Lingue dei template: en, da, de, sv, nb, fr (§9).
 
 ## 4. Punteggi (più alto = prima)
 - **Token**: media di −logprob dei token scelti, pesata per la sovrapposizione in byte con il payload dello scalare (escluse virgolette, chiavi e delimitatori).
   - `logprobs: true` aggiunto al corpo solo nel runner, in cattura e in replay; sidecar sigillato con byte e logprob.
   - Sentinella on/off sullo stesso input: se l'uscita cambia oltre la variabilità fra ripetizioni, configurazione separata.
   - vLLM sul server è senza `--logprobs-mode` (default); l'effetto della grammatica sui logprob riportati non è verificato.
-  - Attribuzione: Article seguendo la chiamata del valore fino all'assemblaggio; Catalog unificato → DOMANDA.
+  - Attribuzione: Article e Catalog unificato seguono le catture fino all’assemblaggio (§9).
   - Astensione con motivo: fusioni ambigue, JSON riparato, valori riscritti, provider senza logprob. Mai somiglianza del testo.
 - **NLI** (mDeBERTa-v3-base-xnli multilingue): 1 − max P(entailment) sui passaggi collegati.
   - Ipotesi a template per lingua con record, Campo e valore tipizzato; premessa con intestazioni e riga di tabella se presenti.
@@ -87,3 +87,10 @@ Una versione che manca un criterio su un holdout sufficiente è respinta; ritara
 - Modelli: mDeBERTa-v3-base-xnli multilingue, multilingual-e5-base; girano sul server del vLLM.
 - Codice di analisi in experiments/review_signals (fuori dal sigillo di synthetic_pdf); in synthetic_pdf solo cattura logprob, generatore, varianti OCR, input.pdf.
 - NLI ed embedding in un container temporaneo dall'immagine vllm/vllm-openai sul server, a estrazioni ferme.
+
+
+## 10. Conferma preregistrata
+
+La [preregistrazione v1](CONFIRMATION.md) fissa le famiglie nuove, i tre bracci Studio aggiuntivi
+e la verifica per lingua e metodo. La scheda cieca si prepara prima della taratura. Il report
+registra i verdetti applicati e il digest delle etichette. Il pilot con giudizi pendenti resta esplorativo.

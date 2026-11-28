@@ -221,3 +221,123 @@ def test_tied_scores_share_one_precision_whatever_their_row_order():
     tied = [(0.0, True), (0.0, False), (0.0, False), (0.0, False)]
     assert _auroc_ap(tied) == (0.5, 0.25) and _auroc_ap(tied[::-1]) == (0.5, 0.25)
     assert _auroc_ap([(2.0, True), (1.0, False), (1.0, True)]) == (0.75, (1 / 1 + 1 * 2 / 3) / 2)
+
+
+def test_margin_uses_the_least_decisive_overlapping_token_and_abstains_on_old_captures():
+    import math
+    import pytest
+    from experiments.review_signals.lineage import combine, token_scores
+
+    def token(byte, first, second):
+        return {"bytes": [byte], "logprob": math.log(first),
+                "top": [{"logprob": math.log(second)}, {"logprob": math.log(first)}]}
+
+    sidecar = {"tokens": [token(97, .9, .05), token(98, .51, .48), token(99, .5, .5)], "text_tokens": 2}
+    one = token_scores(sidecar, (0, 1))
+    two = token_scores(sidecar, (0, 2))
+    assert one.margin == pytest.approx(.15) and two.margin == pytest.approx(.97)
+    assert combine([one, two])["margin"] == two.margin
+    del sidecar["tokens"][1]["top"]
+    old = token_scores(sidecar, (0, 2))
+    assert old.mean == two.mean and old.maximum == two.maximum and old.margin is None
+    assert combine([one, old])["margin"] is None
+
+
+def test_verdicts_replace_both_endpoints_and_cannot_partially_apply():
+    import pytest
+    from experiments.review_signals import adjudication
+
+    pending = [{"id": k, "cell": "c", "key": k} for k in ("a", "b", "c")]
+    rows = [{"key": k, "wrong": True, "error": True, "causes": ["record"], "class": "record"} for k in ("a", "b", "c")]
+    built = {"c": {"scalars": rows}}
+    file = {"version": 1, "case_set_sha256": adjudication.fingerprint(["a", "b", "c"]),
+            "verdicts": {"a": [], "b": ["evidence"], "c": None}}
+    for invalid in (None, file, {**file, "case_set_sha256": "different"}, {**file, "verdicts": {"a": []}}):
+        with pytest.raises(ValueError):
+            adjudication.apply(pending, built, invalid)
+        assert all(r["class"] == "record" for r in rows)
+    file["verdicts"]["c"] = ["ocr", "evidence"]
+    result = adjudication.apply(pending, built, file)
+    assert result["resolved"] == 3 and result["status"] == "adjudicated"
+    assert [(r["wrong"], r["error"], r["class"]) for r in rows] == [
+        (False, False, None), (False, True, "evidence"), (True, True, "ocr")]
+    assert rows[-1]["causes"] == ["content", "evidence"]
+
+
+def test_registered_families_pair_sources_and_holdout_has_thirty_independent_seeds():
+    from collections import defaultdict
+    from experiments.review_signals import registration
+
+    config, ids = registration.design()
+    tuning = set(ids)
+    families = defaultdict(list)
+    for doc in config["documents"]:
+        families[doc["seed"]].append(doc)
+    assert len(tuning) == 108 and len(families) == 36
+    assert sum(all(d["id"] not in tuning for d in docs) for docs in families.values()) == 30
+    for docs in families.values():
+        assert len({doc["id"] in tuning for doc in docs}) == 1
+        assert {(doc["locale"], registration.cohort(doc)) for doc in docs} == {
+            (locale, cohort) for locale in registration.LOCALES for cohort in registration.COHORTS}
+
+
+def test_registered_bounds_exclude_injected_ocr_and_do_not_pool_languages_or_methods():
+    from experiments.review_signals import registration
+
+    def doc(family, cohort):
+        arms = {arm: {"error@0.1": 0, "error@0.2": int(arm.startswith("studio+"))}
+                for arm in ["studio", "random", *(f"studio+{t}" for t in registration.CHALLENGERS)]}
+        return {"split": "holdout", "method": "catalog", "locale": "da", "cohort": cohort, "family": family,
+                "errors": 2, "classes": {"content": 2}, "arms": arms,
+                "coverage": {t: {"judged_eligible": 8, "eligible": 10} for t in registration.CHALLENGERS}}
+
+    docs = [doc("a", "native"), doc("a", "scan"), doc("b", "native"), doc("c", "injected")]
+    docs[-1]["errors"] = 999
+    results = registration.comparisons(docs)
+    entry = results["da/catalog"]
+    assert entry["families"] == 2 and entry["classes"] == {"content": 6} and not entry["sufficient_supply"]
+    assert entry["signals"]["token_margin"] == {"eligible": 30, "judged_eligible": 24, "coverage": .8, "ordering_met": True}
+    bound = entry["bounds"]["token_margin vs random @0.2"]
+    assert bound["difference"] == bound["lower"] == .5 and bound["level"] == .05 / 144
+    assert not results["da/article-full"]["bounds"] and not results["en/catalog"]["bounds"]
+
+
+def test_registration_rejects_changed_sources_missing_cells_and_conflicting_splits(tmp_path):
+    import pytest
+    from experiments.review_signals import registration
+    from experiments.synthetic_pdf.run import cells
+
+    config, tuning = registration.design()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    ledger = [{"cell": c["id"], "status": "failed"} for c in cells(config)]
+    spec = next(d for d in config["documents"] if registration.cohort(d) == "scan")
+    c = next(c for c in cells(config) if c["document"] == spec["id"])
+    pop = {c["id"]: {"document": c["document"], "method": c["method"], "provider": c["provider"], "spec": spec}}
+    next(s for s in ledger if s["cell"] == c["id"]).update(status="prepared", population_sha256="example")
+    parse = tmp_path / "documents" / spec["id"] / "parse"
+    parse.mkdir(parents=True)
+    (parse / "parsing.json").write_text('{"transcriber": "surya"}')
+    registration.verify(tmp_path, set(tuning), pop, ledger)
+    for split, states in [(set(tuning[1:]), ledger), (set(tuning), ledger[:-1])]:
+        with pytest.raises(ValueError):
+            registration.verify(tmp_path, split, pop, states)
+    (parse / "parsing.json").write_text('{"transcriber": "native"}')
+    with pytest.raises(ValueError, match="transcriber"):
+        registration.verify(tmp_path, set(tuning), pop, ledger)
+
+
+def test_prepared_labels_cannot_change_after_sealing(tmp_path):
+    import hashlib
+    import pytest
+    from experiments.review_signals.adjudication import populations
+
+    folder = tmp_path / "populations"
+    folder.mkdir()
+    data = folder / "c.json"
+    data.write_text('{"scalars": []}')
+    seal = hashlib.sha256(data.read_bytes()).hexdigest()
+    (tmp_path / "cells.json").write_text(json.dumps([{"cell": "c", "status": "prepared", "population_sha256": seal}]))
+    assert populations(tmp_path) == {"c": {"scalars": []}}
+    data.write_text('{"scalars": [1]}')
+    with pytest.raises(ValueError, match="population changed"):
+        populations(tmp_path)

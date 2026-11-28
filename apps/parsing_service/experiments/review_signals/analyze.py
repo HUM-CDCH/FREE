@@ -20,8 +20,10 @@ from itertools import combinations
 from pathlib import Path
 
 from experiments.extraction.manifest import read
+from experiments.review_signals import adjudication as review, registration
 from experiments.review_signals.population import population
 from experiments.review_signals.snapshot import scalars as snapshot_scalars
+from experiments.synthetic_pdf.run import checked
 
 STUDIO = Path(__file__).resolve().parents[4] / "apps" / "studio"
 MODELS = {"nli": {"repo": "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"},
@@ -39,11 +41,24 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def model_inputs(built: dict) -> dict:
+    rows = built["scalars"]
+    return {"pairs": [{"premise": text, "hypothesis": r["hypothesis"]} for r in rows for text in r["premises"]],
+            "texts": [r["embedding_text"] for r in rows],
+            "evidence_texts": [r.get("embedding_evidence_text") for r in rows]}
+
+
 def prepare(dataset: Path, results: Path, work: Path, revisions: dict):
     work.mkdir(parents=True, exist_ok=True)
     (work / "populations").mkdir(exist_ok=True)
     documents, cells = {}, []
-    for cell in sorted((results / "cells").iterdir()):
+    manifest = read(results / "manifest.json")
+    checked(dataset, manifest["dataset"])
+    checked(dataset, read(dataset / "inputs.json")["files"])
+    checked(dataset, read(dataset / "parses.json")["files"])
+    checked(results, read(results / "seal.json")["files"])
+    for entry in sorted(manifest["cells"], key=lambda c: c["id"]):
+        cell = results / "cells" / entry["id"]
         status = read(cell / "finished.json")["status"] if (cell / "finished.json").exists() else "unfinished"
         if status != "completed":
             cells.append({"cell": cell.name, "status": status})
@@ -52,14 +67,11 @@ def prepare(dataset: Path, results: Path, work: Path, revisions: dict):
         if not built["scalars"]:  # snapshot admission: a nonempty population (design_draft.md, «ammissione»)
             cells.append({"cell": cell.name, "status": "empty_population"})
             continue
-        cells.append({"cell": cell.name, "status": "prepared", "replayed_exactly": built["replayed_exactly"]})
-        (work / "populations" / f"{cell.name}.json").write_text(json.dumps(built, ensure_ascii=False))
-        pairs = [{"premise": premise, "hypothesis": s["hypothesis"]} for s in built["scalars"] for premise in s["premises"]]
-        documents[cell.name] = {
-            "pairs": pairs,
-            "texts": [s["embedding_text"] for s in built["scalars"]],
-            "evidence_texts": [s.get("embedding_evidence_text") for s in built["scalars"]],
-        }
+        path = work / "populations" / f"{cell.name}.json"
+        path.write_text(json.dumps(built, ensure_ascii=False))
+        cells.append({"cell": cell.name, "status": "prepared", "replayed_exactly": built["replayed_exactly"],
+                      "population_sha256": digest(path)})
+        documents[cell.name] = model_inputs(built)
         print(f"prepared {cell.name}: {len(built['scalars'])} scalars, replayed exactly {built['replayed_exactly']}",
               flush=True)
     models = {name: {**spec, "revision": revisions[name]} for name, spec in MODELS.items()}
@@ -107,12 +119,13 @@ def scored(built: dict, scores: dict) -> tuple[list[dict], float, float | None]:
         at += span
         row["nli"] = 1 - max(found) if found and None not in found else None
         row["nli_reason"] = None if row["nli"] is not None else "input_limit" if found else "no_evidence"
-        if found_probs and None not in found_probs:
+        if found_probs and all(p and "entailment" in p and "contradiction" in p for p in found_probs):
             ratios = []
             for p in found_probs:
-                ent, con = p.get("entailment", 0.0), p.get("contradiction", 0.0)
-                ratios.append(ent / (ent + con) if ent + con > 0 else 0.5)
-            row["nli_ratio"] = 1 - max(ratios)
+                ent, con = p["entailment"], p["contradiction"]
+                if ent + con > 0:
+                    ratios.append(ent / (ent + con))
+            row["nli_ratio"] = 1 - max(ratios) if len(ratios) == len(found_probs) else None
         else:
             row["nli_ratio"] = None
     knn_results, knn_seconds = _knn_distances(rows, scores["vectors"], missing_reason=lambda _: "input_limit")
@@ -412,6 +425,13 @@ def distinct_reasons(rows: list[dict], thresholds: dict, techniques) -> dict[str
 
 def studio_walks(documents: dict, work: Path, name: str) -> dict:
     """Run the Studio harness (apps/studio/experiments/review-signals) over every document and arm."""
+    if len(documents) > 16:
+        walked = {}
+        names = list(documents)
+        for start in range(0, len(names), 16):
+            chunk = {key: documents[key] for key in names[start:start + 16]}
+            walked.update(studio_walks(chunk, work, f"{name}-{start:04}"))
+        return walked
     source, target = work / f"harness-{name}.json", work / f"walked-{name}.json"
     source.write_text(json.dumps(documents, ensure_ascii=False))
     subprocess.run(["pnpm", "exec", "vitest", "run", "--config", "experiments/review-signals/vitest.config.ts",
@@ -455,11 +475,31 @@ def bootstrap(per_document: list[dict], first: str, second: str, key: str, compa
             "level": level, "families": len(names)}
 
 
-def report(dataset: Path, work: Path, tuning_documents: set[str]):
+def report(dataset: Path, work: Path, tuning_documents: set[str], *, decisions=None, provisional=False, registered=False, output=None):
+    if registered and provisional:
+        raise ValueError("a registered report requires completed blind review")
+    built = review.populations(work)
+    pending = review.cases(dataset, built, registered=registered)
+    label_status = review.apply(pending, built, decisions, provisional=provisional)
+    statuses = read(work / "cells.json")
     scores = read(work / "scores.json")
     if scores.get("inputs_sha256") != digest(work / "inputs.json"):
         raise ValueError("scores.json was not computed from this inputs.json")
-    built = {p.stem: read(p) for p in sorted((work / "populations").glob("*.json"))}
+    if set(scores["documents"]) != set(built):
+        raise ValueError("score and population cell sets differ")
+    if registered:
+        pinned = {name: {**model, "revision": registration.REVISIONS[name]} for name, model in MODELS.items()}
+        if scores["models"] != pinned:
+            raise ValueError("scoring models differ from the registration")
+        registration.verify(dataset, tuning_documents, built, statuses)
+        inputs = read(work / "inputs.json")
+        if (inputs["models"] != scores["models"] or set(inputs["documents"]) != set(built)
+                or any(inputs["documents"][n] != model_inputs(pop) for n, pop in built.items())):
+            raise ValueError("registered model inputs differ from the prepared population")
+        del inputs
+    output = work if output is None else output
+    output.mkdir(parents=True, exist_ok=True)
+    techniques = (*TECHNIQUES, *registration.CHALLENGERS)
     rows, knn_seconds, knn_ev_seconds = {}, {}, {}
     for name, each in built.items():
         rows[name], knn_seconds[name], knn_ev_seconds[name] = scored(each, scores["documents"][name])
@@ -486,10 +526,19 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
         if any("embedding_evidence" in r for n in tune for r in rows[n]) else None,
     }
 
+    for own in rows.values():
+        for r in own:
+            r["token_margin"] = r.get("token_margin")
+            r["token_margin_reason"] = r["token_reason"] or ("no_top_two" if r["token_margin"] is None else None)
+            r["nli_ratio_reason"] = r["nli_reason"] or ("no_class_probabilities" if r["nli_ratio"] is None else None)
+            small = r["field_size"] < 10
+            r["embedding_zscore"] = None if small else r["embedding_zscore_raw"]
+            r["embedding_zscore_reason"] = "population" if small else r["embedding_base"]
+
     # Each threshold maximizes Studio + technique's recall at 20% work on tuning documents; fewer flags on a tie.
     # Candidates: the tuning multiset scores at fixed upper quantiles, their maximum, and no flag at all.
     thresholds, tuning_recall = {}, {}
-    for technique in TECHNIQUES:
+    for technique in techniques:
         values = sorted(r[technique] for n in tune for r in rows[n] if r[technique] is not None)
         candidates = sorted({values[min(len(values) - 1, math.ceil(q * (len(values) - 1)))] for q in QUANTILES}
                             | {values[-1]}) + [math.inf] if values else [math.inf]
@@ -497,7 +546,7 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
         documents = {name: harness_document(built[name], rows[name], {
             arm: {"checks": check(rows[name], flags_of(rows[name], {technique: threshold}, [technique]))}
             for arm, threshold in arms.items()}) for name in tune}
-        walked = studio_walks(documents, work, f"tune-{technique}")
+        walked = studio_walks(documents, output, f"tune-{technique}")
 
         def objective(arm):
             flagged = sum(r[technique] is not None and r[technique] >= arms[arm] for n in tune for r in rows[n])
@@ -510,22 +559,23 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
     documents = {}
     for name in rows:
         own = dict(arms)
-        for technique in TECHNIQUES:
+        for technique in techniques:
             own[f"studio+{technique}"] = {"checks": check(rows[name], flags_of(rows[name], thresholds, [technique]))}
         own["studio+all"] = {"checks": check(rows[name], flags_of(rows[name], thresholds, TECHNIQUES))}
         own["studio+all_distinct"] = {"distinct": distinct_reasons(rows[name], thresholds, TECHNIQUES)}
         documents[name] = harness_document(built[name], rows[name], own)
-    walked = studio_walks(documents, work, "report")
+    walked = studio_walks(documents, output, "report")
 
     variant_keys = [k for k in ("token_max", "nli_ratio", "embedding_zscore", "embedding_evidence")
                     if any(r.get(k) is not None for n in rows for r in rows[n])]
-    per_document, adjudication = [], []
+    per_document = []
     for name, each in built.items():
         own = rows[name]
         spec = each["spec"]
         result = {"cell": name, "document": each["document"], "family": family(each),
                   "split": "tuning" if name in tune else "holdout", "method": each["method"],
-                  "strategy": each["strategy"], "locale": spec.get("locale", "en"),
+                  "strategy": each["strategy"], "provider": each.get("provider"),
+                  "cohort": registration.cohort(spec), "locale": spec.get("locale", "en"),
                   "injected_ocr": bool(spec.get("ocr_substitutions")), "scalars": len(own),
                   "errors": sum(r["error"] for r in own), "wrong": sum(r["wrong"] for r in own),
                   "replayed_exactly": each["replayed_exactly"], "excluded": each["excluded"],
@@ -536,17 +586,9 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
         for r in own:
             if r["class"]:
                 result["classes"][r["class"]] = result["classes"].get(r["class"], 0) + 1
-            adj_reasons = []
-            if r["ambiguous"]:
-                adj_reasons.append("ambiguous_evidence")
-            if r.get("ownership_disputed"):
-                adj_reasons.append("ownership_disputed")
-            if adj_reasons:
-                adjudication.append({"cell": name, "key": r["key"], "field": r["field"], "value": r["scalar"],
-                                     "causes": r["causes"], "reasons": adj_reasons})
         orders = dict(walked[name])
         scalar_orders = {arm: scalar_order_from_actions(own, actions) for arm, actions in walked[name].items()}
-        for technique in TECHNIQUES:
+        for technique in techniques:
             orders[technique] = alone(own, technique)
             scalar_orders[technique] = alone_order(own, technique)
         for hint in ("no_source", "not_exact"):
@@ -567,7 +609,7 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
             **scalar_measured(own, oracle_order(own, "wrong"), "wrong"),
         }
         result["scalar_arms"]["random"] = scalar_random_arm(own)
-        for technique in TECHNIQUES:
+        for technique in techniques:
             result["ranking"][technique] = {
                 "error": ranking_stats(own, technique, "error"),
                 "wrong": ranking_stats(own, technique, "wrong"),
@@ -582,10 +624,13 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
                 "ranking": {"error": ranking_stats(own, variant, "error"),
                             "wrong": ranking_stats(own, variant, "wrong")},
             }
-        for technique in TECHNIQUES:
+        for technique in techniques:
             prerequisite = {"token": lambda r: r["token_reason"] != "no_logprobs",
                             "nli": lambda r: bool(r["premises"]),
-                            "embedding": lambda r: r["field_size"] >= minimum}[technique]
+                            "embedding": lambda r: r["field_size"] >= minimum,
+                            "embedding_zscore": lambda r: r["field_size"] >= 10,
+                            "nli_ratio": lambda r: bool(r["premises"]),
+                            "token_margin": lambda r: r["token_reason"] != "no_logprobs"}[technique]
             eligible = [r for r in own if prerequisite(r)]
             reasons = {}
             for r in own:
@@ -607,8 +652,8 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
                              if "embedding_evidence_seconds" in server and knn_ev_seconds[name] is not None else None}
         per_document.append(result)
 
-    names = ["oracle", "random", "studio", "studio-no_source", "studio-not_exact", *TECHNIQUES, "no_source",
-             "not_exact", *(f"studio+{t}" for t in TECHNIQUES), "studio+all", "studio+all_distinct"]
+    names = ["oracle", "random", "studio", "studio-no_source", "studio-not_exact", *techniques, "no_source",
+             "not_exact", *(f"studio+{t}" for t in techniques), "studio+all", "studio+all_distinct"]
 
     def aggregate(selected, endpoint, arm_field="arms"):
         errors = sum(d["errors" if endpoint == "error" else "wrong"] for d in selected)
@@ -627,7 +672,7 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
               "holdout": [d for d in per_document if d["split"] == "holdout"],
               "holdout, injected OCR": [d for d in per_document if d["split"] == "holdout" and d["injected_ocr"]],
               "holdout, no injection": [d for d in per_document if d["split"] == "holdout" and not d["injected_ocr"]]}
-    for key in ("method", "locale"):
+    for key in ("method", "locale", "cohort"):
         for value in sorted({d[key] for d in per_document}):
             groups[f"holdout, {key} {value}"] = [d for d in per_document if d["split"] == "holdout" and d[key] == value]
     summary = {group: {endpoint: aggregate(selected, endpoint, "arms") for endpoint in ("error", "wrong")}
@@ -659,13 +704,29 @@ def report(dataset: Path, work: Path, tuning_documents: set[str]):
               "summary": summary, "macro_summary": macro_summary,
               "scalar_summary": scalar_summary, "scalar_macro_summary": scalar_macro_summary,
               "comparisons": comparisons, "scalar_comparisons": scalar_comparisons,
-              "latency_p95_seconds_per_100_scalars": latency, "cells": read(work / "cells.json"),
-              "adjudication": len(adjudication),
+              "latency_p95_seconds_per_100_scalars": latency, "cells": statuses,
+              "adjudication": len(pending), "label_status": label_status,
               "server": {k: scores[k] for k in ("device", "gpu", "torch", "transformers", "models", "load_seconds",
                                                  "peak_memory_bytes")},
               "documents": per_document}
-    (work / "adjudication.json").write_text(json.dumps(adjudication, ensure_ascii=False, indent=1))
-    (work / "report.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    result["labels_sha256"] = review.fingerprint([
+        (name, row["key"], row["error"], row["wrong"], row["class"], row["causes"])
+        for name in sorted(built) for row in built[name]["scalars"]])
+    if registered:
+        result["registration"] = {"version": 1, "dataset_config_sha256": digest(dataset / "config.json"),
+                                  "tuning_documents_sha256": review.fingerprint(sorted(tuning_documents))}
+        result["registered_comparisons"] = registration.comparisons(per_document)
+    if provisional and decisions is None:
+        index = {(name, row["key"]): row for name, pop in built.items() for row in pop["scalars"]}
+        queue = []
+        for case in pending:
+            row = index[case["cell"], case["key"]]
+            reasons = [why for why, active in (("ambiguous_evidence", row["ambiguous"]),
+                                               ("ownership_disputed", row.get("ownership_disputed"))) if active]
+            queue.append({"cell": case["cell"], "key": row["key"], "field": row["field"], "value": row["scalar"],
+                          "causes": row["causes"], "reasons": reasons})
+        (output / "adjudication.json").write_text(json.dumps(queue, ensure_ascii=False, indent=1))
+    (output / "report.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
     return result
 
 

@@ -9,8 +9,10 @@ whose origin cannot be shown abstains with a reason.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
+from dataclasses import dataclass
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -106,24 +108,46 @@ def json_spans(text: str) -> tuple[dict, set] | None:
     return (spans, duplicates) if rest in ("", "```") else None
 
 
-def token_doubts_pair(sidecar: dict, span: tuple[int, int]) -> tuple[float | None, float | None]:
-    """Mean negative log-probability of the emitted tokens over `span`, weighted by byte overlap, and the largest of
-    any token overlapping it."""
+@dataclass(frozen=True)
+class TokenScores:
+    mean: float | None = None
+    maximum: float | None = None
+    margin: float | None = None
+    reason: str | None = None
+
+
+def token_scores(sidecar: dict, span: tuple[int, int]) -> TokenScores:
+    """Chosen-token NLL and the largest top-two probability-margin doubt over overlapping tokens."""
     start, end = span
-    position = total = weight = 0.0
-    worst = None
+    position, total, weight = 0, 0.0, 0.0
+    worst, margins = None, []
     for token in sidecar["tokens"][:sidecar["text_tokens"]]:
         size = len(token["bytes"])
         inside = max(0, min(position + size, end) - max(position, start))
-        if inside and size and token["logprob"] is None:
-            return None, None
-        if inside and size:
-            nll = -token["logprob"]
-            weight += inside / size
-            total += inside / size * nll
-            worst = nll if worst is None or nll > worst else worst
         position += size
-    return (total / weight, worst) if weight else (None, None)
+        if not inside:
+            continue
+        if token["logprob"] is None:
+            return TokenScores(reason="null_logprob")
+        nll = -token["logprob"]
+        weight += inside / size
+        total += inside / size * nll
+        worst = nll if worst is None else max(worst, nll)
+        alternatives = [a.get("logprob") for a in token.get("top") or []]
+        if len(alternatives) < 2 or not all(isinstance(v, (float, int)) and math.isfinite(v) and v <= 0
+                                            for v in alternatives):
+            margins.append(None)
+        else:
+            first, second = sorted(alternatives, reverse=True)[:2]
+            margins.append(1 - (math.exp(first) - math.exp(second)))
+    if not weight:
+        return TokenScores(reason="no_span")
+    return TokenScores(total / weight, worst, max(margins) if None not in margins else None)
+
+
+def token_doubts_pair(sidecar: dict, span: tuple[int, int]) -> tuple[float | None, float | None]:
+    scores = token_scores(sidecar, span)
+    return scores.mean, scores.maximum
 
 
 def token_doubt(sidecar: dict, span: tuple[int, int]) -> float | None:
@@ -249,16 +273,16 @@ class Tracer:
             stack.enter_context(patch.object(unified, "_artifact", artifact))
             yield
 
-    def found_doubt(self, found) -> tuple[float | None, float | None, str | None]:
+    def found_doubt(self, found) -> TokenScores:
         _, origin = self.found.get(id(found), (None, None))
         if origin is None or origin["call"] is None:
-            return None, None, "no_capture"
+            return TokenScores(reason="no_capture")
         raw = origin["answer"]
         for step in origin["raw"]:
             raw = raw[step] if isinstance(raw, dict | list) and (step in raw if isinstance(raw, dict)
                                                                  else step < len(raw)) else None
         if not (raw == found.value and type(raw) is type(found.value)):
-            return None, None, "coerced"
+            return TokenScores(reason="coerced")
         return self.reply_doubt(origin["call"], origin["raw"])
 
     def catalog_doubts(self, artifact: dict) -> dict:
@@ -274,7 +298,7 @@ class Tracer:
                 if entry.windows > 1:
                     # `_merged` joins equal observations of several windows into one candidate: the others' replies
                     # contributed too, unrecorded. shortcut: abstain; trace `_merged` if long entries matter.
-                    result[(number, path)] = combine([(None, None, "several_windows")])
+                    result[(number, path)] = combine([TokenScores(reason="several_windows")])
                     continue
                 sources = ([each for each in entry.found if kept(each) and each.path == path] or
                            [each for each in entry.found if each.kind == "proposed" and each.item is None
@@ -282,46 +306,45 @@ class Tracer:
                 result[(number, path)] = combine([self.found_doubt(each) for each in sources if each.value == value])
         for path, value in scalar_leaves(document):
             if any(isinstance(step, int) for step in path) and self.document.windows > 1:
-                result[(None, path)] = combine([(None, None, "several_windows")])  # window-local list positions
+                result[(None, path)] = combine([TokenScores(reason="several_windows")])  # window-local list positions
                 continue
             # Only a window's candidates are assembled (`unified.document`); they are proposals by then.
             result[(None, path)] = combine([self.found_doubt(each) for each in self.document.found
                                             if each.kind == "proposed" and each.path == path and each.value == value])
         return result
 
-    def reply_doubt(self, call: str, raw: tuple) -> tuple[float | None, float | None, str | None]:
+    def reply_doubt(self, call: str, raw: tuple) -> TokenScores:
         clock = time.monotonic()
         try:
             return self._reply_doubt(call, raw)
         finally:
             self.seconds += time.monotonic() - clock
 
-    def _reply_doubt(self, call: str, raw: tuple) -> tuple[float | None, float | None, str | None]:
+    def _reply_doubt(self, call: str, raw: tuple) -> TokenScores:
         if not (self.calls / f"{call}.logprobs.json").exists():
-            return None, None, "no_logprobs"  # a provider registered without them
+            return TokenScores(reason="no_logprobs")  # a provider registered without them
         sidecar = read(self.calls / f"{call}.logprobs.json")
         if sidecar["tokens"] is None:
-            return None, None, "no_logprobs"
+            return TokenScores(reason="no_logprobs")
         if sidecar["text_tokens"] is None:
-            return None, None, "unspelled"
+            return TokenScores(reason="unspelled")
         parsed = json_spans(read(self.calls / f"{call}.reply.json")["text"])
         if parsed is None:
-            return None, None, "unparsed"
+            return TokenScores(reason="unparsed")
         spans, duplicates = parsed
         if any(raw[:len(d)] == d for d in duplicates):
-            return None, None, "duplicate_key"
+            return TokenScores(reason="duplicate_key")
         if raw not in spans:
-            return None, None, "no_span"
-        mean_doubt, max_doubt = token_doubts_pair(sidecar, spans[raw])
-        return (mean_doubt, max_doubt, None) if mean_doubt is not None else (None, None, "null_logprob")
+            return TokenScores(reason="no_span")
+        return token_scores(sidecar, spans[raw])
 
-    def source_doubt(self, unit_reading, candidate_path) -> tuple[float | None, float | None, str | None]:
+    def source_doubt(self, unit_reading, candidate_path) -> TokenScores:
         fields, pending = unit_reading
         if pending is None or pending["call"] is None:
-            return None, None, "no_capture"
+            return TokenScores(reason="no_capture")
         raw = raw_path(pending["answer"], fields, candidate_path)
         if raw is None:
-            return None, None, "coerced"
+            return TokenScores(reason="coerced")
         return self.reply_doubt(pending["call"], raw)
 
     def article_doubts(self) -> dict:
@@ -338,22 +361,19 @@ class Tracer:
         def contributed(entry, source):
             final, read = at(merged, entry["path"]), at(candidates[source["unit"]], source["path"])
             if not (read == final and type(read) is type(final)):  # 1 and True join as equal; their tokens differ
-                return None, None, "typed_differently"
+                return TokenScores(reason="typed_differently")
             return self.source_doubt(self.readings[id(candidates[source["unit"]])], source["path"])
         return {tuple(entry["path"]): combine([contributed(entry, source) for source in entry["sources"]])
                 for entry in origins}
 
 
-def combine(seen: list[tuple[float | None, float | None, str | None]]) -> dict:
-    """Several contributing readings: the most doubtful one, when every one was scored; one that could not be scored
-    makes the merge ambiguous, and the scalar abstains with its reason. No contributor: no origin.
-    shortcut: max over contributors is a placeholder rule; fix it with the tuning documents."""
-    reasons = sorted({reason for score, _, reason in seen if score is None})
-    if not seen or reasons:
-        return {"doubt": None, "max_doubt": None, "reason": reasons[0] if reasons else "no_origin", "sources": len(seen)}
-    return {"doubt": max(score for score, _, _ in seen),
-            "max_doubt": max(max_score for _, max_score, _ in seen),
-            "reason": None, "sources": len(seen)}
+def combine(seen: list[TokenScores]) -> dict:
+    """Every contributing reading must support the score. Retain historical NLL on captures without alternatives."""
+    reason = min((s.reason for s in seen if s.reason), default=None) if seen else "no_origin"
+    return {"doubt": max(s.mean for s in seen) if not reason else None,
+            "max_doubt": max(s.maximum for s in seen) if not reason else None,
+            "margin": max(s.margin for s in seen) if seen and all(s.margin is not None for s in seen) else None,
+            "reason": reason, "sources": len(seen)}
 
 
 def scalar_leaves(value, path=()):

@@ -1,0 +1,45 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Giudizio cieco degli scalari</title>
+<style>body{font:16px/1.5 system-ui;max-width:64rem;margin:2rem auto;padding:0 1rem}section{border-top:1px solid #999;padding:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f4f4;padding:1rem}button,select{font:inherit}label{display:inline-block;margin:.25rem}header{position:sticky;top:0;background:white;border-bottom:1px solid #888;padding:.5rem}</style>
+<h1>Giudizio cieco degli scalari</h1>
+<p>Confronta il valore e il record estratti con il PDF originale e le citazioni. Segna «Corretto» solo se il valore appartiene al record giusto e ha Evidence sufficiente. Per «Errore» scegli tutti i motivi applicabili. Usa la voce OCR in luogo di Contenuto quando il valore copia un errore di lettura del PDF. Puoi scaricare una bozza e reimportarla per continuare.</p>
+<header><span id="progress"></span> <button id="save">Scarica verdetti JSON</button> <label>Riprendi una bozza <input id="load" type="file" accept=".json"></label></header>
+<!--CASES-->
+<script>
+const sections = [...document.querySelectorAll('section')];
+const seal = 'CASE_SET_HASH';
+function verdict(s) {
+  const status = s.querySelector('select').value;
+  if (status === 'ok') return [];
+  const marks = [...s.querySelectorAll('input:checked')].map(e => e.value);
+  if (status === 'error' && marks.length && !(marks.includes('ocr') && marks.includes('content'))) return marks;
+  return null;
+}
+function refresh() {
+  for (const s of sections) for (const e of s.querySelectorAll('input')) e.disabled = s.querySelector('select').value !== 'error';
+  document.querySelector('#progress').textContent = sections.filter(s => verdict(s) !== null).length + ' / ' + sections.length + ' completati';
+}
+document.addEventListener('change', refresh);
+document.querySelector('#save').onclick = () => {
+  const verdicts = Object.fromEntries(sections.map(s => [s.dataset.id, verdict(s)]));
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(new Blob([JSON.stringify({version:1,case_set_sha256:seal,verdicts},null,2)],{type:'application/json'}));
+  link.href = url; link.download = 'verdetti.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
+};
+document.querySelector('#load').onchange = async event => {
+  try {
+    const data = JSON.parse(await event.target.files[0].text());
+    if (data.version !== 1 || data.case_set_sha256 !== seal || !data.verdicts || Object.keys(data.verdicts).length !== sections.length) throw Error();
+    for (const s of sections) {
+      const v = data.verdicts[s.dataset.id];
+      if (v !== null && (!Array.isArray(v) || v.some(x => !['record','content','ocr','evidence'].includes(x)))) throw Error();
+    }
+    for (const s of sections) {
+      const v = data.verdicts[s.dataset.id];
+      s.querySelector('select').value = v === null ? '' : v.length ? 'error' : 'ok';
+      for (const e of s.querySelectorAll('input')) e.checked = v?.includes(e.value) ?? false;
+    }
+    refresh();
+  } catch { alert('File non valido per questa scheda.'); }
+};
+refresh();
+</script></html>

@@ -272,12 +272,12 @@ def population(dataset: Path, cell: Path) -> dict:
         rows.append({**scalar, "key": key_of(value, scalar), "full_path": [*value["path"], *scalar["path"]],
                      "cell": is_cell(scalar) and not value.get("disagreement"), **hints(value, scalar),
                      "class": error_class(scalar, truth, misreadings), "token": token["doubt"],
-                     "token_max": token.get("max_doubt"), "token_reason": token["reason"], "premises": row_premises,
+                     "token_margin": token.get("margin"), "token_max": token.get("max_doubt"), "token_reason": token["reason"], "premises": row_premises,
                      "hypothesis": hypothesis(scalar, record_of(scalar, ids), row_identity(value, scalar)),
                      "embedding_text": "query: " + spelled(scalar["scalar"]),
                      "embedding_evidence_text": ("query: " + row_premises[0]) if row_premises else None})
     return {"cell": cell.name, "document": started["cell"]["document"], "method": started["cell"]["method"],
-            "strategy": strategy, "spec": truth["spec"], "values": values, "excluded": excluded(values),
+            "strategy": strategy, "provider": started["cell"]["provider"], "spec": truth["spec"], "values": values, "excluded": excluded(values),
             "omissions": omissions(truth, artifact, evidence, values), "replayed_exactly": replayed,
             "token_seconds": token_seconds,
             "fieldOrder": [node["name"] for node in started["request"]["schema"]["schemaNodes"]], "scalars": rows}
