@@ -30,6 +30,10 @@ export async function ensureStudioRole(
       await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${domain} TO ${role}`)
       await client.query(`GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA ${domain} TO ${role}`)
     }
+    // Studio reads published assessments. Only fenced KEI routines write them; project deletion cascades from the head.
+    for (const table of ['reviewJob','reviewLease','reviewTokenStage','reviewAssessment','reviewJudgment'])
+      await client.query(`REVOKE INSERT, UPDATE, DELETE ON extraction_runtime."${table}" FROM ${role}`)
+    await client.query(`REVOKE SELECT ON extraction_runtime."reviewTokenStage" FROM ${role}`)
     // Prisma Next checks the migrated contract marker on first use; only the migrations write it.
     await client.query(`GRANT USAGE ON SCHEMA prisma_contract TO ${role}`)
     await client.query(`GRANT SELECT ON ALL TABLES IN SCHEMA prisma_contract TO ${role}`)

@@ -62,7 +62,9 @@ export function durableExportTables(fixed:Fixed,values:DurablePage['values'],cho
 /** Every value of the fixed cut: the open page already holds them all; only a partial page is read again, by value pages. */
 export async function fixedDurableValues(fixed:Fixed,signal?:AbortSignal):Promise<DurablePage['values']> {
   if(fixed.page.values.length>=fixed.page.total)return fixed.page.values
-  const page=await readValues(fixed.state.extractionId,{snapshotVersion:fixed.page.snapshotVersion,feedbackVersion:fixed.page.feedbackVersion},signal)
+  const {snapshotVersion,feedbackVersion,assessmentVersion}=fixed.page
+  const page=await readValues(fixed.state.extractionId,{snapshotVersion,feedbackVersion,
+    ...(assessmentVersion===undefined?{}:{assessmentVersion})},signal)
   return page.values
 }
 

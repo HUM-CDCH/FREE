@@ -17,6 +17,16 @@ const inexact = (record: number, name: string, priority?: ReviewPriority): RailR
   ({ ...row(record, name, 'to-check', 'Not an exact match'), link: { resultPath: [], evidenceAnchorId: name, verbatim: false }, priority })
 
 describe('Check first across the saved snapshot', () => {
+  it('settles token doubt independently while a field comparison still warrants inspection', () => {
+    const approved = ['a','b','c'].map(name => ({...row(0,name,'approved'),assessmentReasons:['token'] as const}))
+    const both = {...row(0,'both'),assessmentReasons:['token','embedding'] as const}
+    const input = model([record(0,[...approved,row(0,'ordinary'),both])])
+    const settled = settledReasons(reviewTallies(oneByOneQueue(input)), new Set())
+    expect([...settled]).toEqual(['Uncertain model reading'])
+    const pending = oneByOneQueue(settle(input,settled)).filter(item => item.row.kind === 'to-check')
+    expect(keys(pending)).toEqual(['0.both','0.ordinary'])
+    expect(checkReason(pending[0].row)).toBe('Unusual value for this field')
+  })
   it('starts with no Evidence, then not-exact Evidence, then other reasons, and retains document order within each group', () => {
     const disagreement = { ...row(0, 'disagreement'), reason: 'Different readings', disagreement: [] }
     const extraction = model([

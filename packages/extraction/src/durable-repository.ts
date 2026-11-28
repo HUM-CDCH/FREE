@@ -7,7 +7,7 @@ import { parseExtractionSchema, type RecordScope, type SchemaNode } from './sche
 import { keiRunOf } from './kei-handoff.js'
 import { durableAdoptSchema, durableCommandSchema, durableCorrectionSchema, durableHeadSchema,
   durableSelectionSchema, durableStatus, durableValueSchema, durableCellApprovalSchema, plannedRecords,
-  type DurableHead, type DurableValue, type ResultPath } from './durable-contract.js'
+  valueCheckSchema, type DurableHead, type DurableValue, type ResultPath } from './durable-contract.js'
 import { tableCellReview } from './table-cell-review.js'
 import { correctionValueFits, fieldMeaning, adaptedCorrection, modelDigest, resolvedValue } from './durable-feedback.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
@@ -209,6 +209,32 @@ export async function initializeDurableExtraction(client: PoolClient, id: string
   await createAttempt(client, await readHead(client,id))
 }
 
+async function latestAssessment(client: PoolClient, extractionId: string, snapshotVersion: number): Promise<number> {
+  const {rows} = await client.query<{version:number}>(`SELECT a.version FROM extraction_runtime."reviewAssessment" a
+    JOIN extraction_runtime.snapshot s ON s.id=a."snapshotId" WHERE s."extractionId"=$1 AND s.version=$2
+    ORDER BY a.version DESC LIMIT 1`,[extractionId,snapshotVersion])
+  return rows[0]?.version ?? 0
+}
+
+/** A page reads one immutable assessment. Keep model scores and capture identities inside the worker boundary. */
+async function assessPage<T extends DurableValue>(client: PoolClient,snapshotId: string,version: number,values:T[]): Promise<T[]> {
+  if (!version || !values.length) return values
+  const {rows} = await client.query<{valueId:string; judgments:unknown}>(`SELECT j."valueId",jsonb_agg(
+    jsonb_build_object('technique',judgment->'technique','path',judgment->'path','status',judgment->'status','label',judgment->'label')
+      || CASE WHEN jsonb_typeof(judgment->'reason')='string' THEN jsonb_build_object('reason',judgment->'reason') ELSE '{}'::jsonb END
+      ORDER BY j.ordinal) AS judgments FROM extraction_runtime."reviewJudgment" j
+    JOIN extraction_runtime."reviewAssessment" a ON a.id=j."assessmentId"
+    WHERE a."snapshotId"=$1 AND a.version=$2 AND j."valueId"=ANY($3::text[]) GROUP BY j."valueId"`,
+    [snapshotId,version,values.map(v=>v.id)])
+  const byValue=new Map(rows.map(row=>[row.valueId,row.judgments]))
+  return values.map(value=>{
+    const judgments=byValue.get(value.id)
+    if (!judgments) return value
+    const check=valueCheckSchema.parse({protocol:2,judgments,...(value.check?.protocol===1?{support:value.check}:{})})
+    return {...value,check}
+  })
+}
+
 export function createDurableRepository(owner: string, source: Pool = sharedPool) {
   const owned = <T>(id: string, work: (client: PoolClient, head: DurableHead) => Promise<T>, lock = false) =>
     runtimeTransaction(source, async client => work(client, await ownedHead(client,owner,id,lock)))
@@ -243,7 +269,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const feedbackVersion = (await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1', [head.projectId])).rows[0]?.version as number ?? 0
       return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status:durableStatus(head), controlVersion:head.controlVersion,
         pendingResume:head.pendingResume, selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
-        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,feedbackVersion,counts,failure,records,recordsFinal:plan!==undefined,reading,
+        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,assessmentVersion:await latestAssessment(client,id,head.snapshotVersion),feedbackVersion,counts,failure,records,recordsFinal:plan!==undefined,reading,
         attempt:attempt?{id:attempt.id,workflowId:attempt.workflowId}:null }
     }) },
     command(id: string, raw: unknown) {
@@ -326,7 +352,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         return { selectionId:input.selectionId,controlVersion:head.controlVersion+1 }
       },true)
     },
-    page(id: string, input: { snapshotVersion?: number; feedbackVersion?: number; offset?: number; limit?: number; valueId?: string } = {}) {
+    page(id: string, input: { snapshotVersion?: number; assessmentVersion?: number; feedbackVersion?: number; offset?: number; limit?: number; valueId?: string } = {}) {
       return owned(id,async (client,head) => {
         const snapshotVersion = input.snapshotVersion ?? head.snapshotVersion
         const snapshot = (await client.query(`SELECT s.*,i."schemaRevisionId" FROM extraction_runtime.snapshot s
@@ -338,6 +364,10 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         if (!Number.isInteger(snapshotVersion) || snapshotVersion < 0 || snapshotVersion > head.snapshotVersion ||
           !Number.isInteger(feedbackVersion) || feedbackVersion < 0 || feedbackVersion > latestFeedback)
           throw new DurableInvalid('Choose a committed result and review snapshot.')
+        const latest = await latestAssessment(client,id,snapshotVersion)
+        const assessmentVersion = input.assessmentVersion ?? latest
+        if (!Number.isInteger(assessmentVersion) || assessmentVersion<0 || assessmentVersion>latest)
+          throw new DurableInvalid('Choose a published assessment of this result snapshot.')
         const corrections = await cutCorrections(client,id,snapshotVersion,feedbackVersion)
         const correctionsByValue = new Map(corrections.map(correction=>[correction.valueId,correction]))
         const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values) : []
@@ -373,10 +403,10 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const selected=input.valueId?projected.filter(value=>value.id===input.valueId):projected
         const schemaRevisionId: string = snapshot?.schemaRevisionId ?? (await client.query(
           'SELECT "schemaRevisionId" FROM extraction_runtime.selection WHERE id=$1 AND "extractionId"=$2', [head.selectionId,id])).rows[0].schemaRevisionId
-        return { extractionId:id,snapshotVersion,feedbackVersion,finalization,review,reviewCounts,status:durableStatus(head),coverage:snapshot?.coverage??null,
+        return { extractionId:id,snapshotVersion,assessmentVersion,feedbackVersion,finalization,review,reviewCounts,status:durableStatus(head),coverage:snapshot?.coverage??null,
           schemaRevisionId,schemaRevisions:await resultSchemaRevisions(client,head),
-          total:selected.length,values:selected.slice(offset,offset+limit),
-          next:offset+limit < selected.length ? {snapshotVersion,feedbackVersion,offset:offset+limit,limit} : null }
+          total:selected.length,values:await assessPage(client,snapshot?.id,assessmentVersion,selected.slice(offset,offset+limit)),
+          next:offset+limit < selected.length ? {snapshotVersion,assessmentVersion,feedbackVersion,offset:offset+limit,limit} : null }
       })
     },
     async saveCorrection(id: string, valueId: string, raw: unknown, validateEvidence: (value: DurableValue, evidence: {anchorId:string;occurrenceIds:string[]}[], sourceRevisionId: string) => Promise<Record<string,unknown> | void>) {
@@ -639,14 +669,18 @@ export async function setFeedbackIncluded(owner:string,projectId:string,input:{i
  * can reference it. Called by the existing DBOS reconciler, never a new worker. */
 export async function collectDeletedDurableGraphs(statuses:(ids:readonly string[])=>Promise<ReadonlyMap<string,string>>,source:Pool=sharedPool,
   history?:{remove:(extractionId:string,fence:number)=>Promise<boolean>;cancelQueued:(id:string)=>Promise<void>}) {
-  const rows=(await source.query(`SELECT h.id,h."projectId",h.fence FROM extraction_runtime.head h WHERE h.deleted
+  const reviewIdle = `NOT EXISTS (SELECT FROM extraction_runtime."reviewJob" j JOIN extraction_runtime.snapshot s ON s.id=j."snapshotId"
+    WHERE s."extractionId"=h.id AND j.state='running' AND j.available>clock_timestamp())`
+  const rows=(await source.query(`SELECT h.id,h."projectId",h.fence FROM extraction_runtime.head h WHERE h.deleted AND ${reviewIdle}
     AND (h."leaseUntil" IS NULL OR h."leaseUntil"<clock_timestamp())`)).rows
   let removed=0
   for(const row of rows) {
     const attempts=(await source.query('SELECT id,"workflowId" FROM extraction_runtime.attempt WHERE "extractionId"=$1',[row.id])).rows
     const captures=(await source.query('SELECT id,"reservationAttemptId","inFlight" FROM extraction_runtime.capture WHERE "extractionId"=$1',[row.id])).rows
     // An older attempt can still have native calls after its linked replacement.
-    const ids=[...attempts.map(a=>a.workflowId),...attempts.flatMap(a=>captures.map(c=>`kei-call:${a.id}:${c.id}`))]
+    const reviews=(await source.query(`SELECT l.id FROM extraction_runtime."reviewLease" l
+      JOIN extraction_runtime.snapshot s ON s.id=l."snapshotId" WHERE s."extractionId"=$1`,[row.id])).rows
+    const ids=[...reviews.map(l=>`kei-review:${l.id}`),...attempts.map(a=>a.workflowId),...attempts.flatMap(a=>captures.map(c=>`kei-call:${a.id}:${c.id}`))]
     const states=await statuses(ids),live=new Set(['PENDING','ENQUEUED','DELAYED'])
     if(history) for(const id of ids) if(states.get(id)==='ENQUEUED') await history.cancelQueued(id)
     if(ids.some(id=>live.has(states.get(id)??'')))continue
@@ -656,7 +690,7 @@ export async function collectDeletedDurableGraphs(statuses:(ids:readonly string[
     // retains every identity. A crash can retry this idempotent cleanup.
     if(history&&!await history.remove(row.id,row.fence))continue
     removed+=await runtimeTransaction(source,async client=> {
-      const current=(await client.query(`SELECT id FROM extraction_runtime.head WHERE id=$1 AND deleted AND fence=$2
+      const current=(await client.query(`SELECT id FROM extraction_runtime.head h WHERE id=$1 AND deleted AND fence=$2 AND ${reviewIdle}
         AND ("leaseUntil" IS NULL OR "leaseUntil"<clock_timestamp()) FOR UPDATE`,[row.id,row.fence])).rows[0]
       if(!current)return 0
       await client.query('DELETE FROM extraction_runtime.correction WHERE "extractionId"=$1',[row.id])

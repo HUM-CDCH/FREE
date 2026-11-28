@@ -23,7 +23,7 @@ const resultPathSchema = z.array(z.union([z.string(), z.number().int().nonnegati
 /** An optional support check records the checker's 0/1 label for each scalar it judges
  *  or why there is no label, with the input digest and checker identity. It orders the review
  *  only: never Evidence, never an Evidence status, and absent on a value no checker ran for. */
-export const valueCheckSchema = z.object({
+const supportCheckSchema = z.object({
   protocol: z.literal(1),
   model: z.record(z.string(), z.string()),
   judgments: z.array(z.object({
@@ -34,6 +34,21 @@ export const valueCheckSchema = z.object({
   }).strict().refine(judgment => (judgment.status === 'ok') === (judgment.label !== null),
     { message: 'Only a judged scalar has a label.' })).min(1),
 }).strict()
+/** An assessment publishes terminal judgments together for the original scalars it assessed. */
+const assessmentJudgment = z.object({
+  technique: z.enum(['token', 'embedding']),
+  path: resultPathSchema,
+  status: z.enum(['ok', 'unavailable']),
+  label: z.union([z.literal(0), z.literal(1)]).nullable(),
+  reason: z.string().min(1).optional(),
+}).strict().refine(judgment => (judgment.status === 'ok') === (judgment.label !== null),
+  { message: 'Only a judged scalar has a label.' })
+const assessmentCheckSchema = z.object({
+  protocol: z.literal(2),
+  support: supportCheckSchema.optional(),
+  judgments: z.array(assessmentJudgment).min(1),
+}).strict()
+export const valueCheckSchema = z.discriminatedUnion('protocol', [supportCheckSchema, assessmentCheckSchema])
 export type ValueCheck = z.infer<typeof valueCheckSchema>
 export const durableValueSchema = z.object({
   id: z.string().min(1), recordId: z.string().min(1), fieldId: z.string().min(1),
@@ -48,10 +63,26 @@ export const durableValueSchema = z.object({
   lineage: z.array(z.string()), disagreement: valueDisagreementSchema.optional(),
   check: valueCheckSchema.optional(),
 }).strict().superRefine((value,context)=> {
-  value.check?.judgments.forEach((judgment,index)=> {
+  const check = value.check
+  const judgments = check?.protocol === 2 ? [...check.judgments, ...(check.support?.judgments ?? [])] : check?.judgments
+  judgments?.forEach((judgment,index)=> {
     if(!value.path.every((step,at)=>judgment.path[at]===step))
       context.addIssue({code:'custom',path:['check','judgments',index],message:'A support judgment must name a scalar of this value.'})
   })
+  if (check?.protocol === 2) {
+    const seen = new Set<string>()
+    check.judgments.forEach((judgment, index) => {
+      let scalar = value.modelValue
+      for (const step of judgment.path.slice(value.path.length)) {
+        scalar = typeof step === 'number' && Array.isArray(scalar) ? scalar[step] :
+          typeof step === 'string' && isRecord(scalar) && Object.hasOwn(scalar, step) ? scalar[step] : undefined
+      }
+      const key = JSON.stringify([judgment.path, judgment.technique])
+      if (value.processing !== 'saved' || scalar == null || scalar === '' || typeof scalar === 'object' || seen.has(key))
+        context.addIssue({code:'custom',path:['check','judgments',index],message:'Each technique may judge each populated original scalar once.'})
+      seen.add(key)
+    })
+  }
   value.disagreement?.forEach((entry,index)=> {
     const issue=(message:string)=>context.addIssue({code:'custom',path:['disagreement',index],message})
     if(value.processing!=='saved') issue('A Value Disagreement must be saved.')

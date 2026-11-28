@@ -10,7 +10,7 @@ import shutil
 import sys
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ import requests
 from experiments.extraction.manifest import digest, read, write_new
 from experiments.extraction.replay_reference import Captured, key, stable
 from experiments.extraction.study import Capture
+from kei_exp.kie.extract import llm
 from kei_exp.kie.extract.llm import OpenAIChat
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.run import ExtractRequest, extract
@@ -61,6 +62,12 @@ def validate_config(config: dict):
         ids = [identifier(item["id"]) for item in config[section]]
         if len(ids) != len(set(ids)):
             raise ValueError(f"duplicate IDs in {section}")
+    if any(type(provider.get("logprobs", False)) is not bool for provider in config["providers"]):
+        raise ValueError("provider logprobs must be a boolean")
+    for provider in config["providers"]:
+        top = provider.get("top_logprobs")
+        if top is not None and (type(top) is not int or not 1 <= top <= 20 or provider.get("logprobs") is not True):
+            raise ValueError("provider top_logprobs must be an integer in 1..20, with logprobs")
     if type(config.get("repeats", 1)) is not int or config.get("repeats", 1) < 1:
         raise ValueError("repeats must be a positive integer")
     if type(config["seed"]) is not int:
@@ -127,7 +134,9 @@ def parse(root: Path):
         if (run / "result/result.json").exists():
             raise ValueError("unsealed parse exists; retain it and generate a new dataset revision")
         run.mkdir()
-        params = RunParams(pdf=directory / "source.pdf", result_dir=run / "result", debug_dir=run / "debug",
+        # A production run directory holds its `input.pdf`; extraction places value marks from it.
+        shutil.copyfile(directory / "source.pdf", run / "input.pdf")
+        params = RunParams(pdf=run / "input.pdf", result_dir=run / "result", debug_dir=run / "debug",
                            cut="none", model=settings.get("model", "granite_vision"),
                            url=os.environ[settings["url_env"]] if "url_env" in settings else "http://127.0.0.1:8000")
         execution = resolve(params)
@@ -137,6 +146,8 @@ def parse(root: Path):
                 events.write(json.dumps(event) + "\n")
                 events.flush()
             convert(execution, emit)
+        if spec.get("ocr_substitutions"):
+            write_new(run / "misreadings.json", misread(run / "result", read(directory / "truth.json"), spec))
         evidence = load(run)
         write_new(run / "parsing.json", {"transcriber": execution.transcriber, "model": execution.repo,
                                          "pages": evidence.page_count, "passages": len(evidence.passages),
@@ -147,19 +158,103 @@ def parse(root: Path):
                                                         if p.is_file() and "/parse/" in p.as_posix()])})
 
 
+# OCR confusions of one character for another: digits stay digits so a number stays a number.
+CONFUSIONS = {**dict(zip("0123456789", "8778965134", strict=True)),
+              **dict(zip("aceonuhbmlOBSIEC", "oecaunbhnI085lFG", strict=True))}
+
+
+def misread(result: Path, truth: dict, spec: dict) -> list[dict]:
+    """Inject OCR misreadings into a parse before extraction: `ocr_substitutions` percent of the printed primary text
+    values each get one confusable character replaced at its own occurrence, in the segment text and, when it is
+    there once, its HTML. Lengths are kept, so offsets and boxes stand. Page hashes and the digest are recomputed.
+    shortcut: table cells and page markdown are left as converted; corrupt them when table values need OCR cases."""
+    from kei_exp.pagefile import result_digest
+
+    rng = random.Random(f"{spec['seed']}:ocr")
+    manifest = read(result / "result.json")
+    pages = {int(n): read(result / "pages" / f"{n}.json") for n in manifest["pages"]}
+    eligible = [a for a in truth["annotations"] if a["kind"] == "text" and a["placement"] == "primary"
+                and any(char in CONFUSIONS for char in a["value_text"])]
+    chosen = sorted(rng.sample(range(len(eligible)), round(len(eligible) * spec["ocr_substitutions"] / 100)))
+    found = []
+    for annotation in (eligible[n] for n in chosen):
+        x0, y0, x1, y1 = annotation["bbox_pt"]
+        segments = [(index, s) for index, s in enumerate(pages[annotation["page"]]["segments"])
+                    if s["table"] is None and s["bbox_pt"][0] <= x1 and x0 <= s["bbox_pt"][2]
+                    and s["bbox_pt"][1] <= y1 and y0 <= s["bbox_pt"][3]
+                    and s["text"].count(annotation["quote"]) == 1]
+        if len(segments) != 1:
+            found.append({**annotation, "misread": None, "skipped": f"{len(segments)} segments hold the quote once"})
+            continue
+        index, segment = segments[0]
+        value = annotation["value_text"]
+        if annotation["quote"].count(value) != 1:
+            found.append({**annotation, "misread": None, "skipped": "the value is not once in its quote"})
+            continue
+        position = rng.choice([n for n, char in enumerate(value) if char in CONFUSIONS])
+        wrong = value[:position] + CONFUSIONS[value[position]] + value[position + 1:]
+        quote = annotation["quote"].replace(value, wrong)
+        segment["text"] = segment["text"].replace(annotation["quote"], quote)
+        if segment.get("html") and segment["html"].count(annotation["quote"]) == 1:
+            segment["html"] = segment["html"].replace(annotation["quote"], quote)
+        found.append({**annotation, "misread": wrong, "segment": index})
+    hashes = {}
+    for number, page in pages.items():
+        raw = json.dumps(page, ensure_ascii=False).encode()
+        (result / "pages" / f"{number}.json").write_bytes(raw)
+        hashes[number] = digest(raw)
+        manifest["pages"][str(number)]["sha256"] = hashes[number]
+    manifest["digest"] = result_digest(hashes)
+    (result / "result.json").write_text(json.dumps(manifest, ensure_ascii=False))
+    return found
+
+
+def spelling(tokens, text: bytes) -> int | None:
+    """How many leading tokens spell exactly `text`: vLLM also reports the stop token, which the content omits.
+    None when no token boundary does, or a token has no bytes."""
+    spelled = b""
+    for count, token in enumerate(tokens or ()):
+        if spelled == text:
+            return count
+        if token["bytes"] is None:
+            return None
+        spelled += bytes(token["bytes"])
+    return len(tokens) if tokens is not None and spelled == text else None
+
+
 @contextmanager
-def capture_calls(chats: dict, captures: dict, directory: Path, *, offline=False):
+def capture_calls(chats: dict, captures: dict, directory: Path, *, offline=False, logprobs=False, top_logprobs=None):
     # Production only permits whitespace recovery on exact OpenAIChat instances. Observe the method for this
     # sequential run without changing those instances; dataclasses.replace preserves each role's headers object.
     roles = {id(chat.headers): role for role, chat in chats.items()}
     if len(roles) != len(chats):
         raise ValueError("capture roles require distinct headers dictionaries")
-    original = OpenAIChat.complete
+    original, original_body, original_reply = OpenAIChat.complete, OpenAIChat.request_body, llm._reply
+    current = {}
+
+    def request_body(client, **request):
+        # Only a provider registered with top_logprobs asks for them: older captures replay with their own bodies.
+        return {**original_body(client, **request), "logprobs": True,
+                **({"top_logprobs": top_logprobs} if top_logprobs else {})}
+
+    def reply(response, started, attempts):
+        # Both the constrained call and its unconstrained retry end here; only the successful response is read.
+        result = original_reply(response, started, attempts)
+        content = (response.json()["choices"][0].get("logprobs") or {}).get("content")
+        tokens = None if content is None else [
+            {"bytes": token.get("bytes"), "logprob": token.get("logprob"),
+             **({"top": [{"bytes": other.get("bytes"), "logprob": other.get("logprob")}
+                         for other in token.get("top_logprobs") or []]} if top_logprobs else {})}
+            for token in content]
+        write_new(current["prefix"].with_suffix(".logprobs.json"),
+                  {"content_sha256": digest(result.text.encode()), "tokens": tokens,
+                   "text_tokens": spelling(tokens, result.text.encode())})
+        return result
 
     def complete(client, **request):
         role = roles[id(client.headers)]
         capture = captures[role]
-        prefix = directory / f"{role}-{capture.index + 1:04}"
+        prefix = current["prefix"] = directory / f"{role}-{capture.index + 1:04}"
         payload_path = prefix.with_suffix(".payload.json")
         payload = client.request_body(**request)
         if offline:
@@ -169,9 +264,15 @@ def capture_calls(chats: dict, captures: dict, directory: Path, *, offline=False
             write_new(payload_path, payload)
             capture.chat = SimpleNamespace(complete=lambda **kwargs: original(client, **kwargs))
         reply = capture.complete(**request)
+        if offline and logprobs and read(prefix.with_suffix(".logprobs.json"))["content_sha256"] != digest(reply.text.encode()):
+            raise ValueError(f"logprob sidecar differs from its reply: {prefix.name}")
         return replace(reply, attempts=tuple(reply.attempts))  # JSON replay restores arrays as lists.
 
-    with patch.object(OpenAIChat, "complete", complete):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(OpenAIChat, "complete", complete))
+        if logprobs:
+            stack.enter_context(patch.object(OpenAIChat, "request_body", request_body))
+            stack.enter_context(patch.object(llm, "_reply", reply))
         yield
 
 
@@ -203,6 +304,8 @@ def provider_settings(config: dict) -> dict:
     # Credentials stay in memory. Only the names of credential environment variables enter the configuration.
     provider = {**config, "base_url": os.environ[config["base_url_env"]].rstrip("/")}
     provider["model"] = os.environ[config["model_env"]] if "model_env" in config else config["model"]
+    if provider.get("logprobs"):  # registered with the run, so its replay asks the same; older receipts lack it
+        provider.setdefault("top_logprobs", 5)
     return provider
 
 
@@ -257,7 +360,8 @@ def run(root: Path, output: Path):
                 chats[role] = client
                 counters[role] = Probes(directory / "tokens" / role, counter)
                 write_new(directory / f"{role}-counter.json", {"identity": counter.identity(), "context": counter.context_tokens})
-            with capture_calls(chats, captures, directory / "calls"):
+            with capture_calls(chats, captures, directory / "calls", logprobs=provider.get("logprobs", False),
+                               top_logprobs=provider.get("top_logprobs")):
                 artifact = extract(source / "parse", ExtractRequest.model_validate(request), Router(**chats),
                                    counter=counters, generation=evidence.generation)
             write_new(directory / "artifact.json", artifact)
@@ -315,13 +419,17 @@ def replay(root: Path, output: Path, report: Path):
             chats[role] = OpenAIChat(url=provider["base_url"] + "/v1/chat/completions", model=provider["model"],
                                     timeout=provider.get("timeout", 300), max_tokens=provider.get("max_tokens", 4096))
             counters[role] = Probes(directory / "tokens" / role, identity=saved["identity"], context=saved["context"])
-        with capture_calls(chats, captures, directory / "calls", offline=True):
+        logprobs = provider.get("logprobs", False)
+        with capture_calls(chats, captures, directory / "calls", offline=True, logprobs=logprobs,
+                           top_logprobs=provider.get("top_logprobs")):
             actual = extract(root / "documents" / cell["document"] / "parse", ExtractRequest.model_validate(receipt["request"]),
                              Router(**chats), counter=counters, generation=receipt["generation"])
         if json.loads(json.dumps(stable(actual))) != stable(read(directory / "artifact.json")):
             raise ValueError(f"replay changed output for {cell['id']}")
         if any(c.index != len(c.calls) for c in captures.values()):
             raise ValueError("unconsumed captured replies")
+        if logprobs and len(list((directory / "calls").glob("*.logprobs.json"))) != sum(c.index for c in captures.values()):
+            raise ValueError("logprob sidecars do not match the captured replies")
         results.append({"cell": cell["id"], "identical_except_top_level_clocks": True,
                         "captured_calls": sum(c.index for c in captures.values())})
     write_new(report, {"kind": "offline replay, not fresh inference", "fresh_model_calls": 0, "cells": results})

@@ -16,7 +16,9 @@ from psycopg.types.json import Jsonb
 
 ROUTINES = frozenset({"capabilities", "claim", "heartbeat", "publish_plan", "capture_unit", "finalize_input",
                      "begin_call", "commit_output", "fail_call", "publish_snapshot", "acknowledge",
-                     "resolve_selection", "read_call", "historical_coverage", "read_latest_snapshot", "read_attempt_outcome", "read_deleted_graph"})
+                     "resolve_selection", "read_call", "historical_coverage", "read_latest_snapshot", "read_attempt_outcome", "read_deleted_graph",
+                     "claim_review_assessment", "read_review_assessment", "renew_review_assessment",
+                     "finish_review_assessment", "fail_review_assessment", "stage_review_tokens"})
 
 
 def _storable(value):

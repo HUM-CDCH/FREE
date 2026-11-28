@@ -1,4 +1,4 @@
-"""What the kei worker registers and the API serves: conversion, cleanup and durable Extraction only.
+"""What the kei worker registers and the API serves: conversion, cleanup durable Extraction and review assessment.
 
 dbos 3.1.0 has no public read of a workflow's registration before launch, so the decorators are read from the source
 of the modules `workflows.registered` imports."""
@@ -11,7 +11,8 @@ from kei_exp.workflows import config
 
 WORKFLOWS = Path(config.__file__).parent
 CURRENT = {"convert": "convert.py", "deleteRuns": "gc.py", "extractDurableV1": "durable_extract.py",
-           "extractionCallV1": "durable_extract.py", "deleteDurableHistoryV1": "durable_extract.py"}
+           "extractionCallV1": "durable_extract.py", "deleteDurableHistoryV1": "durable_extract.py",
+           "reviewSnapshotV1": "review.py"}
 
 
 def registered_modules() -> list[str]:
@@ -33,8 +34,8 @@ def workflow_decorators(module: str) -> dict[str, dict[str, str]]:
     return found
 
 
-def test_the_worker_registers_only_conversion_cleanup_and_durable_extraction():
-    assert registered_modules() == ["convert", "durable_extract", "gc"]
+def test_registered_workflows():
+    assert registered_modules() == ["convert", "durable_extract", "gc", "review"]
     names = {name: f"{module}.py" for module in registered_modules() for name in workflow_decorators(module)}
     assert names == CURRENT
     assert not (WORKFLOWS / "extract.py").exists()
@@ -42,7 +43,7 @@ def test_the_worker_registers_only_conversion_cleanup_and_durable_extraction():
 
 def test_every_recoverable_workflow_gives_up_after_five_recovery_attempts():
     assert config.MAX_RECOVERY_ATTEMPTS == 5
-    for module in ("convert", "durable_extract"):
+    for module in ("convert", "durable_extract", "review"):
         for name, keywords in workflow_decorators(module).items():
             assert keywords["max_recovery_attempts"] == "config.MAX_RECOVERY_ATTEMPTS", name
 

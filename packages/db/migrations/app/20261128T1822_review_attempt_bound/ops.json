@@ -1,0 +1,29 @@
+[
+  {
+    "id": "extraction-runtime.review-attempt-bound",
+    "invariantId": "extraction-runtime.review-attempt-bound",
+    "label": "Bound expired Review assessment leases and identify the final attempt",
+    "operationClass": "data",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "function",
+        "name": "claim_review_assessment"
+      }
+    },
+    "precheck": [],
+    "execute": [
+      {
+        "description": "bound dispatch after a worker exits before reporting failure",
+        "sql": "CREATE OR REPLACE FUNCTION extraction_runtime.claim_review_assessment(p_lease uuid) RETURNS jsonb\nLANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$\nDECLARE chosen record;\nBEGIN\n  IF p_lease IS NULL THEN RAISE EXCEPTION 'missing lease identity' USING ERRCODE='22023'; END IF;\n  -- Repeating an acknowledged or lost dispatch with the same identity cannot take another job.\n  IF EXISTS (SELECT FROM extraction_runtime.\"reviewLease\" WHERE id=p_lease) THEN\n    SELECT s.\"extractionId\",s.version INTO chosen FROM extraction_runtime.\"reviewJob\" j\n      JOIN extraction_runtime.snapshot s ON s.id=j.\"snapshotId\" JOIN extraction_runtime.head h ON h.id=s.\"extractionId\"\n      WHERE j.\"leaseId\"=p_lease AND j.state='running' AND j.available>clock_timestamp()\n        AND NOT h.deleted AND h.\"snapshotVersion\"=s.version;\n    IF NOT FOUND THEN RETURN NULL; END IF;\n  ELSE\n    -- A process killed by its model cannot call fail_review_assessment. An expired lease\n    -- consumes the same attempt as an explicit failure. Retire exhausted jobs under the\n    -- same row locks used for takeover, then continue directly to the next eligible Catalog.\n    LOOP\n      SELECT s.id,s.\"extractionId\",s.version,j.attempts INTO chosen FROM extraction_runtime.\"reviewJob\" j\n        JOIN extraction_runtime.snapshot s ON s.id=j.\"snapshotId\" JOIN extraction_runtime.head h ON h.id=s.\"extractionId\"\n        WHERE j.state IN ('pending','running') AND j.available<=clock_timestamp()\n          AND NOT h.deleted AND h.\"snapshotVersion\"=s.version\n        ORDER BY j.available,s.id LIMIT 1 FOR UPDATE OF h,j SKIP LOCKED;\n      IF NOT FOUND THEN RETURN NULL; END IF;\n      EXIT WHEN chosen.attempts<8;\n      UPDATE extraction_runtime.\"reviewJob\" SET state='failed' WHERE \"snapshotId\"=chosen.id;\n    END LOOP;\n    INSERT INTO extraction_runtime.\"reviewLease\" (id,\"snapshotId\") VALUES (p_lease,chosen.id) ON CONFLICT DO NOTHING;\n    IF NOT FOUND THEN RETURN NULL; END IF;\n    UPDATE extraction_runtime.\"reviewJob\" SET state='running',attempts=attempts+1,\"leaseId\"=p_lease,\n      available=clock_timestamp()+interval '3 minutes' WHERE \"snapshotId\"=chosen.id;\n  END IF;\n  RETURN jsonb_build_object('extractionId',chosen.\"extractionId\",'snapshotVersion',chosen.version);\nEND $$;\n\nCREATE OR REPLACE FUNCTION extraction_runtime.read_review_assessment(p_extraction uuid,p_version integer,p_lease uuid) RETURNS jsonb\nLANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$\n  SELECT jsonb_build_object('extractionId',h.id,'snapshotVersion',s.version,'strategy',h.strategy,'final',true,'lastAttempt',j.attempts>=8,\n    'values',s.values,'tokenSignals',coalesce(t.signals,'[]'::jsonb))\n  FROM extraction_runtime.head h JOIN extraction_runtime.snapshot s ON s.\"extractionId\"=h.id AND s.version=h.\"snapshotVersion\"\n    JOIN extraction_runtime.\"reviewJob\" j ON j.\"snapshotId\"=s.id\n    LEFT JOIN extraction_runtime.\"reviewTokenStage\" t ON t.\"snapshotId\"=s.id AND t.\"attemptId\"=(s.coverage#>>'{finalizedAttempt,attemptId}')::uuid\n  WHERE h.id=p_extraction AND NOT h.deleted AND s.version=p_version AND j.\"leaseId\"=p_lease AND j.state='running'\n    AND j.available>clock_timestamp()\n$$;\n"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "claim bounds retries and read identifies the terminal attempt",
+        "sql": "SELECT strpos(pg_get_functiondef('extraction_runtime.claim_review_assessment(uuid)'::regprocedure),'EXIT WHEN chosen.attempts<8')>0 AND strpos(pg_get_functiondef('extraction_runtime.read_review_assessment(uuid,integer,uuid)'::regprocedure),'lastAttempt')>0 AS ok"
+      }
+    ]
+  }
+]

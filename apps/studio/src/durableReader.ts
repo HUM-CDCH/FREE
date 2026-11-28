@@ -30,7 +30,8 @@ export const transientReadError = (error: unknown) => error instanceof TypeError
   error instanceof ApiRequestError && (error.status >= 500 || error.status === 408 || error.status === 429)
 
 const older = (a: DurableState, b: DurableState) => a.controlVersion < b.controlVersion || a.controlVersion === b.controlVersion &&
-  (a.snapshotVersion < b.snapshotVersion || a.snapshotVersion === b.snapshotVersion && a.feedbackVersion < b.feedbackVersion)
+  (a.snapshotVersion < b.snapshotVersion || a.snapshotVersion === b.snapshotVersion &&
+    (a.feedbackVersion < b.feedbackVersion || (a.assessmentVersion ?? 0) < (b.assessmentVersion ?? 0)))
 
 /**
  * The workspace's one reader of an Extraction's durable state; `seed` gives its status until the first read. It reads
@@ -57,7 +58,8 @@ export function createDurableReader(seed: ExtractionAttempt) {
   }
   const live = () => ACTIVE.has(reading.state?.status ?? seed.executionStatus) || Boolean(reading.state?.pendingResume)
   const behind = () => !reading.latestPage || reading.state !== null &&
-    (reading.latestPage.snapshotVersion !== reading.state.snapshotVersion || reading.latestPage.feedbackVersion !== reading.state.feedbackVersion)
+    (reading.latestPage.snapshotVersion !== reading.state.snapshotVersion || reading.latestPage.feedbackVersion !== reading.state.feedbackVersion
+      || (reading.latestPage.assessmentVersion ?? 0) !== (reading.state.assessmentVersion ?? 0))
   const onFocus = () => { if (!live()) trigger() }
   const onVisibility = () => {
     if (!document.hidden) return trigger()

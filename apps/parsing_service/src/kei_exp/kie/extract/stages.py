@@ -78,7 +78,8 @@ def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter:
                                 schema=json_schema(nodes), counter=counter, max_tokens=2048)
     if not attempts[-1].ok:
         issues.append(Issue("call_failed", attempts[-1].error or "document extraction failed"))
-    return conform(answer, nodes), attempts, issues
+    from kei_exp.kie.extract.token_lineage import conformed_reading
+    return conformed_reading(answer, conform(answer, nodes)), attempts, issues
 
 
 def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counter: TokenCounter,
@@ -102,7 +103,8 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
                                 minimum_reply_tokens=minimum_reply_tokens, page=page)
     if not attempts[-1].ok:
         issues.append(Issue("call_failed", attempts[-1].error or "record extraction failed", record))
-    return conform(answer, nodes), attempts, issues
+    from kei_exp.kie.extract.token_lineage import conformed_reading
+    return conformed_reading(answer, conform(answer, nodes)), attempts, issues
 
 
 def record_request(source: str, schema: Schema):

@@ -1,7 +1,7 @@
 """Version 1 transport: send the saved HTTP body without recomposition; a streamed call adds only the provider's
 stream and usage options."""
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import time
 import unicodedata
@@ -98,6 +98,12 @@ class CapturedChat:
     on_text: Callable[[str], None] | None = None
     stage: str | None = None
 
+    token_scores: dict | None = field(default=None, init=False)
+
+    def capture_scores(self, text, logprobs):
+        from kei_exp.kie.extract.token_lineage import capture_evidence
+        self.token_scores = capture_evidence(text, logprobs)
+
     @property
     def model(self):
         return self.provider["model"]
@@ -119,7 +125,7 @@ class CapturedChat:
         response=requests.post(self.provider["url"],json=self.payload,timeout=self.provider["timeout"])
         if "response_format" in self.payload and response.status_code==400 and UNSUPPORTED.search(response.text):
             raise FormatRefused()
-        return _reply(response,started,())
+        return _reply(response,started,(), on_content=self.capture_scores if self.payload.get("logprobs") else None)
 
     def _streamed(self, started, guard):
         body={**self.payload,"stream":True,"stream_options":{"include_usage":True}}
@@ -127,7 +133,7 @@ class CapturedChat:
             if "response_format" in self.payload and response.status_code==400 and UNSUPPORTED.search(response.text):
                 raise FormatRefused()
             if not response.headers.get("content-type","").startswith("text/event-stream"):
-                reply = _reply(response,started,())
+                reply = _reply(response,started,(), on_content=self.capture_scores if self.payload.get("logprobs") else None)
                 if guard is not None:
                     guard.feed(reply.text)
                 if self.on_text is not None:
@@ -135,6 +141,7 @@ class CapturedChat:
                 return reply
             response.raise_for_status()
             text,finish,usage=[],None,{}
+            probabilities = [] if self.payload.get("logprobs") else None
             for line in response.iter_lines():
                 # Server-sent events; a line never splits a UTF-8 character.
                 data=line.decode("utf-8").removeprefix("data:").strip() if line.startswith(b"data:") else ""
@@ -143,6 +150,8 @@ class CapturedChat:
                 chunk=json.loads(data)
                 usage=chunk.get("usage") or usage
                 for choice in chunk.get("choices") or ():
+                    if probabilities is not None:
+                        probabilities.extend((choice.get("logprobs") or {}).get("content") or [])
                     piece=(choice.get("delta") or {}).get("content") or ""
                     if piece:
                         if guard is not None:
@@ -153,5 +162,7 @@ class CapturedChat:
                     finish=choice.get("finish_reason") or finish
         if finish is None:
             raise ModelOutputError("stream ended without a finish reason")
+        if probabilities is not None:
+            self.capture_scores("".join(text), {"content": probabilities})
         return Reply(text="".join(text),input_tokens=usage.get("prompt_tokens"),output_tokens=usage.get("completion_tokens"),
                      finish=finish,seconds=time.monotonic()-started)

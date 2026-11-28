@@ -84,7 +84,7 @@ def adopted(node, earlier, carried, later, fresh):
 
 
 def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=False, primary=(), field_ids=None, metadata=None,
-                   historical=None, disagreements=()):
+                   historical=None, disagreements=(), published_values=None):
     selection = lease.state["selection"]
     raw = selection["schemaTree"]
     schema = Schema.model_validate(raw)
@@ -158,7 +158,11 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
                 "completedDocumentFields":{value["id"]:True for value in values} if complete and scope == "document-fields" else {}}
     if metadata is not None:
         coverage["diagnostics"] = metadata
-    return lease.call("publish_snapshot", identity, selection["id"], values, coverage)
+    snapshot = lease.call("publish_snapshot", identity, selection["id"], values, coverage)
+    if published_values is not None:
+        # The SQL snapshot includes carried values. Only this local delta was selected for publication.
+        published_values.extend(values)
+    return snapshot
 
 
 def processing_complete(result):
@@ -168,7 +172,7 @@ def processing_complete(result):
         all(call.get("ok") or call.get("recovered") for call in result.get("calls", [])))
 
 
-def publish_completion(lease, complete, issues=()):
+def publish_completion(lease, complete, issues=(), *, token_rows=None):
     # Only the final compiler publishes this proof, after all result writes.
     # It also represents successful empty results and carried historical work.
     # The review reads this last snapshot, so it names the run's issues too (never carried to a later snapshot).
@@ -179,6 +183,8 @@ def publish_completion(lease, complete, issues=()):
     if issues:
         coverage["diagnostics"] = {"issues": list(issues)}
     identity = str(UUID(digest(["finalized-attempt", coverage])[:32], version=5))
+    if token_rows is not None:
+        lease.call("stage_review_tokens", identity, token_rows)
     return lease.call("publish_snapshot", identity, selection, [], coverage)
 
 
@@ -208,10 +214,30 @@ def _reviewable_scalars(fields, nodes, proposals, record):
     return fill(fields, nodes)
 
 
+def _published_token_rows(signals, published_values):
+    """Attach exact captured occurrences to the Catalog values this compilation actually published.
+    This includes a new reading confirming a provisional document field. Carried fields have no publication
+    delta; filenames have no model capture. Catalog publishes a changed top-level value in full."""
+    from kei_exp.kie.extract.token_lineage import scalar_leaves
+    occurrences = {path: (value["id"], scalar)
+                   for value in published_values if value["node"].get("valueSource") != "source-filename"
+                   for path, scalar in scalar_leaves(value["modelValue"], tuple(value["path"]))}
+    rows = []
+    for row in signals:
+        occurrence = occurrences.get(tuple(row["path"]))
+        if occurrence is not None:
+            value_id, scalar = occurrence
+            if type(row["modelValue"]) is type(scalar) and row["modelValue"] == scalar:
+                rows.append({**row, "valueId": value_id})
+    return rows
+
+
 def publish_final(lease, result):
     records = result["records"]
-    metadata = {key: value for key, value in result.items() if key != "records"}
+    metadata = {key: value for key, value in result.items() if key not in ("records", "reviewTokenSignals")}
     raw_nodes = lease.state["selection"]["schemaTree"]["schemaNodes"]
+    signals = result.get("reviewTokenSignals") if result.get("strategy") == "catalog" else None
+    published_values = [] if signals else None
     document_sources = ("document", "source-filename")
     if result.get("strategy") == "article" and (
         any(call["stage"] == "document" and not (call["ok"] or call.get("recovered")) for call in result["calls"])
@@ -220,8 +246,10 @@ def publish_final(lease, result):
         # Assembly has already saved the partial document readings.
         document_sources = ("source-filename",)
     document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") in document_sources}
+    record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
     if records and document_ids:
-        publish_values(lease, records[0], "document-fields", complete=True, field_ids=document_ids, metadata=metadata)
+        publish_values(lease, records[0], "document-fields", complete=True, field_ids=document_ids, metadata=metadata,
+                       published_values=published_values)
     # Record scopes were captured at the producer boundary.
     scopes = lease.state.get("recordScopes", {})
     for index, fields in enumerate(records):
@@ -233,8 +261,11 @@ def publish_final(lease, result):
         if result["strategy"] == "catalog":
             fields = _reviewable_scalars(fields, Schema.model_validate(lease.state["selection"]["schemaTree"]).record_nodes,
                                         result.get("proposed", []), index)
-        publish_values(lease, fields, scope, record=index, links=result.get("evidence", []), complete=True, field_ids={node["id"] for node in raw_nodes if node.get("valueSource") is None}, metadata=metadata, disagreements=result.get("disagreements", ()))
-    publish_completion(lease, processing_complete(result), result.get("issues", ()))
+        publish_values(lease, fields, scope, record=index, links=result.get("evidence", []), complete=True,
+                       field_ids=record_ids, metadata=metadata, disagreements=result.get("disagreements", ()),
+                       published_values=published_values)
+    token_rows = _published_token_rows(signals, published_values) if signals else None
+    publish_completion(lease, processing_complete(result), result.get("issues", ()), token_rows=token_rows)
 
 
 def saved_document(router, fields: dict, *, complete=False):

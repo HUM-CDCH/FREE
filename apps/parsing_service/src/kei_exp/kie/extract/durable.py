@@ -6,6 +6,8 @@ provider in the planning step. Child workflows execute one finalized capture.
 """
 from __future__ import annotations
 
+from kei_exp.kie.extract import token_lineage
+
 import hashlib
 import json
 import threading
@@ -201,9 +203,9 @@ class CapturePlanner:
                     and output.get("calls") and looped(Call(**output["calls"][-1]))
                     and "response_format" in capture["input"]["request"]["body"].get("httpRequest", {})):
                 return self._fallback(capture, key, priority=priority, max_whitespace=MAX_WHITESPACE)
-            # Older failure records may still contain JSON parsed before the reply was refused.
+            # Older failures may have saved a parsed reply. Only the successful attempt owns scalar values and scores.
             attempts = [Call(**call) for call in output["calls"]]
-            return (output["parsed"] if attempts[-1].ok else None), attempts
+            return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), attempts
         if capture["input"] is None:
             counter = counter or self.counters.get(ROLE[stage]) or counter_for(chat)
             reserve = max_tokens if max_tokens is not None else getattr(chat, "max_tokens", 8192)
@@ -234,6 +236,9 @@ class CapturePlanner:
             if hasattr(chat,"request_body"):
                 body["httpRequest"]=chat.request_body(system=system,user=user,schema=schema,max_tokens=reserve)
             effective = self.lease.state["effective"]["models"][ROLE[stage]]
+            token = self.lease.state["effective"].get("protocols", {}).get("reviewToken")
+            if token and token == token_lineage.capability("5", effective) and stage in token_lineage.STAGES:
+                body["httpRequest"].update(logprobs=True, top_logprobs=token["topLogprobs"])
             finalized = {"provider": effective, "composer": 1, "tokenizer": counter.identity(),
                          "budget": {"counted": count, "context": context, "reserve": reserve},
                          "examples": examples, "omissions": omissions, "body": body}
@@ -266,7 +271,7 @@ class CapturePlanner:
             attempts = [Call(**call) for call in output["calls"]]
             if max_whitespace is not None and all(call.ok or call.recovered for call in attempts):
                 refused = [replace(call, recovered=True) for call in refused]
-            return (output["parsed"] if attempts[-1].ok else None), [*refused, *attempts]
+            return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), [*refused, *attempts]
         if capture["input"] is None:
             request=deepcopy(parent["input"]["request"])
             formatting = request["body"]["httpRequest"].pop("response_format")

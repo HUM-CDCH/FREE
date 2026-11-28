@@ -121,7 +121,7 @@ it('non-verbatim Evidence determines the uncertain filter, count and queue',()=>
   expect(oneByOneQueue(model).map(row=>row.key)).toEqual(['supporting','ordinary'])
 })
 
-type Judgment=NonNullable<RetainedValue['check']>['judgments'][number]
+type Judgment=Extract<NonNullable<RetainedValue['check']>,{protocol:1}>['judgments'][number]
 const check=(...judgments:Judgment[]):RetainedValue['check']=>({protocol:1,model:{model:'example/checker'},judgments})
 const judgment=(path:(string|number)[],status:Judgment['status'],label:Judgment['label']=null):Judgment=>({path,status,label})
 
@@ -136,6 +136,21 @@ it('reads a value\'s review priority from its support check alone, and a part\'s
   expect(reviewPriority(mixed)).toBe('unsupported')
   expect([title,year,place].map(path=>reviewPriority(mixed,path))).toEqual(['supported','to-verify','unsupported'])
   expect(reviewPriority(mixed,['records',0,'work','publisher'])).toBeNull()
+})
+
+it('ranks only the assessed scalar and distinguishes unanimous abstention from one unavailable technique', () => {
+  const owner = value({node:{id:'v',name:'v',type:'array',itemType:'string'},path:['records',0,'v'],modelValue:['a','b','c','d']})
+  const p = (index:number) => [...owner.path,index]
+  owner.links = [0,1,2,3].map(index=>({resultPath:p(index),evidenceAnchorId:'anchor',verbatim:true}))
+  owner.check = {protocol:2,judgments:[
+    {path:p(0),technique:'token',status:'ok',label:1},{path:p(0),technique:'embedding',status:'unavailable',label:null},
+    {path:p(1),technique:'token',status:'unavailable',label:null},{path:p(1),technique:'embedding',status:'unavailable',label:null},
+    {path:p(2),technique:'token',status:'ok',label:0},{path:p(2),technique:'embedding',status:'ok',label:1},
+  ]}
+  const queue=oneByOneQueue(durableRailModel({values:[owner]} as DurablePage,null))
+  expect(queue.map(item=>[item.row.value,checkReason(item.row)])).toEqual([
+    ['b','No automatic signal available'],['c','Uncertain model reading'],['a',null],['d',null],
+  ])
 })
 
 it('reads opposite labels for one scalar as uncertain, never as unsupported, and no label as no verdict',()=> {

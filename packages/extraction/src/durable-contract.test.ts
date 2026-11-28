@@ -113,6 +113,24 @@ test('a saved value keeps the support check the Parsing Service writes, and stay
   ]) assert.equal(durableValueSchema.safeParse({ ...saved(node, value), check: invalid }).success, false, JSON.stringify(invalid))
 })
 
+test('versioned assessment judgments address populated original scalars once per technique', () => {
+  const path=['records',0,'items']
+  const value={id:'v',recordId:'r',fieldId:'items',path,selectionId:randomUUID(),schemaRevisionId:randomUUID(),
+    node:{id:'items',name:'items',type:'object',children:[
+      {id:'n',name:'n',type:'integer'},{id:'b',name:'b',type:'boolean'},
+      {id:'empty',name:'empty',type:'string'},{id:'missing',name:'missing',type:'string'}]},
+    modelValue:{n:0,b:false,empty:'',missing:null},evidence:[],
+    grounding:'ungrounded',processing:'saved',lineage:[]}
+  const token={technique:'token',path:[...path,'n'],status:'ok',label:0}
+  const embedding={technique:'embedding',path:[...path,'n'],status:'unavailable',label:null,reason:'small_field'}
+  const parse=(judgments:unknown[])=>durableValueSchema.safeParse({...value,check:{protocol:2,judgments}}).success
+  assert.ok(parse([token,embedding,{...token,path:[...path,'b']}]))
+  for (const bad of [[],[token,token],[{...token,label:null}],[{...embedding,label:1}],
+    [{...token,path}],[{...token,path:[...path,'empty']}],[{...token,path:[...path,'missing']}],[{...token,path:['records',1,'items','n']}]]) {
+    assert.equal(parse(bad),false)
+  }
+})
+
 test('Value Disagreements retain typed alternatives at null places addressed by child id',()=> {
   const entry={path:['title-id'],alternatives:[{value:'Observed article',segments:['p3_s0']},{value:'Cited title',segments:['p9_s0']}]}
   const value={id:'work-value',recordId:'record',fieldId:'work',path:['records',0,'work'],

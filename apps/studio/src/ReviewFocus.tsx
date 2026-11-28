@@ -2,7 +2,7 @@ import DisagreementChoice from './DisagreementChoice'
 import type { Ref } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import type { ReviewMove } from './reviewLearning'
-import { checkFirst, forwardItems, reviewReason, type QueueItem } from './reviewQueue'
+import { assessmentNotes, checkFirst, forwardItems, reviewReason, type QueueItem } from './reviewQueue'
 import { type ReviewAction, fieldWords, rowText, stateLabel, reviewedValueSummary, type RailRow } from './reviewVocabulary'
 import { Button, Overline } from './ui'
 import { ReviewMoveLine } from './ReviewList'
@@ -99,6 +99,8 @@ export default function ReviewFocus({ article, queue, blocked, current, part, re
             <b className="font-semibold text-ink">From the rest of the document.</b> Nothing unusual here. A few come early so you can see how the rest reads.
           </p>
         )}
+        {!decided && assessmentNotes(row).filter(note => note !== reason).map(note =>
+          <p key={note.text} className="m-0 text-compact"><b>{note.text}.</b> {note.advice}</p>)}
       </div>
       <div>
         <p className="m-0 mb-1 flex items-baseline gap-1.5 text-secondary text-ink-faint">
