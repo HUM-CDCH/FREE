@@ -63,7 +63,9 @@ def assess(snapshot):
         raise ValueError("Review scoring requires a completed Catalog snapshot")
     scalars = list(occurrences(snapshot["values"]))
     tokens = {(entry["valueId"], tuple(entry["path"])): entry for entry in snapshot["tokenSignals"]}
-    distances = embedding.score_snapshot([(s.field, s.value) for s in scalars])
+    # The last durable attempt must survive even a native crash in the encoder on every previous attempt.
+    inputs = [(scalar.field, scalar.value) for scalar in scalars]
+    distances = embedding.score_snapshot(inputs, retry_exhausted=snapshot.get("lastAttempt", False))
     judgments = []
     for scalar, distance in zip(scalars, distances, strict=True):
         reading = token_reading(scalar, tokens.get((scalar.value_id, scalar.path)))

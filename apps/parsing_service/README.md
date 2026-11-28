@@ -134,8 +134,9 @@ renews a fenced PostgreSQL lease and retries transient failures.
 
 Set `KEI_REVIEW_TOP_LOGPROBS=5` to request the chosen token and the five top
 alternatives on supported Qwen output captures. The selection pins the
-request for replay. The token reason uses the byte-weighted mean negative
-log probability of the tokens that emitted the exact scalar. Alternate
+request for replay. The token reason uses the mean negative log probability of the emitted
+tokens. Each token is weighted by the fraction of its UTF-8 bytes that belong
+to the exact scalar. Alternate
 tokens are retained for later comparisons. Captures with missing or
 ambiguous provenance yield a token abstention.
 
@@ -155,8 +156,10 @@ HF_HOME=/models/huggingface hf download intfloat/multilingual-e5-base \
 
 An air-gapped deployment can copy the revision from an existing cache. All snapshot
 symlinks must resolve inside the worker, including links through shared blob directories.
-The worker reads local files only. A missing model yields the `model_unavailable`
-abstention for eligible Fields. Inference processes at most 32 distinct inputs at once.
+The worker reads local files only. Missing or unreadable model files yield the
+`model_unavailable` abstention for eligible Fields. After repeated worker or
+inference failures, the last attempt skips the encoder and saves the token
+judgments with an explicit embedding abstention. Inference processes at most 32 distinct inputs at once.
 
 ## HTTP and evidence contract
 

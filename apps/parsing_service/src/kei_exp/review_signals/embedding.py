@@ -24,7 +24,7 @@ BATCH_SIZE = 32
 _model_lock = Lock()
 
 type Scalar = str | bool | int | float
-type Reason = Literal["population", "input_limit", "neighbours", "model_unavailable"]
+type Reason = Literal["population", "input_limit", "neighbours", "model_unavailable", "retry_budget_exhausted"]
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class EmbeddingResult:
     input_digest: str
 
 
-class _MissingWeights(Exception):
+class _UnavailableModel(Exception):
     pass
 
 
@@ -44,13 +44,18 @@ def _load():
 
     snapshot = Path(HF_HUB_CACHE, "models--intfloat--multilingual-e5-base", "snapshots", REVISION)
     if not all((snapshot / name).is_file() for name in ("model.safetensors", "config.json", "tokenizer.json")):
-        raise _MissingWeights
+        raise _UnavailableModel
 
+    from safetensors import SafetensorError
     from transformers import AutoModel, AutoTokenizer
 
     options = {"local_files_only": True, "trust_remote_code": False}
-    tokenizer = AutoTokenizer.from_pretrained(snapshot, **options)
-    model = AutoModel.from_pretrained(snapshot, use_safetensors=True, dtype="float32", **options)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(snapshot, **options)
+        model = AutoModel.from_pretrained(snapshot, use_safetensors=True, dtype="float32", **options)
+    except (OSError, ValueError, SafetensorError) as exc:
+        # An incomplete local installation should still allow the independent token assessment.
+        raise _UnavailableModel from exc
     return tokenizer, model.eval().to("cpu")
 
 
@@ -103,7 +108,7 @@ def _field_scores(vectors: list[np.ndarray | None]) -> list[tuple[float | None, 
     return result
 
 
-def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]]) -> list[EmbeddingResult]:
+def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]], *, retry_exhausted: bool = False) -> list[EmbeddingResult]:
     """Score in caller order. A Field path contains names only and each saved occurrence contributes once."""
     fields: dict[tuple[str, ...], list[int]] = defaultdict(list)
     texts: list[str] = []
@@ -115,11 +120,11 @@ def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]]) -> list[Embe
         value_hashes.append(sha256(canonical_json([value])).hexdigest())
     eligible = [texts[i] for indices in fields.values() if len(indices) >= MINIMUM_POPULATION for i in indices]
     encoded = {}
-    if eligible:
+    if eligible and not retry_exhausted:
         with _model_lock:
             try:
                 encoded = _encode(list(dict.fromkeys(eligible)))
-            except _MissingWeights:
+            except _UnavailableModel:
                 pass
 
     results: dict[int, EmbeddingResult] = {}
@@ -128,6 +133,8 @@ def score_snapshot(items: Sequence[tuple[tuple[str, ...], Scalar]]) -> list[Embe
         cohort = sha256(canonical_json([VERSION, list(field), sorted(value_hashes[i] for i in indices)])).hexdigest()
         if len(indices) < MINIMUM_POPULATION:
             scores = [(None, "population")] * len(indices)
+        elif retry_exhausted:
+            scores = [(None, "retry_budget_exhausted")] * len(indices)
         elif not encoded:
             scores = [(None, "model_unavailable")] * len(indices)
         else:

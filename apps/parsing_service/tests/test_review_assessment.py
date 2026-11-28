@@ -20,7 +20,8 @@ def job():
 
 
 def test_snapshot_keeps_typed_occurrences_and_distinct_unavailable_reasons(monkeypatch):
-    def distances(items):
+    def distances(items, *, retry_exhausted):
+        assert not retry_exhausted
         assert items == [(("archive", "title"), "A"), (("archive", "count"), 0), (("archive", "present"), False)]
         return [embedding.EmbeddingResult(None, "population", "f" * 64)] * 3
 
@@ -53,3 +54,32 @@ def test_expired_work_and_inference_failures_do_not_publish(monkeypatch):
     active = Pool(job())
     review.process_assessment(active, "id", 2, "lease")
     assert active.calls == ["read_review_assessment", "fail_review_assessment"]
+
+
+def test_last_attempt_preserves_the_token_judgment_after_native_failures(monkeypatch):
+    def unexpected(_):
+        raise AssertionError("the last attempt must avoid the failing encoder")
+
+    monkeypatch.setattr(embedding, "_encode", unexpected)
+    data = job()
+    data["lastAttempt"] = True
+    data["values"][0]["modelValue"]["title"] = ["A"] * 10
+    rows = assessment.assess(data)
+    assert rows[0]["label"] == 0
+    assert {row["reason"] for row in rows if row["technique"] == "embedding"} == {"retry_budget_exhausted", "population"}
+
+
+def test_unreadable_local_encoder_preserves_real_token_readings(tmp_path, monkeypatch):
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    weights = tmp_path / "models--intfloat--multilingual-e5-base" / "snapshots" / embedding.REVISION
+    weights.mkdir(parents=True)
+    for name in ("model.safetensors", "tokenizer.json", "config.json"):
+        (weights / name).write_bytes(b"{")
+    embedding._load.cache_clear()
+    data = job()
+    data["values"][0]["modelValue"]["title"] = ["A"] * 10
+    rows = assessment.assess(data)
+    assert rows[0]["label"] == 0
+    assert rows[1]["reason"] == "model_unavailable"

@@ -23,7 +23,7 @@ Fonti: [design_draft.md](../../../../design_draft.md) 636-693, 742-743, 821, 823
 - Lingue dei template: en, da, de, sv, nb, fr (§9).
 
 ## 4. Punteggi (più alto = prima)
-- **Token**: media di −logprob dei token scelti, pesata per la sovrapposizione in byte con il payload dello scalare (escluse virgolette, chiavi e delimitatori).
+- **Token**: media di −logprob dei token scelti, pesata per la frazione dei byte UTF-8 di ciascun token che ricade nel payload dello scalare (escluse virgolette, chiavi e delimitatori).
   - `logprobs: true` aggiunto al corpo solo nel runner, in cattura e in replay; sidecar sigillato con byte e logprob.
   - Sentinella on/off sullo stesso input: se l'uscita cambia oltre la variabilità fra ripetizioni, configurazione separata.
   - vLLM sul server è senza `--logprobs-mode` (default); l'effetto della grammatica sui logprob riportati non è verificato.

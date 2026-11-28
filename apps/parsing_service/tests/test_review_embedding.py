@@ -40,7 +40,7 @@ def test_review_embedding_matches_scalar_oracle_and_uses_duplicate_neighbours(mo
 
 def test_population_model_unavailable_and_length_abstentions(monkeypatch):
     def missing(texts):
-        raise embedding._MissingWeights
+        raise embedding._UnavailableModel
 
     monkeypatch.setattr(embedding, "_encode", missing)
     items = [(("title",), str(i)) for i in range(10)]
