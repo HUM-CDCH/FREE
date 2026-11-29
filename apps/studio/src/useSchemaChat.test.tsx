@@ -115,6 +115,23 @@ it.each(['cancel', 'unmount'] as const)('aborts a model request on %s, with serv
   } else expect(deleteModelOperation).not.toHaveBeenCalled()
 })
 
+it('stops during preparation before creating a server operation', async () => {
+  const { schema, hook } = setup()
+  const prepared = Promise.withResolvers<Awaited<ReturnType<SchemaEditorController['requestModelEdit']>>>()
+  const context = await schema.requestModelEdit()
+  vi.spyOn(schema, 'requestModelEdit').mockReturnValueOnce(prepared.promise)
+  await act(async () => {
+    const sending = hook.result.current.send('Rename title')
+    hook.result.current.cancel()
+    prepared.resolve(context)
+    await sending
+  })
+  expect(requestSchemaEdit).not.toHaveBeenCalled()
+  expect(deleteModelOperation).not.toHaveBeenCalled()
+  expect(hook.result.current.input).toBe('Rename title')
+  expect(hook.result.current.loading).toBe(false)
+})
+
 it('answers a message that only declines with the chat box, proposing nothing', async () => {
   requestSchemaEdit.mockResolvedValueOnce({ status: 'declined' })
   const { hook } = setup()

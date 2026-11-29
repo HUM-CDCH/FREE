@@ -88,6 +88,16 @@ class ClaudeCodeCounter:
                 "input_counting": "upper_bound"}
 
 
+@dataclass(frozen=True)
+class _AwaitingResult:
+    pass
+
+
+@dataclass(frozen=True)
+class _ResultReceived:
+    event: dict
+
+
 @dataclass
 class ClaudeCodeChat:
     model: str
@@ -154,7 +164,7 @@ class ClaudeCodeChat:
             watchdog = threading.Timer(self.timeout, expire)
             watchdog.daemon = True
             watchdog.start()
-            result = None
+            output: _AwaitingResult | _ResultReceived = _AwaitingResult()
             try:
                 try:
                     process.stdin.write(payload["user"])
@@ -166,13 +176,16 @@ class ClaudeCodeChat:
                         event = json.loads(line)
                     except ValueError:
                         raise ModelOutputError("Claude Code wrote an unreadable event") from None
-                    result = self._allowed(event, on_text) or result
+                    # A result is only accepted after the process exits. Keep checking every event after it.
+                    self._check_event(event, on_text)
+                    if event.get("type") == "result":
+                        output = _ResultReceived(event)
                 process.wait()
                 if expired.is_set():
                     raise TimeoutError("Claude Code extraction call timed out")
-                if result is None:
+                if not isinstance(output, _ResultReceived):
                     raise ModelOutputError("Claude Code ended before completing extraction")
-                return result
+                return output.event
             finally:
                 watchdog.cancel()
                 watchdog.join()  # never signal the group once it is reaped and its id may be reused
@@ -189,8 +202,8 @@ class ClaudeCodeChat:
                     process.stdin.close()
                 process.stdout.close()
 
-    def _allowed(self, event: dict, on_text) -> dict | None:
-        """Refuse any tool, server tool or compaction, even if a future CLI changes a flag's meaning; return a result."""
+    def _check_event(self, event: dict, on_text) -> None:
+        """Refuse any tool, server tool or compaction, even if a future CLI changes a flag's meaning."""
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init":
             if set(event.get("tools") or ()) - {REPLY_TOOL} or event.get("mcp_servers"):
@@ -205,4 +218,3 @@ class ClaudeCodeChat:
             delta = event["event"].get("delta")
             if isinstance(delta, dict) and delta.get("type") == "input_json_delta":
                 on_text(delta["partial_json"])
-        return event if kind == "result" else None

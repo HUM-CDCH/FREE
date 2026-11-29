@@ -5,6 +5,7 @@ import { createGarbageReferences } from './garbage-references.js'
 import {
   createInternalProjectWorkerStore,
   createResearcherProjectStore,
+  suggestWorkflowId,
   type IngestSourceDocumentInput,
 } from './project-store.js'
 
@@ -1185,6 +1186,35 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
     database.tables.BatchSchemaSuggestion[0]!.outcome = 'FAILED'
     const settled = await store.getBatchSchemaSuggestion(PROJECT, suggestionId)
     assert.equal(settled?.executionStatus, 'FAILED')
+  })
+
+  it('observes the new workflow when a Batch Schema Suggestion retry wins the publication re-read', async () => {
+    const database = fakeDatabase()
+    const id = '51000000-0000-4000-8005-000000000001'
+    const row = {
+      id, projectContextId: PROJECT, selectionKey: 'selection', attempt: 1,
+      outcome: null, failure: null, phase: 'READY', proposal: null, coverage: null,
+      draft: null, draftVersion: 1, confirmedSchemaRevisionId: null, batchExtractionId: null,
+      createdAt: new Date('2026-08-02T09:00:00Z'),
+    }
+    database.tables.BatchSchemaSuggestion = [row]
+    const reads: string[][] = []
+    const store = createResearcherProjectStore(RESEARCHER_A, database as never, {
+      workflowStatuses: async (ids) => {
+        reads.push([...ids])
+        if (ids.includes(suggestWorkflowId(id, 1))) {
+          database.tables.BatchSchemaSuggestion = [{ ...row, attempt: 2 }]
+          return new Map([[suggestWorkflowId(id, 1), 'SUCCESS']])
+        }
+        return new Map([[suggestWorkflowId(id, 2), 'PENDING']])
+      },
+    })
+
+    const observed = await store.getBatchSchemaSuggestion(PROJECT, id)
+    assert.equal(observed?.attempt, 2)
+    assert.equal(observed?.executionStatus, 'RUNNING')
+    assert.equal(observed?.failure, null)
+    assert.deepEqual(reads, [[suggestWorkflowId(id, 1)], [suggestWorkflowId(id, 2)]])
   })
 
   it('counts a finalized stopped or failed Extraction as extracted and reviewed', async () => {

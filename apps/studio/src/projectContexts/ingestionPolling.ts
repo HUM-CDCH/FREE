@@ -33,71 +33,75 @@ function documentVisibility(listener: () => void): () => void {
 
 /**
  * Reads one Project Context's Source Ingestions: at once, then every 3 s while busy and every 30 s otherwise (so an
- * open tab still discovers work admitted elsewhere), never while the page is hidden, and never two reads at a time.
+ * open tab still discovers work admitted elsewhere), starting reads only while visible and one at a time.
  * A failed read backs off and is reported as `unavailable`, never as an empty listing; a 404 stops the poller.
  */
 export function startIngestionPolling(options: IngestionPollingOptions): IngestionPoller {
   const isHidden = options.isHidden ?? (() => document.hidden)
   const onVisible = options.onVisible ?? documentVisibility
-  let stopped = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let reading: AbortController | null = null
+  type Read = { controller: AbortController; next: 'poll' | 'immediate' }
+  type Phase =
+    | { phase: 'waiting-for-visibility' | 'stopped' }
+    | { phase: 'scheduled'; timer: ReturnType<typeof setTimeout> }
+    | { phase: 'reading'; read: Read }
+
+  let phase: Phase = { phase: 'waiting-for-visibility' }
   let failures = 0
-  // A readNow() that arrived while a read was in flight: read once more right after it.
-  let again = false
-  const schedule = (ms: number) => {
-    clearTimeout(timer)
-    timer = setTimeout(read, ms)
+  function schedule(ms: number) {
+    phase = { phase: 'scheduled', timer: setTimeout(read, ms) }
   }
+
   function read() {
-    if (stopped || reading) return
-    if (isHidden()) return // resumes through onVisible
-    const controller = new AbortController()
-    reading = controller
-    options.list(controller.signal).then(
+    if (phase.phase === 'reading' || phase.phase === 'stopped') return
+    if (phase.phase === 'scheduled') clearTimeout(phase.timer)
+    if (isHidden()) {
+      phase = { phase: 'waiting-for-visibility' }
+      return
+    }
+    const operation: Read = { controller: new AbortController(), next: 'poll' }
+    phase = { phase: 'reading', read: operation }
+    void options.list(operation.controller.signal).then(
       (listing) => {
-        reading = null
-        if (stopped || controller.signal.aborted) return
+        if (!isCurrent(operation)) return
         failures = 0
         options.onReading({ kind: 'listed', listing })
-        schedule(again ? 0 : options.busy() ? INGESTION_ACTIVE_POLL_MS : INGESTION_IDLE_POLL_MS)
-        again = false
+        if (isCurrent(operation)) schedule(operation.next === 'immediate' ? 0
+          : options.busy() ? INGESTION_ACTIVE_POLL_MS : INGESTION_IDLE_POLL_MS)
       },
       (error: unknown) => {
-        reading = null
-        if (stopped || controller.signal.aborted) return
+        if (!isCurrent(operation)) return
         if (error instanceof ProjectContextRequestError && error.status === 404) {
-          stopped = true
-          stopVisible()
+          stop()
           options.onReading({ kind: 'gone' })
           return
         }
         options.onReading({ kind: 'unavailable' })
-        schedule(again ? 0 : INGESTION_BACKOFF_MS[Math.min(failures++, INGESTION_BACKOFF_MS.length - 1)]!)
-        again = false
+        if (isCurrent(operation)) schedule(operation.next === 'immediate' ? 0
+          : INGESTION_BACKOFF_MS[Math.min(failures++, INGESTION_BACKOFF_MS.length - 1)]!)
       },
     )
   }
-  const stopVisible = onVisible(() => {
-    clearTimeout(timer)
-    read()
-  })
-  schedule(0)
+
+  function isCurrent(operation: Read) {
+    return phase.phase === 'reading' && phase.read === operation
+  }
+
+  function stop() {
+    const previous = phase
+    if (previous.phase === 'stopped') return
+    phase = { phase: 'stopped' }
+    if (previous.phase === 'scheduled') clearTimeout(previous.timer)
+    if (previous.phase === 'reading') previous.read.controller.abort()
+    stopVisible()
+  }
+
+  const stopVisible = onVisible(read)
+  if (phase.phase === 'waiting-for-visibility') schedule(0)
   return {
     readNow() {
-      if (stopped) return
-      if (reading) {
-        again = true
-        return
-      }
-      clearTimeout(timer)
-      read()
+      if (phase.phase === 'reading') phase.read.next = 'immediate'
+      else read()
     },
-    stop() {
-      stopped = true
-      clearTimeout(timer)
-      reading?.abort()
-      stopVisible()
-    },
+    stop,
   }
 }

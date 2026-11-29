@@ -64,7 +64,7 @@ function useMounted() {
       mounted.current = false
     }
   }, [])
-  return mounted
+  return useCallback(() => mounted.current, [])
 }
 
 /** Source Documents already reviewed under this Schema Revision in a prior Batch Extraction: a Run of the exact same
@@ -379,34 +379,43 @@ export function BatchPreparation({
   )
 }
 
+type SuggestionListing =
+  | { phase: 'loading'; value: BatchSchemaSuggestion[] | null; controller: AbortController }
+  | { phase: 'ready'; value: BatchSchemaSuggestion[] }
+  | { phase: 'failed'; message: string }
+  | { phase: 'idle' }
+
 /** The project's Batch Schema Suggestions, re-read while one is at work and on focus. A response to this page's own
  *  request replaces the listed one; a list read started before it is then dropped. */
 function useSuggestions(projectContextId: string) {
-  const [read, setRead] = useState<{ value: BatchSchemaSuggestion[] | null; failure: string | null }>({ value: null, failure: null })
+  const [read, setRead] = useState<SuggestionListing>({ phase: 'idle' })
+  const current = useRef(read)
+  const transition = useCallback((next: SuggestionListing) => {
+    current.current = next
+    setRead(next)
+  }, [])
   const [reload, setReload] = useState(0)
-  const generation = useRef(0)
-  const pending = useRef(false)
   useEffect(() => {
     const controller = new AbortController()
-    const requested = ++generation.current
-    pending.current = true
+    const previous = current.current
+    const request: SuggestionListing = { phase: 'loading', value: 'value' in previous ? previous.value : null, controller }
+    transition(request)
     void listBatchSchemaSuggestions(projectContextId, controller.signal).then(
       (value) => {
-        if (!controller.signal.aborted && requested === generation.current) setRead({ value, failure: null })
+        if (current.current === request && !controller.signal.aborted) transition({ phase: 'ready', value })
       },
       (error: unknown) => {
-        if (!controller.signal.aborted && requested === generation.current)
-          setRead({ value: null, failure: failureText(error, 'Batch Template Suggestions could not be read.') })
+        if (current.current === request && !controller.signal.aborted)
+          transition({ phase: 'failed', message: failureText(error, 'Batch Template Suggestions could not be read.') })
       },
-    ).finally(() => {
-      pending.current = false
-    })
+    )
     return () => controller.abort()
-  }, [projectContextId, reload])
-  const working = read.value?.some(active) ?? false
+  }, [projectContextId, reload, transition])
+  const value = 'value' in read ? read.value : null
+  const working = value?.some(active) ?? false
   useEffect(() => {
     const refresh = () => {
-      if (!pending.current) setReload((value) => value + 1)
+      if (current.current.phase !== 'loading') setReload((value) => value + 1)
     }
     window.addEventListener('focus', refresh)
     const interval = working ? window.setInterval(refresh, 2_000) : undefined
@@ -419,22 +428,26 @@ function useSuggestions(projectContextId: string) {
   // 409 hook never sees: resend this page's keys once per such attempt, so the researcher's retry can succeed.
   const keysResentFor = useRef(new Set<string>())
   useEffect(() => {
-    const keyless = (read.value ?? [])
+    const keyless = (value ?? [])
       .filter((candidate) => candidate.failure?.code === 'model_key_required')
       .map((candidate) => `${candidate.batchSchemaSuggestionId}:${candidate.attempt}`)
       .filter((attempt) => !keysResentFor.current.has(attempt))
     if (keyless.length === 0) return
     for (const attempt of keyless) keysResentFor.current.add(attempt)
     requestModelKeyResend()
-  }, [read.value])
+  }, [value])
   const record = useCallback((next: BatchSchemaSuggestion) => {
-    generation.current += 1
-    setRead((current) => ({
-      value: [next, ...(current.value ?? []).filter((item) => item.batchSchemaSuggestionId !== next.batchSchemaSuggestionId)],
-      failure: null,
-    }))
-  }, [])
-  return { ...read, projectContextId, record }
+    const previous = current.current
+    const listed = 'value' in previous ? previous.value ?? [] : []
+    const known = listed.find((item) => item.batchSchemaSuggestionId === next.batchSchemaSuggestionId)
+    if (known && (known.attempt > next.attempt
+      || (known.attempt === next.attempt && !active(known) && active(next)))) return
+    transition({
+      phase: 'ready', value: [next, ...listed.filter((item) => item.batchSchemaSuggestionId !== next.batchSchemaSuggestionId)],
+    })
+    if (previous.phase === 'loading') previous.controller.abort()
+  }, [transition])
+  return { value, failure: read.phase === 'failed' ? read.message : null, projectContextId, record }
 }
 type Suggestions = ReturnType<typeof useSuggestions>
 
@@ -443,6 +456,12 @@ type Suggestions = ReturnType<typeof useSuggestions>
 function suggestionFailureText(failure: { code: string; message: string }): string {
   return failure.code === 'model_key_required' ? 'Model key not available' : failure.message
 }
+
+type SuggestionAction = 'requesting' | 'stopping' | 'retrying' | 'saving'
+type SuggestionCommand =
+  | { phase: 'idle' }
+  | { phase: 'working'; action: SuggestionAction }
+  | { phase: 'failed'; message: string }
 
 /**
  * A suggestion's progress and outcome, and the one action each state offers: request, Stop, Try again, or (once its
@@ -462,21 +481,28 @@ function SuggestionStatus({
   onRequest?: () => Promise<void>
   onSuggestAgain?: () => void
 }) {
-  const mounted = useMounted()
-  const [busy, setBusy] = useState<'requesting' | 'stopping' | 'retrying' | 'saving' | null>(null)
-  const [failure, setFailure] = useState<string | null>(null)
+  const isMounted = useMounted()
+  const [command, setCommand] = useState<SuggestionCommand>({ phase: 'idle' })
+  const current = useRef(command)
+  const busy = command.phase === 'working' ? command.action : null
+  const failure = command.phase === 'failed' ? command.message : null
   const { projectContextId, record } = suggestions
-  const act = useCallback(async (step: NonNullable<typeof busy>, work: () => Promise<void>, fallback: string) => {
-    setBusy(step)
-    setFailure(null)
+  const act = useCallback(async (action: SuggestionAction, work: () => Promise<void>, fallback: string) => {
+    const operation: SuggestionCommand = { phase: 'working', action }
+    current.current = operation
+    setCommand(operation)
+    let next: SuggestionCommand
     try {
       await work()
+      next = { phase: 'idle' }
     } catch (error) {
-      if (mounted.current) setFailure(failureText(error, fallback))
-    } finally {
-      if (mounted.current) setBusy(null)
+      next = { phase: 'failed', message: failureText(error, fallback) }
     }
-  }, [mounted])
+    if (isMounted() && current.current === operation) {
+      current.current = next
+      setCommand(next)
+    }
+  }, [isMounted])
   const working = suggestion !== null && active(suggestion)
   const unsaved = suggestion !== null && !working && suggestion.phase === 'READY' && suggestion.savedSchema === null
   // Saved once per attempt here; a failed save keeps its Try again.
@@ -485,7 +511,7 @@ function SuggestionStatus({
   const save = useCallback(() => {
     if (!suggestion) return
     void act('saving', async () => {
-      record(await applyBatchSchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId))
+      record(await applyBatchSchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId, suggestion.attempt))
     }, 'The suggested fields could not be saved.')
   }, [act, projectContextId, record, suggestion])
   useEffect(() => {
@@ -636,13 +662,21 @@ function PreparedTemplate({
   provenance: ReactNode
   onOpened(opened: OpenedBatch): void
 }) {
-  const mounted = useMounted()
+  const isMounted = useMounted()
   const schema = useDurableCurrentSchemaRevision({ projectContextId, extractionSchema: revision })
   const chat = useSchemaChat({ schema })
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
-  const [opening, setOpening] = useState(false)
-  const openingRef = useRef(false)
-  const [refusal, setRefusal] = useState<{ message: string; code: string | null } | null>(null)
+  type Admission =
+    | { phase: 'idle' | 'preparing' | 'admitting' }
+    | { phase: 'refused'; message: string; code: string | null }
+  const [admission, setAdmission] = useState<Admission>({ phase: 'idle' })
+  const current = useRef(admission)
+  function transition(next: Admission) {
+    current.current = next
+    setAdmission(next)
+  }
+  const opening = admission.phase === 'preparing' || admission.phase === 'admitting'
+  const refusal = admission.phase === 'refused' ? admission : null
   const acknowledged = snap.save?.acknowledged ?? revision
   // Saves append revisions, which start unstabilised: only the revision this editor opened on carries an approval, and
   // only while nothing is waiting to replace it.
@@ -671,16 +705,16 @@ function PreparedTemplate({
                 : null)
 
   const run = async () => {
-    if (openingRef.current || saved.state.status !== 'ready') return
+    const previous = current.current
+    if (previous.phase === 'preparing' || previous.phase === 'admitting' || saved.state.status !== 'ready') return
     const savedState = saved.state
-    openingRef.current = true
-    setOpening(true)
-    setRefusal(null)
+    transition({ phase: 'preparing' })
     try {
       const admitted = await schema.prepareUse()
       // The saved revision's own scope decides what runs; admission refuses any other.
       if (admitted.recordScope === null) throw new Error('Choose Article or Catalog before running.')
       const runStrategy = strategyOf(admitted.recordScope)
+      if (isMounted()) transition({ phase: 'admitting' })
       const opened = await openBatchExtraction({
         projectContextId,
         schemaRevisionId: admitted.schemaRevisionId,
@@ -688,16 +722,15 @@ function PreparedTemplate({
         sourceDocumentIds: [...selected],
         method: savedMethodFor(savedState, runStrategy),
       })
+      if (isMounted()) transition({ phase: 'idle' })
+      // The parent records the admission in History even after Back unmounts the editor.
       onOpened(opened)
     } catch (error) {
-      if (mounted.current)
-        setRefusal({
-          message: failureText(error, 'The Batch Extraction could not be opened.'),
+      if (isMounted())
+        transition({
+          phase: 'refused', message: failureText(error, 'The Batch Extraction could not be opened.'),
           code: error instanceof BatchRequestError ? error.code ?? null : null,
         })
-    } finally {
-      openingRef.current = false
-      if (mounted.current) setOpening(false)
     }
   }
 
@@ -718,7 +751,10 @@ function PreparedTemplate({
         {strategy !== null && (
           <SavedMethodSummary saved={saved.state} conflict={methodConflict}
             method={saved.state.status === 'ready' ? savedMethodFor(saved.state, strategy) : null}
-            onRefresh={() => { setRefusal(null); void saved.refresh() }} />
+            onRefresh={() => {
+              if (current.current.phase === 'refused') transition({ phase: 'idle' })
+              void saved.refresh()
+            }} />
         )}
       </div>
       {/* A small, unstabilised selection needs no banner: the pilot banner covers why, and Cancel the way out. */}

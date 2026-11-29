@@ -499,22 +499,36 @@ type StoredSuggestion = {
   createdAt: Date
 }
 
-/** The execution status and failure a researcher reads: the stored outcome, else the attempt's workflow (spec, *Status
- *  and ownership*). A row read before its workflow reported SUCCESS was re-read by the caller. */
-function suggestionExecution(
-  row: StoredSuggestion,
-  status: string | undefined,
-): Pick<BatchSchemaSuggestionRecord, 'executionStatus' | 'failure'> {
-  if (row.outcome === 'SUCCEEDED') return { executionStatus: 'COMPLETED', failure: null }
-  if (row.outcome === 'FAILED') return { executionStatus: 'FAILED', failure: row.failure }
-  const execution = executionOf(status)
-  if (execution === 'QUEUED' || execution === 'RUNNING') return { executionStatus: execution, failure: null }
-  return { executionStatus: 'FAILED', failure: { ...INTERRUPTED_FAILURE } }
+type SuggestionStatus = Pick<BatchSchemaSuggestionRecord, 'executionStatus' | 'failure'>
+type SuggestionObservation =
+  | { phase: 'observed'; status: SuggestionStatus }
+  | { phase: 'awaiting-publication'; attempt: number }
+
+const interruptedSuggestion = (): SuggestionStatus => ({
+  executionStatus: 'FAILED', failure: { ...INTERRUPTED_FAILURE },
+})
+
+/** A stored outcome wins. DBOS SUCCESS asks for a fresh row from that same attempt. */
+function observeSuggestion(row: StoredSuggestion, workflowStatus: string | undefined): SuggestionObservation {
+  if (row.outcome === 'SUCCEEDED')
+    return { phase: 'observed', status: { executionStatus: 'COMPLETED', failure: null } }
+  if (row.outcome === 'FAILED')
+    return { phase: 'observed', status: { executionStatus: 'FAILED', failure: row.failure } }
+  switch (executionOf(workflowStatus)) {
+    case 'QUEUED':
+      return { phase: 'observed', status: { executionStatus: 'QUEUED', failure: null } }
+    case 'RUNNING':
+      return { phase: 'observed', status: { executionStatus: 'RUNNING', failure: null } }
+    case 'REREAD':
+      return { phase: 'awaiting-publication', attempt: row.attempt }
+    case 'INTERRUPTED':
+      return { phase: 'observed', status: interruptedSuggestion() }
+  }
 }
 
 /**
  * Rebuilds the durable suggestion snapshots of `ids` in one Project Context, in the order given, with one status read
- * for every attempt that has no outcome. A suggestion missing from the project is left out.
+ * for each observed attempt that has no outcome. A suggestion missing from the project is left out.
  */
 async function loadBatchSchemaSuggestions(
   orm: Orm,
@@ -529,19 +543,36 @@ async function loadBatchSchemaSuggestions(
       .select(...suggestionFields)
       .all()) as StoredSuggestion[]).map((row) => [row.id, row]),
   )
-  const unsettled = [...rows.values()].filter((row) => row.outcome === null)
-  const status =
-    unsettled.length === 0
-      ? new Map<string, string>()
-      : await statuses(unsettled.map((row) => suggestWorkflowId(row.id, row.attempt)))
-  // SUCCESS without an outcome on the first read: the publication may have committed just after it.
-  for (const row of unsettled)
-    if (executionOf(status.get(suggestWorkflowId(row.id, row.attempt))) === 'REREAD') {
+  const observed = new Map<string, SuggestionStatus>()
+  let unread = [...rows.values()]
+  while (unread.length > 0) {
+    const active = unread.filter((row) => row.outcome === null)
+    const status = active.length === 0 ? new Map<string, string>()
+      : await statuses(active.map((row) => suggestWorkflowId(row.id, row.attempt)))
+    const replaced: StoredSuggestion[] = []
+    for (const row of unread) {
+      const observation = observeSuggestion(row, status.get(suggestWorkflowId(row.id, row.attempt)))
+      if (observation.phase === 'observed') {
+        observed.set(row.id, observation.status)
+        continue
+      }
       const reread = (await orm.public.BatchSchemaSuggestion.select(...suggestionFields).first({
         id: row.id,
       })) as StoredSuggestion | null
-      if (reread) rows.set(row.id, reread)
+      if (!reread) {
+        rows.delete(row.id)
+        continue
+      }
+      rows.set(row.id, reread)
+      // Retry can replace the attempt between the two reads. Only the new workflow can describe it.
+      if (reread.attempt !== observation.attempt) replaced.push(reread)
+      else {
+        const published = observeSuggestion(reread, 'SUCCESS')
+        observed.set(row.id, published.phase === 'observed' ? published.status : interruptedSuggestion())
+      }
     }
+    unread = replaced
+  }
   const pins = rows.size === 0
     ? []
     : await orm.public.BatchSchemaSuggestionSource.where((source) =>
@@ -588,7 +619,7 @@ async function loadBatchSchemaSuggestions(
       projectContextId,
       selectionKey: row.selectionKey,
       attempt: row.attempt,
-      ...suggestionExecution(row, status.get(suggestWorkflowId(row.id, row.attempt))),
+      ...observed.get(row.id)!,
       phase: row.phase,
       sourceKind: row.sourceKind,
       columnFieldMapping: row.columnFieldMapping ?? null,

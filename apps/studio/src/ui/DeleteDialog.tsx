@@ -19,6 +19,11 @@ export type DeleteDialogProps = {
   confirmLabel?: string
 }
 
+type DeleteState =
+  | { phase: 'confirming' }
+  | { phase: 'deleting' }
+  | { phase: 'failed'; message: string }
+
 /** Permanent deletion is confirmed in a labelled modal, never on one click. */
 export default function DeleteDialog({
   title,
@@ -28,11 +33,27 @@ export default function DeleteDialog({
   returnFocusRef,
   confirmLabel = 'Delete permanently',
 }: DeleteDialogProps) {
-  const [failure, setFailure] = useState<string | null>(null)
-  const [deleting, setDeleting] = useState(false)
+  const [state, setState] = useState<DeleteState>({ phase: 'confirming' })
+  const deleting = state.phase === 'deleting'
   const initialFocus = useRef<HTMLButtonElement>(null)
   const titleId = useId()
   const descriptionId = useId()
+
+  const confirm = async () => {
+    if (deleting) return
+    setState({ phase: 'deleting' })
+    try {
+      const rejected = await onConfirm()
+      if (rejected) {
+        setState({ phase: 'failed', message: rejected.message })
+        return
+      }
+    } catch (error) {
+      setState({ phase: 'failed', message: error instanceof Error ? error.message : 'The item could not be deleted.' })
+      return
+    }
+    onCancel()
+  }
 
   return (
     <ModalDialog
@@ -53,9 +74,9 @@ export default function DeleteDialog({
       >
         {description}
       </p>
-      {failure && (
+      {state.phase === 'failed' && (
         <p className="mt-2 text-[11px] leading-snug text-danger" role="alert">
-          {failure}
+          {state.message}
         </p>
       )}
       <div className="mt-4 flex justify-end gap-2">
@@ -71,15 +92,7 @@ export default function DeleteDialog({
           size="md"
           variant="danger"
           disabled={deleting}
-          onClick={async () => {
-            setDeleting(true)
-            setFailure(null)
-            const rejected = await onConfirm()
-            if (rejected) {
-              setDeleting(false)
-              setFailure(rejected.message)
-            } else onCancel()
-          }}
+          onClick={() => void confirm()}
         >
           {deleting ? 'Deleting…' : confirmLabel}
         </Button>

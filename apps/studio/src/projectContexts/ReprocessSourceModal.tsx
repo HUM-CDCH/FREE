@@ -4,6 +4,11 @@ import type { SourceLayout } from '../sourceIngestionMachine'
 import { getDocumentReopenSnapshot, toProjectContextFailure } from './transport'
 import { useProjectContexts } from './useProjectContexts'
 
+type ReprocessState =
+  | { phase: 'choosing-layout' }
+  | { phase: 'queuing' }
+  | { phase: 'failed'; message: string }
+
 export function ReprocessSourceModal({
   source,
   onClose,
@@ -16,8 +21,8 @@ export function ReprocessSourceModal({
   const { reprocessSource } = useProjectContexts()
   const focus = useRef<HTMLSelectElement>(null)
   const [layout, setLayout] = useState<SourceLayout>('pages')
-  const [loading, setLoading] = useState(false)
-  const [failure, setFailure] = useState<string | null>(null)
+  const [state, setState] = useState<ReprocessState>({ phase: 'choosing-layout' })
+  const loading = state.phase === 'queuing'
   return (
     <ModalDialog
       className="m-auto w-full max-w-sm rounded-card border border-line bg-surface p-5 text-ink backdrop:bg-ink/55"
@@ -39,8 +44,8 @@ export function ReprocessSourceModal({
         className="mt-4 flex flex-col gap-3"
         onSubmit={async (event) => {
           event.preventDefault()
-          setLoading(true)
-          setFailure(null)
+          if (loading) return
+          setState({ phase: 'queuing' })
           try {
             const snapshot = await getDocumentReopenSnapshot(
               source.projectContextId,
@@ -52,12 +57,12 @@ export function ReprocessSourceModal({
               expectedRepresentationId:
                 snapshot.sourceRepresentation.sourceRepresentationId,
             })
-            onQueued?.()
-            onClose()
           } catch (error) {
-            setFailure(toProjectContextFailure(error).message)
-            setLoading(false)
+            setState({ phase: 'failed', message: toProjectContextFailure(error).message })
+            return
           }
+          onQueued?.()
+          onClose()
         }}
       >
         <label htmlFor="reprocess-layout" className="text-xs font-semibold">
@@ -74,9 +79,9 @@ export function ReprocessSourceModal({
           <option value="pages">Single pages</option>
           <option value="spreads">Two-page spreads</option>
         </select>
-        {failure && (
+        {state.phase === 'failed' && (
           <p role="alert" className="text-xs text-danger [overflow-wrap:anywhere]">
-            {failure}
+            {state.message}
           </p>
         )}
         <div className="flex justify-end gap-2">

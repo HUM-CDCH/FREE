@@ -187,6 +187,52 @@ class CodexCounter:
                 "input_counting": "upper_bound"}
 
 
+@dataclass(frozen=True)
+class _AwaitingReply:
+    pass
+
+
+@dataclass(frozen=True)
+class _ReplyReceived:
+    text: str
+
+
+@dataclass(frozen=True)
+class _TokenUsage:
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    context_window: int | None = None
+
+
+def _read_turn(receive, on_text) -> tuple[str, _TokenUsage]:
+    reply: _AwaitingReply | _ReplyReceived = _AwaitingReply()
+    usage = _TokenUsage()
+    while True:
+        event = receive()
+        method, params = event.get("method"), event.get("params", {})
+        match method:
+            case "thread/compacted":
+                raise ModelOutputError("Codex compacted the extraction source")
+            case "item/started" | "item/completed":
+                item = params["item"]
+                if item["type"] not in ("userMessage", "agentMessage", "reasoning"):
+                    raise ModelOutputError("Codex attempted tools or compaction during extraction")
+                if method == "item/completed" and item["type"] == "agentMessage":
+                    text = item["text"]
+                    reply = _AwaitingReply() if text is None else _ReplyReceived(text)
+            case "item/agentMessage/delta":
+                if on_text is not None:
+                    on_text(params["delta"])
+            case "thread/tokenUsage/updated":
+                tokens = params["tokenUsage"]
+                total = tokens["total"] or {}
+                usage = _TokenUsage(total.get("inputTokens"), total.get("outputTokens"), tokens.get("modelContextWindow"))
+            case "turn/completed":
+                if params["turn"]["status"] != "completed" or not isinstance(reply, _ReplyReceived):
+                    raise ModelOutputError("Codex extraction did not complete successfully")
+                return reply.text, usage
+
+
 @dataclass
 class CodexChat:
     model: str
@@ -225,31 +271,11 @@ class CodexChat:
             send(3, "turn/start", {"threadId": thread,
                  "input": [{"type": "text", "text": payload["user"], "text_elements": []}],
                  "outputSchema": _plain(payload["schema"]), "effort": EFFORT})
-            text, usage, window = None, None, None
-            while True:
-                event = receive()
-                method, params = event.get("method"), event.get("params", {})
-                if method == "thread/compacted":
-                    raise ModelOutputError("Codex compacted the extraction source")
-                if method in ("item/started", "item/completed"):
-                    item = params["item"]
-                    if item["type"] not in ("userMessage", "agentMessage", "reasoning"):
-                        raise ModelOutputError("Codex attempted tools or compaction during extraction")
-                    if method == "item/completed" and item["type"] == "agentMessage":
-                        text = item["text"]
-                if method == "item/agentMessage/delta" and on_text is not None:
-                    on_text(params["delta"])
-                if method == "thread/tokenUsage/updated":
-                    usage = params["tokenUsage"]["total"]
-                    window = params["tokenUsage"].get("modelContextWindow")
-                if method == "turn/completed":
-                    if params["turn"]["status"] != "completed" or text is None:
-                        raise ModelOutputError("Codex extraction did not complete successfully")
-                    break
-            if (not usage or type(window) is not int or window < CONTEXT_TOKENS
-                    or type(usage.get("inputTokens")) is not int or not 0 < usage["inputTokens"] <= counted):
-                raise ModelOutputError(f"Codex input/context budget was not verified: input={usage.get('inputTokens') if usage else None}, "
-                                      f"reserved={counted}, context={window}")
-            if type(usage.get("outputTokens")) is not int or not 0 <= usage["outputTokens"] <= reserve:
+            text, usage = _read_turn(receive, on_text)
+            if (type(usage.context_window) is not int or usage.context_window < CONTEXT_TOKENS
+                    or type(usage.input_tokens) is not int or not 0 < usage.input_tokens <= counted):
+                raise ModelOutputError(f"Codex input/context budget was not verified: input={usage.input_tokens}, "
+                                       f"reserved={counted}, context={usage.context_window}")
+            if type(usage.output_tokens) is not int or not 0 <= usage.output_tokens <= reserve:
                 raise ModelOutputError("Codex reply exceeded its reserved output budget")
-            return Reply(text, usage["inputTokens"], usage["outputTokens"], "stop", time.monotonic() - started)
+            return Reply(text, usage.input_tokens, usage.output_tokens, "stop", time.monotonic() - started)

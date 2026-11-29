@@ -48,10 +48,13 @@ export function probeCatalog(probe: ProbeView | undefined): ProbeResult['catalog
   return probe?.phase === 'done' ? probe.result.catalog : []
 }
 
-type LifecycleRecord = {
-  sequence: number
-  timer: number | undefined
-  controller: AbortController | undefined
+type ProbeTask =
+  | { phase: 'scheduled'; timer: number }
+  | { phase: 'checking'; controller: AbortController }
+
+function cancelTask(task: ProbeTask | undefined) {
+  if (task?.phase === 'scheduled') window.clearTimeout(task.timer)
+  if (task?.phase === 'checking') task.controller.abort()
 }
 
 type ProbeInputs = {
@@ -64,7 +67,7 @@ type ProbeInputs = {
  */
 export function useProbeLifecycle({ providers }: ProbeInputs) {
   const [probes, setProbes] = useState<Record<string, ProbeView>>({})
-  const lifecycles = useRef(new Map<string, LifecycleRecord>())
+  const lifecycles = useRef(new Map<string, ProbeTask>())
 
   function providerFor(connection: ModelConnection): ProviderDescriptor | undefined {
     return providers.find(({ kind }) => kind === connection.provider)
@@ -78,80 +81,55 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
     return provider.transport !== 'http' || isValidApiBase(connection.baseUrl)
   }
 
-  function supersede(connectionId: string): LifecycleRecord {
-    const record = lifecycles.current.get(connectionId) ?? {
-      sequence: 0,
-      timer: undefined,
-      controller: undefined,
-    }
-    if (!lifecycles.current.has(connectionId)) lifecycles.current.set(connectionId, record)
-    record.sequence += 1
-    if (record.timer !== undefined) window.clearTimeout(record.timer)
-    record.controller?.abort()
-    record.timer = undefined
-    record.controller = undefined
-    return record
+  function supersede(connectionId: string) {
+    const active = lifecycles.current
+    const previous = active.get(connectionId)
+    active.delete(connectionId)
+    cancelTask(previous)
   }
 
-  async function execute(
-    connection: ModelConnection,
-    credential: string | null,
-    record: LifecycleRecord,
-    sequence: number,
-  ): Promise<void> {
-    if (lifecycles.current.get(connection.id) !== record || record.sequence !== sequence) return
-    record.timer = undefined
+  async function execute(connection: ModelConnection, credential: string | null): Promise<void> {
+    const active = lifecycles.current
     const controller = new AbortController()
-    record.controller = controller
+    const task: ProbeTask = { phase: 'checking', controller }
+    active.set(connection.id, task)
     setProbes((current) => ({ ...current, [connection.id]: { phase: 'checking' } }))
+    let view: ProbeView
     try {
       const result = await probeModelConnection(connection, {
         ...(typeof credential === 'string' ? { credential } : {}),
         signal: controller.signal,
       })
-      if (
-        lifecycles.current.get(connection.id) === record &&
-        record.sequence === sequence &&
-        record.controller === controller
-      ) {
-        record.controller = undefined
-        setProbes((current) => ({ ...current, [connection.id]: { phase: 'done', result } }))
-      }
+      view = { phase: 'done', result }
     } catch (cause) {
-      if (
-        !controller.signal.aborted &&
-        lifecycles.current.get(connection.id) === record &&
-        record.sequence === sequence &&
-        record.controller === controller
-      ) {
-        record.controller = undefined
-        setProbes((current) => ({
-          ...current,
-          [connection.id]: { phase: 'error', message: apiErrorText(cause) },
-        }))
-      }
+      view = { phase: 'error', message: apiErrorText(cause) }
     }
+    if (active.get(connection.id) !== task) return
+    active.delete(connection.id)
+    setProbes((current) => ({ ...current, [connection.id]: view }))
   }
 
   const idle = (connectionId: string) => setProbes((current) => ({ ...current, [connectionId]: { phase: 'idle' } }))
 
   function schedule(connection: ModelConnection, credential: string | null | undefined): void {
-    const record = supersede(connection.id)
+    supersede(connection.id)
     if (credential === undefined || !canProbe(connection, credential)) {
       idle(connection.id)
       return
     }
-    const sequence = record.sequence
-    record.timer = window.setTimeout(() => void execute(connection, credential, record, sequence), 500)
+    const task: ProbeTask = { phase: 'scheduled', timer: window.setTimeout(() => {
+      if (lifecycles.current.get(connection.id) === task) void execute(connection, credential)
+    }, 500) }
+    lifecycles.current.set(connection.id, task)
   }
 
   function refresh(connection: ModelConnection, credential: string | null | undefined): void {
-    const record = supersede(connection.id)
+    supersede(connection.id)
     if (credential === undefined || !canProbe(connection, credential)) {
       idle(connection.id)
       return
     }
-    void execute(connection, credential, record, record.sequence)
+    void execute(connection, credential)
   }
 
   /** The page's opening check: probes every entry once, now. An entry without a credential it may carry
@@ -168,7 +146,6 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
 
   function dispose(connectionId: string): void {
     supersede(connectionId)
-    lifecycles.current.delete(connectionId)
     setProbes((current) => {
       if (!Object.hasOwn(current, connectionId)) return current
       const next = { ...current }
@@ -180,10 +157,7 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
   useEffect(() => {
     const active = lifecycles.current
     return () => {
-      for (const { timer, controller } of active.values()) {
-        if (timer !== undefined) window.clearTimeout(timer)
-        controller?.abort()
-      }
+      for (const task of active.values()) cancelTask(task)
       active.clear()
     }
   }, [])

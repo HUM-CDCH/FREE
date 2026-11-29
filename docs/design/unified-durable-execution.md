@@ -186,13 +186,15 @@ maps as follows:
 - `ENQUEUED` or `DELAYED` → `QUEUED`;
 - `PENDING` → `RUNNING`;
 - `SUCCESS` → re-read the row (its outcome was just written); a surviving row
-  still without an outcome is `FAILED/interrupted`, never perpetual running;
+  still on that workflow without an outcome is `FAILED/interrupted`. If a
+  retry replaced the workflow meanwhile, observe the replacement's status;
 - `ERROR`, `CANCELLED`, `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, or no workflow left
   after retention → `FAILED` with code `interrupted`.
 
 For workflow-first operations, the workflow's output is the outcome. Public
-contracts keep their status fields, computed on read. List endpoints fetch
-statuses in one `listWorkflows({workflowIDs})` call. A DBOS/store outage is
+contracts keep their status fields, computed on read. List endpoints batch
+statuses in `listWorkflows({workflowIDs})`, with a further batch if a re-read
+finds replacement workflows. A DBOS/store outage is
 503 with retry semantics, not a fabricated missing workflow or failed result.
 
 **Studio → kei handoff** (ingestion and reprocessing):
@@ -660,7 +662,8 @@ queue.
   - **Unified Catalog** uses
     `KEI_CATALOG_CHUNKS` without contiguous chunks: it bounds how many of its
     calls execute at once per model role. Entries are read nearest the start page first and
-    assembled in source order.
+    assembled in source order. Current execution accepts Defaults 12. The
+    numbered cases below record earlier experiments.
     - **Defaults 1 and 2.** Discovery asks its windows that many at a time,
       so a planning round yields at most that many discovery calls; the
       entries are read once discovery has ended.

@@ -6,7 +6,7 @@ import { extractionMethod, keiMethodOptions, canonicalIntent } from './extractio
 import { parseExtractionSchema, type RecordScope, type SchemaNode } from './schema.js'
 import { keiRunOf } from './kei-handoff.js'
 import { durableAdoptSchema, durableCommandSchema, durableCorrectionSchema, durableHeadSchema,
-  durableSelectionSchema, durableStatus, durableValueSchema, durableCellApprovalSchema, plannedRecords,
+  durableSelectionSchema, durableControlState, durableStatus, durableValueSchema, durableCellApprovalSchema, plannedRecords,
   valueCheckSchema, type DurableHead, type DurableValue, type ResultPath } from './durable-contract.js'
 import { tableCellReview } from './table-cell-review.js'
 import { correctionValueFits, fieldMeaning, adaptedCorrection, modelDigest, resolvedValue } from './durable-feedback.js'
@@ -49,6 +49,45 @@ function executionDefinition(raw:unknown) {
   }
   return parseExtractionSchema(raw)
 }
+type ControlFields = Pick<DurableHead, 'intent' | 'acknowledgement' | 'pendingResume' | 'pendingSelectionId'>
+type ControlTransition =
+  | { effect: 'start-attempt' }
+  | { effect: 'update-head'; next: ControlFields }
+
+/** Decide commands from the locked head. A worker still owns acknowledgment of live work and its lease. */
+function planControl(head: DurableHead, action: z.output<typeof durableCommandSchema>['action']): ControlTransition {
+  const { status } = durableControlState(head)
+  const { intent, acknowledgement, pendingSelectionId } = head
+  const idle = status === 'PAUSED' || status === 'FAILED' || status === 'COMPLETED'
+  if (status === 'STOPPED' || status === 'STOPPING') throw new DurableConflict('Stopped Extractions cannot resume or retry.')
+  if (status === 'COMPLETED' && (action === 'pause' || action === 'stop')) throw new DurableConflict('The Extraction is complete.')
+  switch (action) {
+    case 'resume':
+    case 'retry':
+      if (pendingSelectionId) throw new DurableConflict('Changes pending — apply or discard, then resume.')
+      if (status === 'COMPLETED') throw new DurableConflict('The Extraction is complete.')
+      if (idle) return { effect: 'start-attempt' }
+      if (status !== 'PAUSING') throw new DurableConflict('The Extraction is already running.')
+      return { effect: 'update-head', next: { intent, acknowledgement, pendingSelectionId, pendingResume: true } }
+    case 'pause':
+    case 'editing':
+      return {
+        effect: 'update-head',
+        next: {
+          intent: 'PAUSE', acknowledgement, pendingResume: false,
+          pendingSelectionId: action === 'editing' ? pendingSelectionId ?? head.selectionId : pendingSelectionId,
+        },
+      }
+    case 'stop':
+      return {
+        effect: 'update-head',
+        next: { intent: 'STOP', acknowledgement: idle ? 'STOPPED' : acknowledgement, pendingSelectionId, pendingResume: false },
+      }
+    case 'discard':
+      return { effect: 'update-head', next: { intent, acknowledgement, pendingSelectionId: null, pendingResume: false } }
+  }
+}
+
 export const DURABLE_RECONCILE = 'reconcileDurableExtractions'
 /** The document History list shows the newest this many Extractions and says when there are more. */
 export const DOCUMENT_HISTORY_LIMIT = 100
@@ -279,8 +318,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const listed = plan ?? partial
       const records = listed ? plannedRecords(listed.units) : null
       const feedbackVersion = (await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1', [head.projectId])).rows[0]?.version as number ?? 0
-      return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status:durableStatus(head), controlVersion:head.controlVersion,
-        pendingResume:head.pendingResume, selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
+      return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, ...durableControlState(head), controlVersion:head.controlVersion,
+        selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
         sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,counts,failure,records,recordsFinal:plan!==undefined,reading,
         attempt:attempt?{id:attempt.id,workflowId:attempt.workflowId}:null }
     }) },
@@ -293,28 +332,18 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           return prior.response
         }
         version(head,command.expectedVersion)
-        if (head.intent === 'STOP') throw new DurableConflict('Stopped Extractions cannot resume or retry.')
-        if (head.acknowledgement === 'COMPLETED' && (command.action === 'pause' || command.action === 'stop')) throw new DurableConflict('The Extraction is complete.')
-        const idle = ['PAUSED','FAILED','COMPLETED'].includes(head.acknowledgement)
-        if (command.action === 'resume' || command.action === 'retry') {
-          if (head.pendingSelectionId) throw new DurableConflict('Changes pending — apply or discard, then resume.')
-          if (head.acknowledgement === 'COMPLETED') throw new DurableConflict('The Extraction is complete.')
-          if (idle) await createAttempt(client,head)
-          else if (head.intent === 'PAUSE') await client.query('UPDATE extraction_runtime.head SET "pendingResume"=true WHERE id=$1', [id])
-          else throw new DurableConflict('The Extraction is already running.')
-        } else if (command.action === 'pause' || command.action === 'editing') {
-          await client.query(`UPDATE extraction_runtime.head SET intent='PAUSE', "pendingResume"=false,
-            "pendingSelectionId"=CASE WHEN $2 THEN coalesce("pendingSelectionId","selectionId") ELSE "pendingSelectionId" END,
-            acknowledgement=CASE WHEN acknowledgement IN ('FAILED','COMPLETED') THEN acknowledgement ELSE acknowledgement END WHERE id=$1`, [id,command.action === 'editing'])
-        } else if (command.action === 'stop') {
-          await client.query(`UPDATE extraction_runtime.head SET intent='STOP', "pendingResume"=false,
-            acknowledgement=CASE WHEN $2 THEN 'STOPPED' ELSE acknowledgement END WHERE id=$1`, [id,idle])
+        const transition = planControl(head,command.action)
+        if (transition.effect === 'start-attempt') {
+          await createAttempt(client,head)
+          await client.query('UPDATE extraction_runtime.head SET "controlVersion"="controlVersion"+1 WHERE id=$1', [id])
         } else {
-          await client.query('UPDATE extraction_runtime.head SET "pendingSelectionId"=NULL,"pendingResume"=false WHERE id=$1', [id])
+          const { intent, acknowledgement, pendingResume, pendingSelectionId } = transition.next
+          await client.query(`UPDATE extraction_runtime.head SET intent=$2,acknowledgement=$3,
+            "pendingResume"=$4,"pendingSelectionId"=$5,"controlVersion"="controlVersion"+1 WHERE id=$1`,
+          [id,intent,acknowledgement,pendingResume,pendingSelectionId])
         }
-        await client.query('UPDATE extraction_runtime.head SET "controlVersion"="controlVersion"+1 WHERE id=$1', [id])
         const next = await readHead(client,id)
-        const response = { controlVersion:next.controlVersion,status:durableStatus(next),pendingResume:next.pendingResume }
+        const response = { controlVersion:next.controlVersion,...durableControlState(next) }
         await client.query('INSERT INTO extraction_runtime.command (id,"extractionId",payload,response) VALUES ($1,$2,$3,$4)', [command.id,id,command,response])
         return response
       },true)
@@ -639,7 +668,8 @@ export async function reconcileDurableAttempts(enqueue: (attempt: {id:string;ext
         await client.query('UPDATE extraction_runtime.capture SET "inFlight"=false WHERE "extractionId"=$1',[row.id])
         await client.query('UPDATE extraction_runtime.attempt SET outcome=$2,failure=$3 WHERE id=$1 AND outcome IS NULL',[row.attemptId,outcome,outcome==='FAILED'?{code:'execution_interrupted'}:null])
         await client.query(`UPDATE extraction_runtime.head SET acknowledgement=$2,"leaseOwner"=NULL,"leaseUntil"=NULL,
-          intent=CASE WHEN intent='STOP' THEN 'STOP' ELSE 'PAUSE' END WHERE id=$1`,[row.id,outcome])
+          intent=CASE WHEN intent='STOP' THEN 'STOP' ELSE 'PAUSE' END,
+          "pendingResume"=CASE WHEN $2 IN ('STOPPED','COMPLETED') THEN false ELSE "pendingResume" END WHERE id=$1`,[row.id,outcome])
       })
     }
   }

@@ -10,7 +10,7 @@ import type { SchemaEditorController } from './currentSchemaRevision'
 import { nodesToTemplate } from 'extraction/schema'
 import { countTemplateFields } from '../shared/template'
 import type { PinnedExtractionSource, DurableReviewProgress } from './durableExtractionApi'
-import { DurableResults } from './DurableResults'
+import { DurableResults, type EditableResultsCut } from './DurableResults'
 import { durableRailModel, reviewState, statusLine } from './durableRailModel'
 import RailChat, { type NextReview, type RailChatProps } from './RailChat'
 import RegenerateDialog from './RegenerateDialog'
@@ -226,17 +226,22 @@ function RightRail({
   const shown = inspection.attempt ?? extraction.attempt
   // The chat corrects the result Results shows, at the snapshot it shows, unless it is shown read-only (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
-  const shownSnapshot = inspection.cut?.snapshotVersion ?? null
-  const correctionTarget = useMemo(() => shownExtractionId && !inspection.readOnly
-    ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, inspection.readOnly])
-  const shownReader = inspection.reader
+  const resultsKey = shownExtractionId === null ? null
+    : `${shownExtractionId}:${inspection.cut ? `${inspection.cut.snapshotVersion}:${inspection.cut.feedbackVersion}` : 'live'}`
+  const [reportedCut, setReportedCut] = useState<{ key: string | null; cut: EditableResultsCut | null } | null>(null)
+  if (reportedCut && reportedCut.key !== resultsKey) setReportedCut(null)
+  const reportCut = useCallback((cut: EditableResultsCut | null) => setReportedCut({ key: resultsKey, cut }), [resultsKey])
+  const correctionCut = reportedCut?.key === resultsKey && !inspection.readOnly ? reportedCut.cut : null
+  const shownSnapshot = correctionCut?.snapshotVersion
+  const correctionTarget = useMemo(() => shownExtractionId && shownSnapshot !== undefined
+    ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot])
   // A request the template cannot hold is proposed as a template change (ADR 0037), with the chat as it is by then.
   const proposeTemplateChange = useRef(chat.proposeTemplateChange)
   useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })
   const corrections = useResultCorrections({
     target: correctionTarget,
     say: chat.appendMessage,
-    onSaved: useCallback(() => { void shownReader?.refresh() }, [shownReader]),
+    onSaved: correctionCut?.refresh ?? (() => {}),
     onTemplateChange: useCallback((instruction: string, history: ChatHistory) => { void proposeTemplateChange.current(instruction, history) }, []),
   })
   // History lists the document's Extractions even when none is shown, e.g. all read an earlier source text.
@@ -386,7 +391,7 @@ function RightRail({
       </div>
       <div id="rail-panel-results" role="region" aria-label="Results" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'results'}>
         {shown ? <DurableResults
-          key={`${shown.extractionId}:${inspection.cut ? `${inspection.cut.snapshotVersion}:${inspection.cut.feedbackVersion}` : 'live'}`}
+          key={resultsKey}
           attempt={shown}
           reader={inspection.reader}
           connectionShown={inspection.reader === latestReader}
@@ -405,6 +410,7 @@ function RightRail({
           onValueHistory={onValueHistory}
           onReviewProgress={onReviewProgress}
           onReviewFinalized={onReviewFinalized}
+          onCorrectionCut={reportCut}
           onPinnedDocument={onPinnedDocument}
           railOpen={open}
           historySlot={historySlot}

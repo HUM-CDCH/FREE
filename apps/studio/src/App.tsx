@@ -304,7 +304,12 @@ export function DocumentWorkspace({
     )
   }
   const [savingForRun, setSavingForRun] = useState(false)
-  const [controlling, setControlling] = useState(false)
+  type ControlCommand = { extractionId: string; action: 'pause' | 'resume' | 'retry' | 'stop' }
+  type ControlPhase =
+    | { phase: 'idle' }
+    | { phase: 'reading-version' | 'submitting'; command: ControlCommand }
+  const [controlPhase, setControlPhase] = useState<ControlPhase>({ phase: 'idle' })
+  const activeControl = useRef<ControlCommand | null>(null)
   // The page the viewer shows (pdf.js `pagechanging`).
   const [currentPage, setCurrentPage] = useState(1)
   const [pagesOpen, setPagesOpen] = useState(true)
@@ -910,16 +915,25 @@ export function DocumentWorkspace({
   async function controlExtraction(action: 'pause' | 'resume' | 'retry' | 'stop') {
     const id = latestAttempt?.extractionId
     const reader = latestReader
-    if (!id || controlling) return
-    setControlling(true)
+    if (!id || activeControl.current?.extractionId === id) return
+    const command = { extractionId: id, action }
+    activeControl.current = command
+    setControlPhase({ phase: 'reading-version', command })
     try {
       const { controlVersion } = await durableRequest<{ controlVersion: number }>(durableRoot(id))
-      reader?.acceptReceipt(await durableRequest<ControlReceipt>(`${durableRoot(id)}/control`,
-        { id: crypto.randomUUID(), expectedVersion: controlVersion, action }))
+      if (activeControl.current !== command) return
+      setControlPhase({ phase: 'submitting', command })
+      const receipt = await durableRequest<ControlReceipt>(`${durableRoot(id)}/control`,
+        { id: crypto.randomUUID(), expectedVersion: controlVersion, action: command.action })
+      reader?.acceptReceipt(receipt)
     } catch (error) {
-      showToast(error instanceof Error ? error.message : 'The Extraction could not be changed.', { durationMs: 6000 })
+      if (activeControl.current === command)
+        showToast(error instanceof Error ? error.message : 'The Extraction could not be changed.', { durationMs: 6000 })
     } finally {
-      setControlling(false)
+      if (activeControl.current === command) {
+        activeControl.current = null
+        setControlPhase({ phase: 'idle' })
+      }
       void reader?.refresh()
     }
   }
@@ -1104,7 +1118,8 @@ export function DocumentWorkspace({
         recordScope={{ value: schemaSnap.recordScope, onChange: (scope) => schema.setRecordScope(scope), disabled: isActive(latestAttempt) || savingForRun || schemaSnap.editingBlockedReason !== null }}
         // Run, and Pause, Resume, Retry or Stop of the latest run, are the chat's steps alone.
         run={fromSchemaBuilder ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable }}
-        control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
+        control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action),
+          busy: controlPhase.phase !== 'idle' && controlPhase.command.extractionId === latestAttempt?.extractionId }}
         project={project && sourceDocumentId ? {
           guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,
             roundId: project.roundId,

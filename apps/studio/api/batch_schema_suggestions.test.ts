@@ -66,10 +66,10 @@ function handlersFor(store: Partial<ResearcherProjectStore>) {
 }
 const handlerFor = (store: Partial<ResearcherProjectStore>) => handlersFor(store).POST
 
-const applyRequest = () =>
+const applyRequest = (body: unknown = { expectedAttempt: 1 }) =>
   new Request(
     `http://test/api/batch-schema-suggestions/${suggestionId}/apply?projectContextId=${projectContextId}`,
-    { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
   )
 const savedSchema = {
   extractionSchemaId: '51000000-0000-4000-8003-000000000001',
@@ -130,6 +130,16 @@ describe('Batch Schema Suggestion APIs', () => {
     expect(stale.status).toBe(409)
     expect((await handlerFor({ getBatchSchemaSuggestion: vi.fn(async () => null) })(applyRequest())).status).toBe(404)
     expect((await handlerFor({ getBatchSchemaSuggestion, applyBatchSchemaSuggestion: vi.fn(async () => null) })(applyRequest())).status).toBe(404)
+  })
+
+  it('apply refuses an earlier attempt even after the replacement has settled', async () => {
+    const applyBatchSchemaSuggestion = vi.fn()
+    const handle = handlerFor({ getBatchSchemaSuggestion: vi.fn(async () => ({ ...suggestion, attempt: 2 })), applyBatchSchemaSuggestion })
+    expect((await handle(applyRequest({}))).status).toBe(422)
+    const stale = await handle(applyRequest())
+    expect(stale.status).toBe(409)
+    expect(batchSchemaSuggestionErrorResponseSchema.parse(await stale.json()).error.code).toBe('attempt_conflict')
+    expect(applyBatchSchemaSuggestion).not.toHaveBeenCalled()
   })
 
   it('creation answers 202 with the admitted attempt', async () => {
