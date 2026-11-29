@@ -135,10 +135,10 @@ lease and retries transient failures.
 
 While the tab is visible, Studio schedules the next Extraction read 1.5 s
 after the previous one while the current snapshot's assessment is pending or
-running. It adds the committed reasons to *Check first* at the saved scalar's
-path. Both strategies use the same token and embedding thresholds. Repeated
-Fields inside an Article list form a comparison group just as Fields repeated
-across Catalog records do.
+running. It uses the committed reasons at their saved scalar paths to order
+*Check first*. Both strategies use the same token and embedding thresholds.
+Repeated Fields inside an Article list form a comparison group just as Fields
+repeated across Catalog records do.
 
 Durable extraction requests token log probabilities with `top_logprobs=5`
 only in the `document`, `record` and `entry` capture stages, and only for
@@ -189,11 +189,12 @@ HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multi
 
 ### Local review embeddings
 
-The review worker loads multilingual E5 on CPU from the shared model volume on its
-first snapshot with at least ten scalar occurrences of the same Field. The encoder uses
-the pinned safetensors and tokenizer in the Hugging Face hub cache. To provision the
-default Compose volume from a connected environment with the `hf` CLI, run this
-command with write access to the same cache as the worker.
+The review worker loads multilingual E5 on CPU from the shared model volume
+when it first encodes an eligible Field. A Field is eligible when it has at
+least ten saved scalar occurrences in the snapshot. The encoder uses the
+pinned safetensors and tokenizer in the Hugging Face hub cache. To provision
+the default Compose volume from a connected environment with the `hf` CLI, run
+this command with write access to the same cache as the worker.
 
 ```sh
 HF_HOME=/models/huggingface hf download intfloat/multilingual-e5-base \
