@@ -17,7 +17,7 @@ calls them experimental.
 - **The product runs one Article method.** Studio no longer shows or saves Article Extraction Method Settings. Every
   new Article Extraction is admitted with the method Studio runs by default today: the whole source (read in parts
   only when it does not fit, at the ceiling the served model allows), source labels for verification, large checks
-  in windows, all populated record fields verified.
+  in windows, every populated record field verified except booleans, which verification skips.
 - **Alternatives live in the experiments.** The options stay available to `experiments/` for evaluation, not to
   researchers.
 - **A better method replaces the method, not a setting.** A change that wins on held-out documents, such as reading
