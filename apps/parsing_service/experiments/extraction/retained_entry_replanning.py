@@ -92,6 +92,9 @@ class FrozenLease:
             return {"configuration": self.configuration}
         if name == "historical_coverage":
             return {}
+        if name == "stage_review_tokens":
+            # Token-enabled checkpoints stage their provenance before the final snapshot. This replay measures planning.
+            return True
         if name == "publish_plan":
             _, stage, manifest = args
             saved = self.plans.get(stage)
