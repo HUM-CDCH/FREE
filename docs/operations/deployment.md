@@ -358,6 +358,13 @@ offers only read-only connections:
 chose none; the Parsing Service's listing and its conversions read the same
 value.
 
+The worker assesses every completed Article and Catalog snapshot with two local
+CPU models read from the `parsing-models` volume: multilingual E5 and, for
+Catalog, the support check's entailment model. Provision their pinned
+revisions ([Parsing Service README](../../apps/parsing_service/README.md#catalog-support-check))
+and check that the worker can read them before it starts: a judgment recorded
+while a model is missing stays an abstention after a later installation.
+
 Among a researcher's own connections, a vLLM or OpenAI-compatible connection
 has no default base URL: enter the URL under which `/models` and
 `/chat/completions` sit, keeping any `/v1`. For Ollama, enter the server's base

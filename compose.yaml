@@ -86,9 +86,6 @@ services:
     <<: *parsing-runtime
     environment:
       <<: [*parsing-environment, *tracing-environment]
-      KEI_REVIEW_SIGNALS: "${KEI_REVIEW_SIGNALS:-0}"
-      KEI_REVIEW_SUPPORT: "${KEI_REVIEW_SUPPORT:-0}"
-      KEI_REVIEW_TOP_LOGPROBS: "${KEI_REVIEW_TOP_LOGPROBS:-0}"
     command: ["kei-worker", "worker"]
     # Restarting only the API leaves the worker's admitted conversions alive.
     restart: unless-stopped
@@ -174,8 +171,6 @@ services:
       # Developer-only evaluation: `1` exposes the read-only round panel and
       # (with the production launcher) starts the eval_watcher profile.
       FREE_DEVELOPER_EVAL: "${FREE_DEVELOPER_EVAL:-}"
-      # The worker's review consumer switch: Studio reads results quickly only while it awaits an assessment.
-      KEI_REVIEW_SIGNALS: "${KEI_REVIEW_SIGNALS:-0}"
       # A Claude Code connection spawns the `claude` CLI as a subprocess; it
       # authenticates from this env var (`claude setup-token`'s own output)
       # rather than an interactive login, since the CLI's usual credential

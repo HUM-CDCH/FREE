@@ -9,6 +9,7 @@ from json import dumps
 from math import isfinite
 
 from kei_exp.canonical import canonical_json
+from kei_exp.review_signals import MODEL_LOADING
 from kei_exp.kie.passages import Evidence
 from kei_exp.review_signals.assessment import occurrences
 
@@ -19,7 +20,8 @@ REVISION = "b5113eb38ab63efdd7f280f8c144ea8b13f978ce"
 THRESHOLD = 0.5
 MODEL_IDENTITY = {"model": MODEL, "revision": REVISION, "policy": "cited-entailment-v1", "threshold": str(THRESHOLD)}
 TOKEN_LIMIT = 512
-BATCH_SIZE = 16
+# Pairs x padded length per forward pass: a full-length batch keeps the earlier peak of 16 x 512.
+TOKEN_BUDGET = 8192
 
 
 class ModelUnavailable(Exception):
@@ -28,6 +30,11 @@ class ModelUnavailable(Exception):
 
 @lru_cache(maxsize=1)
 def _load():
+    with MODEL_LOADING:
+        return _load_files()
+
+
+def _load_files():
     from safetensors import SafetensorError
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -42,24 +49,30 @@ def _load():
 
 
 def _scores(pairs):
-    """Yield entailment probabilities in order; None means the pair exceeds the token limit."""
+    """Entailment probabilities in input order; None means the pair exceeds the token limit.
+    Scoring shortest first in token-budget batches avoids padding short pairs to the longest one."""
     import torch
 
     tokenizer, model, entailment = _load()
-    for start in range(0, len(pairs), BATCH_SIZE):
-        chunk = pairs[start:start + BATCH_SIZE]
-        encoded = tokenizer([premise for premise, _ in chunk], [claim for _, claim in chunk],
-                            truncation=True, max_length=TOKEN_LIMIT + 1, return_attention_mask=False)
-        fitting = [i for i, ids in enumerate(encoded["input_ids"]) if len(ids) <= TOKEN_LIMIT]
-        scores = [None] * len(chunk)
-        if fitting:
-            batch = tokenizer.pad([{key: items[i] for key, items in encoded.items()} for i in fitting],
-                                  padding=True, return_tensors="pt")
-            with torch.inference_mode():
-                probabilities = model(**batch).logits.float().softmax(-1)[:, entailment].tolist()
-            for i, probability in zip(fitting, probabilities, strict=True):
-                scores[i] = probability
-        yield from scores
+    encoded = tokenizer([premise for premise, _ in pairs], [claim for _, claim in pairs],
+                        truncation=True, max_length=TOKEN_LIMIT + 1, return_attention_mask=False)
+    rows = [{key: items[i] for key, items in encoded.items()} for i in range(len(pairs))]
+    order = sorted((i for i, row in enumerate(rows) if len(row["input_ids"]) <= TOKEN_LIMIT),
+                   key=lambda i: len(rows[i]["input_ids"]))
+    scores = [None] * len(pairs)
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and (end + 1 - start) * len(rows[order[end]]["input_ids"]) <= TOKEN_BUDGET:
+            end += 1
+        chunk = order[start:end]
+        batch = tokenizer.pad([rows[i] for i in chunk], padding=True, return_tensors="pt")
+        with torch.inference_mode():
+            probabilities = model(**batch).logits.float().softmax(-1)[:, entailment].tolist()
+        for i, probability in zip(chunk, probabilities, strict=True):
+            scores[i] = probability
+        start = end
+    return scores
 
 
 def _text(span, passages):

@@ -60,9 +60,8 @@ def test_captured_unicode_duplicate_keys_and_storage_rewrites():
     assert a["mean"] < b["mean"] and a["margin"] is not None and a["maximum"] > a["mean"]
     assert reading.sources[("x",)][0]["reason"] == "duplicate_key"
     assert reading.sources[("n\ufffd",)][0]["reason"] == "coerced"
-    assert capability("5", {"adapter": "instruct", "model": MODEL})
-    assert capability(None, {"adapter": "instruct", "model": MODEL}) is None
-    assert capability("5", {"adapter": "instruct", "model": "another/Qwen"}) is None
+    assert capability({"adapter": "instruct", "model": MODEL})
+    assert capability({"adapter": "instruct", "model": "another/Qwen"}) is None
     assert capture_evidence(text, {"content": content[1:]})["reason"] == "unspelled"
 
 
@@ -97,7 +96,7 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
     lease = Lease(request.schema_.model_dump(by_alias=True, exclude_none=True))
     lease.token_rows = {}
     lease.state["effective"].update(models={role: provider for role in ("fields", "reasoning")},
-                                    protocols={"reviewToken": capability("5", provider)})
+                                    protocols={"reviewToken": capability(provider)})
     sent = []
     def post(url, *, json=None, **kwargs):
         payload = json
@@ -148,8 +147,8 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
     assert all("reviewTokenSignals" not in str(publication) for publication in lease.publications.values())
 
 
-@pytest.mark.parametrize("initial,changed", [("5", "0"), ("0", "5")])
-def test_admitted_selection_keeps_its_capture_capability_across_recovery(monkeypatch, initial, changed):
+@pytest.mark.parametrize("admitted_without_capture", [False, True])
+def test_admitted_selection_keeps_its_capture_capability_across_recovery(monkeypatch, admitted_without_capture):
     from copy import deepcopy
     from kei_exp.kie.extract import models
     monkeypatch.setitem(models.EXTRACT_MODELS, "instruct", models.ExtractModel(
@@ -168,11 +167,12 @@ def test_admitted_selection_keeps_its_capture_capability_across_recovery(monkeyp
             return deepcopy(self.saved)
 
     lease = Lease()
-    monkeypatch.setenv("KEI_REVIEW_TOP_LOGPROBS", initial)
     worker.effective(lease)
-    admitted = lease.state["effective"]["protocols"]
-    assert ("reviewToken" in admitted) == (initial == "5")
-    monkeypatch.setenv("KEI_REVIEW_TOP_LOGPROBS", changed)
+    if admitted_without_capture:
+        # Admitted before capture became automatic: recovery must not change its replayed requests.
+        del lease.saved["configuration"]["protocols"]["reviewToken"]
+    admitted = deepcopy(lease.saved["configuration"]["protocols"])
+    assert ("reviewToken" in admitted) != admitted_without_capture
     worker.effective(lease)
     assert lease.state["effective"]["protocols"] == admitted
 

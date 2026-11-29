@@ -52,10 +52,7 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
     selectionId:head.selectionId,schemaRevisionId,node,modelValue:i?[0,2]:'Marie',processing:'saved',grounding:'ungrounded',evidence:[],lineage:[]}))
   const finalId=randomUUID(), finalizedAttempt={attemptId:head.attemptId,generation:1,selectionId:head.selectionId,complete:true}
   const repository=createDurableRepository(pins.accountId,pool)
-  // Studio's state read awaits an assessment only while the consumer is enabled and the current snapshot's job is open.
-  const enabled=process.env.KEI_REVIEW_SIGNALS
-  t.after(()=>{if(enabled===undefined)delete process.env.KEI_REVIEW_SIGNALS; else process.env.KEI_REVIEW_SIGNALS=enabled})
-  process.env.KEI_REVIEW_SIGNALS='1'
+  // Studio's state read awaits an assessment only while the current snapshot's job is open.
   const awaited=async()=>(await repository.read(id)).assessmentAwaited
   assert.equal(await awaited(),false)
   const intermediate=randomUUID()
@@ -87,11 +84,9 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   await assert.rejects(tokenStage([{...staged[0],sources:[{captureId:randomUUID(),inputDigest:input.digest}]}]),/invalid token assessment origin/)
   await tokenStage()
   await tokenStage()
-  // A snapshot completed with the consumer off is still queued for when it is enabled.
-  process.env.KEI_REVIEW_SIGNALS='0'
   await publish(finalId,[],{finalizedAttempt})
   await publish(finalId,[],{finalizedAttempt})
-  assert.equal(await awaited(),false)
+  assert.equal(await awaited(),true)
   assert.equal(await tokenStage(),true)
   await assert.rejects(tokenStage([]),/stage must precede publication/)
   const pending=await repository.page(id,{limit:1})
@@ -99,7 +94,6 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   assert.equal(pending.next?.assessmentVersion,0)
   const lease=randomUUID(), claimed={extractionId:id,snapshotVersion:2}
   const take=(lease:string)=>call('claim_review_assessment',[lease])
-  process.env.KEI_REVIEW_SIGNALS='1'
   assert.equal(await awaited(),true)
   assert.deepEqual(await take(lease),claimed)
   assert.equal(await awaited(),true)

@@ -125,14 +125,11 @@ scanned OCR and Extraction; native parsing uses Docling locally.
 
 ## Article and Catalog review signals
 
-Set `KEI_REVIEW_SIGNALS=1` in the root `.env` to assess newly completed Article
-and Catalog snapshots. Compose gives the same value to the worker, whose
-consumer it enables, and to Studio. Studio reads the Extraction every 1.5 s
-while the consumer is enabled and the current snapshot's assessment is pending
-or running, so a committed assessment shows on the next read. Completed
-snapshots are queued for assessment even while the setting is off. Enabling it
-later processes that backlog, oldest due first, for each Extraction's current
-snapshot only. Both strategies use the same token and embedding
+The worker assesses every completed Article and Catalog snapshot. Studio
+reads the Extraction every 1.5 s while the current snapshot's assessment is
+pending or running, so a committed assessment shows on the next read. Queued
+assessments run oldest due first, for each Extraction's current snapshot
+only. Both strategies use the same token and embedding
 thresholds. Repeated fields inside an Article list form a comparison group
 just as fields repeated across Catalog records do. Studio adds each reason
 to *Check first* at the path of the saved scalar after the assessment commits.
@@ -140,9 +137,10 @@ Earlier snapshots retain their recorded assessments. The worker processes
 one snapshot at a time, renews a fenced PostgreSQL lease and retries transient
 failures.
 
-Set `KEI_REVIEW_TOP_LOGPROBS=5` to request the chosen token and the five top
-alternatives on supported Qwen output captures. The selection pins the
-request for replay. The token reason uses the mean negative log probability of the emitted
+Output captures from the supported Qwen model request the chosen token and the
+five top alternatives. The first resolution of a selection pins the request for
+replay: a selection resolved without them never gains them on recovery, and
+probabilities cannot be recovered for captures made without them. The token reason uses the mean negative log probability of the emitted
 tokens. Each token is weighted by the fraction of its UTF-8 bytes that belong
 to the exact scalar. Alternate
 tokens are retained for later comparisons. Captures with missing or
@@ -150,15 +148,16 @@ ambiguous provenance yield a token abstention.
 
 ### Catalog support check
 
-Apply the `review_support_check` database migration before enabling the check.
-Set `KEI_REVIEW_SUPPORT=1` with `KEI_REVIEW_SIGNALS=1` on the worker to
-score the original values of newly assessed Catalog snapshots against their
-linked Evidence. The worker reads the pinned parse generation and gives the
+The worker also scores the original values of every newly assessed Catalog
+snapshot against their linked Evidence, while the embedding encoder runs. It
+logs and skips the check until the `review_support_check` database migration
+is applied. The worker reads the pinned parse generation and gives the
 local multilingual entailment model the cited text, its recorded context and
 the Field's saved scalar. The check uses the highest entailment probability
 across the linked passages, with a provisional threshold of 0.5. It abstains
 when Evidence is missing, when any input exceeds 512 tokens or when the
-check is unavailable. The benchmark used a different claim template, so its
+check is unavailable. Pairs are scored shortest first in batches of at most
+8192 padded tokens. The benchmark used a different claim template, so its
 threshold measurements apply to that template.
 
 The assessment stores these judgments separately from the immutable result.
@@ -167,8 +166,10 @@ embedding judgments. Existing protocol 1 judgments saved in the result take
 precedence. The check affects the order of review. Evidence and Review Decisions
 keep their original meaning.
 
-Provision the pinned model in the worker's Hugging Face cache before enabling
-the check.
+Review models load one at a time under a shared lock, whichever job or thread
+asks, since their first concurrent `transformers` imports fail. Provision the pinned model in the worker's Hugging Face cache before the
+worker starts: without it, each scalar with linked Evidence records an
+`unavailable` support judgment, which a later installation does not revise.
 
 ```sh
 HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 \
