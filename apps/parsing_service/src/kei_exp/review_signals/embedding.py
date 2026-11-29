@@ -12,6 +12,7 @@ from typing import Literal
 import numpy as np
 
 from kei_exp.canonical import canonical_json
+from kei_exp.review_signals import MODEL_LOADING
 
 MODEL = "intfloat/multilingual-e5-base"
 REVISION = "d128750597153bb5987e10b1c3493a34e5a4502a"
@@ -40,6 +41,11 @@ class _UnavailableModel(Exception):
 
 @lru_cache(maxsize=1)
 def _load():
+    with MODEL_LOADING:
+        return _load_files()
+
+
+def _load_files():
     from huggingface_hub.constants import HF_HUB_CACHE
 
     snapshot = Path(HF_HUB_CACHE, "models--intfloat--multilingual-e5-base", "snapshots", REVISION)

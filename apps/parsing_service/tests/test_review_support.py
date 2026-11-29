@@ -178,7 +178,6 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     monkeypatch.setattr(support, "assess_support", lambda values, evidence: real_assess(
         values, evidence, score=lambda _: [0.7]))
     monkeypatch.setattr(assessment, "assess", lambda _: [{"technique": "token"}])
-    monkeypatch.setattr(review, "warm", lambda: None)  # Loading order has its own test; keep this one offline.
 
     pool = Pool()
     review.process_assessment(pool, "extraction", 3, "lease")
@@ -241,25 +240,26 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     assert pool.failed == ("extraction", 3, "lease", True)
 
 
-def test_catalog_assessment_loads_both_review_models_in_turn_before_overlapping_them(monkeypatch, caplog):
+def test_review_models_never_load_concurrently_from_any_thread(monkeypatch):
+    import threading
+    import time
+
     from kei_exp.review_signals import embedding
 
-    calls = []
+    active, peak = [0], [0]
 
-    def missing():
-        calls.append("support")
-        raise support.ModelUnavailable
+    def loading():
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        active[0] -= 1
 
-    class Pool:
-        def call(self, routine, *args):
-            calls.append(routine)
-            return {"strategy": "CATALOG", "values": []} if routine == "read_review_assessment" else True
-
-    monkeypatch.setattr(embedding, "_load", lambda: calls.append("embedding"))
-    monkeypatch.setattr(support, "_load", missing)
-    monkeypatch.setattr(assessment, "assess", lambda _: calls.append("assess") or [])
-    monkeypatch.setattr(review, "_support_judgments", lambda _: calls.append("support check") or [])
-    review.process_assessment(Pool(), "extraction", 3, "lease")
-    assert calls[:3] == ["read_review_assessment", "embedding", "support"]
-    assert set(calls[3:5]) == {"assess", "support check"} and calls[5] == "finish_review_assessment"
-    assert "Review model unavailable (ModelUnavailable)" in caplog.text
+    monkeypatch.setattr(embedding, "_load_files", loading)
+    monkeypatch.setattr(support, "_load_files", loading)
+    # Uncached loads, as when a recovered Article and a Catalog's support check both start cold.
+    threads = [threading.Thread(target=load.__wrapped__) for load in (embedding._load, support._load, embedding._load)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert peak[0] == 1

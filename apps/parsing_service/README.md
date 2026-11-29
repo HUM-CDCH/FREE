@@ -166,9 +166,8 @@ embedding judgments. Existing protocol 1 judgments saved in the result take
 precedence. The check affects the order of review. Evidence and Review Decisions
 keep their original meaning.
 
-The worker loads E5 and this model in turn before each Catalog assessment
-overlaps them, since their first concurrent `transformers` imports
-fail. Provision the pinned model in the worker's Hugging Face cache before the
+Review models load one at a time under a shared lock, whichever job or thread
+asks, since their first concurrent `transformers` imports fail. Provision the pinned model in the worker's Hugging Face cache before the
 worker starts: without it, each scalar with linked Evidence records an
 `unavailable` support judgment, which a later installation does not revise.
 
@@ -181,7 +180,7 @@ HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multi
 ### Local review embeddings
 
 The review worker loads multilingual E5 on CPU from the shared model volume on its
-first Catalog snapshot, or first snapshot with at least ten scalar occurrences of the same Field. The encoder uses
+first snapshot with at least ten scalar occurrences of the same Field. The encoder uses
 the pinned safetensors and tokenizer in the Hugging Face hub cache. To provision the
 default Compose volume from a connected environment with the `hf` CLI, run this
 command with write access to the same cache as the worker.

@@ -9,6 +9,7 @@ from json import dumps
 from math import isfinite
 
 from kei_exp.canonical import canonical_json
+from kei_exp.review_signals import MODEL_LOADING
 from kei_exp.kie.passages import Evidence
 from kei_exp.review_signals.assessment import occurrences
 
@@ -29,6 +30,11 @@ class ModelUnavailable(Exception):
 
 @lru_cache(maxsize=1)
 def _load():
+    with MODEL_LOADING:
+        return _load_files()
+
+
+def _load_files():
     from safetensors import SafetensorError
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 

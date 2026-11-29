@@ -13,7 +13,6 @@ from kei_exp.workflows import config
 from kei_exp.workflows.durable_extract import coordinator
 
 logger = logging.getLogger(__name__)
-_warming = threading.Lock()
 
 
 def _support_judgments(job):
@@ -67,8 +66,6 @@ def process_assessment(pool, extraction, snapshot, lease):
     heartbeat = threading.Thread(target=renew, name="review-assessment-lease", daemon=True)
     heartbeat.start()
     try:
-        if job["strategy"] == "CATALOG" and not job.get("lastAttempt"):
-            warm()
         # The support check overlaps the embedding encoder: measured faster than running them in turn.
         with ThreadPoolExecutor(1) as overlap:
             support = overlap.submit(_support_judgments, job) if job["strategy"] == "CATALOG" else None
@@ -99,21 +96,6 @@ def score_review_snapshot(extraction: str, snapshot: int, lease: str):
                serialization_type=WorkflowSerializationFormat.PORTABLE)
 def review_snapshot(extraction: str, snapshot: int, lease: str):
     score_review_snapshot(extraction, snapshot, lease)
-
-
-def warm():
-    """Load the review models in turn before a job overlaps them: concurrent first transformers imports fail.
-    Inside the job, a native crash while loading still counts toward its last attempt; the lock covers a step DBOS
-    recovers beside the dispatcher's. Loaded models are cached."""
-    from kei_exp.review_signals import embedding, support
-
-    with _warming:
-        for load in (embedding._load, support._load):
-            try:
-                load()
-            except Exception as error:
-                # A missing model stays a per-job abstention.
-                logger.warning("Review model unavailable (%s)", type(error).__name__)
 
 
 def dispatch(stop):
