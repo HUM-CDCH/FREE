@@ -2603,6 +2603,52 @@ it.each(['pending','failed'] as const)('shows a saved correction on the retained
   }
 })
 
+it.each(['early live read','stale decision version','stale assessment version','explicit decision version'] as const)(
+  'keeps the correct version for the same snapshot when History returns: %s',async outcome=>{
+    const page=reviewPage(2),state={...pausedState,snapshotVersion:2,feedbackVersion:0}
+    const historyRead=Promise.withResolvers<DurablePage>(),refresh=Promise.withResolvers<DurablePage>()
+    const decision={action:'EDITED' as const,value:'Corrected title',evidence:[],included:false}
+    const edited={...page.values[0]!,correction:{revision:1,decision}} as DurablePage['values'][number]
+    const corrected={...page,feedbackVersion:1,assessmentVersion:1,values:[edited,...page.values.slice(1)],
+      reviewCounts:{required:3,toCheck:2,approved:0,edited:1,rejected:0}}
+    const finalization={id:'final',snapshotVersion:2,feedbackVersion:0}
+    const historical={...page,finalization}
+    const pinned=outcome==='explicit decision version'
+    vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+    vi.mocked(readDurableHistorySummary).mockResolvedValue({selections:[],snapshots:[{id:'two',version:2,valueCount:3}],
+      finalizations:[finalization]} as never)
+    vi.mocked(readValues).mockReturnValueOnce(historyRead.promise).mockReturnValueOnce(refresh.promise)
+    vi.mocked(durableRequest).mockResolvedValue({id:'correction-a',revision:1,feedbackVersion:1,included:false})
+    render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
+    fireEvent.click(await screen.findByRole('button',{name:pinned?'Open finalized review of results 2':'Open results 2'}))
+    fireEvent.click(screen.getByRole('button',{name:/^To check a First title/}))
+    fireEvent.click(screen.getByRole('button',{name:'Edit'}))
+    fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Corrected title'}})
+    vi.mocked(readDurable).mockResolvedValue({state:{...state,feedbackVersion:1,assessmentVersion:1},page:corrected} as never)
+    await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Save edit'}))})
+    expect(vi.mocked(readValues).mock.calls).toEqual([
+      ['extraction',pinned?{snapshotVersion:2,feedbackVersion:0}:{snapshotVersion:2}],['extraction',{snapshotVersion:2}],
+    ])
+
+    const expectCorrected=()=>{
+      expect(screen.getByRole('button',{name:/^Edited a Corrected title/})).toBeVisible()
+      expect(screen.getByRole('img',{name:'0 approved, 1 edited, 0 rejected, 2 to check, of 3'})).toBeVisible()
+      expect(screen.queryByRole('button',{name:'Show the latest results'})).not.toBeInTheDocument()
+    }
+    if(outcome==='early live read')await act(async()=>historyRead.resolve(page))
+    await act(async()=>refresh.resolve(corrected))
+    expectCorrected()
+    if(pinned){
+      await act(async()=>historyRead.resolve(historical))
+      expect(screen.getByRole('button',{name:/^To check a First title/})).toBeVisible()
+      expect(screen.getByLabelText('Finalized reviews')).toHaveTextContent('· shown')
+    } else if(outcome!=='early live read'){
+      await act(async()=>historyRead.resolve(outcome==='stale assessment version'
+        ? {...corrected,assessmentVersion:0}:{...page,assessmentVersion:1}))
+      expectCorrected()
+    }
+  })
+
 it.each(['pending','failed'] as const)('keeps the shown live page protected while a historical read is %s',async outcome=>{
   const page=reviewPage(2),historicalRead=Promise.withResolvers<DurablePage>()
   const historical={...reviewPage(1),values:[{...page.values[0]!,modelValue:'Historical first title'},...page.values.slice(1)],

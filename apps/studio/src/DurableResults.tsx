@@ -44,6 +44,9 @@ type ResultsCut =
   | { phase: 'opened'; displayed: LoadedCut }
   | { phase: 'unavailable'; displayed: LoadedCut | null; message: string }
 
+const hasOlderVersions=(page:DurablePage,shown:DurablePage)=>
+  page.feedbackVersion<shown.feedbackVersion||(page.assessmentVersion??0)<(shown.assessmentVersion??0)
+
 export type EditableResultsCut = { snapshotVersion: number; refresh: () => void }
 
 type InputCommand =
@@ -466,8 +469,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       if(previous.phase==='following'||generation!==readGenerations.current.snapshot)return
       const displayed=previous.displayed
       if(displayed&&!displayed.historical&&displayed.page.snapshotVersion===page.snapshotVersion
-        &&displayed.page.feedbackVersion<=page.feedbackVersion
-        &&(displayed.page.assessmentVersion??0)<=(page.assessmentVersion??0))transitionCut({...previous,displayed:{...displayed,page}})
+        &&!hasOlderVersions(page,displayed.page))transitionCut({...previous,displayed:{...displayed,page}})
     },error=> {
       const current=cutRef.current
       if(generation===readGenerations.current.snapshot&&current.phase!=='following'&&!current.displayed?.historical
@@ -789,10 +791,16 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     try {
       const next=await readValues(id,query)
       if(generation!==readGenerations.current.snapshot)return null
+      const current=cutRef.current
+      const shown=current.phase==='opening'?current.displayed:null
+      const historical=query.feedbackVersion!==undefined
+      // A refresh can advance the retained page while History is still reading the same live snapshot.
+      const opened=!historical&&shown&&!shown.historical&&shown.page.snapshotVersion===next.snapshotVersion
+        &&hasOlderVersions(next,shown.page)?shown.page:next
       // A gesture on the previous cut cannot choose a value in the newly opened one.
-      if(query.feedbackVersion!==undefined||next.snapshotVersion!==page.snapshotVersion)++selectedGeneration.current
-      transitionCut({phase:'opened',displayed:{page:next,historical:query.feedbackVersion!==undefined,generation}})
-      return next
+      if(historical||opened.snapshotVersion!==page.snapshotVersion)++selectedGeneration.current
+      transitionCut({phase:'opened',displayed:{page:opened,historical,generation}})
+      return opened
     } catch(error) {
       const current=cutRef.current
       if(generation===readGenerations.current.snapshot&&current.phase==='opening') {
