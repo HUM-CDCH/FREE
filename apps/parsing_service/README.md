@@ -125,40 +125,47 @@ scanned OCR and Extraction; native parsing uses Docling locally.
 
 ## Article and Catalog review signals
 
-The worker assesses every completed Article and Catalog snapshot. Studio
-reads the Extraction every 1.5 s while the current snapshot's assessment is
-pending or running, so a committed assessment shows on the next read. Queued
-assessments run oldest due first, for each Extraction's current snapshot
-only. Both strategies use the same token and embedding
-thresholds. Repeated fields inside an Article list form a comparison group
-just as fields repeated across Catalog records do. Studio adds each reason
-to *Check first* at the path of the saved scalar after the assessment commits.
-Earlier snapshots retain their recorded assessments. The worker processes
-one snapshot at a time, renews a fenced PostgreSQL lease and retries transient
-failures.
+The review job is created when a completed Article or Catalog snapshot is
+published. Snapshots completed before the trigger covered their strategy
+remain without an assessment. The dispatcher takes due jobs oldest first and
+skips superseded snapshots. Earlier snapshots retain any recorded assessment.
+The dispatcher runs one job at a time, while a review step recovered by DBOS
+at worker startup can run concurrently. The worker renews a fenced PostgreSQL
+lease and retries transient failures.
 
-Output captures from the supported Qwen model request the chosen token and the
-five top alternatives. The first resolution of a selection pins the request for
-replay: a selection resolved without them never gains them on recovery, and
-probabilities cannot be recovered for captures made without them. The token reason uses the mean negative log probability of the emitted
-tokens. Each token is weighted by the fraction of its UTF-8 bytes that belong
-to the exact scalar. Alternate
-tokens are retained for later comparisons. Captures with missing or
-ambiguous provenance yield a token abstention.
+While the tab is visible, Studio schedules the next Extraction read 1.5 s
+after the previous one while the current snapshot's assessment is pending or
+running. It adds the committed reasons to *Check first* at the saved scalar's
+path. Both strategies use the same token and embedding thresholds. Repeated
+Fields inside an Article list form a comparison group just as Fields repeated
+across Catalog records do.
+
+Durable extraction requests token log probabilities with `top_logprobs=5`
+only in the `document`, `record` and `entry` capture stages, and only for
+the supported instruction checkpoint, `nvidia/Qwen3.8-27B-NVFP4`. The first
+resolution of a selection pins this capability for replay. A selection resolved
+without it stays that way on recovery. Captures made without log probabilities
+are never backfilled.
+The token reason uses the mean negative log probability of the emitted tokens,
+weighting each token by the fraction of its UTF-8 bytes that belong to the exact
+scalar. Alternate tokens are retained for later comparisons. Missing or
+ambiguous provenance yields a token abstention.
 
 ### Catalog support check
 
-The worker also scores the original values of every newly assessed Catalog
-snapshot against their linked Evidence, while the embedding encoder runs. It
+For each new Catalog assessment, the worker checks the original saved values
+against their linked Evidence in parallel with the embedding assessment. It
 logs and skips the check until the `review_support_check` database migration
-is applied. The worker reads the pinned parse generation and gives the
-local multilingual entailment model the cited text, its recorded context and
-the Field's saved scalar. The check uses the highest entailment probability
-across the linked passages, with a provisional threshold of 0.5. It abstains
-when Evidence is missing, when any input exceeds 512 tokens or when the
-check is unavailable. Pairs are scored shortest first in batches of at most
-8192 padded tokens. The benchmark used a different claim template, so its
-threshold measurements apply to that template.
+is applied. The worker excludes values with `valueSource: source-filename`
+and values whose result already contains a protocol 1 check. It reads the
+pinned parse generation and gives the local multilingual entailment model the
+cited text, its recorded context and a claim built from the Field and its saved
+scalar. The check uses the highest entailment probability across the linked
+passages, with a provisional threshold of 0.5. It abstains when Evidence is
+missing, when any input exceeds 512 tokens or when the check is unavailable.
+Pairs are scored shortest first in batches of at most 8192 padded tokens.
+The benchmark used a different claim template, so its threshold measurements
+apply to that template.
 
 The assessment stores these judgments separately from the immutable result.
 Studio receives them as a protocol 1 `check.support` alongside token and
@@ -166,10 +173,13 @@ embedding judgments. Existing protocol 1 judgments saved in the result take
 precedence. The check affects the order of review. Evidence and Review Decisions
 keep their original meaning.
 
-Review models load one at a time under a shared lock, whichever job or thread
-asks, since their first concurrent `transformers` imports fail. Provision the pinned model in the worker's Hugging Face cache before the
-worker starts: without it, each scalar with linked Evidence records an
-`unavailable` support judgment, which a later installation does not revise.
+Both review models load under the shared `kei_exp.review_signals.MODEL_LOADING`
+lock. It serializes the loaders even when a recovered step overlaps the
+dispatcher, avoiding concurrent first imports of `transformers`. Provision the
+pinned model in the worker's Hugging Face cache before starting the worker.
+When the model is unavailable, eligible scalars that reach inference receive
+an `unavailable` support judgment. Once committed, that judgment is retained
+after a model installation.
 
 ```sh
 HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 \
@@ -194,9 +204,14 @@ HF_HOME=/models/huggingface hf download intfloat/multilingual-e5-base \
 An air-gapped deployment can copy the revision from an existing cache. All snapshot
 symlinks must resolve inside the worker, including links through shared blob directories.
 The worker reads local files only. Missing or unreadable model files yield the
-`model_unavailable` abstention for eligible Fields. After repeated worker or
-inference failures, the last attempt skips the encoder and saves the token
-judgments with an explicit embedding abstention. Inference processes at most 32 distinct inputs at once.
+`model_unavailable` abstention for eligible Fields. Inference processes at most
+32 distinct inputs at once.
+
+On the last attempt (`lastAttempt`), the worker still calculates the token
+judgments and skips both E5 and mDeBERTa. Eligible Fields receive the
+`retry_budget_exhausted` embedding abstention. For eligible Catalog scalars,
+the support judgment is `unavailable` if there are Evidence links and
+`no_evidence` if there are none.
 
 ## HTTP and evidence contract
 
