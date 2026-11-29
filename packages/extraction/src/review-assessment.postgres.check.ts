@@ -87,13 +87,11 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   await assert.rejects(tokenStage([{...staged[0],sources:[{captureId:randomUUID(),inputDigest:input.digest}]}]),/invalid token assessment origin/)
   await tokenStage()
   await tokenStage()
-  await publish(finalId,[],{finalizedAttempt})
-  await publish(finalId,[],{finalizedAttempt})
-  assert.equal(await awaited(),true)
-  // A disabled consumer still enqueues: nothing is awaited, and enabling it processes the backlog (claimed below).
+  // A snapshot completed with the consumer off is still queued for when it is enabled.
   process.env.KEI_REVIEW_SIGNALS='0'
+  await publish(finalId,[],{finalizedAttempt})
+  await publish(finalId,[],{finalizedAttempt})
   assert.equal(await awaited(),false)
-  process.env.KEI_REVIEW_SIGNALS='1'
   assert.equal(await tokenStage(),true)
   await assert.rejects(tokenStage([]),/stage must precede publication/)
   const pending=await repository.page(id,{limit:1})
@@ -101,6 +99,7 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   assert.equal(pending.next?.assessmentVersion,0)
   const lease=randomUUID(), claimed={extractionId:id,snapshotVersion:2}
   const take=(lease:string)=>call('claim_review_assessment',[lease])
+  process.env.KEI_REVIEW_SIGNALS='1'
   assert.equal(await awaited(),true)
   assert.deepEqual(await take(lease),claimed)
   assert.equal(await awaited(),true)

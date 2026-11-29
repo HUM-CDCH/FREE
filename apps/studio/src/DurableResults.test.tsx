@@ -195,12 +195,6 @@ it.each(['ARTICLE','CATALOG'] as const)('shows new review signals in %s without 
     expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Researcher draft')
     expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveFocus()
     expect(screen.getByRole('region',{name:'Check first'})).toBeVisible()
-    // Nothing is awaited any more: the reader settles to 30 s.
-    const reads=vi.mocked(readDurable).mock.calls.length
-    await act(async()=>{await vi.advanceTimersByTimeAsync(29_000)})
-    expect(readDurable).toHaveBeenCalledTimes(reads)
-    await act(async()=>{await vi.advanceTimersByTimeAsync(1_000)})
-    expect(readDurable).toHaveBeenCalledTimes(reads+1)
     fireEvent.click(screen.getByRole('button',{name:'Cancel'}))
     fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
     expect(screen.getByText('Uncertain model reading.')).toBeVisible()

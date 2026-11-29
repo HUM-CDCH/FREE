@@ -209,17 +209,17 @@ export async function initializeDurableExtraction(client: PoolClient, id: string
   await createAttempt(client, await readHead(client,id))
 }
 
-/** The snapshot's latest published assessment, and whether the enabled consumer still owes one (its job pending or
- *  running). One statement: a worker commit between two reads could show the job done without its assessment. The
- *  job is enqueued whatever the setting; enabling the worker's consumer (the same `KEI_REVIEW_SIGNALS`) processes it. */
+/** Read publication and job state together so a concurrent commit cannot show a finished job with an old version. */
 async function currentAssessment(client: PoolClient, extractionId: string, snapshotVersion: number) {
-  const {rows} = await client.query<{version:number; pending:boolean}>(`SELECT
-    coalesce((SELECT max(a.version) FROM extraction_runtime."reviewAssessment" a WHERE a."snapshotId"=s.id),0)::int AS version,
-    coalesce(j.state IN ('pending','running'),false) AS pending
+  const { rows: [assessment] } = await client.query<{ version: number | null; pending: boolean | null }>(`SELECT
+    (SELECT max(a.version) FROM extraction_runtime."reviewAssessment" a WHERE a."snapshotId"=s.id) AS version,
+    j.state IN ('pending','running') AS pending
     FROM extraction_runtime.snapshot s LEFT JOIN extraction_runtime."reviewJob" j ON j."snapshotId"=s.id
-    WHERE s."extractionId"=$1 AND s.version=$2`,[extractionId,snapshotVersion])
-  // Read per call at runtime: the server bundle keeps `process.env` as is.
-  return {assessmentVersion:rows[0]?.version ?? 0,assessmentAwaited:process.env.KEI_REVIEW_SIGNALS==='1' && Boolean(rows[0]?.pending)}
+    WHERE s."extractionId"=$1 AND s.version=$2`, [extractionId, snapshotVersion])
+  return {
+    assessmentVersion: assessment?.version ?? 0,
+    assessmentAwaited: process.env.KEI_REVIEW_SIGNALS === '1' && assessment?.pending === true,
+  }
 }
 
 /** A page reads one immutable assessment. Keep model scores and capture identities inside the worker boundary. */
