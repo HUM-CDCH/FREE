@@ -10,7 +10,7 @@ import type { SchemaNode } from 'extraction/schema'
 import type { InteractiveDocument } from './interactiveStack.js'
 
 /** Saved producer data in the guarded browser database, independent of processing. */
-export async function savedExtraction(fixture:InteractiveDocument,nodes:SchemaNode[],modelValues:unknown[],status:'QUEUED'|'RUNNING'|'PAUSED'|'FAILED'|'STOPPED'|'COMPLETED'='PAUSED',options:{provisional?:boolean;records?:unknown[][];schemaRevisionId?:string;extractionId?:string;intent?:'RUN'|'PAUSE'|'STOP';modelEvidence?:Readonly<Record<string,DurableValue['evidence']>>;empty?:boolean;disagreement?:Readonly<Record<string,NonNullable<DurableValue['disagreement']>>>;coverage?:Record<string,unknown>}={}) {
+export async function savedExtraction(fixture:InteractiveDocument,nodes:SchemaNode[],modelValues:unknown[],status:'QUEUED'|'RUNNING'|'PAUSED'|'FAILED'|'STOPPED'|'COMPLETED'='PAUSED',options:{provisional?:boolean;records?:unknown[][];schemaRevisionId?:string;extractionId?:string;intent?:'RUN'|'PAUSE'|'STOP';modelEvidence?:Readonly<Record<string,DurableValue['evidence']>>;empty?:boolean;disagreement?:Readonly<Record<string,NonNullable<DurableValue['disagreement']>>>;coverage?:Record<string,unknown>;finishedPublication?:boolean}={}) {
   const strategy = options.records ? 'CATALOG' : 'ARTICLE'
   const settings = activeSettings({}, strategy)
   const id=options.extractionId??randomUUID(),schemaRevisionId=options.schemaRevisionId??randomUUID(),tree={recordDescription:'One interactive record.',schemaNodes:nodes}
@@ -29,7 +29,9 @@ export async function savedExtraction(fixture:InteractiveDocument,nodes:SchemaNo
       path:['records',recordIndex,node.name],selectionId:head.selectionId,schemaRevisionId,node,
       modelValue:record[index],...(options.disagreement?.[valueId]?{disagreement:options.disagreement[valueId]}:{}),evidence,grounding:options.provisional?'provisional':evidence.length?'grounded':'ungrounded',processing:'saved',lineage:[]}}))
     await client.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage) VALUES ($1,$2,1,$3,$4,$5,$6)`,
-      [randomUUID(),id,head.selectionId,'a'.repeat(64),JSON.stringify(values),options.coverage??{incomplete:true}])
+      [randomUUID(),id,head.selectionId,'a'.repeat(64),JSON.stringify(values),options.finishedPublication
+        ? {finalizedAttempt:{attemptId:head.attemptId,generation:head.generation,selectionId:head.selectionId,complete:true}}
+        : options.coverage??{incomplete:true}])
     await client.query('UPDATE extraction_runtime.head SET intent=$2,acknowledgement=$3,"snapshotVersion"=1 WHERE id=$1',[id,options.intent??(status==='STOPPED'?'STOP':['QUEUED','RUNNING','COMPLETED'].includes(status)?'RUN':'PAUSE'),status])
     await client.query('UPDATE extraction_runtime.attempt SET outcome=$2 WHERE id=$1',[head.attemptId,['QUEUED','RUNNING'].includes(status)?null:status])
     await client.query('UPDATE extraction_runtime.dispatch SET received=true WHERE id=$1',[head.attemptId])

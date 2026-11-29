@@ -74,10 +74,12 @@ export async function readDurable(id:string,signal?:AbortSignal,previous:Durable
   if(typeof state?.status!=='string'||![state.controlVersion,state.snapshotVersion,state.feedbackVersion].every(Number.isInteger))
     throw new Error('The saved results could not be read.')
   onState?.(state)
-  if(!pages||previous&&previous.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion===state.feedbackVersion)
+  if(!pages||previous&&previous.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion===state.feedbackVersion
+    &&(previous.assessmentVersion??0)===(state.assessmentVersion??0))
     return {state,page:previous}
   // ponytail: the whole cut is read again on each change; read only the changed values if catalogues outgrow this.
-  try {return {state,page:await readValues(id,{snapshotVersion:state.snapshotVersion},signal)}}
+  try {return {state,page:await readValues(id,{snapshotVersion:state.snapshotVersion,
+    ...(state.assessmentVersion===undefined?{}:{assessmentVersion:state.assessmentVersion})},signal)}}
   catch(pageError) {if(signal?.aborted)throw pageError;return {state,page:previous,pageError}}
 }
 export const readDurableHistory=(id:string,signal?:AbortSignal)=>durableRequest<DurableHistory>(`${durableRoot(id)}/history`,undefined,signal)

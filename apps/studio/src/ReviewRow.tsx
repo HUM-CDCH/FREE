@@ -2,6 +2,7 @@ import DisagreementChoice from './DisagreementChoice'
 import type { Ref } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { type ReviewAction, fieldWords, itemCount, rowText, stateLabel, reviewedValueSummary, supportNote, type RailRow } from './reviewVocabulary'
+import { assessmentNotes } from './reviewQueue'
 import {
   ApprovedGlyph, ContestedGlyph, DoubtGlyph, EditedGlyph, EvidenceGlyph, MissingGlyph, NotReviewableGlyph,
   RejectedGlyph, SpinnerGlyph, ToCheckGlyph, UndoGlyph,
@@ -92,7 +93,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
   return (
     <div className={`rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
       <button ref={rowRef} type="button" disabled={locked} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
-        aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
+        aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${row.place ? `, ${row.place}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
         className={`${grid} min-h-7.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-accent animate-fadeup`}>
         <span className="flex h-4.5 items-center"><RowGlyph row={row} /><span className="sr-only">{stateLabel(row)}</span></span>
         <span className="min-w-0">
@@ -100,6 +101,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
               name and value whole, so nothing is left to a tooltip. */}
           <span className="flex items-baseline gap-1.5 text-compact text-ink-faint">
             {row.link && <span aria-hidden="true" className="size-2 shrink-0 rounded-sm bg-ev" />}
+            {row.place && <span className="shrink-0">{row.place} ·</span>}
             <span className={`min-w-0 first-letter:uppercase ${selected ? '[overflow-wrap:anywhere]' : 'truncate'}`}>{fieldWords(row.name)}</span>
             {itemCount(row.value) && <span className="shrink-0">· {itemCount(row.value)}</span>}
           </span>
@@ -123,6 +125,8 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
           {row.kind === 'edited' && !fillable && <p className="m-0 text-secondary text-ink-muted [overflow-wrap:anywhere]">Original: <s>{rowText({value: row.extracted, disagreement: row.disagreement})}</s></p>}
           {linked && row.doubt && <p className="m-0 flex items-start gap-1.5 text-secondary text-ink"><DoubtGlyph /><span>{row.doubt}</span></p>}
           {support && <p className="m-0 flex items-start gap-1.5 text-secondary text-ink"><DoubtGlyph /><span>{support.text}</span></p>}
+          {row.kind === 'to-check' && assessmentNotes(row).map(reason =>
+            <p key={reason.text} className="m-0 text-secondary text-ink"><b>{reason.text}.</b> {reason.advice}</p>)}
           {!linked && row.evidence && (
             <>
               <p className="m-0 text-compact font-semibold text-ink">{row.evidence.label}</p>

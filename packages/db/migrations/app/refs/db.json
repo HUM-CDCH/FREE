@@ -1,10 +1,13 @@
 {
-  "hash": "sha256:fc21067bccaa9c0a1d7dc4dd05201b0fbf04b197346abc19f290ae15c8d1eb5f",
+  "hash": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
   "invariants": [
     "extraction-runtime.article-resolution-recovery",
+    "extraction-runtime.article-review-signals",
     "extraction-runtime.catalog-whitespace-recovery",
     "extraction-runtime.claude-code-extraction",
     "extraction-runtime.codex-extraction",
+    "extraction-runtime.review-attempt-bound",
+    "extraction-runtime.review-support-check",
     "extraction-runtime.value-disagreement",
     "retired-contracts.require-current-data",
     "retired-contracts.retained-article-options",

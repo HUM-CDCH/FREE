@@ -1,10 +1,25 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { durableRequest, readDurableHistory } from './durableExtractionApi'
+import { durableRequest, readDurable, readDurableHistory } from './durableExtractionApi'
+import type { DurablePage } from 'extraction/durable-types'
 
 vi.mock('./auth/authenticatedFetch', () => ({
   authenticatedFetch: (...args: Parameters<typeof fetch>) => fetch(...args),
 }))
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
+
+it('rereads an assessed page at the same results and decision versions and pins its next page', async () => {
+  const head = {status:'COMPLETED',controlVersion:0,snapshotVersion:1,feedbackVersion:2,assessmentVersion:3}
+  const previous = {...head, assessmentVersion:0, values:[], next:null} as unknown as DurablePage
+  const next = {snapshotVersion:1,feedbackVersion:2,assessmentVersion:3,offset:500,limit:500}
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json(head))
+    .mockResolvedValueOnce(Response.json({...head, values:[{id:'one'}], next}))
+    .mockResolvedValueOnce(Response.json({...head, values:[{id:'two'}], next:null}))
+  vi.stubGlobal('fetch', fetcher)
+  const {page} = await readDurable('extraction', undefined, previous)
+  expect(page?.values.map(value => value.id)).toEqual(['one','two'])
+  expect(fetcher.mock.calls.slice(1).every(([url]) => new URL(url, 'http://localhost').searchParams.get('assessmentVersion') === '3')).toBe(true)
+})
 
 it('retries a history download interrupted after HTTP 200 and returns only the complete response', async () => {
   vi.useFakeTimers()

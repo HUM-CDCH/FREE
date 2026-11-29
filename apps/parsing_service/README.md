@@ -123,6 +123,97 @@ run would lose its result.
 Root Compose runs the model servers. A configured model server is required for
 scanned OCR and Extraction; native parsing uses Docling locally.
 
+## Article and Catalog review signals
+
+The review job is created when a completed Article or Catalog snapshot is
+published. Snapshots completed before the trigger covered their strategy
+remain without an assessment. The dispatcher takes due jobs oldest first and
+skips superseded snapshots. Earlier snapshots retain any recorded assessment.
+The dispatcher runs one job at a time, while a review step recovered by DBOS
+at worker startup can run concurrently. The worker renews a fenced PostgreSQL
+lease and retries transient failures.
+
+While the tab is visible, Studio schedules the next Extraction read 1.5 s
+after the previous one while the current snapshot's assessment is pending or
+running. It uses the committed reasons at their saved scalar paths to order
+*Check first*. Both strategies use the same token and embedding thresholds.
+Repeated Fields inside an Article list form a comparison group just as Fields
+repeated across Catalog records do.
+
+Durable extraction requests token log probabilities with `top_logprobs=5`
+only in the `document`, `record` and `entry` capture stages, and only for
+the supported instruction checkpoint, `nvidia/Qwen3.8-27B-NVFP4`. The first
+resolution of a selection pins this capability for replay. A selection resolved
+without it stays that way on recovery. Captures made without log probabilities
+are never backfilled.
+The token reason uses the mean negative log probability of the emitted tokens,
+weighting each token by the fraction of its UTF-8 bytes that belong to the exact
+scalar. Alternate tokens are retained for later comparisons. Missing or
+ambiguous provenance yields a token abstention.
+
+### Catalog support check
+
+For each new Catalog assessment, the worker checks the original saved values
+against their linked Evidence in parallel with the embedding assessment. It
+logs and skips the check until the `review_support_check` database migration
+is applied. The worker excludes values with `valueSource: source-filename`
+and values whose result already contains a protocol 1 check. It reads the
+pinned parse generation and gives the local multilingual entailment model the
+cited text, its recorded context and a claim built from the Field and its saved
+scalar. The check uses the highest entailment probability across the linked
+passages, with a provisional threshold of 0.5. It abstains when Evidence is
+missing, when any input exceeds 512 tokens or when the check is unavailable.
+Pairs are scored shortest first in batches of at most 8192 padded tokens.
+The benchmark used a different claim template, so its threshold measurements
+apply to that template.
+
+The assessment stores these judgments separately from the immutable result.
+Studio receives them as a protocol 1 `check.support` alongside token and
+embedding judgments. Existing protocol 1 judgments saved in the result take
+precedence. The check affects the order of review. Evidence and Review Decisions
+keep their original meaning.
+
+Both review models load under the shared `kei_exp.review_signals.MODEL_LOADING`
+lock. It serializes the loaders even when a recovered step overlaps the
+dispatcher, avoiding concurrent first imports of `transformers`. Provision the
+pinned model in the worker's Hugging Face cache before starting the worker.
+When the model is unavailable, eligible scalars that reach inference receive
+an `unavailable` support judgment. Once committed, that judgment is retained
+after a model installation.
+
+```sh
+HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 \
+  --revision b5113eb38ab63efdd7f280f8c144ea8b13f978ce \
+  model.safetensors config.json tokenizer.json tokenizer_config.json special_tokens_map.json added_tokens.json spm.model
+```
+
+### Local review embeddings
+
+The review worker loads multilingual E5 on CPU from the shared model volume
+when it first encodes an eligible Field. A Field is eligible when it has at
+least ten saved scalar occurrences in the snapshot. The encoder uses the
+pinned safetensors and tokenizer in the Hugging Face hub cache. To provision
+the default Compose volume from a connected environment with the `hf` CLI, run
+this command with write access to the same cache as the worker.
+
+```sh
+HF_HOME=/models/huggingface hf download intfloat/multilingual-e5-base \
+  --revision d128750597153bb5987e10b1c3493a34e5a4502a \
+  model.safetensors config.json tokenizer.json tokenizer_config.json special_tokens_map.json sentencepiece.bpe.model
+```
+
+An air-gapped deployment can copy the revision from an existing cache. All snapshot
+symlinks must resolve inside the worker, including links through shared blob directories.
+The worker reads local files only. Missing or unreadable model files yield the
+`model_unavailable` abstention for eligible Fields. Inference processes at most
+32 distinct inputs at once.
+
+On the last attempt (`lastAttempt`), the worker still calculates the token
+judgments and skips both E5 and mDeBERTa. Eligible Fields receive the
+`retry_budget_exhausted` embedding abstention. For eligible Catalog scalars,
+the support judgment is `unavailable` if there are Evidence links and
+`no_evidence` if there are none.
+
 ## HTTP and evidence contract
 
 - `convert` takes `{source, source_sha256, source_name, page_source, ingest,

@@ -31,7 +31,15 @@ FREE's normative product and safety contract is:
    as such in its linked Evidence is a hint for the reviewer, not a decision.
    Repetition elsewhere does not make the linked passage uncertain. FREE derives
    no confidence score from this hint, and only a researcher's decision approves a
-   value. Approve, reject and typed edit decisions are revisioned corrections
+   value. Completed Article and Catalog extractions use the same two signals for Studio’s *Check first*
+   order. One identifies a model reading with uncertain output tokens. The other
+   identifies an unusual value among the same Field’s readings in this Extraction.
+   Studio also identifies a scalar both techniques could not assess. A local
+   model also compares a saved Catalog value with its linked Evidence and can
+   abstain if the Evidence or model input is unavailable.
+   Each reason belongs to its result snapshot and scalar path. An arriving
+   assessment preserves the researcher's open edit.
+   Approve, reject and typed edit decisions are revisioned corrections
    of stable saved values, saved in numbered Project decision versions; a value
    the extraction found nothing for can only be filled in, by an edit. An
    individual table-cell approval belongs to its result snapshot and Decision
@@ -245,12 +253,22 @@ stays saved but never enters the consuming target's context, and FREE
 classifies no guidance conflicts automatically. Each Batch Extraction member
 is its own Extraction, with its own result snapshots and finalized reviews;
 it stays openable and exportable when paused, failed or stopped. A Batch
-Extraction's review grid shows its completed members' latest values side by
-side; each decision there is a correction of one value, and each member's
-review is finalized on its own (ADR 0030). An export follows each field that has a Value
-Disagreement with a review column and an alternatives column; XLSX also lists
-each alternative and where it was read on a Disagreements sheet. Typed columns
-stay typed.
+Extraction's review grid shows side by side the latest values of each member
+that has saved some and has completed once or is paused, stopped or failed;
+each decision there is a correction of one value, and each member's
+review is finalized on its own (ADR 0030). A spreadsheet export follows each field
+that has a Value Disagreement with a review column and an alternatives column;
+XLSX also lists each alternative and where it was read on a Disagreements
+sheet, and JSON lists each disagreement beside `records` and `document` in a
+`disagreements` array with its review status, typed alternatives and where each
+was read. The array is omitted when there are no Value Disagreements. Each entry's
+`record` is a zero-based index into `records` or `null` for `document`. In that
+object, `field` is the exported property name and `path` gives the sequence of
+JSON property names relative to that field. For example, `["a.b"]` addresses the
+literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
+addresses the entire field value. `part` is a dotted display label. An internal
+path that cannot be resolved against the producing schema fails the JSON export.
+Typed columns and JSON fields stay typed.
 
 ## Pipeline reference
 

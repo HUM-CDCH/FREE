@@ -61,6 +61,17 @@ def test_byte_determinism_and_ground_truth(corpus, tmp_path):
         validate_truth(changed, directory / "source.native.pdf")
 
 
+def test_a_value_the_parse_lost_is_unlocated_and_controls_still_run(corpus):
+    truth, evidence, _ = corpus
+    lost = truth["annotations"][1]
+    kept = tuple(p for p in evidence.passages if p.text != lost["quote"])
+    parse = Evidence("synthetic", "generation", "digest", "source.pdf", evidence.page_count, kept)
+    artifact = {"strategy": "catalog", "records": expected(truth, "catalog"), "evidence": []}
+    complete, partial = evaluate(truth, artifact, evidence)["evidence"], evaluate(truth, artifact, parse)["evidence"]
+    assert partial["gold_claims_located_in_parse"] < complete["gold_claims_located_in_parse"]
+    controls(truth, artifact, parse)
+
+
 @pytest.mark.parametrize("strategy", ["article", "catalog"])
 def test_corruption_controls(corpus, strategy):
     truth, evidence, _ = corpus
@@ -240,6 +251,37 @@ def test_capture_preserves_production_whitespace_recovery(tmp_path):
     with (patch("requests.post", side_effect=AssertionError("replay attempted HTTP")),
           capture_calls({"fields": chat}, {"fields": captured}, tmp_path, offline=True)):
         assert bounded(chat, 16).complete(**request) == reply
+
+
+@pytest.mark.parametrize("exposed", [True, False])
+def test_logprobs_are_requested_saved_beside_the_reply_and_replay_checked(tmp_path, exposed):
+    chat = OpenAIChat(url="http://localhost/v1/chat/completions", model="model")
+    content = '{"value":"Ærø"}'
+    tokens = [{"token": "{\"value\":\"", "logprob": -0.01, "bytes": list(b'{"value":"')},
+              {"token": "Ærø", "logprob": -1.5, "bytes": list("Ærø".encode())},
+              {"token": "\"}", "logprob": 0.0, "bytes": list(b'"}')},
+              {"token": "<|im_end|>", "logprob": 0.0, "bytes": list(b"<|im_end|>")}]  # vLLM reports the stop token
+    choice = {"message": {"content": content}, "finish_reason": "stop", **({"logprobs": {"content": tokens}} if exposed else {})}
+    response = SimpleNamespace(raise_for_status=lambda: None, status_code=200,
+                               json=lambda: {"choices": [choice], "usage": {"prompt_tokens": 5, "completion_tokens": 3}})
+    request = {"system": "S", "user": "U", "schema": None}
+    with patch("requests.post", return_value=response) as post, capture_calls(
+            {"fields": chat}, {"fields": Capture(chat, tmp_path, "fields")}, tmp_path, logprobs=True):
+        reply = chat.complete(**request)
+    assert post.call_args.kwargs["json"]["logprobs"] is True
+    assert read(tmp_path / "fields-0001.payload.json")["logprobs"] is True
+    sidecar = read(tmp_path / "fields-0001.logprobs.json")
+    assert sidecar["text_tokens"] == (3 if exposed else None)
+    assert (sidecar["tokens"] is None) is not exposed
+    captured = Captured(tmp_path, "fields", "model", 8192)
+    with (patch("requests.post", side_effect=AssertionError("replay attempted HTTP")),
+          capture_calls({"fields": chat}, {"fields": captured}, tmp_path, offline=True, logprobs=True)):
+        assert chat.complete(**request) == reply
+    (tmp_path / "fields-0001.logprobs.json").write_text('{"content_sha256": "0"}')
+    with (pytest.raises(ValueError, match="sidecar differs"),
+          capture_calls({"fields": chat}, {"fields": Captured(tmp_path, "fields", "model", 8192)}, tmp_path,
+                        offline=True, logprobs=True)):
+        chat.complete(**request)
 
 
 @pytest.mark.parametrize("strategy", ["article", "catalog"])
@@ -459,3 +501,57 @@ def test_conflict_eligibility_uses_physical_locations_and_actual_value_contexts(
     assert conflict["eligible_recall"] == (1 if placement == "split" else None)
     assert result["cost"]["source_contexts"] == 3
     assert result["cost"]["value_contexts"] == len(contexts)
+
+
+def test_misreadings_change_one_character_of_the_annotated_occurrence_and_reseal_the_pages(tmp_path):
+    import hashlib
+    import json
+
+    from experiments.synthetic_pdf.run import misread
+    from kei_exp.pagefile import result_digest
+
+    (tmp_path / "pages").mkdir()
+    segment = {"text": "Title: Ledger. Also Ledger", "html": "<p>Title: Ledger. Also Ledger</p>", "table": None,
+               "bbox_pt": [0, 0, 100, 20]}
+    (tmp_path / "pages" / "1.json").write_text(json.dumps({"page": 1, "segments": [segment]}))
+    (tmp_path / "result.json").write_text(json.dumps({"pages": {"1": {"sha256": "stale"}}, "digest": "stale"}))
+    truth = {"annotations": [{"kind": "text", "placement": "primary", "page": 1, "bbox_pt": [10, 5, 50, 15],
+                              "quote": "Title: Ledger", "value_text": "Ledger", "path": ["title"]}]}
+    found = misread(tmp_path, truth, {"seed": 1, "ocr_substitutions": 100})
+    text = read(tmp_path / "pages" / "1.json")["segments"][0]["text"]
+    assert found[0]["misread"] != "Ledger" and len(found[0]["misread"]) == 6
+    assert text == f"Title: {found[0]['misread']}. Also Ledger"  # only the annotated occurrence
+    raw = (tmp_path / "pages" / "1.json").read_bytes()
+    manifest = read(tmp_path / "result.json")
+    assert manifest["pages"]["1"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert manifest["digest"] == result_digest({1: hashlib.sha256(raw).hexdigest()})
+
+
+def test_top_logprobs_are_requested_only_when_registered_and_sealed_in_the_body(tmp_path):
+    chat = OpenAIChat(url="http://localhost/v1/chat/completions", model="model")
+    tokens = [{"token": "{}", "logprob": -0.5, "bytes": list(b"{}"),
+               "top_logprobs": [{"token": "{}", "logprob": -0.5, "bytes": list(b"{}")},
+                                {"token": "[", "logprob": -1.2, "bytes": list(b"[")}]}]
+    choice = {"message": {"content": "{}"}, "finish_reason": "stop", "logprobs": {"content": tokens}}
+    response = SimpleNamespace(raise_for_status=lambda: None, status_code=200,
+                               json=lambda: {"choices": [choice], "usage": {"prompt_tokens": 5, "completion_tokens": 1}})
+    request = {"system": "S", "user": "U", "schema": None}
+    with patch("requests.post", return_value=response) as post, capture_calls(
+            {"fields": chat}, {"fields": Capture(chat, tmp_path, "fields")}, tmp_path, logprobs=True, top_logprobs=2):
+        chat.complete(**request)
+    assert post.call_args.kwargs["json"]["top_logprobs"] == 2
+    assert read(tmp_path / "fields-0001.logprobs.json")["tokens"][0]["top"][1] == {"bytes": list(b"["), "logprob": -1.2}
+    with (pytest.raises(ValueError, match="request body changed"),
+          capture_calls({"fields": chat}, {"fields": Captured(tmp_path, "fields", "model", 8192)}, tmp_path,
+                        offline=True, logprobs=True)):
+        chat.complete(**request)
+
+
+def test_a_logprobs_provider_registers_five_alternatives_unless_it_names_another_count(monkeypatch):
+    from experiments.synthetic_pdf.run import provider_settings
+
+    monkeypatch.setenv("BASE", "http://localhost/")
+    plain = {"id": "p", "base_url_env": "BASE", "model": "m"}
+    assert "top_logprobs" not in provider_settings(plain)
+    assert provider_settings({**plain, "logprobs": True})["top_logprobs"] == 5
+    assert provider_settings({**plain, "logprobs": True, "top_logprobs": 2})["top_logprobs"] == 2

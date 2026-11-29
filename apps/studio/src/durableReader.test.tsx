@@ -67,11 +67,37 @@ it('reads 1.5 s after each read while the run is live, then every 30 s and on fo
   expect(server.states()).toBe(5)
 })
 
-it('reads nothing while the tab is hidden, and once when it shows again', async () => {
+it('reads a completed run 1.5 s after each read while its assessment is awaited and every 30 s after it commits', async () => {
+  let awaited = true, gateway = false
+  const server = serve(() => gateway ? new Response('<html>Bad gateway</html>', { status: 502 })
+    : Response.json({ ...state('COMPLETED'), assessmentVersion: awaited ? 0 : 1, assessmentAwaited: awaited }))
+  const { reader } = start(seed('COMPLETED'))
+  await flush()
+  expect(server.states()).toBe(1)
+  // A transient failure retries soon, but never says the completed run may still be running.
+  gateway = true
+  await vi.advanceTimersByTimeAsync(1_500)
+  expect(reader.snapshot()).toMatchObject({ connection: 'reconnecting', error: 'Unable to update saved results.' })
+  gateway = false
+  await vi.advanceTimersByTimeAsync(1_500)
+  expect(server.states()).toBe(3)
+  expect(reader.snapshot()).toMatchObject({ connection: 'connected', error: null })
+  // The assessment commits: the next short read sees it, and the run settles.
+  awaited = false
+  await vi.advanceTimersByTimeAsync(1_500)
+  expect(server.states()).toBe(4)
+  expect(reader.snapshot().state).toMatchObject({ assessmentVersion: 1, assessmentAwaited: false })
+  await vi.advanceTimersByTimeAsync(29_000)
+  expect(server.states()).toBe(4)
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(server.states()).toBe(5)
+})
+
+it('suspends even an awaited assessment while hidden and reads once when the tab shows again', async () => {
   let hidden = true
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
-  const server = serve(() => Response.json(state()))
-  start()
+  const server = serve(() => Response.json({ ...state('COMPLETED'), assessmentAwaited: true }))
+  start(seed('COMPLETED'))
   await vi.advanceTimersByTimeAsync(5_000)
   expect(server.states()).toBe(0)
   hidden = false

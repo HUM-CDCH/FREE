@@ -1156,7 +1156,7 @@ def test_entry_input_preserves_empty_table_cells_across_a_page_break():
 
 def test_a_value_in_the_quoted_table_row_is_literal_in_its_own_cell():
     """A model quoting a row's key cell ("2.") for a value printed in another cell of that row: the value is located
-    in its own cell of the same row. A value printed only in another row stays refused."""
+    in its own cell of the same row. An unmatched value is kept without a link."""
     table = table_passage([[f"{n}.", f"Ort{n}", f"Material: M{n}"] for n in range(1, 4)])
     source = replace(evidence(table.text), passages=(table,))
 
@@ -1169,10 +1169,11 @@ def test_a_value_in_the_quoted_table_row_is_literal_in_its_own_cell():
         return answer
     result, _ = extract(source, Model(source, entry=keyed))
     assert [record["site"] for record in result["records"]] == ["Ort1", "Ort2", "Ort3"]
-    assert [record["material"] for record in result["records"]] == ["M1", "M2", None]
+    assert [record["material"] for record in result["records"]] == ["M1", "M2", "M9"]
     sites = [link for link in result["evidence"] if link["path"][2] == "site"]
     assert [link["cell"] for link in sites] == ["r0_c1", "r1_c1", "r2_c1"] and all(link["verbatim"] for link in sites)
-    assert [row["reason"] for row in result["rejected"] if row["path"][2] == "material"] == ["value_not_in_quote"]
+    assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
+    assert not [link for link in result["evidence"] if link["path"] == ["records", 2, "material"]]
 
 
 def printed_table(lines: list[list[tuple[str, int, int, int]]]) -> Passage:
@@ -1204,8 +1205,9 @@ def test_a_merged_cell_never_widens_the_quoted_row_to_the_rows_it_spans():
                            [("Fund: C", 2, 1, 1), ("Material: Zinn", 2, 2, 1)]])
     source = replace(evidence(table.text), passages=(table,))
     result, _ = extract(source, Model(source, entry=keyed_to(("Adorf", "Fund: C"), ("Holz", "Fund: C"))))
-    assert len(result["records"]) == 1 and result["records"][0]["material"] is None
-    assert [row["reason"] for row in result["rejected"] if row["path"][2] == "material"] == ["value_not_in_quote"]
+    assert len(result["records"]) == 1 and result["records"][0]["material"] == "Holz"
+    assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
+    assert not [link for link in result["evidence"] if link["path"][2] == "material"]
     (site,) = [link for link in result["evidence"] if link["path"][2] == "site"]
     assert (result["records"][0]["site"], site["cell"], site["verbatim"]) == ("Adorf", "r0_c0", True)
 
@@ -1216,8 +1218,9 @@ def test_the_row_rule_applies_only_to_a_quote_found_in_one_place():
                            [("Teil", 1, 0, 1), ("Typ A", 1, 1, 1), ("Material: Stein", 1, 2, 1)]])
     source = replace(evidence(table.text), passages=(table,))
     result, _ = extract(source, Model(source, entry=keyed_to(("Adorf", "Adorf"), ("Holz", "Typ A"))))
-    assert len(result["records"]) == 1 and result["records"][0]["material"] is None
-    assert [row["reason"] for row in result["rejected"] if row["path"][2] == "material"] == ["value_not_in_quote"]
+    assert len(result["records"]) == 1 and result["records"][0]["material"] == "Holz"
+    assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
+    assert not [link for link in result["evidence"] if link["path"][2] == "material"]
 
 
 def test_a_cell_larger_than_any_window_keeps_its_cell_after_the_cut():
@@ -1354,19 +1357,60 @@ def noted(notes, site=None, count=None):
     return answer
 
 
-@pytest.mark.parametrize(("value", "quote"), [
-    (PARAGRAPH, PARAGRAPH.replace("pale ", "")),                                    # a word dropped from the quote
-    (PARAGRAPH.replace("timetable", "timetableasi"), PARAGRAPH.replace("timetable", "timetableasi")),  # a corrupt end
-    (PARAGRAPH.replace("had been", "has been"), PARAGRAPH),                         # the value reworded in its quote
-])
-def test_text_copied_nearly_verbatim_is_the_source_text(value, quote):
+def test_a_repaired_quote_can_ground_the_unchanged_model_value():
     source = evidence(f"1. Adorf. {PARAGRAPH}")
-    result, _ = extract(source, Model(source, entry=noted(candidate(value, quote))), schema=NOTES)
+    quote = PARAGRAPH.replace("pale ", "")
+    result, _ = extract(source, Model(source, entry=noted(candidate(PARAGRAPH, quote))), schema=NOTES)
     assert result["records"][0]["notes"] == PARAGRAPH
     (link,) = [link for link in result["evidence"] if link["path"][2] == "notes"]
     assert link["verbatim"] and link["raw"] == PARAGRAPH
     assert [issue["path"] for issue in result["issues"] if issue["code"] == "quote_repaired"] == [
         ["records", 0, "notes"]]
+
+
+@pytest.mark.parametrize(("value", "quote"), [
+    ("roll 1: 2-4, roll 2: 5-6", "Photographs (roll 1): 2-4, roll 2: 5-6"),
+    ("roll 1: 2-4, roll 2: 5-7", "Photographs (roll 1): 2-4, roll 2: 5-6"),
+    (PARAGRAPH.replace("had been", "has been"), PARAGRAPH),
+])
+def test_a_value_with_a_matching_quote_preserves_its_model_text(value, quote):
+    source = evidence(f"1. Adorf. {quote}")
+
+    result, _ = extract(source, Model(source, entry=noted(candidate(value, quote))), schema=NOTES)
+
+    assert result["records"][0]["notes"] == value
+    assert not result["evidence"]
+    assert [(row["path"], row["value"], row["reason"]) for row in result["proposed"]] == [
+        (["records", 0, "notes"], value, "value_not_in_quote")]
+    assert not result["completeness"]["evidence"]
+
+
+def test_an_unmatched_value_is_kept_in_its_located_item():
+    source = evidence("1. Adorf. Find: Bone (2)")
+
+    def entry(record, user, schema):
+        answer = fields(record, user, schema)
+        answer["finds"][0]["count"] = candidate(3, "(2)")
+        return answer
+
+    result, _ = extract(source, Model(source, entry=entry))
+
+    assert result["records"][0]["finds"] == [{"name": "Bone", "count": 3}]
+    path = ["records", 0, "finds", 0, "count"]
+    assert [row["path"] for row in result["proposed"]] == [path]
+    assert not [link for link in result["evidence"] if link["path"] == path]
+
+
+def test_an_unmatched_document_value_is_kept_unverified():
+    source = evidence("Title: Excavation report.\n1. Adorf.")
+    model = Model(source, document=lambda text: {"title": candidate("Dig report", "Title: Excavation report")})
+
+    result, _ = extract(source, model)
+
+    assert result["records"][0]["title"] == "Dig report"
+    assert [(row["path"], row["reason"]) for row in result["document"]["candidates"]] == [
+        (["title"], "value_not_in_quote")]
+    assert "title" in result["unverified"]
 
 
 @pytest.mark.parametrize(("text", "answer", "reason"), [
@@ -1488,7 +1532,7 @@ def test_one_windows_identical_items_are_both_kept_and_flagged():
     assert counts["resolved"] == 2 and [issue.code for issue in issues] == ["item_identity_ambiguous"]
 
 
-def test_an_item_whose_values_were_all_refused_leaves_no_gap_in_the_list():
+def test_an_unlocated_item_preserves_its_readings_as_proposals_without_a_list_position():
     source = evidence("1. Adorf. Find: Nadel (2). Find: Fibel (1). Find: Perle (3).")
 
     def entry(record, user, schema):  # the first item's quotes print neither of its values
@@ -1498,8 +1542,8 @@ def test_an_item_whose_values_were_all_refused_leaves_no_gap_in_the_list():
     result, _ = extract(source, Model(source, entry=entry))
     assert result["records"][0]["finds"] == [{"name": "Fibel", "count": 1}, {"name": "Perle", "count": 3}]
     assert sorted(link["path"][3] for link in result["evidence"] if link["path"][2] == "finds") == [0, 0, 1, 1]
-    assert {tuple(item["path"]) for item in result["rejected"]} == {
-        ("records", 0, "finds", None, "name"), ("records", 0, "finds", None, "count")}
+    assert {(tuple(item["path"]), item["value"]) for item in result["proposed"]} == {
+        (("records", 0, "finds", None, "name"), "Nadeln"), (("records", 0, "finds", None, "count"), 5)}
 
 
 def test_complementary_halves_at_a_cut_are_never_joined():

@@ -5,9 +5,10 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { Client } from 'pg'
+import { migrationDirectories } from './migration-snapshots.js'
 import { CATALOG_TREE, migrate, provisionDatabase, seedExtraction, seedResearchPins } from './postgres-fixture.js'
 
-const MIGRATION = '20261121T1855_unified_defaults_12', INVARIANT = 'unified-catalog.defaults-12'
+const MIGRATION = '20261121T1855_unified_defaults_12'
 
 test('stored Unified Catalog pins move from defaults 11 to 12, what a run recorded stays, and it replays once', async t => {
   const base = process.env.PROJECT_STORE_POSTGRES_URL
@@ -23,9 +24,11 @@ test('stored Unified Catalog pins move from defaults 11 to 12, what a run record
     cpSync(resolve(packageRoot, name), resolve(previous, name), { recursive: true })
   symlinkSync(resolve(packageRoot, 'node_modules'), resolve(previous, 'node_modules'), 'junction')
   rmSync(resolve(previous, 'migrations/app', MIGRATION), { recursive: true })
-  const ref = JSON.parse(readFileSync(resolve(packageRoot, 'migrations/app/refs/db.json'), 'utf8')) as { hash: string; invariants: string[] }
+  const migrations = resolve(packageRoot, 'migrations/app')
+  const invariants = migrationDirectories(migrations).filter(name => name < MIGRATION)
+    .flatMap(name => JSON.parse(readFileSync(resolve(migrations, name, 'migration.json'), 'utf8')).providedInvariants ?? [])
   writeFileSync(resolve(previous, 'migrations/app/refs/db.json'),
-    JSON.stringify({ hash: ref.hash, invariants: ref.invariants.filter(each => each !== INVARIANT) }))
+    JSON.stringify({ hash: JSON.parse(readFileSync(resolve(packageRoot, 'migrations/app', MIGRATION, 'migration.json'), 'utf8')).from, invariants }))
   await migrate(target.url, 'db', previous)
   await client.connect()
   const pins = await seedResearchPins(client)
@@ -91,7 +94,8 @@ test('stored Unified Catalog pins move from defaults 11 to 12, what a run record
   assert.deepEqual({ catalog: await stored(catalog), article: await stored(article) }, before)
   await client.query(`UPDATE extraction_runtime.head SET acknowledgement='COMPLETED' WHERE id=$1`, [article])
 
-  assert.deepEqual((await migrate(target.url)).applied, [MIGRATION])
+  assert.deepEqual((await migrate(target.url)).applied, [MIGRATION,'20261123T1500_retained_article_options',
+    '20261128T1807_review_assessment','20261128T1822_review_attempt_bound', '20261128T2041_article_review_signals'])
 
   // Every pin the admitted contract reads names defaults 12; the overrides beside it are kept.
   const after = await stored(catalog), unified = { defaults: 12, overlap: 0 }

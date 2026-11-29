@@ -17,9 +17,9 @@ printed form lies inside the quote; a yes/no, an allowed label or a derived fiel
 quoted passage of the entry, never by a fabricated literal span. Heading context grounds only printed non-Boolean
 values; explicitly derived fields may retain supporting heading passages as proposals. A value code locates in its
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
-heading) is accepted only when a separate, independent reading of its field agrees (`verification`). A value whose
-quote is missing or found nowhere, or of a field whose evidence policy asks for none, stays in the record, a
-proposal without Evidence.
+heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
+Typed readings with unmatched values or quotes remain proposals for review without Evidence. A field's evidence
+policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -100,13 +100,10 @@ ENTRY_VERSION = 8
 # prints it as exactly one occurrence.
 DOCUMENT_VERSION = 3
 ITEM = "_item_text"  # a list item's occurrence in the record: its identity, apart from its values' evidence
-# Repair of nearly verbatim text: only a text field's value (not a date, number, yes/no, allowed label or derived field)
-# of at least `NEAR` normalised characters, within max(3, length // 50) edits of exactly one place, and only an entry's
-# (never a document field's). Measured on one excavation
-# report (13 October 2026, NuExtract3-FP8): copies of 75, 478 and 655 characters were off by 3, 8 and 3 edits.
-# A single pass keeps it without verification: the repair can only replace a long copy by the source's own text at its
-# one place, flagged `quote_repaired`; whether that passage is the field's is the same open question as for any literal
-# value, and a value left unrepaired would stay in the record anyway, without Evidence.
+# Approximate repair for entry quotes of at least `NEAR` normalised characters searches within max(3, length // 50)
+# edits for a unique source match. Copies of 75, 478 and 655 characters in an excavation report (13 October 2026,
+# NuExtract3-FP8) were off by 3, 8 and 3 edits. A successful repair restores the printed text and records
+# `quote_repaired`.
 NEAR = 40
 # The versioned service defaults: engineering choices. Reserves are sized for replies that list many boundaries or
 # candidates; Auto input is the served context minus the stage's reserve; heading context on; a failed
@@ -487,8 +484,9 @@ class _Found:
     reason: str | None = None
     item: tuple | None = None         # (list path, window, local position) of the outermost list item it is in
     anchor: tuple | None = None       # that item's occurrence in the entry, when it was located exactly once
-    repaired: bool = False            # its quote or value is the source's text a model copied nearly verbatim
+    repaired: bool = False            # its quote was restored from the source
     verified: bool = False
+    token_sources: list[dict] = field(default_factory=list, compare=False, repr=False)
 
 
 def _value(node: Node) -> dict:
@@ -565,7 +563,12 @@ class _Checker:
         self.context, self.heading_context = context, heading_context
 
     def reply(self, answer: dict) -> list[_Found]:
-        return [found for node in self.nodes for found in self._field((node.name,), node, answer.get(node.name))]
+        from kei_exp.kie.extract.token_lineage import CapturedAnswer
+        found = [each for node in self.nodes for each in self._field((node.name,), node, answer.get(node.name))]
+        if isinstance(answer, CapturedAnswer):
+            for each in found:
+                each.token_sources = [answer.source((*each.path, "value"), each.value)]
+        return found
 
     def _rejected(self, path, value, reason, item=None, anchor=None) -> _Found:
         return _Found(path, value, None, self.window, kind="rejected", reason=reason, item=item, anchor=anchor)
@@ -731,14 +734,12 @@ class _Checker:
                     start, end = raw_range(self.view, spans)
                     if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in quoted)):
                         literal.append(spans)
-        if not literal and free and len(quoted) == 1 and (near := self._near(typed, raw_range(self.view, quoted[0]))):
-            literal, found.value, found.repaired = [near], self._text(near), True
         if literal:
             found.support, found.spans, found.alternatives = "literal", literal[0], literal[1:]
         elif passage:
             found.support, found.spans, found.alternatives = "supporting", quoted[0], quoted[1:]
         else:
-            found.reason, found.spans = "value_not_in_quote", quoted[0]
+            found.kind, found.reason, found.spans = "proposed", "value_not_in_quote", quoted[0]
             return found
         found.kind, found.reason = "candidate", None
         return found
@@ -832,7 +833,7 @@ DOCUMENT = ("You extract fields that describe a whole source document, not one r
             "in a list also give \"_item_text\": the exact text where that item appears, or null. Never invent a "
             "value. Return only the JSON object.")
 
-REPAIRED = "a nearly verbatim copy was replaced by the source text it was copied from"
+REPAIRED = "a nearly verbatim quote was restored from the source"
 
 UNCITED = ("no_quote", "quote_not_in_source")
 
@@ -1075,6 +1076,7 @@ class _Run:
                                          found.path, self.scalars[found.path],
                                          {"value": found.value, "quote": found.quote}, found.item, found.anchor)
                 if recovered.kind == "candidate":
+                    recovered.token_sources = found.token_sources
                     out.found[index] = recovered
         return [(replace(window, heading=heading), answer) for window, answer in replies]
 
@@ -1247,6 +1249,7 @@ class _Run:
                 first.alternatives += [spans for each in rest for spans in (each.spans, *each.alternatives)
                                        if spans != first.spans and spans not in first.alternatives]
                 for each in rest:
+                    first.token_sources.extend(each.token_sources)
                     out.found.remove(each)
             if len(values) == 1:
                 continue
@@ -1297,7 +1300,7 @@ class _Run:
             shown = [*window.before, *window.primary, *window.after]
             found = _Checker(_view(shown, self.texts), (0, 0), index, nodes, self.tables, repair=False).reply(answer)
             out.found += found
-            per_window.append(conform(_placed(found, lambda each: each.kind == "candidate"), nodes))
+            per_window.append(conform(_placed(found, lambda each: each.kind in ("candidate", "proposed")), nodes))
             shown_units.append(shown)
 
         def shared(first: int, second: int, item) -> bool:
@@ -1472,6 +1475,27 @@ def _total(values) -> int | None:
     return sum(known) if known else None
 
 
+def _token_rows(work, record, *, document_fields=False):
+    """Winning per-occurrence readings in the published record. An unmatched promotion or several windows with
+    unrecorded contributors abstain, just as in the registered benchmark."""
+    from kei_exp.kie.extract.token_lineage import scalar_leaves, signal_row
+    kept = _kept_in_items(work.found)
+    accepted, proposed = {}, {}
+    for leaf in work.found:
+        if kept(leaf) and not document_fields:
+            accepted.setdefault(leaf.path, []).append(leaf)
+        elif leaf.kind == "proposed" and (document_fields or leaf.item is None):
+            proposed.setdefault(leaf.path, []).append(leaf)
+    for path, value in scalar_leaves(work.values if document_fields else work.record):
+        if work.windows > 1 and (not document_fields or any(type(step) is int for step in path)):
+            yield signal_row(("records", record, *path), value, [{"reason": "several_windows"}])
+            continue
+        contributors = accepted.get(path) or proposed.get(path, [])
+        sources = [source for leaf in contributors if type(leaf.value) is type(value) and leaf.value == value
+                   for source in leaf.token_sources or [{"reason": "no_origin"}]]
+        yield signal_row(("records", record, *path), value, sources)
+
+
 def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: float, execution: dict,
               found: dict, entries: list[_Work], document: _Work | None) -> dict:
     schema = request.schema_
@@ -1551,6 +1575,12 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "tokens": {"input": _total(call.input_tokens for call in calls),
                    "output": _total(call.output_tokens for call in calls)},
     }
+    if not native and any(leaf.token_sources for work in [*entries, *([document] if document else [])]
+                          for leaf in work.found):
+        result["reviewTokenSignals"] = [row for number, entry in enumerate(entries)
+                                         for row in _token_rows(entry, number)]
+        if document and records:
+            result["reviewTokenSignals"].extend(_token_rows(document, 0, document_fields=True))
     if native:
         result["native_fields"] = {"backend": "gliformer", "windows": native_windows}
     result["fingerprint"] = hashlib.sha256(canonical_json({

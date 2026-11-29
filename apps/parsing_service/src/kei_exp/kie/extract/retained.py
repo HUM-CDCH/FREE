@@ -40,7 +40,9 @@ def plan_records(router, stage, scopes, *, partial=False):
         router.runtime.plan_records(stage,scopes,partial=partial)
 
 
-def merge_contribution(node, earlier, later, conflicts, held=None, path=()):
+def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, fresh_subtrees=None, names=()):
+    """Merge one adopted Article value. On request, record (reading path, published path) for each
+    complete subtree actually taken from the new reading. Conflict paths use schema IDs; reading paths use names."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
         if later is not None and later not in held[path]:
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
@@ -48,11 +50,16 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=()):
     if later is None or later == earlier:
         return earlier
     if earlier is None:
+        if fresh_subtrees is not None:
+            fresh_subtrees.append((names, names))
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
-                    conflicts, held, (*path,child["id"])) for child in node.get("children", [])}
+                    conflicts, held, (*path, child["id"]), fresh_subtrees=fresh_subtrees, names=(*names, child["name"]))
+                for child in node.get("children", [])}
     if node["type"] == "array":
+        if fresh_subtrees is not None:
+            fresh_subtrees.extend(((*names, i), (*names, len(earlier) + i)) for i in range(len(later)))
         return [*earlier, *later]
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
     return earlier
@@ -66,7 +73,7 @@ def _at(node, value, path):
     return value
 
 
-def adopted(node, earlier, carried, later, fresh):
+def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
     """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
     it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
     value."""
@@ -80,11 +87,11 @@ def adopted(node, earlier, carried, later, fresh):
         else:
             conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
                           for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
-    return merge_contribution(node, earlier, later, conflicts, held), [*carried, *kept], conflicts
+    return merge_contribution(node, earlier, later, conflicts, held, fresh_subtrees=fresh_subtrees), [*carried, *kept], conflicts
 
 
 def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=False, primary=(), field_ids=None, metadata=None,
-                   historical=None, disagreements=()):
+                   historical=None, disagreements=(), published_values=None):
     selection = lease.state["selection"]
     raw = selection["schemaTree"]
     schema = Schema.model_validate(raw)
@@ -94,9 +101,10 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
     record_id = record_identity(source_revision, scope)
     historical = historical if historical is not None else lease.call("historical_coverage")  # fixed per generation
     old_snapshot = historical.get("snapshot") or {}
+    completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
-    values, proposals = [], {}
+    values, proposals, adopted_subtrees = [], {}, {}
     for node in raw["schemaNodes"]:
         if field_ids is not None and node["id"] not in field_ids:
             continue
@@ -106,19 +114,31 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
         old = prior.get(node["id"])
         lineage = []
         if old and old["id"] not in reprocess:
+            from kei_exp.kie.extract.durable import field_meaning, adapt_value
+            # An identical completed rereading still finishes a provisional document field.
+            confirms_document = (
+                complete and scope == "document-fields" and node.get("valueSource") == "document"
+                and node["name"] in produced and value == old["modelValue"]
+                and old["grounding"] == "provisional" and not completed_document_fields.get(old["id"])
+                and field_meaning(old["node"]) == field_meaning(node)
+            )
             # Empty remaining-source output never erases a saved contribution; a fresh disagreement is saved.
             # Identical carried values retain their original selection too.
-            if not disagreement and (value is None or (value == old["modelValue"] and not (isinstance(value,list) and scope == "document"))):
+            if not confirms_document and not disagreement and (
+                value is None or (value == old["modelValue"] and not (isinstance(value, list) and scope == "document"))
+            ):
                 continue
-            from kei_exp.kie.extract.durable import field_meaning, adapt_value
-            if field_meaning(old["node"]) == field_meaning(node):
+            if confirms_document or field_meaning(old["node"]) == field_meaning(node):
                 conflicts = []
                 if scope == "document":
-                    value, disagreement, conflicts = adopted(node, adapt_value(old["node"], node, old["modelValue"]),
-                                                             old.get("disagreement", []), value, disagreement)
+                    if published_values is not None:
+                        adopted_subtrees[node["id"]] = []
+                    value, disagreement, conflicts = adopted(
+                        node, adapt_value(old["node"], node, old["modelValue"]), old.get("disagreement", []),
+                        value, disagreement, fresh_subtrees=adopted_subtrees.get(node["id"]))
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
-                if value == old["modelValue"] and disagreement == old.get("disagreement", []):
+                if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
                     continue
                 lineage = [old_snapshot["id"] + ":" + old["id"]]
         evidence = []
@@ -131,11 +151,12 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
         # grounded. A value published before the run completes stays
         # provisional even with its Evidence shown: adoption re-reads its record.
         grounded = bool(evidence) and node["type"] not in ("object", "array")
+        absent = complete or (scope != "document-fields" and node["name"] in produced)
         values.append({"id": digest([record_id, node["id"]]), "recordId": record_id, "fieldId": node["id"],
                        "path": ["records", record, node["name"]], "selectionId": selection["id"],
                        "schemaRevisionId": selection["schemaRevisionId"], "node": node, "modelValue": value,
                        "evidence": evidence, "grounding": ("grounded" if grounded else "ungrounded") if complete else "provisional",
-                       "processing": "saved" if value is not None or disagreement else "absent" if complete or node["name"] in produced else "unprocessed", "lineage": lineage,
+                       "processing": "saved" if value is not None or disagreement else "absent" if absent else "unprocessed", "lineage": lineage,
                        **({"disagreement": disagreement} if disagreement else {})})
     publication = digest([selection["id"], scope, values, complete, primary, metadata, proposals])
     identity = str(UUID(publication[:32], version=5))
@@ -147,7 +168,11 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
                 "completedDocumentFields":{value["id"]:True for value in values} if complete and scope == "document-fields" else {}}
     if metadata is not None:
         coverage["diagnostics"] = metadata
-    return lease.call("publish_snapshot", identity, selection["id"], values, coverage)
+    snapshot = lease.call("publish_snapshot", identity, selection["id"], values, coverage)
+    if published_values is not None:
+        # The SQL snapshot includes carried values. Only this local delta was selected for publication.
+        published_values.extend((value, adopted_subtrees.get(value["fieldId"], [((), ())])) for value in values)
+    return snapshot
 
 
 def processing_complete(result):
@@ -157,7 +182,7 @@ def processing_complete(result):
         all(call.get("ok") or call.get("recovered") for call in result.get("calls", [])))
 
 
-def publish_completion(lease, complete, issues=()):
+def publish_completion(lease, complete, issues=(), *, token_rows=None):
     # Only the final compiler publishes this proof, after all result writes.
     # It also represents successful empty results and carried historical work.
     # The review reads this last snapshot, so it names the run's issues too (never carried to a later snapshot).
@@ -168,6 +193,8 @@ def publish_completion(lease, complete, issues=()):
     if issues:
         coverage["diagnostics"] = {"issues": list(issues)}
     identity = str(UUID(digest(["finalized-attempt", coverage])[:32], version=5))
+    if token_rows is not None:
+        lease.call("stage_review_tokens", identity, token_rows)
     return lease.call("publish_snapshot", identity, selection, [], coverage)
 
 
@@ -197,13 +224,52 @@ def _reviewable_scalars(fields, nodes, proposals, record):
     return fill(fields, nodes)
 
 
+def _published_token_rows(signals, published_values):
+    """Join fresh extraction occurrences to their typed published paths and value IDs. New values and
+    confirmed provisional document fields use the complete reading. Adopted Article fields only use the
+    subtrees the merger took from the reading, including the new indices for appended items."""
+    from kei_exp.kie.extract.token_lineage import scalar_leaves
+    occurrences = {}
+    for value, subtrees in published_values:
+        if value["node"].get("valueSource") == "source-filename":
+            continue
+        root = tuple(value["path"])
+        for source, target in subtrees:
+            subtree = value["modelValue"]
+            for step in target:
+                subtree = subtree[step]
+            for suffix, scalar in scalar_leaves(subtree):
+                occurrences[(*root, *source, *suffix)] = (value["id"], [*root, *target, *suffix], scalar)
+    rows = []
+    for row in signals:
+        if any(type(step) not in (str, int) for step in row["path"]):
+            continue
+        occurrence = occurrences.get(tuple(row["path"]))
+        if occurrence is not None:
+            value_id, path, scalar = occurrence
+            if type(row["modelValue"]) is type(scalar) and row["modelValue"] == scalar:
+                rows.append({**row, "valueId": value_id, "path": path})
+    return rows
+
+
 def publish_final(lease, result):
     records = result["records"]
-    metadata = {key: value for key, value in result.items() if key != "records"}
+    metadata = {key: value for key, value in result.items() if key not in ("records", "reviewTokenSignals")}
     raw_nodes = lease.state["selection"]["schemaTree"]["schemaNodes"]
-    document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is not None}
+    signals = result.get("reviewTokenSignals")
+    published_values = [] if signals else None
+    document_sources = ("document", "source-filename")
+    if result.get("strategy") == "article" and (
+        any(call["stage"] == "document" and not (call["ok"] or call.get("recovered")) for call in result["calls"])
+        or any(issue["code"] == "source_unread" for issue in result["issues"])
+    ):
+        # Assembly has already saved the partial document readings.
+        document_sources = ("source-filename",)
+    document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") in document_sources}
+    record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
     if records and document_ids:
-        publish_values(lease, records[0], "document-fields", complete=True, field_ids=document_ids, metadata=metadata)
+        publish_values(lease, records[0], "document-fields", complete=True, field_ids=document_ids, metadata=metadata,
+                       published_values=published_values)
     # Record scopes were captured at the producer boundary.
     scopes = lease.state.get("recordScopes", {})
     for index, fields in enumerate(records):
@@ -215,15 +281,19 @@ def publish_final(lease, result):
         if result["strategy"] == "catalog":
             fields = _reviewable_scalars(fields, Schema.model_validate(lease.state["selection"]["schemaTree"]).record_nodes,
                                         result.get("proposed", []), index)
-        publish_values(lease, fields, scope, record=index, links=result.get("evidence", []), complete=True, field_ids={node["id"] for node in raw_nodes if node.get("valueSource") is None}, metadata=metadata, disagreements=result.get("disagreements", ()))
-    publish_completion(lease, processing_complete(result), result.get("issues", ()))
+        publish_values(lease, fields, scope, record=index, links=result.get("evidence", []), complete=True,
+                       field_ids=record_ids, metadata=metadata, disagreements=result.get("disagreements", ()),
+                       published_values=published_values)
+    token_rows = _published_token_rows(signals, published_values) if signals else None
+    publish_completion(lease, processing_complete(result), result.get("issues", ()), token_rows=token_rows)
 
 
 def saved_document(router, fields: dict, *, complete=False):
-    runtime=getattr(router,"runtime",None)
-    if runtime is None:
+    runtime = getattr(router, "runtime", None)
+    if runtime is None or not fields:
         return
-    ids={node["id"] for node in runtime.selection["schemaTree"]["schemaNodes"] if node.get("valueSource") is not None}
+    ids = {node["id"] for node in runtime.selection["schemaTree"]["schemaNodes"]
+           if node.get("valueSource") is not None and node["name"] in fields}
     if ids:
         publish_values(runtime.lease, fields, "document-fields", complete=complete, field_ids=ids)
 

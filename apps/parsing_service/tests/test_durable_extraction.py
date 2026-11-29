@@ -12,6 +12,7 @@ import pytest
 from kei_exp.kie.extract import calls, run, unified
 from kei_exp.kie.extract.durable import Boundary, CapturePlanner, NeedsCall, digest
 from kei_exp.kie.extract.models import Router
+from kei_exp.kie.extract.llm import Reply
 from kei_exp.kie.extract import retained
 from kei_exp.workflows import durable_extract as worker
 from kei_exp.kie.extract.retained import publish_final, publish_values
@@ -223,6 +224,24 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
                and bool(value["evidence"]) is (method == "unified") for value in final_values)
     if method != "unified":
         assert result["evidence"] == [] and result["ungrounded"] == []
+
+
+def test_catalog_publishes_an_unmatched_reading_for_review():
+    tree = {"recordDescription": "One entry", "schemaNodes": [
+        {"id": "references", "name": "references", "type": "string"}]}
+    quote = "Photographs (roll 1): 2-4, roll 2: 5-6"
+    value = "roll 1: 2-4, roll 2: 5-6"
+    source = unified_evidence(f"1. Hill. {quote}")
+    request = unified_request(tree)
+    chat = CountingChat(Model(source, entry=lambda *_: {"references": {"value": value, "quote": quote}}))
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+
+    finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
+
+    (saved,) = [field for publication in lease.publications.values()
+                if publication["coverage"].get("processingComplete") is True for field in publication["values"]]
+    assert (saved["modelValue"], saved["processing"], saved["grounding"], saved["evidence"]) == (
+        value, "saved", "ungrounded", [])
 
 
 def linked_while_running(lease):
@@ -931,3 +950,170 @@ def test_final_publication_never_completes_unread_source(explicit, unread):
     publish_final(lease, result)
     final = next(iter(lease.publications.values()))
     assert final["coverage"]["finalizedAttempt"]["complete"] is not unread
+
+
+@pytest.mark.parametrize("failed_second", [False, True])
+def test_article_document_fields_wait_for_every_context(failed_second):
+    request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {
+        "context": "bounded", "context_tokens": 8192, "grounding": "off"}})
+    source = evidence(passages(["First part. " + "word " * 2300, "Second part. " + "word " * 2300]))
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+
+    def answer(system, user, schema):
+        if "title" not in schema["properties"]:
+            return {}
+        if "Second part." in user:
+            if failed_second:
+                return Reply('{"title":"Refused title"}', 999, 6, "stop", 0)
+            return {"title": "Second title"}
+        return {"title": "First title"}
+
+    result = finish(lease, CountingChat(answer), lambda router, counter: run.dispatch(
+        None, source, request, router, counter={"fields": counter, "reasoning": counter}))
+
+    assert [call["ok"] for call in result["calls"] if call["stage"] == "document"] == [True, not failed_second]
+    expected_title = "First title" if failed_second else None
+    assert result["records"][0]["title"] == expected_title
+    assert result["records"][0]["filename"] == "bauer.pdf"
+    snapshots = list(lease.publications.values())
+    field_values = [(saved["coverage"], value) for saved in snapshots for value in saved["values"]
+                    if saved["coverage"].get("primaryScope") == "document-fields"]
+    titles = [(coverage, value) for coverage, value in field_values if value["fieldId"] == "title"]
+    first_coverage, first = titles[0]
+    assert first["modelValue"] == "First title"
+    assert first["grounding"] == "provisional"
+    assert first["id"] not in first_coverage["completedDocumentFields"]
+    filenames = [value for _, value in field_values if value["fieldId"] == "file"]
+    assert filenames
+    assert all(value["modelValue"] == "bauer.pdf" and value["evidence"] == [] for value in filenames)
+    last_coverage, last = titles[-1]
+    assert last["modelValue"] == expected_title
+    assert (last["id"] in last_coverage["completedDocumentFields"]) is not failed_second
+    assert last["processing"] == ("saved" if failed_second else "absent")
+    assert snapshots[-1]["coverage"]["finalizedAttempt"]["complete"] is not failed_second
+
+
+def test_article_drain_does_not_replay_a_rejected_legacy_document_reply():
+    request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {"grounding": "off"}})
+    source = evidence(passages(["Title in source."]))
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    chat = CountingChat(lambda *_: pytest.fail("the planner must use the saved reply"))
+    counter = Counter()
+
+    def plan():
+        router = Router(chat, chat, CapturePlanner(lease))
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+
+    with pytest.raises(NeedsCall):
+        plan()
+    (document,) = lease.units.values()
+    document["failures"][lease.attempt] = {"output": {"parsed": {"title": "Refused title"},
+        "calls": [asdict(calls.Call("document", None, 999, 6, 0, "stop", False, "prompt-count mismatch"))]}}
+    lease.intent = "PAUSE"
+    body = document["input"]["request"]["body"]
+    parsed, attempts = CapturePlanner(lease).complete(chat, **{key: body[key] for key in
+        ("stage", "record", "system", "user", "schema", "max_tokens")})
+    assert parsed is None and not attempts[-1].ok
+    with pytest.raises(Boundary):
+        plan()
+
+    assert all(value["modelValue"] != "Refused title"
+               for snapshot in lease.publications.values() for value in snapshot["values"])
+
+
+def test_article_keeps_the_producer_of_carried_document_fields():
+    request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {"grounding": "off"}})
+    source = evidence(passages(["Hill."]))
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    saved = publish_values(lease, {"title": "Historical title", "filename": "bauer.pdf"},
+                           "document-fields", complete=True, field_ids={"title", "file"})
+    lease.publications.clear()
+    lease.historical = {"snapshot": {"id": "historical", **deepcopy(saved)}, "manifest": {"coverage": {}}}
+    lease.state["selection"]["id"] = str(uuid4())
+
+    def answer(system, user, schema):
+        assert set(schema["properties"]) == {"entry_no", "site", "year", "finds"}
+        return {"site": "Hill"}
+
+    result = finish(lease, CountingChat(answer), lambda router, counter: run.dispatch(
+        None, source, request, router, counter={"fields": counter, "reasoning": counter}))
+
+    assert result["records"][0]["title"] == "Historical title"
+    assert result["records"][0]["filename"] == "bauer.pdf"
+    assert lease.historical["snapshot"]["values"] == saved["values"]
+    assert all(value["fieldId"] not in {"title", "file"}
+               for snapshot in lease.publications.values() for value in snapshot["values"])
+    assert list(lease.publications.values())[-1]["coverage"]["finalizedAttempt"]["complete"]
+
+
+@pytest.mark.parametrize(("first_title", "reread_title", "expected_processing"), [
+    pytest.param("First title", "First title", "saved", id="confirmed-title"),
+    pytest.param(None, None, "absent", id="confirmed-absence"),
+    pytest.param("First title", None, None, id="preserved-historical-title"),
+])
+def test_article_adoption_completes_a_confirmed_provisional_document_field(
+    first_title, reread_title, expected_processing,
+):
+    schema = SCHEMA.model_copy(update={"nodes": [node for node in SCHEMA.nodes if node.value_source != "source-filename"]})
+    request = run.ExtractRequest(schema=schema, options={"strategy": "article", "article": {
+        "context": "bounded", "context_tokens": 8192, "grounding": "off"}})
+    source = evidence(passages(["First part. " + "word " * 2300, "Second part. " + "word " * 2300]))
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+
+    def extract(router, counter):
+        return run.dispatch(None, router.runtime.filter_evidence(source), request, router,
+                            counter={"fields": counter, "reasoning": counter})
+
+    def model(title):
+        def answer(system, user, schema):
+            return {"title": title} if "title" in schema["properties"] else {"site": "Hill"}
+        return CountingChat(answer)
+
+    first_model = model(first_title)
+    _, _, answered = drive(lease, first_model, extract, chunks=1, until=bool)
+    assert answered == ["document"]
+    lease.intent = "PAUSE"
+    with pytest.raises(Boundary):
+        extract(Router(first_model, first_model, CapturePlanner(lease)), Counter())
+
+    snapshot_id, snapshot = next(reversed(lease.publications.items()))
+    (provisional,) = snapshot["values"]
+    assert provisional["modelValue"] == first_title
+    assert provisional["processing"] == ("unprocessed" if first_title is None else "saved")
+    assert provisional["grounding"] == "provisional"
+    assert not snapshot["coverage"]["completedDocumentFields"]
+    assert not snapshot["coverage"]["completedScopes"]
+
+    # Apply changes pins this cut as the fixed history of the next generation.
+    lease.historical = {"snapshot": {"id": snapshot_id, **deepcopy(snapshot)},
+                        "manifest": {"coverage": {"snapshotId": snapshot_id, "reprocessValueIds": []}}}
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.state["generation"] += 1
+    lease.attempt = str(uuid4())
+    lease.intent = "RUN"
+    lease.plans.clear()
+
+    new_model = model(reread_title)
+    new_model.model = "fake/replacement"
+    lease.state["effective"]["models"]["fields"] = {"model": new_model.model}
+    result = finish(lease, new_model, extract)
+
+    reads = [call["user"] for call in new_model.calls if "title" in call["schema"]["properties"]]
+    assert len(reads) == 2 and all(f"{word} part." in read for word, read in zip(("First", "Second"), reads))
+    assert result["records"][0]["title"] == reread_title
+    confirmed = [(value, saved["coverage"]) for saved in lease.publications.values() for value in saved["values"]
+                 if value["fieldId"] == "title" and value["selectionId"] == lease.state["selection"]["id"]]
+    if expected_processing is None:
+        assert not confirmed
+        assert all(provisional["id"] not in saved["coverage"].get("completedDocumentFields", {})
+                   for saved in lease.publications.values())
+    else:
+        assert confirmed
+        for value, coverage in confirmed:
+            assert value["id"] == provisional["id"]
+            assert value["modelValue"] == reread_title
+            assert value["grounding"] == "ungrounded" and value["processing"] == expected_processing
+            assert value["lineage"] == [f"{snapshot_id}:{provisional['id']}"]
+            assert coverage["completedDocumentFields"] == {value["id"]: True}
+    assert lease.historical["snapshot"]["values"] == lease.publications[snapshot_id]["values"] == [provisional]
+    assert list(lease.publications.values())[-1]["coverage"]["finalizedAttempt"]["complete"] is True

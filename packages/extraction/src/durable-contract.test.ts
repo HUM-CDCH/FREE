@@ -90,7 +90,7 @@ test('a producer link keeps the value boxes the Parsing Service writes and proje
   assert.equal(producerSchema.safeParse({ ...fixture.article, value_boxes_pt: [[1, 1, 1, 2]] }).success, false)
 })
 
-test('a saved value keeps the support check the Parsing Service writes, and stays valid without one', () => {
+test('a saved value accepts a protocol 1 support check and stays valid without one', () => {
   const fixture = JSON.parse(readFileSync(new URL('../../../apps/parsing_service/tests/fixtures/contracts/value-check.json', import.meta.url), 'utf8'))
   const saved = (node: { id: string; name: string }, modelValue: unknown) => ({ id: `${node.id}-value`, recordId: 'record', fieldId: node.id,
     path: ['records', 0, node.name], selectionId: '11111111-1111-4111-8111-111111111111',
@@ -111,6 +111,24 @@ test('a saved value keeps the support check the Parsing Service writes, and stay
     // A judgment names a scalar of its own value, never another record's or field's.
     { ...check, judgments: [{ ...judgment, path: ['records', 1, node.name] }] }, { ...check, judgments: [{ ...judgment, path: ['records', 0, 'other'] }] },
   ]) assert.equal(durableValueSchema.safeParse({ ...saved(node, value), check: invalid }).success, false, JSON.stringify(invalid))
+})
+
+test('versioned assessment judgments address populated original scalars once per technique', () => {
+  const path=['records',0,'items']
+  const value={id:'v',recordId:'r',fieldId:'items',path,selectionId:randomUUID(),schemaRevisionId:randomUUID(),
+    node:{id:'items',name:'items',type:'object',children:[
+      {id:'n',name:'n',type:'integer'},{id:'b',name:'b',type:'boolean'},
+      {id:'empty',name:'empty',type:'string'},{id:'missing',name:'missing',type:'string'}]},
+    modelValue:{n:0,b:false,empty:'',missing:null},evidence:[],
+    grounding:'ungrounded',processing:'saved',lineage:[]}
+  const token={technique:'token',path:[...path,'n'],status:'ok',label:0}
+  const embedding={technique:'embedding',path:[...path,'n'],status:'unavailable',label:null,reason:'small_field'}
+  const parse=(judgments:unknown[])=>durableValueSchema.safeParse({...value,check:{protocol:2,judgments}}).success
+  assert.ok(parse([token,embedding,{...token,path:[...path,'b']}]))
+  for (const bad of [[],[token,token],[{...token,label:null}],[{...embedding,label:1}],
+    [{...token,path}],[{...token,path:[...path,'empty']}],[{...token,path:[...path,'missing']}],[{...token,path:['records',1,'items','n']}]]) {
+    assert.equal(parse(bad),false)
+  }
 })
 
 test('Value Disagreements retain typed alternatives at null places addressed by child id',()=> {

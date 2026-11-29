@@ -14,7 +14,9 @@ export const EXTRACTION_RUNTIME_ROUTINES = [
   'acknowledge(uuid,uuid,integer,boolean,jsonb)',
   'resolve_selection(uuid,uuid,integer,jsonb)', 'read_call(uuid,uuid,integer,uuid)',
   'read_attempt_outcome(uuid,uuid)', 'historical_coverage(uuid,uuid,integer)', 'read_latest_snapshot(uuid,uuid,integer)',
-  'read_deleted_graph(uuid,integer)',
+  'read_deleted_graph(uuid,integer)', 'stage_review_tokens(uuid,uuid,integer,uuid,jsonb)',
+  'claim_review_assessment(uuid)', 'read_review_assessment(uuid,integer,uuid)', 'renew_review_assessment(uuid,integer,uuid)',
+  'finish_review_assessment(uuid,integer,uuid,jsonb)', 'fail_review_assessment(uuid,integer,uuid,boolean)',
 ] as const
 /** Role and schema names are interpolated into SQL, so only plain lowercase identifiers are accepted. */
 export const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/

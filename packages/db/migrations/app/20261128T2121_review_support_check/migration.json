@@ -1,0 +1,9 @@
+{
+  "from": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "to": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "providedInvariants": [
+    "extraction-runtime.review-support-check"
+  ],
+  "createdAt": "2026-11-28T21:21:00.000Z",
+  "migrationHash": "sha256:8a323dbac48611e14c1367c91e87a1a3b593b3d3798dafa74f8cd95f5374413c"
+}

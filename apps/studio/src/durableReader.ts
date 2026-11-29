@@ -30,11 +30,13 @@ export const transientReadError = (error: unknown) => error instanceof TypeError
   error instanceof ApiRequestError && (error.status >= 500 || error.status === 408 || error.status === 429)
 
 const older = (a: DurableState, b: DurableState) => a.controlVersion < b.controlVersion || a.controlVersion === b.controlVersion &&
-  (a.snapshotVersion < b.snapshotVersion || a.snapshotVersion === b.snapshotVersion && a.feedbackVersion < b.feedbackVersion)
+  (a.snapshotVersion < b.snapshotVersion || a.snapshotVersion === b.snapshotVersion &&
+    (a.feedbackVersion < b.feedbackVersion || (a.assessmentVersion ?? 0) < (b.assessmentVersion ?? 0)))
 
 /**
  * The workspace's one reader of an Extraction's durable state; `seed` gives its status until the first read. It reads
- * 1.5 s after each read while the run can change by itself, else every 30 s and on focus, and never while the tab is
+ * 1.5 s after each read while the run can change by itself (also while the server awaits the current snapshot's review
+ * assessment), else every 30 s and on focus, and never while the tab is
  * hidden (one read when it shows again). One read is in flight at a time; a trigger during it asks for exactly one
  * more. Nothing is requested until something subscribes or wants pages.
  */
@@ -56,9 +58,12 @@ export function createDurableReader(seed: ExtractionAttempt) {
     for (const listener of listeners) listener()
   }
   const live = () => ACTIVE.has(reading.state?.status ?? seed.executionStatus) || Boolean(reading.state?.pendingResume)
+  /** Read soon: the run, or the server's awaited assessment of its current snapshot, can change by itself. */
+  const quick = () => live() || Boolean(reading.state?.assessmentAwaited)
   const behind = () => !reading.latestPage || reading.state !== null &&
-    (reading.latestPage.snapshotVersion !== reading.state.snapshotVersion || reading.latestPage.feedbackVersion !== reading.state.feedbackVersion)
-  const onFocus = () => { if (!live()) trigger() }
+    (reading.latestPage.snapshotVersion !== reading.state.snapshotVersion || reading.latestPage.feedbackVersion !== reading.state.feedbackVersion
+      || (reading.latestPage.assessmentVersion ?? 0) !== (reading.state.assessmentVersion ?? 0))
+  const onFocus = () => { if (!quick()) trigger() }
   const onVisibility = () => {
     if (!document.hidden) return trigger()
     // Hidden mid-read: that read stops too (its values read, its retries); it is no failure, and its callers wait for
@@ -102,7 +107,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
       if (disposed) return
       failures = 0
       accept(next)
-      delay = live() ? LIVE_MS : SETTLED_MS
+      delay = quick() ? LIVE_MS : SETTLED_MS
     } catch (error) {
       if (disposed) return
       // A refresh() hidden mid-read stays forced, so it also restarts a stopped reader; if the tab showed again
@@ -115,7 +120,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
           error: error instanceof ApiRequestError && (error.status === 403 || error.status === 404) ? EXTRACTION_UNAVAILABLE
             : transient && live() ? MONITOR_DISCONNECTED : transient || !(error instanceof Error) ? 'Unable to update saved results.' : error.message,
         })
-        if (transient) delay = Math.min(SETTLED_MS, (live() ? LIVE_MS : SETTLED_MS) * 2 ** failures++)
+        if (transient) delay = Math.min(SETTLED_MS, (quick() ? LIVE_MS : SETTLED_MS) * 2 ** failures++)
       }
     } finally {
       inFlight = null; suspended = false
