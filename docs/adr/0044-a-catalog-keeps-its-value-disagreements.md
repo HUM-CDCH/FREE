@@ -21,8 +21,9 @@ value to decide, and export cannot list them. It is also one reason publication 
   fields under either strategy.
 - **What arbitration leaves unsettled stays.** Catalog's arbitration still settles a place when it chooses a
   reading. When it answers NONE, fails or does not fit its budget, the place stays a Value Disagreement instead of
-  proposals and a diagnostic. NONE does not settle a Catalog place as empty, as it does for an Article (0019): the
-  researcher can then tell two plausible readings from two wrong ones and reject both.
+  proposals and a diagnostic. Unlike an Article (0019), where NONE settles the place as empty, a Catalog's NONE
+  leaves it a Value Disagreement, so the researcher can tell two plausible readings from two wrong ones and reject
+  both.
 - **Review and export are unchanged.** Deciding, finalizing and exporting a Catalog Value Disagreement follow the
   same rules as an Article's (0018 and the review decisions after it).
 
