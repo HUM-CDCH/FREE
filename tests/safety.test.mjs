@@ -246,6 +246,14 @@ test('production: the NVFP4 overlay replaces the instruction model and runs fewe
   assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
 })
 
+test('production review signals: Studio and the worker read one setting, off by default', () => {
+  for (const [value, expected] of [['', '0'], ['1', '1']]) {
+    const config = renderProductionCompose({ ...completeProductionEnvironment('/tmp/free-test-client.pem'), KEI_REVIEW_SIGNALS: value })
+    assert.equal(config.services.studio.environment.KEI_REVIEW_SIGNALS, expected)
+    assert.equal(config.services.parsing_worker.environment.KEI_REVIEW_SIGNALS, expected)
+  }
+})
+
 test('production tracing: enabled by default with content capture off', () => {
   const config = renderProductionCompose({
     ...completeProductionEnvironment('/tmp/free-test-client.pem'),

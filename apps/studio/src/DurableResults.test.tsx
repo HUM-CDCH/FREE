@@ -174,30 +174,39 @@ it.each(['ARTICLE','CATALOG'] as const)('shows new review signals in %s without 
   const attempt={extractionId:'extraction',strategy} as ExtractionAttempt
   const read=(assessmentVersion:number)=>({
     state:{extractionId:'extraction',projectId:'project',strategy,status:'COMPLETED',controlVersion:1,snapshotVersion:1,feedbackVersion:0,assessmentVersion,
-      selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:[node]},resolved:{startPage:null}},pendingSelection:null,
+      assessmentAwaited:!assessmentVersion,selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:[node]},resolved:{startPage:null}},pendingSelection:null,
       counts:{saved:1,inFlight:0},records:[{ordinal:0,page:1}],recordsFinal:true,reading:[]},
     page:{snapshotVersion:1,feedbackVersion:0,assessmentVersion,reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},
       values:[{...value,check:assessmentVersion?{protocol:2,judgments:[
         {technique:'token',path,status:'ok',label:0},{technique:'embedding',path,status:'ok',label:0}]}:undefined}],total:1,next:null,coverage:{}}}) as never
   vi.mocked(readDurable).mockResolvedValue(read(0))
-  const reader=createDurableReader(attempt)
-  render(<Results attempt={attempt} reader={reader} document={null} currentSchema={null} onEvidence={()=>{}}/>)
-  fireEvent.click(await screen.findByRole('button',{name:/^To check title/}))
-  fireEvent.click(screen.getByRole('button',{name:'Edit'}))
-  const draft=screen.getByRole('textbox',{name:'Reviewed value'})
-  fireEvent.change(draft,{target:{value:'Researcher draft'}})
-  draft.focus()
-  expect(screen.queryByRole('region',{name:'Check first'})).toBeNull()
-  vi.mocked(readDurable).mockResolvedValue(read(1))
-  await act(async()=>{await reader.refresh()})
-  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Researcher draft')
-  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveFocus()
-  expect(screen.getByRole('region',{name:'Check first'})).toBeVisible()
-  fireEvent.click(screen.getByRole('button',{name:'Cancel'}))
-  fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
-  expect(screen.getByText('Uncertain model reading.')).toBeVisible()
-  expect(screen.getByText('Unusual value for this field.')).toBeVisible()
-  expect(screen.getByRole('button',{name:/Approve and next/i})).toBeEnabled()
+  vi.useFakeTimers()
+  try {
+    await act(async()=>{render(<Results attempt={attempt} document={null} currentSchema={null} onEvidence={()=>{}}/>)})
+    fireEvent.click(screen.getByRole('button',{name:/^To check title/}))
+    fireEvent.click(screen.getByRole('button',{name:'Edit'}))
+    const draft=screen.getByRole('textbox',{name:'Reviewed value'})
+    fireEvent.change(draft,{target:{value:'Researcher draft'}})
+    draft.focus()
+    expect(screen.queryByRole('region',{name:'Check first'})).toBeNull()
+    // The completed run awaits its assessment: the next short read shows it once it commits.
+    vi.mocked(readDurable).mockResolvedValue(read(1))
+    await act(async()=>{await vi.advanceTimersByTimeAsync(1500)})
+    expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Researcher draft')
+    expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveFocus()
+    expect(screen.getByRole('region',{name:'Check first'})).toBeVisible()
+    // Nothing is awaited any more: the reader settles to 30 s.
+    const reads=vi.mocked(readDurable).mock.calls.length
+    await act(async()=>{await vi.advanceTimersByTimeAsync(29_000)})
+    expect(readDurable).toHaveBeenCalledTimes(reads)
+    await act(async()=>{await vi.advanceTimersByTimeAsync(1_000)})
+    expect(readDurable).toHaveBeenCalledTimes(reads+1)
+    fireEvent.click(screen.getByRole('button',{name:'Cancel'}))
+    fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
+    expect(screen.getByText('Uncertain model reading.')).toBeVisible()
+    expect(screen.getByText('Unusual value for this field.')).toBeVisible()
+    expect(screen.getByRole('button',{name:/Approve and next/i})).toBeEnabled()
+  } finally {vi.useRealTimers()}
 })
 
 it('shows the records discovery has found on the source as previews while it still looks for the records',async()=>{

@@ -209,11 +209,17 @@ export async function initializeDurableExtraction(client: PoolClient, id: string
   await createAttempt(client, await readHead(client,id))
 }
 
-async function latestAssessment(client: PoolClient, extractionId: string, snapshotVersion: number): Promise<number> {
-  const {rows} = await client.query<{version:number}>(`SELECT a.version FROM extraction_runtime."reviewAssessment" a
-    JOIN extraction_runtime.snapshot s ON s.id=a."snapshotId" WHERE s."extractionId"=$1 AND s.version=$2
-    ORDER BY a.version DESC LIMIT 1`,[extractionId,snapshotVersion])
-  return rows[0]?.version ?? 0
+/** The snapshot's latest published assessment, and whether the enabled consumer still owes one (its job pending or
+ *  running). One statement: a worker commit between two reads could show the job done without its assessment. The
+ *  job is enqueued whatever the setting; enabling the worker's consumer (the same `KEI_REVIEW_SIGNALS`) processes it. */
+async function currentAssessment(client: PoolClient, extractionId: string, snapshotVersion: number) {
+  const {rows} = await client.query<{version:number; pending:boolean}>(`SELECT
+    coalesce((SELECT max(a.version) FROM extraction_runtime."reviewAssessment" a WHERE a."snapshotId"=s.id),0)::int AS version,
+    coalesce(j.state IN ('pending','running'),false) AS pending
+    FROM extraction_runtime.snapshot s LEFT JOIN extraction_runtime."reviewJob" j ON j."snapshotId"=s.id
+    WHERE s."extractionId"=$1 AND s.version=$2`,[extractionId,snapshotVersion])
+  // Read per call at runtime: the server bundle keeps `process.env` as is.
+  return {assessmentVersion:rows[0]?.version ?? 0,assessmentAwaited:process.env.KEI_REVIEW_SIGNALS==='1' && Boolean(rows[0]?.pending)}
 }
 
 /** A page reads one immutable assessment. Keep model scores and capture identities inside the worker boundary. */
@@ -275,7 +281,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const feedbackVersion = (await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1', [head.projectId])).rows[0]?.version as number ?? 0
       return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status:durableStatus(head), controlVersion:head.controlVersion,
         pendingResume:head.pendingResume, selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
-        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,assessmentVersion:await latestAssessment(client,id,head.snapshotVersion),feedbackVersion,counts,failure,records,recordsFinal:plan!==undefined,reading,
+        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,counts,failure,records,recordsFinal:plan!==undefined,reading,
         attempt:attempt?{id:attempt.id,workflowId:attempt.workflowId}:null }
     }) },
     command(id: string, raw: unknown) {
@@ -370,7 +376,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         if (!Number.isInteger(snapshotVersion) || snapshotVersion < 0 || snapshotVersion > head.snapshotVersion ||
           !Number.isInteger(feedbackVersion) || feedbackVersion < 0 || feedbackVersion > latestFeedback)
           throw new DurableInvalid('Choose a committed result and review snapshot.')
-        const latest = await latestAssessment(client,id,snapshotVersion)
+        const latest = (await currentAssessment(client,id,snapshotVersion)).assessmentVersion
         const assessmentVersion = input.assessmentVersion ?? latest
         if (!Number.isInteger(assessmentVersion) || assessmentVersion<0 || assessmentVersion>latest)
           throw new DurableInvalid('Choose a published assessment of this result snapshot.')

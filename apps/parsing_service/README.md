@@ -125,8 +125,14 @@ scanned OCR and Extraction; native parsing uses Docling locally.
 
 ## Article and Catalog review signals
 
-Set `KEI_REVIEW_SIGNALS=1` on the worker to assess newly completed Article
-and Catalog snapshots. Both strategies use the same token and embedding
+Set `KEI_REVIEW_SIGNALS=1` in the root `.env` to assess newly completed Article
+and Catalog snapshots. Compose gives the same value to the worker, whose
+consumer it enables, and to Studio. Studio reads the Extraction every 1.5 s
+while the consumer is enabled and the current snapshot's assessment is pending
+or running, so a committed assessment shows on the next read. Completed
+snapshots are queued for assessment even while the setting is off. Enabling it
+later processes that backlog, oldest due first, for each Extraction's current
+snapshot only. Both strategies use the same token and embedding
 thresholds. Repeated fields inside an Article list form a comparison group
 just as fields repeated across Catalog records do. Studio adds each reason
 to *Check first* at the path of the saved scalar after the assessment commits.

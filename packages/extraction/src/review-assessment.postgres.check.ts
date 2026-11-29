@@ -52,8 +52,15 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
     selectionId:head.selectionId,schemaRevisionId,node,modelValue:i?[0,2]:'Marie',processing:'saved',grounding:'ungrounded',evidence:[],lineage:[]}))
   const finalId=randomUUID(), finalizedAttempt={attemptId:head.attemptId,generation:1,selectionId:head.selectionId,complete:true}
   const repository=createDurableRepository(pins.accountId,pool)
+  // Studio's state read awaits an assessment only while the consumer is enabled and the current snapshot's job is open.
+  const enabled=process.env.KEI_REVIEW_SIGNALS
+  t.after(()=>{if(enabled===undefined)delete process.env.KEI_REVIEW_SIGNALS; else process.env.KEI_REVIEW_SIGNALS=enabled})
+  process.env.KEI_REVIEW_SIGNALS='1'
+  const awaited=async()=>(await repository.read(id)).assessmentAwaited
+  assert.equal(await awaited(),false)
   const intermediate=randomUUID()
   await publish(intermediate,values,{})
+  assert.equal(await awaited(),false)
   assert.equal(await call('claim_review_assessment',[randomUUID()]),null)
   await assert.rejects(call('stage_review_tokens',[...auth,intermediate,'[]']),/stage must precede publication/)
   // A pre-upgrade worker may already have published a complete or partial final without a token stage.
@@ -82,6 +89,11 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   await tokenStage()
   await publish(finalId,[],{finalizedAttempt})
   await publish(finalId,[],{finalizedAttempt})
+  assert.equal(await awaited(),true)
+  // A disabled consumer still enqueues: nothing is awaited, and enabling it processes the backlog (claimed below).
+  process.env.KEI_REVIEW_SIGNALS='0'
+  assert.equal(await awaited(),false)
+  process.env.KEI_REVIEW_SIGNALS='1'
   assert.equal(await tokenStage(),true)
   await assert.rejects(tokenStage([]),/stage must precede publication/)
   const pending=await repository.page(id,{limit:1})
@@ -89,7 +101,9 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   assert.equal(pending.next?.assessmentVersion,0)
   const lease=randomUUID(), claimed={extractionId:id,snapshotVersion:2}
   const take=(lease:string)=>call('claim_review_assessment',[lease])
+  assert.equal(await awaited(),true)
   assert.deepEqual(await take(lease),claimed)
+  assert.equal(await awaited(),true)
   assert.deepEqual(await take(lease),claimed)
   assert.equal(await take(randomUUID()),null)
   const read=(lease:string)=>call('read_review_assessment',[id,2,lease])
@@ -100,6 +114,7 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   assert.equal(await call('renew_review_assessment',[id,2,lease]),true)
   const done=(lease:string,rows:unknown)=>call('finish_review_assessment',[id,2,lease,JSON.stringify(rows)])
   assert.equal(await call('fail_review_assessment',[id,2,lease,true]),true)
+  assert.equal(await awaited(),true)
   assert.equal(await take(randomUUID()),null)
   await db.query('UPDATE extraction_runtime."reviewJob" SET available=now()')
   const replacement=randomUUID()
@@ -128,7 +143,11 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   assert.equal(await done(replacement,allJudgments),true)
   assert.equal(await done(replacement,judgments),!catalog)
   assert.equal(await done(replacement,[]),false)
-  assert.equal((await repository.read(id)).assessmentVersion,1)
+  const settled=await repository.read(id)
+  assert.deepEqual([settled.assessmentVersion,settled.assessmentAwaited],[1,false])
+  // A permanently failed job awaits nothing either (the dispatcher retires it after its eighth attempt).
+  await db.query('UPDATE extraction_runtime."reviewJob" SET state=\'failed\' WHERE "snapshotId"=$1',[finalId])
+  assert.equal(await awaited(),false)
   const old=await repository.page(id,pending.next!)
   assert.equal(old.assessmentVersion,0)
   assert.equal(old.values[0]?.check,undefined)
