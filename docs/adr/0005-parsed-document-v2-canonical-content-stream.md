@@ -7,7 +7,9 @@
 > is the sole public typed interface for canonical PDF ingestion. Since the
 > parser replacement in [0009](0009-own-parsing-and-extraction-service-in-free.md),
 > [`apps/studio/api/_kei_exp.ts`](../../apps/studio/api/_kei_exp.ts) produces it
-> from the Parsing Service's result.
+> from the Parsing Service's result. Proposed in
+> [0046](0046-the-parsing-service-writes-the-document-studio-shows.md): the
+> Parsing Service writes it instead, and Studio only decodes it.
 
 The typed, page-scoped semantic content stream is authoritative for ordered
 content, physical pages, table placement, canonical Markdown, and text

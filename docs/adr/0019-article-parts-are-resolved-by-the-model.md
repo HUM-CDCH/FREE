@@ -1,7 +1,8 @@
 # 0019: An Article's separately read parts are resolved by the model
 
 Date: 2026-10-11. Status: proposed; amends
-[0018](0018-value-disagreements-stay-saved.md) (FREE picks no winner).
+[0018](0018-value-disagreements-stay-saved.md) (FREE picks no winner); amended by
+[0044](0044-a-catalog-keeps-its-value-disagreements.md) (Catalog's arbitration is the same resolution step).
 
 ## Context
 

@@ -4,8 +4,9 @@ Date: 2026-09-29. Status: accepted; amends 0011 (the Extraction Model Choice is
 submitted with each start, not applied from the account per request); amended
 by [0017](0017-durable-extraction-control-and-call-checkpoints.md) (the pin
 applies to each durable input selection), on 2026-10-12 (single Run shows
-no method and submits the saved one) and on 2026-11-02 (Studio's Article
-default).
+no method and submits the saved one), on 2026-11-02 (Studio's Article
+default) and by [0045](0045-an-article-runs-one-method.md) (no Article
+settings).
 
 ## Context
 

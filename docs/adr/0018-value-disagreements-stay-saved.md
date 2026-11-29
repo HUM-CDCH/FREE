@@ -1,9 +1,14 @@
 # 0018: Disagreeing readings stay saved as a Value Disagreement
 
-Date: 2026-10-10; narrowed 2026-10-11. Status: proposed; amends
+Date: 2026-10-10; narrowed 2026-10-11. Status: accepted 2026-11-29; amends
 [0017](0017-durable-extraction-control-and-call-checkpoints.md) (Article
 aggregation's explicit scalar proposals, review binding); amended by
-[0019](0019-article-parts-are-resolved-by-the-model.md).
+[0019](0019-article-parts-are-resolved-by-the-model.md) and by
+[0044](0044-a-catalog-keeps-its-value-disagreements.md) (every Record Scope).
+
+> Amended by [0044](0044-a-catalog-keeps-its-value-disagreements.md), not yet
+> implemented: the rules below will hold for Catalog records and for
+> document-level fields too, not only for an Article.
 
 > Amended by [0019](0019-article-parts-are-resolved-by-the-model.md): an Article
 > read in parts has its readings resolved by the model first. A place it settles
