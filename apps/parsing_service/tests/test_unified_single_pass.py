@@ -1,9 +1,7 @@
-"""The single pass: the entry call is the only reading of a value located in its record. Code grounds it; nothing
-reads it again.
+"""The entry call reads values for a Catalog record. Code links a located value as Evidence (`lexical`).
 
-A located value is accepted as code's link (`lexical`), never called verified; a value whose quote is missing or found
-nowhere stays in the record without Evidence; a located quote that does not print its value still rejects it. The
-durable tests drive the real planner and `retained.publish_final` with the in-memory lease.
+A typed reading with an unmatched value or quote stays as an ungrounded proposal. The durable tests drive the
+real planner and `retained.publish_final` with the in-memory lease.
 """
 import json
 import re
@@ -115,25 +113,28 @@ def test_a_whole_passage_quoted_by_part_of_it_is_located_whole():
     assert (link["raw"], link["support"], link["linked_by"]) == (catalog.PARAGRAPH, "literal", "lexical")
 
 
-def test_text_copied_nearly_verbatim_is_still_the_source_text_linked_by_code():
+def test_a_repaired_quote_does_not_rewrite_the_model_value():
     near = catalog.PARAGRAPH.replace("pale ", "")
     source = evidence(f"1. Adorf. {catalog.PARAGRAPH}")
     result, _ = extract(source, Model(source, entry=noted(candidate(near, near))), schema=NOTES)
-    assert result["records"][0]["notes"] == catalog.PARAGRAPH
-    (link,) = result["evidence"]
-    assert link["raw"] == catalog.PARAGRAPH and link["linked_by"] == "lexical"
+    assert result["records"][0]["notes"] == near
+    assert not result["evidence"]
+    (proposal,) = result["proposed"]
+    assert (proposal["value"], proposal["quote"], proposal["reason"]) == (
+        near, catalog.PARAGRAPH, "value_not_in_quote")
     assert [issue["code"] for issue in result["issues"]] == ["quote_repaired"]
 
 
-def test_a_located_quote_that_does_not_print_its_value_still_rejects_it():
-    """A value of another row, quoted with this row's text: the record never takes it, with or without Evidence."""
+def test_a_value_from_another_record_stays_ungrounded():
     source = evidence("1. Adorf. Material: Holz.\n2. Bdorf. Material: Stein.")
     result, _ = extract(source, Model(source, entry=lambda record, user, schema: {
         **fields(record, user, schema), "material": candidate("Stein", "Material: Holz") if "Adorf" in record
         else fields(record, user, schema)["material"]}))
-    assert [record["material"] for record in result["records"]] == [None, "Stein"]
-    assert [(row["path"], row["reason"]) for row in result["rejected"]] == [
+    assert [record["material"] for record in result["records"]] == ["Stein", "Stein"]
+    assert [(row["path"], row["reason"]) for row in result["proposed"]] == [
         (["records", 0, "material"], "value_not_in_quote")]
+    assert [link["path"] for link in result["evidence"] if link["path"][2] == "material"] == [
+        ["records", 1, "material"]]
 
 
 def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values():

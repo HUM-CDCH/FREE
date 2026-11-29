@@ -17,9 +17,9 @@ printed form lies inside the quote; a yes/no, an allowed label or a derived fiel
 quoted passage of the entry, never by a fabricated literal span. Heading context grounds only printed non-Boolean
 values; explicitly derived fields may retain supporting heading passages as proposals. A value code locates in its
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
-heading) is accepted only when a separate, independent reading of its field agrees (`verification`). A value whose
-quote is missing or found nowhere, or of a field whose evidence policy asks for none, stays in the record, a
-proposal without Evidence.
+heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
+Typed readings with unmatched values or quotes remain proposals for review without Evidence. A field's evidence
+policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -100,13 +100,10 @@ ENTRY_VERSION = 8
 # prints it as exactly one occurrence.
 DOCUMENT_VERSION = 3
 ITEM = "_item_text"  # a list item's occurrence in the record: its identity, apart from its values' evidence
-# Repair of nearly verbatim text: only a text field's value (not a date, number, yes/no, allowed label or derived field)
-# of at least `NEAR` normalised characters, within max(3, length // 50) edits of exactly one place, and only an entry's
-# (never a document field's). Measured on one excavation
-# report (13 October 2026, NuExtract3-FP8): copies of 75, 478 and 655 characters were off by 3, 8 and 3 edits.
-# A single pass keeps it without verification: the repair can only replace a long copy by the source's own text at its
-# one place, flagged `quote_repaired`; whether that passage is the field's is the same open question as for any literal
-# value, and a value left unrepaired would stay in the record anyway, without Evidence.
+# Approximate repair for entry quotes of at least `NEAR` normalised characters searches within max(3, length // 50)
+# edits for a unique source match. Copies of 75, 478 and 655 characters in an excavation report (13 October 2026,
+# NuExtract3-FP8) were off by 3, 8 and 3 edits. A successful repair restores the printed text and records
+# `quote_repaired`.
 NEAR = 40
 # The versioned service defaults: engineering choices. Reserves are sized for replies that list many boundaries or
 # candidates; Auto input is the served context minus the stage's reserve; heading context on; a failed
@@ -487,7 +484,7 @@ class _Found:
     reason: str | None = None
     item: tuple | None = None         # (list path, window, local position) of the outermost list item it is in
     anchor: tuple | None = None       # that item's occurrence in the entry, when it was located exactly once
-    repaired: bool = False            # its quote or value is the source's text a model copied nearly verbatim
+    repaired: bool = False            # its quote was restored from the source
     verified: bool = False
     token_sources: list[dict] = field(default_factory=list, compare=False, repr=False)
 
@@ -737,14 +734,12 @@ class _Checker:
                     start, end = raw_range(self.view, spans)
                     if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in quoted)):
                         literal.append(spans)
-        if not literal and free and len(quoted) == 1 and (near := self._near(typed, raw_range(self.view, quoted[0]))):
-            literal, found.value, found.repaired = [near], self._text(near), True
         if literal:
             found.support, found.spans, found.alternatives = "literal", literal[0], literal[1:]
         elif passage:
             found.support, found.spans, found.alternatives = "supporting", quoted[0], quoted[1:]
         else:
-            found.reason, found.spans = "value_not_in_quote", quoted[0]
+            found.kind, found.reason, found.spans = "proposed", "value_not_in_quote", quoted[0]
             return found
         found.kind, found.reason = "candidate", None
         return found
@@ -838,7 +833,7 @@ DOCUMENT = ("You extract fields that describe a whole source document, not one r
             "in a list also give \"_item_text\": the exact text where that item appears, or null. Never invent a "
             "value. Return only the JSON object.")
 
-REPAIRED = "a nearly verbatim copy was replaced by the source text it was copied from"
+REPAIRED = "a nearly verbatim quote was restored from the source"
 
 UNCITED = ("no_quote", "quote_not_in_source")
 
@@ -1305,7 +1300,7 @@ class _Run:
             shown = [*window.before, *window.primary, *window.after]
             found = _Checker(_view(shown, self.texts), (0, 0), index, nodes, self.tables, repair=False).reply(answer)
             out.found += found
-            per_window.append(conform(_placed(found, lambda each: each.kind == "candidate"), nodes))
+            per_window.append(conform(_placed(found, lambda each: each.kind in ("candidate", "proposed")), nodes))
             shown_units.append(shown)
 
         def shared(first: int, second: int, item) -> bool:

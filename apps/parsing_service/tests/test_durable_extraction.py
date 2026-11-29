@@ -226,6 +226,24 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
         assert result["evidence"] == [] and result["ungrounded"] == []
 
 
+def test_catalog_publishes_an_unmatched_reading_for_review():
+    tree = {"recordDescription": "One entry", "schemaNodes": [
+        {"id": "references", "name": "references", "type": "string"}]}
+    quote = "Photographs (roll 1): 2-4, roll 2: 5-6"
+    value = "roll 1: 2-4, roll 2: 5-6"
+    source = unified_evidence(f"1. Hill. {quote}")
+    request = unified_request(tree)
+    chat = CountingChat(Model(source, entry=lambda *_: {"references": {"value": value, "quote": quote}}))
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+
+    finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
+
+    (saved,) = [field for publication in lease.publications.values()
+                if publication["coverage"].get("processingComplete") is True for field in publication["values"]]
+    assert (saved["modelValue"], saved["processing"], saved["grounding"], saved["evidence"]) == (
+        value, "saved", "ungrounded", [])
+
+
 def linked_while_running(lease):
     """Each value's Evidence as published before, and with, the final publication."""
     linked=lambda complete: {value["id"]:value["evidence"] for publication in lease.publications.values()
