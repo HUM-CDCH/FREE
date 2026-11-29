@@ -48,7 +48,6 @@ from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from enum import Enum, auto
 from itertools import accumulate, groupby, pairwise
 
 from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
@@ -805,27 +804,6 @@ def _window_json(seen: _Seen) -> dict:
             "context_omitted": [{"kind": kind, **ranges_json([unit])[0]} for kind, unit in seen.window.omitted]}
 
 
-class _WindowEnd(Enum):
-    START = auto()
-    CLOSED = auto()
-    CONTINUES = auto()
-    UNRESOLVED = auto()
-
-    @staticmethod
-    def observed(window: _Seen) -> _WindowEnd:
-        if window.ok:
-            if window.ends is False:
-                return _WindowEnd.CLOSED
-            if window.ends is True:
-                return _WindowEnd.CONTINUES
-        return _WindowEnd.UNRESOLVED
-
-
-@dataclass(frozen=True)
-class _OpenRecord:
-    index: int
-
-
 def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, prefix: bool = False) -> dict:
     """Regions from the windows' places and their explicit continuation observations; then entries and the ledger.
 
@@ -838,18 +816,16 @@ def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, p
     cuts: list[int] = []
     regions: list[list] = []  # [kind, entry index or None, (unit index, offset)]
     entries: list[dict] = []
-    record: _OpenRecord | None = None
-    previous_end = _WindowEnd.START
+    open_entry: int | None = None
+    previous: _Seen | None = None
     first = 0
 
     def close(end: str) -> None:
-        nonlocal record
-        if record is not None:
-            entries[record.index]["end"] = end
-            record = None
+        if open_entry is not None:
+            entries[open_entry]["end"] = end
 
     def settled() -> int:  # without the last entry while it is open or a later record start could continue it
-        return len(entries) - (record is not None or bool(entries) and _names(entries[-1]["label"]))
+        return len(entries) - (open_entry is not None or bool(entries) and _names(entries[-1]["label"]))
 
     for each in seen:
         start = (first, units[first].start)
@@ -859,51 +835,51 @@ def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, p
         if not each.ok:
             close("unresolved")
             regions.append(["unresolved", None, start])
-            previous_end = _WindowEnd.UNRESOLVED
+            open_entry, previous = None, each
             cuts.append(settled())
             continue
-        closed_cleanly = previous_end is _WindowEnd.CLOSED
-        continuing = record if previous_end is _WindowEnd.CONTINUES and each.begins is True else None
-        if (continuing is not None and places and places[0][0] == start
+        closed_cleanly = previous is not None and previous.ok and previous.ends is False
+        joins = (previous is not None and previous.ok and previous.ends is True and each.begins is True
+                 and open_entry is not None)
+        if (joins and places and places[0][0] == start
                 and (places[0][1] == "other" or places[0][1:] == ("record", None)
-                     or (places[0][1] == "record" and _same_label(places[0][2], entries[continuing.index]["label"])))):
+                     or (places[0][1] == "record" and _same_label(places[0][2], entries[open_entry]["label"])))):
             places = places[1:]  # both flags say the record continues: an unlabelled place, or the open record's own
             # label reprinted (a continued heading), at the start does not end it
         if not places or places[0][0] != start:  # the head: text before the window's first place
-            if continuing is None:
+            if not joins:
                 close("validated" if closed_cleanly else "unresolved")
-                head = "other" if each.begins is False and (previous_end is _WindowEnd.START or closed_cleanly) else "unresolved"
+                head = "other" if each.begins is False and (previous is None or closed_cleanly) else "unresolved"
                 regions.append([head, None, start])
+                open_entry = None
         else:
             # both flags say the record continues, but a record with another printed label begins the window: the two
             # labels mark the boundary, so the open record ends where the new one begins
-            switches = (continuing is not None and places[0][1] == "record" and places[0][2] is not None
-                        and entries[continuing.index]["label"] is not None)
+            switches = (joins and places[0][1] == "record" and places[0][2] is not None
+                        and entries[open_entry]["label"] is not None)
             close("validated" if (closed_cleanly and each.begins is False) or switches else "unresolved")
+            open_entry = None
         for position, kind, label in places:
             again = kind == "record" and bool(entries) and _names(label) and _same_label(label, entries[-1]["label"])
-            if again and record is not None:
+            if again and open_entry is not None:
                 continue  # the open record's own label again, directly after its text: the record goes on
             close("unresolved" if kind == "unresolved" else "validated")
+            open_entry = None
             if again:  # after record-free or unresolved text, which keeps its own disposition: the record goes on
-                record = _OpenRecord(len(entries) - 1)
+                open_entry = len(entries) - 1
             elif kind == "record":
                 entries.append({"id": f"{units[position[0]].segment}@{position[1]}", "label": label, "ranges": [],
                                 "context": [], "end": "validated"})
-                record = _OpenRecord(len(entries) - 1)
-            regions.append([kind, record.index if record else None, position])
-        previous_end = _WindowEnd.observed(each)
+                open_entry = len(entries) - 1
+            regions.append([kind, open_entry, position])
+        previous = each
         cuts.append(settled())
     if prefix:
         body = _ledger(regions, units, entries, evidence, texts )
         return {**body, "entries": entries[:settled()], "cuts": cuts}
-    match previous_end:
-        case _WindowEnd.CLOSED:
-            close("validated")
-        case _WindowEnd.CONTINUES:
-            close("unresolved" if _unread_after(units[-1], evidence) else "source_end")
-        case _WindowEnd.UNRESOLVED:
-            close("unresolved")
+    if previous is not None and previous.ok:
+        close({False: "validated", True: "unresolved" if _unread_after(units[-1], evidence) else "source_end",
+               None: "unresolved"}[previous.ends])
     return {**_ledger(regions, units, entries, evidence, texts ), "cuts": cuts}
 
 

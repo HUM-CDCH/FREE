@@ -5,7 +5,7 @@ provider request preserves outputs across the coordination/DBOS ack gap.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from time import monotonic
 
 from dbos import DBOS, SetWorkflowID, WorkflowSerializationFormat
@@ -319,69 +319,6 @@ def settled(workflow_ids: list[str]) -> dict:
             if status.status not in ("PENDING", "ENQUEUED", "DELAYED")}
 
 
-@dataclass(frozen=True)
-class _Plan:
-    pass
-
-
-@dataclass(frozen=True)
-class _WaitForCall:
-    pass
-
-
-@dataclass(frozen=True)
-class _Acknowledge:
-    complete: bool
-    failure: dict | None
-
-
-@dataclass(frozen=True)
-class _CompileSaved:
-    outcome: _Acknowledge
-
-
-@dataclass(frozen=True)
-class _Publish:
-    result: dict
-    scopes: dict
-
-
-@dataclass(frozen=True)
-class _Drain:
-    next_phase: _CompileSaved | _Publish | _Acknowledge
-
-
-_Phase = _Plan | _WaitForCall | _Drain | _CompileSaved | _Publish | _Acknowledge
-
-
-@dataclass(frozen=True)
-class _PendingCalls:
-    captures: list[str]
-    roles: dict[str, str]
-    priorities: dict[str, int]
-
-
-@dataclass(frozen=True)
-class _PauseBoundary:
-    pass
-
-
-@dataclass(frozen=True)
-class _HistoricalOnly:
-    pass
-
-
-def _read_plan(checkpoint: dict) -> _PendingCalls | _PauseBoundary | _HistoricalOnly | _Publish:
-    """Translate the V1 step output at the replay boundary. Its serialized keys stay stable."""
-    if checkpoint.get("boundary"):
-        return _PauseBoundary()
-    if checkpoint.get("historicalOnly"):
-        return _HistoricalOnly()
-    if "result" in checkpoint:
-        return _Publish(checkpoint["result"], checkpoint["scopes"])
-    return _PendingCalls(checkpoint["pending"], checkpoint["roles"], checkpoint["priorities"])
-
-
 @DBOS.workflow(name="extractDurableV1", max_recovery_attempts=config.MAX_RECOVERY_ATTEMPTS,
                serialization_type=WorkflowSerializationFormat.PORTABLE)
 def extract_workflow(request: dict) -> dict:
@@ -389,7 +326,8 @@ def extract_workflow(request: dict) -> dict:
         return {"ok": False, "reason": "invalid durable attempt"}
     extraction, attempt = request["extraction_id"], request["attempt_id"]
     # Each call runs as soon as it is planned, up to CATALOG_CHUNKS per role at once, and the attempt is planned again
-    # as soon as one ends: a slow call holds up no other. Drain keeps every output already admitted.
+    # as soon as one ends: a slow call holds up no other. Nothing is acknowledged while a call it started still runs,
+    # so a Pause or a failure keeps every output already admitted.
     running: dict = {}  # capture -> (role, handle), in start order
     ended: set[str] = set()
 
@@ -405,62 +343,48 @@ def extract_workflow(request: dict) -> dict:
                 del running[capture]
         return ok
 
-    def admit(work: _PendingCalls) -> _WaitForCall | _Drain:
-        for capture in work.captures:
-            role = work.roles[capture]
+    def stop(complete: bool, failure: dict | None, compile_saved: bool = True) -> dict:
+        while running:
+            wait()
+        if compile_saved:  # the drained calls' outputs, compiled while admission is halted
+            try:
+                plan_next(extraction, attempt)
+            except Exception:
+                pass
+        return {"status": acknowledge(extraction, attempt, complete, failure)}
+    while True:
+        try:
+            work = plan_next(extraction, attempt)
+        except Exception as error:
+            return stop(False, {"code": type(error).__name__}, compile_saved=False)
+        if work.get("boundary"):
+            return stop(False, None, compile_saved=bool(running))
+        if work.get("historicalOnly"):
+            publish_result(extraction, attempt, {"records": [], "completeness": {"processing": True}}, {})
+            return {"status": acknowledge(extraction,attempt,True,None)}
+        if "result" in work:
+            while running:
+                wait()
+            publish_result(extraction, attempt, work["result"], work["scopes"])
+            from kei_exp.kie.extract.retained import processing_complete
+            processing = processing_complete(work["result"])
+            return {"status": acknowledge(extraction, attempt,processing,None if processing else {"code":"incomplete_processing"})}
+        for capture in work["pending"]:
+            role = work["roles"][capture]
             if capture in running:
                 continue
             if capture in ended:  # its call ended without saving an output: planning it again would never end
-                return _Drain(_CompileSaved(_Acknowledge(False, {"code": "capture_replanned"})))
+                return stop(False, {"code": "capture_replanned"})
             if sum(each == role for each, _ in running.values()) < max(1, config.CATALOG_CHUNKS):
                 # Previously saved plans omitted the priority for native fields calls.
-                priority = work.priorities.get(capture, 0)
+                priority = work["priorities"].get(capture, 0)
                 with SetWorkflowID(f"kei-call:{attempt}:{capture}"):
                     running[capture] = (role, DBOS.start_workflow(call_workflow, extraction, attempt, capture,
                                                                   priority))
         if not running:  # a method that yields must have planned a call
-            return _Drain(_Acknowledge(False, {"code": "nothing_planned"}))
-        return _WaitForCall()
-
-    phase: _Phase = _Plan()
-    while True:
-        match phase:
-            case _Plan():
-                try:
-                    checkpoint = plan_next(extraction, attempt)
-                except Exception as error:
-                    phase = _Drain(_Acknowledge(False, {"code": type(error).__name__}))
-                    continue
-                match _read_plan(checkpoint):
-                    case _PauseBoundary():
-                        outcome = _Acknowledge(False, None)
-                        phase = _Drain(_CompileSaved(outcome) if running else outcome)
-                    case _HistoricalOnly():
-                        # There is no source work for this attempt. Preserve V1's direct publication path.
-                        phase = _Publish({"records": [], "completeness": {"processing": True}}, {})
-                    case _Publish() as publication:
-                        phase = _Drain(publication)
-                    case _PendingCalls() as pending:
-                        phase = admit(pending)
-            case _WaitForCall():
-                phase = _Plan() if wait() else _Drain(_CompileSaved(_Acknowledge(False, {"code": "capture_failed"})))
-            case _Drain(next_phase):
-                while running:
-                    wait()
-                phase = next_phase
-            case _CompileSaved(outcome):
-                try:
-                    plan_next(extraction, attempt)
-                except Exception:
-                    pass
-                phase = outcome
-            case _Publish(result, scopes):
-                publish_result(extraction, attempt, result, scopes)
-                from kei_exp.kie.extract.retained import processing_complete
-                processing = processing_complete(result)
-                phase = _Acknowledge(processing, None if processing else {"code": "incomplete_processing"})
-            case _Acknowledge(complete, failure):
-                return {"status": acknowledge(extraction, attempt, complete, failure)}
+            return stop(False, {"code": "nothing_planned"}, compile_saved=False)
+        if not wait():
+            return stop(False, {"code": "capture_failed"})
 
 
 @DBOS.step(name="publishExtractionResultV1")
