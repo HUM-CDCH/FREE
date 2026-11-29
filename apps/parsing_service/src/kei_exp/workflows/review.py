@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from uuid import uuid4
 
@@ -66,9 +66,12 @@ def process_assessment(pool, extraction, snapshot, lease):
     heartbeat = threading.Thread(target=renew, name="review-assessment-lease", daemon=True)
     heartbeat.start()
     try:
-        judgments = assess(job)
-        if job["strategy"] == "CATALOG" and os.environ.get("KEI_REVIEW_SUPPORT") == "1":
-            judgments.extend(_support_judgments(job))
+        # The support check overlaps the embedding encoder: measured faster than running them in turn.
+        with ThreadPoolExecutor(1) as overlap:
+            support = overlap.submit(_support_judgments, job) if job["strategy"] == "CATALOG" else None
+            judgments = assess(job)
+            if support is not None:
+                judgments.extend(support.result())
         if not lost.is_set():
             pool.call("finish_review_assessment", extraction, snapshot, lease, judgments)
     except Exception as error:
@@ -95,7 +98,20 @@ def review_snapshot(extraction: str, snapshot: int, lease: str):
     score_review_snapshot(extraction, snapshot, lease)
 
 
+def warm():
+    """Load the review models in turn before any job overlaps them: concurrent first transformers imports fail."""
+    from kei_exp.review_signals import embedding, support
+
+    for load in (embedding._load, support._load):
+        try:
+            load()
+        except Exception as error:
+            # A missing model stays a per-job abstention.
+            logger.warning("Review model unavailable at start (%s)", type(error).__name__)
+
+
 def dispatch(stop):
+    warm()
     while not stop.is_set():
         try:
             lease = str(uuid4())
@@ -112,9 +128,6 @@ def dispatch(stop):
 @contextmanager
 def consuming():
     """One synchronous consumer shares the existing exclusive worker slot."""
-    if os.environ.get("KEI_REVIEW_SIGNALS") != "1":
-        yield
-        return
     stop = threading.Event()
     thread = threading.Thread(target=dispatch, args=(stop,), name="review-assessments", daemon=True)
     thread.start()

@@ -31,13 +31,12 @@ FREE's normative product and safety contract is:
    as such in its linked Evidence is a hint for the reviewer, not a decision.
    Repetition elsewhere does not make the linked passage uncertain. FREE derives
    no confidence score from this hint, and only a researcher's decision approves a
-   value. On deployments with review signals enabled, completed Article and
-   Catalog extractions use the same two signals for Studio’s *Check first*
+   value. Completed Article and Catalog extractions use the same two signals for Studio’s *Check first*
    order. One identifies a model reading with uncertain output tokens. The other
    identifies an unusual value among the same Field’s readings in this Extraction.
-   Studio also identifies a scalar both techniques could not assess. Deployments
-   can also enable a local model that compares a saved Catalog value with its
-   linked Evidence and can abstain if the Evidence or model input is unavailable.
+   Studio also identifies a scalar both techniques could not assess. A local
+   model also compares a saved Catalog value with its linked Evidence and can
+   abstain if the Evidence or model input is unavailable.
    Each reason belongs to its result snapshot and scalar path. An arriving
    assessment preserves the researcher's open edit.
    Approve, reject and typed edit decisions are revisioned corrections

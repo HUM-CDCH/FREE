@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from kei_exp.kie import passages
 from kei_exp.pagefile import PageTable, TableCell
 from kei_exp.review_signals import assessment, support
@@ -104,19 +106,51 @@ def test_scorer_probes_token_limit_and_pads_only_fitting_pairs(monkeypatch):
             return {"input_ids": [[1] * 512, [2] * 513, [3]]}
 
         def pad(self, tokens, *, padding, return_tensors):
-            assert [len(each["input_ids"]) for each in tokens] == [512, 1]
+            # Shortest first; the over-limit pair never reaches the model.
+            assert [len(each["input_ids"]) for each in tokens] == [1, 512]
             assert padding and return_tensors == "pt"
-            mask = torch.arange(512)[None, :] < torch.tensor([512, 1])[:, None]
+            mask = torch.arange(512)[None, :] < torch.tensor([1, 512])[:, None]
             return {"input_ids": torch.zeros((2, 512)), "attention_mask": mask}
 
     def model(*, input_ids, attention_mask):
         assert input_ids.shape == (2, 512)
-        assert attention_mask.sum(dim=1).tolist() == [512, 1]
-        return SimpleNamespace(logits=torch.tensor([[0.0, 2.0, 0.0], [2.0, 0.0, 0.0]]))
+        assert attention_mask.sum(dim=1).tolist() == [1, 512]
+        return SimpleNamespace(logits=torch.tensor([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]))
 
     monkeypatch.setattr(support, "_load", lambda: (Tokenizer(), model, 1))
     yes, over, no = support._scores([("yes", "claim"), ("over", "claim"), ("no", "claim")])
     assert yes > support.THRESHOLD and over is None and no < support.THRESHOLD
+
+
+def test_scorer_splits_batches_by_token_budget_and_keeps_input_order(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    monkeypatch.setattr(support, "TOKEN_BUDGET", 100)
+    lengths = {"long": 50, "mid": 25, "short": 3}
+    batches = []
+
+    class Tokenizer:
+        def __call__(self, premises, claims, **_):
+            return {"input_ids": [[0] * lengths[p] for p in premises]}
+
+        def pad(self, tokens, **_):
+            sizes = [len(each["input_ids"]) for each in tokens]
+            batches.append(sizes)
+            return {"input_ids": torch.tensor(sizes)}
+
+    def model(*, input_ids):
+        # Entailment logit encodes the length so each score can be traced back to its pair.
+        return SimpleNamespace(logits=torch.stack([torch.zeros(len(input_ids)), input_ids.float().log()], 1))
+
+    monkeypatch.setattr(support, "_load", lambda: (Tokenizer(), model, 1))
+    pairs = [("long", "c"), ("short", "c"), ("mid", "c"), ("long", "c")]
+    scores = support._scores(pairs)
+    expected = [n / (1 + n) for n in (lengths["long"], lengths["short"], lengths["mid"], lengths["long"])]
+    assert scores == pytest.approx(expected)
+    assert all(len(sizes) * max(sizes) <= support.TOKEN_BUDGET for sizes in batches)
+    assert batches == [[3, lengths["mid"]], [lengths["long"], lengths["long"]]]
 
 
 def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_source_pin(monkeypatch, tmp_path, caplog):
@@ -129,6 +163,8 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
         def call(self, routine, *_args):
             if routine == "read_review_assessment":
                 return job
+            if routine == "fail_review_assessment":
+                return True
             assert routine == "finish_review_assessment"
             self.rows = _args[-1]
 
@@ -141,7 +177,6 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     monkeypatch.setattr(support, "assess_support", lambda values, evidence: real_assess(
         values, evidence, score=lambda _: [0.7]))
     monkeypatch.setattr(assessment, "assess", lambda _: [{"technique": "token"}])
-    monkeypatch.setenv("KEI_REVIEW_SUPPORT", "1")
 
     pool = Pool()
     review.process_assessment(pool, "extraction", 3, "lease")
@@ -193,7 +228,36 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     assert pool.rows == [{"technique": "token"}]
     assert "Support check migration has not been applied" in caplog.text
 
+    def broken_assessment(_):
+        raise RuntimeError("encoder crash")
+
     job["source"] = saved_source
-    monkeypatch.delenv("KEI_REVIEW_SUPPORT")
+    monkeypatch.setattr(assessment, "assess", broken_assessment)
+    pool.rows = None
     review.process_assessment(pool, "extraction", 3, "lease")
-    assert pool.rows == [{"technique": "token"}]
+    assert pool.rows is None  # The concurrent support check never publishes without the assessment.
+
+
+def test_dispatch_loads_both_review_models_in_turn_before_claiming(monkeypatch, caplog):
+    import threading
+
+    from kei_exp.review_signals import embedding
+
+    calls = []
+
+    def missing():
+        calls.append("support")
+        raise support.ModelUnavailable
+
+    class Coordinator:
+        def call(self, routine, _lease):
+            calls.append(routine)
+            stop.set()
+
+    stop = threading.Event()
+    monkeypatch.setattr(embedding, "_load", lambda: calls.append("embedding"))
+    monkeypatch.setattr(support, "_load", missing)
+    monkeypatch.setattr(review, "coordinator", Coordinator)
+    review.dispatch(stop)
+    assert calls == ["embedding", "support", "claim_review_assessment"]
+    assert "Review model unavailable at start (ModelUnavailable)" in caplog.text

@@ -188,8 +188,8 @@ MODEL = "nvidia/Qwen3.8-27B-NVFP4"
 STAGES = ("document", "record", "entry")
 
 
-def capability(option, provider):
-    if option == "5" and provider["adapter"] == "instruct" and provider["model"] == MODEL:
+def capability(provider):
+    if provider["adapter"] == "instruct" and provider["model"] == MODEL:
         return {"version": 1, "model": MODEL, "topLogprobs": 5}
     return None
 

@@ -23,7 +23,5 @@ export default defineConfig({testDir:'./e2e',testMatch:'durable-extraction.spec.
   webServer:{command:playwrightWebServerCommand,url:origin,timeout:180_000,env:{DATABASE_URL:stack.databaseUrl,
     KEI_EXP_URL:'http://127.0.0.1:29789',FREE_SOURCE_INBOX:process.env.FREE_PLAYWRIGHT_SOURCE_INBOX,
     XDG_DATA_HOME:process.env.XDG_DATA_HOME,
-    // The specs act as the review consumer through its PostgreSQL routines; Studio awaits their assessments.
-    KEI_REVIEW_SIGNALS:'1',
     FREE_PLAYWRIGHT_LIFECYCLE_ID:stack.lifecycleId,STUDIO_ORIGIN:origin,STUDIO_BASE_PATH:'/',FREE_ENTRA_REAL:'0',
     FREE_ENTRA_MOCK_ISSUER:stack.oidcIssuer,FREE_ENTRA_MOCK_BROWSER_ISSUER:stack.oidcIssuer}}})
