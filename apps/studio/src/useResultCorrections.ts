@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { deleteModelOperation, requestResultCorrections } from './api'
 import { durableRequest, durableRoot } from './durableExtractionApi'
 import type { ChatHistory, ChatView } from '../shared/schemaChat.contract'
@@ -31,6 +31,22 @@ export type ResultCorrections = {
   dismissRerun?(): void
 }
 
+type PendingCorrection = NonNullable<ResultCorrections['pending']>
+type RerunOffer = NonNullable<ResultCorrections['rerun']>
+type CorrectionPhase =
+  | { phase: 'idle' }
+  | { phase: 'proposing'; controller: AbortController; operationId: string }
+  | { phase: 'reviewing' | 'saving'; pending: PendingCorrection; rerun: RerunOffer | null }
+  | { phase: 'offering-rerun'; rerun: RerunOffer }
+
+const IDLE: CorrectionPhase = { phase: 'idle' }
+
+function proposalReady(pending: PendingCorrection | null, rerun: RerunOffer | null): CorrectionPhase {
+  if (pending) return { phase: 'reviewing', pending, rerun }
+  if (rerun) return { phase: 'offering-rerun', rerun }
+  return IDLE
+}
+
 /**
  * The chat's corrections of the result Results shows (ADR 0035): a message's proposed changes, held until the
  * researcher saves or discards them. Saving goes through the correction save of Results, one value at a time, with the
@@ -48,61 +64,67 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange }:
    *  through the request. */
   onTemplateChange?: (instruction: string, history: ChatHistory) => void
 }): ResultCorrections {
-  const [pending, setPending] = useState<ResultCorrections['pending']>(null)
-  const [busy, setBusy] = useState<ResultCorrections['busy']>(null)
-  const [rerun, setRerun] = useState<ResultCorrections['rerun']>(null)
+  const scope = target && `${target.extractionId}:${target.snapshotVersion ?? 'latest'}`
+  const [shownScope, setShownScope] = useState(scope)
+  const [state, setState] = useState<CorrectionPhase>(IDLE)
+  const current = useRef(state)
+  const currentScope = useRef(scope)
   const requests = useRef(0)
-  const abortRef = useRef<{ controller: AbortController; operationId: string } | null>(null)
-  useEffect(() => () => abortRef.current?.controller.abort(), [])
-  // A proposal is for the result it was read from: another Extraction shown ends it.
-  const extractionId = target?.extractionId ?? null
-  const [proposedFor, setProposedFor] = useState(extractionId)
-  if (proposedFor !== extractionId) {
-    setProposedFor(extractionId)
-    setPending(null)
-    setRerun(null)
+
+  const transition = useCallback((phase: CorrectionPhase) => {
+    current.current = phase
+    setState(phase)
+  }, [])
+
+  if (shownScope !== scope) {
+    setShownScope(scope)
+    setState(IDLE)
   }
+  useLayoutEffect(() => {
+    currentScope.current = scope
+    return () => {
+      const previous = current.current
+      current.current = IDLE
+      currentScope.current = null
+      if (previous.phase === 'proposing') previous.controller.abort()
+    }
+  }, [scope])
 
   const propose = useCallback(async (message: string, history: ChatHistory, view: ChatView | null = null) => {
     if (!target) { say(NO_RESULTS_REPLY); return }
-    abortRef.current?.controller.abort()
-    const controller = new AbortController()
-    const operationId = crypto.randomUUID()
-    abortRef.current = { controller, operationId }
-    setPending(null)
-    setRerun(null)
-    setBusy('proposing')
+    if (currentScope.current !== scope) return
+    const previous = current.current
+    const operation = { phase: 'proposing' as const, controller: new AbortController(), operationId: crypto.randomUUID() }
+    transition(operation)
+    if (previous.phase === 'proposing') previous.controller.abort()
+    let proposal: ResultCorrectionProposal
     try {
-      const proposal = await requestResultCorrections(target, message, controller.signal, operationId, history, view)
-      if (abortRef.current?.controller !== controller) return
-      const notes = proposal.dropped.length ? `\n\nLeft out: ${proposal.dropped.join(' ')}` : ''
-      const templateChange = onTemplateChange ? proposal.templateChange ?? null : null
-      const again = templateChange ? null : proposal.rerun ?? null
-      if (proposal.corrections.length === 0 && !templateChange && !again) say(`${proposal.reply ?? NOTHING_PROPOSED_REPLY}${notes}`)
-      else {
-        if (proposal.reply || notes) say(`${proposal.reply ?? ''}${notes}`.trim())
-        if (proposal.corrections.length > 0) setPending({ request: requests.current += 1, proposal })
-      }
-      // What the values cannot meet but the template already holds is offered as a new run, after the changes.
-      if (again) setRerun({ request: requests.current += 1, reason: again })
-      // What the template cannot hold is proposed as a template change, after any changes to the values themselves.
-      if (templateChange) onTemplateChange!(templateChange, [...history, { role: 'user', text: message }])
-    } catch (err) {
-      if (abortRef.current?.controller !== controller) return
-      if (!(typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError'))
-        say(`Request failed: ${err instanceof Error ? err.message : 'the changes could not be proposed.'}`)
-    } finally {
-      if (abortRef.current?.controller === controller) {
-        abortRef.current = null
-        setBusy(null)
-      }
+      proposal = await requestResultCorrections(target, message, operation.controller.signal, operation.operationId, history, view)
+    } catch (error) {
+      if (current.current !== operation) return
+      transition(IDLE)
+      if (!operation.controller.signal.aborted)
+        say(`Request failed: ${error instanceof Error ? error.message : 'the changes could not be proposed.'}`)
+      return
     }
-  }, [onTemplateChange, say, target])
+    if (current.current !== operation) return
+    const notes = proposal.dropped.length ? `\n\nLeft out: ${proposal.dropped.join(' ')}` : ''
+    const templateChange = onTemplateChange ? proposal.templateChange ?? null : null
+    const again = templateChange ? null : proposal.rerun ?? null
+    const pending = proposal.corrections.length ? { request: ++requests.current, proposal } : null
+    const rerun = again ? { request: ++requests.current, reason: again } : null
+    transition(proposalReady(pending, rerun))
+    if (!pending && !templateChange && !again) say(`${proposal.reply ?? NOTHING_PROPOSED_REPLY}${notes}`)
+    else if (proposal.reply || notes) say(`${proposal.reply ?? ''}${notes}`.trim())
+    if (templateChange) onTemplateChange!(templateChange, [...history, { role: 'user', text: message }])
+  }, [onTemplateChange, say, scope, target, transition])
 
   const save = useCallback(async () => {
-    if (!pending || busy) return
+    const previous = current.current
+    if (previous.phase !== 'reviewing' || currentScope.current !== scope) return
+    const { pending } = previous
     const { proposal } = pending
-    setBusy('saving')
+    transition({ ...previous, phase: 'saving' })
     const failed: string[] = []
     for (const correction of proposal.corrections) {
       try {
@@ -119,24 +141,38 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange }:
       }
     }
     const saved = proposal.corrections.length - failed.length
-    setBusy(null)
-    setPending(null)
+    const active = current.current
+    if (active.phase === 'saving' && active.pending === pending) transition(proposalReady(null, active.rerun))
+    if (currentScope.current !== scope) return
     if (saved > 0) onSaved()
     say(failed.length === 0
       ? `Saved ${saved === 1 ? 'the change' : `${saved} changes`} to the results.`
       : `Saved ${saved} of ${proposal.corrections.length} changes. Not saved: ${failed.join(' ')}`)
-  }, [busy, onSaved, pending, say])
+  }, [onSaved, say, scope, transition])
 
-  const discard = useCallback(() => { setPending(null) }, [])
-  const dismissRerun = useCallback(() => { setRerun(null) }, [])
+  const discard = useCallback(() => {
+    const active = current.current
+    if (active.phase === 'reviewing') transition(proposalReady(null, active.rerun))
+  }, [transition])
+
+  const dismissRerun = useCallback(() => {
+    const active = current.current
+    if (active.phase === 'offering-rerun') transition(IDLE)
+    else if (active.phase === 'reviewing' || active.phase === 'saving') transition({ ...active, rerun: null })
+  }, [transition])
+
   const stop = useCallback(() => {
-    const running = abortRef.current
-    if (!running) return
-    abortRef.current = null
-    setBusy(null)
-    void deleteModelOperation(`correct:${running.operationId}`).catch(() => {})
-    running.controller.abort()
-  }, [])
+    const active = current.current
+    if (active.phase !== 'proposing') return
+    transition(IDLE)
+    void deleteModelOperation(`correct:${active.operationId}`).catch(() => {})
+    active.controller.abort()
+  }, [transition])
 
-  return { pending, busy, propose, save, discard, stop, available: target !== null, rerun, dismissRerun }
+  return {
+    pending: 'pending' in state ? state.pending : null,
+    busy: state.phase === 'proposing' || state.phase === 'saving' ? state.phase : null,
+    rerun: 'rerun' in state ? state.rerun : null,
+    propose, save, discard, stop, available: target !== null, dismissRerun,
+  }
 }

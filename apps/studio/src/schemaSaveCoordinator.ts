@@ -13,8 +13,7 @@ export type AcknowledgedSchemaRevision = Pick<
   | 'schemaNodes'
 >
 
-export type SchemaSaveState = {
-  status: 'saved' | 'dirty' | 'saving' | 'conflict' | 'error'
+type SchemaDraft = {
   acknowledged: AcknowledgedSchemaRevision
   draft: SchemaDefinition
   /**
@@ -22,9 +21,19 @@ export type SchemaSaveState = {
    * kept beside the definition, never in it, so an edit's append omits it and inherits its head's.
    */
   recordScope: RecordScope | null
-  currentRevision?: SchemaRevision
-  error?: Error
 }
+
+export type SchemaSaveState = SchemaDraft & (
+  | { status: 'saved' | 'dirty' | 'saving'; currentRevision?: never; error?: never }
+  | { status: 'conflict'; currentRevision: SchemaRevision; error?: never }
+  | { status: 'error'; currentRevision?: never; error: Error }
+)
+
+type SavePhase = SchemaSaveState & (
+  | { status: 'saved' | 'conflict' | 'error' }
+  | { status: 'dirty'; timer?: ReturnType<typeof setTimeout> }
+  | { status: 'saving'; submission: { definition: SchemaDefinition; scope: RecordScope | null } }
+)
 
 /** `recordScope` is given only for a scope change; omitted, the new revision inherits its head's. */
 type Save = (
@@ -55,20 +64,16 @@ export function createSchemaSaveCoordinator(
   debounceMs = 1500,
   onChange: (state: SchemaSaveState) => void = () => undefined,
 ) {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let inFlight = false
-  let state: SchemaSaveState = {
-    status: 'saved',
-    acknowledged: initial,
-    draft: definitionOf(initial),
-    recordScope: initial.recordScope,
+  let state: SavePhase = saved(initial)
+  function saved(acknowledged: AcknowledgedSchemaRevision): SavePhase {
+    return { status: 'saved', acknowledged, draft: definitionOf(acknowledged), recordScope: acknowledged.recordScope }
   }
   let waiters: Array<{
     resolve: (revision: AcknowledgedSchemaRevision) => void
     reject: (error: Error) => void
   }> = []
 
-  const publish = (next: SchemaSaveState) => {
+  const publish = (next: SavePhase) => {
     state = next
     onChange(state)
   }
@@ -79,84 +84,71 @@ export function createSchemaSaveCoordinator(
       if (error) waiter.reject(error)
       else waiter.resolve(state.acknowledged)
   }
-  const clearScheduled = () => {
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
+  function clearScheduled() {
+    if (state.status === 'dirty') clearTimeout(state.timer)
   }
-  const start = async (): Promise<void> => {
+
+  async function start(): Promise<void> {
+    if (state.status === 'saving' || state.status === 'conflict') return
     clearScheduled()
-    if (inFlight || savedAs(state.acknowledged, state.draft, state.recordScope)) {
-      if (!inFlight) {
-        publish({ ...state, status: 'saved' })
-        settle()
-      }
+    const { acknowledged, draft, recordScope } = state
+    if (savedAs(acknowledged, draft, recordScope)) {
+      publish(saved(acknowledged))
+      settle()
       return
     }
-    inFlight = true
-    const submitted = state.draft
-    const submittedScope = state.recordScope
-    const expected = state.acknowledged.revisionNumber
-    // Only a scope change names one; every other save inherits its head's.
-    const scopeChange =
-      submittedScope !== null && submittedScope !== state.acknowledged.recordScope
-        ? submittedScope
-        : undefined
-    publish({ ...state, status: 'saving', error: undefined })
+    const submission = { definition: draft, scope: recordScope }
+    const scopeChange = recordScope !== null && recordScope !== acknowledged.recordScope ? recordScope : undefined
+    publish({ status: 'saving', acknowledged, draft, recordScope, submission })
     try {
-      const acknowledged = scopeChange
-        ? await save(expected, submitted, scopeChange)
-        : await save(expected, submitted)
-      inFlight = false
-      if (sameSchemaDefinition(state.draft, submitted) && state.recordScope === submittedScope) {
-        publish({
-          status: 'saved',
-          acknowledged,
-          draft: definitionOf(acknowledged),
-          recordScope: acknowledged.recordScope,
-        })
-        settle()
-      } else {
-        publish({ ...state, status: 'dirty', acknowledged })
-        void start()
-      }
+      const revision = scopeChange
+        ? await save(acknowledged.revisionNumber, draft, scopeChange)
+        : await save(acknowledged.revisionNumber, draft)
+      if (!revision) throw new Error('The server did not acknowledge the template save.')
+      acknowledge(submission, revision)
     } catch (error) {
-      inFlight = false
+      const latest = { acknowledged, draft: state.draft, recordScope: state.recordScope }
       if (error instanceof SchemaRevisionConflictError) {
-        publish({
-          ...state,
-          status: 'conflict',
-          currentRevision: error.currentRevision,
-        })
+        publish({ ...latest, status: 'conflict', currentRevision: error.currentRevision })
         settle(error)
       } else {
-        const failure =
-          error instanceof Error ? error : new Error('Template save failed.')
-        publish({ ...state, status: 'error', error: failure })
+        const failure = error instanceof Error ? error : new Error('Template save failed.')
+        publish({ ...latest, status: 'error', error: failure })
         settle(failure)
       }
     }
   }
-  const schedule = () => {
+
+  function acknowledge(submission: { definition: SchemaDefinition; scope: RecordScope | null }, revision: SchemaRevision) {
+    const latest = state
+    if (latest.status !== 'saving' || latest.submission !== submission) return
+    if (sameSchemaDefinition(latest.draft, submission.definition) && latest.recordScope === submission.scope) {
+      publish(saved(revision))
+      settle()
+    } else {
+      publish({ status: 'dirty', acknowledged: revision, draft: latest.draft, recordScope: latest.recordScope })
+      void start()
+    }
+  }
+
+  function change(update: Partial<Pick<SchemaDraft, 'draft' | 'recordScope'>>, delay: number) {
+    if (state.status === 'saving' || state.status === 'conflict') {
+      publish({ ...state, ...update })
+      return
+    }
     clearScheduled()
-    if (debounceMs === 0) void start()
-    else timer = setTimeout(() => void start(), debounceMs)
+    const { acknowledged, draft, recordScope } = state
+    const timer = delay === 0 ? undefined : setTimeout(() => void start(), delay)
+    publish({ status: 'dirty', acknowledged, draft, recordScope, ...update, timer })
+    if (delay === 0) void start()
   }
 
   return {
-    get state() {
+    get state(): SchemaSaveState {
       return state
     },
     edit(definition: SchemaDefinition) {
-      if (state.status === 'conflict')
-        publish({ ...state, draft: definition })
-      else {
-        publish({
-          ...state,
-          status: inFlight ? 'saving' : 'dirty',
-          draft: definition,
-        })
-        schedule()
-      }
+      change({ draft: definition }, debounceMs)
     },
     /**
      * A scope change is a schema change with the same conflict check and flush as an edit, but a discrete choice: it
@@ -164,46 +156,22 @@ export function createSchemaSaveCoordinator(
      * in the same revision; while another save is in flight, that save's acknowledgement re-saves with this scope.
      */
     setRecordScope(recordScope: RecordScope) {
-      if (state.status === 'conflict') publish({ ...state, recordScope })
-      else {
-        publish({
-          ...state,
-          status: inFlight ? 'saving' : 'dirty',
-          recordScope,
-        })
-        void start()
-      }
+      change({ recordScope }, 0)
     },
     /** Saves now and resolves with the acknowledged revision. A failed save is retried: flush is the Retry. */
     flush(): Promise<AcknowledgedSchemaRevision> {
-      if (state.status === 'conflict')
-        return Promise.reject(
-          new SchemaRevisionConflictError(state.currentRevision!),
-        )
-      if (!inFlight && savedAs(state.acknowledged, state.draft, state.recordScope)) {
-        publish({ ...state, status: 'saved' })
-        return Promise.resolve(state.acknowledged)
-      }
-      clearScheduled()
-      const promise = new Promise<AcknowledgedSchemaRevision>(
-        (resolve, reject) => {
-          waiters.push({ resolve, reject })
-        },
-      )
+      if (state.status === 'conflict') return Promise.reject(new SchemaRevisionConflictError(state.currentRevision))
+      const promise = new Promise<AcknowledgedSchemaRevision>((resolve, reject) => {
+        waiters.push({ resolve, reject })
+      })
       void start()
       return promise
     },
     reloadCurrent(): AcknowledgedSchemaRevision {
-      const acknowledged =
-        state.status === 'conflict' && state.currentRevision
-          ? state.currentRevision
-          : state.acknowledged
-      publish({
-        status: 'saved',
-        acknowledged,
-        draft: definitionOf(acknowledged),
-        recordScope: acknowledged.recordScope,
-      })
+      if (state.status === 'saving') return state.acknowledged
+      clearScheduled()
+      const acknowledged = state.status === 'conflict' ? state.currentRevision : state.acknowledged
+      publish(saved(acknowledged))
       return acknowledged
     },
     /**
@@ -211,9 +179,7 @@ export function createSchemaSaveCoordinator(
      * navigation away keeps the page alive for it); nothing waits for it, and a later failure has no one left to show it to.
      */
     dispose() {
-      const pending = timer !== undefined || state.status === 'error'
-      clearScheduled()
-      if (pending) void start()
+      if (state.status === 'dirty' || state.status === 'error') void start()
     },
   }
 }

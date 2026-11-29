@@ -10,7 +10,8 @@ import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import RightRail from './RightRail'
 import { DurableResults } from './DurableResults'
-import { requestSchemaEdit } from './api'
+import { requestResultCorrections, requestSchemaEdit } from './api'
+import type { ResultCorrectionProposal } from '../shared/resultCorrection.contract'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import type { ExtractionController } from './useExtraction'
 import type { ExtractionInspection, RailView } from './RightRail'
@@ -26,7 +27,9 @@ import {
 const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
 
 vi.mock('./DurableResults', () => ({ DurableResults: vi.fn(() => <p>Durable results</p>) }))
-vi.mock('./api', async (importOriginal) => ({ ...await importOriginal<typeof import('./api')>(), requestSchemaEdit: vi.fn() }))
+vi.mock('./api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./api')>(), requestSchemaEdit: vi.fn(), requestResultCorrections: vi.fn(),
+}))
 // A proposal the chat's corrections hold, set by a test; the hook is otherwise its own.
 const proposal = vi.hoisted(() => ({ pending: null as unknown }))
 vi.mock('./useResultCorrections', async (importOriginal) => {
@@ -42,6 +45,7 @@ afterEach(() => {
   vi.unstubAllEnvs()
   vi.mocked(DurableResults).mockClear()
   vi.mocked(requestSchemaEdit).mockReset()
+  vi.mocked(requestResultCorrections).mockReset()
   proposal.pending = null
 })
 
@@ -549,6 +553,27 @@ describe('RightRail carries out what a chat message asks for', () => {
     renderRail({ schema: schemaFor() })
     say('yes')
     expect(await screen.findByText(/There is nothing here to go ahead with/)).toBeInTheDocument()
+  })
+
+  it('pins a correction to the displayed snapshot and drops its reply after History opens another', async () => {
+    vi.mocked(requestSchemaEdit).mockResolvedValue({ status: 'requested', action: 'correct', focus: null })
+    const reply = Promise.withResolvers<ResultCorrectionProposal>()
+    vi.mocked(requestResultCorrections).mockReturnValue(reply.promise)
+    const onViewChange = vi.fn()
+    renderRail({ schema: schemaFor(), onViewChange, extraction: { ...defaultController, attempt } })
+    act(() => results().onCorrectionCut?.({ snapshotVersion: 2, refresh: vi.fn() }))
+    say('Change the year to 1854')
+    await waitFor(() => expect(requestResultCorrections).toHaveBeenCalledOnce())
+    const [target, , signal] = vi.mocked(requestResultCorrections).mock.calls[0]!
+    expect(target).toEqual({ extractionId: attempt.extractionId, snapshotVersion: 2 })
+    act(() => results().onCorrectionCut?.({ snapshotVersion: 1, refresh: vi.fn() }))
+    expect(signal?.aborted).toBe(true)
+    await act(async () => {
+      reply.resolve({ extractionId: attempt.extractionId, snapshotVersion: 2, reply: null, dropped: [],
+        corrections: [{ valueId: 'value-1', label: 'Year', action: 'EDITED', current: 1845, value: 1854, expectedRevision: 0, reason: null }] })
+    })
+    expect(onViewChange).not.toHaveBeenCalled()
+    expect(results().proposed).toBeNull()
   })
 
   it('asks before generating the template again, with what it should hold among its instructions', async () => {

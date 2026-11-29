@@ -245,6 +245,18 @@ export type SchemaInputHandle = {
   cancel(): void
 }
 
+type EditorActivity =
+  | { phase: 'open' | 'preparing' | 'disposed' }
+  | { phase: 'input'; input: SchemaLocalInput; handle: SchemaInputHandle; version: number; epoch: number; scope: RecordScope | null }
+  | { phase: 'loading-history' | 'applying-history'; revisionId: string; preview: SchemaRevision | null }
+  | { phase: 'showing-history'; preview: SchemaRevision }
+
+type GenerationState =
+  | { phase: 'idle' }
+  | { phase: 'generating'; controller: AbortController; cancel?: () => Promise<void> }
+  | { phase: 'failed'; message: string }
+  | { phase: 'stopped'; warning: string | null }
+
 export type SchemaEditorSnapshot = {
   /** What the editor body renders: ungenerated / producing / failed / editing. */
   input: SchemaLocalInput | null
@@ -364,16 +376,11 @@ export function createSchemaEditorController(
   let draft = options.initialDraft
     ? normalizeSchemaDefinition(options.initialDraft)
     : null
-  let generating = false
-  let generationError: string | null = null
-  let cancellationError: string | null = null
-  let generationAbort: AbortController | null = null
-  let generationCancel: (() => Promise<void>) | null = null
+  let generation: GenerationState = { phase: 'idle' }
+  let activity: EditorActivity = { phase: 'open' }
+  const disposed = () => activity.phase === 'disposed'
   let extractableSchemaRevisionId =
     options.initialExtractableRevisionId ?? null
-  let creatingFromRevisionId: string | null = null
-  let previewingRevisionId: string | null = null
-  let historicalPreview: SchemaRevision | null = null
   let history: SchemaRevisionSummary[] = options.initialHistory ?? []
   let historyAbort: AbortController | null = null
   let replacementVersion = 0
@@ -381,29 +388,36 @@ export function createSchemaEditorController(
   let sourceCoverage: SourceCoverage | null = options.initialSourceCoverage ?? null
   /** The choice held for the first revision while no durable revision exists. */
   let pendingRecordScope: RecordScope | null = null
-  let disposed = false
 
-  let input: SchemaLocalInput | null = null
-  let activeHandle: SchemaInputHandle | null = null
-  let inputBaseVersion = 0
-  let inputEpoch = 0
-  let inputBaseScope: RecordScope | null = null
-  let preparing = false
+  // A proposal can arrive while an input or history action owns the editor. It can be applied once that action ends.
   let proposal: symbol | null = null
-  let previewRequest = 0
+
   function currentScope() {
     const save = persistence.saveState()
     return save ? save.recordScope : pendingRecordScope
   }
-  function inputIsStale() {
-    return input !== null && (input.stale || inputEpoch !== replacementVersion || inputBaseScope !== currentScope() || !draft || inputBaseVersion !== draftVersion)
+  function inputIsStale(operation: Extract<EditorActivity, { phase: 'input' }>) {
+    return operation.input.stale || operation.epoch !== replacementVersion || operation.scope !== currentScope()
+      || !draft || operation.version !== draftVersion
+  }
+  function activityBlock() {
+    switch (activity.phase) {
+      case 'open': return null
+      case 'disposed': return 'This editor is closed.'
+      case 'input': return 'Save or Cancel the open edit first.'
+      case 'preparing': return 'The template is being prepared; try again.'
+      case 'loading-history':
+      case 'showing-history': return 'Close the historical preview first.'
+      case 'applying-history': return 'A historical revision is being applied.'
+    }
   }
   function blocked() {
-    return disposed ? 'This editor is closed.' : input ? 'Save or Cancel the open edit first.'
-      : preparing ? 'The template is being prepared; try again.'
-      : historicalPreview || previewingRevisionId ? 'Close the historical preview first.'
-      : creatingFromRevisionId ? 'A historical revision is being applied.'
-      : proposal ? 'Apply or discard the pending proposal first.' : null
+    return activityBlock() ?? (proposal ? 'Apply or discard the pending proposal first.' : null)
+  }
+  function stopGeneration() {
+    const previous = generation
+    generation = { phase: 'idle' }
+    if (previous.phase === 'generating') previous.controller.abort()
   }
   function writable() {
     const reason = blocked()
@@ -414,8 +428,10 @@ export function createSchemaEditorController(
 
   function buildSnapshot(): SchemaEditorSnapshot {
     const save = persistence.saveState() ?? null
+    const generating = generation.phase === 'generating'
+    const generationError = generation.phase === 'failed' ? generation.message : null
     return {
-      input: input ? { ...input, stale: inputIsStale() } : null,
+      input: activity.phase === 'input' ? { ...activity.input, stale: inputIsStale(activity) } : null,
       editingBlockedReason: blocked(),
       useBlockedReason: blocked() ?? (generating ? 'Wait for template generation.' : null),
       view:
@@ -428,7 +444,7 @@ export function createSchemaEditorController(
               : 'empty',
       generating,
       generationError,
-      cancellationError,
+      cancellationError: generation.phase === 'stopped' ? generation.warning : null,
       draft,
       draftVersion,
       replacementVersion,
@@ -438,9 +454,9 @@ export function createSchemaEditorController(
       currentRevisionNumber:
         save?.acknowledged.revisionNumber ?? options.initialRevisionNumber,
       extractableSchemaRevisionId,
-      creatingFromRevisionId,
-      previewingRevisionId,
-      historicalPreview,
+      creatingFromRevisionId: activity.phase === 'applying-history' ? activity.revisionId : null,
+      previewingRevisionId: activity.phase === 'loading-history' ? activity.revisionId : null,
+      historicalPreview: 'preview' in activity ? activity.preview : null,
       sourceCoverage:
         sourceCoverage?.complete === false
           ? sourceCoverage
@@ -449,7 +465,7 @@ export function createSchemaEditorController(
     }
   }
   function publish() {
-    if (input && inputIsStale()) input = { ...input, stale: true }
+    if (activity.phase === 'input' && inputIsStale(activity)) activity.input = { ...activity.input, stale: true }
     snapshot = buildSnapshot()
     for (const listener of listeners) listener()
   }
@@ -458,7 +474,6 @@ export function createSchemaEditorController(
     // The draft has drifted from the acknowledged revision, so the accepted
     // result pin drops until the save engine acknowledges again.
     extractableSchemaRevisionId = null
-    historicalPreview = null
     draft = definition
     draftVersion += 1
     publish()
@@ -508,12 +523,12 @@ export function createSchemaEditorController(
     persistence
       .listRevisions(historyLimit, abort.signal)
       .then((listed) => {
-        if (abort.signal.aborted || disposed) return
+        if (abort.signal.aborted || disposed()) return
         history = listed
         publish()
       })
       .catch(() => {
-        if (abort.signal.aborted || disposed) return
+        if (abort.signal.aborted || disposed()) return
         history = []
         publish()
       })
@@ -560,7 +575,8 @@ export function createSchemaEditorController(
       // chain. The save acknowledgement is the only event allowed to replace it.
       persistence.edit(definition, coverage)
       const revision = await flushPersistence()
-      if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
+      // This append can commit after Stop. Its provenance travels with the acknowledged revision.
+      if (disposed() || epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
       if (draft === null || !sameSchemaDefinition(draft, revision)) {
         draft = normalizeSchemaDefinition(revision)
@@ -572,7 +588,7 @@ export function createSchemaEditorController(
       return true
     }
     const revision = await persistence.initialize(definition, signal, coverage, pendingRecordScope ?? undefined)
-    if (signal?.aborted || disposed || epoch !== replacementVersion) return false
+    if (signal?.aborted || disposed() || epoch !== replacementVersion) return false
     replacementVersion += 1
     draft = definition
     draftVersion += 1
@@ -581,48 +597,52 @@ export function createSchemaEditorController(
     return true
   }
   return {
-    inputHandle() { return input ? activeHandle : null },
+    inputHandle() { return activity.phase === 'input' ? activity.handle : null },
     beginInput(kind, value, commit) {
       writable()
       if (!draft) throw new Error('No template draft is open.')
       const id = Symbol('schema-input')
-      input = { id, kind, value, error: null, stale: false }
-      inputBaseVersion = draftVersion
-      inputBaseScope = currentScope()
-      inputEpoch = replacementVersion
-      activeHandle = {
-        update(value) {
-          if (input?.id !== id) return
-          input = { ...input, value, error: null }
-          publish()
-        },
-        cancel() {
-          if (input?.id !== id) return
-          input = null; publish()
-        },
-        save() {
-          if (input?.id !== id) return false
-          try {
-            if (disposed || inputIsStale() || !draft)
-              throw new Error('The template changed. Copy your input, then Cancel and reopen the edit.')
-            const next = commit(input.value)
-            const fields = enumerateFieldPaths(next.schemaNodes)
-            if (new Set(fields.map(f => f.id)).size !== fields.length) throw new Error('Field IDs must be unique.')
-            const violation = newSchemaTreeViolation(draft.schemaNodes, next.schemaNodes)
-            if (violation) throw new Error(violation.message)
-            const previousProblems = definitionProblems(draft)
-            for (const [key, message] of definitionProblems(next)) if (!previousProblems.has(key)) throw new Error(message)
-            input = null
-            applyDraft(next, '✎ Template updated')
-            return true
-          } catch (error) {
-            if (input?.id === id) input = { ...input, error: error instanceof Error ? error.message : 'Invalid input.' }
-            publish(); return false
-          }
+      const operation: Extract<EditorActivity, { phase: 'input' }> = {
+        phase: 'input', input: { id, kind, value, error: null, stale: false },
+        version: draftVersion, scope: currentScope(), epoch: replacementVersion,
+        handle: {
+          update(value) {
+            if (activity !== operation) return
+            operation.input = { ...operation.input, value, error: null }
+            publish()
+          },
+          cancel() {
+            if (activity !== operation) return
+            activity = { phase: 'open' }
+            publish()
+          },
+          save() {
+            if (activity !== operation) return false
+            try {
+              if (inputIsStale(operation) || !draft)
+                throw new Error('The template changed. Copy your input, then Cancel and reopen the edit.')
+              const next = commit(operation.input.value)
+              const fields = enumerateFieldPaths(next.schemaNodes)
+              if (new Set(fields.map(f => f.id)).size !== fields.length) throw new Error('Field IDs must be unique.')
+              const violation = newSchemaTreeViolation(draft.schemaNodes, next.schemaNodes)
+              if (violation) throw new Error(violation.message)
+              const previousProblems = definitionProblems(draft)
+              for (const [key, message] of definitionProblems(next)) if (!previousProblems.has(key)) throw new Error(message)
+              activity = { phase: 'open' }
+              applyDraft(next, '✎ Template updated')
+              return true
+            } catch (error) {
+              if (activity === operation)
+                operation.input = { ...operation.input, error: error instanceof Error ? error.message : 'Invalid input.' }
+              publish()
+              return false
+            }
+          },
         },
       }
+      activity = operation
       publish()
-      return activeHandle
+      return operation.handle
     },
     markProposal(base) {
       const baseVersion = base?.draftVersion ?? draftVersion
@@ -632,12 +652,9 @@ export function createSchemaEditorController(
       const token = Symbol('proposal')
       proposal = token; publish()
       function validity(): SchemaProposalValidity {
-        if (proposal !== token || !draft || baseVersion !== draftVersion || baseRevision !== extractableSchemaRevisionId || baseEpoch !== replacementVersion || baseScope !== currentScope() || disposed)
+        if (proposal !== token || !draft || baseVersion !== draftVersion || baseRevision !== extractableSchemaRevisionId || baseEpoch !== replacementVersion || baseScope !== currentScope() || disposed())
           return { ok: false, reason: 'stale', message: 'Template changed during review. The proposal was discarded.' }
-        const reason = input ? 'Save or Cancel the open edit first.'
-          : preparing ? 'The template is being prepared; try again.'
-          : historicalPreview || previewingRevisionId ? 'Close the historical preview first.'
-          : creatingFromRevisionId ? 'A historical revision is being applied.' : null
+        const reason = activityBlock()
         return reason ? { ok: false, reason: 'blocked', message: reason } : { ok: true }
       }
       return {
@@ -655,17 +672,22 @@ export function createSchemaEditorController(
       }
     },
     async prepareUse() {
-      const reason = blocked() ?? (generating ? 'Wait for template generation.' : null)
+      const reason = blocked() ?? (generation.phase === 'generating' ? 'Wait for template generation.' : null)
       if (reason) throw new Error(reason)
       const epoch = replacementVersion
-      preparing = true; publish()
+      const reservation: EditorActivity = { phase: 'preparing' }
+      activity = reservation
+      publish()
       try {
         const revision = await flushPersistence()
         const save = persistence.saveState()
-        if (disposed || proposal || input || historicalPreview || previewingRevisionId || epoch !== replacementVersion || !revision || !draft || !sameSchemaDefinition(draft, revision) || save?.status !== 'saved' || save.recordScope !== revision.recordScope)
+        if (activity !== reservation || proposal || epoch !== replacementVersion || !revision || !draft || !sameSchemaDefinition(draft, revision) || save?.status !== 'saved' || save.recordScope !== revision.recordScope)
           throw new Error('The current template could not be prepared. Save or retry before running.')
         return Object.freeze({ extractionSchemaId: revision.extractionSchemaId, schemaRevisionId: revision.schemaRevisionId, recordScope: revision.recordScope })
-      } finally { preparing = false; publish() }
+      } finally {
+        if (activity === reservation) activity = { phase: 'open' }
+        publish()
+      }
     },
     snapshot() {
       return snapshot
@@ -676,22 +698,15 @@ export function createSchemaEditorController(
     },
 
     async generate(request, options = {}) {
-      if (disposed) return
+      if (disposed()) return
       writable()
       const base = draft ? structuredClone(draft) : null
       const baseScope = currentScope()
       const epoch = replacementVersion
-      generationAbort?.abort()
+      stopGeneration()
       const abort = new AbortController()
-      generationAbort = abort
-      generationCancel = options.cancel ?? null
-      const settle = () => {
-        if (generationAbort === abort) generationCancel = null
-      }
-      generating = true
-      generationError = null
-      cancellationError = null
-      historicalPreview = null
+      const operation: GenerationState = { phase: 'generating', controller: abort, cancel: options.cancel }
+      generation = operation
       publish()
       try {
         let declared: SourceCoverage | null = null
@@ -701,20 +716,17 @@ export function createSchemaEditorController(
         }, (declaredNotes) => {
           notes = declaredNotes
         })
-        if (abort.signal.aborted || disposed) return
-        if (input || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
+        if (abort.signal.aborted || disposed()) return
+        if (activity.phase === 'input' || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
         const definition = generatedDefinition(generatedSchema, notes, base)
         if (!(await adoptGenerated(definition, declared, abort.signal))) return
-        generating = false
+        // A committed append publishes its coverage even if Stop or a newer generation owns the status.
+        if (generation === operation) generation = { phase: 'idle' }
         publish()
       } catch (error) {
-        if (abort.signal.aborted || disposed) return
-        generating = false
-        generationError =
-          error instanceof Error ? error.message : 'Template generation failed.'
+        if (generation !== operation || disposed()) return
+        generation = { phase: 'failed', message: error instanceof Error ? error.message : 'Template generation failed.' }
         publish()
-      } finally {
-        settle()
       }
     },
     operationScope() {
@@ -724,7 +736,7 @@ export function createSchemaEditorController(
      *  base is still the acknowledged revision of a clean draft, or no Extraction Schema exists yet. Anything else — and a
      *  conflict, meaning newer work landed first — drops it without an error (spec, *Generation*). */
     async restoreGeneration(template, baseSchemaRevisionId, coverage = null, fieldDescriptions = [], recordScope = null) {
-      if (disposed || generating || blocked()) return false
+      if (disposed() || generation.phase === 'generating' || blocked()) return false
       const save = persistence.saveState() ?? null
       const onBase = baseSchemaRevisionId === null
         ? (persistence.extractionSchemaId() ?? null) === null && draft === null
@@ -744,7 +756,7 @@ export function createSchemaEditorController(
         publish()
         return saved
       } catch (error) {
-        if (disposed) return false
+        if (disposed()) return false
         // A conflict means newer work landed first: adopt it and drop the generation. Any other failure keeps the
         // visible draft (edits made meanwhile included) and the save engine's own error and retry.
         if (error instanceof SchemaRevisionConflictError) {
@@ -762,22 +774,18 @@ export function createSchemaEditorController(
       }
     },
     cancelGeneration() {
-      // A user's Stop: tell Studio, then stop waiting. dispose() only stops waiting — the workflow runs on and a
-      // reloaded page finds it (spec, *A client abort only detaches*).
-      const cancel = generationCancel
-      generationCancel = null
-      cancellationError = null
-      // Stop waiting either way; a cancel Studio did not confirm is said, since the workflow may run on and the
-      // reloaded panel will show it as an earlier request with its own Stop.
-      void cancel?.().catch(() => {
-        if (disposed) return
-        cancellationError = 'The generation could not be stopped on the server; it may still be running and will show as an earlier request after a reload.'
+      const running = generation
+      if (running.phase !== 'generating') return
+      const stopped: GenerationState = { phase: 'stopped', warning: null }
+      generation = stopped
+      running.controller.abort()
+      publish()
+      // Only the researcher's Stop cancels Studio's workflow. Disposal detaches; a reloaded page recovers it.
+      void running.cancel?.().catch(() => {
+        if (generation !== stopped || disposed()) return
+        stopped.warning = 'The generation could not be stopped on the server; it may still be running and will show as an earlier request after a reload.'
         publish()
       })
-      generationAbort?.abort()
-      if (!generating) return
-      generating = false
-      publish()
     },
 
     async confirmDefinition(definition) {
@@ -818,53 +826,57 @@ export function createSchemaEditorController(
       if (recordScope === save.recordScope) return
       // The acknowledged revision runs the other scope: it is no longer what a run would use until the save lands.
       extractableSchemaRevisionId = null
-      historicalPreview = null
-      persistence.setRecordScope(recordScope)
+        persistence.setRecordScope(recordScope)
       publish()
       options.onCommitMessage?.(`✎ Strategy changed to ${recordScope === 'document' ? 'Article' : 'Catalog'}`)
     },
 
     async previewHistoricalRevision(schemaRevisionId) {
-      if (input || preparing || proposal || creatingFromRevisionId || disposed) throw new Error(blocked() ?? 'Editor busy.')
-      const request = ++previewRequest
+      if (proposal || !['open', 'loading-history', 'showing-history'].includes(activity.phase))
+        throw new Error(blocked() ?? 'Editor busy.')
       const epoch = replacementVersion
-      previewingRevisionId = schemaRevisionId
+      const loading: EditorActivity = {
+        phase: 'loading-history', revisionId: schemaRevisionId, preview: 'preview' in activity ? activity.preview : null,
+      }
+      activity = loading
       publish()
       try {
         const loaded = await persistence.getRevision(schemaRevisionId)
-        if (request !== previewRequest || epoch !== replacementVersion || disposed) return loaded
-        historicalPreview = loaded
-        return historicalPreview
+        if (activity === loading && epoch === replacementVersion) loading.preview = loaded
+        return loaded
       } finally {
-        if (request === previewRequest) previewingRevisionId = null
-        if (!disposed) publish()
+        if (activity === loading) {
+          activity = loading.preview ? { phase: 'showing-history', preview: loading.preview } : { phase: 'open' }
+          publish()
+        }
       }
     },
     closeHistoricalPreview() {
-      previewRequest += 1
-      previewingRevisionId = null
-      if (historicalPreview === null) { publish(); return }
-      historicalPreview = null
+      if (activity.phase === 'applying-history') activity.preview = null
+      else if (activity.phase === 'loading-history' || activity.phase === 'showing-history') activity = { phase: 'open' }
+      else return
       publish()
     },
     async createCurrentRevisionFromHistory(schemaRevisionId) {
-      if (input || preparing || proposal || disposed) throw new Error(blocked() ?? 'Editor busy.')
-      if (creatingFromRevisionId !== null)
-        throw new Error('A historical revision is already being applied.')
+      if (activity.phase === 'applying-history') throw new Error('A historical revision is already being applied.')
+      if (proposal || !['open', 'loading-history', 'showing-history'].includes(activity.phase))
+        throw new Error(blocked() ?? 'Editor busy.')
       const epoch = replacementVersion
-      creatingFromRevisionId = schemaRevisionId
+      const applying: EditorActivity = {
+        phase: 'applying-history', revisionId: schemaRevisionId, preview: 'preview' in activity ? activity.preview : null,
+      }
+      activity = applying
       publish()
       try {
-        const loaded =
-          historicalPreview?.schemaRevisionId === schemaRevisionId
-            ? historicalPreview
-            : await persistence.getRevision(schemaRevisionId)
+        const loaded = applying.preview?.schemaRevisionId === schemaRevisionId
+          ? applying.preview
+          : await persistence.getRevision(schemaRevisionId)
         await flushPersistence()
-        if (disposed || epoch !== replacementVersion) throw new Error('The template changed while loading history.')
+        if (disposed() || epoch !== replacementVersion) throw new Error('The template changed while loading history.')
         draft = normalizeSchemaDefinition(loaded)
         draftVersion += 1
         replacementVersion += 1
-        historicalPreview = null
+        applying.preview = null
         extractableSchemaRevisionId = null
         // Restored content is not the current suggestion's: the new revision records no declaration.
         sourceCoverage = null
@@ -872,7 +884,7 @@ export function createSchemaEditorController(
         publish()
         const savingEpoch = replacementVersion
         const created = await flushPersistence()
-        if (disposed || savingEpoch !== replacementVersion) throw new Error('The template changed while saving history.')
+        if (disposed() || savingEpoch !== replacementVersion) throw new Error('The template changed while saving history.')
         if (!created)
           throw new Error('A durable Extraction Template is required.')
         if (draft === null || !sameSchemaDefinition(draft, created)) {
@@ -881,15 +893,16 @@ export function createSchemaEditorController(
         }
         replacementVersion += 1
         extractableSchemaRevisionId = created.schemaRevisionId
-        historicalPreview = null
         options.onCommitMessage?.(
           `Created from Template Revision ${loaded.revisionNumber}`,
         )
         publish()
         return created
       } finally {
-        creatingFromRevisionId = null
-        if (!disposed) publish()
+        if (activity === applying) {
+          activity = applying.preview ? { phase: 'showing-history', preview: applying.preview } : { phase: 'open' }
+          publish()
+        }
       }
     },
 
@@ -898,6 +911,7 @@ export function createSchemaEditorController(
       return persistence.modelContext(revision)
     },
     reloadCurrent() {
+      if (persistence.saveState()?.status === 'saving') return null
       const previousRevisionId = persistence.saveState()?.acknowledged.schemaRevisionId
       const revision = persistence.reloadCurrent()
       if (!revision) return null
@@ -907,7 +921,7 @@ export function createSchemaEditorController(
       if (revision.schemaRevisionId !== previousRevisionId) sourceCoverage = null
       draftVersion += 1
       replacementVersion += 1
-      generationError = null
+      if (generation.phase === 'failed') generation = { phase: 'idle' }
       extractableSchemaRevisionId = revision.schemaRevisionId
       publish()
       return revision
@@ -919,33 +933,32 @@ export function createSchemaEditorController(
     async reset() {
       writable()
       const epoch = replacementVersion
-      preparing = true
+      const reservation: EditorActivity = { phase: 'preparing' }
+      activity = reservation
       publish()
       try {
         await flushPersistence()
-        if (disposed || epoch !== replacementVersion) throw new Error('The template changed while clearing.')
-        generationAbort?.abort()
-        generating = false
-        generationError = null
+        if (activity !== reservation || epoch !== replacementVersion) throw new Error('The template changed while clearing.')
+        stopGeneration()
         draft = null
         sourceCoverage = null
         draftVersion += 1
         replacementVersion += 1
-        historicalPreview = null
         extractableSchemaRevisionId = null
       } finally {
-        preparing = false
+        if (activity === reservation) activity = { phase: 'open' }
         publish()
       }
     },
 
     dispose() {
-      disposed = true
+      activity = { phase: 'disposed' }
       unsubscribeSave()
       historyAbort?.abort()
-      generationAbort?.abort()
+      stopGeneration()
       persistence.dispose()
       listeners.clear()
+      publish()
     },
   }
 }

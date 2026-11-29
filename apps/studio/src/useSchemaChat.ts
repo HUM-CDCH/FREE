@@ -43,6 +43,16 @@ export type ChatMsg =
   | { role: 'instruction'; id: string }
 
 /** Where a chat is kept: its Project Context, and the Source Document open now. */
+type ChatRequest = { controller: AbortController; operationId: string }
+type EditRequest = ChatRequest & { restoreMessage: () => void }
+type EditPhase =
+  | { phase: 'idle' }
+  | { phase: 'preparing' | 'requesting' | 'stopping-preparation'; request: EditRequest }
+type QuestionPhase =
+  | { phase: 'idle' }
+  | { phase: 'failed'; message: string }
+  | { phase: 'requesting'; text: string; request: ChatRequest }
+
 export type ChatScope = { projectContextId: string; sourceDocumentId: string; name: string }
 
 const clamp = (text: string) => text.slice(0, PROJECT_CHAT_TEXT_LIMIT)
@@ -202,20 +212,26 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   const { pending, reset: resetProposal } = proposalReview
   const resetInstructions = instructions.reset
   const [input, setInput] = useState('')
-  const [loading, setLoading] = useState(false)
-  const abortRef = useRef<AbortController | null>(null)
-  /** The running edit's operation ID: Stop cancels it on the server (Task 6) and Discard names it (Task 7). */
-  const editOperationRef = useRef<string | null>(null)
-  const [asking, setAsking] = useState<string | null>(null)
-  const [askError, setAskError] = useState<string | null>(null)
-  const askAbortRef = useRef<AbortController | null>(null)
-  /** The running question's operation ID: Stop cancels it on the server, not only the wait for it. */
-  const askOperationRef = useRef<string | null>(null)
+  const [edit, setEditState] = useState<EditPhase>({ phase: 'idle' })
+  const editRef = useRef(edit)
+  const setEdit = useCallback((next: EditPhase) => {
+    editRef.current = next
+    setEditState(next)
+  }, [])
+  const loading = edit.phase !== 'idle'
+  const [question, setQuestionState] = useState<QuestionPhase>({ phase: 'idle' })
+  const questionRef = useRef(question)
+  const setQuestion = useCallback((next: QuestionPhase) => {
+    questionRef.current = next
+    setQuestionState(next)
+  }, [])
   useEffect(() => () => {
-    abortRef.current?.abort()
-    abortRef.current = null
-    askAbortRef.current?.abort()
-    askAbortRef.current = null
+    const edit = editRef.current
+    const question = questionRef.current
+    editRef.current = { phase: 'idle' }
+    questionRef.current = { phase: 'idle' }
+    if (edit.phase !== 'idle') edit.request.controller.abort()
+    if (question.phase === 'requesting') question.request.controller.abort()
   }, [])
   // What a reloaded page found (spec, *What the schema panel does on load*): running operations to show and poll, a
   // finished generation to save onto its base, an unreviewed proposal to reopen.
@@ -233,9 +249,9 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
 
   const reset = useCallback(
     (clearConversation = false) => {
-      abortRef.current?.abort()
-      abortRef.current = null
-      setLoading(false)
+      const edit = editRef.current
+      setEdit({ phase: 'idle' })
+      if (edit.phase !== 'idle') edit.request.controller.abort()
       resetProposal()
       setExtractRequest(null)
       setHeard(null)
@@ -246,19 +262,18 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
         setDrawerOpen(null)
       }
     },
-    [resetInstructions, resetProposal],
+    [resetInstructions, resetProposal, setEdit],
   )
   const clearConversation = useCallback(async () => {
     await clearLog()
-    askAbortRef.current?.abort()
-    askAbortRef.current = null
-    setAsking(null)
-    setAskError(null)
+    const question = questionRef.current
+    setQuestion({ phase: 'idle' })
+    if (question.phase === 'requesting') question.request.controller.abort()
     reset(true)
     // A stored chat still on its way is not brought back; what is said next names its document again.
     restored.current = true
     shownDocument.current = null
-  }, [clearLog, reset])
+  }, [clearLog, reset, setQuestion])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)
   const observedReplacementVersion = useRef(replacementVersion)
@@ -275,7 +290,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   /** `direct`: a template change the chat decided on, said as the assistant's and proposed as it is, with the
    *  conversation the request to change results was sent with. */
   async function send(text: string, offer?: ChatOffer | null, direct?: { history: ChatHistory }, where?: ChatWhere | null) {
-    if (!text.trim() || loading || pending) return
+    if (!text.trim() || editRef.current.phase !== 'idle' || pending) return
     setDrawerOpen(true)
     const userMsg = text.trim()
     const sent: ChatMsg = direct ? { role: 'assistant', text: `${TEMPLATE_CHANGE_INTRO}${userMsg}` } : { role: 'user', text: userMsg }
@@ -287,16 +302,28 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const keepSent = () => { if (!kept) { kept = true; keep(shown) } }
     const say = (message: string) => { keepSent(); appendMessage(message) }
     if (!direct) setInput('')
-    setLoading(true)
-    const controller = new AbortController()
-    abortRef.current = controller
-    // A new user action, a new ID (spec, *Client IDs*): Studio replays the same one if the POST is repeated.
-    const operationId = crypto.randomUUID()
-    editOperationRef.current = operationId
+    const request: EditRequest = {
+      controller: new AbortController(),
+      // A new user action, a new ID (spec, *Client IDs*): Studio replays the same one if the POST is repeated.
+      operationId: crypto.randomUUID(),
+      restoreMessage() {
+        setMessages((current) => current.filter((message) => message !== sent))
+        keep(shown.filter((message) => message !== sent))
+        if (!direct) setInput(userMsg)
+      },
+    }
+    const { controller, operationId } = request
+    const ownsRequest = () => {
+      const edit = editRef.current
+      return edit.phase !== 'idle' && edit.request === request
+    }
+    const current = () => ownsRequest() && editRef.current.phase !== 'stopping-preparation'
+    setEdit({ phase: 'preparing', request })
 
     const versionBeforeFlush = schema.snapshot().draftVersion
     try {
       const modelContext = await schema.requestModelEdit()
+      if (!current()) return
       if (schema.snapshot().draftVersion !== versionBeforeFlush) {
         say('Template changed while the request was running. Send the request again.')
         return
@@ -306,6 +333,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
       const originalSchemaRevisionId = modelContext.schemaRevisionId
       // The conversation goes with the message (the instructions before the first schema, then this chat), its latest
       // part where it is long.
+      setEdit({ phase: 'requesting', request })
       const response = await requestSchemaEdit(
         modelContext,
         userMsg,
@@ -316,6 +344,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
         !!direct,
         where ?? null,
       )
+      if (!current()) return
       const currentAfterResponse = schema.snapshot()
       if (
         currentAfterResponse.draftVersion !== originalDraftVersion ||
@@ -365,54 +394,36 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
           reveal(schemaAncestorIds(proposal.reviewNodes, new Set(proposal.changes.map(({ id }) => id))))
         }
       }
-    } catch (err) {
-      if (abortRef.current !== controller) return
-      if (
-        typeof err === 'object' &&
-        err !== null &&
-        'name' in err &&
-        err.name === 'AbortError'
-      ) {
-        // Stopped by the researcher: the message is taken back to edit and send again (a template change the chat
-        // proposed is dropped). A turn to this document stays.
-        setMessages((current) => current.filter((message) => message !== sent))
-        keep(shown.filter((message) => message !== sent))
-        if (!direct) setInput(userMsg)
-      } else {
-        // The sent message stays in the conversation above the error; the composer stays empty for the next one.
-        say(`Error: ${err instanceof Error ? err.message : 'Request failed'}`)
-      }
+    } catch (error) {
+      if (current()) say(`Error: ${error instanceof Error ? error.message : 'Request failed'}`)
     } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null
-        editOperationRef.current = null
-        setLoading(false)
-      }
+      if (ownsRequest()) setEdit({ phase: 'idle' })
     }
   }
 
   function cancel() {
-    // A user's Stop: cancel the proposal on the server, then stop waiting. The unmount cleanup only aborts.
-    const operationId = editOperationRef.current
-    if (operationId)
+    const edit = editRef.current
+    if (edit.phase === 'idle' || edit.phase === 'stopping-preparation') return
+    const { operationId, controller, restoreMessage } = edit.request
+    // Preparation may still be flushing an append. Keep its reservation until it settles.
+    setEdit(edit.phase === 'preparing' ? { phase: 'stopping-preparation', request: edit.request } : { phase: 'idle' })
+    if (edit.phase === 'requesting')
       void deleteModelOperation(`edit:${operationId}`).catch(() =>
         appendMessage('The request could not be stopped on the server; it may still be running and will show as an earlier request after a reload.'),
       )
-    abortRef.current?.abort()
+    controller.abort()
+    restoreMessage()
   }
 
   function stopAsking() {
-    // The reply is not waited for, so nothing is recorded: the message returns ahead of anything typed since.
-    if (asking === null) return
-    const operationId = askOperationRef.current
-    askOperationRef.current = null
-    // Already answered, or gone: there is nothing left to stop.
-    if (operationId) void deleteModelOperation(`chat:${operationId}`).catch(() => {})
-    askAbortRef.current?.abort()
-    askAbortRef.current = null
-    setAsking(null)
+    // Nothing was recorded: the message returns ahead of anything typed since.
+    const question = questionRef.current
+    if (question.phase !== 'requesting') return
+    setQuestion({ phase: 'idle' })
+    void deleteModelOperation(`chat:${question.request.operationId}`).catch(() => {})
+    question.request.controller.abort()
     const typed = instructions.draft.trim()
-    instructions.setDraft(typed ? `${asking}\n${typed}` : asking)
+    instructions.setDraft(typed ? `${question.text}\n${typed}` : question.text)
   }
 
   // A message before the first schema asks the model what it is: a question is answered from the document, a message
@@ -423,28 +434,26 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const fromDraft = message === undefined
     const text = (message ?? instructions.draft).trim()
     const projectContextId = schema.operationScope()?.projectContextId
-    if (!text || asking !== null) return
+    const before = questionRef.current
+    if (!text || before.phase === 'requesting') return
     if (fromDraft) instructions.setDraft('')
     if (!projectContextId || !sourceRepresentationId) {
       instructions.add(text)
       return
     }
-    const controller = new AbortController()
-    askAbortRef.current = controller
-    setAskError(null)
-    setAsking(text)
-    const operationId = crypto.randomUUID()
-    askOperationRef.current = operationId
+    const request = { controller: new AbortController(), operationId: crypto.randomUUID() }
+    const operation: QuestionPhase = { phase: 'requesting', text, request }
+    setQuestion(operation)
     try {
       const reply = await requestSchemaChat(
         { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
         text,
-        controller.signal,
-        operationId,
+        request.controller.signal,
+        request.operationId,
         boundedHistory(instructions.history),
         offer ? offerText(offer.card) : null,
       )
-      if (askAbortRef.current !== controller) return
+      if (questionRef.current !== operation) return
       // Only a no: shown with the reply, never kept for generation.
       if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }]))
       // Before the first template there are no results to change: said, and nothing else.
@@ -457,17 +466,12 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
         hear(reply.action === 'extract' ? 'generate' : reply.action, offer)
       }
       else instructions.add(text, reply.kind === 'answer' ? reply.answer : undefined)
-    } catch (err) {
-      if (askAbortRef.current !== controller) return
-      // Nothing was recorded: the message goes back to the composer to send again.
+    } catch (error) {
+      if (questionRef.current !== operation) return
       instructions.setDraft(text)
-      setAskError(`Could not send the message: ${err instanceof Error ? err.message : 'Request failed'}`)
+      setQuestion({ phase: 'failed', message: `Could not send the message: ${error instanceof Error ? error.message : 'Request failed'}` })
     } finally {
-      if (askAbortRef.current === controller) {
-        askAbortRef.current = null
-        askOperationRef.current = null
-        setAsking(null)
-      }
+      if (questionRef.current === operation) setQuestion({ phase: 'idle' })
     }
   }
 
@@ -477,8 +481,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     input,
     setInput,
     loading,
-    asking,
-    askError,
+    asking: question.phase === 'requesting' ? question.text : null,
+    askError: question.phase === 'failed' ? question.message : null,
     proposalReview,
     recovery,
     unsaved: log.unsaved,

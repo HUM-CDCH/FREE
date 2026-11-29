@@ -32,8 +32,8 @@ export const batchSchemaSuggestionCreateFromSpreadsheetRequestSchema = z
   })
   .strict()
 
-/** A retry names the attempt it follows, so a repeated POST replays its successor instead of starting another. */
-export const batchSchemaSuggestionRetryRequestSchema = z
+/** Apply and retry name the attempt the client saw. */
+export const batchSchemaSuggestionAttemptRequestSchema = z
   .object({ expectedAttempt: z.number().int().positive() })
   .strict()
 

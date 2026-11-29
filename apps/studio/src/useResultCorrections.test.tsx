@@ -147,3 +147,20 @@ it('stops a proposal being asked for, on the server too', async () => {
   expect(hook.result.current.busy).toBeNull()
   expect(say).not.toHaveBeenCalled()
 })
+
+it('drops a late proposal and rerun after changing snapshots of the same Extraction', async () => {
+  const response = Promise.withResolvers<ResultCorrectionProposal>()
+  requestResultCorrections.mockReturnValueOnce(response.promise)
+  const { hook, say } = setup()
+  let proposing!: Promise<void>
+  act(() => { proposing = hook.result.current.propose('Record 12 is missing', []) })
+  hook.rerender({ target: { ...TARGET, snapshotVersion: 2 } })
+  await act(async () => {
+    response.resolve({ ...PROPOSAL, rerun: 'Record 12 is not in the results.' })
+    await proposing
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.rerun).toBeNull()
+  expect(hook.result.current.busy).toBeNull()
+  expect(say).not.toHaveBeenCalled()
+})

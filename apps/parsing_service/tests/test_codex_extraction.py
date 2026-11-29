@@ -19,7 +19,7 @@ SCHEMA = {"type": "object", "properties": {"identifier": {"type": "string"}},
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     def configure(*, activity=None, usage=True, input_tokens=100, output_tokens=20, window=272000,
-                  status="completed", hang=False, stall=False, catalog=None):
+                  status="completed", hang=False, stall=False, catalog=None, emit_reply=True):
         script = tmp_path / "fake-codex"
         recorded = tmp_path / "requests.jsonl"
         script.write_text(f"#!{sys.executable}\n" + """
@@ -49,14 +49,16 @@ for line in sys.stdin:
             time.sleep(60)
         if settings['activity']:
             emit({'method': 'item/started', 'params': {'item': {'type': settings['activity']}}})
-        emit({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': '{"identifier":"FREE-LOCAL-001"}'}}})
         if settings['usage']:
             emit({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'total': {'inputTokens': settings['input_tokens'], 'outputTokens': settings['output_tokens']},
                 'modelContextWindow': settings['window']}}})
+        if settings['emit_reply']:
+            emit({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': '{"identifier":"FREE-LOCAL-001"}'}}})
         emit({'method': 'turn/completed', 'params': {'turn': {'status': settings['status']}}})
 """.replace("SETTINGS", repr(dict(activity=activity, usage=usage, input_tokens=input_tokens,
-              output_tokens=output_tokens, window=window, status=status, hang=hang, stall=stall, catalog=catalog))).replace("RECORDED", repr(str(recorded))))
+              output_tokens=output_tokens, window=window, status=status, hang=hang, stall=stall, catalog=catalog,
+              emit_reply=emit_reply))).replace("RECORDED", repr(str(recorded))))
         script.chmod(0o700)
         monkeypatch.setenv("KEI_CODEX_BINARY", str(script))
         return recorded
@@ -93,6 +95,7 @@ def test_tools_and_compaction_are_refused(server, activity):
 
 @pytest.mark.parametrize('settings', [
     {'usage': False}, {'input_tokens': 50000}, {'window': 8192}, {'output_tokens': 8193}, {'status': 'failed'},
+    {'emit_reply': False},
 ])
 def test_unverified_or_exceeded_budgets_and_failed_turns_are_refused(server, settings):
     server(**settings)

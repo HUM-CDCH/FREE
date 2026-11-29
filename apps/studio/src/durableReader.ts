@@ -33,6 +33,17 @@ const older = (a: DurableState, b: DurableState) => a.controlVersion < b.control
   (a.snapshotVersion < b.snapshotVersion || a.snapshotVersion === b.snapshotVersion &&
     (a.feedbackVersion < b.feedbackVersion || (a.assessmentVersion ?? 0) < (b.assessmentVersion ?? 0)))
 
+type ReadOperation = {
+  controller: AbortController
+  answered: (() => void)[]
+  next: 'poll' | 'immediate'
+}
+
+type ReaderPhase =
+  | { phase: 'dormant' | 'failed' | 'disposed' }
+  | { phase: 'waiting'; timer?: ReturnType<typeof setTimeout> }
+  | { phase: 'reading' | 'suspending'; operation: ReadOperation }
+
 /**
  * The workspace's one reader of an Extraction's durable state; `seed` gives its status until the first read. It reads
  * 1.5 s after each read while the run can change by itself (also while the server awaits the current snapshot's review
@@ -44,11 +55,10 @@ export function createDurableReader(seed: ExtractionAttempt) {
   const id = seed.extractionId
   let reading: DurableReading = { state: null, latestPage: null, pageError: null, connection: 'connected', error: null }
   const listeners = new Set<() => void>()
-  let listening = false, disposed = false, reads = 0, consumers = 0, failures = 0
-  let inFlight: AbortController | null = null, again = false, forced = false, suspended = false
+  let phase: ReaderPhase = { phase: 'dormant' }
+  let consumers = 0, failures = 0
   /** The newest receipt's controlVersion: an observation below it was read before that command answered. */
   let floor = -1
-  let timer: ReturnType<typeof setTimeout> | undefined
   /** `refresh()` calls the next read answers. */
   let waiting: (() => void)[] = []
 
@@ -66,23 +76,37 @@ export function createDurableReader(seed: ExtractionAttempt) {
   const onFocus = () => { if (!quick()) trigger() }
   const onVisibility = () => {
     if (!document.hidden) return trigger()
-    // Hidden mid-read: that read stops too (its values read, its retries); it is no failure, and its callers wait for
-    // the read on return.
-    if (inFlight) { suspended = true; inFlight.abort() }
+    if (phase.phase === 'reading') {
+      const { operation } = phase
+      phase = { phase: 'suspending', operation }
+      operation.controller.abort()
+    }
   }
 
   function trigger() {
-    if (disposed) return
-    if (inFlight) { again = true; return }
-    if (document.hidden || reading.connection === 'failed' && !forced) return
-    clearTimeout(timer)
-    void read()
+    switch (phase.phase) {
+      case 'dormant':
+      case 'disposed':
+      case 'suspending':
+        return
+      case 'reading':
+        phase.operation.next = 'immediate'
+        return
+      case 'failed':
+        if (waiting.length === 0) return
+        break
+      case 'waiting':
+        clearTimeout(phase.timer)
+        phase = { phase: 'waiting' }
+        break
+    }
+    if (!document.hidden) void read()
   }
 
   /** The status first: a slow values read must not hold back the run button. */
   function acceptState(state: DurableState) {
     const previous = reading.state
-    if (disposed || state.controlVersion < floor || previous && older(state, previous)) return
+    if (state.controlVersion < floor || previous && older(state, previous)) return
     publish({ state: previous && JSON.stringify(previous) === JSON.stringify(state) ? previous : state, connection: 'connected', error: null })
   }
 
@@ -98,47 +122,59 @@ export function createDurableReader(seed: ExtractionAttempt) {
     })
   }
 
+  function finishRead(operation: ReadOperation, delay: number | null) {
+    const current = phase
+    if ((current.phase !== 'reading' && current.phase !== 'suspending') || current.operation !== operation) return
+    if (current.phase === 'suspending') {
+      // A hidden tab owes its callers a fresh read when it becomes visible again.
+      waiting = [...operation.answered, ...waiting]
+      phase = { phase: 'waiting' }
+      if (!document.hidden) trigger()
+      return
+    }
+
+    for (const done of operation.answered) done()
+    if (delay === null) phase = { phase: 'failed' }
+    else phase = { phase: 'waiting', timer: setTimeout(trigger, delay) }
+    if (operation.next === 'immediate') trigger()
+  }
+
   async function read() {
-    const controller = new AbortController(), answered = waiting
-    inFlight = controller; waiting = []; forced = false; reads += 1
-    let delay: number | null = null, resumes = false
+    const operation: ReadOperation = { controller: new AbortController(), answered: waiting, next: 'poll' }
+    waiting = []
+    phase = { phase: 'reading', operation }
+    const { signal } = operation.controller
+    let delay: number | null = null
     try {
-      const next = await readDurable(id, controller.signal, reading.latestPage, consumers > 0, acceptState)
-      if (disposed) return
+      const next = await readDurable(id, signal, reading.latestPage, consumers > 0, (state) => {
+        if (!signal.aborted) acceptState(state)
+      })
+      if (signal.aborted) return
       failures = 0
       accept(next)
       delay = quick() ? LIVE_MS : SETTLED_MS
     } catch (error) {
-      if (disposed) return
-      // A refresh() hidden mid-read stays forced, so it also restarts a stopped reader; if the tab showed again
-      // before the abort landed, `again` restarts it now (trigger() waits while hidden).
-      if (suspended) { resumes = true; forced ||= answered.length > 0; waiting = [...answered, ...waiting] }
-      else {
-        const transient = transientReadError(error)
-        publish({
-          connection: transient ? 'reconnecting' : 'failed',
-          error: error instanceof ApiRequestError && (error.status === 403 || error.status === 404) ? EXTRACTION_UNAVAILABLE
-            : transient && live() ? MONITOR_DISCONNECTED : transient || !(error instanceof Error) ? 'Unable to update saved results.' : error.message,
-        })
-        if (transient) delay = Math.min(SETTLED_MS, (quick() ? LIVE_MS : SETTLED_MS) * 2 ** failures++)
-      }
+      if (signal.aborted) return
+      const transient = transientReadError(error)
+      publish({
+        connection: transient ? 'reconnecting' : 'failed',
+        error: error instanceof ApiRequestError && (error.status === 403 || error.status === 404) ? EXTRACTION_UNAVAILABLE
+          : transient && live() ? MONITOR_DISCONNECTED : transient || !(error instanceof Error) ? 'Unable to update saved results.' : error.message,
+      })
+      if (transient) delay = Math.min(SETTLED_MS, (quick() ? LIVE_MS : SETTLED_MS) * 2 ** failures++)
     } finally {
-      inFlight = null; suspended = false
-      if (!resumes) for (const done of answered) done()
+      finishRead(operation, delay)
     }
-    // A subscriber may have disposed the reader while it published.
-    if (disposed) return
-    if (again) { again = false; trigger() }
-    else if (delay !== null) timer = setTimeout(trigger, delay)
   }
 
   function listen() {
-    if (listening || disposed) return
-    listening = true
+    if (phase.phase !== 'dormant') return
+    const first: ReaderPhase = { phase: 'waiting' }
+    phase = first
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onVisibility)
     // Deferred, so a page consumer that registers in the same commit is known to the first read.
-    void Promise.resolve().then(() => { if (reads === 0) trigger() })
+    queueMicrotask(() => { if (phase === first) trigger() })
   }
 
   return {
@@ -152,7 +188,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
     /** Reads the latest values too while the returned release is not called (DurableResults, mounted). */
     wantPages() {
       consumers += 1
-      if (listening && behind()) trigger()
+      if (phase.phase !== 'dormant' && behind()) trigger()
       listen()
       let held = true
       return () => { if (held) { held = false; consumers -= 1 } }
@@ -160,15 +196,14 @@ export function createDurableReader(seed: ExtractionAttempt) {
     /** Reads again after a command or a save, never answered by a read already in flight; also ends `failed`. */
     refresh() {
       return new Promise<void>(resolve => {
-        if (disposed) return resolve()
+        if (phase.phase === 'disposed') return resolve()
         waiting.push(resolve)
-        forced = true
         listen()
         trigger()
       })
     },
     acceptReceipt(receipt: ControlReceipt) {
-      if (disposed) return
+      if (phase.phase === 'disposed') return
       // Also before the first observation: a read already in flight is older than this command and must not land.
       floor = Math.max(floor, receipt.controlVersion)
       const state = reading.state
@@ -177,9 +212,13 @@ export function createDurableReader(seed: ExtractionAttempt) {
         publish({ state: { ...state, controlVersion: receipt.controlVersion, status: receipt.status, pendingResume: receipt.pendingResume } })
     },
     dispose() {
-      disposed = true
-      inFlight?.abort()
-      clearTimeout(timer)
+      const previous = phase
+      phase = { phase: 'disposed' }
+      if (previous.phase === 'waiting') clearTimeout(previous.timer)
+      if (previous.phase === 'reading' || previous.phase === 'suspending') {
+        previous.operation.controller.abort()
+        for (const done of previous.operation.answered) done()
+      }
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onVisibility)
       listeners.clear()

@@ -115,6 +115,18 @@ describe('startIngestionPolling', () => {
     running.stop()
   })
 
+  it('leaves no timer when the consumer stops in response to a listing', async () => {
+    const running = startIngestionPolling({
+      list: async () => empty,
+      onReading: () => running.stop(),
+      busy: () => false,
+      isHidden: () => false,
+      onVisible: () => () => {},
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('stop aborts the read in flight and ignores its result', async () => {
     let signal: AbortSignal | undefined
     const read = Promise.withResolvers<SourceIngestionListing>()

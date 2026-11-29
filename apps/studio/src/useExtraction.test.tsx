@@ -19,7 +19,7 @@ function attempt(extractionId: string, executionStatus: ExtractionAttempt['execu
 
 /** The server: `post` answers an admission, `read` the status read of an admitted identity. Every request is kept. */
 function server({ post, read }: {
-  post: (body: { id: string }) => Response
+  post: (body: { id: string }, signal: AbortSignal | undefined) => Response | Promise<Response>
   read?: (id: string, signal: AbortSignal | undefined) => Response | Promise<Response>
 }) {
   const posts: Array<{ id: string }> = []
@@ -29,7 +29,7 @@ function server({ post, read }: {
     if (url === '/api/extractions' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body)) as { id: string }
       posts.push(body)
-      return post(body)
+      return post(body, init.signal ?? undefined)
     }
     const id = /^\/api\/extractions\/([^/]+)$/.exec(url)?.[1]
     if (id) {
@@ -201,6 +201,22 @@ describe('durable status ownership', () => {
     rerender({ documentKey: 'another document', initialAttempt: reopened })
     expect(result.current.attempt).toEqual(reopened)
     expect(result.current.canRun).toBe(true)
+  })
+
+  it('drops a late admission when starting and switching documents happen in the same render', async () => {
+    const response = Promise.withResolvers<Response>()
+    let oldSignal: AbortSignal | undefined
+    const { posts } = server({ post: (_, signal) => { oldSignal = signal; return response.promise } })
+    const { result, rerender, onAdmitted } = render()
+    const reopened = attempt('51000000-0000-4000-8006-000000000003', 'STOPPED')
+    act(() => {
+      void result.current.runExtraction(method, target)
+      rerender({ documentKey: 'another document', initialAttempt: reopened })
+    })
+    expect(oldSignal?.aborted).toBe(true)
+    await act(async () => { response.resolve(Response.json(attempt(posts[0]!.id), { status: 201 })) })
+    expect(result.current.attempt).toEqual(reopened)
+    expect(onAdmitted).not.toHaveBeenCalled()
   })
 
   // A late read of an acknowledged one is the reader's (durableReader.test.tsx).

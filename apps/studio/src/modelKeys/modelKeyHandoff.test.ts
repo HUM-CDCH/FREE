@@ -86,6 +86,26 @@ describe('sendModelKeys', () => {
     })
   })
 
+  it('keeps queued handoffs distinct when the account changes during a send', async () => {
+    const otherAccount = '10000000-0000-4000-8000-000000000002'
+    saveModelKey(ACCOUNT, connection, 'sk-test-first')
+    saveModelKey(otherAccount, connection, 'sk-test-other')
+    const first = Promise.withResolvers<Response>()
+    request.mockImplementationOnce(() => first.promise)
+
+    const running = sendModelKeys(ACCOUNT)
+    const followUp = sendModelKeys(ACCOUNT, [REMOVED_ID])
+    setModelKeyAccount(otherAccount)
+    const other = ensureModelKeysSent()
+    expect(other).not.toBe(followUp)
+
+    first.resolve(Response.json({ accepted: [ID] }))
+    await Promise.all([running, followUp, other])
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(sentBody(1)).toMatchObject({ account: ACCOUNT, keys: { [REMOVED_ID]: null } })
+    expect(sentBody(2)).toMatchObject({ account: otherAccount, keys: { [ID]: { key: 'sk-test-other' } } })
+  })
+
   it('a failed request resolves, and its removals are sent with the next call', async () => {
     request.mockRejectedValueOnce(new TypeError('Failed to fetch'))
     await expect(sendModelKeys(ACCOUNT, [REMOVED_ID])).resolves.toBeUndefined()

@@ -86,8 +86,9 @@ describe('Batch Template Suggestion requests', () => {
   })
 
   it('applying a suggestion starts no model work and sends no keys: it only saves the settled result', async () => {
-    await applyBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId)
+    await applyBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId, 1)
 
     expect(requests).toEqual([`POST /api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply`])
+    expect(bodies.at(-1)).toEqual({ expectedAttempt: 1 })
   })
 })

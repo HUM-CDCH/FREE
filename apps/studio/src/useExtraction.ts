@@ -55,20 +55,19 @@ type UseExtractionOptions = {
   documentKey?: string
 }
 
-/**
- * One watch over a single Extraction's admission. Every read and callback is bound to the monitor that started it, so a
- * late response for a previous Source Document or Extraction is ignored. Once admitted, the workspace's durable reader
- * for that Extraction follows its status.
- */
-type Monitor = {
+/** An unanswered admission owns the original request and identity until a read or replay settles it. */
+type AdmissionRequest = {
   extractionId: string
   isRerun: boolean
-  /** A read failed; it is read again only through `reconnect()`. */
-  paused: boolean
-  controller: AbortController
-  /** The request this monitor posted, when the server has not acknowledged it (JSON). */
-  unacknowledged?: string
+  request: ExtractionRunRequest
 }
+
+type Admission =
+  | { phase: 'idle' }
+  | { phase: 'posting' | 'reconciling'; pending: AdmissionRequest; controller: AbortController }
+  | { phase: 'disconnected'; pending: AdmissionRequest; error: string }
+
+const IDLE_ADMISSION: Admission = { phase: 'idle' }
 
 const TERMINAL: ReadonlySet<ExtractionAttempt['executionStatus']> = new Set(['COMPLETED', 'FAILED', 'STOPPED'])
 
@@ -116,10 +115,13 @@ export function useExtraction({
   const [attempt, setAttempt] = useState<ExtractionAttempt | null>(initialAttempt)
   const currentAttemptRef = useRef(attempt)
   useLayoutEffect(() => { currentAttemptRef.current = attempt })
-  const [admitting, setAdmitting] = useState(false)
-  const [unansweredAdmission, setUnansweredAdmission] = useState(false)
-  const [monitorError, setMonitorError] = useState<string | null>(null)
-  const monitorRef = useRef<Monitor | null>(null)
+  const [admission, setAdmission] = useState<Admission>(IDLE_ADMISSION)
+  // The ref guards commands and responses that can arrive before React paints the transition.
+  const admissionRef = useRef(admission)
+  function transition(next: Admission) {
+    admissionRef.current = next
+    setAdmission(next)
+  }
   /** The run this page started, so either observer's terminal report says whether it was a re-run. Only the page that
    *  started a run knows, so a restored run, or one started elsewhere, is not called one. */
   const startedRef = useRef<{ extractionId: string; isRerun: boolean } | null>(null)
@@ -138,69 +140,57 @@ export function useExtraction({
       onTerminalRef.current(next, isRerun)
   }, [])
 
-  function stopMonitor() {
-    monitorRef.current?.controller.abort()
-    monitorRef.current = null
+  function cancelAdmission() {
+    const previous = admissionRef.current
+    admissionRef.current = IDLE_ADMISSION
+    if (previous.phase === 'posting' || previous.phase === 'reconciling') previous.controller.abort()
   }
 
-  // Reset during render (not in an effect) when the document or the reopened attempt changes, so no frame renders the
-  // previous document's state. A prop catching up to a run admitted here is not a new scope.
-  const [rendered, setRendered] = useState({ documentKey, initialExtractionId: initialAttempt?.extractionId })
+  // Reset during render so a different document or reopened Extraction never shows the previous one's state.
+  // A prop catching up to the attempt already on screen leaves its current admission alone.
+  const [rendered, setRendered] = useState({ documentKey, initialExtractionId: initialAttempt?.extractionId, scope: 0 })
   const documentChanged = rendered.documentKey !== documentKey
   const initialChanged = rendered.initialExtractionId !== initialAttempt?.extractionId
   if (documentChanged || initialChanged) {
-    setRendered({ documentKey, initialExtractionId: initialAttempt?.extractionId })
-    if (documentChanged || initialAttempt?.extractionId !== attempt?.extractionId) {
+    const reset = documentChanged || initialAttempt?.extractionId !== attempt?.extractionId
+    setRendered({ documentKey, initialExtractionId: initialAttempt?.extractionId, scope: rendered.scope + Number(reset) })
+    if (reset) {
       setAttempt(initialAttempt)
-      setAdmitting(false)
-      setUnansweredAdmission(false)
-      setMonitorError(null)
+      setAdmission(IDLE_ADMISSION)
     }
   }
 
-  /**
-   * Reconciles an uncertain admission (POST outcome unknown) with one read of its identity; once found, the durable
-   * reader keyed on it takes over. A read failure pauses the monitor and keeps the last known state; `reconnect()` reads
-   * again. Unlike the reader's, this read may run while the tab is hidden.
-   */
-  async function watch(monitor: Monitor) {
-    const { signal } = monitor.controller
-    const live = () => monitorRef.current === monitor && !signal.aborted
-    if (!live()) return
+  // A new scope cancels even when posting and resetting were batched into the same render.
+  useLayoutEffect(() => cancelAdmission, [rendered.scope])
+
+  function acknowledge(next: ExtractionAttempt, pending: AdmissionRequest) {
+    transition(IDLE_ADMISSION)
+    acceptAttempt(next, pending.isRerun)
+    onAdmittedRef.current?.(next)
+  }
+
+  async function reconcile(pending: AdmissionRequest) {
+    const operation = { phase: 'reconciling' as const, pending, controller: new AbortController() }
+    transition(operation)
+    let extraction: ExtractionAttempt
     try {
-      const { extraction } = await readExtraction(monitor.extractionId, signal)
-      if (!live()) return
-      monitorRef.current = null
-      setUnansweredAdmission(false)
-      acceptAttempt(extraction, monitor.isRerun)
-      onAdmittedRef.current?.(extraction)
+      ({ extraction } = await readExtraction(pending.extractionId, operation.controller.signal))
     } catch (error) {
-      if (!live()) return
-      monitor.paused = true
-      setMonitorError(
-        error instanceof ApiRequestError && (error.status === 403 || error.status === 404)
+      if (admissionRef.current !== operation) return
+      transition({
+        phase: 'disconnected', pending,
+        error: error instanceof ApiRequestError && (error.status === 403 || error.status === 404)
           ? EXTRACTION_UNAVAILABLE
           : MONITOR_DISCONNECTED,
-      )
+      })
+      return
     }
+    if (admissionRef.current === operation) acknowledge(extraction, pending)
   }
 
-  // The previous scope's monitor stops before anything paints; orphaned reads notice the missing monitor and drop their
-  // response.
-  const monitoredDocumentRef = useRef(documentKey)
-  useLayoutEffect(() => {
-    const documentChanged = monitoredDocumentRef.current !== documentKey
-    monitoredDocumentRef.current = documentKey
-    if (documentChanged || (monitorRef.current && monitorRef.current.extractionId !== initialAttempt?.extractionId)) stopMonitor()
-  }, [documentKey, initialAttempt?.extractionId])
-  useEffect(() => () => stopMonitor(), [])
-
   function reconnect() {
-    const monitor = monitorRef.current
-    if (!monitor?.paused) return
-    monitor.paused = false
-    setMonitorError(null)
-    void watch(monitor)
+    const current = admissionRef.current
+    if (current.phase === 'disconnected') void reconcile(current.pending)
   }
 
   /** The latest Extraction's durable reader reports each status it accepts here, the one sink for its controls. */
@@ -210,80 +200,47 @@ export function useExtraction({
     acceptAttempt({ ...previous, executionStatus }, startedRef.current?.extractionId === extractionId && startedRef.current.isRerun)
   }, [acceptAttempt])
 
-  // A new Extraction starts from no Extraction or from one that can no longer continue; any other is controlled with
-  // Pause, Resume, Retry and Stop in Results.
-  const canRun =
-    // App may flush a pending schema draft before supplying its acknowledged revision to runExtraction.
-    reviewTarget !== null &&
-    schemaReady &&
-    !admitting &&
-    !unansweredAdmission &&
-    (!attempt || attempt.executionStatus === 'COMPLETED' || attempt.executionStatus === 'STOPPED') &&
-    !indexing
+  function canAdmit(latest: ExtractionAttempt | null) {
+    return schemaReady && !indexing &&
+      (!latest || latest.executionStatus === 'COMPLETED' || latest.executionStatus === 'STOPPED')
+  }
 
-  /**
-   * Posts the Extraction under a generated identity. Resolves with the persisted attempt once the server has
-   * acknowledged it, or null when the request was definitely refused or its outcome is uncertain. An uncertain outcome
-   * (network failure, gateway error) is reconciled by reading the same identity rather than by posting again, so the
-   * admitted run keeps the method it was requested with (design §7).
-   */
-  async function runRequest(isRerun: boolean, request: ExtractionRunRequest, originalRetry = false) {
-    const running = monitorRef.current
-    const unacknowledged = JSON.stringify(request)
-    const latest = currentAttemptRef.current
-    if (!schemaReady || admitting || indexing ||
-      (latest && latest.executionStatus !== 'COMPLETED' && latest.executionStatus !== 'STOPPED') ||
-      (running !== null && (!running.paused || (running.unacknowledged && running.unacknowledged !== unacknowledged))))
-      return null
-    stopMonitor()
-    const monitor: Monitor = {
-      extractionId: running?.paused && running.unacknowledged === unacknowledged ? running.extractionId : crypto.randomUUID(),
-      unacknowledged,
-      isRerun,
-      paused: false,
-      controller: new AbortController(),
-    }
-    monitorRef.current = monitor
-    startedRef.current = { extractionId: monitor.extractionId, isRerun }
-    setMonitorError(null)
-    setAdmitting(true)
-    setUnansweredAdmission(true)
-    let seed: ExtractionAttempt | null = null
+  // App may flush a pending schema draft before supplying its acknowledged revision to runExtraction.
+  const canRun = reviewTarget !== null && admission.phase === 'idle' && canAdmit(attempt)
+
+  /** A network failure leaves the same identity reserved. Read it before offering a replay. */
+  async function postAdmission(pending: AdmissionRequest, originalRetry: boolean) {
+    const operation = { phase: 'posting' as const, pending, controller: new AbortController() }
+    transition(operation)
+    startedRef.current = { extractionId: pending.extractionId, isRerun: pending.isRerun }
+    let seed: ExtractionAttempt
     try {
-      seed = await requestExtraction({ id: monitor.extractionId, ...request }, monitor.controller.signal)
+      seed = await requestExtraction({ id: pending.extractionId, ...pending.request }, operation.controller.signal)
     } catch (error) {
-      if (monitorRef.current !== monitor || monitor.controller.signal.aborted) return null
+      if (admissionRef.current !== operation) return null
       if (definiteRejection(error)) {
-        monitorRef.current = null
-        setAdmitting(false)
-        setUnansweredAdmission(false)
+        transition(IDLE_ADMISSION)
         const unfinished = error.code === EXTRACTION_IN_PROGRESS && isRecord(error.details) ? error.details.extractionId : null
         if (error.code === SOURCE_REPRESENTATION_SUPERSEDED) onSuperseded?.()
         else if (typeof unfinished === 'string' && onInProgress) onInProgress(serverMessage(error), unfinished)
         else if (ADMISSION_REFUSALS.has(error.code ?? '') && !originalRetry) onMethodChanged?.(serverMessage(error), error.code!)
         else onError(serverMessage(error))
-        return null
+      } else {
+        void reconcile(pending)
+        onAdmissionUncertain?.(pending.extractionId)
       }
+      return null
     }
-    if (monitorRef.current !== monitor || monitor.controller.signal.aborted) return null
-    setAdmitting(false)
-    if (seed) {
-      monitorRef.current = null
-      setUnansweredAdmission(false)
-      acceptAttempt(seed, isRerun)
-      onAdmittedRef.current?.(seed)
-      return seed
-    }
-    onAdmissionUncertain?.(monitor.extractionId)
-    void watch(monitor)
-    return null
+    if (admissionRef.current !== operation) return null
+    acknowledge(seed, pending)
+    return seed
   }
 
-  /** Replays only the unanswered descriptor, including its identity; current page, draft and settings cannot replace it. */
+  /** Replays only the unanswered descriptor, including its identity and the original inputs. */
   function retryAdmission() {
-    const monitor = monitorRef.current
-    if (!monitor?.paused || !monitor.unacknowledged) return Promise.resolve(null)
-    return runRequest(monitor.isRerun, JSON.parse(monitor.unacknowledged) as ExtractionRunRequest, true)
+    const current = admissionRef.current
+    if (current.phase !== 'disconnected' || !canAdmit(currentAttemptRef.current)) return Promise.resolve(null)
+    return postAdmission(current.pending, true)
   }
 
   async function runExtraction(
@@ -292,28 +249,36 @@ export function useExtraction({
     strategy: ExtractionStrategy = 'ARTICLE',
     startPage: number | null = null,
   ) {
-    if (!target?.schemaRevisionId) return null
-    return runRequest(attempt !== null, {
+    const latest = currentAttemptRef.current
+    if (!target?.schemaRevisionId || !canAdmit(latest)) return null
+    const request = {
       sourceRepresentationRevisionId: target.sourceRepresentationId,
       schemaRevisionId: target.schemaRevisionId,
       strategy,
       ...(startPage === null ? {} : { startPage }),
       method,
-    })
+    }
+    const current = admissionRef.current
+    if (current.phase === 'disconnected' && JSON.stringify(current.pending.request) === JSON.stringify(request))
+      return postAdmission(current.pending, false)
+    if (current.phase !== 'idle') return null
+    return postAdmission({
+      extractionId: crypto.randomUUID(), isRerun: latest !== null, request: structuredClone(request),
+    }, false)
   }
 
   return {
     attempt,
     /** A run request is awaiting the server's acknowledgement. */
-    admitting,
+    admitting: admission.phase === 'posting',
     canRun,
     acceptDurableStatus,
     runExtraction,
     /** The uncertain admission's read failed; the last known attempt stays on screen. */
-    monitorError,
+    monitorError: admission.phase === 'disconnected' ? admission.error : null,
     /** Reads the uncertain admission's identity again; never posts. */
     reconnect,
     /** An unanswered admission can be safely replayed with its original inputs when reads cannot find it. */
-    retryAdmission: unansweredAdmission ? retryAdmission : null,
+    retryAdmission: admission.phase === 'idle' ? null : retryAdmission,
   }
 }

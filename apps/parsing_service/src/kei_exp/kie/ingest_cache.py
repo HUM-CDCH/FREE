@@ -8,6 +8,7 @@ import shutil
 import time
 import warnings
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 
 from kei_exp.canonical import canonical_json, sha256_file
@@ -68,30 +69,40 @@ def ingest_step(pdf: Path, cfg: IngestConfig, doc_dir: Path,
     return IngestStep(skipped=skippable is not None, seconds=time.perf_counter() - started, report=artifact.report), artifact
 
 
-def _recover(paths: IngestPaths) -> None:
-    """Undo an interrupted publication, before anything is decided about the cache (spec 5).
+class _Recovery(Enum):
+    NO_SWAP = auto()
+    KEEP_ACCEPTED = auto()
+    RESTORE_PREVIOUS = auto()
+    NO_PROVEN_GENERATION = auto()
 
-    `ingest.old` exists only between the two renames of a publication, so finding one means an earlier run
-    died between them. Which generation survives is not decided by which name it carries: the accepted
-    directory is verified first and wins if it is whole, and only then is the superseded one removed, so the
-    only proven generation is never discarded to tidy up. Staging is never a generation, whatever it holds:
-    an interrupted stage leaves a partial directory behind, and publishing it would accept an artifact whose
-    pages were never all written.
+
+def _interrupted_publication(paths: IngestPaths) -> _Recovery:
+    if not paths.previous.exists():
+        return _Recovery.NO_SWAP
+    if _proven(paths, paths.accepted) is not None:
+        return _Recovery.KEEP_ACCEPTED
+    if _proven(paths, paths.previous) is not None:
+        return _Recovery.RESTORE_PREVIOUS
+    return _Recovery.NO_PROVEN_GENERATION
+
+
+def _recover(paths: IngestPaths) -> None:
+    """Recover an interrupted swap before checking whether the cache matches the recipe (spec 5).
+
+    Staging is never accepted as a generation. A proven accepted generation wins; otherwise the
+    previous generation is restored if its artifact and pages can be proven.
     """
     if paths.staging.exists():
         shutil.rmtree(paths.staging)
-    if not paths.previous.exists():
-        return
-    if _proven(paths, paths.accepted) is not None:
-        shutil.rmtree(paths.previous)
-        return
-    if _proven(paths, paths.previous) is None:
-        # Neither generation can be proven, so nothing is lost by clearing the way for the run that follows.
-        shutil.rmtree(paths.previous)
-        return
-    if paths.accepted.exists():
-        shutil.rmtree(paths.accepted)
-    paths.previous.rename(paths.accepted)
+    match _interrupted_publication(paths):
+        case _Recovery.NO_SWAP:
+            return
+        case _Recovery.KEEP_ACCEPTED | _Recovery.NO_PROVEN_GENERATION:
+            shutil.rmtree(paths.previous)
+        case _Recovery.RESTORE_PREVIOUS:
+            if paths.accepted.exists():
+                shutil.rmtree(paths.accepted)
+            paths.previous.rename(paths.accepted)
 
 
 def _proven(paths: IngestPaths, generation: Path) -> IngestArtifact | None:

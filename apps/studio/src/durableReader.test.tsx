@@ -194,6 +194,17 @@ it('resumes a read the tab hid and showed again before its abort landed', async 
   expect(reader.snapshot().state).toMatchObject({ status: 'RUNNING' })
 })
 
+it('settles refreshes on disposal even when the transport has not acknowledged cancellation', async () => {
+  const { signals } = serve(() => new Promise<Response>(() => {}))
+  const reader = started = createDurableReader(seed())
+  const inFlight = reader.refresh()
+  const queued = reader.refresh()
+  reader.dispose()
+  await Promise.all([inFlight, queued])
+  expect(signals).toHaveLength(1)
+  expect(signals[0]?.aborted).toBe(true)
+})
+
 it('schedules nothing once a subscriber disposes the reader while it publishes', async () => {
   serve(() => Response.json(state()))
   const reader = started = createDurableReader(seed())

@@ -10,7 +10,7 @@ import {
   batchSchemaSuggestionCreateRequestSchema,
   batchSchemaSuggestionListResponseSchema,
   batchSchemaSuggestionResponseSchema,
-  batchSchemaSuggestionRetryRequestSchema,
+  batchSchemaSuggestionAttemptRequestSchema,
 } from '../shared/batchSchemaSuggestion.contract.js'
 import { batchSourceCoverageSchema, type BatchSourceCoverage } from '../shared/schemaSuggestionSource.contract.js'
 import type { SpreadsheetColumn } from './_spreadsheet_schema.js'
@@ -242,19 +242,25 @@ export function createResearcherApiHandlers(
   }
 
   /** Saves the settled result as an Extraction Schema, once; a repeat answers the schema it saved. */
-  const apply = async (url: URL, id: string) => {
+  const apply = async (request: Request, url: URL, id: string) => {
     const projectContextId = projectId(url)
+    const parsed = batchSchemaSuggestionAttemptRequestSchema.safeParse(await parseJsonRequest(request))
+    if (!parsed.success)
+      throw new ApiError(422, 'invalid_request', 'Saving suggested fields requires a positive integer expectedAttempt.')
+    const { expectedAttempt } = parsed.data
     const suggestion = await store.getBatchSchemaSuggestion(projectContextId, id).catch((cause) => {
       throw persistenceUnavailable(cause)
     })
     if (!suggestion)
       throw new ApiError(404, 'not_found', 'Batch Schema Suggestion was not found.')
+    if (suggestion.attempt !== expectedAttempt)
+      throw new ApiError(409, 'attempt_conflict', 'The suggestion was regenerated since this page read it. Reload before saving.')
     const notReady = () => new ApiError(409, 'operation_not_ready', 'The suggested fields are not ready to save.')
     const definition = retainedResult(suggestion)
     if (!definition) throw notReady()
     // The attempt pins the parsed result: the store refuses it once another attempt has started.
     const applied = await store
-      .applyBatchSchemaSuggestion(projectContextId, id, suggestion.attempt, definition)
+      .applyBatchSchemaSuggestion(projectContextId, id, expectedAttempt, definition)
       .catch((cause) => {
         throw persistenceUnavailable(cause)
       })
@@ -265,7 +271,7 @@ export function createResearcherApiHandlers(
   }
 
   const retry = async (request: Request, url: URL, id: string) => {
-    const parsed = batchSchemaSuggestionRetryRequestSchema.safeParse(
+    const parsed = batchSchemaSuggestionAttemptRequestSchema.safeParse(
       await parseJsonRequest(request),
     )
     if (!parsed.success)
@@ -325,7 +331,7 @@ export function createResearcherApiHandlers(
         return await list(url)
       const applyMatch = APPLY_ROUTE.exec(url.pathname)
       if (request.method === 'POST' && applyMatch)
-        return await apply(url, applyMatch[1])
+        return await apply(request, url, applyMatch[1])
       const retryMatch = RETRY_ROUTE.exec(url.pathname)
       if (request.method === 'POST' && retryMatch)
         return await retry(request, url, retryMatch[1])

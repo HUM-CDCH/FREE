@@ -23,6 +23,11 @@ function PencilIcon() {
   )
 }
 
+type RenameState =
+  | { phase: 'closed' }
+  | { phase: 'editing' | 'saving'; draft: string }
+  | { phase: 'failed'; draft: string; message: string }
+
 /** A fixed-height schema-name control: entering edit mode never moves siblings. Escape and Cancel close it at any time,
  *  also while a rename is saving or waiting its turn: that rename goes on, and the name shown follows its answer. */
 export default function SchemaNameEditor({
@@ -31,22 +36,17 @@ export default function SchemaNameEditor({
   className = '',
   nameAs: Name = 'span',
 }: SchemaNameEditorProps) {
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState(name)
-  const [saving, setSaving] = useState(false)
-  const [failure, setFailure] = useState<string | null>(null)
+  const [state, setState] = useState<RenameState>({ phase: 'closed' })
+  const current = useRef(state)
   const failureId = useId()
   const inputRef = useRef<HTMLInputElement>(null)
-  /** Counts closed editing sessions: a rename left saving by Escape or Cancel answers into a later session otherwise. */
-  const session = useRef(0)
-  const parsed = extractionSchemaNameSchema.safeParse(draft)
-  const close = () => {
-    session.current += 1
-    setSaving(false)
-    setEditing(false)
+  function transition(next: RenameState) {
+    current.current = next
+    setState(next)
   }
+  const close = () => transition({ phase: 'closed' })
 
-  if (!editing)
+  if (state.phase === 'closed')
     return (
       <div className={`group flex h-7 min-w-0 items-center gap-1 text-content font-semibold text-ink ${className}`}>
         <Name className="min-w-0 truncate" title={name}>{name}</Name>
@@ -55,33 +55,36 @@ export default function SchemaNameEditor({
           type="button"
           aria-label={`Rename template ${name}`}
           title="Rename template"
-          onClick={() => {
-            setDraft(name)
-            setFailure(null)
-            setEditing(true)
-          }}
+          onClick={() => transition({ phase: 'editing', draft: name })}
         >
           <PencilIcon />
         </button>
       </div>
     )
 
+  const { draft } = state
+  const parsed = extractionSchemaNameSchema.safeParse(draft)
+  const saving = state.phase === 'saving'
+  const failure = state.phase === 'failed' ? state.message : null
   return (
     <form
       className={`relative flex h-7 min-w-0 items-center gap-1 ${className}`}
       onSubmit={async (event) => {
         event.preventDefault()
-        if (!parsed.success || saving) return
-        const submitted = session.current
-        setSaving(true)
-        setFailure(null)
+        if (!parsed.success || (current.current.phase !== 'editing' && current.current.phase !== 'failed')) return
+        const operation: RenameState = { phase: 'saving', draft }
+        transition(operation)
         // Save is disabled while saving; the focus waits in the name, where Escape reaches the editor.
         inputRef.current?.focus()
-        const rejected = await onSubmit(parsed.data)
-        if (submitted !== session.current) return
-        setSaving(false)
-        if (rejected) setFailure(rejected)
-        else setEditing(false)
+        let rejected: string | null
+        try {
+          rejected = await onSubmit(parsed.data)
+        } catch (error) {
+          rejected = error instanceof Error ? error.message : 'Could not rename the template.'
+        }
+        if (current.current !== operation) return
+        if (rejected) transition({ phase: 'failed', draft, message: rejected })
+        else close()
       }}
     >
       <input
@@ -94,7 +97,11 @@ export default function SchemaNameEditor({
         aria-busy={saving}
         aria-invalid={!parsed.success}
         aria-describedby={failure ? failureId : undefined}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => {
+          const previous = current.current
+          if (previous.phase === 'editing' || previous.phase === 'failed')
+            transition({ ...previous, draft: event.target.value })
+        }}
         onKeyDown={(event) => {
           if (event.key === 'Escape') close()
         }}

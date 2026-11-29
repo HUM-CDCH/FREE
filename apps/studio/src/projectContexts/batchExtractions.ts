@@ -10,7 +10,7 @@ import {
   batchSchemaSuggestionCreateRequestSchema,
   batchSchemaSuggestionListResponseSchema,
   batchSchemaSuggestionResponseSchema,
-  batchSchemaSuggestionRetryRequestSchema,
+  batchSchemaSuggestionAttemptRequestSchema,
   type BatchSchemaSuggestion,
   type BatchSchemaSuggestionFailure,
 } from '../../shared/batchSchemaSuggestion.contract'
@@ -215,13 +215,15 @@ export async function listBatchSchemaSuggestions(
 export async function applyBatchSchemaSuggestion(
   projectContextId: string,
   batchSchemaSuggestionId: string,
+  expectedAttempt: number,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
   const query = new URLSearchParams({ projectContextId })
   return batchSchemaSuggestionResponseSchema.parse(
     await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply?${query}`, {
       method: 'POST',
-      headers: { accept: 'application/json' },
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(batchSchemaSuggestionAttemptRequestSchema.parse({ expectedAttempt })),
       signal,
     }),
   ).batchSchemaSuggestion
@@ -257,7 +259,7 @@ export async function retryBatchSchemaSuggestion(
     await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/retry?${query}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(batchSchemaSuggestionRetryRequestSchema.parse({ expectedAttempt })),
+      body: JSON.stringify(batchSchemaSuggestionAttemptRequestSchema.parse({ expectedAttempt })),
       signal,
     }),
   ).batchSchemaSuggestion

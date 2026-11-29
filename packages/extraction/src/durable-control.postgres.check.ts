@@ -432,16 +432,18 @@ test('durable controls, concurrent corrections, fixed pages and deletion retain 
   await admin.query('SELECT extraction_runtime.publish_snapshot($1,$2,$3,$4,$5,$6,$7)',
     [id,head.attemptId,finalClaim.epoch,randomUUID(),head.selectionId,JSON.stringify([]),finalCoverage])
   const pausing={id:randomUUID(),expectedVersion:(await repository.read(id)).controlVersion,action:'pause'},paused=await repository.command(id,pausing)
+  const resumed=await repository.command(id,{id:randomUUID(),expectedVersion:paused.controlVersion,action:'resume'})
+  assert.equal(resumed.pendingResume,true)
   await admin.query('UPDATE extraction_runtime.head SET "leaseUntil"=clock_timestamp()-interval \'1 second\' WHERE id=$1',[id])
   await reconcileDurableAttempts(async()=>{},source,async ids=>new Map(ids.map(id=>[id,'ERROR'])))
   assert.equal((await repository.read(id)).status,'COMPLETED')
   // Completion keeps the control version, so a Stop or Pause read before it still matches.
   for(const action of ['stop','pause'])
-    await assert.rejects(repository.command(id,{id:randomUUID(),expectedVersion:paused.controlVersion,action}),
+    await assert.rejects(repository.command(id,{id:randomUUID(),expectedVersion:resumed.controlVersion,action}),
       error=>error instanceof DurableConflict&&error.message==='The Extraction is complete.')
   assert.deepEqual(await repository.command(id,pausing),paused)
   state=await repository.read(id)
-  assert.equal(state.status,'COMPLETED');assert.equal(state.controlVersion,paused.controlVersion)
+  assert.equal(state.status,'COMPLETED');assert.equal(state.controlVersion,resumed.controlVersion);assert.equal(state.pendingResume,false)
   const afterCompletion=await repository.saveSelection(id,{expectedVersion:state.controlVersion,schemaRevisionId:numeric,method:{models:null,settings:{article: REFERENCE_ARTICLE}}})
   await repository.adoptSelection(id,{expectedVersion:afterCompletion.controlVersion,selectionId:afterCompletion.selectionId,reprocessValueIds:[]})
   await repository.command(id,{id:randomUUID(),expectedVersion:(await repository.read(id)).controlVersion,action:'resume'})
@@ -663,7 +665,11 @@ test('the review page reads the run diagnostics of the completion snapshot shown
   assert.deepEqual(shown.coverage.finalizedAttempt,finalizedAttempt)
   assert.equal(shown.coverage.sourceGeneration,generation)
   assert.deepEqual((await repository.page(id,{snapshotVersion:record.version})).coverage.diagnostics,{issues,seconds:1.5})
+  const pausing=await repository.command(id,{id:randomUUID(),expectedVersion:(await repository.read(id)).controlVersion,action:'pause'})
+  const queuedResume=await repository.command(id,{id:randomUUID(),expectedVersion:pausing.controlVersion,action:'resume'})
+  assert.equal(queuedResume.pendingResume,true)
   assert.equal(await admin.query('SELECT extraction_runtime.acknowledge($1,$2,$3,true,NULL) AS v',[id,head.attemptId,claim.epoch]).then(result=>result.rows[0].v),'COMPLETED')
+  assert.equal((await repository.read(id)).pendingResume,false)
   // Reprocess under new inputs: a new generation and attempt whose run reports no diagnostics shows none of the old ones.
   const revised=randomUUID()
   await admin.query(`INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope") SELECT $1,"extractionSchemaId",2,'RESEARCHER_EDIT',"schemaTree",'document' FROM public."schemaRevision" WHERE id=$2`,[revised,fixture.revisions.article])

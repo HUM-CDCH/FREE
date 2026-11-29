@@ -4,7 +4,14 @@ import {
   projectContextNameSchema,
 } from '../../shared/projectContext.contract'
 import { Button, ModalDialog } from '../ui'
+import { toProjectContextFailure } from './transport'
 import type { WriteResult } from './useProjectContexts'
+
+type CreateProjectState =
+  | { phase: 'editing' }
+  | { phase: 'invalid'; message: string }
+  | { phase: 'saving' }
+  | { phase: 'failed'; message: string }
 
 /**
  * Accessible modal creation. The dialog owns its draft and shows a retryable
@@ -19,16 +26,16 @@ export function CreateProjectModal({
 }) {
   const initialFocus = useRef<HTMLInputElement>(null)
   const [name, setName] = useState('')
-  const [failure, setFailure] = useState<string | null>(null)
-  const [validationError, setValidationError] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
+  const [state, setState] = useState<CreateProjectState>({ phase: 'editing' })
+  const saving = state.phase === 'saving'
+  const message = state.phase === 'invalid' || state.phase === 'failed' ? state.message : null
   // The shared contract decides, so the field never narrows it: a name that
   // trims down to the limit stays submittable however it was typed.
   const named = projectContextNameSchema.safeParse(name)
 
   useEffect(() => {
-    if (failure) initialFocus.current?.focus()
-  }, [failure])
+    if (state.phase === 'failed') initialFocus.current?.focus()
+  }, [state])
 
   return (
     <ModalDialog
@@ -55,23 +62,27 @@ export function CreateProjectModal({
         className="mt-4 flex flex-col gap-2"
         onSubmit={async (event) => {
           event.preventDefault()
+          if (saving) return
           if (!named.success) {
-            setValidationError(
-              name.trim()
-                ? `Use no more than ${projectContextNameLimit} characters.`
-                : 'Enter a project name.',
-            )
+            setState({
+              phase: 'invalid',
+              message: name.trim() ? `Use no more than ${projectContextNameLimit} characters.` : 'Enter a project name.',
+            })
             initialFocus.current?.focus()
             return
           }
-          setSaving(true)
-          setFailure(null)
-          const rejected = await onSubmit(named.data)
-          // A success closes the dialog; a failure keeps the typed name.
-          if (rejected) {
-            setSaving(false)
-            setFailure(rejected.message)
-          } else onClose()
+          setState({ phase: 'saving' })
+          try {
+            const rejected = await onSubmit(named.data)
+            if (rejected) {
+              setState({ phase: 'failed', message: rejected.message })
+              return
+            }
+          } catch (error) {
+            setState({ phase: 'failed', message: toProjectContextFailure(error).message })
+            return
+          }
+          onClose()
         }}
       >
         <label
@@ -86,23 +97,20 @@ export function CreateProjectModal({
           className="rounded-sm border border-line bg-canvas px-2 py-1.5 text-base text-ink outline-none focus-visible:border-accent disabled:opacity-60 sm:text-sm"
           value={name}
           disabled={saving}
-          aria-invalid={validationError ? true : undefined}
-          aria-describedby={
-            failure || validationError ? 'create-project-context-error' : undefined
-          }
+          aria-invalid={state.phase === 'invalid' ? true : undefined}
+          aria-describedby={message === null ? undefined : 'create-project-context-error'}
           onChange={(event) => {
             setName(event.target.value)
-            setFailure(null)
-            setValidationError(null)
+            setState({ phase: 'editing' })
           }}
         />
-        {(failure || validationError) && (
+        {message !== null && (
           <p
             id="create-project-context-error"
             className="text-[11px] leading-snug text-danger [overflow-wrap:anywhere]"
             role="alert"
           >
-            {failure ?? validationError}
+            {message}
           </p>
         )}
         <div className="mt-2 flex justify-end gap-2">

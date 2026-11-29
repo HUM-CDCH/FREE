@@ -1420,7 +1420,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
         fixture,
         ids.accountA,
         `/api/batch-schema-suggestions/${ids.batchSuggestionB}/apply?projectContextId=${ids.projectA}`,
-        jsonRequest('POST', {}),
+        jsonRequest('POST', { expectedAttempt: 1 }),
       ),
       forbiddenB,
     )

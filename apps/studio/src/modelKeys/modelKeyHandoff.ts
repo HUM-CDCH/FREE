@@ -3,8 +3,20 @@ import { storedModelKeys } from './modelKeyStore'
 
 const pendingRemovals = new Map<string, Set<string>>()
 let activeAccount: string | null = null
-let running: Promise<void> | null = null
-let queued: Promise<void> | null = null
+type Handoff = { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void }
+
+function createHandoff(): Handoff {
+  // Studio's browser targets include versions without Promise.withResolvers.
+  let resolve!: Handoff['resolve']
+  let reject!: Handoff['reject']
+  const promise = new Promise<void>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+type HandoffState = { phase: 'idle' } | { phase: 'sending'; queued: Map<string, Handoff> }
+let handoff: HandoffState = { phase: 'idle' }
 
 function queueRemovals(accountId: string, removed: Iterable<string>): void {
   const removals = pendingRemovals.get(accountId) ?? new Set<string>()
@@ -20,17 +32,39 @@ function queueRemovals(accountId: string, removed: Iterable<string>): void {
  */
 export function sendModelKeys(accountId: string, removed: readonly string[] = []): Promise<void> {
   queueRemovals(accountId, removed)
-  if (!running) {
-    running = put(accountId).finally(() => {
-      running = null
-    })
-    return running
+  if (handoff.phase === 'sending') {
+    const queued = handoff.queued.get(accountId)
+    if (queued) return queued.promise
+    const next = createHandoff()
+    handoff.queued.set(accountId, next)
+    return next.promise
   }
-  queued ??= running.then(() => {
-    queued = null
-    return sendModelKeys(accountId)
-  })
-  return queued
+
+  const next = createHandoff()
+  const queue = new Map<string, Handoff>()
+  handoff = { phase: 'sending', queued: queue }
+  void drain(accountId, next, queue)
+  return next.promise
+}
+
+async function drain(accountId: string, current: Handoff, queue: Map<string, Handoff>) {
+  while (true) {
+    try {
+      await put(accountId)
+      current.resolve()
+    } catch (error) {
+      current.reject(error)
+    }
+    const next = queue.entries().next()
+    if (next.done) {
+      handoff = { phase: 'idle' }
+      return
+    }
+    const [nextAccount, nextHandoff] = next.value
+    accountId = nextAccount
+    current = nextHandoff
+    queue.delete(nextAccount)
+  }
 }
 
 async function put(accountId: string): Promise<void> {

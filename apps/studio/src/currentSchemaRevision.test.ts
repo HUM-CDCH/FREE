@@ -599,6 +599,38 @@ describe('generation lifecycle', () => {
     })
   })
 
+  it.each(['stopped', 'generating'] as const)('publishes the saved generation’s coverage while the editor is %s', async (phase) => {
+    const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 0 })
+    const { controller, persistence } = setup
+    const history = vi.spyOn(persistence, 'listRevisions').mockReturnValue(new Promise(() => {}))
+    const releaseAppend = setup.holdNextAppend()
+    const generation = controller.generate(async (_signal, declareSourceCoverage) => {
+      declareSourceCoverage(EXCERPTED)
+      return { _description: 'One regenerated record.', place: 'string' }
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(setup.appends).toHaveLength(1)
+    controller.cancelGeneration()
+
+    const nextRequest = Promise.withResolvers<unknown>()
+    const nextGeneration = phase === 'generating' ? controller.generate(() => nextRequest.promise) : null
+    releaseAppend()
+    await generation
+
+    expect(history).toHaveBeenCalledOnce()
+    expect(controller.snapshot()).toMatchObject({
+      sourceCoverage: EXCERPTED,
+      extractableSchemaRevisionId: 'rev-2',
+      generating: phase === 'generating',
+    })
+    if (nextGeneration) {
+      controller.cancelGeneration()
+      nextRequest.resolve(null)
+      await nextGeneration
+    }
+    controller.dispose()
+  })
+
   it('Stop cancels the running generation on the server; unmounting only detaches', async () => {
     const setup = setupDurable({ initial: revision(4, 'site'), debounceMs: 0 })
     const cancel = vi.fn(async () => {})

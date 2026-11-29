@@ -139,6 +139,15 @@ export function durableStatus(head: DurableHead): DurableStatus {
   return head.acknowledgement
 }
 
+/** A queued Resume belongs to the pause/failure boundary. Historical heads can retain the bit after completion. */
+export function durableControlState(head: DurableHead): { status: DurableStatus; pendingResume: boolean } {
+  const status = durableStatus(head)
+  return {
+    status,
+    pendingResume: head.pendingResume && (status === 'PAUSING' || status === 'PAUSED' || status === 'FAILED'),
+  }
+}
+
 /** Part of a canonical segment's text: Unicode code point offsets, end exclusive. */
 export type SourceRange = { segment: string; start: number; end: number }
 export const sourceRange = (value: unknown): value is SourceRange => {

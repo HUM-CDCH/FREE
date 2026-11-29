@@ -2,6 +2,11 @@ import { useId, useRef, useState } from 'react'
 import { Button, ModalDialog } from '../ui'
 import { stabiliseSchemaRevision } from './schemaGovernance'
 
+type ApprovalState =
+  | { phase: 'confirming' }
+  | { phase: 'approving' }
+  | { phase: 'failed'; message: string }
+
 /**
  * The guided workflow's Approve step (guided-workflow-phases): approves the
  * Current Schema Revision for Batch Extraction, after saying what that
@@ -26,19 +31,19 @@ export default function ApproveSchemaDialog({
 }) {
   const titleId = useId()
   const cancelRef = useRef<HTMLButtonElement>(null)
-  const [approving, setApproving] = useState(false)
-  const [failure, setFailure] = useState<string | null>(null)
+  const [state, setState] = useState<ApprovalState>({ phase: 'confirming' })
+  const approving = state.phase === 'approving'
 
   const approve = async () => {
-    setApproving(true)
-    setFailure(null)
+    if (approving) return
+    setState({ phase: 'approving' })
     try {
       await stabiliseSchemaRevision({ projectContextId, schemaRevisionId })
-      onApproved()
     } catch (error) {
-      setFailure(error instanceof Error ? error.message : 'The template could not be approved.')
-      setApproving(false)
+      setState({ phase: 'failed', message: error instanceof Error ? error.message : 'The template could not be approved.' })
+      return
     }
+    onApproved()
   }
 
   const documents = `${pendingExtractionCount} Source Document${pendingExtractionCount === 1 ? '' : 's'}`
@@ -63,9 +68,9 @@ export default function ApproveSchemaDialog({
           {documents} will be extracted in the next step.
         </p>
       )}
-      {failure && (
+      {state.phase === 'failed' && (
         <p className="mt-3 text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
-          {failure}
+          {state.message}
         </p>
       )}
       <div className="mt-5 flex justify-end gap-2">

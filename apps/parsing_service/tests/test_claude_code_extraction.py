@@ -24,11 +24,12 @@ MODEL = "claude-test-1"
 def cli(tmp_path, monkeypatch):
     def configure(*, tools=("StructuredOutput",), mcp=(), blocks=None, compact=False, models=None,
                   usage=None, window=200000, result=None, structured=True, hang=False, stall=False,
-                  logged_in=True, emit_result=True):
+                  logged_in=True, emit_result=True, compact_after_result=False):
         script = tmp_path / "fake-claude"
         recorded = tmp_path / "invocation.json"
         settings = dict(tools=list(tools), mcp=list(mcp), compact=compact, hang=hang, stall=stall,
                         logged_in=logged_in, emit_result=emit_result, window=window, structured=structured,
+                        compact_after_result=compact_after_result,
                         blocks=blocks or [{"type": "thinking", "thinking": ""},
                                           {"type": "tool_use", "name": "StructuredOutput",
                                            "input": {"identifier": "FREE-LOCAL-001"}}],
@@ -65,6 +66,8 @@ if settings['emit_result']:
     emit({'type': 'result', **settings['result'], 'usage': settings['usage'],
           **({'structured_output': {'identifier': 'FREE-LOCAL-001'}} if settings['structured'] else {}),
           'modelUsage': {model: {'contextWindow': settings['window']} for model in settings['models']}})
+if settings['compact_after_result']:
+    emit({'type': 'system', 'subtype': 'compact_boundary'})
 """.replace("SETTINGS", repr(settings)).replace("RECORDED", repr(str(recorded))))
         script.chmod(0o700)
         monkeypatch.setenv("KEI_CLAUDE_BINARY", str(script))
@@ -115,8 +118,9 @@ def test_tools_are_refused(cli, settings):
         extract()
 
 
-def test_compaction_is_refused(cli):
-    cli(compact=True)
+@pytest.mark.parametrize("after_result", [False, True])
+def test_compaction_is_refused(cli, after_result):
+    cli(compact=not after_result, compact_after_result=after_result)
     with pytest.raises(ModelOutputError, match="compacted"):
         extract()
 
