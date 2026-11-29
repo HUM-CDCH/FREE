@@ -1,0 +1,63 @@
+{
+  "ownerId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+  "extractionId": "2ac8e0b5-172e-5bc8-ac1e-5b2fb939773c",
+  "sourceSha256": "7fab567fd2c44a301f1d1f1f1a30b491e6b21f241ca393512c0e8d6b4a932ddb",
+  "sourceName": "scan.pdf",
+  "cuts": [
+    {
+      "snapshotVersion": 1,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 2,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 3,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 4,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 5,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 6,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 7,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 8,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 9,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 10,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 11,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    }
+  ]
+}

@@ -1,0 +1,307 @@
+{
+  "public.extraction": [
+    {
+      "id": "a5c79206-258b-5e4b-b467-5acf8a155103",
+      "strategy": "ARTICLE",
+      "createdAt": "2026-11-29T22:25:28.919291+00:00",
+      "startPage": null,
+      "requestedModels": {
+        "fields": "nuextract",
+        "reasoning": "instruct"
+      },
+      "schemaRevisionId": "6d5c2ff3-a32d-4e34-94c3-c71e396aaba5",
+      "sourceDocumentId": "0bddf836-ee8b-48a8-8337-6fc44ab11330",
+      "batchExtractionId": null,
+      "requestedSettings": {
+        "article": {
+          "context": "full",
+          "grounding": "semantic",
+          "context_tokens": 12288,
+          "overlap_passages": 0,
+          "grounding_overflow": "windows"
+        }
+      },
+      "sourceRepresentationRevisionId": "d2be513b-6eb7-414f-a060-68898ef89576"
+    }
+  ],
+  "public.projectContext": [
+    {
+      "id": "061afe28-aa63-4b7e-bf09-76919d789789",
+      "name": "M0 native-report",
+      "createdAt": "2026-11-29T21:15:04.794321+00:00",
+      "researcherAccountId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25"
+    }
+  ],
+  "public.schemaRevision": [
+    {
+      "id": "6d5c2ff3-a32d-4e34-94c3-c71e396aaba5",
+      "origin": "SUGGESTION",
+      "createdAt": "2026-11-29T21:15:04.799817+00:00",
+      "schemaTree": {
+        "schemaNodes": [
+          {
+            "id": "report.title",
+            "name": "title",
+            "type": "verbatim-string",
+            "description": "The report title."
+          },
+          {
+            "id": "report.author",
+            "name": "author",
+            "type": "verbatim-string",
+            "description": "The author's printed name."
+          },
+          {
+            "id": "report.finds",
+            "name": "finds",
+            "type": "array",
+            "children": [
+              {
+                "id": "find.id",
+                "name": "find_id",
+                "type": "verbatim-string",
+                "description": "The printed find identifier."
+              },
+              {
+                "id": "find.material",
+                "name": "material",
+                "type": "verbatim-string",
+                "description": "The find material."
+              },
+              {
+                "id": "find.count",
+                "name": "count",
+                "type": "integer",
+                "description": "The find count."
+              }
+            ],
+            "description": "Every row of the finds table."
+          }
+        ],
+        "recordDescription": "One synthetic field report. Read its printed title, author, and the complete list of finds."
+      },
+      "recordScope": "document",
+      "stabilisedAt": null,
+      "revisionNumber": 1,
+      "modelAttribution": null,
+      "extractionSchemaId": "020d27dd-db3c-4138-93db-7db0e30e3072"
+    }
+  ],
+  "public.sourceDocument": [
+    {
+      "id": "0bddf836-ee8b-48a8-8337-6fc44ab11330",
+      "createdAt": "2026-11-29T21:15:13.008009+00:00",
+      "mediaType": "application/pdf",
+      "originalName": "native-report.pdf",
+      "contentSha256": "dcd3cc5abcc1ebd5a1f447ff0a9d8d409daf8b2456f259068e974934401850a9",
+      "projectContextId": "061afe28-aa63-4b7e-bf09-76919d789789"
+    }
+  ],
+  "extraction_runtime.head": [
+    {
+      "id": "a5c79206-258b-5e4b-b467-5acf8a155103",
+      "fence": 1,
+      "intent": "RUN",
+      "deleted": false,
+      "strategy": "ARTICLE",
+      "attemptId": "b2cb1983-0c19-404b-a66d-93ef617086e7",
+      "projectId": "061afe28-aa63-4b7e-bf09-76919d789789",
+      "sourcePin": {
+        "runId": "run-8f86f9dd78d9e7d9f7c14b00",
+        "generation": "20261129T211511.460802Z-11b95c84",
+        "artifactSha256": "a392b2d9a6049b80efc6661f86c18c715e1565d14a9a81ec252a9ec3917b8405",
+        "sourceRevisionId": "d2be513b-6eb7-414f-a060-68898ef89576",
+        "artifactReference": "a392b2d9a6049b80efc6661f86c18c715e1565d14a9a81ec252a9ec3917b8405"
+      },
+      "generation": 1,
+      "leaseEpoch": 0,
+      "leaseOwner": null,
+      "leaseUntil": null,
+      "selectionId": "b9a64341-bfb2-475d-b655-8b08d8295e91",
+      "pendingResume": false,
+      "controlVersion": 0,
+      "acknowledgement": "QUEUED",
+      "snapshotVersion": 0,
+      "sourceRevisionId": "d2be513b-6eb7-414f-a060-68898ef89576",
+      "pendingSelectionId": null
+    }
+  ],
+  "extraction_runtime.plan": [
+    {
+      "id": "8f5ea3e2-8d15-47aa-90ca-beadfc8b24d4",
+      "stage": "historical-coverage",
+      "digest": "a206745bfea1397f42b5d3c81395ccd8268afd95900c7d824b9c081ce6d203fb",
+      "manifest": {
+        "units": [],
+        "coverage": {
+          "snapshotId": null,
+          "reprocessValueIds": []
+        },
+        "selectionId": "b9a64341-bfb2-475d-b655-8b08d8295e91",
+        "plannerVersion": 1,
+        "sourceGeneration": "20261129T211511.460802Z-11b95c84"
+      },
+      "generation": 1,
+      "extractionId": "a5c79206-258b-5e4b-b467-5acf8a155103"
+    }
+  ],
+  "public.extractionSchema": [
+    {
+      "id": "020d27dd-db3c-4138-93db-7db0e30e3072",
+      "name": "Extraction Template",
+      "createdAt": "2026-11-29T21:15:04.799817+00:00",
+      "projectContextId": "061afe28-aa63-4b7e-bf09-76919d789789"
+    }
+  ],
+  "public.researcherAccount": [
+    {
+      "id": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+      "objectId": "00000000-0000-0000-0000-000000000002",
+      "tenantId": "00000000-0000-0000-0000-000000000001",
+      "createdAt": "2026-11-11T23:02:53.489223+00:00",
+      "updatedAt": "2026-11-11T23:02:53.487+00:00",
+      "displayName": "Fixture Researcher"
+    }
+  ],
+  "extraction_runtime.attempt": [
+    {
+      "id": "b2cb1983-0c19-404b-a66d-93ef617086e7",
+      "fence": 1,
+      "failure": null,
+      "outcome": null,
+      "createdAt": "2026-11-29T22:25:28.919291+00:00",
+      "workflowId": "kei-durable:a5c79206-258b-5e4b-b467-5acf8a155103:b2cb1983-0c19-404b-a66d-93ef617086e7",
+      "selectionId": "b9a64341-bfb2-475d-b655-8b08d8295e91",
+      "extractionId": "a5c79206-258b-5e4b-b467-5acf8a155103"
+    }
+  ],
+  "extraction_runtime.dispatch": [
+    {
+      "id": "b2cb1983-0c19-404b-a66d-93ef617086e7",
+      "received": false,
+      "workflowId": "kei-durable:a5c79206-258b-5e4b-b467-5acf8a155103:b2cb1983-0c19-404b-a66d-93ef617086e7"
+    }
+  ],
+  "extraction_runtime.selection": [
+    {
+      "id": "b9a64341-bfb2-475d-b655-8b08d8295e91",
+      "digest": "a0526dda8efc6b123cb1cad4e43f478a24ef4b8c545320dfcc63aff1471dc590",
+      "method": {
+        "models": {
+          "fields": "nuextract",
+          "reasoning": "instruct"
+        },
+        "settings": {
+          "article": {
+            "context": "full",
+            "grounding": "semantic",
+            "context_tokens": 12288,
+            "overlap_passages": 0,
+            "grounding_overflow": "windows"
+          }
+        }
+      },
+      "ordinal": 1,
+      "resolved": {
+        "options": {
+          "models": {
+            "fields": "nuextract",
+            "reasoning": "instruct"
+          },
+          "article": {
+            "context": "full",
+            "grounding": "semantic",
+            "context_tokens": 12288,
+            "overlap_passages": 0,
+            "grounding_overflow": "windows"
+          },
+          "strategy": "article"
+        },
+        "protocol": 1,
+        "startPage": null,
+        "promptVersion": 1,
+        "plannerVersion": 1
+      },
+      "createdAt": "2026-11-29T22:25:28.919291+00:00",
+      "schemaHash": "2ff908fd442365bea1d2cb24a8091b3fad609304855c73d8841133f038cdd00b",
+      "schemaTree": {
+        "recordScope": "document",
+        "schemaNodes": [
+          {
+            "id": "report.title",
+            "name": "title",
+            "type": "verbatim-string",
+            "description": "The report title."
+          },
+          {
+            "id": "report.author",
+            "name": "author",
+            "type": "verbatim-string",
+            "description": "The author's printed name."
+          },
+          {
+            "id": "report.finds",
+            "name": "finds",
+            "type": "array",
+            "children": [
+              {
+                "id": "find.id",
+                "name": "find_id",
+                "type": "verbatim-string",
+                "description": "The printed find identifier."
+              },
+              {
+                "id": "find.material",
+                "name": "material",
+                "type": "verbatim-string",
+                "description": "The find material."
+              },
+              {
+                "id": "find.count",
+                "name": "count",
+                "type": "integer",
+                "description": "The find count."
+              }
+            ],
+            "description": "Every row of the finds table."
+          }
+        ],
+        "recordDescription": "One synthetic field report. Read its printed title, author, and the complete list of finds."
+      },
+      "extractionId": "a5c79206-258b-5e4b-b467-5acf8a155103",
+      "schemaRevisionId": "6d5c2ff3-a32d-4e34-94c3-c71e396aaba5"
+    }
+  ],
+  "extraction_runtime.feedbackHead": [
+    {
+      "id": "061afe28-aa63-4b7e-bf09-76919d789789",
+      "version": 0
+    }
+  ],
+  "public.sourceRepresentationRevision": [
+    {
+      "id": "d2be513b-6eb7-414f-a060-68898ef89576",
+      "createdAt": "2026-11-29T21:15:13.008009+00:00",
+      "parserName": "kei-exp",
+      "preprocessId": "kei-exp:run-8f86f9dd78d9e7d9f7c14b00:20261129T211511.460802Z-11b95c84",
+      "reprocessKey": null,
+      "parserVersion": "docling 2.127.0",
+      "artifactSha256": "a392b2d9a6049b80efc6661f86c18c715e1565d14a9a81ec252a9ec3917b8405",
+      "revisionNumber": 1,
+      "contractVersion": "parsed_document.v2",
+      "sourceDocumentId": "0bddf836-ee8b-48a8-8337-6fc44ab11330",
+      "artifactReference": "a392b2d9a6049b80efc6661f86c18c715e1565d14a9a81ec252a9ec3917b8405",
+      "reprocessFingerprint": null
+    }
+  ],
+  "extraction_runtime.artifactReference": [
+    {
+      "id": "ccf22bd0-97ad-4071-8bbf-f0befd57e2bc",
+      "kind": "source",
+      "digest": "a392b2d9a6049b80efc6661f86c18c715e1565d14a9a81ec252a9ec3917b8405",
+      "reference": "a392b2d9a6049b80efc6661f86c18c715e1565d14a9a81ec252a9ec3917b8405",
+      "generation": "20261129T211511.460802Z-11b95c84",
+      "extractionId": "a5c79206-258b-5e4b-b467-5acf8a155103"
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "sourceDocument": "catalog-cross-page.pdf",
+  "extractionId": "dbb2c2d4-337b-5a52-8925-8b3b7028fdd8",
+  "resultsVersion": 6,
+  "decisionsVersion": 0,
+  "reviewed": false,
+  "document": {
+    "document_id": "SUR-917241",
+    "collection_title": "Riverton Archives: collection catalogue",
+    "edition": 2024
+  },
+  "records": [
+    {
+      "record_id": "OBJ-917241-001",
+      "title": "River register 1",
+      "year": 1847,
+      "holding": {
+        "institution": "Riverton Archive",
+        "box": "B949"
+      },
+      "themes": [
+        "trade",
+        "waterways"
+      ],
+      "observations": [
+        {
+          "sample_id": "S1",
+          "count": 42
+        },
+        {
+          "sample_id": "S2",
+          "count": 42
+        }
+      ]
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "title": "Workshop ledger 2",
+      "year": null,
+      "holding": {
+        "institution": "Riverton Archive",
+        "box": "B185"
+      },
+      "themes": [
+        "trade",
+        "craft"
+      ],
+      "observations": [
+        {
+          "sample_id": "S1",
+          "count": 42
+        },
+        {
+          "sample_id": "S2",
+          "count": 42
+        }
+      ]
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "title": "River register 1",
+      "year": 1847,
+      "holding": {
+        "institution": "Riverton Archive",
+        "box": "B949"
+      },
+      "themes": [
+        "trade",
+        "waterways"
+      ],
+      "observations": [
+        {
+          "sample_id": "S1",
+          "count": 42
+        },
+        {
+          "sample_id": "S2",
+          "count": 42
+        }
+      ]
+    }
+  ],
+  "exportedAt": "2025-01-02T03:04:06.000Z"
+}

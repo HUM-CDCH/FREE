@@ -1,0 +1,109 @@
+{
+  "sourceDocument": "long-contradiction.pdf",
+  "extractionId": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5",
+  "resultsVersion": 4,
+  "decisionsVersion": 0,
+  "reviewed": false,
+  "records": [
+    {
+      "document_id": "SUR-112874",
+      "collection_title": "Riverton Archives: a materials survey",
+      "edition": 2025,
+      "items": [
+        {
+          "record_id": "OBJ-112874-001",
+          "title": "River register 1",
+          "year": 1870,
+          "holding": {
+            "institution": "Riverton Archive",
+            "box": "B215"
+          },
+          "themes": [
+            "trade",
+            "waterways"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 42
+            },
+            {
+              "sample_id": "S2",
+              "count": 42
+            }
+          ]
+        },
+        {
+          "record_id": "OBJ-112874-002",
+          "title": "Workshop ledger 2",
+          "year": 1860,
+          "holding": {
+            "institution": "Riverton Archive",
+            "box": "B244"
+          },
+          "themes": [
+            "trade",
+            "craft"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 42
+            },
+            {
+              "sample_id": "S2",
+              "count": 42
+            }
+          ]
+        },
+        {
+          "record_id": "OBJ-112874-003",
+          "title": "Harbour inventory 3",
+          "year": 1815,
+          "holding": {
+            "institution": "Riverton Archive",
+            "box": "B242"
+          },
+          "themes": [
+            "trade",
+            "shipping"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 42
+            },
+            {
+              "sample_id": "S2",
+              "count": 42
+            }
+          ]
+        },
+        {
+          "record_id": "OBJ-112874-004",
+          "title": "Market notebook 4",
+          "year": 1824,
+          "holding": {
+            "institution": "Riverton Archive",
+            "box": "B648"
+          },
+          "themes": [
+            "trade",
+            "markets"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 42
+            },
+            {
+              "sample_id": "S2",
+              "count": 42
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "exportedAt": "2025-01-02T03:04:06.000Z"
+}

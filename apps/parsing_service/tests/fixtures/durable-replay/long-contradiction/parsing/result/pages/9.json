@@ -1,0 +1,386 @@
+{
+  "generation": "20261129T211628.605433Z-8030c49d",
+  "page": 9,
+  "size_pt": [
+    595.2755737304688,
+    841.8897705078125
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2755737304688,
+        841.8897705078125
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "RIVERTON ARCHIVES / RESEARCH SERIES",
+      "html": "<p>RIVERTON ARCHIVES / RESEARCH SERIES</p>",
+      "markdown": null,
+      "label": "PageHeader",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "bbox_pt": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.1. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.1. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        82.82000000000005,
+        529.8799999999999,
+        120.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        82.82000000000005,
+        529.8799999999999,
+        120.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.2. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.2. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        134.82000000000005,
+        529.8799999999999,
+        172.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        134.82000000000005,
+        529.8799999999999,
+        172.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.3. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.3. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        186.82000000000005,
+        529.8799999999999,
+        224.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        186.82000000000005,
+        529.8799999999999,
+        224.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.4. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.4. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        238.82000000000005,
+        529.8799999999999,
+        276.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        238.82000000000005,
+        529.8799999999999,
+        276.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.5. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.5. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        290.82000000000005,
+        529.8799999999999,
+        328.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        290.82000000000005,
+        529.8799999999999,
+        328.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.6. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.6. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        342.82000000000005,
+        529.8799999999999,
+        380.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        342.82000000000005,
+        529.8799999999999,
+        380.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.7. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.7. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        394.82000000000005,
+        529.8799999999999,
+        432.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        394.82000000000005,
+        529.8799999999999,
+        432.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.8. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.8. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        446.82000000000005,
+        529.8799999999999,
+        484.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        446.82000000000005,
+        529.8799999999999,
+        484.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.9. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.9. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        498.82000000000005,
+        529.8799999999999,
+        536.07
+      ],
+      "bbox_pt": [
+        48.0,
+        498.82000000000005,
+        529.8799999999999,
+        536.07
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.10. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.10. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        550.82,
+        535.4399999999998,
+        588.07
+      ],
+      "bbox_pt": [
+        48.0,
+        550.82,
+        535.4399999999998,
+        588.07
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.11. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.11. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        602.82,
+        535.4399999999998,
+        640.07
+      ],
+      "bbox_pt": [
+        48.0,
+        602.82,
+        535.4399999999998,
+        640.07
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Context note 6.12. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+      "html": "<p>Context note 6.12. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        654.82,
+        535.4399999999998,
+        692.07
+      ],
+      "bbox_pt": [
+        48.0,
+        654.82,
+        535.4399999999998,
+        692.07
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Synthetic research material - no historical claims",
+      "html": "<p>Synthetic research material - no historical claims</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "bbox_pt": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Page 9",
+      "html": "<p>Page 9</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        521.9236,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "bbox_pt": [
+        521.9236,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "Context note 6.1. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.2. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.3. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.4. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.5. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.6. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.7. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.8. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.9. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.10. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.11. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.\n\nContext note 6.12. This background section discusses archival handling, descriptive conventions, preservation and provenance. It contains no further object entries or sample observations. Local cataloguing practice distinguishes physical objects from the samples listed within their tables.",
+  "complete": true,
+  "warnings": []
+}

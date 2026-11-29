@@ -1,0 +1,53 @@
+{
+  "ownerId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+  "extractionId": "dbb2c2d4-337b-5a52-8925-8b3b7028fdd8",
+  "sourceSha256": "f96b4a8a951bf96d7b85d6e0d031fb35d80fa4f0af19bd745992c76f5c51178e",
+  "sourceName": "catalog-cross-page.pdf",
+  "cuts": [
+    {
+      "snapshotVersion": 1,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 2,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 3,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 4,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 5,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 6,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 7,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 8,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 9,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    }
+  ]
+}

@@ -1,0 +1,151 @@
+{
+  "version": 1,
+  "namespace": "247c558b-0823-4a31-8065-58ceae321750",
+  "cropOcr": true,
+  "events": [
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "363231f6f3dea12556f7a5312834f6b16dffef15d916578c1ea928ab346cdde8",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "577a4149166c38afb8a6e84673783b8032c2e668e190aa232f1684c665c5f893"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "9d59307e79b90e723aa0d61137f610fac887785d5ad76dcb8fad2da09fa10f0b",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "5d29a34837ba3d20b88cf5cb5a4a366cdabe9e4d90f85bacf00ea6d3fab5cf2b"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "96e74002f0d52578630a931c3a9419dad7d2452678d84ef8032a7778fb0a1844",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "3f9340f83dda6c6034d9f346f980245280a50a0a68020a95f3bcd94018e169a8"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "fb0d5689eeaf3fa61d5a555cfca9d40ba4022094075b16692c315b9707235f12",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "82af5c29be41a2f4c9d9326e81d4282a8dc1ae66525471cc3c32412851877c51"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    }
+  ],
+  "determinism": {
+    "uuidCount": 13,
+    "clockTicks": 17
+  }
+}

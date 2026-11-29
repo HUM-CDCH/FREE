@@ -1,0 +1,28 @@
+{
+  "ownerId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+  "extractionId": "a5c79206-258b-5e4b-b467-5acf8a155103",
+  "sourceSha256": "dcd3cc5abcc1ebd5a1f447ff0a9d8d409daf8b2456f259068e974934401850a9",
+  "sourceName": "native-report.pdf",
+  "cuts": [
+    {
+      "snapshotVersion": 1,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 2,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 3,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 4,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    }
+  ]
+}

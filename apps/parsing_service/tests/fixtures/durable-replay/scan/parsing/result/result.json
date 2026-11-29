@@ -1,0 +1,70 @@
+{
+  "result_version": 5,
+  "generation": "20261129T222420.976053Z-74734a92",
+  "digest": "835285782b9eddc7f2ca4b1fe1a1f9d677814f76945fe8f0a48ef8bb8e8359ec",
+  "fingerprint": "ffc4765dcff696b0c08cf44c1a9c54207b2fa896d0ac19e06549c9258ddd2e51",
+  "recipe": {
+    "result_version": 5,
+    "source_sha256": "7fab567fd2c44a301f1d1f1f1a30b491e6b21f241ca393512c0e8d6b4a932ddb",
+    "ingest_digest": null,
+    "transcriber": "surya",
+    "model": "surya",
+    "repo": "datalab-to/surya-ocr-2",
+    "cut": "auto",
+    "crop_dpi": 250,
+    "layout_model": "layout_heron_101",
+    "page_source": "pdf",
+    "pages_requested": null,
+    "max_image_size": null,
+    "max_output_tokens": null,
+    "record": {
+      "max_new_tokens": 16384,
+      "context": 24576,
+      "params": {
+        "SURYA_GUIDED_LAYOUT": true,
+        "SURYA_FULLPAGE_REGEN": false,
+        "SURYA_MAX_TOKENS_LAYOUT": 3072,
+        "SURYA_MAX_TOKENS_BLOCK_CEILING": 8192
+      },
+      "scale": 2.6666666666666665,
+      "spec": null,
+      "prompt": null
+    },
+    "versions": {
+      "docling": "2.127.0",
+      "surya-ocr": "0.22.1",
+      "pypdfium2": "5.13.0",
+      "pillow": "10.4.0"
+    },
+    "ocr_revision": "surya-ocr-2-mtp2-vllm-0.31.0-image-bbe704505570",
+    "text_rules": 2
+  },
+  "source_name": "scan.pdf",
+  "page_count": 3,
+  "effective": {
+    "max_size": null,
+    "scale": null
+  },
+  "started": "2026-11-29T22:24:11.066069+00:00",
+  "seconds": 9.908471346832812,
+  "status": "success",
+  "incomplete": null,
+  "pages": {
+    "1": {
+      "sha256": "7960644819e4712a9e1e4cb5bec16a787bc387e40774ad7e0f720461cddd579a",
+      "complete": true
+    },
+    "2": {
+      "sha256": "c8b765d222cf1d52bb73ac740471aabe912b97998dcaf00b689a43110edafa68",
+      "complete": true
+    },
+    "3": {
+      "sha256": "7b7df6ce7704e1332a920413ec45fdbb3eb21a74dd603e3eec2348f0006dba50",
+      "complete": true
+    }
+  },
+  "tokens": {
+    "input": 14239,
+    "output": 5556
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "run-b07569dede840a0a83665761",
+  "workflow_id": "kei-convert:ingest:656d3758-c219-4c45-bca4-271b815ff214:3ab05f1b-3ec5-4f32-9e23-d7fe81091820",
+  "created": "2026-11-29T21:16:18.206188+00:00",
+  "source_name": "long-contradiction.pdf",
+  "page_count": 17,
+  "source_sha256": "56f063dd842f28e9e97f4fdb96ed9508c9cbe20e336a2f825f65f29ddccfedbc",
+  "transcriber": "surya",
+  "model": "surya",
+  "repo": "datalab-to/surya-ocr-2",
+  "url": "http://ocr.invalid",
+  "cut": "auto",
+  "crop_dpi": 250,
+  "layout_model": "layout_heron_101",
+  "page_source": "pdf",
+  "ingest": null,
+  "max_image_size": null,
+  "max_output_tokens": null,
+  "stream": false,
+  "pages": null,
+  "debug": false
+}

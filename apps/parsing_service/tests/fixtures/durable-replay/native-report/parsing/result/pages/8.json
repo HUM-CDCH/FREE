@@ -1,0 +1,284 @@
+{
+  "generation": "20261129T211511.460802Z-11b95c84",
+  "page": 8,
+  "size_pt": [
+    595.2760009765625,
+    841.8900146484375
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2760009765625,
+        841.8900146484375
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "8 Section 8 Page 8 describes test unit 8. Unit 8 lay along an invented axis; nothing here comes from a real source.",
+      "html": "<p>8 Section 8 Page 8 describes test unit 8. Unit 8 lay along an invented axis; nothing here comes from a real source.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        72.0,
+        63.99200999999994,
+        427.828,
+        102.16701
+      ],
+      "bbox_pt": [
+        72.0,
+        63.99200999999994,
+        427.828,
+        102.16701
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Find\tMaterial\tCount\t\n7-1\tGlass bead\t2\t\n7-2\tIron nail\t5\t\n7-3\tPottery shard\t1",
+      "html": "<table><tbody><tr><th>Find</th><th>Material</th><th>Count</th></tr><tr><td>7-1</td><td>Glass bead</td><td>2</td></tr><tr><td>7-2</td><td>Iron nail</td><td>5</td></tr><tr><td>7-3</td><td>Pottery shard</td><td>1</td></tr></tbody></table>",
+      "markdown": null,
+      "label": "Table",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        70.71248127372793,
+        140.79917099626402,
+        462.60179272706716,
+        230.59786391422438
+      ],
+      "bbox_pt": [
+        70.71248127372793,
+        140.79917099626402,
+        462.60179272706716,
+        230.59786391422438
+      ],
+      "extent": "block",
+      "table": {
+        "rows": 4,
+        "columns": 3,
+        "cells": [
+          {
+            "cell_id": "r0_c0",
+            "row": 0,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "column_header",
+            "text": "Find",
+            "start": 0,
+            "end": 4,
+            "bbox_pt": [
+              78.0,
+              148.99200999999994,
+              99.39500000000001,
+              159.16701
+            ]
+          },
+          {
+            "cell_id": "r0_c1",
+            "row": 0,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "column_header",
+            "text": "Material",
+            "start": 5,
+            "end": 13,
+            "bbox_pt": [
+              208.0,
+              148.99200999999994,
+              247.11600000000007,
+              159.16701
+            ]
+          },
+          {
+            "cell_id": "r0_c2",
+            "row": 0,
+            "column": 2,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "column_header",
+            "text": "Count",
+            "start": 14,
+            "end": 19,
+            "bbox_pt": [
+              338.0,
+              148.99200999999994,
+              367.34799999999996,
+              159.16701
+            ]
+          },
+          {
+            "cell_id": "r1_c0",
+            "row": 1,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "7-1",
+            "start": 21,
+            "end": 24,
+            "bbox_pt": [
+              78.0,
+              170.99200999999994,
+              93.895,
+              181.16701
+            ]
+          },
+          {
+            "cell_id": "r1_c1",
+            "row": 1,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "Glass bead",
+            "start": 25,
+            "end": 35,
+            "bbox_pt": [
+              208.0,
+              170.99200999999994,
+              263.63800000000003,
+              181.16701
+            ]
+          },
+          {
+            "cell_id": "r1_c2",
+            "row": 1,
+            "column": 2,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "2",
+            "start": 36,
+            "end": 37,
+            "bbox_pt": [
+              338.0,
+              170.99200999999994,
+              344.116,
+              181.16701
+            ]
+          },
+          {
+            "cell_id": "r2_c0",
+            "row": 2,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "7-2",
+            "start": 39,
+            "end": 42,
+            "bbox_pt": [
+              78.0,
+              192.99200999999994,
+              93.895,
+              203.16701
+            ]
+          },
+          {
+            "cell_id": "r2_c1",
+            "row": 2,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "Iron nail",
+            "start": 43,
+            "end": 52,
+            "bbox_pt": [
+              208.0,
+              192.99200999999994,
+              247.12700000000007,
+              203.16701
+            ]
+          },
+          {
+            "cell_id": "r2_c2",
+            "row": 2,
+            "column": 2,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "5",
+            "start": 53,
+            "end": 54,
+            "bbox_pt": [
+              338.0,
+              192.99200999999994,
+              344.116,
+              203.16701
+            ]
+          },
+          {
+            "cell_id": "r3_c0",
+            "row": 3,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "7-3",
+            "start": 56,
+            "end": 59,
+            "bbox_pt": [
+              78.0,
+              214.99200999999994,
+              93.895,
+              225.16701
+            ]
+          },
+          {
+            "cell_id": "r3_c1",
+            "row": 3,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "Pottery shard",
+            "start": 60,
+            "end": 73,
+            "bbox_pt": [
+              208.0,
+              214.99200999999994,
+              273.417,
+              225.16701
+            ]
+          },
+          {
+            "cell_id": "r3_c2",
+            "row": 3,
+            "column": 2,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "1",
+            "start": 74,
+            "end": 75,
+            "bbox_pt": [
+              338.0,
+              214.99200999999994,
+              344.116,
+              225.16701
+            ]
+          }
+        ],
+        "producer": "docling"
+      }
+    }
+  ],
+  "markdown": "8 Section 8 Page 8 describes test unit 8. Unit 8 lay along an invented axis; nothing here comes from a real source.\n\n| Find   | Material      |   Count |\n|--------|---------------|---------|\n| 7-1    | Glass bead    |       2 |\n| 7-2    | Iron nail     |       5 |\n| 7-3    | Pottery shard |       1 |",
+  "complete": true,
+  "warnings": []
+}

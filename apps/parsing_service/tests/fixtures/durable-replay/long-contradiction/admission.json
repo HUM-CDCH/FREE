@@ -1,0 +1,411 @@
+{
+  "public.extraction": [
+    {
+      "id": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5",
+      "strategy": "ARTICLE",
+      "createdAt": "2026-11-29T22:26:14.449095+00:00",
+      "startPage": null,
+      "requestedModels": {
+        "fields": "nuextract",
+        "reasoning": "instruct"
+      },
+      "schemaRevisionId": "9a2273ae-9520-49fc-9f08-367f6152576e",
+      "sourceDocumentId": "538c99d3-2075-469b-948f-9a6785858e28",
+      "batchExtractionId": null,
+      "requestedSettings": {
+        "article": {
+          "context": "full",
+          "grounding": "semantic",
+          "context_tokens": 12288,
+          "overlap_passages": 0,
+          "grounding_overflow": "windows"
+        }
+      },
+      "sourceRepresentationRevisionId": "06ff35f2-3279-4c71-b315-9e8e68d59651"
+    }
+  ],
+  "public.projectContext": [
+    {
+      "id": "656d3758-c219-4c45-bca4-271b815ff214",
+      "name": "M0 long-contradiction",
+      "createdAt": "2026-11-29T21:16:17.264693+00:00",
+      "researcherAccountId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25"
+    }
+  ],
+  "public.schemaRevision": [
+    {
+      "id": "9a2273ae-9520-49fc-9f08-367f6152576e",
+      "origin": "SUGGESTION",
+      "createdAt": "2026-11-29T21:16:17.280208+00:00",
+      "schemaTree": {
+        "schemaNodes": [
+          {
+            "id": "document.id",
+            "name": "document_id",
+            "type": "verbatim-string",
+            "description": "Document reference."
+          },
+          {
+            "id": "document.title",
+            "name": "collection_title",
+            "type": "verbatim-string",
+            "description": "Collection title, not an object's title."
+          },
+          {
+            "id": "document.edition",
+            "name": "edition",
+            "type": "integer",
+            "description": "Printed edition year."
+          },
+          {
+            "id": "document.items",
+            "name": "items",
+            "type": "array",
+            "children": [
+              {
+                "id": "object.id",
+                "name": "record_id",
+                "type": "verbatim-string",
+                "description": "The unique Object ID, such as OBJ-001234-01."
+              },
+              {
+                "id": "object.title",
+                "name": "title",
+                "type": "verbatim-string",
+                "description": "The object's title, not the collection title."
+              },
+              {
+                "id": "object.year",
+                "name": "year",
+                "type": "integer",
+                "description": "The object's recorded year; null if not recorded."
+              },
+              {
+                "id": "object.holding",
+                "name": "holding",
+                "type": "object",
+                "children": [
+                  {
+                    "id": "holding.institution",
+                    "name": "institution",
+                    "type": "verbatim-string",
+                    "description": "Holding institution."
+                  },
+                  {
+                    "id": "holding.box",
+                    "name": "box",
+                    "type": "verbatim-string",
+                    "description": "Archival box identifier."
+                  }
+                ]
+              },
+              {
+                "id": "object.themes",
+                "name": "themes",
+                "type": "array",
+                "itemType": "verbatim-string",
+                "description": "All printed themes; each distinct theme once."
+              },
+              {
+                "id": "object.observations",
+                "name": "observations",
+                "type": "array",
+                "children": [
+                  {
+                    "id": "observation.sample",
+                    "name": "sample_id",
+                    "type": "verbatim-string",
+                    "description": "Sample ID in the observation row."
+                  },
+                  {
+                    "id": "observation.count",
+                    "name": "count",
+                    "type": "integer",
+                    "description": "Count in the same observation row."
+                  }
+                ],
+                "description": "Every row of this object's observation table; identify rows by sample_id."
+              }
+            ],
+            "description": "One archival object identified by its printed Object ID, including every theme and sample observation. A repeated entry or continuation with the same Object ID is the same object, not a new record. Survey metadata is not an object. Return null for fields not recorded."
+          }
+        ],
+        "recordDescription": "One document-level survey with its metadata and every distinct archival object under items. Object ID identifies objects; Sample ID identifies observations within an object. Repeated entries are the same object."
+      },
+      "recordScope": "document",
+      "stabilisedAt": null,
+      "revisionNumber": 1,
+      "modelAttribution": null,
+      "extractionSchemaId": "39411bad-220a-467d-ba93-f57d86d77c0e"
+    }
+  ],
+  "public.sourceDocument": [
+    {
+      "id": "538c99d3-2075-469b-948f-9a6785858e28",
+      "createdAt": "2026-11-29T21:16:29.549431+00:00",
+      "mediaType": "application/pdf",
+      "originalName": "long-contradiction.pdf",
+      "contentSha256": "56f063dd842f28e9e97f4fdb96ed9508c9cbe20e336a2f825f65f29ddccfedbc",
+      "projectContextId": "656d3758-c219-4c45-bca4-271b815ff214"
+    }
+  ],
+  "extraction_runtime.head": [
+    {
+      "id": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5",
+      "fence": 1,
+      "intent": "RUN",
+      "deleted": false,
+      "strategy": "ARTICLE",
+      "attemptId": "5faf66fb-c0da-4f4b-bc57-3cabe8f3501a",
+      "projectId": "656d3758-c219-4c45-bca4-271b815ff214",
+      "sourcePin": {
+        "runId": "run-b07569dede840a0a83665761",
+        "generation": "20261129T211628.605433Z-8030c49d",
+        "artifactSha256": "35d2e269b44bba8a2cb05246eab177ab3f9a10b6e5746a600df18fdf03da7c63",
+        "sourceRevisionId": "06ff35f2-3279-4c71-b315-9e8e68d59651",
+        "artifactReference": "35d2e269b44bba8a2cb05246eab177ab3f9a10b6e5746a600df18fdf03da7c63"
+      },
+      "generation": 1,
+      "leaseEpoch": 0,
+      "leaseOwner": null,
+      "leaseUntil": null,
+      "selectionId": "a25b65e2-6e50-44c2-9a1c-b6cab8fa4122",
+      "pendingResume": false,
+      "controlVersion": 0,
+      "acknowledgement": "QUEUED",
+      "snapshotVersion": 0,
+      "sourceRevisionId": "06ff35f2-3279-4c71-b315-9e8e68d59651",
+      "pendingSelectionId": null
+    }
+  ],
+  "extraction_runtime.plan": [
+    {
+      "id": "aa7d5475-e79f-4fa7-912f-7f074fa214e2",
+      "stage": "historical-coverage",
+      "digest": "e6ed9c73a8929ae659aee3cd8395aabfff436f7c08637366431a2cdfe136329f",
+      "manifest": {
+        "units": [],
+        "coverage": {
+          "snapshotId": null,
+          "reprocessValueIds": []
+        },
+        "selectionId": "a25b65e2-6e50-44c2-9a1c-b6cab8fa4122",
+        "plannerVersion": 1,
+        "sourceGeneration": "20261129T211628.605433Z-8030c49d"
+      },
+      "generation": 1,
+      "extractionId": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5"
+    }
+  ],
+  "public.extractionSchema": [
+    {
+      "id": "39411bad-220a-467d-ba93-f57d86d77c0e",
+      "name": "Extraction Template",
+      "createdAt": "2026-11-29T21:16:17.280208+00:00",
+      "projectContextId": "656d3758-c219-4c45-bca4-271b815ff214"
+    }
+  ],
+  "public.researcherAccount": [
+    {
+      "id": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+      "objectId": "00000000-0000-0000-0000-000000000002",
+      "tenantId": "00000000-0000-0000-0000-000000000001",
+      "createdAt": "2026-11-11T23:02:53.489223+00:00",
+      "updatedAt": "2026-11-11T23:02:53.487+00:00",
+      "displayName": "Fixture Researcher"
+    }
+  ],
+  "extraction_runtime.attempt": [
+    {
+      "id": "5faf66fb-c0da-4f4b-bc57-3cabe8f3501a",
+      "fence": 1,
+      "failure": null,
+      "outcome": null,
+      "createdAt": "2026-11-29T22:26:14.449095+00:00",
+      "workflowId": "kei-durable:2c6a1eaf-a1c5-5744-85c4-53a5536c97d5:5faf66fb-c0da-4f4b-bc57-3cabe8f3501a",
+      "selectionId": "a25b65e2-6e50-44c2-9a1c-b6cab8fa4122",
+      "extractionId": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5"
+    }
+  ],
+  "extraction_runtime.dispatch": [
+    {
+      "id": "5faf66fb-c0da-4f4b-bc57-3cabe8f3501a",
+      "received": true,
+      "workflowId": "kei-durable:2c6a1eaf-a1c5-5744-85c4-53a5536c97d5:5faf66fb-c0da-4f4b-bc57-3cabe8f3501a"
+    }
+  ],
+  "extraction_runtime.selection": [
+    {
+      "id": "a25b65e2-6e50-44c2-9a1c-b6cab8fa4122",
+      "digest": "253e35ffc3b3cc0380db6751b5e8355be3ae66521b728958f0ef2edbcb022e9e",
+      "method": {
+        "models": {
+          "fields": "nuextract",
+          "reasoning": "instruct"
+        },
+        "settings": {
+          "article": {
+            "context": "full",
+            "grounding": "semantic",
+            "context_tokens": 12288,
+            "overlap_passages": 0,
+            "grounding_overflow": "windows"
+          }
+        }
+      },
+      "ordinal": 1,
+      "resolved": {
+        "options": {
+          "models": {
+            "fields": "nuextract",
+            "reasoning": "instruct"
+          },
+          "article": {
+            "context": "full",
+            "grounding": "semantic",
+            "context_tokens": 12288,
+            "overlap_passages": 0,
+            "grounding_overflow": "windows"
+          },
+          "strategy": "article"
+        },
+        "protocol": 1,
+        "startPage": null,
+        "promptVersion": 1,
+        "plannerVersion": 1
+      },
+      "createdAt": "2026-11-29T22:26:14.449095+00:00",
+      "schemaHash": "0a1eb9b6dd67bebac539f86c22fe27ec09ccb32c089063e5373d5f18b851b1a3",
+      "schemaTree": {
+        "recordScope": "document",
+        "schemaNodes": [
+          {
+            "id": "document.id",
+            "name": "document_id",
+            "type": "verbatim-string",
+            "description": "Document reference."
+          },
+          {
+            "id": "document.title",
+            "name": "collection_title",
+            "type": "verbatim-string",
+            "description": "Collection title, not an object's title."
+          },
+          {
+            "id": "document.edition",
+            "name": "edition",
+            "type": "integer",
+            "description": "Printed edition year."
+          },
+          {
+            "id": "document.items",
+            "name": "items",
+            "type": "array",
+            "children": [
+              {
+                "id": "object.id",
+                "name": "record_id",
+                "type": "verbatim-string",
+                "description": "The unique Object ID, such as OBJ-001234-01."
+              },
+              {
+                "id": "object.title",
+                "name": "title",
+                "type": "verbatim-string",
+                "description": "The object's title, not the collection title."
+              },
+              {
+                "id": "object.year",
+                "name": "year",
+                "type": "integer",
+                "description": "The object's recorded year; null if not recorded."
+              },
+              {
+                "id": "object.holding",
+                "name": "holding",
+                "type": "object",
+                "children": [
+                  {
+                    "id": "holding.institution",
+                    "name": "institution",
+                    "type": "verbatim-string",
+                    "description": "Holding institution."
+                  },
+                  {
+                    "id": "holding.box",
+                    "name": "box",
+                    "type": "verbatim-string",
+                    "description": "Archival box identifier."
+                  }
+                ]
+              },
+              {
+                "id": "object.themes",
+                "name": "themes",
+                "type": "array",
+                "itemType": "verbatim-string",
+                "description": "All printed themes; each distinct theme once."
+              },
+              {
+                "id": "object.observations",
+                "name": "observations",
+                "type": "array",
+                "children": [
+                  {
+                    "id": "observation.sample",
+                    "name": "sample_id",
+                    "type": "verbatim-string",
+                    "description": "Sample ID in the observation row."
+                  },
+                  {
+                    "id": "observation.count",
+                    "name": "count",
+                    "type": "integer",
+                    "description": "Count in the same observation row."
+                  }
+                ],
+                "description": "Every row of this object's observation table; identify rows by sample_id."
+              }
+            ],
+            "description": "One archival object identified by its printed Object ID, including every theme and sample observation. A repeated entry or continuation with the same Object ID is the same object, not a new record. Survey metadata is not an object. Return null for fields not recorded."
+          }
+        ],
+        "recordDescription": "One document-level survey with its metadata and every distinct archival object under items. Object ID identifies objects; Sample ID identifies observations within an object. Repeated entries are the same object."
+      },
+      "extractionId": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5",
+      "schemaRevisionId": "9a2273ae-9520-49fc-9f08-367f6152576e"
+    }
+  ],
+  "extraction_runtime.feedbackHead": [
+    {
+      "id": "656d3758-c219-4c45-bca4-271b815ff214",
+      "version": 0
+    }
+  ],
+  "public.sourceRepresentationRevision": [
+    {
+      "id": "06ff35f2-3279-4c71-b315-9e8e68d59651",
+      "createdAt": "2026-11-29T21:16:29.549431+00:00",
+      "parserName": "kei-exp",
+      "preprocessId": "kei-exp:run-b07569dede840a0a83665761:20261129T211628.605433Z-8030c49d",
+      "reprocessKey": null,
+      "parserVersion": "docling 2.127.0",
+      "artifactSha256": "35d2e269b44bba8a2cb05246eab177ab3f9a10b6e5746a600df18fdf03da7c63",
+      "revisionNumber": 1,
+      "contractVersion": "parsed_document.v2",
+      "sourceDocumentId": "538c99d3-2075-469b-948f-9a6785858e28",
+      "artifactReference": "35d2e269b44bba8a2cb05246eab177ab3f9a10b6e5746a600df18fdf03da7c63",
+      "reprocessFingerprint": null
+    }
+  ],
+  "extraction_runtime.artifactReference": [
+    {
+      "id": "2f8f3217-99c7-4f0d-a826-c26d2b9b5975",
+      "kind": "source",
+      "digest": "35d2e269b44bba8a2cb05246eab177ab3f9a10b6e5746a600df18fdf03da7c63",
+      "reference": "35d2e269b44bba8a2cb05246eab177ab3f9a10b6e5746a600df18fdf03da7c63",
+      "generation": "20261129T211628.605433Z-8030c49d",
+      "extractionId": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5"
+    }
+  ]
+}
