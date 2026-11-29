@@ -257,7 +257,7 @@ async function currentAssessment(client: PoolClient, extractionId: string, snaps
     WHERE s."extractionId"=$1 AND s.version=$2`, [extractionId, snapshotVersion])
   return {
     assessmentVersion: assessment?.version ?? 0,
-    assessmentAwaited: process.env.KEI_REVIEW_SIGNALS === '1' && assessment?.pending === true,
+    assessmentAwaited: assessment?.pending === true,
   }
 }
 

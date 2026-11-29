@@ -237,7 +237,7 @@ class CapturePlanner:
                 body["httpRequest"]=chat.request_body(system=system,user=user,schema=schema,max_tokens=reserve)
             effective = self.lease.state["effective"]["models"][ROLE[stage]]
             token = self.lease.state["effective"].get("protocols", {}).get("reviewToken")
-            if token and token == token_lineage.capability("5", effective) and stage in token_lineage.STAGES:
+            if token and token == token_lineage.capability(effective) and stage in token_lineage.STAGES:
                 body["httpRequest"].update(logprobs=True, top_logprobs=token["topLogprobs"])
             finalized = {"provider": effective, "composer": 1, "tokenizer": counter.identity(),
                          "budget": {"counted": count, "context": context, "reserve": reserve},

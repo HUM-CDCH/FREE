@@ -5,7 +5,6 @@ provider request preserves outputs across the coordination/DBOS ack gap.
 """
 from __future__ import annotations
 
-import os
 from dataclasses import asdict, dataclass
 from time import monotonic
 
@@ -148,7 +147,7 @@ def effective(lease):
     frozen_options = {name: value for name, value in request.options.model_dump().items() if value is not None}
     from kei_exp.kie.extract.token_lineage import capability
     protocols = {"calls": 1, "source": request.record_scope}
-    token = capability(os.environ.get("KEI_REVIEW_TOP_LOGPROBS"), models["fields"])
+    token = capability(models["fields"])
     if token:
         protocols["reviewToken"] = token
     pinned = lease.call("resolve_selection", {"models": models, "options": frozen_options, "planner": 1,
