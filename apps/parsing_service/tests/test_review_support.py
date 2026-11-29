@@ -164,6 +164,7 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
             if routine == "read_review_assessment":
                 return job
             if routine == "fail_review_assessment":
+                self.failed = _args
                 return True
             assert routine == "finish_review_assessment"
             self.rows = _args[-1]
@@ -177,6 +178,7 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     monkeypatch.setattr(support, "assess_support", lambda values, evidence: real_assess(
         values, evidence, score=lambda _: [0.7]))
     monkeypatch.setattr(assessment, "assess", lambda _: [{"technique": "token"}])
+    monkeypatch.setattr(review, "warm", lambda: None)  # Loading order has its own test; keep this one offline.
 
     pool = Pool()
     review.process_assessment(pool, "extraction", 3, "lease")
@@ -236,11 +238,10 @@ def test_worker_publishes_support_with_the_existing_assessment_and_checks_the_so
     pool.rows = None
     review.process_assessment(pool, "extraction", 3, "lease")
     assert pool.rows is None  # The concurrent support check never publishes without the assessment.
+    assert pool.failed == ("extraction", 3, "lease", True)
 
 
-def test_dispatch_loads_both_review_models_in_turn_before_claiming(monkeypatch, caplog):
-    import threading
-
+def test_catalog_assessment_loads_both_review_models_in_turn_before_overlapping_them(monkeypatch, caplog):
     from kei_exp.review_signals import embedding
 
     calls = []
@@ -249,15 +250,16 @@ def test_dispatch_loads_both_review_models_in_turn_before_claiming(monkeypatch, 
         calls.append("support")
         raise support.ModelUnavailable
 
-    class Coordinator:
-        def call(self, routine, _lease):
+    class Pool:
+        def call(self, routine, *args):
             calls.append(routine)
-            stop.set()
+            return {"strategy": "CATALOG", "values": []} if routine == "read_review_assessment" else True
 
-    stop = threading.Event()
     monkeypatch.setattr(embedding, "_load", lambda: calls.append("embedding"))
     monkeypatch.setattr(support, "_load", missing)
-    monkeypatch.setattr(review, "coordinator", Coordinator)
-    review.dispatch(stop)
-    assert calls == ["embedding", "support", "claim_review_assessment"]
-    assert "Review model unavailable at start (ModelUnavailable)" in caplog.text
+    monkeypatch.setattr(assessment, "assess", lambda _: calls.append("assess") or [])
+    monkeypatch.setattr(review, "_support_judgments", lambda _: calls.append("support check") or [])
+    review.process_assessment(Pool(), "extraction", 3, "lease")
+    assert calls[:3] == ["read_review_assessment", "embedding", "support"]
+    assert set(calls[3:5]) == {"assess", "support check"} and calls[5] == "finish_review_assessment"
+    assert "Review model unavailable (ModelUnavailable)" in caplog.text

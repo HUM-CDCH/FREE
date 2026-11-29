@@ -183,7 +183,7 @@ def scalar_leaves(value, path=()):
         yield path, value
 
 
-# Only this model checkpoint has a registered review threshold; deployments opt in after a paired capture check.
+# Only this model checkpoint has a registered review threshold, so only its captures request top alternatives.
 MODEL = "nvidia/Qwen3.8-27B-NVFP4"
 STAGES = ("document", "record", "entry")
 

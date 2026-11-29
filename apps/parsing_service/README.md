@@ -138,9 +138,9 @@ one snapshot at a time, renews a fenced PostgreSQL lease and retries transient
 failures.
 
 Output captures from the supported Qwen model request the chosen token and the
-five top alternatives. The selection pins the request for replay, so an
-Extraction admitted without them never gains them on recovery, and probabilities
-cannot be recovered for captures made without them. The token reason uses the mean negative log probability of the emitted
+five top alternatives. The first resolution of a selection pins the request for
+replay: a selection resolved without them never gains them on recovery, and
+probabilities cannot be recovered for captures made without them. The token reason uses the mean negative log probability of the emitted
 tokens. Each token is weighted by the fraction of its UTF-8 bytes that belong
 to the exact scalar. Alternate
 tokens are retained for later comparisons. Captures with missing or
@@ -166,10 +166,11 @@ embedding judgments. Existing protocol 1 judgments saved in the result take
 precedence. The check affects the order of review. Evidence and Review Decisions
 keep their original meaning.
 
-The review consumer loads E5 and this model in turn when it starts, since their
-first concurrent `transformers` imports fail. Provision the pinned model in the
-worker's Hugging Face cache. Without it, every support judgment is `unavailable`
-and Studio ranks each Catalog value as a failed check.
+The worker loads E5 and this model in turn before each Catalog assessment
+overlaps them, since their first concurrent `transformers` imports
+fail. Provision the pinned model in the worker's Hugging Face cache before the
+worker starts: without it, each scalar with linked Evidence records an
+`unavailable` support judgment, which a later installation does not revise.
 
 ```sh
 HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 \
@@ -180,7 +181,7 @@ HF_HOME=/models/huggingface hf download MoritzLaurer/mDeBERTa-v3-base-xnli-multi
 ### Local review embeddings
 
 The review worker loads multilingual E5 on CPU from the shared model volume on its
-first snapshot with at least ten scalar occurrences of the same Field. The encoder uses
+first Catalog snapshot, or first snapshot with at least ten scalar occurrences of the same Field. The encoder uses
 the pinned safetensors and tokenizer in the Hugging Face hub cache. To provision the
 default Compose volume from a connected environment with the `hf` CLI, run this
 command with write access to the same cache as the worker.
