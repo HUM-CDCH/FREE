@@ -720,8 +720,8 @@ export function createSchemaEditorController(
         if (activity.phase === 'input' || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
         const definition = generatedDefinition(generatedSchema, notes, base)
         if (!(await adoptGenerated(definition, declared, abort.signal))) return
-        if (generation !== operation) return
-        generation = { phase: 'idle' }
+        // A committed append publishes its coverage even if Stop or a newer generation owns the status.
+        if (generation === operation) generation = { phase: 'idle' }
         publish()
       } catch (error) {
         if (generation !== operation || disposed()) return

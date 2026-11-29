@@ -823,7 +823,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     if(!sameCut)setFocus(false)
     // A save refreshes the displayed snapshot's decisions without owning History navigation.
     const current=cutRef.current
-    if(current.phase==='opened'&&!current.displayed.historical&&current.displayed.page.snapshotVersion===page.snapshotVersion)
+    const displayed=current.phase==='following'?null:current.displayed
+    if(displayed&&!displayed.historical&&displayed.page.snapshotVersion===page.snapshotVersion)
       refreshPinnedSnapshot(page.snapshotVersion)
     void reader.refresh()
     if(next)selectValue(next)
