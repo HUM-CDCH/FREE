@@ -380,12 +380,20 @@ below apply to the ingest generation.
   stage's output for the same inputs, including namespace shape, algorithm, rounding, thresholds not in
   config, and a dependency whose behaviour the stage relies on. It is not a git revision, so unrelated
   commits do not invalidate caches.
-- Canonical JSON (`kei_exp/canonical.py`) is the one serialization every hash is taken over, because a hash of
-  an undefined encoding is not reproducible: pydantic models dumped in JSON mode, then `json.dumps` with
-  `sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False` and `allow_nan=False`, encoded UTF-8. A
-  dict with integer keys, such as `Source.page_size_pt`, serializes those keys as decimal strings after
-  model serialization, because JSON has no integer keys; parsing converts them back. Hashing always uses
-  this form, even when the file actually saved to disk is indented for reading.
+- Canonical JSON (`kei_exp/canonical.py`) is the one serialization a stage artifact's hashes are taken over,
+  because a hash of an undefined encoding is not reproducible: pydantic models dumped in JSON mode, then
+  `json.dumps` with `sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False` and `allow_nan=False`,
+  encoded UTF-8. A dict with integer keys, such as `Source.page_size_pt`, serializes those keys as decimal
+  strings after model serialization, because JSON has no integer keys; parsing converts them back. An
+  artifact's fingerprint and digest always use this form, even when the file actually saved to disk is
+  indented for reading.
+- Not every saved hash uses canonical JSON. The accepted parse result uses it for its recipe fingerprint and
+  for the digest over its page-file hashes, but each page-file hash covers the bytes written to disk,
+  indentation and final newline included. Durable call keys and retained identities use
+  `kie.extract.durable`'s own compact, sorted JSON, which permits NaN and infinity. Token lineage escapes
+  non-ASCII text, so that a lone surrogate in a provider reply has a deterministic encoding. These identities
+  keep the bytes they hash today, and new shared identities use canonical JSON
+  ([ADR 0047](../../../../docs/adr/0047-saved-json-has-one-contract.md)).
 - `fingerprint` = sha256 over canonical JSON of `{stage_version, effective_config, inputs}`, where `inputs` is
   the PDF bytes' sha256.
 - Effective config is the projection of a stage's config that drops every setting inactive for the chosen
