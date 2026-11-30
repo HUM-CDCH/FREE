@@ -95,7 +95,8 @@ test('stored Unified Catalog pins move from defaults 11 to 12, what a run record
   await client.query(`UPDATE extraction_runtime.head SET acknowledgement='COMPLETED' WHERE id=$1`, [article])
 
   assert.deepEqual((await migrate(target.url)).applied, [MIGRATION,'20261123T1500_retained_article_options',
-    '20261128T1807_review_assessment','20261128T1822_review_attempt_bound', '20261128T2041_article_review_signals'])
+    '20261128T1807_review_assessment','20261128T1822_review_attempt_bound', '20261128T2041_article_review_signals',
+    '20261128T2121_review_support_check'])
 
   // Every pin the admitted contract reads names defaults 12; the overrides beside it are kept.
   const after = await stored(catalog), unified = { defaults: 12, overlap: 0 }
