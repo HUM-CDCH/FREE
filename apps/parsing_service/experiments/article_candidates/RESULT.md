@@ -11,6 +11,9 @@ its threshold.
 
 Each paper contributes one paired difference with equal weight. The document bootstrap used 10,000 draws and seed
 20260927. Code was locked at `ac3c0c2e`. The cells, packets and scores are in git-ignored study storage.
+Each manifest pins the production code both arms ran, so later changes make `verify_manifest` refuse a rescore.
+Rescore from `ac3c0c2e` or a later commit of branch `exp/article-candidates`, not from `dev`. AMENDMENT-04 and -05
+were ratified by the project owner on 2026-11-30.
 [Registration](REGISTRATION.md) · [Gold and draw seals](SEALS.md) · [Support review correction](AMENDMENT-06.md)
 
 ## Holdout
