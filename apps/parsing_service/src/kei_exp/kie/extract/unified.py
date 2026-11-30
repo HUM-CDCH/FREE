@@ -462,10 +462,11 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     plan_records(chat,"unified-records",[entry["ranges"] for entry in found["entries"]])
     entries = read(found["entries"])
     document = run.document(evidence) if schema.document_nodes else None
+    result = _artifact(evidence, request, chat, started, clock, execution, found, entries, document)
     if document is not None:
-        from kei_exp.kie.extract.retained import saved_document
-        saved_document(chat,document.values,complete=not document.failed and all(call.ok or call.recovered for call in document.calls))
-    return _artifact(evidence, request, chat, started, clock, execution, found, entries, document)
+        from kei_exp.kie.extract.retained import document_complete, saved_document
+        saved_document(chat, document.values, complete=document_complete(result))
+    return result
 
 
 # --- candidates ----------------------------------------------------------------------------------------------------
@@ -1294,13 +1295,18 @@ class _Run:
         units = discovery.units_of(evidence.passages)
         replies = self._read("document", None, units, system, candidates_schema(nodes), "SOURCE", (), out)
         per_window, shown_units = [], []
+
+        def retained(leaf: _Found) -> bool:
+            return leaf.kind in ("candidate", "proposed")
+
         for index, (window, answer) in enumerate(replies):
             if answer is None:
                 continue
             shown = [*window.before, *window.primary, *window.after]
             found = _Checker(_view(shown, self.texts), (0, 0), index, nodes, self.tables, repair=False).reply(answer)
+            per_window.append(conform(_placed(found, retained), nodes))
+            _renumbered(found, retained)
             out.found += found
-            per_window.append(conform(_placed(found, lambda each: each.kind in ("candidate", "proposed")), nodes))
             shown_units.append(shown)
 
         def shared(first: int, second: int, item) -> bool:
@@ -1338,16 +1344,22 @@ def _kept_in_items(found: list[_Found]) -> Callable[[_Found], bool]:
 def _renumbered(found: list[_Found], kept: Callable[[_Found], bool] = _accepted) -> None:
     """List positions made dense over the items that kept a value, at every list level, as `conform` compacts the
     record's lists: evidence then names the item it supports. An item left without one takes a null position."""
-    accepted = [leaf.path for leaf in found if kept(leaf)]
+    retained: dict[tuple, set[int]] = {}
+    for leaf in found:
+        if kept(leaf):
+            for depth, step in enumerate(leaf.path):
+                if isinstance(step, int):
+                    retained.setdefault(leaf.path[:depth], set()).add(step)
+    positions = {prefix: {raw: dense for dense, raw in enumerate(sorted(indices))}
+                 for prefix, indices in retained.items()}
 
     def remap(path: tuple) -> tuple:
         steps: list = []
         for depth, step in enumerate(path):
             if isinstance(step, int):
-                kept = sorted({other[depth] for other in accepted if len(other) > depth and other[:depth] == path[:depth]})
-                if step not in kept:
+                step = positions.get(path[:depth], {}).get(step)
+                if step is None:
                     return (*steps, None, *path[depth + 1:])
-                step = kept.index(step)
             steps.append(step)
         return tuple(steps)
     paths = [remap(leaf.path) for leaf in found]
@@ -1478,7 +1490,7 @@ def _total(values) -> int | None:
 def _token_rows(work, record, *, document_fields=False):
     """Winning per-occurrence readings in the published record. An unmatched promotion or several windows with
     unrecorded contributors abstain, just as in the registered benchmark."""
-    from kei_exp.kie.extract.token_lineage import scalar_leaves, signal_row
+    from kei_exp.kie.extract.token_lineage import contributor_sources, scalar_leaves, signal_row
     kept = _kept_in_items(work.found)
     accepted, proposed = {}, {}
     for leaf in work.found:
@@ -1491,8 +1503,8 @@ def _token_rows(work, record, *, document_fields=False):
             yield signal_row(("records", record, *path), value, [{"reason": "several_windows"}])
             continue
         contributors = accepted.get(path) or proposed.get(path, [])
-        sources = [source for leaf in contributors if type(leaf.value) is type(value) and leaf.value == value
-                   for source in leaf.token_sources or [{"reason": "no_origin"}]]
+        sources = [source for leaf in contributors
+                   for source in contributor_sources(leaf.value, value, leaf.token_sources)]
         yield signal_row(("records", record, *path), value, sources)
 
 
@@ -1575,11 +1587,14 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "tokens": {"input": _total(call.input_tokens for call in calls),
                    "output": _total(call.output_tokens for call in calls)},
     }
+    if not records and (document is not None or schema.filename_nodes):
+        filenames = {node.name: evidence.source_name for node in schema.filename_nodes}
+        result["document_values"] = {**(document.values if document is not None else {}), **filenames}
     if not native and any(leaf.token_sources for work in [*entries, *([document] if document else [])]
                           for leaf in work.found):
         result["reviewTokenSignals"] = [row for number, entry in enumerate(entries)
                                          for row in _token_rows(entry, number)]
-        if document and records:
+        if document is not None:
             result["reviewTokenSignals"].extend(_token_rows(document, 0, document_fields=True))
     if native:
         result["native_fields"] = {"backend": "gliformer", "windows": native_windows}

@@ -6,7 +6,7 @@ from dataclasses import replace
 import jsonschema
 import pytest
 
-from kei_exp.kie.extract.contexts import Context, assemble_document, sharing
+from kei_exp.kie.extract.contexts import Context, assemble_document, sharing, value_disagreements
 from kei_exp.kie.extract.resolution import (LIST_CHUNK, OF_CHARS, OTHER, REPEAT, UNSURE, _attributed, _form_of, _shown,
                                             resolve)
 from kei_exp.kie.extract.routing import value_origins
@@ -213,6 +213,35 @@ def test_a_value_is_shown_where_it_is_printed_as_a_whole_number():
     assert "Our study had 10 participants" in shown and "210" not in shown
 
 
+def test_integral_float_readings_show_each_equivalent_printed_occurrence():
+    text = "We enrolled 10 participants. The table reports 10.0 participants."
+    shown = _shown(10.0, Context(tuple(passages([text]))))
+    assert shown == f"10.0 — page 1 (printed 2 times; which one was read is not known): …{text}… | …{text}…"
+
+
+@pytest.mark.parametrize("first,second", [(1, 1.0), (1.0, 1), (10**23, 1e23)])
+def test_equal_numeric_readings_share_one_disagreement_alternative(first, second):
+    schema = Schema(schemaNodes=[{"id": "n", "name": "amount", "type": "number"}], recordDescription="One study")
+    readings = [{"amount": value} for value in (first, second, 2)]
+    root, conflicts, _, _ = assemble_document(readings)
+    assert root == {"amount": None}
+    disagreement, = value_disagreements(readings, conflicts, schema.nodes)
+    assert disagreement["alternatives"] == [{"value": first, "readings": [0, 1]}, {"value": 2, "readings": [2]}]
+    assert type(disagreement["alternatives"][0]["value"]) is type(first)
+    agreed, conflicts, _, _ = assemble_document(readings[:2])
+    assert agreed == {"amount": first} and not conflicts
+
+
+@pytest.mark.parametrize("first,second", [(1, 1.0), (1e23, 10**23)])
+def test_agreed_numeric_readings_bypass_arbitration(first, second):
+    schema = Schema(schemaNodes=[{"id": "n", "name": "amount", "type": "number"}], recordDescription="One study")
+    readings = [{"amount": value} for value in (first, second)]
+    chat = valid(lambda *_: {"S1": "NONE"})
+    (root, conflicts, _, _, calls, _), _ = assembled(readings, chat, schema=schema)
+    assert not calls and not chat.calls
+    assert not conflicts and root == {"amount": first} and type(root["amount"]) is type(first)
+
+
 @pytest.mark.parametrize("answer,expected", [("C2", 12), ("NONE", None)])
 def test_a_disagreeing_scalar_settled_to_a_reading_or_none_replaces_its_conflict(answer, expected):
     schema = Schema(schemaNodes=[{"id": "n", "name": "participants", "type": "number"}],
@@ -233,6 +262,10 @@ def test_a_disagreeing_scalar_settled_to_a_reading_or_none_replaces_its_conflict
     (10, "See pp. 5-10 of the report.", True),
     (10, "See pp. 5\u201310 of the report.", True),
     (10, "As shown on p.10 of the report.", True),
+    (10.0, "We enrolled 10 participants.", True),
+    ("10.0", "We enrolled 10 participants.", False),
+    (1e23, "The count was 100000000000000000000000.", True),
+    (1e23, "The count was 99999999999999991611392.", False),
     # Digits that end another number are not printed: its sign, minus, leading point or exponent starts it before them.
     (10, "A cited value was -10.", False),
     (10, "A cited value was \u221210.", False),

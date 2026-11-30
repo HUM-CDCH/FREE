@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 import zlib
 from bisect import bisect_right
 from dataclasses import asdict, dataclass
@@ -48,7 +49,7 @@ def json_spans(text: str) -> tuple[dict, set] | None:
                 return i + 1
             while True:
                 end = string(i)
-                key = json.loads(text[i:end])
+                key = json.loads(text[i:end], strict=False)
                 i = blank(end)
                 if text[i] != ":":
                     raise ValueError("expected a colon")
@@ -101,33 +102,50 @@ class TokenScores:
     reason: str | None = None
 
 
+def _valid_logprob(value):
+    try:
+        return type(value) in (float, int) and math.isfinite(value) and value <= 0
+    except OverflowError:
+        return False
+
+
 def token_scores(sidecar: dict, span: tuple[int, int]) -> TokenScores:
     """Chosen-token NLL and the largest top-two probability-margin doubt over overlapping tokens."""
     start, end = span
     position, total, weight = 0, 0.0, 0.0
+    tokens = sidecar["tokens"][:sidecar["text_tokens"]]
+    count = len(tokens)
+    scale, safe_nll = 1.0, sys.float_info.max / (count + 1)
     worst, margins = None, []
-    for token in sidecar["tokens"][:sidecar["text_tokens"]]:
+    for token in tokens:
         size = len(token["bytes"])
         inside = max(0, min(position + size, end) - max(position, start))
         position += size
         if not inside:
             continue
-        if token["logprob"] is None:
+        if not _valid_logprob(token["logprob"]):
             return TokenScores(reason="null_logprob")
         nll = -token["logprob"]
-        weight += inside / size
-        total += inside / size * nll
+        if scale == 1.0 and nll > safe_nll:
+            # Only an extreme NLL needs rescaling. Use a power of two larger than the token count.
+            scale = 1 << count.bit_length()
+            total /= scale
+        share = inside / size
+        weight += share
+        total += share * (nll / scale)
         worst = nll if worst is None else max(worst, nll)
         alternatives = [a.get("logprob") for a in token.get("top") or []]
-        if len(alternatives) < 2 or not all(isinstance(v, (float, int)) and math.isfinite(v) and v <= 0
-                                            for v in alternatives):
+        if len(alternatives) < 2 or not all(_valid_logprob(v) for v in alternatives):
             margins.append(None)
         else:
             first, second = sorted(alternatives, reverse=True)[:2]
             margins.append(1 - (math.exp(first) - math.exp(second)))
     if not weight:
         return TokenScores(reason="no_span")
-    return TokenScores(total / weight, worst, max(margins) if None not in margins else None)
+    mean = min(total / weight, worst / scale) * scale
+    if not math.isfinite(mean) or not math.isfinite(worst):
+        return TokenScores(reason="null_logprob")
+    return TokenScores(mean, worst, max(margins) if None not in margins else None)
 
 
 def token_doubts_pair(sidecar: dict, span: tuple[int, int]) -> tuple[float | None, float | None]:
@@ -150,6 +168,10 @@ def raw_path(raw, candidate, path) -> tuple | None:
     """The path in a reply's parsed JSON of the value at `path` in its conformed reading: `conform` drops null and
     blank members of primitive lists and non-objects of object lists, so list positions are mapped back; None when the
     reading changed the value (a coercion has no emitted tokens of its own)."""
+    return _raw_path(raw, candidate, path, {})
+
+
+def _raw_path(raw, candidate, path, list_indices) -> tuple | None:
     found = []
     for step in path:
         if isinstance(step, str):
@@ -161,8 +183,14 @@ def raw_path(raw, candidate, path) -> tuple | None:
             if not isinstance(raw, list) or not isinstance(candidate, list) or step >= len(candidate):
                 return None
             objects = isinstance(candidate[step], dict)
-            kept = [n for n, item in enumerate(raw) if (isinstance(item, dict) if objects else
-                    item is not None and not (isinstance(item, str) and not item.strip()))]
+            key = (id(raw), objects)
+            if key not in list_indices:
+                if objects:
+                    list_indices[key] = [n for n, item in enumerate(raw) if isinstance(item, dict)]
+                else:
+                    list_indices[key] = [n for n, item in enumerate(raw)
+                                         if item is not None and not (isinstance(item, str) and not item.strip())]
+            kept = list_indices[key]
             if len(kept) != len(candidate):
                 return None
             raw, candidate = raw[kept[step]], candidate[step]
@@ -211,10 +239,9 @@ def capture_scores(text, content):
             return {"version": 1, "reason": "unspelled"}
         position += len(data)
         probability = token.get("logprob")
-        valid = type(probability) in (float, int) and math.isfinite(probability) and probability <= 0
         alternatives = token.get("top_logprobs")
         top = [a for a in alternatives if isinstance(a, dict)] if isinstance(alternatives, list) else []
-        tokens.append({"bytes": data, "logprob": probability if valid else None, "top": top})
+        tokens.append({"bytes": data, "logprob": probability if _valid_logprob(probability) else None, "top": top})
         ends.append(position)
     if position != len(encoded):
         return {"version": 1, "reason": "unspelled"}
@@ -295,8 +322,26 @@ class Reading(dict):
 def conformed_reading(answer, fields):
     if not isinstance(answer, CapturedAnswer):
         return fields
-    return Reading(fields, {path: [answer.source(raw_path(answer, fields, path), value)]
+    list_indices = {}
+    return Reading(fields, {path: [answer.source(_raw_path(answer, fields, path, list_indices), value)]
                             for path, value in scalar_leaves(fields)})
+
+
+def contributor_binding(raw, value) -> str | None:
+    """An exact scalar binding scores. A different numeric representation contributes an abstention."""
+    from kei_exp.kie.extract.contexts import scalar_key
+    if scalar_key(raw) != scalar_key(value):
+        return "no_origin"
+    return None if type(raw) is type(value) else "coerced"
+
+
+def contributor_sources(raw, value, sources):
+    reason = contributor_binding(raw, value)
+    if reason == "no_origin":
+        return []
+    if reason:
+        return [{**source, "reason": reason} for source in sources or [{}]]
+    return sources or [{"reason": "no_origin"}]
 
 
 def merged_reading(candidates, fields, origins):
@@ -306,6 +351,7 @@ def merged_reading(candidates, fields, origins):
     sources = {}
     for origin in origins:
         path = tuple(origin["path"])
+        value = final.get(path)
         readings = []
         for source in origin["sources"]:
             reading, local = candidates[source["unit"]], tuple(source["path"])
@@ -313,10 +359,7 @@ def merged_reading(candidates, fields, origins):
             for step in local:
                 raw = raw[step]
             found = reading.sources.get(local) if isinstance(reading, Reading) else None
-            if found and type(raw) is type(final.get(path)) and raw == final[path]:
-                readings.extend(found)
-            else:
-                readings.append({"reason": "no_origin"})
+            readings.extend(contributor_sources(raw, value, found) or [{"reason": "no_origin"}])
         if readings:
             sources[path] = readings
     return Reading(fields, sources)

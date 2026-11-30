@@ -43,14 +43,14 @@ const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
 const ACTIVE:ReadonlySet<string>=new Set(['QUEUED','RUNNING','PAUSING','STOPPING'])
 
-function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellsChanged,order,notice,onKeep}:{
+function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellsChanged,order,notice,onKeep}:{
   id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onClose:()=>void;
   /** Shared list and one-by-one order. */
   order?:{priority:boolean;onToggle:()=>void};notice?:ReviewMove|null;onKeep?:(reason:string)=>void;
   /** The results shown now hold another version of this value; the open review stays on its own. */
   newer?:boolean;
   focus:boolean;onNext:()=>void;onPrevious:()=>void;onGo:(key:string)=>void;
-  queue:readonly QueueItem[];blocked:ReadonlySet<string>;readOnly?:boolean;
+  queue:readonly QueueItem[];sameSnapshot:boolean;blocked:ReadonlySet<string>;readOnly?:boolean;
 
   keyboardRoot:RefObject<HTMLDivElement|null>;headerSlot?:HTMLElement|null;
   menuOpen:boolean;detailsOpen:boolean;exportOpen:boolean;onCloseOverlay:(overlay:'menu'|'drawer'|'dialog')=>void;
@@ -144,7 +144,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   })
   return <section aria-label={`Review ${fieldWords(value.node.name)}`} className="space-y-2">
     <div>
-      {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
+      {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} sameSnapshot={sameSnapshot} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
         recordLabel={recordLabel}
         headingRef={headingRef} onNext={onNext} onPrevious={onPrevious} onGo={onGo}/>
         :<ReviewRow {...common} row={row} selected pinned={false} onSelect={onClose} canDecide={!busy&&!readOnly&&Boolean(row.retained?.reviewable||row.retained?.fillable)}
@@ -867,10 +867,14 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     else if(markValueId(next)!==value.id)selectValue(next)
     else setPart(next)
   }
-  const openValue=review&&shownVersion&&page.snapshotVersion===review.version?{...review.value,check:shownVersion.check}:review?.value
-  const valueReview=review&&openValue&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={openValue} snapshotVersion={review.version} document={document}
+  const sameSnapshot=page.snapshotVersion===review?.version
+  // Keep an assessment that arrives after opening the card when the results advance to another snapshot.
+  if(review&&sameSnapshot&&shownVersion?.check&&shownVersion.check!==review.value.check){
+    setReview({...review,value:{...review.value,check:shownVersion.check}})
+  }
+  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
     recordLabel={recordOf(review.value.id)} newer={Boolean(shownVersion)&&!sameValue(review.value,shownVersion!)} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
-    order={order} notice={focus?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
+    sameSnapshot={sameSnapshot} order={order} notice={focus&&sameSnapshot?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
     menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical}/>
   const linkedKeys=new Set(passageKeys.flatMap(key=>[key,markValueId(key)]))
   const anchoredKey=listAnchor&&review?.value.id===markValueId(listAnchor)?listAnchor:null

@@ -11,7 +11,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 
-from kei_exp.kie.extract.contexts import Context
+from kei_exp.kie.extract.contexts import Context, scalar_key
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.schema import Schema, describe
 from kei_exp.kie.extract.stages import contains, leaves
@@ -34,7 +34,7 @@ def value_origins(candidates: Sequence[dict], merged: dict, *, strict: bool = Tr
     """
     def locate(value, candidate, path, candidate_path=()):
         if not path:
-            return [list(candidate_path)] if candidate == value else []
+            return [list(candidate_path)] if scalar_key(candidate) == scalar_key(value) else []
         step, *rest = path
         if isinstance(step, str):
             if not isinstance(candidate, dict) or step not in candidate:
@@ -60,6 +60,7 @@ def value_origins(candidates: Sequence[dict], merged: dict, *, strict: bool = Tr
             original = candidates[source["unit"]]
             for step in source["path"]:
                 original = original[step]
+            # Assembly joined these whole list items by equality. Keep their recorded positions for every leaf.
             if original == item:
                 sources.append({"unit": source["unit"], "path": [*source["path"], *suffix]})
         return sources

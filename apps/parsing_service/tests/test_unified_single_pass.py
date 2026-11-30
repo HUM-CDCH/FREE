@@ -268,3 +268,28 @@ def test_a_single_pass_shows_final_values_while_discovery_still_reads_later_wind
     assert [record["material"] for record in result["records"]] == [f"M{n}" for n in range(1, 11)]
     assert ("plan", "unified-prefix") in events
     assert events.index(("linked", False)) < events.index(("plan", "unified-records"))
+
+
+def test_renumbering_large_nested_lists_preserves_raw_suffixes_without_rescanning_paths():
+    class CountedPath(tuple):
+        reads = 0
+
+        def __getitem__(self, key):
+            CountedPath.reads += 1
+            return super().__getitem__(key)
+
+    leaves, expected = [], []
+    for row in reversed(range(160)):
+        for part, dense_part in ((row + 5, 1), (0, None), (row + 2, 0)):
+            for field in ("name", "count"):
+                raw = CountedPath(("rows", row, "parts", part, field))
+                keep_row = row % 2 == 1
+                kind = "accepted" if keep_row and dense_part is not None else "rejected"
+                leaves.append(unified._Found(raw, "Echo", None, 0, kind=kind))
+                expected.append(("rows", row // 2, "parts", dense_part, field) if keep_row
+                                else ("rows", None, "parts", part, field))
+
+    unified._renumbered(leaves)
+    assert [leaf.path for leaf in leaves] == expected
+    # At fixed depth the number of path reads may grow with the leaves, independent of list length.
+    assert CountedPath.reads < 20 * len(leaves)
