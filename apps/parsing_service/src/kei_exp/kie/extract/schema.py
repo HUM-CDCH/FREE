@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 Scalar = Literal["verbatim-string", "string", "date", "number", "integer", "boolean"]
 EvidencePolicy = Literal["quoted", "derived", "unverified"]
+RECORD_IDENTITY_TYPES = frozenset({"verbatim-string", "string", "date", "number", "integer"})
 SCALAR_JSON: dict[str, str] = {"verbatim-string": "string", "string": "string", "date": "string",
                                "number": "number", "integer": "integer", "boolean": "boolean"}
 # FREE's FIELD_TYPES: an allowedValues member equal to one of these reads as a type marker, not a value.
@@ -31,6 +32,7 @@ class Node(BaseModel):
     description_source: Literal["suggested"] | None = Field(default=None, alias="descriptionSource")
     value_source: Literal["document", "source-filename"] | None = Field(default=None, alias="valueSource")
     evidence_policy: EvidencePolicy | None = Field(default=None, alias="evidencePolicy")
+    record_identity: Literal[True] | None = Field(default=None, alias="recordIdentity")
     type: Literal["verbatim-string", "string", "date", "number", "integer", "boolean", "object", "array"]
     allowed_values: list[str] | None = Field(default=None, alias="allowedValues")
     item_type: Scalar | None = Field(default=None, alias="itemType")
@@ -45,6 +47,13 @@ class Node(BaseModel):
     def _explicit_policy_is_not_null(cls, value):
         if value is None:
             raise ValueError("omit evidencePolicy to inherit; explicit null is not a policy")
+        return value
+
+    @field_validator("record_identity")
+    @classmethod
+    def _explicit_record_identity_is_not_null(cls, value):
+        if value is None:
+            raise ValueError("omit recordIdentity when unset; explicit null is not allowed")
         return value
 
     @model_validator(mode="after")
@@ -64,6 +73,14 @@ class Node(BaseModel):
             raise ValueError(f"field {self.name!r}: an array has either itemType or children")
         if self.type == "object" and (self.item_type is not None or self.children is None):
             raise ValueError(f"field {self.name!r}: an object has children and no itemType")
+        if self.record_identity is True:
+            if self.value_source is not None:
+                raise ValueError(f"field {self.name!r}: recordIdentity cannot be combined with valueSource")
+            if self.type not in RECORD_IDENTITY_TYPES:
+                raise ValueError(
+                    f"field {self.name!r}: recordIdentity is allowed only on "
+                    "verbatim-string, string, date, number, or integer fields"
+                )
         return self
 
     @model_validator(mode="after")
@@ -114,6 +131,19 @@ class Schema(BaseModel):
     def _siblings_differ_in_name(self) -> Self:
         _unique_names(self.nodes, "schema")
         return self
+
+    @model_validator(mode="after")
+    def _record_identity_rules(self) -> Self:
+        for node in self.nodes:
+            if any(child.record_identity is not None for child in _descendants(node)):
+                raise ValueError("recordIdentity is allowed only on top-level schema fields")
+        if sum(1 for node in self.nodes if node.record_identity is True) > 1:
+            raise ValueError("at most one schema field may be marked as recordIdentity")
+        return self
+
+    @property
+    def identity_node(self) -> Node | None:
+        return next((node for node in self.nodes if node.record_identity is True), None)
 
     @property
     def record_nodes(self) -> list[Node]:

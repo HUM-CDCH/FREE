@@ -385,7 +385,7 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
              ask: Callable[..., dict | None], *, overlap: int, splits: int, by: str = "budget", workers: int = 1,
              progress: Callable[[list[dict], list[dict]], None] | None = None, frontier: bool = False,
              unanswered: tuple[type[BaseException], ...] = (),
-             nearby: bool = False, shared_context: bool = False) -> dict | None:
+             nearby: bool = False, shared_context: bool = False, unique_labels: bool = False) -> dict | None:
     """The discovery body: entries, ledger, windows, issues and calls (as `Call`s), or None when not even one code
     point fits a discovery request. `fits_budget(system, user, schema)` counts a request against the stage's budget;
     `ask(record, system, user, schema, calls, issues)` makes one counted call. Windows never cross a `groups_of(by)`
@@ -513,7 +513,7 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
     else:
         readings, complete = [item for each in read(windows, 0) for item in each], True
     seen = [observed for observed, _, _ in readings if observed is not None]
-    return {**_assemble(seen, evidence, texts, prefix=not complete), "windows": [_window_json(each) for each in seen],
+    return {**_assemble(seen, evidence, texts, prefix=not complete, unique_labels=unique_labels), "windows": [_window_json(each) for each in seen],
             "issues": [*(Issue("reading_order", detail) for detail in evidence.order_issues),
                        *(issue for _, _, issues in readings for issue in issues)],
             "calls": [call for _, calls, _ in readings for call in calls]} | ({"complete": complete} if frontier else {})
@@ -596,6 +596,14 @@ def children(body: dict, evidence: Evidence, description: str, fits_budget: Call
         windows += batch
 
     # (3) Ask each window; keep each listed child that is whole lines of one record after its first line.
+    break_ranges: dict[int, tuple[tuple[str, int, int], ...]] = {}
+    for number, entry in enumerate(entries):
+        entry_units = [Unit(each["segment"], each["start"], each["end"]) for each in entry["ranges"]]
+        breaks = fragment_breaks(entry["id"], entry_units, body["ledger"], evidence)
+        if breaks:
+            break_ranges[number] = tuple(
+                (entry_units[idx].segment, entry_units[idx].start, entry_units[idx].end) for idx in sorted(breaks)
+            )
     ids = {entry["id"] for entry in entries}
     record_starts_ = [{"segment": entry["ranges"][0]["segment"], "label": entry["label"],
                        "ranges": _spans(entry["ranges"])} for entry in entries]
@@ -623,8 +631,13 @@ def children(body: dict, evidence: Evidence, description: str, fits_budget: Call
             parents = {owner(unit) for unit in lines}
             parent = parents.pop() if len(parents) == 1 else None
             first_line = entries[parent]["ranges"][0] if parent is not None else None
+            bridges_gap = parent is not None and any(
+                unit.segment == seg and bs <= unit.start < be
+                for unit in lines[1:]
+                for seg, bs, be in break_ranges.get(parent, ())
+            )
             if parent is None or (lines[0].segment, lines[0].start) == (first_line["segment"], first_line["start"]) \
-                    or f"{lines[0].segment}@{lines[0].start}" in ids or claimed.intersection(lines):
+                    or f"{lines[0].segment}@{lines[0].start}" in ids or claimed.intersection(lines) or bridges_gap:
                 issues.append(Issue("child_dropped", f"child {row!r} is not whole lines of one record after its "
                                     "first line, apart from other children"))
                 continue
@@ -804,27 +817,33 @@ def _window_json(seen: _Seen) -> dict:
             "context_omitted": [{"kind": kind, **ranges_json([unit])[0]} for kind, unit in seen.window.omitted]}
 
 
-def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, prefix: bool = False) -> dict:
+def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, prefix: bool = False,
+              unique_labels: bool = False) -> dict:
     """Regions from the windows' places and their explicit continuation observations; then entries and the ledger.
 
     A `prefix` is the windows read so far from the start of the source: a later window only adds entries after them,
     so every entry here is final (number, ranges, context, end) except the last, when it is still open at the prefix's
     end (the next window decides its end) or a later record start could still continue it (its printed label names a
-    record); it is left out. `cuts` are the entries a prefix ending with each window would hold: the entries each
-    window settles, the same however many windows follow (`children` asks no window across one)."""
+    record); it is left out. When `unique_labels` is true (schema declares a `recordIdentity` field), non-adjacent
+    occurrences with the same normalised printed label merge into the first entry seen for that label, so `settled()`
+    defers publication until discovery completes. `cuts` are the entries a prefix ending with each window would hold:
+    the entries each window settles, the same however many windows follow (`children` asks no window across one)."""
     units: list[Unit] = [unit for each in seen for unit in each.window.primary]
     cuts: list[int] = []
     regions: list[list] = []  # [kind, entry index or None, (unit index, offset)]
     entries: list[dict] = []
+    by_label: dict[str, int] = {}
     open_entry: int | None = None
     previous: _Seen | None = None
     first = 0
 
     def close(end: str) -> None:
-        if open_entry is not None:
+        if open_entry is not None and not (unique_labels and entries[open_entry]["end"] == "unresolved"):
             entries[open_entry]["end"] = end
 
     def settled() -> int:  # without the last entry while it is open or a later record start could continue it
+        if unique_labels:
+            return 0
         return len(entries) - (open_entry is not None or bool(entries) and _names(entries[-1]["label"]))
 
     for each in seen:
@@ -860,17 +879,22 @@ def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, p
             close("validated" if (closed_cleanly and each.begins is False) or switches else "unresolved")
             open_entry = None
         for position, kind, label in places:
-            again = kind == "record" and bool(entries) and _names(label) and _same_label(label, entries[-1]["label"])
-            if again and open_entry is not None:
+            key = _label_key(label) if unique_labels and kind == "record" else None
+            match = by_label.get(key) if key is not None else None
+            if match is None and kind == "record" and bool(entries) and _names(label) and _same_label(label, entries[-1]["label"]):
+                match = len(entries) - 1
+            if match is not None and open_entry == match:
                 continue  # the open record's own label again, directly after its text: the record goes on
             close("unresolved" if kind == "unresolved" else "validated")
             open_entry = None
-            if again:  # after record-free or unresolved text, which keeps its own disposition: the record goes on
-                open_entry = len(entries) - 1
+            if match is not None:  # after record-free, unresolved, or another record's text: the record goes on
+                open_entry = match
             elif kind == "record":
                 entries.append({"id": f"{units[position[0]].segment}@{position[1]}", "label": label, "ranges": [],
                                 "context": [], "end": "validated"})
                 open_entry = len(entries) - 1
+                if key is not None:
+                    by_label[key] = open_entry
             regions.append([kind, open_entry, position])
         previous = each
         cuts.append(settled())
@@ -888,6 +912,39 @@ def _same_label(one: str | None, other: str | None) -> bool:
     collapsed); a missing label or a bare mark never names the same record."""
     return (one is not None and other is not None and any(char.isalnum() for char in one)
             and normalise(one.strip()).text == normalise(other.strip()).text)
+
+
+def _label_key(label: str | None) -> str | None:
+    """Canonical normalised key for a printed record label; None when absent or a bare mark."""
+    return normalise(label.strip()).text if _names(label) else None
+
+
+def fragment_breaks(entry_id: str, units: Sequence[Unit], ledger: Sequence[dict],
+                    evidence: Evidence) -> frozenset[int]:
+    """Indices `i >= 1` in `units` where non-furniture source owned elsewhere lies between `units[i - 1]`
+    and `units[i]`, separating non-contiguous fragments joined onto one record."""
+    if len(units) < 2:
+        return frozenset()
+    all_passages = (*evidence.passages, *evidence.withheld)
+    order = {passage.id: number for number, passage in enumerate(all_passages)}
+    furniture = {passage.id for passage in all_passages if passage.label in FURNITURE}
+    other_starts = sorted(
+        (order[row["segment"]], row["start"])
+        for row in ledger
+        if row.get("entry") != entry_id and row["end"] > row["start"]
+        and row["segment"] in order and row["segment"] not in furniture
+    )
+    if not other_starts:
+        return frozenset()
+    breaks: set[int] = set()
+    for index in range(1, len(units)):
+        prev, curr = units[index - 1], units[index]
+        prev_pos = (order[prev.segment], prev.end)
+        curr_pos = (order[curr.segment], curr.start)
+        at = bisect_right(other_starts, (prev_pos[0], prev_pos[1] - 1))
+        if at < len(other_starts) and other_starts[at] < curr_pos:
+            breaks.add(index)
+    return frozenset(breaks)
 
 
 def _names(label: str | None) -> bool:

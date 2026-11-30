@@ -2131,3 +2131,199 @@ def test_a_continued_record_with_gaps_keeps_values_and_source_links_in_its_own_r
         assert links[0]["raw"] == raw
         start = source.passages[0].text.index(raw)
         assert links[0]["spans"] == [{"segment": "p1_s0", "start": start, "end": start + len(raw)}]
+
+
+@pytest.mark.parametrize("by_page", [False, True])
+def test_discovery_unique_labels_reconciles_non_adjacent_repeats_and_defers_prefix(by_page):
+    source = evidence(
+        "Intro heading\nOBJ-001 Primary description.",
+        "OBJ-002 Second object.",
+        "Repeated heading\nOBJ-001 Repeat notice pointing back.",
+    )
+
+    def ask(record, system, user, schema, calls, issues):
+        lines = re.findall(r"^\[(L\d+)\] (.*)$", section(user, "WINDOW"), re.M)
+        places = []
+        for label, text_line in lines:
+            if text_line.startswith(("OBJ-001", "OBJ-002")):
+                places.append([label, "record", text_line.split()[0]])
+            elif text_line.endswith("heading"):
+                places.append([label, "other", None])
+        return {"places": places, "begins_inside_record": False, "ends_inside_record": False}
+
+    kept_plain = discovery.discover(
+        source, "Object", lambda *_: True, ask, overlap=0, splits=0,
+        by="page" if by_page else "budget", unique_labels=False,
+    )
+    assert [e["id"] for e in kept_plain["entries"]] == ["p1_s0@14", "p2_s0@0", "p3_s0@17"]
+
+    reconciled = discovery.discover(
+        source, "Object", lambda *_: True, ask, overlap=0, splits=0,
+        by="page" if by_page else "budget", unique_labels=True,
+    )
+    entries = reconciled["entries"]
+    assert [e["label"] for e in entries] == ["OBJ-001", "OBJ-002"]
+    assert entries[0]["id"] == "p1_s0@14"
+    assert [r["segment"] for r in entries[0]["context"]] == ["p1_s0"]
+    assert [text(source, r) for r in entries[0]["ranges"]] == [
+        "OBJ-001 Primary description.", "OBJ-001 Repeat notice pointing back.",
+    ]
+
+    class Pending(BaseException):
+        pass
+
+    def partial_ask(record, system, user, *rest):
+        if "OBJ-002" in section(user, "WINDOW"):
+            raise Pending()
+        return ask(record, system, user, *rest)
+
+    if by_page:
+        prefix = discovery.discover(
+            source, "Object", lambda *_: True, partial_ask, overlap=0, splits=0,
+            by="page", frontier=True, unanswered=(Pending,), unique_labels=True,
+        )
+        assert not prefix["complete"]
+        assert prefix["entries"] == []
+
+
+def test_discovery_unique_labels_preserves_unresolved_end_and_drops_cross_gap_children():
+    source = evidence("OBJ-001 Start.", "OBJ-002 Middle.", "OBJ-001 Repeat.")
+
+    def ask_unresolved(record, system, user, schema, calls, issues):
+        win = section(user, "WINDOW")
+        if "OBJ-001 Start." in win:
+            return {"places": [["L1", "record", "OBJ-001"]], "begins_inside_record": False, "ends_inside_record": True}
+        if "OBJ-002 Middle." in win:
+            return {"places": [["L1", "record", "OBJ-002"]], "begins_inside_record": False, "ends_inside_record": False}
+        return {"places": [["L1", "record", "OBJ-001"]], "begins_inside_record": False, "ends_inside_record": False}
+
+    body = discovery.discover(source, "Object", lambda *_: True, ask_unresolved, overlap=0, splits=0,
+                              by="page", unique_labels=True)
+    assert body["entries"][0]["end"] == "unresolved"
+
+    # A child spanning across the non-contiguous fragment gap of OBJ-001 is rejected.
+    clean = discovery.discover(
+        evidence("OBJ-001 Start.\nChild inside start.", "OBJ-002 Middle.", "OBJ-001 Repeat."),
+        "Object", lambda *_: True,
+        lambda r, s, u, sc, c, i: {
+            "places": [[re.findall(r"^\[(L\d+)\]", line)[0], "record", line.split()[1]]
+                       for line in section(u, "WINDOW").splitlines() if "OBJ-" in line],
+            "begins_inside_record": False, "ends_inside_record": False,
+        },
+        overlap=0, splits=0, by="page", unique_labels=True,
+    )
+    carved = discovery.children(
+        clean, evidence("OBJ-001 Start.\nChild inside start.", "OBJ-002 Middle.", "OBJ-001 Repeat."),
+        "Object", lambda *_: True,
+        lambda r, s, u, sc, c, i: {"children": [["L2", "L3", None]]},
+    )
+    assert [issue.code for issue in carved["issues"]] == ["child_dropped"]
+    assert len(carved["entries"]) == 2
+
+
+def test_unified_extract_reconciles_record_identity_and_isolates_repeated_fragments():
+    identity_schema = {
+        "recordDescription": "An archival object entry.",
+        "schemaNodes": [
+            {"id": "rid", "name": "record_id", "type": "verbatim-string", "recordIdentity": True,
+             "description": "Catalog ID like OBJ-001"},
+            {"id": "title", "name": "title", "type": "string"},
+            {"id": "obs", "name": "observations", "type": "array", "children": [
+                {"id": "sid", "name": "sample_id", "type": "string"},
+                {"id": "cnt", "name": "count", "type": "integer"},
+            ]},
+        ],
+    }
+    table_text = "S1 42"
+    table1 = PageTable(rows=1, columns=2, producer="docling", cells=[
+        TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, start=0, end=2, text="S1", role=None, bbox_pt=(0.0, 0.0, 1.0, 1.0)),
+        TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, start=3, end=5, text="42", role=None, bbox_pt=(1.0, 0.0, 2.0, 1.0)),
+    ])
+    table2 = PageTable(rows=1, columns=2, producer="docling", cells=[
+        TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, start=0, end=2, text="S1", role=None, bbox_pt=(0.0, 0.0, 1.0, 1.0)),
+        TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, start=3, end=5, text="42", role=None, bbox_pt=(1.0, 0.0, 2.0, 1.0)),
+    ])
+    source = Evidence(
+        run_id="run-id", generation="g1", digest="d1", source_name="catalog.pdf", page_count=3,
+        passages=(
+            passage("p1_s0", "OBJ-001. Primary Bowl."),
+            passage("p1_s1", table_text, label="Table", table=table1),
+            passage("p2_s0", "OBJ-002. Jar."),
+            passage("p3_s0", "Repeat of OBJ-001. Primary Bowl."),
+            passage("p3_s1", table_text, label="Table", table=table2),
+        ),
+    )
+
+    discovery_prompts = []
+    entry_prompts = []
+
+    def ask_model(system, user, schema):
+        if system.startswith("You find where records begin"):
+            discovery_prompts.append(system)
+            lines = re.findall(r"^\[(L\d+)(?: heading| table row)?\] (.*)$", section(user, "WINDOW"), re.M)
+            places = []
+            for label, line_text in lines:
+                if match := re.search(r"(OBJ-\d{3})", line_text):
+                    places.append([label, "record", match[1]])
+            return {
+                "places": places,
+                "begins_inside_record": bool(lines) and lines[0][1].startswith(("Detail", "S1")),
+                "ends_inside_record": bool(lines) and (
+                    "Primary Bowl." in lines[-1][1] and "Repeat" not in lines[-1][1]
+                    or lines[-1][1].startswith("Detail")
+                ),
+            }
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            rec = section(user, "RECORD")
+            entry_prompts.append((user, rec))
+            if "OBJ-002" in rec:
+                return {
+                    "record_id": candidate("OBJ-002", "OBJ-002"),
+                    "title": candidate("Jar", "Jar"),
+                    "observations": None,
+                }
+            return {
+                "record_id": candidate("OBJ-001", "OBJ-001"),
+                "title": candidate("Primary Bowl", "Primary Bowl"),
+                "observations": [{
+                    "sample_id": candidate("S1", "S1"),
+                    "count": candidate(42, "42"),
+                    unified.ITEM: "S1 42",
+                }],
+            }
+        raise AssertionError(system)
+
+    # First run in single window: prompt shows [...] between the two OBJ-001 fragments and grounds table cell to p1_s1.
+    result, _ = extract(source, ask_model, schema=identity_schema)
+    assert "uniquely identified by its record_id" in discovery_prompts[0]
+    assert "Catalog ID like OBJ-001" in discovery_prompts[0]
+    assert [record["record_id"] for record in result["records"]] == ["OBJ-001", "OBJ-002"]
+    assert any("[...]" in rec for _, rec in entry_prompts)
+    obs_links = [link for link in result["evidence"] if link["path"][:3] == ["records", 0, "observations"]]
+    assert {span["segment"] for link in obs_links for span in link["spans"]} == {"p1_s1"}
+
+    # Second run with tight input_tokens forcing separate windows on OBJ-001: no window's overlap crosses fragments.
+    entry_prompts.clear()
+    multi_source = Evidence(
+        run_id="run-id2", generation="g1", digest="d2", source_name="catalog.pdf", page_count=3,
+        passages=(
+            passage("p1_s0", "OBJ-001. Primary Bowl.\n" + "\n".join(f"Detail line {i}. " + " ".join(["item"] * 15) for i in range(30))),
+            passage("p1_s1", table_text, label="Table", table=table1),
+            passage("p2_s0", "OBJ-002. Jar."),
+            passage("p3_s0", "Repeat of OBJ-001. Primary Bowl."),
+        ),
+    )
+    multi_result, _ = extract(multi_source, ask_model, schema=identity_schema, input_tokens=520, output_tokens=64, overlap=2)
+    assert [record["record_id"] for record in multi_result["records"]] == ["OBJ-001", "OBJ-002"]
+    obj1_prompts = [full for full, rec in entry_prompts if "OBJ-002" not in rec]
+    assert len(obj1_prompts) >= 3
+    assert all("[...]" not in rec for _, rec in entry_prompts)
+    # Earlier text / later text must never leak across the fragment break between p1 and p3.
+    for full_user in obj1_prompts:
+        if "Repeat of OBJ-001" in section(full_user, "RECORD"):
+            assert "S1 42" not in section(full_user, "EARLIER TEXT")
+            assert "Detail" not in section(full_user, "EARLIER TEXT")
+        else:
+            assert "Repeat of OBJ-001" not in section(full_user, "LATER TEXT")

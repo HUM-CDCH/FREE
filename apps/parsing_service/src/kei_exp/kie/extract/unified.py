@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
 
@@ -354,13 +355,23 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             raise NeedsCall() from None
 
     def discover() -> tuple[dict, bool]:
+        identity = schema.identity_node
         description = schema.record_description + DISCOVERY_SCOPE
+        if identity is not None:
+            note = f" ({identity.instruction_description})" if identity.instruction_description else ""
+            description += (
+                f" Each record is uniquely identified by its {identity.name}{note}. "
+                f"Always use that exact printed {identity.name} as the record's printed label when present; "
+                f"if the same {identity.name} appears again later in the document (including as a repeated entry, "
+                f"continuation, or cross-reference), give it that exact same printed label so its occurrences are merged."
+            )
         body = discovery.discover(evidence, description, partial(budget.fits, "discovery"),
                                   ask, overlap=effective["overlap"],
                                   splits=effective["splits"], workers=chunks,
                                   progress=partial(discovering, chat), frontier=True,
                                   unanswered=(NeedsCall,) if durable else (),
-                                  nearby=True, shared_context=True)
+                                  nearby=True, shared_context=True,
+                                  unique_labels=identity is not None)
         if body is None:
             raise BudgetRefused("not even one character of source fits a discovery request beside its instructions")
         complete, early = body.get("complete", True), durable
@@ -383,9 +394,22 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 "issues": [_issue_json(issue) for issue in body["issues"]],
                 "calls": [_call_json(call) for call in body["calls"]]}, body.get("complete", True)
     found, complete = discover()
+    entry_breaks = (
+        {
+            entry["id"]: discovery.fragment_breaks(
+                entry["id"],
+                [Unit(each["segment"], each["start"], each["end"]) for each in entry["ranges"]],
+                found["ledger"],
+                evidence,
+            )
+            for entry in found["entries"]
+        }
+        if schema.identity_node is not None
+        else {}
+    )
     run = _Run(schema, budget, {passage.id: passage.text for passage in evidence.passages}, effective,
                {passage.id: passage.table for passage in evidence.passages if passage.table is not None},
-               found["entries"])
+               found["entries"], entry_breaks=entry_breaks)
     passages = {passage.id: passage for passage in evidence.passages}
     pages = {passage.id: passage.page for passage in (*evidence.passages, *evidence.withheld)}
 
@@ -558,10 +582,28 @@ class _Checker:
 
     def __init__(self, view: BlockText, shown: tuple[int, int], window: int, nodes: list[Node],
                  tables: dict[str, PageTable] | None = None, *, repair: bool = True, enclosing: bool = False,
-                 context: BlockText | None = None, heading_context: bool = False):
+                 context: BlockText | None = None, heading_context: bool = False,
+                 fragments: tuple[tuple[int, int], ...] = ()):
         self.view, self.shown, self.window, self.nodes = view, shown, window, nodes
         self.tables, self.repair, self.enclosing = tables or {}, repair, enclosing
         self.context, self.heading_context = context, heading_context
+        self.fragments = fragments
+
+    def _first_fragment_unique(self, candidates: list[list[Span]]) -> list[list[Span]]:
+        """When a reconciled record spans non-contiguous fragments and `candidates` occurs multiple times,
+        prefer the unique occurrence in the earliest fragment that has one."""
+        if len(candidates) <= 1 or len(self.fragments) <= 1:
+            return candidates
+        by_fragment: dict[int, list[list[Span]]] = {}
+        for spans in candidates:
+            start = raw_range(self.view, spans)[0]
+            fragment = next((index for index, (lo, hi) in enumerate(self.fragments) if lo <= start < hi), None)
+            if fragment is not None:
+                by_fragment.setdefault(fragment, []).append(spans)
+        if not by_fragment:
+            return candidates
+        earliest = by_fragment[min(by_fragment)]
+        return earliest if len(earliest) == 1 else candidates
 
     def reply(self, answer: dict) -> list[_Found]:
         from kei_exp.kie.extract.token_lineage import CapturedAnswer
@@ -598,8 +640,8 @@ class _Checker:
             else:
                 spot = anchor
                 if item is None and isinstance(entry.get(ITEM), str) and entry[ITEM].strip():
-                    places = self._places(entry[ITEM])
-                    table_places = [spans for spans in places if self._item_row(spans)]
+                    places = self._first_fragment_unique(self._places(entry[ITEM]))
+                    table_places = self._first_fragment_unique([spans for spans in places if self._item_row(spans)])
                     own = table_places if len(table_places) == 1 else places
                     spot = _key(own[0]) if len(own) == 1 else None
 
@@ -617,10 +659,18 @@ class _Checker:
                         nested = any(isinstance(step, int) for step in leaf.path[len(path) + 1:])
                         if leaf.support != "literal" or nested:
                             continue
-                        tabled = [spans for spans in (leaf.spans, *leaf.alternatives)
-                                  if any(span.segment_id in self.tables for span in spans)]
+                        tabled = self._first_fragment_unique([spans for spans in (leaf.spans, *leaf.alternatives)
+                                  if any(span.segment_id in self.tables for span in spans)])
                         if len(tabled) == 1 and self._item_row(tabled[0]):
                             rows.setdefault(tuple(self._item_row(tabled[0])), []).append(tabled[0])
+                    if len(rows) > 1 and len(self.fragments) > 1:
+                        def row_fragment(row_key: tuple) -> int:
+                            return next((i for i, (lo, hi) in enumerate(self.fragments) if lo <= row_key[0][0] < hi),
+                                        len(self.fragments))
+                        earliest_frag = min(row_fragment(k) for k in rows)
+                        frag_rows = {k: v for k, v in rows.items() if row_fragment(k) == earliest_frag}
+                        if len(frag_rows) == 1:
+                            rows = frag_rows
                     if len(rows) == 1:
                         # Its first cell: what the model quotes as an item's own text is mostly its number.
                         (cells,) = rows.values()
@@ -720,11 +770,12 @@ class _Checker:
                             if each not in literal]
         # A quoted row identifier may locate a value in another cell. For a boolean, a neighbouring
         # field's true/false says nothing about the quoted field: keep its supporting passage.
-        if not literal and len(quoted) == 1 and not isinstance(typed, bool):
-            for within in self._row(quoted[0]):
+        unique_quoted = self._first_fragment_unique(quoted)
+        if not literal and len(unique_quoted) == 1 and not isinstance(typed, bool):
+            for within in self._row(unique_quoted[0]):
                 for text in forms(typed):
                     literal += [each for each in self._places(text, within, numeric) if each not in literal]
-        if not literal and free and len(quoted) == 1:
+        if not literal and free and len(unique_quoted) == 1:
             # A page break can divide the printed value beyond its quoted cell. Locate the complete value in
             # contiguous source text, enclosing that quote; never infer or join a table continuation. A single pass
             # (`enclosing`) also takes a whole passage quoted by part of it: nothing reads that value again.
@@ -733,7 +784,7 @@ class _Checker:
                     if len(spans) < 2 and not self.enclosing:
                         continue
                     start, end = raw_range(self.view, spans)
-                    if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in quoted)):
+                    if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in unique_quoted)):
                         literal.append(spans)
         if literal:
             found.support, found.spans, found.alternatives = "literal", literal[0], literal[1:]
@@ -843,9 +894,14 @@ def _notes(nodes: list[Node]) -> str:
     return "".join(f"{line}\n" for line in notes(nodes))
 
 
-def _source_text(units: Sequence[Unit], texts: dict[str, str], tables: dict[str, PageTable]) -> str:
-    """Discovery owns nonblank ranges; model input restores the empty columns beside each table line."""
-    shown = []
+def _source_text(units: Sequence[Unit], texts: dict[str, str], tables: dict[str, PageTable],
+                 breaks: frozenset[int] = frozenset()) -> str:
+    """Discovery owns nonblank ranges; model input restores the empty columns beside each table line.
+
+    When `breaks` marks non-contiguous record fragments, separates fragments with `[...]` so the model sees that
+    intervening source text was omitted.
+    """
+    shown: list[Unit] = []
     for unit in units:
         start, end = unit.start, unit.end
         if unit.segment in tables:
@@ -855,18 +911,21 @@ def _source_text(units: Sequence[Unit], texts: dict[str, str], tables: dict[str,
             while end < len(text) and text[end] in " \t":
                 end += 1
         shown.append(Unit(unit.segment, start, end))
-    return text_of(shown, texts)
+    if not breaks:
+        return text_of(shown, texts)
+    cuts = [0, *(index for index in sorted(breaks) if 0 < index < len(shown)), len(shown)]
+    return "\n\n[...]\n\n".join(text_of(shown[first:last], texts) for first, last in pairwise(cuts))
 
 
 def _user(window: Window, texts: dict[str, str], marker: str, tables: dict[str, PageTable], *,
-          heading_context: bool = False, parent: bool = False) -> str:
-    def source(units):
-        return _source_text(units, texts, tables)
+          heading_context: bool = False, parent: bool = False, breaks: frozenset[int] = frozenset()) -> str:
+    def source(units, unit_breaks: frozenset[int] = frozenset()):
+        return _source_text(units, texts, tables, unit_breaks)
     if parent:
         return "\n\n".join(([f"### CONTEXT (the enclosing record's own text, in source order)\n{source(window.heading)}"]
                              if window.heading else []) +
                             ([f"### EARLIER TEXT\n{source(window.before)}"] if window.before else []) +
-                            [f"### {marker}\n{source(window.primary)}\n### END {marker}"] +
+                            [f"### {marker}\n{source(window.primary, breaks)}\n### END {marker}"] +
                             ([f"### LATER TEXT\n{source(window.after)}"] if window.after else []))
     if heading_context:
         heading = [f"#### CONTEXT {index}/{len(window.heading)} "
@@ -877,14 +936,35 @@ def _user(window: Window, texts: dict[str, str], marker: str, tables: dict[str, 
         context = source(window.heading)
     parts = ([f"### CONTEXT (not part of the record)\n{context}"] if window.heading else []) + \
         ([f"### EARLIER TEXT\n{source(window.before)}"] if window.before else []) + \
-        [f"### {marker}\n{source(window.primary)}\n### END {marker}"] + \
+        [f"### {marker}\n{source(window.primary, breaks)}\n### END {marker}"] + \
         ([f"### LATER TEXT\n{source(window.after)}"] if window.after else [])
     return "\n\n".join(parts)
 
 
-def _view(units: list[Unit], texts: dict[str, str]) -> BlockText:
-    return BlockText.of([(unit.segment, texts[unit.segment], Span(segment_id=unit.segment, start=unit.start,
-                                                                   end=unit.end)) for unit in units])
+def _view(units: list[Unit], texts: dict[str, str], breaks: frozenset[int] = frozenset()) -> BlockText:
+    return BlockText.of(
+        [(unit.segment, texts[unit.segment], Span(segment_id=unit.segment, start=unit.start, end=unit.end))
+         for unit in units],
+        breaks=breaks,
+    )
+
+
+def _fragment_ranges(units: list[Unit], breaks: frozenset[int]) -> tuple[tuple[int, int], ...]:
+    """View `[start, end)` offsets for each contiguous fragment when `breaks` splits `units`."""
+    if not breaks or not units:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    frag_start = 0
+    at = 0
+    for index, unit in enumerate(units):
+        if index > 0:
+            if index in breaks:
+                ranges.append((frag_start, at))
+                frag_start = at + 1
+            at += 1
+        at += unit.end - unit.start
+    ranges.append((frag_start, at))
+    return tuple(ranges)
 
 
 def _position(units: list[Unit], segment: str, offset: int) -> int:
@@ -923,13 +1003,15 @@ class _Work:
 
 class _Run:
     def __init__(self, schema: Schema, budget: _Budget, texts: dict[str, str], effective: dict,
-                 tables: dict[str, PageTable] | None = None, entries: Sequence[dict] = ()):
+                 tables: dict[str, PageTable] | None = None, entries: Sequence[dict] = (),
+                 *, entry_breaks: dict[str, frozenset[int]] | None = None):
         self.schema, self.budget, self.texts, self.effective = schema, budget, texts, effective
         self.tables = tables or {}
         self.nodes = schema.record_nodes
         self.scalars = dict(_scalar_nodes(self.nodes))
         self.order = {segment: index for index, segment in enumerate(texts)}  # each segment's place in source order
         self.entries = entries
+        self.entry_breaks = entry_breaks or {}
         # Entry number -> (the earliest heading admitted for it, the entries sharing that heading in source order).
         # Complete discovery alone decides it, so every member composes the same shared reading (`_shared`). A child,
         # or an entry with context that does not precede it (a table qualification), is in none and reads alone.
@@ -949,14 +1031,24 @@ class _Run:
                 self.groups.update((number, group) for number in members)
 
     def _read(self, stage: str, number: int | None, units: list[Unit], system: str, schema: dict, marker: str,
-              heading: tuple[Unit, ...], out: _Work, *, parent: bool = False) -> list[tuple[Window, dict | None]]:
+              heading: tuple[Unit, ...], out: _Work, *, parent: bool = False,
+              breaks: frozenset[int] = frozenset()) -> list[tuple[Window, dict | None]]:
         """Every window's reply in source order; a failed window is halved up to the versioned number of times.
         For a child record (`parent`), select excerpts of its enclosing record from `heading` within the request budget."""
         selected = parent
+        break_starts = {(units[index].segment, units[index].start) for index in breaks}
+
+        def window_breaks(primary: Sequence[Unit]) -> frozenset[int]:
+            if not break_starts:
+                return frozenset()
+            return frozenset(
+                index for index, unit in enumerate(primary)
+                if index > 0 and (unit.segment, unit.start) in break_starts
+            )
 
         def fits(window: Window) -> bool:
             user = _user(window, self.texts, marker, self.tables,
-                         parent=parent) + \
+                         parent=parent, breaks=window_breaks(window.primary)) + \
                 "\n\nReturn the JSON object now."
             return self.budget.fits(stage, system, user, schema)
         windows = plan(units, self.texts, fits, overlap=self.effective["overlap"], heading=heading,
@@ -964,18 +1056,37 @@ class _Run:
                        heading_context=selected)
         if windows is None:
             raise BudgetRefused(f"not even one character of source fits a {stage} request beside its instructions")
+        if breaks and len(windows) > 1:
+            cuts = [0, *(index for index in sorted(breaks) if 0 < index < len(units)), len(units)]
+            windows = []
+            for start, stop in pairwise(cuts):
+                part_windows = plan(units[start:stop], self.texts, fits, overlap=self.effective["overlap"],
+                                    heading=heading, candidates=self.effective["candidates"],
+                                    heading_context=selected)
+                if part_windows is None:
+                    raise BudgetRefused(
+                        f"not even one character of source fits a {stage} request beside its instructions")
+                windows.extend(part_windows)
         replies = []
         queue = [(window, 0) for window in windows]
         while queue:
             window, depth = queue.pop(0)
+            wb = window_breaks(window.primary)
             user = _user(window, self.texts, marker, self.tables,
-                         parent=parent) + \
+                         parent=parent, breaks=wb) + \
                 "\n\nReturn the JSON object now."
             answer = self.budget.ask(stage, number, system, user, schema, out.calls, out.issues, out.unit, out.page)
             if answer is None and len(window.primary) > 1 and depth < self.effective["splits"]:
-                halves = split(window, self.texts, fits, overlap=self.effective["overlap"],
-                               candidates=self.effective["candidates"],
-                               heading_context=selected)
+                if wb:
+                    mid = sorted(wb)[len(wb) // 2]
+                    halves = [
+                        replace(window, primary=window.primary[:mid], after=()),
+                        replace(window, primary=window.primary[mid:], before=()),
+                    ]
+                else:
+                    halves = split(window, self.texts, fits, overlap=self.effective["overlap"],
+                                   candidates=self.effective["candidates"],
+                                   heading_context=selected)
                 queue[0:0] = [(half, depth + 1) for half in halves]
                 continue
             out.omitted += [{"stage": stage, "record": number, "kind": kind, **ranges_json([unit])[0]}
@@ -1021,9 +1132,11 @@ class _Run:
         system = (CHILD if parent else ENTRY).format(
             description=self.schema.record_description, notes=_notes(self.nodes))
         system += SINGLE_PASS + COMPLETE_TEXT_V9
+        breaks = self.entry_breaks.get(entry["id"], frozenset()) if "id" in entry and self.entry_breaks else frozenset()
         replies = self._read("entry", number, units, system, candidates_schema(self.nodes), "RECORD", heading, out,
-                             parent=parent)
-        view = _view(units, self.texts)
+                             parent=parent, breaks=breaks)
+        view = _view(units, self.texts, breaks=breaks)
+        fragments = _fragment_ranges(units, breaks)
         found: list[_Found] = []
         for index, (window, answer) in enumerate(replies):
             if answer is not None:
@@ -1031,7 +1144,7 @@ class _Run:
                 shown = (_position(units, first.segment, first.start), _position(units, last.segment, last.end))
                 context = _view(list(window.heading), self.texts) if heading_context and window.heading else None
                 found += _Checker(view, shown, index, self.nodes, self.tables, enclosing=True,
-                                  context=context, heading_context=heading_context).reply(answer)
+                                  context=context, heading_context=heading_context, fragments=fragments).reply(answer)
         out.issues += [Issue("quote_repaired", REPAIRED, number, ("records", number, *path))
                        for path in sorted({_field_path(each.path) for each in found if each.repaired})]
         out.found, out.items = _merged(found, view, _edges(replies), out.issues, number)

@@ -224,3 +224,56 @@ test('generated review columns never overwrite actual field names, even across a
   assert.deepEqual(table.columns,['title','title (review) (2)','title (alternatives)','title (review)']);
   assert.equal(table.rows[1]['title (review)'],'Actual field');
 });
+
+test("the Evidence sheet includes individually approved table cells alongside their parent field", () => {
+  const itemsNode: SchemaNode = {
+    id: "items", name: "items", type: "array", children: [
+      { id: "sample", name: "sample_id", type: "string" },
+      { id: "obs", name: "observations", type: "array", children: [
+        { id: "id", name: "sample_id", type: "string" },
+        { id: "count", name: "count", type: "integer" },
+      ] },
+    ],
+  };
+  const cellPath = ["records", 0, "items", 1, "observations", 0, "count"];
+  const modelValue = [
+    { sample_id: "A", observations: [{ sample_id: "S1", count: 10 }] },
+    { sample_id: "B", observations: [{ sample_id: "S1", count: 42 }, { sample_id: "S2", count: 9 }] },
+  ];
+  const links = [
+    { resultPath: ["records", 0, "items", 1, "observations", 0, "sample_id"], evidenceAnchorId: "a_p2_s9_r1_c0" },
+    { resultPath: cellPath, evidenceAnchorId: "a_p2_s9_r1_c1" },
+  ];
+  const pending = saved(0, itemsNode, modelValue, {
+    grounding: "grounded",
+    links,
+    approvedCells: [cellPath],
+  });
+  const pendingRows = buildDurableEvidenceTable([pending]).rows;
+  assert.equal(pendingRows.length, 2);
+  assert.equal(pendingRows[0].Field, "items");
+  assert.equal(pendingRows[0].Decision, "To check");
+  assert.deepEqual(
+    [pendingRows[1].Record, pendingRows[1].Field, pendingRows[1]["Extracted value"], pendingRows[1].Decision, pendingRows[1].Evidence, pendingRows[1]["Evidence anchors"], pendingRows[1].Note],
+    [1, "items.1.observations.0.count", 42, "Approved", "Evidence linked", "a_p2_s9_r1_c1", "Individual cell approval."],
+  );
+
+  const wholeApproved = { ...pending, correction: { decision: { action: "APPROVED" as const } } };
+  const approvedRows = buildDurableEvidenceTable([wholeApproved]).rows;
+  assert.equal(approvedRows.length, 2);
+  assert.equal(approvedRows[0].Decision, "Approved");
+  assert.equal(approvedRows[1].Field, "items.1.observations.0.count");
+  assert.equal(approvedRows[1].Decision, "Approved");
+
+  const emptyCells = { ...pending, approvedCells: [] };
+  assert.equal(buildDurableEvidenceTable([emptyCells]).rows.length, 1);
+
+  const editedParent = { ...pending, correction: { decision: { action: "EDITED" as const, value: [] } } };
+  assert.equal(buildDurableEvidenceTable([editedParent]).rows.length, 1);
+
+  const dotted: SchemaNode = { id: "d", name: "a.b", type: "array", children: [{ id: "n", name: "0", type: "integer" }] };
+  const dottedValue = saved(0, dotted, [{ "0": 7 }], { approvedCells: [["records", 0, "a.b", 0, "0"]] });
+  const exportCols = buildDurableExportTable([dottedValue], root).columns;
+  const dottedEvidence = buildDurableEvidenceTable([dottedValue]).rows;
+  assert.equal(dottedEvidence[1].Field, exportCols[0]);
+});

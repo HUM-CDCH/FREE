@@ -768,6 +768,14 @@ def test_field_meaning_reads_a_suggested_note_as_no_note():
     assert field_meaning({**node,"description":"Generated."})!=field_meaning(node)
 
 
+def test_field_meaning_and_guidance_node_ignore_record_identity():
+    from kei_exp.kie.extract.durable import _guidance_node, field_meaning
+    plain = {"id": "rid", "name": "record_id", "type": "verbatim-string", "description": "Unique identifier."}
+    identified = {**plain, "recordIdentity": True}
+    assert field_meaning(identified) == field_meaning(plain)
+    assert _guidance_node(identified) == plain
+
+
 def test_renamed_composites_carry_typed_children_and_keep_conflicting_proposals():
     from kei_exp.kie.extract.retained import publish_values
     from kei_exp.kie.extract.durable import field_meaning

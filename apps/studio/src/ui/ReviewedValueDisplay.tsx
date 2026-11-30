@@ -95,7 +95,10 @@ function PartsReviewPanel({ pick, review }: { pick: PartPick; review: PartsRevie
           {review.open && <Button variant="ghost" onClick={() => review.onApproval(part, false)}><UndoGlyph />Undo approval</Button>}
         </> : review.open ? <>
           {state === 'unrecorded' && <span className="text-compact text-ink-muted">{PART_STATE_WORD[state]}</span>}
-          <Button variant="outline-positive" onClick={() => review.onApproval(part, true)}><ApprovedGlyph className="text-current" />{review.advance ? 'Approve and next' : 'Approve'}</Button>
+          <Button variant="outline-positive" onClick={() => review.onApproval(part, true)}>
+            <ApprovedGlyph className="text-current" />
+            {review.advance ? <>Approve and next <kbd aria-hidden="true" className="rounded border border-current/30 px-1 font-mono text-compact font-normal opacity-80">A</kbd></> : 'Approve'}
+          </Button>
           <span className="text-compact text-ink-muted">Approves only this cell</span>
         </> : <span className="text-secondary text-ink-muted">{PART_STATE_WORD[state]}</span>}
       </div>
