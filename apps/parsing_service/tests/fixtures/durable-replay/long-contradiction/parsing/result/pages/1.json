@@ -1,0 +1,266 @@
+{
+  "generation": "20261129T211628.605433Z-8030c49d",
+  "page": 1,
+  "size_pt": [
+    595.2755737304688,
+    841.8897705078125
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2755737304688,
+        841.8897705078125
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "RIVERTON ARCHIVES / RESEARCH SERIES",
+      "html": "<p>RIVERTON ARCHIVES / RESEARCH SERIES</p>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "bbox_pt": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Collection title: Riverton Archives: a materials survey",
+      "html": "<p>Collection title: Riverton Archives: a materials survey</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        82.82000000000005,
+        280.8400000000001,
+        92.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        82.82000000000005,
+        280.8400000000001,
+        92.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Document reference: SUR-112874",
+      "html": "<p>Document reference: SUR-112874</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        108.82000000000005,
+        201.95000000000002,
+        118.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        108.82000000000005,
+        201.95000000000002,
+        118.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Edition year: 2024",
+      "html": "<p>Edition year: 2024</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        134.82000000000005,
+        128.60000000000002,
+        144.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        134.82000000000005,
+        128.60000000000002,
+        144.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "This research report describes a synthetic survey of archival objects. Each numbered object is a distinct research record. The observation tables report counts for individually labelled samples; they are not additional objects.",
+      "html": "<p>This research report describes a synthetic survey of archival objects. Each numbered object is a distinct research record. The observation tables report counts for individually labelled samples; they are not additional objects.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        160.82000000000005,
+        533.2099999999999,
+        198.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        160.82000000000005,
+        533.2099999999999,
+        198.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Methods: each object was described independently. Tables list sample counts, and themes record the survey's descriptive categories.",
+      "html": "<p>Methods: each object was described independently. Tables list sample counts, and themes record the survey&#x27;s descriptive categories.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        212.82000000000005,
+        537.6599999999997,
+        236.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        212.82000000000005,
+        537.6599999999997,
+        236.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Survey object / OBJ-112874-001",
+      "html": "<p>Survey object / OBJ-112874-001</p>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        250.82000000000005,
+        199.18000000000006,
+        260.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        250.82000000000005,
+        199.18000000000006,
+        260.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Title: River register 1 Recorded year: 1870 Holding institution: Riverton Archive Archival box: B215",
+      "html": "<p>Title: River register 1 Recorded year: 1870 Holding institution: Riverton Archive Archival box: B215</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        278.82000000000005,
+        205.83000000000004,
+        366.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        278.82000000000005,
+        205.83000000000004,
+        366.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Synthetic research material - no historical claims",
+      "html": "<p>Synthetic research material - no historical claims</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "bbox_pt": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Page 1",
+      "html": "<p>Page 1</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        521.9236,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "bbox_pt": [
+        521.9236,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "## RIVERTON ARCHIVES / RESEARCH SERIES\n\nCollection title: Riverton Archives: a materials survey\n\nDocument reference: SUR-112874\n\nEdition year: 2024\n\nThis research report describes a synthetic survey of archival objects. Each numbered object is a distinct research record. The observation tables report counts for individually labelled samples; they are not additional objects.\n\nMethods: each object was described independently. Tables list sample counts, and themes record the survey's descriptive categories.\n\n## Survey object / OBJ-112874-001\n\nTitle: River register 1 Recorded year: 1870 Holding institution: Riverton Archive Archival box: B215",
+  "complete": true,
+  "warnings": []
+}

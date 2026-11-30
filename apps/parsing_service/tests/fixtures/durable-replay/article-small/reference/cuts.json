@@ -1,0 +1,23 @@
+{
+  "ownerId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+  "extractionId": "7aaf7bf9-2c8b-5699-b7bc-637260604db1",
+  "sourceSha256": "c35270a76049dd06fbd3260ad10a4ca16e0d096ea8941164e8d8e5a9ade90ba4",
+  "sourceName": "article-small.pdf",
+  "cuts": [
+    {
+      "snapshotVersion": 1,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 2,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 3,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    }
+  ]
+}

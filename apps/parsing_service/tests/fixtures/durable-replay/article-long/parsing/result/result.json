@@ -1,0 +1,85 @@
+{
+  "result_version": 5,
+  "generation": "20261129T211613.667977Z-04f49730",
+  "digest": "be0fd298f5f1eb8c9240dd0e36e016fb36b3f2d3594312b3675ad663ee7cae37",
+  "fingerprint": "23d4e308db9bb64393b05550be8cddbee111e37909e04365cdaddfc472a68e3f",
+  "recipe": {
+    "result_version": 5,
+    "source_sha256": "cf78d4249fd127bbf1ce671cdbd0e17b0ad4b4e4709aa5aaba79e141c5e58d1f",
+    "ingest_digest": null,
+    "transcriber": "native",
+    "model": null,
+    "repo": null,
+    "cut": "none",
+    "crop_dpi": null,
+    "layout_model": null,
+    "page_source": "pdf",
+    "pages_requested": null,
+    "max_image_size": null,
+    "max_output_tokens": null,
+    "record": null,
+    "versions": {
+      "docling": "2.127.0",
+      "surya-ocr": "0.22.1",
+      "pypdfium2": "5.13.0",
+      "pillow": "10.4.0"
+    },
+    "text_rules": 7
+  },
+  "source_name": "article-long.pdf",
+  "page_count": 10,
+  "effective": {
+    "max_size": null,
+    "scale": 1.0
+  },
+  "started": "2026-11-29T21:16:07.142435+00:00",
+  "seconds": 6.520789982751012,
+  "status": "success",
+  "incomplete": null,
+  "pages": {
+    "1": {
+      "sha256": "a5a9d85c72b0dd7499bc7319660eadccbbfaa7a34ae676bcf19e0129ba924032",
+      "complete": true
+    },
+    "2": {
+      "sha256": "af14114197c016d1a23000eeccb3c82d40e418d744002cfccc2635cb8ef87466",
+      "complete": true
+    },
+    "3": {
+      "sha256": "4458be5ad85646d3bd7f9d3019efa1ad8c171d393e2a296650af886c4330f11e",
+      "complete": true
+    },
+    "4": {
+      "sha256": "6e28a45aaaa490de98ff1ef85e91309505dd14fb3dee23e3872a7564832f1493",
+      "complete": true
+    },
+    "5": {
+      "sha256": "69bba8235403d0995f1ea9641d21824363537fa37e86ae6b4ab9d48da02b390a",
+      "complete": true
+    },
+    "6": {
+      "sha256": "bbf1eeda967cb831c54c4a5b027cf1df3b916359c08d87db167b98eda05cce04",
+      "complete": true
+    },
+    "7": {
+      "sha256": "dfb20ad5aa154e1521076e1bfdb6a81d3b76e6908f248baf3e769fc2021544a6",
+      "complete": true
+    },
+    "8": {
+      "sha256": "ee71cb1f8aa03b044be49728f28a365c1e5773bb81db52bfefe6ee5dad89729c",
+      "complete": true
+    },
+    "9": {
+      "sha256": "c71d07d469f5a2ab801cf53e8fb05df4db543b2e934f746c9cc3b7bc514246ca",
+      "complete": true
+    },
+    "10": {
+      "sha256": "4234a405d57d8bd5a058f1852f118a5c9bfa1d98af92578bc4a972e3c4a1b8e1",
+      "complete": true
+    }
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0
+  }
+}

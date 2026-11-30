@@ -1,0 +1,22 @@
+{
+  "id": "run-3ada3ece0ae3d931a1b1bce1",
+  "workflow_id": "kei-convert:ingest:7830eccb-79be-4d5a-aa06-54123ae95057:e540db83-f4bf-4611-9deb-34b0ed0d85c0",
+  "created": "2026-11-29T21:16:07.087673+00:00",
+  "source_name": "article-long.pdf",
+  "page_count": 10,
+  "source_sha256": "cf78d4249fd127bbf1ce671cdbd0e17b0ad4b4e4709aa5aaba79e141c5e58d1f",
+  "transcriber": "surya",
+  "model": "surya",
+  "repo": "datalab-to/surya-ocr-2",
+  "url": "http://ocr.invalid",
+  "cut": "auto",
+  "crop_dpi": 250,
+  "layout_model": "layout_heron_101",
+  "page_source": "pdf",
+  "ingest": null,
+  "max_image_size": null,
+  "max_output_tokens": null,
+  "stream": false,
+  "pages": null,
+  "debug": false
+}

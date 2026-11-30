@@ -1,0 +1,22 @@
+{
+  "id": "run-1884e3c52bd2ed919b035fb3",
+  "workflow_id": "kei-convert:ingest:b9af22c9-b109-44c8-a7b8-4cc84f631b54:f05e22f1-fce7-4916-b40e-f3eb9926bd87",
+  "created": "2026-11-29T22:23:54.479743+00:00",
+  "source_name": "scan.pdf",
+  "page_count": 3,
+  "source_sha256": "7fab567fd2c44a301f1d1f1f1a30b491e6b21f241ca393512c0e8d6b4a932ddb",
+  "transcriber": "surya",
+  "model": "surya",
+  "repo": "datalab-to/surya-ocr-2",
+  "url": "http://ocr.invalid",
+  "cut": "auto",
+  "crop_dpi": 250,
+  "layout_model": "layout_heron_101",
+  "page_source": "pdf",
+  "ingest": null,
+  "max_image_size": null,
+  "max_output_tokens": null,
+  "stream": false,
+  "pages": null,
+  "debug": false
+}

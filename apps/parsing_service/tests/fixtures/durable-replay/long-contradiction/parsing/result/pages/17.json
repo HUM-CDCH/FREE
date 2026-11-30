@@ -1,0 +1,146 @@
+{
+  "generation": "20261129T211628.605433Z-8030c49d",
+  "page": 17,
+  "size_pt": [
+    595.2755737304688,
+    841.8897705078125
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2755737304688,
+        841.8897705078125
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "RIVERTON ARCHIVES / RESEARCH SERIES",
+      "html": "<p>RIVERTON ARCHIVES / RESEARCH SERIES</p>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "bbox_pt": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "A second edition statement is reproduced without resolving the disagreement.",
+      "html": "<p>A second edition statement is reproduced without resolving the disagreement.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        82.82000000000005,
+        392.04999999999995,
+        92.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        82.82000000000005,
+        392.04999999999995,
+        92.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Edition year: 2025",
+      "html": "<p>Edition year: 2025</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        106.82000000000005,
+        128.60000000000002,
+        116.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        106.82000000000005,
+        128.60000000000002,
+        116.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Synthetic research material - no historical claims",
+      "html": "<p>Synthetic research material - no historical claims</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "bbox_pt": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Page 17",
+      "html": "<p>Page 17</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        517.4756,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "bbox_pt": [
+        517.4756,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "## RIVERTON ARCHIVES / RESEARCH SERIES\n\nA second edition statement is reproduced without resolving the disagreement.\n\nEdition year: 2025",
+  "complete": true,
+  "warnings": []
+}

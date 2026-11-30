@@ -1,0 +1,45 @@
+{
+  "id": "b9a64341-bfb2-475d-b655-8b08d8295e91",
+  "digest": "672ae8c8b20ea9f189138b4790389d6311af257d14766f4451a322605fc4cd67",
+  "configuration": {
+    "models": {
+      "fields": {
+        "key": "nuextract",
+        "url": "http://fields.invalid/v1/chat/completions",
+        "model": "numind/NuExtract3-FP8",
+        "adapter": "nuextract",
+        "timeout": 1800.0,
+        "maxTokens": 8192,
+        "adapterVersion": 1
+      },
+      "reasoning": {
+        "key": "instruct",
+        "url": "http://instruction.invalid/v1/chat/completions",
+        "model": "nvidia/Qwen3.8-27B-NVFP4",
+        "adapter": "instruct",
+        "timeout": 1800.0,
+        "maxTokens": 8192,
+        "adapterVersion": 1
+      }
+    },
+    "options": {
+      "models": {
+        "fields": "nuextract",
+        "reasoning": "instruct"
+      },
+      "article": {
+        "context": "full",
+        "grounding": "semantic",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding_overflow": "windows"
+      },
+      "strategy": "article"
+    },
+    "planner": 1,
+    "protocols": {
+      "calls": 1,
+      "source": "document"
+    }
+  }
+}

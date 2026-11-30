@@ -1,0 +1,737 @@
+{
+  "generation": "20261129T222420.976053Z-74734a92",
+  "page": 3,
+  "size_pt": [
+    595.2755737304688,
+    841.8897705078125
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2755737304688,
+        841.8897705078125
+      ],
+      "crops": [
+        {
+          "crop": 4,
+          "kind": "band",
+          "order": 0,
+          "bbox_pt": [
+            42.089509807367826,
+            31.054968714848144,
+            291.7891388674072,
+            49.95123668623454
+          ],
+          "ink": 0.1633939038686987,
+          "origin_pt": [
+            42.334547333516646,
+            31.095791797142184
+          ],
+          "pt_per_px": [
+            0.2879901179150792,
+            0.2879239981216869
+          ],
+          "source_px": null,
+          "image_px": [
+            866,
+            66
+          ],
+          "input_tokens": 217,
+          "output_tokens": 1467,
+          "seconds": null,
+          "stop": null,
+          "capped": false,
+          "incomplete": null
+        },
+        {
+          "crop": 5,
+          "kind": "figure",
+          "order": 1,
+          "bbox_pt": [
+            42.089509807367826,
+            52.40338841922104,
+            532.6781974128234,
+            818.8236898903262
+          ],
+          "ink": 0.8366060961313013,
+          "origin_pt": [
+            42.334547333516646,
+            52.402167658147015
+          ],
+          "pt_per_px": [
+            0.2879901179150792,
+            0.2879239981216869
+          ],
+          "source_px": null,
+          "image_px": [
+            1702,
+            2661
+          ],
+          "input_tokens": 4520,
+          "output_tokens": 778,
+          "seconds": null,
+          "stop": null,
+          "capped": false,
+          "incomplete": null
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        17.16,
+        848.68,
+        21.12
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        36.03656760491033,
+        286.74600060568605,
+        37.17674663747221
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        22.44,
+        848.68,
+        26.400000000000002
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        37.55680631499284,
+        286.74600060568605,
+        38.696985347554715
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        27.72,
+        848.68,
+        31.68
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        39.07704502507534,
+        286.74600060568605,
+        40.217224057637225
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        33.0,
+        848.68,
+        36.96
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        40.59728373515785,
+        286.74600060568605,
+        41.737462767719734
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        38.279999999999994,
+        848.68,
+        42.24
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        42.117522445240354,
+        286.74600060568605,
+        43.25770147780224
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        43.56,
+        848.68,
+        47.519999999999996
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        43.63776115532286,
+        286.74600060568605,
+        44.777940187884745
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "RESEARCH SERIES is a series of research articles and papers on the subject of the study or the article itself.",
+      "html": "<p><b>RESEARCH SERIES</b> is a series of research articles and papers on the subject of the study or the article itself.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967081936348481,
+      "status": "ok",
+      "unit": 0,
+      "crop": 4,
+      "bbox_px": [
+        17.32,
+        48.839999999999996,
+        848.68,
+        52.800000000000004
+      ],
+      "bbox_pt": [
+        47.322536175805816,
+        45.15799986540537,
+        286.74600060568605,
+        46.298178897967254
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Catalogue entry / OBJ-112874-003",
+      "html": "<b>Catalogue entry / OBJ-112874-003</b>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        90.474,
+        583.7860000000001,
+        141.033
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        78.45180346420852,
+        210.4591463106891,
+        93.00895288524288
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Title: Harbour inventory 3",
+      "html": "<p>Title: Harbour inventory 3</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        188.93099999999998,
+        413.586,
+        239.48999999999998
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        106.79993654727544,
+        161.4432282415426,
+        121.3570859683098
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Recorded year: 1839",
+      "html": "<p>Recorded year: 1839</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        276.74399999999997,
+        348.90999999999997,
+        327.303
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        132.08340659433512,
+        142.81717937526693,
+        146.6405560153695
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Holding institution: Archive 3",
+      "html": "<p>Holding institution: Archive 3</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        369.879,
+        462.944,
+        417.777
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        158.89920815939846,
+        175.65784448159508,
+        172.690191821431
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Archival box: B828",
+      "html": "<p>Archival box: B828</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        457.69199999999995,
+        314.87,
+        502.92900000000003
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        184.18267820645812,
+        133.01399576143766,
+        197.2074961094889
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: trade",
+      "html": "<p>Theme: trade</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        548.1659999999999,
+        231.472,
+        596.064
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        210.23231401251962,
+        108.99619590755586,
+        224.0232976745522
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: shipping",
+      "html": "<p>Theme: shipping</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        638.64,
+        280.83000000000004,
+        689.1990000000001
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        236.28194981858113,
+        123.21081214760835,
+        250.83909923961554
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample observations (counts)",
+      "html": "<p>Sample observations (counts)</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        729.114,
+        483.36799999999994,
+        779.673
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        262.3315856246426,
+        181.53975464989264,
+        276.888735045677
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample ID\tCount\t\nS1\t27\t\nS2\t28",
+      "html": "<table border=\"1\"><thead><tr><th>Sample ID</th><th>Count</th></tr></thead><tbody><tr><td>S1</td><td>27</td></tr><tr><td>S2</td><td>28</td></tr></tbody></table>",
+      "markdown": null,
+      "label": "Table",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        806.283,
+        777.8140000000001,
+        1061.739
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        284.55039263569506,
+        266.3372929095161,
+        358.10230549986875
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Catalogue entry / OBJ-112874-004",
+      "html": "<b>Catalogue entry / OBJ-112874-004</b>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        90.474,
+        1489.25,
+        141.033
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        78.45180346420852,
+        471.22383043854836,
+        93.00895288524288
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Title: Market notebook 4",
+      "html": "<p>Title: Market notebook 4</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        188.93099999999998,
+        1296.924,
+        236.82899999999998
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        106.79993654727544,
+        415.8358430204128,
+        120.590920209308
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Recorded year: 1814",
+      "html": "<p>Recorded year: 1814</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        276.74399999999997,
+        1249.268,
+        327.303
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        132.08340659433512,
+        402.11138596105184,
+        146.6405560153695
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Holding institution: Archive 4",
+      "html": "<p>Holding institution: Archive 4</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        369.879,
+        1363.3020000000001,
+        417.777
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        158.89920815939846,
+        434.95205106738,
+        172.690191821431
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Archival box: B778",
+      "html": "<p>Archival box: B778</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        457.69199999999995,
+        1215.2279999999998,
+        502.92900000000003
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        184.18267820645812,
+        392.3082023472225,
+        197.2074961094889
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: trade",
+      "html": "<p>Theme: trade</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        548.1659999999999,
+        1131.8300000000002,
+        596.064
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        210.23231401251962,
+        368.2904024933408,
+        224.0232976745522
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: markets",
+      "html": "<p>Theme: markets</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        638.64,
+        1176.0819999999999,
+        689.1990000000001
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        236.28194981858113,
+        381.0345411913188,
+        250.83909923961554
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample observations (counts)",
+      "html": "<p>Sample observations (counts)</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        729.114,
+        1385.4279999999999,
+        779.673
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        262.3315856246426,
+        441.324120416369,
+        276.888735045677
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample ID\tCount\t\nS1\t17\t\nS2\t27",
+      "html": "<table border=\"1\"><thead><tr><th>Sample ID</th><th>Count</th></tr></thead><tbody><tr><td>S1</td><td>17</td></tr><tr><td>S2</td><td>27</td></tr></tbody></table>",
+      "markdown": null,
+      "label": "Table",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        905.464,
+        806.283,
+        1673.066,
+        1061.739
+      ],
+      "bbox_pt": [
+        303.09923146137595,
+        284.55039263569506,
+        524.1610219532266,
+        358.10230549986875
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Synthetic research material - no historical claims",
+      "html": "<p>Synthetic research material - no historical claims</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        5.106,
+        2597.136,
+        617.826,
+        2642.373
+      ],
+      "bbox_pt": [
+        43.80502487559104,
+        800.1799484439125,
+        220.26232992451838,
+        813.2047663469432
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Page",
+      "html": "<p>Page</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": 0.9670730526028185,
+      "status": "ok",
+      "unit": 0,
+      "crop": 5,
+      "bbox_px": [
+        1654.344,
+        2599.797,
+        1702.0,
+        2639.712
+      ],
+      "bbox_pt": [
+        518.7692709656205,
+        800.9461142029143,
+        532.4937280249815,
+        812.4386005879414
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**RESEARCH SERIES** is a series of research articles and papers on the subject of the study or the article itself.\n\n**Catalogue entry / OBJ-112874-003**\n\nTitle: Harbour inventory 3\n\nRecorded year: 1839\n\nHolding institution: Archive 3\n\nArchival box: B828\n\nTheme: trade\n\nTheme: shipping\n\nSample observations (counts)\n\n| Sample ID   |   Count |\n|-------------|---------|\n| S1          |      27 |\n| S2          |      28 |\n\n**Catalogue entry / OBJ-112874-004**\n\nTitle: Market notebook 4\n\nRecorded year: 1814\n\nHolding institution: Archive 4\n\nArchival box: B778\n\nTheme: trade\n\nTheme: markets\n\nSample observations (counts)\n\n| Sample ID   |   Count |\n|-------------|---------|\n| S1          |      17 |\n| S2          |      27 |\n\nSynthetic research material - no historical claims\n\nPage",
+  "complete": true,
+  "warnings": []
+}
