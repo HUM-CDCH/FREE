@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseBatchSuggestionDefinition, parseSchemaDefinition, templateToSchemaDefinition, type SchemaNode } from './schema.js'
+import { RECORD_IDENTITY_FIELD_TYPES, parseBatchSuggestionDefinition, parseSchemaDefinition, recordIdentityNode, templateToSchemaDefinition, type SchemaNode } from './schema.js'
 
 const definition = (schemaNodes: SchemaNode[]) => ({ recordDescription: 'One record.', schemaNodes })
 const scalar = (name: string): SchemaNode => ({ id: name, name, type: 'string' })
@@ -56,4 +56,24 @@ test('a suggested template takes its notes onto the scalar fields their exact pa
     ['refs', 'Each cited work.', 'suggested'],
     ['items', 'One item.', 'suggested', [['name', 'The item name.', 'suggested']]],
   ])
+})
+
+test('recordIdentity validates allowed scalar types, uniqueness, top-level placement, and incompatibility with valueSource', () => {
+  for (const type of RECORD_IDENTITY_FIELD_TYPES) {
+    const parsed = parseSchemaDefinition(definition([{ id: 'rid', name: 'record_id', type, recordIdentity: true }]))
+    assert.equal(recordIdentityNode(parsed.schemaNodes)?.id, 'rid')
+  }
+  assert.equal(recordIdentityNode([scalar('title')]), null)
+  assert.throws(() => parseSchemaDefinition(definition([{ id: 'b', name: 'flag', type: 'boolean', recordIdentity: true } as unknown as SchemaNode])), /verbatim-string/)
+  assert.throws(() => parseSchemaDefinition(definition([{ id: 'o', name: 'grp', type: 'object', recordIdentity: true, children: [] } as unknown as SchemaNode])), /verbatim-string/)
+  assert.throws(() => parseSchemaDefinition(definition([{ id: 'a', name: 'arr', type: 'array', itemType: 'string', recordIdentity: true } as unknown as SchemaNode])), /verbatim-string/)
+  assert.throws(() => parseSchemaDefinition(definition([{ id: 'n', name: 'bad', type: 'string', recordIdentity: false } as unknown as SchemaNode])))
+  assert.throws(() => parseSchemaDefinition(definition([{ id: 's', name: 'src', type: 'string', valueSource: 'document', recordIdentity: true }])), /valueSource/)
+  assert.throws(() => parseSchemaDefinition(definition([
+    { id: 'g', name: 'group', type: 'object', children: [{ id: 'c', name: 'child_id', type: 'string', recordIdentity: true }] },
+  ])), /top-level/)
+  assert.throws(() => parseSchemaDefinition(definition([
+    { id: 'r1', name: 'first_id', type: 'string', recordIdentity: true },
+    { id: 'r2', name: 'second_id', type: 'string', recordIdentity: true },
+  ])), /at most one/)
 })

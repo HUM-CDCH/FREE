@@ -65,17 +65,20 @@ export async function readValues(id:string,query:Record<string,string|number>,si
   }
   return page
 }
+const pageFinalizationId = (page: DurablePage) => page.finalization?.id ?? page.review?.id ?? null
+
 /** The Extraction's state and, with `pages`, every value of its latest results. A poll reads the values again only
- *  once new results or decisions are saved (`previous` is the last read). A failed values read keeps `previous` and
- *  says why (`pageError`), so the state read before it is not lost. */
-export async function readDurable(id:string,signal?:AbortSignal,previous:DurablePage|null=null,pages=true,onState?:(state:DurableState)=>void):Promise<{state:DurableState;page:DurablePage|null;pageError?:unknown}> {
+ *  once new results, decisions, assessments, or finalizations are saved (`previous` is the last read), or when
+ *  `forcePage` is true. A failed values read keeps `previous` and says why (`pageError`), so the state read before it is not lost. */
+export async function readDurable(id:string,signal?:AbortSignal,previous:DurablePage|null=null,pages=true,onState?:(state:DurableState)=>void,forcePage=false):Promise<{state:DurableState;page:DurablePage|null;pageError?:unknown}> {
   const state=await durableRequest<DurableState|null>(durableRoot(id),undefined,signal)
   // A body that names no status and versions is no state: reading it again cannot help.
   if(typeof state?.status!=='string'||![state.controlVersion,state.snapshotVersion,state.feedbackVersion].every(Number.isInteger))
     throw new Error('The saved results could not be read.')
   onState?.(state)
-  if(!pages||previous&&previous.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion===state.feedbackVersion
-    &&(previous.assessmentVersion??0)===(state.assessmentVersion??0))
+  const sameFinalization=!previous||state.latestFinalization===undefined||pageFinalizationId(previous)===(state.latestFinalization?.id??null)
+  if(!pages||(!forcePage&&previous&&previous.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion===state.feedbackVersion
+    &&(previous.assessmentVersion??0)===(state.assessmentVersion??0)&&sameFinalization))
     return {state,page:previous}
   // ponytail: the whole cut is read again on each change; read only the changed values if catalogues outgrow this.
   try {return {state,page:await readValues(id,{snapshotVersion:state.snapshotVersion,

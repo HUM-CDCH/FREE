@@ -18,10 +18,12 @@ const Kbd = ({ children }: { children: string }) =>
  * One by one: the same rail as a card for the current value: where the researcher is and why this value comes now,
  * its Evidence, the decision and what comes next.
  */
-export default function ReviewFocus({ article, queue, sameSnapshot, blocked, current, part, recordLabel, editing, node,
+export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, blocked, current, part, recordLabel, editing, node,
   headingRef, onDecide, onChoose, onEdit, onCancelEdit, onUndo, onNext, onPrevious, onGo, onTypedEdit, pick, order, notice, onKeep, canApproveWhole = true, canUndoWhole = true, locked = false }: {
   article: boolean
   queue: readonly QueueItem[]
+  /** Remaining unchecked top-level saved values, synchronized with the Results header. */
+  valuesLeft?: number
   sameSnapshot: boolean
   blocked: ReadonlySet<string>
   order?: { priority: boolean; onToggle: () => void }
@@ -61,6 +63,16 @@ export default function ReviewFocus({ article, queue, sameSnapshot, blocked, cur
   const open = (item: QueueItem) => item.row.kind === 'to-check' && !blocked.has(item.ownerKey)
   const left = queue.filter(open)
   const firstLeft = left.filter((item) => checkFirst(item.row))
+  const hasParts = queue.some((item) => item.key !== item.ownerKey)
+  const openValues = valuesLeft ?? new Set(left.map((item) => item.ownerKey)).size
+  const leftLabel = !hasParts
+    ? `${left.length} left`
+    : left.length === 0
+      ? '0 values left'
+      : openValues === 0
+        ? `${left.length} ${left.length === 1 ? 'cell' : 'cells'} left`
+        : `${openValues} ${openValues === 1 ? 'value' : 'values'} left (${left.length} ${left.length === 1 ? 'part' : 'parts'})`
+  const checkFirstLabel = !hasParts ? `${left.length} left in all` : leftLabel
   const inPlace = Boolean(order && !order.priority)
   // One of the rest, come early among the values checked first.
   const sampled = !inPlace && !reason && Boolean(item?.early)
@@ -74,7 +86,7 @@ export default function ReviewFocus({ article, queue, sameSnapshot, blocked, cur
         {notice && <ReviewMoveLine move={notice} onKeep={onKeep} />}
         <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-compact">
           {inPlace ? <>
-            <span className="font-semibold text-ink">In the document {count(`· ${left.length} left`)}</span>
+            <span className="font-semibold text-ink">In the document {count(`· ${leftLabel}`)}</span>
             {/* It moves to another value, so it waits for an open edit as it does for a save. It starts where that
                 order does, on the strongest reason: the document may meet a weaker one first. */}
             {firstLeft.length > 0 && <Button variant="ghost" className="-mx-2.5" disabled={locked || editing} onClick={() => {
@@ -83,10 +95,10 @@ export default function ReviewFocus({ article, queue, sameSnapshot, blocked, cur
               if (first.key !== key) onGo(first.key)
             }}>Start with the {firstLeft.length} to check first</Button>}
           </> : firstLeft.length > 0 ? <>
-            <span className="font-bold text-ink">Check first {count(`· ${left.length} left in all`)}</span>
+            <span className="font-bold text-ink">Check first {count(`· ${checkFirstLabel}`)}</span>
             {order && <Button variant="ghost" className="-mx-2.5" onClick={order.onToggle}>Follow the document instead</Button>}
           </> : (
-            <span className="font-semibold tabular-nums text-ink-muted">{!sampled && queue.some((item) => reviewReason(item.row)) ? `The rest, in the document · ${left.length} left` : `${left.length} left to check`}</span>
+            <span className="font-semibold tabular-nums text-ink-muted">{!sampled && queue.some((item) => reviewReason(item.row)) ? `The rest, in the document · ${leftLabel}` : hasParts ? leftLabel : `${left.length} left to check`}</span>
           )}
         </div>
         {/* Why this value, now: a fact about the source stands filled; what an automatic check says is dashed and
@@ -133,7 +145,7 @@ export default function ReviewFocus({ article, queue, sameSnapshot, blocked, cur
         {!ownerDecided && !editing && (
           <div className="grid grid-cols-2 gap-2">
             {canApproveWhole && !current.disagreement && <Button variant="outline-positive" size="md" className="col-span-2 h-11" onClick={() => onDecide('APPROVED')}>
-              <ApprovedGlyph className="text-current" />{pick?.parts.size ? 'Approve value' : 'Approve'} and next <Kbd>A</Kbd>
+              <ApprovedGlyph className="text-current" />{pick?.parts.size ? 'Approve value' : 'Approve'} and next {!part?.reviewable && <Kbd>A</Kbd>}
             </Button>}
             <Button size="md" className="h-11 @max-[264px]:col-span-1" onClick={onEdit}><EditedGlyph className="text-current" />Edit <Kbd>E</Kbd></Button>
             <Button variant="outline-danger" size="md" className="h-11" onClick={() => onDecide('REJECTED')}><RejectedGlyph className="text-current" />Reject <Kbd>R</Kbd></Button>

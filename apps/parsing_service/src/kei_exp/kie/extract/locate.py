@@ -17,23 +17,28 @@ from decimal import Decimal
 from kei_exp.kie.blocks import Span
 
 SEPARATOR = "\n"
+GAP = "\x00"  # separates non-contiguous fragments of the same record; blocks cross-gap matching and hyphen joins
 SOFT_HYPHEN = "­"
 NEAR_PLACES = 8  # the most places `nearly` fits by edit distance
 
 
 @dataclass(frozen=True)
 class BlockText:
-    text: str                                    # primary spans joined by SEPARATOR
+    text: str                                    # primary spans joined by SEPARATOR (or GAP between fragments)
     origins: tuple[tuple[str, int] | None, ...]  # per character: (segment id, raw offset), None for a separator
 
     @classmethod
-    def of(cls, parts: list[tuple[str, str, Span]]) -> BlockText:
-        """From (segment id, segment text, span) triples in reading order."""
+    def of(cls, parts: list[tuple[str, str, Span]], breaks: frozenset[int] = frozenset()) -> BlockText:
+        """From (segment id, segment text, span) triples in reading order.
+
+        Indices in `breaks` mark the start of a non-contiguous fragment and are separated with `GAP` instead of
+        `SEPARATOR` so normalise/locate never joins or matches text across intervening document sections.
+        """
         chars: list[str] = []
         origins: list[tuple[str, int] | None] = []
         for number, (segment, text, span) in enumerate(parts):
             if number:
-                chars.append(SEPARATOR)
+                chars.append(GAP if number in breaks else SEPARATOR)
                 origins.append(None)
             chars.append(text[span.start:span.end])
             origins += [(segment, offset) for offset in range(span.start, span.end)]
@@ -220,6 +225,8 @@ def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = Non
                 (end < len(view.text) and view.ranges[end] == view.ranges[end - 1]):
             continue  # part of what one source character expands to (`½` reads `1⁄2`) is not that character
         raw_start, raw_end = view.ranges[start][0], view.ranges[end - 1][1]
+        if GAP in block.text[raw_start:raw_end]:
+            continue
         if within is None or (within[0] <= raw_start and raw_end <= within[1]):
             found.append(_spans(block, raw_start, raw_end))
     return found
@@ -258,9 +265,10 @@ def nearly(block: BlockText, quote: str, bound: int, *, within: tuple[int, int] 
     for group in groups:
         offset = max(low, max(set(group), key=group.count) - bound)
         fit = _fitted(needle, view.text, offset, min(high, offset + len(needle) + 2 * bound), bound,
-                      lambda begin, end: _bounded(view.text, begin, end) and
+                      lambda begin, end: begin < end and _bounded(view.text, begin, end) and
                       not (begin > 0 and view.ranges[begin - 1] == view.ranges[begin]) and
-                      not (end < len(view.text) and view.ranges[end] == view.ranges[end - 1]))
+                      not (end < len(view.text) and view.ranges[end] == view.ranges[end - 1]) and
+                      GAP not in block.text[view.ranges[begin][0]:view.ranges[end - 1][1]])
         if fit is not None:
             fits.append(fit)
     places: list[tuple[int, int, int]] = []

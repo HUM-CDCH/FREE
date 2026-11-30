@@ -1,6 +1,7 @@
 import type { FieldEdit, ProposedSchemaEdit, SchemaAddition, SchemaEditIssue } from './schemaEdit.contract.js'
 import {
   enumerateFieldPaths,
+  isRecordIdentityFieldType,
   mkId,
   type RecordScope,
   type SchemaDefinition,
@@ -70,6 +71,7 @@ export function summarizeSchemaRevision(
     retyped: 0,
     described: 0,
     policyChanged: 0,
+    identityChanged: 0,
     moved: 0,
   }
   for (const [id, position] of after) {
@@ -82,6 +84,7 @@ export function summarizeSchemaRevision(
     if (old.node.type !== position.node.type) counts.retyped++
     if (old.node.description !== position.node.description) counts.described++
     if (old.node.evidencePolicy !== position.node.evidencePolicy) counts.policyChanged++
+    if (Boolean(old.node.recordIdentity) !== Boolean(position.node.recordIdentity)) counts.identityChanged++
     if (old.parentId !== position.parentId || old.index !== position.index)
       counts.moved++
   }
@@ -97,6 +100,7 @@ export function summarizeSchemaRevision(
     [counts.retyped, 'retyped'],
     [counts.described, `description${counts.described === 1 ? '' : 's'} updated`],
     [counts.policyChanged, `evidence ${counts.policyChanged === 1 ? 'policy' : 'policies'} updated`],
+    [counts.identityChanged, 'record identity updated'],
     [counts.moved, 'moved'],
   ] as const
   return [
@@ -469,6 +473,7 @@ function changeNodeType(node: SchemaNode, edit: FieldEdit): SchemaNode {
     // The compact template a chat edit returns cannot hold valueSource, so an edit never changes it.
     ...(node.valueSource && { valueSource: node.valueSource }),
     ...(node.evidencePolicy && { evidencePolicy: node.evidencePolicy }),
+    ...(node.recordIdentity && isRecordIdentityFieldType(edit.type) && { recordIdentity: true as const }),
   }
 
   if (edit.type === 'object') {
@@ -531,6 +536,7 @@ function sameOwnState(left: SchemaNode, right: SchemaNode): boolean {
     left.itemType === right.itemType &&
     left.description === right.description &&
     left.evidencePolicy === right.evidencePolicy &&
+    Boolean(left.recordIdentity) === Boolean(right.recordIdentity) &&
     JSON.stringify(left.allowedValues) === JSON.stringify(right.allowedValues) &&
     (left.children === undefined) === (right.children === undefined)
   )

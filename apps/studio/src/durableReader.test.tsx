@@ -434,6 +434,38 @@ it('keeps one controller per key through StrictMode\'s replay, and disposes it o
   expect(made[1]!.dispose).toHaveBeenCalledOnce()
 })
 
+it('rereads values after finalization at the same versions and keeps finalized state ahead of unfinalized reads', async () => {
+  let finalized = false
+  const server = serve(url => url === root
+    ? Response.json({ ...state('COMPLETED', 1, 3, 11), latestFinalization: finalized ? { id: 'final-1', feedbackVersion: 11 } : null })
+    : Response.json({ ...page(3), feedbackVersion: 11, finalization: finalized ? { id: 'final-1', snapshotVersion: 3, feedbackVersion: 11, createdAt: '2026-11-30T15:00:00.000Z' } : null, review: null }))
+  const { reader } = start(seed('COMPLETED'))
+  reader.wantPages()
+  await flush()
+  expect(reader.snapshot().latestPage?.finalization).toBeNull()
+
+  finalized = true
+  await reader.refresh({ forcePage: true })
+  expect(reader.snapshot().latestPage?.finalization?.id).toBe('final-1')
+  expect(server.requests.filter(url => url.startsWith(`${root}/values`))).toHaveLength(2)
+
+  // A stale pre-finalization state read cannot replace the finalized state.
+  finalized = false
+  await reader.refresh()
+  expect(reader.snapshot().state?.latestFinalization?.id).toBe('final-1')
+
+  // Focus/poll finalization from another session also reloads values.
+  const other = start(seed('COMPLETED'))
+  other.reader.wantPages()
+  await flush()
+  expect(other.reader.snapshot().latestPage?.finalization).toBeNull()
+  finalized = true
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  expect(other.reader.snapshot().latestPage?.finalization?.id).toBe('final-1')
+  other.reader.dispose()
+})
+
 it('gives a key a new controller when it comes back after none', async () => {
   const made: { key: string; dispose: () => void }[] = []
   const { result, rerender } = renderHook(({ key }: { key: string | null }) => useKeyedController(key, () => {

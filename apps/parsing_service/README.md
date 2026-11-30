@@ -337,7 +337,10 @@ the support judgment is `unavailable` if there are Evidence links and
   the schema, identifies shared table qualifications, and pipelines children discovery for settled records. A child
   owns its lines and reads its enclosing record's remaining text as context. Durable runs save entries once their
   ranges and context are settled, while discovery continues over later windows. Later discoveries cannot change
-  already captured calls. An entry's reply may use the served context its input leaves, with its reply reserve as
+  already captured calls. When a schema declares a `recordIdentity` field, discovery instead reconciles
+  non-adjacent repeated labels across the document (`unique_labels`), defers entry extraction until discovery
+  completes so final record ranges are settled before reading, and isolates non-contiguous fragments in entry
+  prompts (`[...]`), `BlockText` gaps, children carving, and earliest-fragment table-row grounding. An entry's reply may use the served context its input leaves, with its reply reserve as
   the floor. Field instructions preserve complete source expressions and identifying qualifications, without
   field-specific cleanup.
   Each value is read once, and a value located in its record's own text is linked by rule (`lexical`): locality uses

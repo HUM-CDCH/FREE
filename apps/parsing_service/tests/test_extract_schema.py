@@ -122,3 +122,35 @@ def test_conform_keeps_schema_order_drops_strangers_and_nulls_the_missing_and_em
         "dating": {"from": None, "to": "1900"}, "references": [{"author": None, "page": 3}]}
     assert conform("not an object", schema.record_nodes) == {
         "entry_no": None, "site": None, "sex": None, "year": None, "finds": None, "dating": None, "references": None}
+
+
+@pytest.mark.parametrize("field_type", ["verbatim-string", "string", "date", "number", "integer"])
+def test_record_identity_round_trips_and_exposes_identity_node(field_type):
+    raw = {
+        "recordDescription": "Catalog records.",
+        "schemaNodes": [
+            {"id": "rid", "name": "record_id", "type": field_type, "recordIdentity": True},
+            {"id": "title", "name": "title", "type": "string"},
+        ],
+    }
+    schema = Schema.model_validate(raw)
+    assert schema.model_dump(by_alias=True, exclude_none=True) == raw
+    assert schema.identity_node is schema.nodes[0]
+    assert Schema.model_validate(TREE).identity_node is None
+
+
+@pytest.mark.parametrize("nodes, reason", [
+    ([{"id": "r", "name": "record_id", "type": "string", "recordIdentity": False}], "recordIdentity"),
+    ([{"id": "r", "name": "record_id", "type": "string", "recordIdentity": None}], "explicit null"),
+    ([{"id": "r", "name": "flag", "type": "boolean", "recordIdentity": True}], "verbatim-string"),
+    ([{"id": "r", "name": "grp", "type": "object", "recordIdentity": True, "children": []}], "verbatim-string"),
+    ([{"id": "r", "name": "arr", "type": "array", "itemType": "string", "recordIdentity": True}], "verbatim-string"),
+    ([{"id": "r", "name": "doc_id", "type": "string", "valueSource": "document", "recordIdentity": True}], "valueSource"),
+    ([{"id": "g", "name": "grp", "type": "object", "children": [
+        {"id": "r", "name": "record_id", "type": "string", "recordIdentity": True}]}], "top-level"),
+    ([{"id": "r1", "name": "id1", "type": "string", "recordIdentity": True},
+      {"id": "r2", "name": "id2", "type": "string", "recordIdentity": True}], "at most one"),
+])
+def test_invalid_record_identity_declarations_are_refused(nodes, reason):
+    with pytest.raises(ValidationError, match=reason):
+        Schema.model_validate({"recordDescription": "x", "schemaNodes": nodes})

@@ -21,6 +21,31 @@ it('rereads an assessed page at the same results and decision versions and pins 
   expect(fetcher.mock.calls.slice(1).every(([url]) => new URL(url, 'http://localhost').searchParams.get('assessmentVersion') === '3')).toBe(true)
 })
 
+it('rereads when latestFinalization changes at identical versions or forcePage is requested', async () => {
+  const head = { status: 'COMPLETED', controlVersion: 0, snapshotVersion: 3, feedbackVersion: 11, assessmentVersion: 0, latestFinalization: { id: 'final-1', feedbackVersion: 11 } }
+  const previous = { snapshotVersion: 3, feedbackVersion: 11, assessmentVersion: 0, finalization: null, review: null, values: [], next: null } as unknown as DurablePage
+  const finalized = { ...previous, finalization: { id: 'final-1', snapshotVersion: 3, feedbackVersion: 11, createdAt: '2026-11-30T15:00:00.000Z' } }
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json(head))
+    .mockResolvedValueOnce(Response.json(finalized))
+    .mockResolvedValueOnce(Response.json(head))
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED', controlVersion: 0, snapshotVersion: 3, feedbackVersion: 11 }))
+    .mockResolvedValueOnce(Response.json(finalized))
+  vi.stubGlobal('fetch', fetcher)
+
+  const changed = await readDurable('extraction', undefined, previous)
+  expect(changed.page?.finalization?.id).toBe('final-1')
+  expect(fetcher).toHaveBeenCalledTimes(2)
+
+  const cached = await readDurable('extraction', undefined, changed.page)
+  expect(cached.page).toBe(changed.page)
+  expect(fetcher).toHaveBeenCalledTimes(3)
+
+  const forced = await readDurable('extraction', undefined, previous, true, undefined, true)
+  expect(forced.page?.finalization?.id).toBe('final-1')
+  expect(fetcher).toHaveBeenCalledTimes(5)
+})
+
 it('retries a history download interrupted after HTTP 200 and returns only the complete response', async () => {
   vi.useFakeTimers()
   const interrupted = new Response(new ReadableStream({ start(controller) {

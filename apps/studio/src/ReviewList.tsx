@@ -45,12 +45,14 @@ const NOTHING = <p className="m-0 px-4 pt-1 pb-3 text-secondary text-ink-muted">
  * filled, what an automatic check says is dashed, and one of the rest between them is plain.
  */
 export default function ReviewList({
-  model, article, finding, filter, selectedKey, linkedKeys, selection, isOpen, onToggle, renderRow, prioritized = [], order, documentRecords = Boolean(order), moves = [], onKeep, children,
+  model, article, hasParts = false, finding, filter, selectedKey, linkedKeys, selection, isOpen, onToggle, renderRow, prioritized = [], order, documentRecords = Boolean(order), moves = [], onKeep, children,
 }: {
   /** The open value's review, portalled into its row: rendered here it stays one instance wherever that row is shown. */
   children?: ReactNode
   model: RailModel
   article: boolean
+  /** Composite values were expanded into parts in one-by-one review: label part vs value units distinctly. */
+  hasParts?: boolean
   /** Before discovery: the one block that becomes the list. */
   finding: boolean
   filter: ValueFilter
@@ -114,13 +116,17 @@ export default function ReviewList({
     const { row } = item
     const place = article ? null : item.record?.label ?? 'Document'
     const reason = row.kind === 'to-check' && checkFirst(row) ? reviewReason(row) : null
+    const early = Boolean(item.early && !reason)
     // Amber is the rail's colour for "look again"; the three steps also differ without it: filled with a solid edge,
     // unfilled with a dashed edge, plain.
     const tone = `border-t border-line/60 border-l-[3px] first:border-t-0 ${!reason ? 'border-l-transparent'
       : reason.caveat ? 'border-l-stale [border-left-style:dashed]' : 'border-l-stale bg-stale-soft'}`
     // Its record is said on the row's own name line, so no line of its own stands between two values.
-    return render(place ? { ...row, place } : row, undefined, tone)
+    return render({ ...row, ...(place ? { place } : {}), ...(early ? { early: true as const } : {}) }, undefined, tone)
   })
+  const earlyShown = order?.priority
+    ? prioritized.filter((item) => item.early && !checkFirst(item.row) && item.row.kind === 'to-check').length
+    : 0
   const failed = [...model.document, ...model.records.flatMap((record) => record.rows)]
     .flatMap((row) => row.parts?.length ? row.parts : [row]).filter((row) => row.priority === 'failed').length
   const strip = 'flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 px-1 text-compact text-ink-muted'
@@ -128,11 +134,16 @@ export default function ReviewList({
     <div ref={root} className="flex flex-col gap-2" onMouseMove={onMouseMove} onMouseLeave={() => selection.hover(null)}>
       {children}
       {order && order.left > 0 && <div className={strip}>
-        <span><b className="tabular-nums text-ink">{order.left}</b> to check first, {order.priority ? 'then the rest' : article ? 'below' : 'in their records'}</span>
+        <span>
+          <b className="tabular-nums text-ink">{order.left}</b>{' '}
+          {order.priority && earlyShown > 0
+            ? <>to check first, plus <b className="tabular-nums text-ink">{earlyShown}</b> from the rest</>
+            : `to check first, ${order.priority ? 'then the rest' : article ? 'below' : 'in their records'}`}
+        </span>
         <Button variant="ghost" className="-mx-2.5" onClick={order.onToggle}>{order.priority ? 'Show in their place' : 'Show them first'}</Button>
       </div>}
       {order && order.left === 0 && order.done > 0 && model.counts.toCheck > 0 && (
-        <p className={`m-0 ${strip}`}><span>First <b className="tabular-nums text-ink">{order.done}</b> checked · <span className="tabular-nums">{model.counts.toCheck}</span> left in the document</span></p>
+        <p className={`m-0 ${strip}`}><span>First <b className="tabular-nums text-ink">{order.done}</b>{hasParts ? (order.done === 1 ? ' part' : ' parts') : ''} checked · <span className="tabular-nums">{model.counts.toCheck}</span>{hasParts ? (model.counts.toCheck === 1 ? ' value' : ' values') : ''} left in the document</span></p>
       )}
       {moves.map((move) => <ReviewMoveLine key={`${move.kind}:${move.reason}`} move={move} onKeep={onKeep} />)}
       {failed > 0 && <p className="m-0 px-1 text-compact text-ink-muted">The automatic support check could not run for {failed} {failed === 1 ? 'value' : 'values'}. That says nothing about {failed === 1 ? 'it' : 'them'}.</p>}
