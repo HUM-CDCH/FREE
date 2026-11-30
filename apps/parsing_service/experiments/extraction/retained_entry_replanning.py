@@ -1,8 +1,14 @@
 """Replay a private, frozen completed Catalog attempt, never generate model replies.
 
-The fixture uses collect_planning_fixture.sql's shape: state/effective/plans/captures,
-including exact finalized inputs and checkpoints. Canonical result/pages are supplied
-separately. Unknown requests, descriptors, call plans and tokenizer observations fail.
+The JSON fixture holds the attempt ID in `attempt` and the default chunk count in
+`chunks`. Its `state` includes the attempt's generation, the selection (id, schemaTree,
+schemaRevisionId) and the source (generation, sourceRevisionId). The pinned `effective`
+configuration supplies options and models. `plans` maps each stage to its manifest and
+digest. Each row in `captures` has a unique unitKey, a unique id, its descriptor, the
+exact finalized input and a checkpoint with its output. Replay uses any saved call
+durations (checkpoint.output.calls[].seconds) to schedule completions.
+Canonical result/pages are supplied separately. Unknown requests, descriptors, call
+plans and tokenizer observations fail.
 A different completion schedule may materialize a new derived prefix-scope plan;
 that contains no model request/reply and is compared in full between variants.
 Only --collect-tokenize permits network access, and only to /tokenize via explicitly
