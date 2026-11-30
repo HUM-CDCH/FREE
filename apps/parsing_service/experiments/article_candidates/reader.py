@@ -20,7 +20,7 @@ from kei_exp.kie.extract.stages import DOCUMENT, GUARDRAIL, REPLY_TOKENS, Issue,
 from kei_exp.kie.passages import Evidence, Passage
 from kei_exp.pagefile import TableCell
 
-VERSION = "article-candidates-v2"
+VERSION = "article-candidates-v3"
 READ = (
     "Read each scalar as an array of alternatives. Each alternative gives the typed value, an exact contiguous "
     "quote supporting that value for this field, and as origin the bracketed tag, such as [p1_s4], that heads the "
@@ -30,10 +30,21 @@ READ = (
 )
 RESOLVE = (
     "Choose the document's own readings using their value, quote, source origin and original item path. Return "
-    "the requested record shape, with one offered candidate ID for each supported scalar or null when undecided "
-    "or unsupported. Keep the document's own list items in source order. Keep the fields of each original item "
-    "together. Exclude other works' values and repeated readings of the same item."
+    "the requested record shape, with one offered candidate ID (such as C1, never the value itself) for each "
+    "supported scalar or null when undecided or unsupported. Keep the document's own list items in source order. "
+    "Keep the fields of each original item together. Exclude other works' values and repeated readings of the same item."
 )
+
+
+def _choices(shape, offered, field=()):
+    """AMENDMENT-04: a resolved scalar may name only an ID offered for its field, or null."""
+    if "properties" in shape:
+        return {**shape, "properties": {key: _choices(spec, offered, (*field, key))
+                                        for key, spec in shape["properties"].items()}}
+    if "items" in shape:
+        return {**shape, "items": _choices(shape["items"], offered, field)}
+    ids = [c["id"] for c in offered if tuple(p for p in c["path"] if not isinstance(p, int)) == field]
+    return {**shape, "enum": [*ids, None]}
 
 
 def _reply_schema(shape, *, reading):
@@ -208,7 +219,7 @@ def _resolve(schema, candidates, chat, counter, calls, issues):
         names = {node.name for node in fields}
         offered = [candidate.dumped() for candidate in candidates.values() if candidate.path[0] in names]
         return (_system(RESOLVE, schema, fields), json.dumps(offered, ensure_ascii=False),
-                _reply_schema(json_schema(fields), reading=False))
+                _choices(_reply_schema(json_schema(fields), reading=False), offered))
 
     # Split an oversized decision only at independent top-level fields. A single place too large to compare is
     # recorded as a refused call, never partially compared or silently truncated.

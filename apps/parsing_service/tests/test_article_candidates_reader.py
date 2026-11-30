@@ -87,6 +87,9 @@ def test_live_pilot_reply_shapes_bracketed_tag_and_bare_member_alternative():
     def resolve(system, user, shape):
         assert [(c["value"], c["origin"]) for c in json.loads(user)] == [
             ("SUR-1", "p1_s0"), ("trade", "p1_s1"), ("craft", "p1_s1")]
+        # AMENDMENT-04: the v2 pilot's resolver wrote values; each scalar may now name only its field's offered IDs.
+        assert shape["properties"]["ref"]["enum"] == ["C1", None]
+        assert shape["properties"]["themes"]["items"]["enum"] == ["C2", "C3", None]
         return {"ref": "C1", "themes": ["C2", "C3"]}
 
     result = run(passages(["Document reference: SUR-1", "Theme: trade; craft"]), plan, read, resolve)

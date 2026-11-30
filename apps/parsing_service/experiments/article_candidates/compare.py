@@ -34,6 +34,7 @@ FROZEN = {
     "AMENDMENT-01.md": "18eb180cd46918d34e289508d1e79260b382518b2a0ee43dc6e44d788e09c4ff",
     "AMENDMENT-02.md": "8cfc2c7eece1e700b25f16d6194c0b62db80e9b058de06aa804b89e4d6e1a582",
     "AMENDMENT-03.md": "0275db92f778cfbb9ea6fb22de2010803efe63b7a3d1cb393559fb40c2eb28aa",
+    "AMENDMENT-04.md": "8e6220f11c7cb1d7d77625a8c31c97fdf36f4342688ccd664a3d84d33eccfeea",
 }
 # AMENDMENT-03 section 2: the one selected paper whose tables need OCR uses production's hybrid route.
 HYBRID = {"pone-0218326"}
