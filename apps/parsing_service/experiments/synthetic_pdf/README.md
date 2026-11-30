@@ -11,7 +11,10 @@ pilot uses exact typed values and explicit record identities, without fuzzy
 matching or numerical/string coercion.
 
 All commands below run from `apps/parsing_service`. Generated inputs and result
-receipts belong in the ignored `artifacts/` directory, never in tracked files.
+receipts belong in the ignored `artifacts/` directory. The
+[durable replay corpus](../../tests/fixtures/durable-replay/README.md) is the
+exception. It tracks five validated generated PDFs with their truth files and
+validation receipts so replay can verify the exact source bytes offline.
 
 ```sh
 uv sync --frozen --group benchmark

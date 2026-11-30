@@ -1,0 +1,5 @@
+{
+  "instructionModel": "nvidia/Qwen3.8-27B-NVFP4",
+  "nuExtractModel": "numind/NuExtract3-FP8",
+  "timeoutSeconds": 1800.0
+}

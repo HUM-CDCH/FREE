@@ -26,7 +26,7 @@
     "test:service": "pnpm --filter studio test:service && pnpm --filter parsing-service test:service",
     "test:live-model": "pnpm --filter studio test:live-model && pnpm --filter parsing-service test:live-model",
     "test:system": "node --test --test-concurrency=1 tests/contract.test.mjs",
-    "test:all": "pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm test:safety && pnpm test:postgres && pnpm test:e2e && pnpm test:service",
+    "test:all": "pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm test:safety && pnpm test:postgres && pnpm test:durable-replay && pnpm test:e2e && pnpm test:service",
     "test:all:node": "pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit:node && pnpm test:safety && pnpm test:postgres:node && pnpm test:e2e",
     "test:ci": "node scripts/test-ci.mjs",
     "lint": "pnpm --filter studio lint",

@@ -20,6 +20,19 @@ def test_replay_propagates_first_run_routing_failure(monkeypatch):
         replay.replay(replay.FIXTURES / "native-report")
 
 
+def test_replay_consumes_the_first_resolver_return(monkeypatch):
+    effective = worker.effective
+
+    def drop_first_result(lease):
+        first = lease.call("resolve_selection", None) is None
+        result = effective(lease)
+        return None if first else result
+
+    monkeypatch.setattr(worker, "effective", drop_first_result)
+    with pytest.raises(TypeError, match="cannot unpack non-iterable NoneType"):
+        replay.replay(replay.FIXTURES / "native-report")
+
+
 def test_replay_rejects_plan_without_dispatch_roles(monkeypatch):
     plan = unwrap(worker.plan_next)
 

@@ -55,8 +55,15 @@ class Tape:
             if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.port == 0
                     or parts.username is not None or parts.password is not None or parts.query or parts.fragment):
                 raise ValueError("invalid upstream route")
-            self.bases[role] = endpoint.rstrip("/").removesuffix("/v1/chat/completions")
-            self.upstream_hosts.add(parts.hostname.encode().lower())
+            # Prepare the actual relay URL and apply urllib3's pre-DNS host check.
+            # requests alone accepts an ASCII host containing an empty label.
+            prepared = requests.Request("POST", endpoint).prepare().url
+            try:
+                host = urlsplit(prepared).hostname.encode("idna")
+            except UnicodeError:
+                raise ValueError("invalid upstream route hostname") from None
+            self.bases[role] = prepared.rstrip("/").removesuffix("/v1/chat/completions")
+            self.upstream_hosts.update((parts.hostname.encode().lower(), host.lower()))
         self.cursor = self.ticks = self.ids = 0
         self.errors = []
         self.measurements = []

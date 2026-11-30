@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -59,39 +58,82 @@ def restore(connection, admission):
     return head
 
 
-def pin_selection(worker, directory, extraction, attempt, mode):
+def capture_deployment():
+    """Public inputs of the evaluation vLLM deployment, before the admission selects its models."""
     from kei_exp.kie.extract import models
-    from kei_exp.workflows.coordination import Lease
+
+    instruction = models.EXTRACT_MODELS["instruct"]
+    fields = models.EXTRACT_MODELS.get("nuextract")
+    if instruction.adapter != "instruct":
+        raise ValueError("model transport recording requires a vLLM deployment")
+    return {"instructionModel": instruction.repo, "nuExtractModel": fields.repo if fields else None,
+            "timeoutSeconds": instruction.timeout}
+
+
+@contextmanager
+def first_plan(worker, directory, admission, mode, deployment):
+    from kei_exp.kie.extract import models
     from .tape import alias_url
 
-    path = directory / "effective.json"
-    if mode == "record":
-        registry = {key: replace(model, url=alias_url(MODEL_ALIASES[key]))
-                    for key, model in models.EXTRACT_MODELS.items() if key in MODEL_ALIASES}
-    else:
-        # Recreate the capture deployment. The saved effective selection is the comparison output.
-        registry = models.registry({
-            "KEI_EXTRACT_URL": alias_url("instruction"), "KEI_EXTRACT_MODEL": "nvidia/Qwen3.8-27B-NVFP4",
-            "KEI_NUEXTRACT_URL": alias_url("fields"), "KEI_NUEXTRACT_MODEL": "numind/NuExtract3-FP8",
-        })
-    with Lease(worker.coordinator(), extraction, attempt) as lease:
+    environment = {"KEI_EXTRACT_PROVIDER": "vllm", "KEI_EXTRACT_URL": alias_url("instruction"),
+                   "KEI_EXTRACT_MODEL": deployment["instructionModel"],
+                   "KEI_EXTRACT_TIMEOUT": str(deployment["timeoutSeconds"])}
+    if deployment["nuExtractModel"] is not None:
+        environment.update(KEI_NUEXTRACT_MODEL=deployment["nuExtractModel"], KEI_NUEXTRACT_URL=alias_url("fields"))
+    registry = models.registry(environment)
+    head, = admission["extraction_runtime.head"]
+    selection, = admission["extraction_runtime.selection"]
+    effective = worker.effective
+    first = True
+
+    def observed(lease):
+        nonlocal first
+        if not first:
+            return effective(lease)
+        if (lease.state["source"] != head["sourcePin"] or lease.state["selection"]["id"] != selection["id"]
+                or lease.state["selection"]["resolved"] != selection["resolved"]):
+            raise ValueError("worker source or selection differs from the captured admission")
         if lease.call("resolve_selection", None) is not None:
             raise ValueError("selection was already resolved before capture/replay")
-        with (patch.dict(models.EXTRACT_MODELS, registry, clear=True),
-              patch.dict(models.DEFAULTS, models.defaults(registry), clear=True)):
-            worker.effective(lease)
+        # plan_next must consume the actual first request and router even when the correct SQL row was written.
+        result = effective(lease)
         resolved = lease.call("resolve_selection", None)
+        path = directory / "effective.json"
         if mode == "record":
+            save_json(directory / "deployment.json", deployment)
             save_json(path, resolved)
         elif resolved != load_json(path):
             raise ValueError("first-run selection differs from the captured effective configuration")
+        first = False
+        return result
+
+    with (patch.dict(models.EXTRACT_MODELS, registry, clear=True),
+          patch.dict(models.DEFAULTS, models.defaults(registry), clear=True),
+          patch.object(worker, "effective", observed)):
+        yield
+    if first:
+        raise ValueError("worker did not resolve its first-run selection")
+
+
+def check_recording_source(source_pin, admission):
+    from kei_exp import runs
+    from kei_exp.canonical import sha256_file
+    from kei_exp.kie.passages import load
+
+    directory = runs.directory_of(source_pin["runId"])
+    if directory is None:
+        raise ValueError("pinned source is unavailable")
+    if load(directory).generation != source_pin["generation"]:
+        raise ValueError("pinned source generation is unavailable")
+    document, = admission["public.sourceDocument"]
+    if sha256_file(directory / "input.pdf") != document["contentSha256"]:
+        raise ValueError("run PDF differs from the admitted source")
 
 
 def drive(connection_url, case_directory, extraction_id, attempt_id, mode, routes=None):
     """Run the worker steps serially on a Studio-admitted extraction. Live routes are used only by Tape."""
     from kei_exp.kie.extract import tokens
-    from kei_exp.kie.extract.models import ROLES
-    from kei_exp.kie.extract.retained import processing_complete
+    from .dispatch import dispatch
     from kei_exp.workflows import config, durable_extract as worker
     from .tape import Tape, alias_url
 
@@ -103,11 +145,10 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
     head, = admission["extraction_runtime.head"]
     if ids != (head["id"], head["attemptId"]):
         raise ValueError("requested extraction or attempt differs from the captured admission")
-    plan, invoke, publish, acknowledge = map(inspect.unwrap, (
-        worker.plan_next, worker.invoke_capture, worker.publish_result, worker.acknowledge))
+    plan = inspect.unwrap(worker.plan_next)
     trace_path = directory / "steps.json"
     expected = load_json(trace_path) if mode == "replay" else None
-    events, invoked = [], set()
+    events = []
 
     def event(op, **data):
         row = {"op": op, **data}
@@ -115,8 +156,11 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
             raise ValueError(f"{directory.name}: durable step {len(events) + 1} changed ({op})")
         events.append(row)
 
+    transport = Tape(directory, mode=mode, routes=routes or {})
+    expected_roles = None
     if mode == "record":
-        for path in (trace_path, directory / "effective.json"):
+        for path in (trace_path, directory / "effective.json", directory / "deployment.json",
+                     transport.index, transport.blobs):
             if path.exists(follow_symlinks=False):
                 raise FileExistsError(path)
         selection, = admission["extraction_runtime.selection"]
@@ -124,44 +168,30 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
         for key in worker.routes(options).values():
             if MODEL_ALIASES.get(key) not in (routes or {}):
                 raise ValueError(f"no evaluation route for selected model {key!r}")
+        deployment = capture_deployment()
+        check_recording_source(head["sourcePin"], admission)
         priority_roles = sorted(role for role, url in (routes or {}).items() if url in config.PRIORITY_URLS)
     else:
+        deployment = load_json(directory / "deployment.json")
         priority_roles = expected[0]["priorityRoles"]
+        history = directory / "reference/history.json"
+        if history.is_file():
+            captured = load_json(history)
+        else:
+            with gzip.open(history.with_suffix(".json.gz"), "rb") as stream:
+                captured = json.load(stream)
+        expected_roles = {row["id"]: row["descriptor"]["role"] for row in captured["captures"]}
     if not set(priority_roles).issubset({"instruction", "fields"}):
         raise ValueError("unknown priority scheduling route")
     event("schedule", chunks=1, priorityRoles=priority_roles)
     priority_urls = frozenset(alias_url(role) for role in priority_roles)
     try:
-        with (Tape(directory, mode=mode, routes=routes or {}) as tape,
+        with (transport as tape,
               patch.object(config, "CATALOG_CHUNKS", 1), patch.object(config, "PRIORITY_URLS", priority_urls),
               patch.object(worker, "show", lambda *_: None)):
             worker.configure(connection_url)
-            pin_selection(worker, directory, *ids, mode)
-            while True:
-                work = plan(*ids)
-                pending = work.get("pending", [])
-                event("plan", pending=pending)
-                if "result" in work:
-                    if not processing_complete(work["result"]):
-                        raise ValueError(f"{directory.name}: incomplete extraction")
-                    publish(*ids, work["result"], work["scopes"])
-                    event("publish")
-                    status = acknowledge(*ids, True, None)
-                    event("acknowledge", status=status)
-                    if status != "COMPLETED":
-                        raise ValueError(f"{directory.name}: terminal status {status}")
-                    break
-                if not pending or pending[0] in invoked:
-                    raise ValueError(f"{directory.name}: worker made no progress")
-                # Production looks up a scheduling role for every pending capture before waiting.
-                if any(work["roles"][capture] not in ROLES for capture in pending):
-                    raise ValueError(f"{directory.name}: unknown role in pending captures")
-                capture = pending[0]
-                priority = work["priorities"].get(capture, 0)
-                event("invoke", capture=capture, priority=priority)
-                if not invoke(*ids, capture, priority).get("ok"):
-                    raise ValueError(f"{directory.name}: worker failed to checkpoint capture {capture}")
-                invoked.add(capture)
+            with first_plan(worker, directory, admission, mode, deployment):
+                dispatch(worker, ids, plan, event, expected_roles)
         if expected is None:
             save_json(trace_path, events)
         elif len(events) != len(expected):
