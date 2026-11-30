@@ -117,9 +117,9 @@ and disappear when verification replaces them or the run settles. Reloading
 reconstructs them from the saved values and source; previews never enter an
 export.
 
-A unified Catalog's `records` include a single, schema-valid scalar proposal
+A unified Catalog's `records` include one uncontested, schema-valid scalar value across proposals
 when no accepted value occupies that field. Durable publication retains that
-same scalar as ungrounded. The `proposed` diagnostics keep its proposed quote
+same scalar as ungrounded. The `proposed` diagnostics keep each proposal’s quote
 and reason, and `evidence` contains only accepted links. Competing proposals
 never choose a winner, and this projection never reconstructs list identities.
 

@@ -1,5 +1,6 @@
 """Catalog values typed to their fields."""
 import math
+import re
 from typing import Any
 
 from kei_exp.kie.extract.schema import Node
@@ -18,7 +19,7 @@ def typed_value(value: Any, node: Node) -> Any:
         if type(value) is float and value.is_integer():
             return int(value)
         if isinstance(value, str):
-            text = value.strip()
+            text = value.strip(" \t\r\n")
             if text.isascii() and text.isdigit():
                 try:
                     return int(text)
@@ -30,10 +31,10 @@ def typed_value(value: Any, node: Node) -> Any:
             return value
         if not isinstance(value, str):
             return None
-        try:
-            parsed = float(value.replace(",", "."))
-        except ValueError:
+        text = value.strip(" \t\r\n").replace(",", ".")
+        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text, re.ASCII):
             return None
+        parsed = float(text)
         return parsed if math.isfinite(parsed) else None
     try:
         text = str(value).strip() if isinstance(value, (str, int, float)) else ""

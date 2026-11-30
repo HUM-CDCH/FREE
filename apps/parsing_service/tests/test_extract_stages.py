@@ -100,7 +100,8 @@ def test_object_requests_fail_on_non_object_json_and_leave_the_article_unanswere
     from kei_exp.kie.extract.calls import complete
 
     chat = FakeChat(lambda *_: reply)
-    answer, (call,) = complete(chat, stage="record", record=0, system="", user="", schema={"type": "object"})
+    answer, (call,) = complete(chat, stage="record", record=0, system="", user="", schema={"type": "object"},
+                               require_object=True)
     assert answer is None and not call.ok
     assert call.error == f"the reply is not a JSON object ({type(reply).__name__})"
     for fields, (last,), issues in (
@@ -112,6 +113,14 @@ def test_object_requests_fail_on_non_object_json_and_leave_the_article_unanswere
     request = ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
     with pytest.raises(RootUnanswered, match="article_root_unanswered"):
         extract_over(evidence(), request, chat)
+
+
+def test_non_object_json_reaches_the_catalog_reply_interpreter():
+    from kei_exp.kie.extract.calls import complete
+
+    answer, (call,) = complete(FakeChat(lambda *_: []), stage="discovery", record=None,
+                               system="", user="", schema={"type": "object"})
+    assert answer == [] and call.ok
 
 
 def test_old_successful_non_object_checkpoints_fail_at_both_value_stages(monkeypatch):

@@ -163,6 +163,7 @@ def captured_extraction(monkeypatch, source, request, model, content=probabiliti
             return super().call(name, *args)
 
     lease = Lease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    lease.state["selection"]["resolved"] = {"options": {"strategy": request.options.strategy}}
     lease.token_rows = {}
     lease.state["effective"].update(models={role: provider for role in ("fields", "reasoning")},
                                     protocols={"reviewToken": capability(provider)})

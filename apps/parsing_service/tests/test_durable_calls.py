@@ -170,6 +170,7 @@ def test_a_call_asks_with_its_priority_only_a_server_that_schedules_by_it_and_sa
     committed, posted = [], []
 
     class Lease:
+        state = {"selection": {"resolved": {"options": {"strategy": "article"}}}}
         def __init__(self, *_): pass
         def __enter__(self): return self
         def __exit__(self, *_): pass
@@ -200,6 +201,7 @@ def test_recoverable_reply_allows_the_planner_to_continue(monkeypatch, checkpoin
     output = {"parsed": None, "calls": [asdict(call)]}
     events = []
     class Lease:
+        state = {"selection": {"resolved": {"options": {"strategy": "article" if stage == "record" else "catalog"}}}}
         def __init__(self, *_): pass
         def __enter__(self): return self
         def __exit__(self, *_): pass
@@ -244,6 +246,7 @@ def test_a_replayed_capture_sends_its_schema_in_field_order_not_jsonb_order(monk
     assert list(jsonb(composed)["response_format"]["json_schema"]["schema"]["properties"])[0] == "year"
     sent = []
     class Lease:
+        state = {"selection": {"resolved": {"options": {"strategy": "article"}}}}
         def __init__(self, *_): pass
         def __enter__(self): return self
         def __exit__(self, *_): pass
@@ -438,3 +441,42 @@ def test_a_capture_planned_again_after_its_call_ended_stops_the_attempt(monkeypa
         {"kei-call:a:d0": True}), handles[0])[-1]  # it ended without saving an output
     assert run_loop(monkeypatch, calls) == {"status": "ACK"}
     assert calls.events[-1] == ("ack", 0, False, {"code": "capture_replanned"})
+
+
+@pytest.mark.parametrize("strategy,stage,requires_object", [
+    ("article", "document", True), ("article", "record", True),
+    ("article", "grounding", False), ("article", "arbitration", False),
+    ("catalog", "discovery", False), ("catalog", "entry", False), ("catalog", "document", False),
+    ("catalog", "verification", False), ("catalog", "arbitration", False),
+])
+def test_captured_non_object_reply_policy(monkeypatch, strategy, stage, requires_object):
+    from contextlib import nullcontext
+    from tests.helpers.chat import FakeChat
+
+    body = {"stage": stage, "record": 0, "system": "", "user": "", "schema": {"type": "object"},
+            "max_tokens": 256, "httpRequest": {}}
+    saved = {"digest": "fixed", "request": {"composer": 1, "provider": {}, "body": deepcopy(body),
+                                            "budget": {"context": 4096, "counted": 10}}}
+    outputs = []
+
+    def coordinate(routine, *args):
+        if routine == "read_call":
+            return {"checkpoint": None, "intent": "RUN", "input": saved}
+        if routine == "begin_call":
+            return True
+        assert routine == "commit_output"
+        outputs.append(args[2])
+        return {}
+
+    lease = SimpleNamespace(state={"selection": {"resolved": {"options": {"strategy": strategy}}}}, call=coordinate)
+    chat = FakeChat(lambda *_: [])
+    chat.token_scores = None
+    monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
+    monkeypatch.setattr(worker, "coordinator", lambda: None)
+    monkeypatch.setattr(worker, "chat_for", lambda _: chat)
+    monkeypatch.setattr(worker, "CapturedChat", lambda *_, **__: chat)
+    result = inspect.unwrap(worker.invoke_capture)("extraction", "attempt", "capture")
+    output, = outputs
+    assert saved["request"]["body"] == body
+    assert result["ok"] == output["calls"][-1]["ok"] == (not requires_object)
+    assert output["parsed"] == (None if requires_object else [])

@@ -205,7 +205,7 @@ def test_the_fallback_round_waits_for_every_precise_reply_and_the_replay_is_the_
 
 @pytest.mark.parametrize("reply, issue_code", [
     (Reply("not json", 10, 5, "stop", 0.0), "call_failed"),
-    (["not", "an", "object"], "call_failed"),
+    (["not", "an", "object"], "missing_claim"),
     ({}, "missing_claim"),
 ], ids=["unreadable", "non-object", "empty-object"])
 def test_a_failed_or_malformed_batch_is_read_beside_its_pending_peers_as_in_a_direct_run(reply, issue_code):

@@ -35,6 +35,9 @@ def test_coordination_replaces_nuls_and_surrogates_in_keys_and_nested_text():
 @pytest.mark.parametrize("kind,value,expected", [
     ("integer", "²", None), ("integer", "³", None), ("integer", "①", None), ("integer", "-5", None),
     pytest.param("integer", "9" * 5000, None, id="integer-digit-limit"),
+    ("integer", "\u00a042", None), ("integer", "١٢", None), ("number", "١٢", None),
+    ("number", "3.١", None), ("number", "1_000", None), ("number", "\u00a02.5", None), ("number", "²", None),
+    ("number", "12,5", 12.5), ("number", " -3.5\n", -3.5), ("number", "1e-3", 0.001),
     ("number", "NaN", None), ("number", "Infinity", None), ("number", "-Infinity", None),
     ("number", "inf", None), ("number", "1e999", None),
     ("integer", " 42 ", 42), ("integer", -5, -5), ("integer", 42.0, 42), ("integer", 0.5, None),

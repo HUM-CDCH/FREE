@@ -2,8 +2,8 @@
 
 This module owns Article's value prompts: the guardrail and schema instruction (`_instruction`), and the document and
 record requests (`extract_document`, and `record_request`, which asks for Article's document-scope root under
-`DOCUMENT`). Each is one structured-output call under that guardrail with served-token admission; its answer is
-conformed to the schema here. The merge orders a record's fields as the schema does and adds the document-level and
+`DOCUMENT`). Each requires an object reply. `validated_reading` uses `schema.typed_reading` to validate scalars, drop
+invalid array members and report `invalid_value` issues. The merge orders a record's fields as the schema does and adds the document-level and
 filename fields. The call itself — routing to a role's model, admission, invocation, reading the reply and its `Call`
 accounting — is `calls.complete`. Article's value contexts live in `article.py`. Grounding the extracted values lives
 in `grounding.py`, which uses the value helpers defined here.
@@ -74,7 +74,8 @@ def validated_reading(answer: dict, nodes: Sequence[Node], record: int | None = 
 def _value_reply(answer, attempts, nodes, *, read_fields=None):
     last = attempts[-1]
     if last.ok and not isinstance(answer, dict):
-        # Checkpoints written before the object check can still report a successful scalar reply.
+        # Legacy checkpoints can mark non-object JSON successful. Retry replays the immutable
+        # checkpoint. Change inputs (generation + 1) to execute the call again.
         last = replace(last, ok=False, error=f"the {last.stage} reply is not a JSON object")
         attempts[-1] = last
     if not last.ok:
@@ -94,7 +95,7 @@ def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter:
     source = structured_source(evidence.passages) if structured else text_of(evidence.passages)
     user = f"### Source document\n{source}\n\nReturn the JSON object now."
     answer, attempts = complete(chat, stage="document", record=None, system=_instruction(schema, nodes), user=user,
-                                schema=json_schema(nodes), counter=counter, max_tokens=2048)
+                                schema=json_schema(nodes), counter=counter, max_tokens=2048, require_object=True)
     return _value_reply(answer, attempts, nodes)
 
 
@@ -118,7 +119,7 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
     max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)
     answer, attempts = complete(chat, stage="record", record=record, system=system, user=user,
                                 schema=reply_schema, counter=counter, max_tokens=max_tokens,
-                                minimum_reply_tokens=minimum_reply_tokens, page=page)
+                                minimum_reply_tokens=minimum_reply_tokens, page=page, require_object=True)
     return _value_reply(answer, attempts, nodes, read_fields=read_fields)
 
 

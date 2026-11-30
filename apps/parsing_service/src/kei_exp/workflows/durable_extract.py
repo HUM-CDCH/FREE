@@ -218,7 +218,9 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             else:
                 counter = PinnedCounter(request["budget"],
                     upper_bound=request.get("tokenizer", {}).get("input_counting") == "upper_bound")
-                parsed, attempts = calls.complete(client, **body, counter=counter)
+                require_object = (body["stage"] in ("document", "record")
+                                  and lease.state["selection"]["resolved"]["options"].get("strategy") == "article")
+                parsed, attempts = calls.complete(client, **body, counter=counter, require_object=require_object)
                 drop_stale_counts(extraction, attempt, attempts, upper_bound=counter.upper_bound)
                 if shown:
                     shown.done()

@@ -54,6 +54,30 @@ class Records:
     value_contexts: list[list[Context]]
     origins: list[list[dict]]
     disagreements: list[dict] = field(default_factory=list)
+    item_segments: dict[tuple, set[str]] = field(default_factory=dict)
+
+
+def _item_segments(root, groups, item_sources):
+    """Primary passages of the readings that contributed each assembled list occurrence."""
+    segments = {}
+    primary = [{p.id for p in group.primary} for group in groups]
+
+    def visit(value, path, inherited):
+        if isinstance(value, dict):
+            for name, child in value.items():
+                visit(child, (*path, name), inherited)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                place = (*path, index)
+                # Nested lists stay inside their assembled item. A single reading owns all its items.
+                origin = inherited
+                if origin is None:
+                    origin = {segment for source in item_sources[place] for segment in primary[source["unit"]]}
+                segments[("records", 0, *place)] = origin
+                visit(item, place, origin)
+
+    visit(root, (), primary[0] if len(groups) == 1 else None)
+    return segments
 
 
 def _read_in(found, groups):
@@ -112,15 +136,16 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     if fallback is not None:
         issues.append(fallback)
     def retained_context(*args):
-        index, total, answered, failed, group, fields, root, disagreements, ok, context_calls = args
+        index, total, answered, failed, group, fields, root, disagreements, ok, context_calls, item_segments = args
         if ok:
             from kei_exp.kie.extract.retained import saved_record
             saved_record(chat, root, "document", primary=[{"segment": p.id, "start": 0, "end": len(p.text)}
-                                                         for p in group.primary], disagreements=disagreements)
+                                                         for p in group.primary], disagreements=disagreements,
+                         item_segments=item_segments)
     extracted = document_root(evidence.passages, schema, chat, counters=counter,
                               method=method, contexts=contexts,
                               start_page=options.start_page,
-                              on_context=retained_context)
+                              on_context=retained_context if getattr(chat, "runtime", None) is not None else None)
     if extracted.calls and not any(call.ok for call in extracted.calls):
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
@@ -129,7 +154,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     issues += extracted.issues
     if len(extracted.value_contexts[0]) > 1:
         from kei_exp.kie.extract.retained import saved_record
-        saved_record(chat, extracted.slices[0][1], "document", disagreements=extracted.disagreements)
+        saved_record(chat, extracted.slices[0][1], "document", disagreements=extracted.disagreements,
+                     item_segments=extracted.item_segments)
     grounded: list = []  # every grounding batch's links this planning round has read, in batch order
     def retain_links():
         # The round's links are retained once it has read every saved reply, so the source shows them while the run
@@ -141,7 +167,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             from kei_exp.kie.extract.value_mark import place_links
             links = [link_json(link) for link in grounded]
             place_links(links, evidence.passages, None if run_dir is None else run_dir / "input.pdf")  # as `dispatch`
-            saved_record(chat, extracted.slices[0][1], "document", links=links, disagreements=extracted.disagreements)
+            saved_record(chat, extracted.slices[0][1], "document", links=links, disagreements=extracted.disagreements,
+                         item_segments=extracted.item_segments)
     try:
         support = ground_records(extracted.slices, schema, chat,
             counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=contexts,
@@ -160,6 +187,9 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     token_rows = reading_rows(extracted.slices[0][1], 0) + reading_rows(document, 0)
     if token_rows:
         result["reviewTokenSignals"] = token_rows
+    if extracted.item_segments and getattr(chat, "runtime", None) is not None:
+        # The durable planning step returns portable JSON to the final publisher.
+        result["articleItemSegments"] = [[list(path), sorted(segments)] for path, segments in extracted.item_segments.items()]
     if extracted.disagreements:
         result["disagreements"] = extracted.disagreements
     result["article_version"] = ARTICLE_VERSION
@@ -256,13 +286,16 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
         candidates[index], answered[index] = fields, (attempts, problems)
         if on_context is not None:
             done = [number for number, each in enumerate(answered) if each is not None]  # source order
+            done_groups = [groups[number] for number in done]
+            done_sources = {}
             so_far, conflicts, _, _ = (assemble_document([candidates[number] for number in done],
-                                                         sharing([groups[number] for number in done]))
+                                                         sharing(done_groups), item_sources=done_sources)
                                        if len(done) != 1 else (candidates[done[0]], [], [], []))
+            so_far = conform(so_far, schema.record_nodes)
             failed = sum(not _answered(answered[number][0]) for number in done)  # cumulative
-            on_context(index, len(groups), len(done), failed, group, fields, conform(so_far, schema.record_nodes),
+            on_context(index, len(groups), len(done), failed, group, fields, so_far,
                        _read_in(value_disagreements(candidates, conflicts, schema.record_nodes), groups),
-                       _answered(attempts), attempts)
+                       _answered(attempts), attempts, _item_segments(so_far, done_groups, done_sources))
     for each in answered:  # calls and issues in source order: the artifact is the same whatever the order of work
         if each is not None:
             calls += each[0]
@@ -293,7 +326,8 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                for join in joined]
     return Records([item], [(list(passages), root)], calls, issues,
                    [{"record": 0, **conflict} for conflict in contested], [groups], origins,
-                   _read_in(value_disagreements(candidates, contested, schema.record_nodes), groups))
+                   _read_in(value_disagreements(candidates, contested, schema.record_nodes), groups),
+                   _item_segments(root, groups, item_sources))
 
 
 

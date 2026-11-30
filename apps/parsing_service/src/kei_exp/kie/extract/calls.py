@@ -10,8 +10,8 @@ This module owns only what every call shares:
   an exact count, or be positive and within the reservation for a counter that supplies an upper bound;
 - invocation through the chat adapter (`llm.OpenAIChat`, `llm.NuExtractChat`), whose protocol, output-format
   fallback and HTTP request are its own;
-- reading the reply: truncation, unreadable JSON, or a non-object reply to an object schema fails the call and
-  yields a null answer. Callers interpret the fields of an object, including an empty or partial one;
+- reading the reply: truncation and unreadable JSON fail the call. Article value stages also set `require_object`
+  to reject non-object JSON for an object schema. Other stages interpret the parsed reply;
 - accounting: every attempt, in order, as a `Call`, the artifact's record of a model call. A failed call's `error`
   may quote the start of the server's refusal or of the unreadable reply; it never carries the request.
 
@@ -95,10 +95,10 @@ def looped(call: Call) -> bool:
 def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str, user: str, schema: dict,
              max_tokens: int | None = None, counter: TokenCounter | None = None,
              minimum_reply_tokens: int | None = None, unit: str | None = None,
-             page: int | None = None) -> tuple[Any, list[Call]]:
-    """One call, read as JSON. A truncated or unreadable reply, or a non-object for an object schema, fails the call
-    and yields a null answer. Attempts are returned in order. The last owns the reply, and a refused earlier
-    attempt is recorded as a failed call too.
+             page: int | None = None, require_object: bool = False) -> tuple[Any, list[Call]]:
+    """One call, read as JSON. A truncated or unreadable reply yields a failed call and a null answer.
+    With `require_object`, an object schema also requires a JSON object. Attempts are returned in order.
+    The last owns the reply, and a refused earlier attempt is recorded as a failed call too.
     A router sends the call to the model serving the stage's role. `unit` names the record the call reads apart from
     its number, for a durable run's capture identity, and `page` the page it reads, for the call's priority
     (`durable.CapturePlanner.complete`); nothing else reads them."""
@@ -118,7 +118,8 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
             if "prompts" in CAPTURE:
                 span.set_attributes({"input.value": json.dumps({"system": system, "user": user}, ensure_ascii=False),
                                      "input.mime_type": "application/json"})
-            parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span)
+            parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span,
+                                      require_object=require_object)
             _trace(span, parsed, calls)
             return parsed, calls
         except Exception as error:
@@ -173,7 +174,7 @@ def structure(backend, *, record: int, text: str, schema: dict, identity: dict,
 
 
 def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str, schema: dict, max_tokens: int | None,
-              counter: TokenCounter | None, span: Span) -> tuple[Any, list[Call]]:
+              counter: TokenCounter | None, span: Span, *, require_object: bool = False) -> tuple[Any, list[Call]]:
     counted = None
     if counter is not None:
         assert max_tokens is not None
@@ -204,7 +205,8 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
             parsed = parse_json(reply.text)
         except ModelOutputError as exc:
             error = str(exc)
-    if error is None and isinstance(schema, dict) and schema.get("type") == "object" and not isinstance(parsed, dict):
+    if (error is None and require_object and isinstance(schema, dict) and schema.get("type") == "object"
+            and not isinstance(parsed, dict)):
         error = f"the reply is not a JSON object ({type(parsed).__name__})"
     if error is None and counted is not None:
         upper_bound = getattr(counter, "upper_bound", False)

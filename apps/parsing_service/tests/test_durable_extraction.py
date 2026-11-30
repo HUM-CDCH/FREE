@@ -66,6 +66,9 @@ class MemoryLease:
         self.candidates, self.historical, self.intent = [], {}, "RUN"
 
     def call(self, name, *args):
+        if name == "read_latest_snapshot":
+            rows = {row["id"]: row for cut in self.publications.values() for row in cut["values"]}
+            return {"values": deepcopy(list(rows.values()))}
         if name == "historical_coverage":
             return deepcopy(self.historical)
         if name == "publish_plan":
@@ -781,13 +784,10 @@ def test_article_adoption_stages_only_new_array_occurrences(nested, history, ear
 
     published = list(lease.publications.values())[-1]
     updates = [value for value in published["values"] if value["id"] == old["id"]]
-    if expected == earlier:
-        assert updates == []
-        assert old["modelValue"] == fields(expected)[node["name"]]
-    else:
-        value, = updates
-        assert value["modelValue"] == fields(expected)[node["name"]]
-        assert value["lineage"] == ["snapshot-old:" + old["id"]]
+    value, = updates
+    assert value["modelValue"] == fields(expected)[node["name"]]
+    assert value["lineage"] == ["snapshot-old:" + old["id"]]
+    assert value["grounding"] == "ungrounded"
     assert all(signal["score"] is not None for signal in signals)
     assert lease.staged == [{**signals[src], "valueId": old["id"], "path": [*path, dst]} for src, dst in fresh]
 
@@ -1229,3 +1229,195 @@ def test_catalog_completed_document_halves_replace_their_failed_parent_window():
         title, = cut["values"]
         assert title["modelValue"] == "Echo" and title["grounding"] == "ungrounded"
         assert cut["coverage"]["completedDocumentFields"] == {title["id"]: True}
+
+
+def test_adopted_array_evidence_follows_occurrences_and_presentation_renames():
+    title = {"id": "author", "name": "name", "type": "string"}
+    authors = {"id": "people", "name": "authors", "type": "array", "children": [title]}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [authors]})
+    old_path = ["records", 0, "authors"]
+    saved = publish_values(lease, {"authors": [{"name": n} for n in ("Alice", "Alice", "Eve")]}, "document",
+                           links=[{"path": [*old_path, 0, "name"], "segment": "old", "cell": "t1"}])
+    old, = saved["values"]
+    old["evidence"][0]["occurrenceIds"] = ["occurrence"]
+    lease.historical = {"snapshot": {"id": "cut", **saved}}
+    history = deepcopy(lease.historical)
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.state["selection"]["schemaTree"]["schemaNodes"] = [
+        {**authors, "name": "people", "children": [{**title, "name": "by"}]}]
+    path = ["records", 0, "people"]
+    fields = {"people": [{"by": name} for name in ("Bob", "Alice", "Alice")]}
+    links = [{"path": [*path, i, "by"], "segment": seg} for i, seg in ((0, "bob"), (1, "covered"), (2, "alice"))]
+    links.append(deepcopy(links[0]))
+    original_links = deepcopy(links)
+    live = publish_values(lease, fields, "document", links=links, historical=lease.historical)
+    publish_final(lease, {"strategy": "article", "records": [fields], "evidence": links})
+
+    for snapshot, grounding in [(live, "provisional"), (final_snapshot(lease), "ungrounded")]:
+        value, = snapshot["values"]
+        assert value["modelValue"] == [{"by": n} for n in ("Alice", "Alice", "Eve", "Bob")]
+        assert value["grounding"] == grounding
+        assert value["lineage"] == ["cut:" + old["id"]]
+        assert value["evidence"] == [
+            {**old["evidence"][0], "producer": {"path": [*path, 0, "by"], "segment": "old", "cell": "t1"}},
+            {"anchorId": "a_bob", "occurrenceIds": [], "producer": {**links[0], "path": [*path, 3, "by"]}},
+            {"anchorId": "a_alice", "occurrenceIds": [], "producer": {**links[2], "path": [*path, 1, "by"]}},
+        ]
+    assert lease.historical == history and links == original_links
+
+
+@pytest.mark.parametrize("provisional", [True, False])
+def test_adopted_object_evidence_only_supports_kept_children(provisional):
+    children = [{"id": n, "name": n, "type": "string"} for n in ("title", "author", "date")]
+    node = {"id": "work", "name": "work", "type": "object", "children": children}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node]})
+    def link(field, segment):
+        return {"path": ["records", 0, "work", field], "segment": segment}
+    old_title = link("title", "old")
+    before = publish_values(lease, {"work": {"title": "Saved", "author": "Alice"}}, "document",
+                            links=[old_title], complete=not provisional)
+    lease.historical = {"snapshot": {"id": "cut", **before}}
+    fields = {"work": {"title": "Rejected", "author": "Alice", "date": "1827"}}
+    author, date = link("author", "confirmed"), link("date", "new")
+    publish_final(lease, {"strategy": "article", "records": [fields], "evidence": [link("title", "wrong"), author, date]})
+    final = final_snapshot(lease)
+    value, = final["values"]
+    assert value["modelValue"] == {"title": "Saved", "author": "Alice", "date": "1827"}
+    assert [entry["producer"] for entry in value["evidence"]] == [old_title, date] + ([author] if provisional else [])
+    assert final["coverage"]["historicalProposals"][value["id"]]["conflicts"] == [
+        {"path": ["title"], "historical": "Saved", "proposed": "Rejected"}]
+
+
+@pytest.mark.parametrize("earlier,later,old_link,expected_segment", [
+    ("Saved", "Saved", False, "new"), ("Saved", "Saved", True, "old"),
+    ("Saved", None, True, "old"), ("Saved", "Conflict", False, None), (None, None, False, None),
+])
+def test_final_article_settles_unread_and_confirmed_provisional_scalars(earlier, later, old_link, expected_segment):
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [TITLE]})
+    path = ["records", 0, "title"]
+    old = publish_values(lease, {"title": earlier}, "document",
+                         links=[{"path": path, "segment": "old"}] if old_link else [])
+    lease.historical = {"snapshot": {"id": "cut", **old}}
+    links = [{"path": path, "segment": "new"}] if later else []
+    publish_final(lease, {"strategy": "article", "records": [{"title": later} if later else {}], "evidence": links})
+    value, = final_snapshot(lease)["values"]
+    assert value["modelValue"] == earlier
+    assert value["lineage"] == ["cut:" + old["values"][0]["id"]]
+    assert value["processing"] == ("saved" if earlier else "absent")
+    assert value["grounding"] == ("grounded" if expected_segment else "ungrounded")
+    assert [entry["producer"]["segment"] for entry in value["evidence"]] == ([expected_segment] if expected_segment else [])
+
+
+def test_unchanged_array_with_changed_meaning_keeps_its_existing_row():
+    node = {"id": "items", "name": "items", "type": "array", "itemType": "string"}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node]})
+    fields = {"items": ["bronze"]}
+    old = publish_values(lease, fields, "document", complete=True)
+    lease.historical = {"snapshot": {"id": "cut", **old}}
+    lease.state["selection"]["schemaTree"]["schemaNodes"] = [{**node, "description": "Updated"}]
+    publish_final(lease, {"strategy": "article", "records": [fields]})
+    assert final_snapshot(lease)["values"] == []
+
+
+@pytest.mark.parametrize("context,grounded,expected", [
+    ("A", "B", ["bronze", "bronze"]), ("B", "A", ["bronze"]),
+    ("B", None, ["bronze", "bronze"]), ("A", None, ["bronze"]), (None, None, ["bronze"]),
+])
+def test_reread_compares_grounded_segment_then_primary_context_with_completed_scopes(context, grounded, expected):
+    node = {"id": "items", "name": "items", "type": "array", "itemType": "string"}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node]})
+    fields = {"items": ["bronze"]}
+    path = ["records", 0, "items", 0]
+    old = publish_values(lease, fields, "document", primary=[{"segment": "A", "start": 0, "end": 6}])
+    old["coverage"]["completedScopes"]["other"] = {"scope": "document-fields", "primary": [{"segment": "B"}]}
+    lease.historical = {"snapshot": {"id": "cut", **old}}
+    links = [{"path": path, "segment": grounded}] if grounded else []
+    publish_final(lease, {"strategy": "article", "records": [fields], "evidence": links,
+                          "articleItemSegments": [[path, [context]]] if context else []})
+    final = final_snapshot(lease)
+    value, = final["values"]
+    assert value["modelValue"] == expected
+    if links:
+        assert value["evidence"][0]["producer"]["path"] == [*path[:-1], len(expected) - 1]
+    assert "articleItemSegments" not in final["coverage"]["diagnostics"]
+
+
+@pytest.mark.parametrize("multiple", [True, False])
+def test_live_and_final_article_use_primary_passages_of_the_producing_context(monkeypatch, multiple):
+    from kei_exp.kie.extract import article
+    from kei_exp.kie.extract.contexts import Context
+
+    tree = {"recordDescription": "Article", "schemaNodes": [
+        {"id": "items", "name": "items", "type": "array", "itemType": "string"}]}
+    request = run.ExtractRequest(schema=tree, options={"strategy": "article", "start_page": 2, "article": {
+        "context": "bounded", "context_tokens": 8192, "grounding": "off"}})
+    a, = passages(["First part"])
+    b, = passages(["Second part"], page=2)
+    groups = ([Context((a,))] if multiple else []) + [Context((b,), overlap=(a,))]
+    monkeypatch.setattr(article, "source_contexts", lambda *_: groups)
+    lease = MemoryLease(tree)
+    old = publish_values(lease, {"items": ["bronze"]}, "document", primary=[{"segment": a.id, "start": 0, "end": 10}])
+    lease.historical = {"snapshot": {"id": "cut", **old}, "manifest": {"coverage": {}}}
+    def extract(router, counter):
+        source = router.runtime.filter_evidence(evidence([a, b]))
+        assert source.passages == (a, b)
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+    model = CountingChat(lambda system, user, schema:
+                         {"items": ["bronze"] if "Second part" in user else []} if "items" in schema["properties"] else {})
+    result = finish(lease, model, extract)
+    assert result["articleItemSegments"] == [[["records", 0, "items", 0], [b.id]]]
+    live, = [snap for snap in lease.publications.values()
+             if any(part["primary"][0]["segment"] == b.id for part in snap["coverage"].get("completedScopes", {}).values())]
+    for snap in (live, final_snapshot(lease)):
+        assert snap["values"][0]["modelValue"] == ["bronze", "bronze"]
+        assert "articleItemSegments" not in snap["coverage"].get("diagnostics", {})
+
+
+@pytest.mark.parametrize("stage", ["discovery", "entry"])
+def test_catalog_splits_a_window_after_replaying_its_parsed_non_object_reply(stage):
+    source = unified_evidence("1. Ort.\nFind: F1 (1).\nFind: F2 (2).\nFind: F3 (3).")
+    request = unified_request(overlap=0)
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    model = Model(source)
+    prompt = {"discovery": "You find where records begin", "entry": "You extract structured data from one record"}
+    first = True
+
+    def answer(system, user, schema):
+        nonlocal first
+        if first and system.startswith(prompt[stage]):
+            first = False
+            return []
+        return model(system, user, schema)
+
+    result = finish(lease, CountingChat(answer),
+                    lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
+    checkpoints = [unit["checkpoint"]["output"] for unit in lease.units.values()
+                   if unit["descriptor"]["stage"] == stage]
+    assert len(checkpoints) >= 3
+    assert checkpoints[0]["parsed"] == [] and checkpoints[0]["calls"][-1]["ok"]
+    assert all(isinstance(output["parsed"], dict) for output in checkpoints[1:])
+    assert any(issue["code"] == "reply_malformed" for issue in result["issues"])
+    assert result["processing"]["discovery" if stage == "discovery" else "entries"]["failed"] == 0
+    assert result["records"][0]["site"] == "Ort"
+
+
+def test_final_article_retracts_a_live_append_when_grounding_locates_the_historical_occurrence():
+    node = {"id": "items", "name": "items", "type": "array", "itemType": "string"}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node, TITLE]})
+    path = ["records", 0, "items", 0]
+    link = {"path": path, "segment": "A"}
+    fields = {"items": ["bronze"]}
+    old = publish_values(lease, fields, "document", primary=[{"segment": "A", "start": 0, "end": 6}],
+                         links=[link], complete=True)
+    items, title = old["values"]
+    lease.historical = {"snapshot": {"id": "cut", **old}, "manifest": {"coverage": {"reprocessValueIds": [title["id"]]}}}
+    lease.state["selection"]["id"] = str(uuid4())
+    live = publish_values(lease, fields, "document", item_segments={tuple(path): {"B"}})
+    assert live["values"][0]["modelValue"] == ["bronze", "bronze"]
+    assert live["values"][0]["grounding"] == "provisional"
+    result = {"strategy": "article", "records": [fields], "evidence": [link], "articleItemSegments": [[path, ["B"]]]}
+    publish_final(lease, result)
+    publish_final(lease, result)
+    value = next(row for row in final_snapshot(lease)["values"] if row["id"] == items["id"])
+    assert value["modelValue"] == ["bronze"] and value["grounding"] == "ungrounded"
+    assert value["lineage"] == ["cut:" + items["id"]] and value["evidence"] == items["evidence"]
