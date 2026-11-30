@@ -29,6 +29,22 @@ def test_screening_must_follow_frozen_order_through_last_eligible():
         verify_draw({"decisions": decisions[1:]}, {"pone-002"}, dois)
 
 
+def test_danish_document_is_one_da_id_with_any_cc_licence_and_never_gates():
+    import re
+
+    from experiments.article_candidates.compare import LICENCES, check_cohort, gate
+
+    check_cohort("danish", {"da-1"}, {"f"}, [{}], {}, set())
+    for ids in ({"pone-0245222"}, {"da-1", "da-2"}):
+        with pytest.raises(ValueError, match="cohort"):
+            check_cohort("danish", ids, {f"f{i}" for i in range(len(ids))}, [{}] * len(ids), {}, set())
+    assert re.fullmatch(LICENCES["danish"], "https://creativecommons.org/licenses/by-nc-sa/4.0/")
+    assert not re.fullmatch(LICENCES["holdout"], "https://creativecommons.org/licenses/by-nc-sa/4.0/")
+    assert not re.fullmatch(LICENCES["danish"], "https://example.org/licenses/by/4.0/")
+    assert gate("danish", True) == gate("danish", False) != "passed"
+    assert gate("holdout", True) == "passed" and gate("holdout", False) == "retain current method"
+
+
 def test_offline_collection_lifecycle_retains_failed_cell(tmp_path, monkeypatch, capsys):
     import json
     import shutil

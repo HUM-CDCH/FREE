@@ -31,7 +31,29 @@ FROZEN = {
     "holdout-schema.json": "b2f0f051004b3dd009582b344096982c584c83b9760d64b4e0e5fbb93a136723",
     "pilot-config.json": "6731ee819f8fc254db78cd931b897b59d9917fe2a94a3d9ce91615c060783fe1",
     "plos-frame.txt": "003e1f4064f6a7b77250a63174b565a087f3734de32e480b07f781a3cb811211",
+    "AMENDMENT-01.md": "18eb180cd46918d34e289508d1e79260b382518b2a0ee43dc6e44d788e09c4ff",
+    "AMENDMENT-02.md": "8cfc2c7eece1e700b25f16d6194c0b62db80e9b058de06aa804b89e4d6e1a582",
 }
+# AMENDMENT-01 section 3: one Danish document, any Creative Commons licence (AMENDMENT-02), never in the M9 gate.
+LICENCES = {
+    "holdout": r"https?://creativecommons[.]org/(licenses/by|publicdomain/zero)/[0-9.]+/?",
+    "danish": r"https?://creativecommons[.]org/(licenses/by(-nc)?(-sa|-nd)?|publicdomain/zero)/[0-9.]+/?",
+}
+
+
+def check_cohort(population, ids, families, rows, specs, frame):
+    if (population not in {"pilot", "holdout", "danish"} or len(families) != len(rows) or len(ids) != len(rows)
+            or not all(isinstance(f, str) and f.strip() for f in families)
+            or (population == "pilot" and ids != set(specs))
+            or (population == "holdout" and (len(rows) != 12 or not ids <= frame))
+            or (population == "danish" and (len(rows) != 1 or not all(i.startswith("da-") for i in ids)))):
+        raise ValueError("cohort IDs or family membership differ from registration")
+
+
+def gate(population, passes):
+    if population == "holdout":
+        return "passed" if passes else "retain current method"
+    return "outside the M9 gate (AMENDMENT-01 section 3)" if population == "danish" else "pilot or fixture only"
 ROLES = {
     "fields": ("numind/NuExtract3-FP8", "d88964bad5ba47333cb721b351e19045ee6a6fc0"),
     "reasoning": ("nvidia/Qwen3.8-27B-NVFP4", "482ca0f3832238542f8f5295dde86b5f22711d80"),
@@ -126,17 +148,14 @@ def inputs(draft, base):
     rows = draft["documents"]
     ids = {s["id"] for s in rows}
     families = {s["family"] for s in rows}
-    if (population not in {"pilot", "holdout"} or len(families) != len(rows) or len(ids) != len(rows)
-            or not all(isinstance(f, str) and f.strip() for f in families)
-            or (population == "pilot" and ids != set(specs))
-            or (population == "holdout" and (len(rows) != 12 or not ids <= frame))):
-        raise ValueError("cohort IDs or family membership differ from registration")
+    check_cohort(population, ids, families, rows, specs, frame)
     pins = {"code": code_files(), "deployment_receipt": digest(receipt_path.read_bytes()), "documents": {}}
     accepted = {}
-    if population == "holdout":
+    if population in LICENCES:
         ledger = base / draft["selection_ledger"]
         decisions = read(ledger)
-        verify_draw(decisions, ids, sorted(dois, key=lambda doi: (digest(("20261129/" + doi).encode()), doi)))
+        if population == "holdout":
+            verify_draw(decisions, ids, sorted(dois, key=lambda doi: (digest(("20261129/" + doi).encode()), doi)))
         accepted = {row["id"]: row for row in decisions["decisions"] if row["eligible"]}
         pins["selection_ledger"] = digest(ledger.read_bytes())
     for path in [*HERE.glob("*.py"), *(HERE / name for name in FROZEN)]:
@@ -169,8 +188,7 @@ def inputs(draft, base):
         else:
             selected = accepted[doc_id]
             if (pdf_hash != selected.get("pdf_sha256") or row["family"] != selected.get("family")
-                    or not re.fullmatch(r"https?://creativecommons[.]org/(licenses/by|publicdomain/zero)/[0-9.]+/?",
-                                        selected.get("license_url", ""))):
+                    or not re.fullmatch(LICENCES[population], selected.get("license_url", ""))):
                 raise ValueError(f"{doc_id}: permitted PDF, licence or family differs from the screening ledger")
             schema = read(HERE / "holdout-schema.json")
             real_gold(gold, extraction_request(schema), evidence)
@@ -299,9 +317,7 @@ def report(population, data, judgments):
         pairs.append(pair)
     result = scoring.summarize(pairs)
     result["population"] = population
-    result["m9_gate"] = "pilot or fixture only"
-    if population == "holdout":
-        result["m9_gate"] = "passed" if result["passes_thresholds"] else "retain current method"
+    result["m9_gate"] = gate(population, result["passes_thresholds"])
     return result
 
 
