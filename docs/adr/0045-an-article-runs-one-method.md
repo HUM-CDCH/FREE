@@ -1,31 +1,32 @@
 # 0045: An Article runs one method
 
-Date: 2026-11-29. Status: accepted, not yet implemented ([#428](https://github.com/HUM-CDCH/FREE/issues/428));
-amends [0015](0015-extraction-method-pinned-at-admission.md) (Article settings).
+Date: 2026-11-29. Status: accepted, not yet implemented ([#428](https://github.com/HUM-CDCH/FREE/issues/428)).
+Amends [0015](0015-extraction-method-pinned-at-admission.md) (Article settings).
 
 ## Context
 
-The Model Configuration page's Advanced tab lets a researcher choose how an Article is read and checked: `context`
-and `context_tokens`, `grouping`, `overlap_passages`, `rendering`, `grounding` (source labels, generated quotes,
-source spans, off), `grounding_overflow` and `evidence_policy`. They are saved as Extraction Method Settings and
-pinned at admission. The product needs values with Evidence, not a choice of algorithm. Each option is a branch in
-the Article method that review, export and evaluation must cover in every combination, and `method.py` already
-calls them experimental.
+The account's Advanced tab lets a researcher choose how an Article is read and checked, including turning
+verification off. A paused Extraction has its own Advanced editor. Even a template-only edit submits the
+previous method when it saves a new Producing Input Selection. Each option adds a branch that review,
+export and evaluation must cover.
 
 ## Decision
 
-- **The product runs one Article method.** Studio no longer shows or saves Article Extraction Method Settings. Every
-  new Article Extraction is admitted with the method Studio runs by default today: the whole source (read in parts
-  only when it does not fit, at the ceiling the served model allows), source labels for verification, large checks
-  in windows, every populated record field verified except booleans, which verification skips.
-- **Alternatives live in the experiments.** The options stay available to `experiments/` for evaluation, not to
-  researchers.
-- **A better method replaces the method, not a setting.** A change that wins on held-out documents, such as reading
-  candidates with quotes, ships as a new Article method version.
+- **Every new Article selection pins the product method.** Single and batch admission and Change inputs on an
+  existing Extraction must pin the reference Article method. Changing just the template on an older Article
+  therefore pins the reference settings too. The server refuses nonreference Article settings on either request.
+- **Run today's reference method.** Read the whole source, falling back to parts when the root request and
+  reply reserve exceed the served context. Verification uses source labels for nonblank strings and numbers
+  in record fields, including list items. Large checks run in windows. If a claim cannot fit even the smallest
+  window, keep the budget refusal and leave it unverified. Document-level fields remain unverified.
+- **Alternatives live in the experiments.** A method that wins on held-out documents ships as a new Article
+  method version.
 
 ## Consequences
 
-- The Advanced tab loses its Article section; saved Article settings are removed by a data migration.
-- Extractions already admitted keep their pinned method and replay as before (0015).
-- Evaluation measures the one method the product runs.
-- A researcher can no longer turn verification off or trade it for speed.
+- Remove Article method settings from both Advanced editors and migrate the account preferences. Researchers
+  can still change the template and available model in Change inputs.
+- The rollout must keep the method and behaviour of selections already saved, including pending ones.
+  Resume and Retry use the active selection. Applying a new selection adopts its method at a drained boundary.
+  Earlier results keep their producing inputs.
+- Evaluation measures the one method new Article selections run.

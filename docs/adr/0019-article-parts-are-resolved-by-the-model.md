@@ -2,7 +2,8 @@
 
 Date: 2026-10-11. Status: proposed; amends
 [0018](0018-value-disagreements-stay-saved.md) (FREE picks no winner); amended by
-[0044](0044-a-catalog-keeps-its-value-disagreements.md) (Catalog's arbitration is the same resolution step).
+[0044](0044-a-catalog-keeps-its-value-disagreements.md) (a Catalog arbitration that answers NONE will leave
+a Value Disagreement).
 
 ## Context
 
@@ -104,10 +105,10 @@ settle what it can.
 
 - `ARTICLE_VERSION` 12, 13 for token-sized list parts and repeats of
   OTHER items, 14 for attributed list answers, 15 for group summaries and 16 for cut attributions and forms
-  (version 10 adds the context fallback). Replays of earlier artifacts (`fixed_upstream`) skip resolution, which
-  they did not make. A version 12, 13, 14 or 15 artifact is refused and must be run again: version 13 sizes, counts
-  and decides its list parts differently, and versions 14, 15 and 16 each ask and decide list items differently. A
-  durable call is captured under its exact request, system prompt included, and the admitted method pins no prompt,
+  (version 10 added the context fallback). At version 16 the `fixed_upstream` study skipped resolution for
+  artifacts that predated it and refused versions 12 through 15, whose list decisions differed. Today the study
+  requires the current Article version. An artifact from any other version must be run again.
+- A durable call is captured under its exact request, system prompt included, and the admitted method pins no prompt,
   so an attempt planned again after the prompt changed replays only the calls whose requests are unchanged: each
   resolution request is asked anew under the changed prompt, and grounding requests built from a changed resolution
   are new calls too. An earlier prompt's reply is never reused.

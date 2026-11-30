@@ -7,8 +7,9 @@ aggregation's explicit scalar proposals, review binding); amended by
 [0044](0044-a-catalog-keeps-its-value-disagreements.md) (every Record Scope).
 
 > Amended by [0044](0044-a-catalog-keeps-its-value-disagreements.md), not yet
-> implemented: the rules below will hold for Catalog records and for
-> document-level fields too, not only for an Article.
+> implemented: the same review rules will cover unresolved Catalog arbitration
+> and document-level contests in either strategy. Studio must identify the
+> exact saved alternative when a researcher chooses a reading (0044).
 
 > Amended by [0019](0019-article-parts-are-resolved-by-the-model.md): an Article
 > read in parts has its readings resolved by the model first. A place it settles

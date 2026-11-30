@@ -4,34 +4,42 @@ Date: 2026-11-29. Status: accepted, not yet implemented ([#428](https://github.c
 
 ## Context
 
-TypeScript, Python and SQL read and write the same JSON columns, and each describes them on its own. Every saved
-value is validated three times: in PL/pgSQL
-([`protocol.sql`](../../packages/db/migrations/app/20261005T0832_durable_after_pilot/protocol.sql)), by
-`schemaNodesToZod` in [`schema.ts`](../../packages/extraction/src/schema.ts) and in
-[`schema.py`](../../apps/parsing_service/src/kei_exp/kie/extract/schema.py), and the three disagree on a missing child
-key and on empty `allowedValues`. Studio reads several columns with casts or as raw rows. Prisma Next types every
-`Json` column as any JSON, in 0.16 and in the Prisma 8 release candidate checked (rc.25) alike, and it is
-TypeScript only: the
-Parsing Service writes through SQL routines Prisma never sees.
+TypeScript, Python and SQL describe shared JSON independently. Their validation boundaries serve different
+purposes. An editable Schema Revision can have zero fields. Execution requires at least one field and unique
+sibling names. In Studio, `durableValueSchema` checks saved values and their producer Evidence, while
+`schemaNodesToZod` checks whether a correction fits its Field. The Parsing Service writes through SQL routines.
+Studio also reads raw SQL rows: Change inputs uses a prior selection's `resolved` to construct the next selection.
+See the [validation boundaries in the product contract](../product-contract.md#pipeline-reference).
+
+Equal JSON can already have different digests. Studio's `stableJson` sorts keys by locale, so an object with
+keys `a` and `Z` can hash differently from Python's `canonical_json`. PostgreSQL's `content_hash` hashes the
+UTF-8 bytes of `jsonb::text`, spaces included. Re-encoding can detach a saved approval or make an unchanged
+captured request fail its retry with `immutable input conflict`.
 
 ## Decision
 
-- **One neutral specification.** The shared shapes (executable schema, Extraction Method, result, display package,
-  workflow inputs, Evidence, Span, Issue) are written once as JSON Schema; pydantic models and zod schemas are
-  generated from it.
-- **One canonical encoding.** It is the current bytes of `canonical_json`, specified and implemented again in
-  TypeScript. Not JCS: other bytes would change the identities already saved.
-- **SQL keeps validating writes, by hand.** The PL/pgSQL validators at the trust boundary stay hand-written and run
-  against the same fixtures as the generated validators, so a drift fails a test. No `pg_jsonschema`, no generated
-  PL/pgSQL.
-- **Studio reads JSON through the contract.** A Prisma Next codec decodes each contracted column with its generated
-  zod schema, so reads are typed and checked in one place.
+- **One specification, with a contract for each use.** Describe shared shapes in JSON Schema and generate
+  Pydantic and Zod schemas. Distinguish editable Schema Revisions, batch suggestions (unique sibling names),
+  executable inputs, saved results with Evidence, and correction compatibility. A historical revision reopens
+  under its saved contract even when it cannot run. Other shared shapes include the Extraction Method,
+  display package, workflow inputs, Span and Issue.
+- **A digest keeps its encoding.** Python identities keep the bytes they hash today. Studio keeps `stableJson`
+  for review bindings, finalization, schemas and selections. SQL plans, checkpoints, snapshots, resolved
+  configurations and captured requests keep `content_hash` wherever it produced their digest. Reads, comparisons
+  and retries use the original encoding. For new shared identities, use Python's `canonical_json` bytes and
+  require both languages to reproduce them from lossless inputs. Changing an existing identity requires a
+  versioned migration of its writers, readers and references, including replay of captures made under the old version.
+- **SQL keeps validating writes.** Keep the PL/pgSQL validators hand-written. Run them and the generated
+  validators against the fixtures for the boundary each enforces.
+- **Decode on every Studio read.** Use the same contract decoder for a column and its stored version in a
+  Prisma Next codec and where a repository reads it through a direct SQL client. Decode before using any
+  member to construct a new selection. Where exact numbers matter, the decoder needs access to the stored
+  digits before a driver or JavaScript JSON parser can round them.
 
 ## Consequences
 
-- One more build step and a code generator dependency.
-- A shape change touches the specification, the SQL validator and the fixtures; a test shows where they part.
-- Rejected: `pg_jsonschema` (a custom Postgres image in compose, CI, end-to-end tests and production), PL/pgSQL
-  generated from the specification (a generator to maintain and a generated migration for every change), checking
-  only integrity in SQL (a malformed write from the worker found only when read), and upgrading Prisma for it (no
-  typed `jsonb` and not on the Python write path).
+- One more build step and a code generator dependency. A shape change updates the specification, the
+  affected SQL validators and their fixtures. Compatibility fixtures must cover saved rows and digest bytes.
+- Rejected: `pg_jsonschema` (a custom Postgres image throughout deployment and testing), generated PL/pgSQL
+  (a generator and migration for every change), and relying on Prisma alone (it sees neither the Python write
+  path nor Studio's direct SQL reads).
