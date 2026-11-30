@@ -62,9 +62,9 @@ For a development certificate on loopback, add `--insecure-loopback` after `"$ST
 
 ```bash
 id=$(jq -r .extraction "$STATE")
-query() {
-  docker compose exec -T -e PGCLIENTENCODING=UTF8 -e PGTZ=UTC db \
-    psql -XqAt -U free_studio -d free -v ON_ERROR_STOP=1 -v extraction="$id" "$@"
+query() {  # set QUERY_ROLE=postgres for history.sql: free_studio may not read reviewTokenStage
+  docker compose exec -T -e PGCLIENTENCODING=UTF8 -e PGTZ=UTC -e PGOPTIONS='-c default_transaction_read_only=on' db \
+    psql -XqAt -U "${QUERY_ROLE:-free_studio}" -d free -v ON_ERROR_STOP=1 -v extraction="$id" "$@"
 }
 query -v owner="$(jq -r .owner "$STATE")" -v source_hash="$(jq -r .source_hash "$STATE")" \
   < "$tools/admission.sql" > "$CASE/admission.json"
@@ -78,7 +78,7 @@ docker compose run --rm --no-deps -T \
   parsing_worker python -m experiments.durable_replay.record /case
 docker compose start parsing_worker
 query < "$tools/snapshots.sql" | gzip -n > "$CASE/reference/snapshots.jsonl.gz"
-query < "$tools/history.sql" | gzip -n > "$CASE/reference/history.json.gz"
+QUERY_ROLE=postgres query < "$tools/history.sql" | gzip -n > "$CASE/reference/history.json.gz"
 ```
 
 Copy the pinned canonical ZIP, verified Parsing Service manifest and page bytes. Keep the selected conversion parameters with a fixed URL alias in `parsing/params.json`. For exports, derive the owner, Extraction and source identity from the same admission. Launch `tsx` in the stock Studio service with its workspace dependencies and its `DATABASE_URL` for `free_studio`.
