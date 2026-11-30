@@ -237,8 +237,8 @@ source ends inside, with no unread text after it, ends `source_end` and does not
 make boundaries incomplete. Nonblank withheld text anywhere in the source,
 counted in `processing.source.unread`, makes processing incomplete, so a durable
 Extraction over it does not publish as complete. The internal result carries the execution record
-(pins and resolved budgets), the discovery record and each entry's work;
-retained snapshots keep the execution and discovery records as diagnostics.
+(pins and resolved budgets), the discovery record and each entry's work.
+The final snapshot keeps the execution and discovery records as diagnostics.
 
 ## Research boundary
 

@@ -4,7 +4,7 @@ import hashlib
 import inspect
 import json
 import zlib
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from json import dumps
 
 import pytest
@@ -89,7 +89,10 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
                 self.active["checkpoint"] = {"output": output, "inputDigest": digest}
                 return self.active["checkpoint"]
             if name == "stage_review_tokens":
-                self.token_rows[args[0]] = args[1]
+                snapshot, signals = args
+                if snapshot in self.publications:
+                    assert self.token_rows[snapshot] == signals
+                self.token_rows[snapshot] = signals
                 return None
             return super().call(name, *args)
 
@@ -137,14 +140,48 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
         assert origin["path"] == ([name, "value"] if method == "catalog" else [name])
     assert set(rows) == {"site", "gilded"}
     lease.state["recordScopes"] = planner.scopes
+    live = set(lease.publications)
     publish_final(lease, result)
     snapshot, = lease.token_rows
-    assert "finalizedAttempt" in lease.publications[snapshot]["coverage"]
-    ids = {v["id"] for publication in lease.publications.values() for v in publication["values"]}
-    assert {r["valueId"] for r in lease.token_rows[snapshot]} == ids
+    assert set(lease.publications) - live == {snapshot}
+    final = lease.publications[snapshot]
+    assert final["coverage"]["finalizedAttempt"]["attemptId"] == lease.attempt
+    ids = {tuple(value["path"]): value["id"] for value in final["values"]}
+    assert set(ids) == {tuple(row["path"]) for row in result["reviewTokenSignals"]}
+    assert lease.token_rows[snapshot] == [
+        {**row, "valueId": ids[tuple(row["path"])]} for row in result["reviewTokenSignals"]]
     publish_final(lease, result)
     assert list(lease.token_rows) == [snapshot]
     assert all("reviewTokenSignals" not in str(publication) for publication in lease.publications.values())
+
+
+@pytest.mark.postgres
+def test_staged_tokens_keep_both_record_paths_when_catalog_scopes_collide(database, coordination_database):
+    import psycopg
+    from kei_exp.kie.extract.durable import digest
+    from kei_exp.kie.extract.token_lineage import signal_row
+    from kei_exp.workflows.coordination import CoordinationPool, Lease
+    from tests.test_durable_entry_reuse_postgres import seed
+
+    ids = seed(database, "fixture")
+    scope = [{"segment": "p1_s0", "start": 0, "end": 8}]
+    records = [{"site": "First"}, {"site": "Last"}]
+    signals = [signal_row(("records", i, "site"), record["site"], []) for i, record in enumerate(records)]
+    with (closing(CoordinationPool(coordination_database)) as pool,
+          Lease(pool, ids["extraction"], ids["attempt"]) as lease):
+        lease.state["recordScopes"] = {"0": scope, "1": scope}
+        publish_final(lease, {"strategy": "catalog", "records": records, "reviewTokenSignals": signals})
+        final = lease.call("read_latest_snapshot")
+
+    assert final["version"] == 1
+    assert final["coverage"]["finalizedAttempt"]["attemptId"] == ids["attempt"]
+    site, = (value for value in final["values"] if value["fieldId"] == "s")
+    site_id = digest([digest(["record", ids["source"], scope]), "s"])
+    assert (site["id"], site["path"], site["modelValue"]) == (site_id, ["records", 1, "site"], "Last")
+    with psycopg.connect(database) as db:
+        staged = db.execute('''SELECT "snapshotId"::text, "attemptId"::text, signals
+            FROM extraction_runtime."reviewTokenStage"''').fetchall()
+    assert staged == [(final["id"], ids["attempt"], [{**row, "valueId": site_id} for row in signals])]
 
 
 @pytest.mark.parametrize("admitted_without_capture", [False, True])

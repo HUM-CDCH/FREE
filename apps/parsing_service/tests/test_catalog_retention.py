@@ -29,7 +29,9 @@ def retained(result, tree=SCHEMA):
     before = deepcopy(result)
     publish_final(lease, result)
     assert result == before
-    return [value for publication in lease.publications.values() for value in publication["values"]]
+    snapshot, = lease.publications.values()
+    assert snapshot["coverage"]["finalizedAttempt"]["attemptId"] == lease.attempt
+    return snapshot["values"]
 
 
 @pytest.mark.parametrize('reply', [None, 'An invented value'])
@@ -72,6 +74,21 @@ def test_proposals_follow_object_fields_without_inventing_list_identity():
     assert values['group']['modelValue'] == {'reference': '42'}
     assert values['group']['grounding'] == 'ungrounded' and not values['group']['evidence']
     assert values['items']['modelValue'] == [{'reference': None}]
+
+
+def test_final_identity_changes_with_values_or_diagnostics_even_with_the_same_proof():
+    lease = MemoryLease(SCHEMA)
+    lease.state["recordScopes"] = {"0": [{"segment": "p1_s0", "start": 0, "end": 1}]}
+    result = {"strategy": "catalog", "records": [{"reference": "42"}], "seconds": 2}
+    publish_final(lease, result)
+    revised = {**result, "records": [{"reference": "43"}]}
+    publish_final(lease, revised)
+    publish_final(lease, {**revised, "seconds": 3})
+    first, second, third = lease.publications.values()
+    assert first["coverage"] == second["coverage"]
+    assert [first["values"][0]["modelValue"], second["values"][0]["modelValue"]] == ["42", "43"]
+    assert second["values"] == third["values"]
+    assert third["coverage"] == {**second["coverage"], "diagnostics": {"strategy": "catalog", "seconds": 3}}
 
 
 @pytest.mark.parametrize('reply', [{}, {'C1': {}}, {'C1': candidate('42', 'Kreis Reference: 42')}],

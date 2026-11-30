@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
-from kei_exp.kie.extract.durable import digest
+from kei_exp.kie.extract.durable import canonical, digest
 from kei_exp.kie.extract.schema import Schema, conform, typed
 
 
@@ -90,16 +90,16 @@ def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
     return merge_contribution(node, earlier, later, conflicts, held, fresh_subtrees=fresh_subtrees), [*carried, *kept], conflicts
 
 
-def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=False, primary=(), field_ids=None, metadata=None,
-                   historical=None, disagreements=(), published_values=None):
-    selection = lease.state["selection"]
+def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(), complete=False, field_ids=None,
+                    disagreements=()):
+    """Compile this scope against the generation's pinned cut, including the fresh subtrees for token staging."""
+    selection = state["selection"]
     raw = selection["schemaTree"]
     schema = Schema.model_validate(raw)
     produced = set(fields)
     fields = conform(fields, schema.nodes)
-    source_revision = lease.state["source"]["sourceRevisionId"]
+    source_revision = state["source"]["sourceRevisionId"]
     record_id = record_identity(source_revision, scope)
-    historical = historical if historical is not None else lease.call("historical_coverage")  # fixed per generation
     old_snapshot = historical.get("snapshot") or {}
     completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
@@ -131,11 +131,10 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
             if confirms_document or field_meaning(old["node"]) == field_meaning(node):
                 conflicts = []
                 if scope == "document":
-                    if published_values is not None:
-                        adopted_subtrees[node["id"]] = []
+                    adopted_subtrees[node["id"]] = []
                     value, disagreement, conflicts = adopted(
                         node, adapt_value(old["node"], node, old["modelValue"]), old.get("disagreement", []),
-                        value, disagreement, fresh_subtrees=adopted_subtrees.get(node["id"]))
+                        value, disagreement, fresh_subtrees=adopted_subtrees[node["id"]])
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
                 if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
@@ -158,21 +157,28 @@ def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=F
                        "evidence": evidence, "grounding": ("grounded" if grounded else "ungrounded") if complete else "provisional",
                        "processing": "saved" if value is not None or disagreement else "absent" if absent else "unprocessed", "lineage": lineage,
                        **({"disagreement": disagreement} if disagreement else {})})
+    return values, proposals, adopted_subtrees
+
+
+def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=False, primary=(), field_ids=None,
+                   metadata=None, historical=None, disagreements=()):
+    selection = lease.state["selection"]
+    if historical is None:
+        historical = lease.call("historical_coverage")
+    values, proposals, _ = _compile_values(
+        lease.state, fields, scope, historical=historical, record=record, links=links, complete=complete,
+        field_ids=field_ids, disagreements=disagreements)
     publication = digest([selection["id"], scope, values, complete, primary, metadata, proposals])
     identity = str(UUID(publication[:32], version=5))
     coverage = {"sourceGeneration": lease.state["source"]["generation"], "primaryScope": scope,
-                "recordScope": raw.get("recordScope"), "processingComplete": complete,
+                "recordScope": selection["schemaTree"].get("recordScope"), "processingComplete": complete,
                 "denominator": None, "incomplete": not complete,
                 "completedScopes": {digest(primary): {"scope": scope, "primary": list(primary)}} if primary else {},
                 "historicalProposals":proposals,
                 "completedDocumentFields":{value["id"]:True for value in values} if complete and scope == "document-fields" else {}}
     if metadata is not None:
         coverage["diagnostics"] = metadata
-    snapshot = lease.call("publish_snapshot", identity, selection["id"], values, coverage)
-    if published_values is not None:
-        # The SQL snapshot includes carried values. Only this local delta was selected for publication.
-        published_values.extend((value, adopted_subtrees.get(value["fieldId"], [((), ())])) for value in values)
-    return snapshot
+    return lease.call("publish_snapshot", identity, selection["id"], values, coverage)
 
 
 def processing_complete(result):
@@ -180,22 +186,6 @@ def processing_complete(result):
         return False
     return result.get("completeness", {}).get("processing",
         all(call.get("ok") or call.get("recovered") for call in result.get("calls", [])))
-
-
-def publish_completion(lease, complete, issues=(), *, token_rows=None):
-    # Only the final compiler publishes this proof, after all result writes.
-    # It also represents successful empty results and carried historical work.
-    # The review reads this last snapshot, so it names the run's issues too (never carried to a later snapshot).
-    selection = lease.state["selection"]["id"]
-    coverage = {"sourceGeneration": lease.state["source"]["generation"],
-        "finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],
-            "selectionId": selection, "complete": bool(complete)}}
-    if issues:
-        coverage["diagnostics"] = {"issues": list(issues)}
-    identity = str(UUID(digest(["finalized-attempt", coverage])[:32], version=5))
-    if token_rows is not None:
-        lease.call("stage_review_tokens", identity, token_rows)
-    return lease.call("publish_snapshot", identity, selection, [], coverage)
 
 
 def _reviewable_scalars(fields, nodes, proposals, record):
@@ -253,11 +243,25 @@ def _published_token_rows(signals, published_values):
 
 
 def publish_final(lease, result):
+    """Publish all final readings, run diagnostics and attempt proof on one cut."""
     records = result["records"]
     metadata = {key: value for key, value in result.items() if key not in ("records", "reviewTokenSignals")}
-    raw_nodes = lease.state["selection"]["schemaTree"]["schemaNodes"]
+    selection = lease.state["selection"]
+    raw_nodes = selection["schemaTree"]["schemaNodes"]
+    historical = lease.call("historical_coverage")
     signals = result.get("reviewTokenSignals")
-    published_values = [] if signals else None
+    values_by_id, proposals, published_values = {}, {}, []
+
+    def compile_scope(fields, scope, **kwargs):
+        values, local_proposals, subtrees = _compile_values(lease.state, fields, scope, historical=historical,
+                                                            complete=True, **kwargs)
+        # Sequential publications replaced a colliding ID with its last reading.
+        values_by_id.update((value["id"], value) for value in values)
+        proposals.update(local_proposals)
+        if signals:
+            published_values.extend((value, subtrees.get(value["fieldId"], [((), ())])) for value in values)
+        return values
+
     document_sources = ("document", "source-filename")
     if result.get("strategy") == "article" and (
         any(call["stage"] == "document" and not (call["ok"] or call.get("recovered")) for call in result["calls"])
@@ -267,11 +271,13 @@ def publish_final(lease, result):
         document_sources = ("source-filename",)
     document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") in document_sources}
     record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
+    document_values = []
     if records and document_ids:
-        publish_values(lease, records[0], "document-fields", complete=True, field_ids=document_ids, metadata=metadata,
-                       published_values=published_values)
+        document_values = compile_scope(records[0], "document-fields", field_ids=document_ids)
     # Record scopes were captured at the producer boundary.
     scopes = lease.state.get("recordScopes", {})
+    if records and result["strategy"] == "catalog":
+        record_nodes = Schema.model_validate(selection["schemaTree"]).record_nodes
     for index, fields in enumerate(records):
         scope = scopes.get(str(index), scopes.get(index))
         if result["strategy"] == "article":
@@ -279,13 +285,20 @@ def publish_final(lease, result):
         if scope is None:
             raise ValueError("record has no canonical source scope")
         if result["strategy"] == "catalog":
-            fields = _reviewable_scalars(fields, Schema.model_validate(lease.state["selection"]["schemaTree"]).record_nodes,
-                                        result.get("proposed", []), index)
-        publish_values(lease, fields, scope, record=index, links=result.get("evidence", []), complete=True,
-                       field_ids=record_ids, metadata=metadata, disagreements=result.get("disagreements", ()),
-                       published_values=published_values)
-    token_rows = _published_token_rows(signals, published_values) if signals else None
-    publish_completion(lease, processing_complete(result), result.get("issues", ()), token_rows=token_rows)
+            fields = _reviewable_scalars(fields, record_nodes, result.get("proposed", []), index)
+        compile_scope(fields, scope, record=index, links=result.get("evidence", []),
+                      field_ids=record_ids, disagreements=result.get("disagreements", ()))
+    values = list(values_by_id.values())
+    coverage = {"sourceGeneration": lease.state["source"]["generation"],
+                "finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],
+                                     "selectionId": selection["id"], "complete": bool(processing_complete(result))},
+                "completedScopes": {}, "historicalProposals": proposals,
+                "completedDocumentFields": {value["id"]: True for value in document_values},
+                "diagnostics": metadata}
+    identity = str(uuid5(NAMESPACE_URL, canonical(["final-snapshot", selection["id"], values, coverage])))
+    if signals:
+        lease.call("stage_review_tokens", identity, _published_token_rows(signals, published_values))
+    lease.call("publish_snapshot", identity, selection["id"], values, coverage)
 
 
 def saved_document(router, fields: dict, *, complete=False):

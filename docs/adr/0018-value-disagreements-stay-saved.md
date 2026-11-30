@@ -51,10 +51,10 @@ needs and the source of its bugs.
   until the value is reprocessed, or its field changes meaning and a new
   reading replaces it; any other new reading is a historical proposal, as for
   any value.
-- **Every publication carries it.** The disagreement lives in the retained
-  value itself, not in snapshot diagnostics, so live, grounding-batch, final,
-  completion-only and replayed publications keep it; the database validates
-  it.
+- **Every publication carries it.** The database validates the disagreement
+  on the retained value. Live and grounding-batch snapshots keep it, as does
+  the final snapshot that publishes the values and attempt proof together.
+  Replaying a publication preserves the same readings.
 - **Exports stay honest.** A draft export marks an undecided value as such and
   lists its alternatives; it never fills the cell with one nobody chose.
 
@@ -71,6 +71,6 @@ needs and the source of its bugs.
   work.
 - Rejected: keeping the first reading with a warning (it reaches review and
   export as the answer), a candidate ledger table (unneeded for one field's
-  readings), a diagnostics-only record (dropped by the completion
-  publication and not reviewable), and choosing by an edit (it freezes the
-  whole field, a growing list included, and can become model guidance).
+  readings), a diagnostics-only record (not reviewable), and choosing by an
+  edit (it freezes the whole field, a growing list included, and can become
+  model guidance).
