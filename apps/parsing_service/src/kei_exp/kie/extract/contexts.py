@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
 from kei_exp.kie.extract.stages import occurrences
 from kei_exp.kie.extract.schema import Node
@@ -120,6 +121,13 @@ def sharing(units: Sequence[Context]) -> Callable[[int, int, object], bool]:
     return shared
 
 
+def scalar_key(value):
+    """Compare numbers by the decimal value PostgreSQL reads from JSON. Keep other JSON types distinct."""
+    if type(value) is float:
+        return Decimal(str(value))
+    return value if type(value) is int else canonical(value)
+
+
 def assemble_document(values: Sequence[dict],
                       shared: Callable[[int, int, object], bool] = lambda first, second, item: False, *,
                       item_sources: dict[tuple, list[dict]] | None = None
@@ -177,10 +185,10 @@ def assemble_document(values: Sequence[dict],
                 if len(sources) > 1:
                     repeats.append({"path": path, "contexts": sources, "indices": indices})
             return [item for _, item, _ in kept]
-        unique = []
+        by_value = {}
         for _, value in present:
-            if value not in unique:
-                unique.append(value)
+            by_value.setdefault(scalar_key(value), value)
+        unique = list(by_value.values())
         if len(unique) == 1:
             return unique[0]
         conflicts.append({"path": path, "candidates": unique})
@@ -209,6 +217,6 @@ def value_disagreements(readings: Sequence[dict], conflicts: Sequence[dict], nod
             for name in conflict["path"]:
                 value = value.get(name) if isinstance(value, dict) else None
             if value is not None:
-                groups.setdefault(canonical(value), {"value": value, "readings": []})["readings"].append(index)
+                groups.setdefault(scalar_key(value), {"value": value, "readings": []})["readings"].append(index)
         found.append({"path": ids, "names": conflict["path"], "alternatives": list(groups.values())})
     return found

@@ -26,6 +26,8 @@ class RecordingLease:
     def call(self, name, *args):
         if name == "historical_coverage":
             return {}
+        if name == "stage_review_tokens":
+            return  # The offline population uses the published values. Tracer reads scores from captured replies.
         if name != "publish_snapshot":
             raise ValueError(f"publish_final made an unexpected call: {name}")
         identity, _, self.values, _ = args

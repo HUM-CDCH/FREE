@@ -64,8 +64,8 @@ def _read_in(found, groups):
 
 
 def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
-    """One context's answer with each scalar outside a list of its declared type (a whole-number float an integer)
-    and any other null, with its `invalid_value` issue: an invalid reading never conflicts with a valid one."""
+    """Check each scalar outside a list, converting a whole-number float only for an integer field.
+    Replace invalid scalars with null and report `invalid_value` so they cannot conflict with valid readings."""
     issues = []
 
     def typed_fields(value, nodes, path):
@@ -75,7 +75,7 @@ def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
             if node.type == "object" and isinstance(item, dict):
                 fields[node.name] = typed_fields(item, node.children or [], [*path, node.name])
             elif node.type not in ("object", "array") and item is not None:
-                if type(item) is float and item.is_integer():
+                if node.type == "integer" and type(item) is float and item.is_integer():
                     item = int(item)
                 if not typed(item, node):
                     issues.append(Issue("invalid_value", json.dumps({"path": [*path, node.name], "value": item},

@@ -1,6 +1,7 @@
 import DisagreementChoice from './DisagreementChoice'
 import type { Ref } from 'react'
 import type { SchemaNode } from 'extraction/schema'
+import type { ValuePart } from './durableRailModel'
 import type { ReviewMove } from './reviewLearning'
 import { assessmentNotes, checkFirst, forwardItems, reviewReason, type QueueItem } from './reviewQueue'
 import { type ReviewAction, fieldWords, rowText, stateLabel, reviewedValueSummary, type RailRow } from './reviewVocabulary'
@@ -17,17 +18,18 @@ const Kbd = ({ children }: { children: string }) =>
  * One by one: the same rail as a card for the current value: where the researcher is and why this value comes now,
  * its Evidence, the decision and what comes next.
  */
-export default function ReviewFocus({ article, queue, blocked, current, part, recordLabel, editing, node,
+export default function ReviewFocus({ article, queue, sameSnapshot, blocked, current, part, recordLabel, editing, node,
   headingRef, onDecide, onChoose, onEdit, onCancelEdit, onUndo, onNext, onPrevious, onGo, onTypedEdit, pick, order, notice, onKeep, canApproveWhole = true, canUndoWhole = true, locked = false }: {
   article: boolean
   queue: readonly QueueItem[]
+  sameSnapshot: boolean
   blocked: ReadonlySet<string>
   order?: { priority: boolean; onToggle: () => void }
   /** A kind of reason changed place because of what the researcher decided: said once, on this card. */
   notice?: ReviewMove | null
   onKeep?: (reason: string) => void
   current: RailRow
-  part?: { key: string; name: string; value: unknown }
+  part?: ValuePart
   recordLabel: string
   editing: boolean
   node: SchemaNode | null
@@ -48,10 +50,12 @@ export default function ReviewFocus({ article, queue, blocked, current, part, re
   /** A decision is saving or the review is a saved one: decisions and moves wait, picking a part never does. */
   locked?: boolean
 }) {
-  const decided = current.kind !== 'to-check'
+  const ownerDecided = current.kind !== 'to-check'
+  const selectedDecided = part?.reviewable ? Boolean(part.approved) : ownerDecided
   const key = part?.key ?? current.key
-  const at = queue.findIndex((item) => item.key === key)
-  const row = queue[at]?.row ?? current
+  const item = sameSnapshot ? queue.find(item => item.key === key) : undefined
+  const row = { ...current, value: part ? part.value : current.value,
+    settled: item?.row.settled, settledReasons: item?.row.settledReasons }
   const reason = reviewReason(row)
   // A value whose decision is being saved is no longer open: the counts move as the card does.
   const open = (item: QueueItem) => item.row.kind === 'to-check' && !blocked.has(item.ownerKey)
@@ -59,7 +63,7 @@ export default function ReviewFocus({ article, queue, blocked, current, part, re
   const firstLeft = left.filter((item) => checkFirst(item.row))
   const inPlace = Boolean(order && !order.priority)
   // One of the rest, come early among the values checked first.
-  const sampled = !inPlace && !reason && Boolean(queue[at]?.early)
+  const sampled = !inPlace && !reason && Boolean(item?.early)
   const upNext = forwardItems(queue, key, blocked).slice(0, 3)
   const name = fieldWords(part?.name ?? current.name)
   const trail = article ? name : `${recordLabel} › ${name}`
@@ -87,19 +91,19 @@ export default function ReviewFocus({ article, queue, blocked, current, part, re
         </div>
         {/* Why this value, now: a fact about the source stands filled; what an automatic check says is dashed and
             carries how far to trust it; a reason that no longer comes first is still said, plainly. */}
-        {reason && !decided && (
+        {reason && !selectedDecided && (
           <div className={`flex items-start gap-1.5 rounded-md px-2.5 py-1.5 text-compact ${inPlace || !checkFirst(row) ? 'border border-line'
             : reason.caveat ? 'border-l-[3px] border-l-stale [border-left-style:dashed]' : 'border-l-[3px] border-l-stale bg-stale-soft'}`}>
             <DoubtGlyph />
             <p className="m-0 min-w-0"><b className="text-ink">{reason.text}.</b> <span className="text-ink-muted">{reason.advice}</span></p>
           </div>
         )}
-        {sampled && !decided && (
+        {sampled && !selectedDecided && (
           <p className="m-0 rounded-md border border-line px-2.5 py-1.5 text-compact text-ink-muted">
             <b className="font-semibold text-ink">From the rest of the document.</b> Nothing unusual here. A few come early so you can see how the rest reads.
           </p>
         )}
-        {!decided && assessmentNotes(row).filter(note => note !== reason).map(note =>
+        {!selectedDecided && assessmentNotes(row).filter(note => note !== reason).map(note =>
           <p key={note.text} className="m-0 text-compact"><b>{note.text}.</b> {note.advice}</p>)}
       </div>
       <div>
@@ -122,11 +126,11 @@ export default function ReviewFocus({ article, queue, blocked, current, part, re
         {current.changed && <p className="m-0 mt-1 text-secondary text-stale-ink">Changed since you checked it, please check again</p>}
         {current.kind === 'edited' && <p className="m-0 mt-1 text-secondary text-ink-muted [overflow-wrap:anywhere]">Original: <s>{rowText({value: current.extracted, disagreement: current.disagreement})}</s></p>}
       </div>
-      {decided && !current.link && <p className="m-0 text-compact text-ink-muted">{current.kind === 'edited' ? 'No source linked.' : 'Source not found'}</p>}
+      {selectedDecided && !current.link && <p className="m-0 text-compact text-ink-muted">{current.kind === 'edited' ? 'No source linked.' : 'Source not found'}</p>}
       {current.page !== null && <p className="m-0 flex items-center gap-1 text-compact font-semibold text-ink"><EvidenceGlyph />Page {current.page}</p>}
       <fieldset disabled={locked} className="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0">
-        {!decided && !editing && current.disagreement && onChoose && <DisagreementChoice parts={current.disagreement} onChoose={onChoose}/>}
-        {!decided && !editing && (
+        {!ownerDecided && !editing && current.disagreement && onChoose && <DisagreementChoice parts={current.disagreement} onChoose={onChoose}/>}
+        {!ownerDecided && !editing && (
           <div className="grid grid-cols-2 gap-2">
             {canApproveWhole && !current.disagreement && <Button variant="outline-positive" size="md" className="col-span-2 h-11" onClick={() => onDecide('APPROVED')}>
               <ApprovedGlyph className="text-current" />{pick?.parts.size ? 'Approve value' : 'Approve'} and next <Kbd>A</Kbd>
@@ -135,16 +139,16 @@ export default function ReviewFocus({ article, queue, blocked, current, part, re
             <Button variant="outline-danger" size="md" className="h-11" onClick={() => onDecide('REJECTED')}><RejectedGlyph className="text-current" />Reject <Kbd>R</Kbd></Button>
           </div>
         )}
-        {decided && (
+        {ownerDecided && (
           <div className="flex items-center gap-2 rounded-md bg-surface-muted px-3 py-2.5">
-            <b className="text-content text-ink">{stateLabel(current)}</b>
+            <b className="text-content text-ink">{part?.reviewable ? 'Value ' + stateLabel(current).toLowerCase() : stateLabel(current)}</b>
             <span className="flex-1" />
             {canUndoWhole && <Button onClick={onUndo}><UndoGlyph />Undo</Button>}
           </div>
         )}
         <div className="flex items-center justify-between">
           <Button onClick={onPrevious}><Kbd>K</Kbd>Previous</Button>
-          <Button onClick={onNext}>{decided ? 'Next to check' : 'Skip'} <Kbd>J</Kbd></Button>
+          <Button onClick={onNext}>{selectedDecided ? 'Next to check' : 'Skip'} <Kbd>J</Kbd></Button>
         </div>
       </fieldset>
       <div>

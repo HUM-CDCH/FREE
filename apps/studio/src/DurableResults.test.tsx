@@ -925,6 +925,54 @@ const reviewPage=(snapshotVersion=1,feedbackVersion=0)=>({extractionId:'extracti
 const pausedState={extractionId:'extraction',projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
   selection:{id:'selection',ordinal:1},pendingSelection:null,counts:{saved:3,inFlight:0}}
 
+function readTitle(snapshotVersion: number, title: string, uncertain?: boolean, assessmentVersion = 0) {
+  const path = ['records', 0, 'title']
+  return {
+    state: {...pausedState, snapshotVersion, assessmentVersion, counts: {saved: 1, inFlight: 0}},
+    page: {...reviewPage(snapshotVersion), assessmentVersion, total: 1, reviewCounts: {required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0}, values: [{
+      ...reviewValue('title', title), grounding: 'grounded', links: [{resultPath: path, evidenceAnchorId: 'anchor', verbatim: true}],
+      check: uncertain === undefined ? undefined : {protocol: 2, judgments: [{technique: 'token', path, status: 'ok', label: uncertain ? 0 : 1}]},
+    }]},
+  } as never
+}
+
+it.each([false, true])('keeps the open snapshot’s token assessment when its value changes (originally flagged: %s)', async flagged => {
+  vi.mocked(readDurable).mockResolvedValue(readTitle(1, 'Old title', flagged))
+  const reader = createDurableReader(article)
+  render(<Results reader={reader} attempt={article} document={null} currentSchema={null} onEvidence={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', {name: 'Review one by one'}))
+  const card = within(screen.getByRole('region', {name: 'Review title'}))
+  expect(card.getByRole('heading', {name: 'Old title'})).toBeVisible()
+  vi.mocked(readDurable).mockResolvedValue(readTitle(2, 'New title', !flagged))
+  await act(async () => { await reader.refresh() })
+  expect(card.getByText(/A newer version of this value was saved/)).toBeVisible()
+  expect(card.getByRole('heading', {name: 'Old title'})).toBeVisible()
+  if (flagged) expect(card.getByText('Uncertain model reading.')).toBeVisible()
+  else expect(card.queryByText('Uncertain model reading.')).toBeNull()
+})
+
+it.each([1, 2])('keeps a late assessment and open draft when results %i arrive', async version => {
+  vi.mocked(readDurable).mockResolvedValue(readTitle(1, 'Old title'))
+  const reader = createDurableReader(article)
+  render(<Results reader={reader} attempt={article} document={null} currentSchema={null} onEvidence={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', {name: 'Review one by one'}))
+  const card = within(screen.getByRole('region', {name: 'Review title'}))
+  fireEvent.click(card.getByRole('button', {name: /^Edit/}))
+  fireEvent.change(card.getByRole('textbox', {name: 'Reviewed value'}), {target: {value: 'Unsaved draft'}})
+  expect(card.queryByText('Uncertain model reading.')).toBeNull()
+  vi.mocked(readDurable).mockResolvedValue(readTitle(1, 'Old title', true, 1))
+  await act(async () => { await reader.refresh() })
+  expect(card.getByText('Uncertain model reading.')).toBeVisible()
+  // A read can omit a check. A new snapshot can have a different judgment for the same value ID.
+  vi.mocked(readDurable).mockResolvedValue(version === 1
+    ? readTitle(1, 'Old title', undefined, 1) : readTitle(2, 'New title', false, 2))
+  await act(async () => { await reader.refresh() })
+  expect(card.getByRole('textbox', {name: 'Reviewed value'})).toHaveValue('Unsaved draft')
+  fireEvent.click(card.getByRole('button', {name: 'Cancel'}))
+  expect(card.getByRole('heading', {name: 'Old title'})).toBeVisible()
+  expect(card.getByText('Uncertain model reading.')).toBeVisible()
+})
+
 it.each(['ARTICLE', 'CATALOG'] as const)('reviews ungrounded true and false values before explicitly saving the %s review (#161)', async strategy => {
   const bool = (id: string, modelValue: boolean): DurablePage['values'][number] => ({...reviewValue(id, ''),
     node: {id, name: id, type: 'boolean'}, modelValue, grounding: 'ungrounded', processing: 'saved', correctionCompatibility: 'compatible'})
@@ -1447,6 +1495,39 @@ it('one-by-one advances to the next unread cell only once the current approval i
 
 const nrCell='skelet › dele › #1 › nr',noteCell='skelet › dele › #1 › note'
 const cellPath=(column:string)=>['records',0,'skelet','dele',0,column]
+
+it.each([false, true])('uses the selected cell’s approval for its explanation and the owner’s for whole-value actions (cell approved: %s)', async cellApproved => {
+  const ownerDecision = cellApproved ? null : {revision: 1, decision: {action: 'APPROVED', included: false, evidence: []}}
+  const page = skeletPage(ownerDecision, [skeletArt, {...skeletNote, verbatim: true}])
+  const path = cellPath('note')
+  const value = {...page.values[0], approvedCells: cellApproved ? [path] : [], check: {protocol: 2, judgments: [
+    {technique: 'token', path, status: 'ok', label: 0}, {technique: 'embedding', path, status: 'ok', label: 0},
+  ]}}
+  vi.mocked(readDurable).mockResolvedValue({state: pausedState, page: {...page, values: [value]}} as never)
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', {name: 'Review one by one'}))
+  const card = within(screen.getByRole('region', {name: 'Review skelet'}))
+  const cell = card.getByRole('button', {name: new RegExp('^' + noteCell + ': Tooth')})
+  if (cell.getAttribute('aria-pressed') !== 'true') fireEvent.click(cell)
+  expect(card.getByRole('heading', {name: 'Tooth'})).toBeVisible()
+  if (cellApproved) {
+    expect(card.queryByText('Uncertain model reading.')).toBeNull()
+    expect(card.queryByText('Unusual value for this field.')).toBeNull()
+    expect(card.getByText('Approved')).toBeVisible()
+    expect(card.getByRole('button', {name: /Approve value and next/})).toBeEnabled()
+    expect(card.getByRole('button', {name: /^Edit/})).toBeEnabled()
+    expect(card.getByRole('button', {name: /^Reject/})).toBeEnabled()
+  } else {
+    expect(card.getByText('Uncertain model reading.')).toBeVisible()
+    expect(card.getByText('Unusual value for this field.')).toBeVisible()
+    expect(card.queryByText('Approved')).toBeNull()
+    expect(card.getByText('Value approved')).toBeVisible()
+    expect(card.getByText('No individual approval recorded')).toBeVisible()
+    expect(card.getByRole('button', {name: 'Undo'})).toBeEnabled()
+    expect(card.queryByRole('button', {name: /Approve value and next/})).toBeNull()
+  }
+})
+
 /** Each cell save of `page`'s value answers with its receipt once `gate` opens; a read of the value after it holds
  *  every cell saved so far. Returns the saves requested. */
 const cellSaves=(page:DurablePage,gate?:Promise<unknown>)=> {

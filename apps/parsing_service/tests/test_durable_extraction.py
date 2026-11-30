@@ -1143,3 +1143,26 @@ def test_article_adoption_completes_a_confirmed_provisional_document_field(
             assert coverage["completedDocumentFields"] == {value["id"]: True}
     assert lease.historical["snapshot"]["values"] == lease.publications[snapshot_id]["values"] == [provisional]
     assert list(lease.publications.values())[-1]["coverage"]["finalizedAttempt"]["complete"] is True
+
+
+def test_catalog_completed_document_halves_replace_their_failed_parent_window():
+    source = unified_evidence("Vorwort first Echo", "Index second Echo")
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "title", "name": "title", "type": "string", "valueSource": "document"}]}
+    request = unified_request(tree, overlap=0)
+    lease = MemoryLease(tree)
+
+    def document(window):
+        if "first" in window and "second" in window:
+            return Reply("", 10, 0, "length", 0)
+        return {"title": {"value": "Echo", "quote": "Echo"}}
+
+    model = CountingChat(Model(source, document=document))
+    result = finish(lease, model, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
+    assert [call["ok"] for call in result["calls"] if call["stage"] == "document"] == [False, True, True]
+    assert result["records"] == []
+    assert result["processing"]["document"] == {"applicable": True, "windows": 2, "failed": 0}
+    for cut in lease.publications.values():
+        title, = cut["values"]
+        assert title["modelValue"] == "Echo" and title["grounding"] == "ungrounded"
+        assert cut["coverage"]["completedDocumentFields"] == {title["id"]: True}

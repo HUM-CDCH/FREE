@@ -32,7 +32,7 @@ from time import monotonic
 from typing import Any
 
 from kei_exp.kie.extract.calls import Call, complete
-from kei_exp.kie.extract.contexts import Context
+from kei_exp.kie.extract.contexts import Context, scalar_key
 from kei_exp.kie.extract.durable import canonical
 from kei_exp.kie.extract.schema import Node, Schema, notes
 from kei_exp.kie.extract.stages import Issue
@@ -111,12 +111,13 @@ def _put(root: dict, path: Sequence[str], value: Any) -> None:
 
 
 def _leaves(value: Any):
-    """The texts a reading's value is printed as: the value, or each of an item's non-blank values in order."""
+    """The equivalent printed spellings of each non-blank leaf, in reading order."""
     if isinstance(value, dict | list):
         for item in value.values() if isinstance(value, dict) else value:
             yield from _leaves(item)
     elif value is not None and (text := " ".join(str(value).split())):
-        yield text
+        # Use the integer represented by the JSON decimal, including when the float uses exponent notation.
+        yield (text, str(int(scalar_key(value)))) if type(value) is float and value.is_integer() else (text,)
 
 
 def _printed(needle: str, text: str, *, cut: bool = False) -> list[int]:
@@ -147,12 +148,12 @@ def _shown(value: Any, context: Context, *, whole: bool = False) -> str:
     pages = sorted({passage.page for passage in context.primary or context.passages})
     where = f"page {pages[0]}" if len(pages) == 1 else f"pages {pages[0]}-{pages[-1]}" if pages else "no page"
     text = " ".join(text_of(context.passages).split())
-    needle, found = "", []
-    for leaf in _leaves(value):
-        places = _printed(leaf, text)
+    found = []
+    for spellings in _leaves(value):
+        places = sorted((at, at + len(word)) for word in spellings for at in _printed(word, text))
         if places and (not found or len(places) < len(found)):
-            needle, found = leaf, places
-    shown = " | ".join(f"…{text[max(0, at - SNIPPET):at + len(needle) + SNIPPET]}…" for at in found[:PRINTED])
+            found = places
+    shown = " | ".join(f"…{text[max(0, start - SNIPPET):end + SNIPPET]}…" for start, end in found[:PRINTED])
     around = (" (not printed verbatim)" if not found else f": {shown}" if len(found) == 1
               else f" (printed {len(found)} times; which one was read is not known): {shown}")
     printed = (json.dumps(_compact(value), ensure_ascii=False) if whole
@@ -282,11 +283,11 @@ def _sections(readings: Sequence[dict], groups: Sequence[Context], nodes: Sequen
                 sections.append(section)
                 start += len(section["options"])
             continue
-        alternatives: dict[str, dict] = {}
+        alternatives = {}
         for index, reading in enumerate(readings):
             value = _at(reading, path)
             if value is not None:
-                alternatives.setdefault(canonical(value), {"value": value, "readings": []})["readings"].append(index)
+                alternatives.setdefault(scalar_key(value), {"value": value, "readings": []})["readings"].append(index)
         found = list(alternatives.values())
         if not found or (len(found) == 1 and len(found[0]["readings"]) > 1):
             continue

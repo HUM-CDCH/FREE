@@ -23,7 +23,8 @@ from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.run import ExtractRequest, extract
 
 from kei_exp.kie.extract.token_lineage import (
-    TokenScores, json_spans, raw_path, scalar_leaves, token_doubt, token_doubts_pair, token_max_doubt, token_scores,
+    TokenScores, contributor_binding, json_spans, raw_path, scalar_leaves, token_doubt, token_doubts_pair,
+    token_max_doubt, token_scores,
 )
 
 
@@ -130,6 +131,14 @@ class Tracer:
         """Doubt per (record, path) of the published records, document fields under record None. A final scalar's
         sources are the kept candidates at its renumbered path, else the uncited proposals `_reviewable_scalars`
         promoted; document fields' are the window candidates at that path."""
+        def combined(sources, value):
+            scores = []
+            for each in sources:
+                reason = contributor_binding(each.value, value)
+                if reason != "no_origin":
+                    scores.append(TokenScores(reason=reason) if reason else self.found_doubt(each))
+            return combine(scores)
+
         result, document = {}, self.document.values if self.document else {}
         for number, entry in enumerate(self.entries):
             kept = unified._kept_in_items(entry.found)
@@ -144,14 +153,14 @@ class Tracer:
                 sources = ([each for each in entry.found if kept(each) and each.path == path] or
                            [each for each in entry.found if each.kind == "proposed" and each.item is None
                             and each.path == path])
-                result[(number, path)] = combine([self.found_doubt(each) for each in sources if each.value == value])
+                result[(number, path)] = combined(sources, value)
         for path, value in scalar_leaves(document):
             if any(isinstance(step, int) for step in path) and self.document.windows > 1:
                 result[(None, path)] = combine([TokenScores(reason="several_windows")])  # window-local list positions
                 continue
             # Only a window's candidates are assembled (`unified.document`); they are proposals by then.
-            result[(None, path)] = combine([self.found_doubt(each) for each in self.document.found
-                                            if each.kind == "proposed" and each.path == path and each.value == value])
+            sources = (each for each in self.document.found if each.kind == "proposed" and each.path == path)
+            result[(None, path)] = combined(sources, value)
         return result
 
     def reply_doubt(self, call: str, raw: tuple) -> TokenScores:
