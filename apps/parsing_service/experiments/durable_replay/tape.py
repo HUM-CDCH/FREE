@@ -52,9 +52,8 @@ class Tape:
         for role, endpoint in (routes or {}).items():
             alias_url(role)
             parts = urlsplit(endpoint)
-            if parts.scheme not in {"http", "https"} or not parts.hostname or any(
-                (parts.username, parts.password, parts.query, parts.fragment)
-            ):
+            if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.port == 0
+                    or parts.username is not None or parts.password is not None or parts.query or parts.fragment):
                 raise ValueError("invalid upstream route")
             self.bases[role] = endpoint.rstrip("/").removesuffix("/v1/chat/completions")
             self.upstream_hosts.add(parts.hostname.encode().lower())
@@ -191,9 +190,9 @@ class Tape:
         from kei_exp.workflows import durable_extract
 
         if self.record:
-            if self.index.exists():
+            if self.index.exists(follow_symlinks=False):
                 raise FileExistsError(self.index)
-            self.blobs.mkdir(parents=True, exist_ok=True)
+            self.blobs.mkdir()
             self.data = {"version": 1, "namespace": str(uuid4()), "cropOcr": scan_mark.available(), "events": []}
         else:
             self.data = json.loads(self.index.read_bytes())

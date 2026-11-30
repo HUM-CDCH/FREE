@@ -1,0 +1,47 @@
+"""Offline mutation checks for the PG17 replay tier."""
+from inspect import unwrap
+import shutil
+from subprocess import CalledProcessError
+
+import pytest
+
+from experiments.durable_replay import replay
+from kei_exp.workflows import durable_extract as worker
+
+pytestmark = pytest.mark.postgres
+
+
+def test_replay_propagates_first_run_routing_failure(monkeypatch):
+    def broken_routes(_options):
+        raise RuntimeError("first-run routing failed")
+
+    monkeypatch.setattr(worker, "routes", broken_routes)
+    with pytest.raises(RuntimeError, match="first-run routing failed"):
+        replay.replay(replay.FIXTURES / "native-report")
+
+
+def test_replay_rejects_plan_without_dispatch_roles(monkeypatch):
+    plan = unwrap(worker.plan_next)
+
+    def missing_roles(*ids):
+        work = plan(*ids)
+        work.pop("roles", None)
+        return work
+
+    monkeypatch.setattr(worker, "plan_next", missing_roles)
+    with pytest.raises(KeyError, match="^'roles'$"):
+        replay.replay(replay.FIXTURES / "native-report")
+
+
+def test_replay_rejects_one_changed_reference_byte(tmp_path):
+    case = tmp_path / "article-small"
+    shutil.copytree(replay.FIXTURES / case.name, case)
+    csv = case / "reference/v1.csv"
+    with csv.open("r+b") as stream:
+        changed = bytes([stream.read(1)[0] ^ 1])
+        stream.seek(0)
+        stream.write(changed)
+    with pytest.raises(CalledProcessError) as error:
+        replay.replay(case)
+    assert error.value.returncode == 1
+    assert error.value.cmd[:2] == ["cmp", str(csv)]

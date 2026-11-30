@@ -124,13 +124,16 @@ def prepare(studio, args):
             settings = {"unified": {"defaults": 12, **preferences.get("catalog", {}).get("unified", {})}}
         models = {key: value for key, value in config["extractionModels"].items() if value}
         method = {"models": models or None, "settings": settings}
-    extraction = args.id or uuid.uuid5(uuid.NAMESPACE_URL, f"urn:free:durable-replay:{args.case}:{digest}")
+    state = json.loads(args.state.read_text()) if args.state.exists() else None
+    extraction = args.id or (uuid.UUID(state["extraction"]) if state is not None else uuid.uuid4())
     pins = {"case": args.case, "source_hash": digest, "owner": studio.owner,
             "schema_hash": hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest(),
             "strategy": args.strategy, "method": method, "extraction": str(extraction),
             "require_ocr": args.require_ocr}
-    state = json.loads(args.state.read_text()) if args.state.exists() else dict(pins)
-    if any(state.get(key) != value for key, value in pins.items()):
+    if state is None:
+        state = pins
+        save(args.state, state)
+    elif any(state.get(key) != value for key, value in pins.items()):
         raise ValueError("The saved preparation belongs to different inputs or a different mock account")
     if "project" not in state:
         created = studio.api("/project-contexts", {"name": "M0 " + args.case})

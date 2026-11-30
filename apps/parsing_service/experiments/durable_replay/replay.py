@@ -19,8 +19,8 @@ import psycopg
 from psycopg import sql
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[3]
 FIXTURES = HERE.parents[1] / "tests/fixtures/durable-replay"
+MODEL_ALIASES = {"instruct": "instruction", "nuextract": "fields"}
 ADMISSION_TABLES = (
     "public.researcherAccount", "public.projectContext", "public.sourceDocument",
     "public.sourceRepresentationRevision", "public.extractionSchema", "public.schemaRevision",
@@ -65,29 +65,32 @@ def pin_selection(worker, directory, extraction, attempt, mode):
     from .tape import alias_url
 
     path = directory / "effective.json"
+    if mode == "record":
+        registry = {key: replace(model, url=alias_url(MODEL_ALIASES[key]))
+                    for key, model in models.EXTRACT_MODELS.items() if key in MODEL_ALIASES}
+    else:
+        # Recreate the capture deployment. The saved effective selection is the comparison output.
+        registry = models.registry({
+            "KEI_EXTRACT_URL": alias_url("instruction"), "KEI_EXTRACT_MODEL": "nvidia/Qwen3.8-27B-NVFP4",
+            "KEI_NUEXTRACT_URL": alias_url("fields"), "KEI_NUEXTRACT_MODEL": "numind/NuExtract3-FP8",
+        })
     with Lease(worker.coordinator(), extraction, attempt) as lease:
         if lease.call("resolve_selection", None) is not None:
             raise ValueError("selection was already resolved before capture/replay")
+        with (patch.dict(models.EXTRACT_MODELS, registry, clear=True),
+              patch.dict(models.DEFAULTS, models.defaults(registry), clear=True)):
+            worker.effective(lease)
+        resolved = lease.call("resolve_selection", None)
         if mode == "record":
-            # Endpoints are aliased before the worker calculates any configuration or finalized-input digest.
-            aliases = {"instruct": "instruction", "nuextract": "fields"}
-            registry = {key: replace(model, url=alias_url(aliases[key]))
-                        for key, model in models.EXTRACT_MODELS.items() if key in aliases}
-            with patch.dict(models.EXTRACT_MODELS, registry, clear=True):
-                worker.effective(lease)
-            save_json(path, lease.call("resolve_selection", None))
-        else:
-            pinned = load_json(path)
-            for model in pinned["configuration"]["models"].values():
-                if model["url"] not in (alias_url("instruction"), alias_url("fields")):
-                    raise ValueError("unexpected model route in pinned selection")
-            if lease.call("resolve_selection", pinned["configuration"]) != pinned:
-                raise ValueError("pinned selection disagrees with SQL-resolved effective configuration")
+            save_json(path, resolved)
+        elif resolved != load_json(path):
+            raise ValueError("first-run selection differs from the captured effective configuration")
 
 
 def drive(connection_url, case_directory, extraction_id, attempt_id, mode, routes=None):
     """Run the worker steps serially on a Studio-admitted extraction. Live routes are used only by Tape."""
     from kei_exp.kie.extract import tokens
+    from kei_exp.kie.extract.models import ROLES
     from kei_exp.kie.extract.retained import processing_complete
     from kei_exp.workflows import config, durable_extract as worker
     from .tape import Tape, alias_url
@@ -96,7 +99,8 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
         raise ValueError(f"unknown mode {mode!r}")
     directory = Path(case_directory)
     ids = str(extraction_id), str(attempt_id)
-    head, = load_json(directory / "admission.json")["extraction_runtime.head"]
+    admission = load_json(directory / "admission.json")
+    head, = admission["extraction_runtime.head"]
     if ids != (head["id"], head["attemptId"]):
         raise ValueError("requested extraction or attempt differs from the captured admission")
     plan, invoke, publish, acknowledge = map(inspect.unwrap, (
@@ -112,6 +116,14 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
         events.append(row)
 
     if mode == "record":
+        for path in (trace_path, directory / "effective.json"):
+            if path.exists(follow_symlinks=False):
+                raise FileExistsError(path)
+        selection, = admission["extraction_runtime.selection"]
+        options = worker.Options.model_validate(selection["resolved"]["options"])
+        for key in worker.routes(options).values():
+            if MODEL_ALIASES.get(key) not in (routes or {}):
+                raise ValueError(f"no evaluation route for selected model {key!r}")
         priority_roles = sorted(role for role, url in (routes or {}).items() if url in config.PRIORITY_URLS)
     else:
         priority_roles = expected[0]["priorityRoles"]
@@ -119,12 +131,12 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
         raise ValueError("unknown priority scheduling route")
     event("schedule", chunks=1, priorityRoles=priority_roles)
     priority_urls = frozenset(alias_url(role) for role in priority_roles)
-    worker.configure(connection_url)
     try:
-        pin_selection(worker, directory, *ids, mode)
         with (Tape(directory, mode=mode, routes=routes or {}) as tape,
               patch.object(config, "CATALOG_CHUNKS", 1), patch.object(config, "PRIORITY_URLS", priority_urls),
               patch.object(worker, "show", lambda *_: None)):
+            worker.configure(connection_url)
+            pin_selection(worker, directory, *ids, mode)
             while True:
                 work = plan(*ids)
                 pending = work.get("pending", [])
@@ -141,6 +153,9 @@ def drive(connection_url, case_directory, extraction_id, attempt_id, mode, route
                     break
                 if not pending or pending[0] in invoked:
                     raise ValueError(f"{directory.name}: worker made no progress")
+                # Production looks up a scheduling role for every pending capture before waiting.
+                if any(work["roles"][capture] not in ROLES for capture in pending):
+                    raise ValueError(f"{directory.name}: unknown role in pending captures")
                 capture = pending[0]
                 priority = work["priorities"].get(capture, 0)
                 event("invoke", capture=capture, priority=priority)
@@ -205,6 +220,7 @@ def replay(case):
     from tests.helpers import postgres
     from kei_exp import runs
 
+    root = HERE.parents[3]
     case = Path(case).resolve()
     reference = case / "reference"
     if not (case / "admission.json").is_file():
@@ -238,8 +254,8 @@ def replay(case):
                 compare(reference, output, filename)
             cuts = reference / "cuts.json"
             subprocess.run(["pnpm", "--filter", "studio", "exec", "tsx", str(HERE / "export.ts"),
-                            "replay", str(cuts), str(output)], cwd=ROOT, check=True,
-                           env={**os.environ, "DATABASE_URL": postgres.url(owner), "M0_REPLAY_ROOT": str(ROOT)})
+                            "replay", str(cuts), str(output)], cwd=root, check=True,
+                           env={**os.environ, "DATABASE_URL": postgres.url(owner), "M0_REPLAY_ROOT": str(root)})
             compare(reference, output, "cuts.json")
             for cut in load_json(cuts)["cuts"]:
                 for extension in ("json", "csv", "xlsx"):
