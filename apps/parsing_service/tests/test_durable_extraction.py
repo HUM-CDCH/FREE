@@ -33,7 +33,20 @@ def test_saved_composite_retains_rule_spans_without_claiming_whole_value_grounde
           "bbox_pt":None, "verbatim":True, "linked_by":"key", "spans":[{"segment":"p1_s1","start":7,"end":11}],
           "alternatives":[], "provenance":"token", "key_spans":[{"segment":"p1_s1","start":0,"end":5}],
           "heading":None, "precision":"segment", "raw":"Book", "normalized":None}
-    saved=publish_values(lease,{"work":{"title":"Book","selected":False}},"document",links=[link],complete=True)
+    fields = {"work": {"title": "Book", "selected": False}}
+    primary = [{"segment": "p1_s1", "start": 7, "end": 11}]
+    lease.state["selection"].update(id="selection", schemaRevisionId="schema")
+    lease.state["source"]["sourceRevisionId"] = "source"
+    running = publish_values(lease, fields, "document", links=[link], primary=primary)
+    # The deployed publisher (961616f2) emitted this ID and coverage for the same live cut.
+    assert list(lease.publications) == ["1bba41ee-2e65-58e0-9176-f0c181d473f4"]
+    assert running["coverage"] == {
+        "sourceGeneration": "g1", "primaryScope": "document", "recordScope": None, "processingComplete": False,
+        "denominator": None, "incomplete": True,
+        "completedScopes": {digest(primary): {"scope": "document", "primary": primary}},
+        "historicalProposals": {}, "completedDocumentFields": {},
+    }
+    saved=publish_values(lease,fields,"document",links=[link],complete=True)
     value=saved["values"][0]
     assert value["modelValue"] == {"title":"Book","selected":False}
     assert value["grounding"] == "ungrounded"
@@ -120,6 +133,11 @@ def finish(lease, chat, extract):
     raise AssertionError("method never completed")
 
 
+def final_snapshot(lease):
+    snapshot, = [saved for saved in lease.publications.values() if "finalizedAttempt" in saved["coverage"]]
+    return snapshot
+
+
 def test_article_retry_keeps_its_plan_and_reuses_completed_calls():
     from kei_exp.kie.extract.contexts import Context
 
@@ -135,8 +153,8 @@ def test_article_retry_keeps_its_plan_and_reuses_completed_calls():
     old_plan = deepcopy(lease.plans["article-contexts"])
     old_units = deepcopy(lease.units)
     lease.attempt = str(uuid4())
-    extract = lambda router, counter: run.dispatch(None, source, request, router,
-        counter={"fields": counter, "reasoning": counter})
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
     result = finish(lease, chat, extract)
     assert result["records"] == [{"title": "Target"}]
     assert len(result["value_contexts"][0]) == 1
@@ -161,7 +179,8 @@ def test_each_method_uses_call_checkpoints_and_retains_validated_values(tmp_path
         source=unified_evidence("1. Hill. Material: gold. Gilded. Find: bead (2)","2. Valley. Material: flint.")
         request=unified_request()
         chat=CountingChat(Model(source))
-        extract=lambda router,counter: run.dispatch(None,source,request,router,counter=counter,chunks=2)
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter=counter, chunks=2)
     else:
         source=evidence(passages(["1. Hill 1827.","2. Valley 1828."]))
         request=run.ExtractRequest(schema=SCHEMA,options={"strategy":"article" if method=="article" else "catalog"})
@@ -172,7 +191,8 @@ def test_each_method_uses_call_checkpoints_and_retains_validated_values(tmp_path
                 return {key:{"label":"NONE","attribution":False} for key in schema["properties"]}
             return {"site":"Hill","year":1827}
         chat=CountingChat(answer)
-        extract=lambda router,counter: run.dispatch(None,source,request,router,counter={"fields":counter,"reasoning":counter})
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter={"fields":counter,"reasoning":counter})
     chat.max_tokens=1024
     tree=request.schema_.model_dump(by_alias=True,exclude_none=True)
     lease=MemoryLease(tree)
@@ -197,7 +217,8 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
         source = unified_evidence(f"1. Hill. {claim}.", f"2. Valley. {claim}.")
         request = unified_request(tree)
         chat = CountingChat(Model(source, entry=lambda *_: {"selected": {"value": boolean, "quote": claim}}))
-        extract = lambda router, counter: run.dispatch(None, source, request, router, counter=counter)
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter=counter)
     else:
         source = evidence(passages([f"1. Hill. {claim}.", f"2. Valley. {claim}."]))
         request = run.ExtractRequest.model_validate({"schema": tree, "options": {
@@ -211,13 +232,11 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
             return {"selected": boolean}
 
         chat = CountingChat(answer)
-        extract = lambda router, counter: run.dispatch(None, source, request, router,
-                                                       counter={"fields": counter, "reasoning": counter})
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
     lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
     result = finish(lease, chat, extract)
-    final_values = [value for publication in lease.publications.values()
-                    if publication["coverage"].get("processingComplete") is True
-                    for value in publication["values"]]
+    final_values = final_snapshot(lease)["values"]
     assert final_values
     assert all(value["modelValue"] is boolean and value["processing"] == "saved" for value in final_values)
     assert all(value["grounding"] == ("grounded" if method == "unified" else "ungrounded")
@@ -238,17 +257,18 @@ def test_catalog_publishes_an_unmatched_reading_for_review():
 
     finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
 
-    (saved,) = [field for publication in lease.publications.values()
-                if publication["coverage"].get("processingComplete") is True for field in publication["values"]]
+    saved, = final_snapshot(lease)["values"]
     assert (saved["modelValue"], saved["processing"], saved["grounding"], saved["evidence"]) == (
         value, "saved", "ungrounded", [])
 
 
 def linked_while_running(lease):
     """Each value's Evidence as published before, and with, the final publication."""
-    linked=lambda complete: {value["id"]:value["evidence"] for publication in lease.publications.values()
-        if publication["coverage"].get("processingComplete") is complete for value in publication["values"] if value["evidence"]}
-    return linked(False),linked(True)
+    running = {value["id"]: value["evidence"] for publication in lease.publications.values()
+               if publication["coverage"].get("processingComplete") is False
+               for value in publication["values"] if value["evidence"]}
+    final = {value["id"]: value["evidence"] for value in final_snapshot(lease)["values"] if value["evidence"]}
+    return running, final
 
 
 def test_unified_entry_publishes_its_final_evidence_before_the_run_finishes():
@@ -279,9 +299,11 @@ def test_unified_planning_shows_discovery_progress_until_its_records_are_planned
     request=unified_request()
     lease=MemoryLease(request.schema_.model_dump(by_alias=True,exclude_none=True))
     chat=CountingChat(Model(source))
-    extract=lambda router,counter: run.dispatch(None,source,request,router,counter=counter)
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter=counter)
     def plan():
-        counter=Counter();planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
+        counter=Counter()
+        planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
         try:
             extract(Router(chat,chat,planner),counter)
         except NeedsCall:
@@ -317,7 +339,8 @@ def test_a_paused_unified_run_plans_on_without_its_execution_record():
     request=unified_request()
     lease=MemoryLease(request.schema_.model_dump(by_alias=True,exclude_none=True))
     lease.intent="PAUSE"
-    counter=Counter();planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
+    counter=Counter()
+    planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
     stages,call=[],lease.call
     lease.call=lambda name,*args:(stages.append(args[1]) if name=="publish_plan" else None,call(name,*args))[1]
     with pytest.raises(Boundary):
@@ -359,9 +382,10 @@ def test_article_grounding_batch_publishes_its_links_before_the_run_finishes():
 def test_empty_final_publication_saves_completion_proof_without_inventing_values(complete):
     lease=MemoryLease({"recordDescription":"document","schemaNodes":[]})
     publish_final(lease,{"records":[],"completeness":{"processing":complete}})
-    final=next(iter(lease.publications.values()))
+    final, = lease.publications.values()
     assert final["values"]==[]
     assert final["coverage"]["finalizedAttempt"]["complete"] is complete
+    assert final["coverage"]["diagnostics"] == {"completeness": {"processing": complete}}
 
 
 def test_capture_freezes_guidance_before_provider_and_pause_refuses_new_units():
@@ -377,11 +401,13 @@ def test_capture_freezes_guidance_before_provider_and_pause_refuses_new_units():
     candidate={"id":"correction","fieldId":"field","meaning":field_meaning(node),
                "value":{"title":"corrected without Evidence","site":None},"grounded":False,"node":node}
     lease.candidates=[{"id":"revision","candidate":candidate}]
-    chat=CountingChat(lambda *_:{"title":"target"});chat.max_tokens=10
+    chat=CountingChat(lambda *_:{"title":"target"})
+    chat.max_tokens=10
     args=dict(stage="record",record=0,system="Read target only",user="source",schema={"type":"object"})
     with pytest.raises(NeedsCall):
         CapturePlanner(lease,{"fields":Counter()}).complete(chat,**args)
-    unit=next(iter(lease.units.values()));captured=deepcopy(unit["input"])
+    unit=next(iter(lease.units.values()))
+    captured=deepcopy(unit["input"])
     assert captured["request"]["examples"]==[candidate]
     system = captured["request"]["body"]["system"]
     assert "Researcher note." in system and "corrected without Evidence" in system
@@ -800,7 +826,8 @@ def test_entry_replies_may_use_the_context_their_counted_input_leaves():
     source=unified_evidence(*(f"{n}. Site{n}. Material: m{n}." for n in range(1,5)))
     request=unified_request()
     lease=MemoryLease(request.schema_.model_dump(by_alias=True,exclude_none=True))
-    extract=lambda router,counter: run.dispatch(None,source,request,router,counter=counter,chunks=2)
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter=counter, chunks=2)
     result,_,_=drive(lease,CountingChat(Model(source)),extract,2)
     entries=[unit["input"]["request"] for unit in lease.units.values() if unit["descriptor"]["stage"]=="entry"]
     assert entries and all(each["body"]["max_tokens"]==each["budget"]["context"]-each["budget"]["counted"]>4096
@@ -889,12 +916,12 @@ def test_article_disagreement_survives_every_publication_and_replay():
     request, source = disagreement_article_input(grounding="quoted")
     lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
     chat = CountingChat(disagreement_article_reply)
-    extract = lambda router, counter: run.dispatch(None, source, request, router,
-        counter={"fields": counter, "reasoning": counter})
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
     result = finish(lease, chat, extract)
     assert len(result["value_contexts"][0]) == 3
     publications = list(lease.publications.values())
-    finished = next(saved for saved in reversed(publications) if saved["coverage"].get("processingComplete"))
+    finished = final_snapshot(lease)
     expected = {v["fieldId"]: v["disagreement"] for v in finished["values"] if "disagreement" in v}
     assert set(expected) == {"title-id", "year-id"}
     assert publications[-1]["coverage"]["finalizedAttempt"]["complete"] is True
@@ -932,8 +959,7 @@ def test_a_disagreements_retained_values_do_not_depend_on_start_page():
         result = finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router,
             counter={"fields": counter, "reasoning": counter}))
         assert len(result["value_contexts"][0]) == 3
-        finals.append(next(saved["values"] for saved in reversed(lease.publications.values())
-            if saved["coverage"].get("processingComplete")))
+        finals.append(final_snapshot(lease)["values"])
     assert any("disagreement" in value for value in finals[0])
     assert all(each == finals[0] for each in finals)
 
@@ -977,7 +1003,7 @@ def test_article_document_fields_wait_for_every_context(failed_second):
     assert result["records"][0]["filename"] == "bauer.pdf"
     snapshots = list(lease.publications.values())
     field_values = [(saved["coverage"], value) for saved in snapshots for value in saved["values"]
-                    if saved["coverage"].get("primaryScope") == "document-fields"]
+                    if value["node"].get("valueSource") in ("document", "source-filename")]
     titles = [(coverage, value) for coverage, value in field_values if value["fieldId"] == "title"]
     first_coverage, first = titles[0]
     assert first["modelValue"] == "First title"

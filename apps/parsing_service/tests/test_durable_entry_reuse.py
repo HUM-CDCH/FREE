@@ -117,7 +117,10 @@ class Attempt:
             if self.plan() is not None:
                 self.lease.state["recordScopes"] = self.planner.scopes
                 self.planned = dict(self.lease.publications)
-                publish_final(self.lease, self.result)
+                before_final = len(self.routines)
+                publish_final(self.lease, {**self.result, "started": "fixed-replay-clock", "seconds": 0})
+                assert [name for name, _ in self.routines[before_final:]] == ["historical_coverage", "publish_snapshot"]
+                assert len(self.lease.publications.keys() - self.planned.keys()) == 1
                 return self.result
             self.step()
         raise AssertionError("the attempt never finished")
@@ -132,10 +135,8 @@ def observable(attempt):
             "descriptors": {key: unit["descriptor"] for key, unit in attempt.lease.units.items()},
             "plans": {stage: plan["digest"] for stage, plan in attempt.lease.plans.items()},
             "publications": {identity: digest(each) for identity, each in getattr(attempt, "planned", {}).items()},
-            # the final publication's diagnostics hold the run's clock (`started`, `seconds`): compared without them
-            "final": sorted(digest([each["values"], {k: v for k, v in each["coverage"].items() if k != "diagnostics"}])
-                            for identity, each in attempt.lease.publications.items()
-                            if identity not in getattr(attempt, "planned", attempt.lease.publications)),
+            "final": {identity: digest(each) for identity, each in attempt.lease.publications.items()
+                      if identity not in getattr(attempt, "planned", attempt.lease.publications)},
             "artifact": untimed(attempt.result) if attempt.result is not None else None}
 
 
