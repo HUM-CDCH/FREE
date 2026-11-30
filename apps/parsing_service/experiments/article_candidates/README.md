@@ -1,6 +1,6 @@
 # Article candidate comparison · issue 428
 
-The [frozen registration](REGISTRATION.md) defines the draw, two model roles, methods, scoring and M9 gate. Its dated amendments ([01](AMENDMENT-01.md), [02](AMENDMENT-02.md), [03](AMENDMENT-03.md), [04](AMENDMENT-04.md), [05](AMENDMENT-05.md)) govern where they differ. The deciding run's outcome is in [RESULT.md](RESULT.md). This directory runs independently of Studio and the worker. The baseline dispatches the production Article method. The experimental reader asks for typed values, exact quotes and labelled passage/cell origins at the first read. Its resolver sees all validated alternatives for a field and selects observed IDs. It records rejected quotes, unresolved conflicts and failed calls. Context admission can differ because the two requests have different lengths.
+The [frozen registration](REGISTRATION.md) defines the draw, two model roles, methods, scoring and M9 gate. Its dated amendments ([01](AMENDMENT-01.md), [02](AMENDMENT-02.md), [03](AMENDMENT-03.md), [04](AMENDMENT-04.md), [05](AMENDMENT-05.md), [06](AMENDMENT-06.md)) govern where they differ. The registered packet-only result and the first review's sensitivity analysis are in [RESULT.md](RESULT.md). This directory runs independently of Studio and the worker. The baseline dispatches the production Article method. The experimental reader asks for typed values, exact quotes and labelled passage/cell origins at the first read. Its resolver sees all validated alternatives for a field and selects observed IDs. It records rejected quotes, unresolved conflicts and failed calls. Context admission can differ because the two requests have different lengths.
 
 ## How to run the comparison
 
@@ -60,30 +60,46 @@ print(*sorted(dois, key=lambda d: (sha256(("20261129/" + d).encode()).digest(), 
 PY
 ```
 
-Screen in order under the registration. Document the PDF rights and provenance, related-family and exposure checks, and the eligibility decision for every screened DOI. Use a native generation of the full born-digital PDF for both arms. FREE's automatic route can supplement artwork with OCR, so explicitly select the existing native transcriber when preparing the research inputs. Keep values lost in transcription in the gold denominator. If preparation fails after selection, retain the failure and stop the deciding run.
+Screen in order under the registration. Document the PDF rights and provenance, related-family and exposure checks, and the eligibility decision for every screened DOI. Give both arms the same full-PDF generation. AMENDMENT-05 fixes the route for these papers. Force native for seven. For `pone-0218326`, `pone-0236961`, `pone-0248803`, `pone-0254360` and `pone-0263823`, use production's `ocr.resolve` and convert all crops it selects. Stop if it does not select hybrid for one of those five, or if the prescribed conversion fails. Retain the failure and keep the selected paper and its gold denominator.
 
-For each eligible study, save the licence-cleared publisher PDF at `$U2/holdout/<id>/input.pdf`. The following builds the registered native generations once, before review. It uses the production conversion stage on the local CPU. The input folder names are the document IDs used in the manifest.
+For each eligible study, save the licence-cleared publisher PDF at `$U2/holdout/<id>/input.pdf` in the fresh study directory. Before hybrid conversion, verify the running OCR deployment and save its serving receipt, including `models_key`, `served_model_id`, `image_digest`, `model_revision` and `launch_args`. Set `U2_OCR_RECEIPT` to that file and `U2_OCR_URL` to the verified server's chat-completions URL. Each hybrid run below writes `$U2/holdout/<id>/ocr-receipt.json` beside the paper. Retain these receipts alongside the extraction deployment record.
 
 ```sh
-uv run --no-sync python - "$U2/holdout" <<'PY'
+PYTHONPATH=. uv run --no-sync python - "$U2/holdout" <<'PY'
+import json
+import os
 import sys
 from pathlib import Path
+from experiments.article_candidates.compare import HYBRID
 from kei_exp.kie.runner import convert
-from kei_exp.transcription.types import Execution
+from kei_exp.kie.stages.ocr import resolve
+from kei_exp.transcription.types import Execution, RunParams
+
 pdfs = sorted(Path(sys.argv[1]).glob("pone-*/input.pdf"))
-if len(pdfs) != 12:
+if len(pdfs) != 12 or not HYBRID <= {pdf.parent.name for pdf in pdfs}:
     raise ValueError("prepare the 12 selected publisher PDFs first")
+receipt = Path(os.environ["U2_OCR_RECEIPT"]).read_bytes()
+pins = json.loads(receipt)
 for pdf in pdfs:
     result = pdf.parent / "result"
     result.mkdir(exist_ok=False)
-    convert(Execution(pdf=pdf, transcriber="native", model=None, repo=None, url=None,
-                      cut="none", layout_model=None, crop_dpi=None, max_image_size=None,
-                      max_output_tokens=None, stream=False, pages=None, debug_dir=None,
-                      result_dir=result, page_source="pdf", ingest_dir=None))
+    if pdf.parent.name in HYBRID:
+        execution = resolve(RunParams(pdf=pdf, model=pins["models_key"], url=os.environ["U2_OCR_URL"],
+                                      result_dir=result, page_source="pdf"))
+        if execution.transcriber != "hybrid" or execution.repo != pins["served_model_id"]:
+            raise ValueError(f"expected the pinned hybrid route for {pdf.parent.name}")
+        with (pdf.parent / "ocr-receipt.json").open("xb") as target:
+            target.write(receipt)
+    else:
+        execution = Execution(pdf=pdf, transcriber="native", model=None, repo=None, url=None,
+                              cut="none", layout_model=None, crop_dpi=None, max_image_size=None,
+                              max_output_tokens=None, stream=False, pages=None, debug_dir=None,
+                              result_dir=result, page_source="pdf", ingest_dir=None)
+    convert(execution)
 PY
 ```
 
-Use IDs of the form `pone-0123456` derived from the DOI suffix, including leading zeros. Once the independent reviewers agree, put one exhaustive gold file per selected study beside its pinned native run. For example, the following illustrates the reference format with invented text. A support path begins at the one document root. Multiple admissible citations can share a path. For a printed fact lost in the canonical source use `{"path":["publication_year"],"page":1,"quote":"Published 2022","unavailable":true}`.
+Use IDs of the form `pone-0123456` derived from the DOI suffix, including leading zeros. Once the independent gold reviewers agree, put one exhaustive gold file per selected study beside its pinned run. For example, the following illustrates the reference format with invented text. A support path begins at the one document root. Multiple admissible citations can share a path. For a printed fact lost in the canonical source use `{"path":["publication_year"],"page":1,"quote":"Published 2022","unavailable":true}`.
 
 ```json
 {
@@ -110,11 +126,13 @@ u2_compare collect "$U2/holdout/manifest.json" "$U2/holdout/cells"
 u2_compare review "$U2/holdout/manifest.json" "$U2/holdout/cells" "$U2/holdout/packet.json"
 ```
 
-Give each reviewer the opaque-ID packet, original PDFs and pinned sources. Keep the cell files, arm labels, scores and other reviewer's votes sealed. Record a verdict for each offered claim and citation against its source. Reconcile the two sets of votes or obtain a third deciding vote. Archive the signed decision file as `judgments.json`, a JSON object mapping **every** packet row ID to `true` or `false`. A substring match or a correct value in another paragraph alone earns no support.
+For support review, give two fresh, independent reviewers **only** the opaque-ID packet, the field definitions from `holdout-schema.json` and [`PACKET-GUIDE.md`](PACKET-GUIDE.md). Each judges every row using its quote, passage and offered context. A supported value must belong to the specified field, identity and the paper's own study. Keep PDFs, other sources, gold, arm labels and cell files out of the review.
+
+Keep agreed answers. If votes differ, give a fresh adjudicator the same materials, the two vote files and [`PACKET-ADJUDICATE.md`](PACKET-ADJUDICATE.md) to settle those rows. Check each session's log for reads outside its review directory as AMENDMENT-01 requires. Archive votes, pre-adjudication agreement, decisions and any flags under `support-review-packet/`. An agreed row flagged by the adjudicator keeps its original answer. Save the final `judgments.json` there as a map of **every** packet row ID to `true` or `false`.
 
 ```sh
 u2_compare score "$U2/holdout/manifest.json" "$U2/holdout/cells" \
-    "$U2/holdout/judgments.json" > "$U2/holdout/scores.json"
+    "$U2/holdout/support-review-packet/judgments.json" > "$U2/holdout/support-review-packet/scores.json"
 ```
 
 Inspect `paired_intervals`, `per_arm`, per-document failures/costs, and `m9_gate`. A completed cell that failed remains in its pair. An interrupted/incomplete collection cannot decide M9. Preserve its original receipts. A review of an additional population or a changed method requires a new registration and fresh families.
