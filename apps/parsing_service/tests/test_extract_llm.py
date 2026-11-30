@@ -157,6 +157,26 @@ def test_parse_json_names_the_reply_it_could_not_read():
         parse_json("Sure! Here is the data")
 
 
+@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "1e400",
+                                   r'"\ud800"', r'{"\udfff": 1}', r'["\ud800"]'])
+def test_parse_json_rejects_non_finite_numbers_and_unpaired_surrogates(text):
+    with pytest.raises(ModelOutputError, match="did not return JSON"):
+        parse_json(text)
+
+
+def test_parse_json_preserves_a_supplementary_character():
+    assert parse_json(r'"\ud83d\ude00"') == "😀"
+
+
+def test_parse_json_reports_a_decoder_recursion_error_as_a_model_error(monkeypatch):
+    def too_deep(*args, **kwargs):
+        raise RecursionError("nesting exceeds the decoder limit")
+
+    monkeypatch.setattr(llm.json, "loads", too_deep)
+    with pytest.raises(ModelOutputError, match="did not return JSON"):
+        parse_json("[]")
+
+
 def test_the_settings_come_from_the_environment():
     assert llm.EXTRACT_URL.endswith("/v1/chat/completions") and isinstance(llm.EXTRACT_TIMEOUT, float)
     assert json.dumps(llm.EXTRACT_MODEL)  # a string

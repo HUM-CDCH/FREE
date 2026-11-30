@@ -11,15 +11,15 @@ import zlib
 from bisect import bisect_right
 from dataclasses import asdict, dataclass
 
-_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)  # as llm.parse_json
+_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)  # also scan older captures' envelope whitespace
 _FENCE = re.compile(r"```(?:json)?\s*")  # matched at a position: `\A` would only match at the string's start
 _LITERAL = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null")
 
 
 def json_spans(text: str) -> tuple[dict, set] | None:
     """The UTF-8 byte span of every scalar payload in a reply, by JSON path: a string's characters inside its quotes,
-    a number's or literal's spelling; null has none. Also the paths a duplicate key makes ambiguous. None when the reply
-    is not one JSON value inside the wrappers `llm.parse_json` removes."""
+    a number's or literal's spelling; null has none. Also the paths a duplicate key makes ambiguous. None when the
+    scanner cannot locate the spans. `llm.parse_json` decides whether extraction accepts the captured reply."""
     offsets = [0]
     for character in text:
         offsets.append(offsets[-1] + len(character.encode()))
@@ -258,7 +258,7 @@ def capture_scores(text, content):
             offset = ends[first - 1] if first else 0
             covered = tokens[first:bisect_right(ends, end - 1) + 1]
             score = token_scores({"tokens": covered, "text_tokens": len(covered)}, (start - offset, end - offset))
-        # PostgreSQL cannot store NUL; the coordinator replaces that codepoint in parsed output and object keys.
+        # The coordinator replaces NUL and surrogate code points in stored strings, including object keys.
         # Bind the raw path and typed scalar before storage, so a transformed value can only abstain.
         literal = encoded[start:end]
         if encoded[start-1:start] == b'"':
@@ -381,7 +381,7 @@ def capture_evidence(text, logprobs):
     try:
         scores = capture_scores(text, content)
     except (UnicodeError, OverflowError, RecursionError):
-        # Valid JSON can contain unpaired surrogates or extreme numbers. The extractor owns its reply policy.
+        # Captures also retain raw replies that the extractor rejects.
         scores = {"version": 1, "reason": "unparsed"}
     return {**scores, "responseDigest": hashlib.sha256(evidence).hexdigest(),
             "zlibBase64": base64.b64encode(zlib.compress(evidence)).decode("ascii")}

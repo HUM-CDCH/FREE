@@ -163,6 +163,7 @@ def captured_extraction(monkeypatch, source, request, model, content=probabiliti
             return super().call(name, *args)
 
     lease = Lease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    lease.state["selection"]["resolved"] = {"options": {"strategy": request.options.strategy}}
     lease.token_rows = {}
     lease.state["effective"].update(models={role: provider for role in ("fields", "reasoning")},
                                     protocols={"reviewToken": capability(provider)})
@@ -498,6 +499,89 @@ def test_article_whole_number_float_keeps_its_score_only_when_its_type_is_preser
         assert type(row["modelValue"]) is int
         assert row["reason"] == "coerced" and row["score"] is None
     assert row["sources"][0]["captureId"] == capture.capture_id
+
+
+@pytest.mark.parametrize("stage", ["document", "record"])
+def test_article_array_validation_keeps_the_score_of_each_surviving_occurrence(monkeypatch, stage):
+    from kei_exp.kie.extract import article, stages
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, reading_rows
+    from tests.test_extract_stages import FixedCounter, evidence
+
+    nodes = [{"name": "years", "id": "years", "type": "array", "itemType": "integer"},
+             {"name": "title", "id": "title", "type": "string"}]
+    if stage == "document":
+        nodes = [{**node, "valueSource": "document"} for node in nodes]
+    schema = Schema.model_validate({"recordDescription": "Article", "schemaNodes": nodes})
+    raw = {"years": [1827.0, "bad", 1828], "title": 1}
+    text = json.dumps(raw)
+    capture = CapturedAnswer(raw, "capture", capture_evidence(text, {"content": probabilities(text)}))
+    call = Call(stage, None if stage == "document" else 0, 10, 5, 0.1, "stop", True)
+    # Exercise both immutable capture paths and an already materialized Reading.
+    answer = capture if stage == "document" else conformed_reading(capture, raw)
+    monkeypatch.setattr(stages, "complete", lambda *args, **kwargs: (answer, [call]))
+    source = evidence()
+    if stage == "document":
+        fields, _, issues = stages.extract_document(source, schema, None, counter=FixedCounter())
+    else:
+        fields, _, issues = stages.extract_record(source.passages, schema, None, counter=FixedCounter(),
+                                                  record=0, read_fields=article._typed_reading)
+    assert fields == {"years": [1827, 1828], "title": None} and type(fields["years"][0]) is int
+    assert [(issue.code, issue.record, json.loads(issue.detail)) for issue in issues] == [
+        ("invalid_value", call.record, {"path": ["years", 1], "value": "bad"}),
+        ("invalid_value", call.record, {"path": ["title"], "value": 1})]
+    first, second = reading_rows(fields, 0)
+    assert first["reason"] == "coerced" and first["score"] is None
+    assert first["sources"][0]["path"] == ["years", 0]
+    original = capture.source(("years", 2), 1828)
+    assert second["path"] == ["records", 0, "years", 1]
+    assert fields.sources[("years", 1)] == [original] and second["score"] == original["mean"] > 0
+
+
+def test_article_nested_arrays_keep_raw_leaf_paths_across_both_compactions():
+    from kei_exp.kie.extract.article import _typed_reading
+    from kei_exp.kie.extract.schema import Node
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer
+
+    node = Node(id="rows", name="rows", type="array", children=[
+        Node(id="names", name="names", type="array", item_type="string")])
+    raw = {"rows": [7, {"names": [1, "Echo", None, "Echo"]}, {"names": [False]}]}
+    text = json.dumps(raw)
+    capture = CapturedAnswer(raw, "capture", capture_evidence(text, {"content": probabilities(text)}))
+    fields, issues = _typed_reading(capture, [node])
+    assert fields == {"rows": [{"names": ["Echo", "Echo"]}, {"names": None}]}
+    assert [json.loads(issue.detail) for issue in issues] == [
+        {"path": ["rows", 0], "value": 7}, {"path": ["rows", 1, "names", 0], "value": 1},
+        {"path": ["rows", 2, "names", 0], "value": False}]
+    assert fields.sources == {("rows", 0, "names", index): [capture.source(("rows", 1, "names", original), "Echo")]
+                              for index, original in enumerate([1, 3])}
+
+
+def test_offline_article_tracer_scores_the_original_index_after_validation(monkeypatch, tmp_path):
+    from experiments.review_signals.lineage import Tracer, TokenScores
+    from tests.helpers.chat import FakeChat
+    from tests.test_extract_stages import FixedCounter, evidence, extract_over
+
+    request = run.ExtractRequest(schema={"recordDescription": "Article", "schemaNodes": [
+        {"id": "years", "name": "years", "type": "array", "itemType": "integer"}]},
+        options={"strategy": "article"})
+    monkeypatch.setattr("kei_exp.kie.extract.tokens.counter_for", lambda _: FixedCounter())
+    tracer = Tracer(tmp_path)
+    tracer.last = "fields-0001"
+    seen = []
+
+    def reply_doubt(call, path):
+        seen.append((call, path))
+        return TokenScores(mean=0.25, maximum=0.5)
+
+    monkeypatch.setattr(tracer, "reply_doubt", reply_doubt)
+    with tracer.article():
+        extract_over(evidence(), request, FakeChat(lambda *_: {"years": [1827.0, "bad", 1828]}))
+    scores = tracer.article_doubts()
+    assert scores[("years", 0)]["reason"] == "coerced"
+    assert scores[("years", 1)]["doubt"] == 0.25
+    assert seen == [("fields-0001", ("years", 2))]
 
 
 def test_catalog_document_list_scores_follow_raw_occurrences_after_compaction(monkeypatch):

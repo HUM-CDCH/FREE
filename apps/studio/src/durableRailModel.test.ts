@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import type { DurablePage, EvidenceLink } from 'extraction/durable-types'
 import { durableRailModel, durableRailRow, markValueId, ownsMark, partKey, reviewPriority, valueParts, type RetainedValue } from './durableRailModel'
-import { checkReason, hasPriority, oneByOneQueue, rowReason } from './reviewQueue'
+import { assessmentNotes, checkReason, hasPriority, oneByOneQueue, rowReason } from './reviewQueue'
 import { partState } from './partReview'
 
 const value=(overrides:Partial<RetainedValue>={}):RetainedValue=>({
@@ -151,6 +151,28 @@ it('ranks only the assessed scalar and distinguishes unanimous abstention from o
   expect(queue.map(item=>[item.row.value,checkReason(item.row)])).toEqual([
     ['b','No automatic signal available'],['c','Uncertain model reading'],['a',null],['d',null],
   ])
+})
+
+it.each([
+  {status: 'ok', labels: [1], priority: 'supported'},
+  {status: 'ok', labels: [0], priority: 'unsupported'},
+  {status: 'ok', labels: [0, 1], priority: 'uncertain'},
+  {status: 'unavailable', labels: [null], priority: 'failed'},
+  {status: 'no_evidence', labels: [null], priority: 'to-verify'},
+  {status: null, labels: [], priority: null},
+] as const)('describes abstaining model and field checks with support priority $priority', ({status, labels, priority}) => {
+  const saved = value()
+  const path = saved.path
+  saved.links = [{resultPath: path, evidenceAnchorId: 'anchor', verbatim: true}]
+  saved.check = {protocol: 2, judgments: [
+    {technique: 'token', path, status: 'unavailable', label: null},
+    {technique: 'embedding', path, status: 'unavailable', label: null},
+  ], support: status ? {protocol: 1, model: {}, judgments: labels.map(label => judgment(path, status, label))} : undefined}
+  const row = durableRailRow(saved, null)
+  expect(row.priority).toBe(priority)
+  const text = status === 'ok' ? 'Model and field checks unavailable' : 'No automatic signal available'
+  expect(assessmentNotes(row).map(note => note.text)).toEqual([text])
+  expect(checkReason(row)).toBe(priority === 'unsupported' ? 'The source may not support it' : text)
 })
 
 it('reads opposite labels for one scalar as uncertain, never as unsupported, and no label as no verdict',()=> {

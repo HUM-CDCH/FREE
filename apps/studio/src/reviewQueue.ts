@@ -35,8 +35,15 @@ const ASSESSMENT = {
     advice: 'The available techniques could not assess this value. Check it in the source.', caveat: 'no assessment' },
 } satisfies Record<string, ReviewReason>
 
+const PARTIAL_UNAVAILABLE: ReviewReason = { rank: 3, text: 'Model and field checks unavailable', short: 'checks unavailable',
+  advice: 'The model and field checks could not assess this value. Check it in the source.', caveat: 'partial assessment' }
+
+const hasSupportVerdict = (priority: RailRow['priority']) =>
+  priority === 'supported' || priority === 'unsupported' || priority === 'uncertain'
+
 export const assessmentNotes = (row: RailRow): ReviewReason[] =>
-  (row.assessmentReasons ?? []).map(technique => ASSESSMENT[technique])
+  (row.assessmentReasons ?? []).map(technique =>
+    technique === 'unavailable' && hasSupportVerdict(row.priority) ? PARTIAL_UNAVAILABLE : ASSESSMENT[technique])
 
 /** The reason a value asks to be checked first, or none. A check that failed, could not run or never ran gives none:
  *  no verdict is not a verdict against the value, so it keeps its document place, as a supported one does. It reads the
@@ -176,7 +183,7 @@ export const LEARN_AFTER = 3
  *  shortcut: three is a placeholder, no review decisions exist yet to set it from; calibrate when they do. */
 export function settledReasons(tallies: ReadonlyMap<string, ReasonTally>, kept: ReadonlySet<string>): Set<string> {
   if ((tallies.get('')?.wrong ?? 0) > 0) return new Set()
-  return new Set([NOT_EXACT, UNSUPPORTED, DISAGREE, ...Object.values(ASSESSMENT)].map((reason) => reason.text).filter((reason) => {
+  return new Set([NOT_EXACT, UNSUPPORTED, DISAGREE, PARTIAL_UNAVAILABLE, ...Object.values(ASSESSMENT)].map((reason) => reason.text).filter((reason) => {
     const tally = tallies.get(reason)
     return tally !== undefined && !kept.has(reason) && tally.wrong === 0 && tally.fine >= LEARN_AFTER
   }))

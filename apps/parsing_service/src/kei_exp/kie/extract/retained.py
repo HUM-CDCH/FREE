@@ -1,9 +1,11 @@
 """Retained values are produced from validated stage objects, never debug files."""
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.durable import canonical, digest
 from kei_exp.kie.extract.schema import Schema, conform, typed
 
@@ -12,9 +14,11 @@ def record_identity(source_revision: str, scope) -> str:
     return digest(["record", source_revision, scope])
 
 
-def saved_record(router, fields: dict, scope, *, record: int = 0, links=(), primary=(), disagreements=()):
+def saved_record(router, fields: dict, scope, *, record: int = 0, links=(), primary=(), disagreements=(),
+                 item_segments=None):
     if getattr(router,"runtime",None) is not None:
-        router.runtime.saved_record(fields, scope, record=record, links=links, primary=primary, disagreements=disagreements)
+        router.runtime.saved_record(fields, scope, record=record, links=links, primary=primary,
+                                    disagreements=disagreements, item_segments=item_segments)
 
 
 def discovering(router, found, lines):
@@ -40,14 +44,25 @@ def plan_records(router, stage, scopes, *, partial=False):
         router.runtime.plan_records(stage,scopes,partial=partial)
 
 
-def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, fresh_subtrees=None, names=()):
+def _item_key(value):
+    """Compare JSON objects independent of key order and numbers by their stored decimal value."""
+    if isinstance(value, dict):
+        return frozenset((name, _item_key(item)) for name, item in value.items())
+    if isinstance(value, list):
+        return tuple(_item_key(item) for item in value)
+    return scalar_key(value)
+
+
+def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, reread: bool = False,
+                       fresh_subtrees=None, matched_subtrees=None, historical_segments=frozenset(),
+                       item_segments=None, names=()):
     """Merge one adopted Article value. On request, record (reading path, published path) for each
-    complete subtree actually taken from the new reading. Conflict paths use schema IDs; reading paths use names."""
+    fresh or confirmed subtree. Only fresh subtrees supply token signals. Conflict paths use schema IDs."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
         if later is not None and later not in held[path]:
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
         return None
-    if later is None or later == earlier:
+    if later is None:
         return earlier
     if earlier is None:
         if fresh_subtrees is not None:
@@ -55,12 +70,35 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, f
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
-                    conflicts, held, (*path, child["id"]), fresh_subtrees=fresh_subtrees, names=(*names, child["name"]))
+                    conflicts, held, (*path, child["id"]), reread=reread,
+                    fresh_subtrees=fresh_subtrees, matched_subtrees=matched_subtrees, names=(*names, child["name"]),
+                    historical_segments=historical_segments, item_segments=item_segments)
                 for child in node.get("children", [])}
     if node["type"] == "array":
-        if fresh_subtrees is not None:
-            fresh_subtrees.extend(((*names, i), (*names, len(earlier) + i)) for i in range(len(later)))
-        return [*earlier, *later]
+        # A reread can account for each historical occurrence once, in any order.
+        remaining = defaultdict(deque)
+        if reread:
+            for index, item in enumerate(earlier):
+                remaining[_item_key(item)].append(index)
+        merged = list(earlier)
+        for i, item in enumerate(later):
+            source = (*names, i)
+            segments = item_segments.get(source) if item_segments else None
+            if reread and not (historical_segments and segments and segments.isdisjoint(historical_segments)):
+                matches = remaining.get(_item_key(item))
+                if matches:
+                    index = matches.popleft()
+                    if matched_subtrees is not None:
+                        matched_subtrees.append((source, (*names, index)))
+                    continue
+            if fresh_subtrees is not None:
+                fresh_subtrees.append((source, (*names, len(merged))))
+            merged.append(item)
+        return merged
+    if later == earlier:
+        if matched_subtrees is not None:
+            matched_subtrees.append((names, names))
+        return earlier
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
     return earlier
 
@@ -73,7 +111,8 @@ def _at(node, value, path):
     return value
 
 
-def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
+def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh_subtrees=None,
+            matched_subtrees=None, historical_segments=frozenset(), item_segments=None):
     """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
     it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
     value."""
@@ -87,11 +126,84 @@ def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
         else:
             conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
                           for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
-    return merge_contribution(node, earlier, later, conflicts, held, fresh_subtrees=fresh_subtrees), [*carried, *kept], conflicts
+    value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, fresh_subtrees=fresh_subtrees,
+                               matched_subtrees=matched_subtrees, historical_segments=historical_segments,
+                               item_segments=item_segments)
+    return value, [*carried, *kept], conflicts
+
+
+def _adapt_evidence(old_node, node, old_evidence, record):
+    """Carry verified links and their anchor metadata through presentation renames."""
+    entries = []
+    for entry in old_evidence:
+        producer = entry["producer"]
+        path = producer["path"]
+        if path[:3] != ["records", record, old_node["name"]]:
+            continue
+        source, target = old_node, node
+        adapted = ["records", record, node["name"]]
+        for step in path[3:]:
+            if isinstance(step, int):
+                adapted.append(step)
+            else:
+                source = next(child for child in source["children"] if child["name"] == step)
+                target = next(child for child in target["children"] if child["id"] == source["id"])
+                adapted.append(target["name"])
+        entries.append({**entry, "producer": {**producer, "path": adapted}})
+    return entries
+
+
+def _remap_adopted_links(links, record, node_name, subtrees):
+    """Only links below a contributing reading path describe the published value."""
+    targets = dict(subtrees)
+    root = ("records", record, node_name)
+    entries = []
+    for link in links:
+        path = tuple(link.get("path", ()))
+        if path[:3] != root:
+            continue
+        suffix = path[3:]
+        for depth in range(len(suffix) + 1):
+            target = targets.get(suffix[:depth])
+            if target is not None:
+                entries.append({"anchorId": "a_" + link["segment"] + ("_" + link["cell"] if link.get("cell") else ""),
+                                "occurrenceIds": [], "producer": {**link, "path": [*root, *target, *suffix[depth:]]}})
+                break
+    return entries
+
+
+def _adopted_evidence(old, node, record, links, fresh, matched):
+    historical = _adapt_evidence(old["node"], node, old.get("evidence", []), record)
+    added = _remap_adopted_links(links, record, node["name"], fresh)
+    if old["grounding"] == "provisional" and matched:
+        covered = {tuple(entry["producer"]["path"]) for entry in historical}
+        added.extend(entry for entry in _remap_adopted_links(links, record, node["name"], matched)
+                     if tuple(entry["producer"]["path"]) not in covered)
+    unique = {}
+    for entry in [*historical, *added]:
+        producer = entry["producer"]
+        key = (entry["anchorId"], tuple(producer["path"]), producer.get("segment"), producer.get("cell"))
+        unique.setdefault(key, entry)
+    return list(unique.values())
+
+
+def _reading_segments(item_segments, links, record):
+    """Index provenance by field name and relative item path. Verified links take precedence."""
+    grounded = defaultdict(set)
+    for link in links:
+        path = tuple(link.get("path", ()))
+        for depth, step in enumerate(path[3:], start=3):
+            if isinstance(step, int):
+                grounded[path[:depth + 1]].add(link["segment"])
+    fields = defaultdict(dict)
+    for path, segments in ((item_segments or {}) | grounded).items():
+        if path[:2] == ("records", record):
+            fields[path[2]][path[3:]] = segments
+    return fields
 
 
 def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(), complete=False, field_ids=None,
-                    disagreements=()):
+                    disagreements=(), item_segments=None, republished_ids=()):
     """Compile this scope against the generation's pinned cut, including the fresh subtrees for token staging."""
     selection = state["selection"]
     raw = selection["schemaTree"]
@@ -104,6 +216,13 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
     completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
+    reread = scope == "document" and any(
+        v.get("grounding") == "provisional" or v["id"] in reprocess for v in prior.values()
+    )
+    completed_scopes = old_snapshot.get("coverage", {}).get("completedScopes", {})
+    historical_segments = {span["segment"] for entry in completed_scopes.values() if entry.get("scope") == "document"
+                           for span in entry.get("primary", [])} if reread else set()
+    reading_segments = _reading_segments(item_segments, links, record) if historical_segments else {}
     values, proposals, adopted_subtrees = [], {}, {}
     for node in raw["schemaNodes"]:
         if field_ids is not None and node["id"] not in field_ids:
@@ -113,39 +232,48 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
                         if entry["path"][0] == node["id"]]
         old = prior.get(node["id"])
         lineage = []
+        evidence = None
         if old and old["id"] not in reprocess:
             from kei_exp.kie.extract.durable import field_meaning, adapt_value
+            same_meaning = field_meaning(old["node"]) == field_meaning(node)
             # An identical completed rereading still finishes a provisional document field.
             confirms_document = (
                 complete and scope == "document-fields" and node.get("valueSource") == "document"
                 and node["name"] in produced and value == old["modelValue"]
                 and old["grounding"] == "provisional" and not completed_document_fields.get(old["id"])
-                and field_meaning(old["node"]) == field_meaning(node)
+                and same_meaning
+            )
+            adopts_article = scope == "document" and same_meaning
+            confirms_article = complete and adopts_article and (
+                old["grounding"] == "provisional" or old["id"] in republished_ids
             )
             # Empty remaining-source output never erases a saved contribution; a fresh disagreement is saved.
-            # Identical carried values retain their original selection too.
-            if not confirms_document and not disagreement and (
-                value is None or (value == old["modelValue"] and not (isinstance(value, list) and scope == "document"))
+            # Even an identical Article object can contain new occurrences in a disjoint reading.
+            merge_composite = adopts_article and isinstance(value, (list, dict))
+            backfill = adopts_article and old["grounding"] == "provisional" and bool(links)
+            if not confirms_document and not confirms_article and not backfill and not disagreement and (
+                value is None or (value == old["modelValue"] and not merge_composite)
             ):
                 continue
-            if confirms_document or field_meaning(old["node"]) == field_meaning(node):
+            if same_meaning:
                 conflicts = []
                 if scope == "document":
-                    adopted_subtrees[node["id"]] = []
+                    fresh, matched = [], []
+                    adopted_subtrees[node["id"]] = fresh
                     value, disagreement, conflicts = adopted(
                         node, adapt_value(old["node"], node, old["modelValue"]), old.get("disagreement", []),
-                        value, disagreement, fresh_subtrees=adopted_subtrees[node["id"]])
+                        value, disagreement, reread=reread, fresh_subtrees=fresh, matched_subtrees=matched,
+                        historical_segments=historical_segments, item_segments=reading_segments.get(node["name"]))
+                    evidence = _adopted_evidence(old, node, record, links, fresh, matched)
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
-                if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
+                if (not confirms_document and not confirms_article and value == old["modelValue"]
+                        and disagreement == old.get("disagreement", [])
+                        and (evidence is None or evidence == old.get("evidence", []))):
                     continue
                 lineage = [old_snapshot["id"] + ":" + old["id"]]
-        evidence = []
-        for link in links:
-            path = link.get("path", [])
-            if path[:3] == ["records", record, node["name"]]:
-                evidence.append({"anchorId": "a_" + link["segment"] + ("_" + link["cell"] if link.get("cell") else ""),
-                                 "occurrenceIds": [], "producer": link})
+        if evidence is None:
+            evidence = _remap_adopted_links(links, record, node["name"], [((), ())])
         # Composite values need leaf-by-leaf accounting before being called
         # grounded. A value published before the run completes stays
         # provisional even with its Evidence shown: adoption re-reads its record.
@@ -161,13 +289,13 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
 
 
 def publish_values(lease, fields: dict, scope, *, record=0, links=(), complete=False, primary=(), field_ids=None,
-                   metadata=None, historical=None, disagreements=()):
+                   metadata=None, historical=None, disagreements=(), item_segments=None):
     selection = lease.state["selection"]
     if historical is None:
         historical = lease.call("historical_coverage")
     values, proposals, _ = _compile_values(
         lease.state, fields, scope, historical=historical, record=record, links=links, complete=complete,
-        field_ids=field_ids, disagreements=disagreements)
+        field_ids=field_ids, disagreements=disagreements, item_segments=item_segments)
     publication = digest([selection["id"], scope, values, complete, primary, metadata, proposals])
     identity = str(UUID(publication[:32], version=5))
     coverage = {"sourceGeneration": lease.state["source"]["generation"], "primaryScope": scope,
@@ -204,9 +332,10 @@ def document_complete(result):
 
 
 def _reviewable_scalars(fields, nodes, proposals, record):
-    """The durable review keeps a single doubtful scalar, without promoting its proposed spans to Evidence.
-    The accepted-only artifact stays unchanged. Lists keep their existing occurrence identities; competing
-    proposals stay in diagnostics rather than choosing a reading on the researcher's behalf."""
+    """Unified fills an empty field in its Catalog record with one uncontested, schema-valid scalar value across proposals.
+    Each proposal and its spans stay in `proposed`. Only accepted links enter `evidence`.
+    Durable publication applies the same idempotent projection to the records in `publish_final`.
+    Lists keep their occurrence identities and competing proposals stay in diagnostics."""
     choices = {}
     for proposal in proposals:
         path = proposal["path"]
@@ -261,7 +390,7 @@ def publish_final(lease, result):
     """Publish all final readings, run diagnostics and attempt proof on one cut."""
     records = result["records"]
     metadata = {key: value for key, value in result.items()
-                if key not in ("records", "document_values", "reviewTokenSignals")}
+                if key not in ("records", "document_values", "reviewTokenSignals", "articleItemSegments")}
     selection = lease.state["selection"]
     raw_nodes = selection["schemaTree"]["schemaNodes"]
     historical = lease.call("historical_coverage")
@@ -295,6 +424,16 @@ def publish_final(lease, result):
     scopes = lease.state.get("recordScopes", {})
     if records and result["strategy"] == "catalog":
         record_nodes = Schema.model_validate(selection["schemaTree"]).record_nodes
+    republished_ids = set()
+    cut = historical.get("snapshot")
+    if records and result["strategy"] == "article" and cut:
+        # A partial root may append an item that resolution drops or grounding later matches to history.
+        # Even when the final merge equals the pinned cut, replace that live row. Its lineage also
+        # identifies the row after final publication, so retry compiles exactly the same snapshot.
+        latest = lease.call("read_latest_snapshot") or {}
+        republished_ids = {row["id"] for row in latest.get("values", []) if row["selectionId"] == selection["id"]
+                           and row["lineage"] == [cut["id"] + ":" + row["id"]]}
+    item_segments = {tuple(path): set(segments) for path, segments in result.get("articleItemSegments", ())}
     for index, fields in enumerate(records):
         scope = scopes.get(str(index), scopes.get(index))
         if result["strategy"] == "article":
@@ -304,7 +443,8 @@ def publish_final(lease, result):
         if result["strategy"] == "catalog":
             fields = _reviewable_scalars(fields, record_nodes, result.get("proposed", []), index)
         compile_scope(fields, scope, record=index, links=result.get("evidence", []),
-                      field_ids=record_ids, disagreements=result.get("disagreements", ()))
+                      field_ids=record_ids, disagreements=result.get("disagreements", ()),
+                      item_segments=item_segments, republished_ids=republished_ids)
     values = list(values_by_id.values())
     coverage = {"sourceGeneration": lease.state["source"]["generation"],
                 "finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],

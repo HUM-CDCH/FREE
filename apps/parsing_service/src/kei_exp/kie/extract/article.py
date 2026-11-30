@@ -28,9 +28,9 @@ from kei_exp.kie.extract.rendering import RENDERING_VERSION, structured_source
 from kei_exp.kie.extract.resolution import resolve
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, value_origins
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
-from kei_exp.kie.extract.schema import Schema, conform, typed
+from kei_exp.kie.extract.schema import Schema, conform
 from kei_exp.kie.extract.stages import (REPLY_TOKENS, Issue, extract_record,
-                                        record_request, leaves)
+                                        record_request, leaves, validated_reading)
 from kei_exp.kie.extract.tokens import BudgetUnavailable, TokenCounter, counters_for
 from kei_exp.kie.passages import Evidence, Passage, text_of
 
@@ -39,9 +39,9 @@ DOCUMENT_LABEL = "the whole document"
 
 
 class RootUnanswered(ValueError):
-    """No value context's call answered the document's root (each reply was cut off or unreadable, or the request was
-    refused before it was sent), so there is no root to publish: an all-null one would read as a document that states
-    nothing. Never retained; its message starts `article_root_unanswered:`. Some contexts answering is a partial root, with each failed context's `call_failed`."""
+    """No value context returned a usable JSON object. Publishing an all-null root would read as a document that
+    states nothing. The message starts `article_root_unanswered:`. A partial root can be published when at least
+    one context answered, with a `call_failed` issue for each failed context."""
 
 
 @dataclass
@@ -54,6 +54,30 @@ class Records:
     value_contexts: list[list[Context]]
     origins: list[list[dict]]
     disagreements: list[dict] = field(default_factory=list)
+    item_segments: dict[tuple, set[str]] = field(default_factory=dict)
+
+
+def _item_segments(root, groups, item_sources):
+    """Primary passages of the readings that contributed each assembled list occurrence."""
+    segments = {}
+    primary = [{p.id for p in group.primary} for group in groups]
+
+    def visit(value, path, inherited):
+        if isinstance(value, dict):
+            for name, child in value.items():
+                visit(child, (*path, name), inherited)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                place = (*path, index)
+                # Nested lists stay inside their assembled item. A single reading owns all its items.
+                origin = inherited
+                if origin is None:
+                    origin = {segment for source in item_sources[place] for segment in primary[source["unit"]]}
+                segments[("records", 0, *place)] = origin
+                visit(item, place, origin)
+
+    visit(root, (), primary[0] if len(groups) == 1 else None)
+    return segments
 
 
 def _read_in(found, groups):
@@ -64,33 +88,8 @@ def _read_in(found, groups):
 
 
 def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
-    """Check each scalar outside a list, converting a whole-number float only for an integer field.
-    Replace invalid scalars with null and report `invalid_value` so they cannot conflict with valid readings."""
-    issues = []
-
-    def typed_fields(value, nodes, path):
-        fields = dict(value)
-        for node in nodes:
-            item = value.get(node.name)
-            if node.type == "object" and isinstance(item, dict):
-                fields[node.name] = typed_fields(item, node.children or [], [*path, node.name])
-            elif node.type not in ("object", "array") and item is not None:
-                if node.type == "integer" and type(item) is float and item.is_integer():
-                    item = int(item)
-                if not typed(item, node):
-                    issues.append(Issue("invalid_value", json.dumps({"path": [*path, node.name], "value": item},
-                                                                    ensure_ascii=False), 0))
-                    item = None
-                fields[node.name] = item
-        return fields
-    fields = typed_fields(answer, nodes, [])
-    from kei_exp.kie.extract.token_lineage import Reading, scalar_leaves
-    if isinstance(answer, Reading):
-        original = dict(scalar_leaves(answer))
-        fields = Reading(fields, {path: answer.sources.get(path, []) if type(value) is type(original.get(path))
-                                  else [{**s, "reason": "coerced"} for s in answer.sources.get(path, [])]
-                                  for path, value in scalar_leaves(fields)})
-    return fields, issues
+    """Validate a context's reading of the document root before assembly."""
+    return validated_reading(answer, nodes, record=0)
 
 
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter: dict | None = None,
@@ -137,15 +136,16 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     if fallback is not None:
         issues.append(fallback)
     def retained_context(*args):
-        index, total, answered, failed, group, fields, root, disagreements, ok, context_calls = args
+        index, total, answered, failed, group, fields, root, disagreements, ok, context_calls, item_segments = args
         if ok:
             from kei_exp.kie.extract.retained import saved_record
             saved_record(chat, root, "document", primary=[{"segment": p.id, "start": 0, "end": len(p.text)}
-                                                         for p in group.primary], disagreements=disagreements)
+                                                         for p in group.primary], disagreements=disagreements,
+                         item_segments=item_segments)
     extracted = document_root(evidence.passages, schema, chat, counters=counter,
                               method=method, contexts=contexts,
                               start_page=options.start_page,
-                              on_context=retained_context)
+                              on_context=retained_context if getattr(chat, "runtime", None) is not None else None)
     if extracted.calls and not any(call.ok for call in extracted.calls):
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
@@ -154,7 +154,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     issues += extracted.issues
     if len(extracted.value_contexts[0]) > 1:
         from kei_exp.kie.extract.retained import saved_record
-        saved_record(chat, extracted.slices[0][1], "document", disagreements=extracted.disagreements)
+        saved_record(chat, extracted.slices[0][1], "document", disagreements=extracted.disagreements,
+                     item_segments=extracted.item_segments)
     grounded: list = []  # every grounding batch's links this planning round has read, in batch order
     def retain_links():
         # The round's links are retained once it has read every saved reply, so the source shows them while the run
@@ -166,7 +167,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             from kei_exp.kie.extract.value_mark import place_links
             links = [link_json(link) for link in grounded]
             place_links(links, evidence.passages, None if run_dir is None else run_dir / "input.pdf")  # as `dispatch`
-            saved_record(chat, extracted.slices[0][1], "document", links=links, disagreements=extracted.disagreements)
+            saved_record(chat, extracted.slices[0][1], "document", links=links, disagreements=extracted.disagreements,
+                         item_segments=extracted.item_segments)
     try:
         support = ground_records(extracted.slices, schema, chat,
             counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=contexts,
@@ -185,6 +187,9 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     token_rows = reading_rows(extracted.slices[0][1], 0) + reading_rows(document, 0)
     if token_rows:
         result["reviewTokenSignals"] = token_rows
+    if extracted.item_segments and getattr(chat, "runtime", None) is not None:
+        # The durable planning step returns portable JSON to the final publisher.
+        result["articleItemSegments"] = [[list(path), sorted(segments)] for path, segments in extracted.item_segments.items()]
     if extracted.disagreements:
         result["disagreements"] = extracted.disagreements
     result["article_version"] = ARTICLE_VERSION
@@ -252,8 +257,8 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
 
     The whole document is the object: no identity is inventoried or bound, and every record field is asked of every
     value context under `stages.DOCUMENT`. With bounded contexts the source is partitioned (with its overlap) to fit
-    that request. A scalar not of its field's type is
-    null in its context's answer (`_typed_reading`). Several contexts' answers are
+    that request. Invalid fields become null and invalid array members are dropped
+    from the context's answer (`_typed_reading`). Several contexts' answers are
     assembled by `contexts.assemble_document`: every array item kept in context order, an equal item that contexts
     sharing an overlap passage both returned joined once (an `overlap_items_joined` issue), equal items from other
     contexts kept and named by a `possible_repeated_items` issue, a disagreeing scalar null with its conflict.
@@ -277,18 +282,20 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                                                    key=lambda page: abs(page - start_page), default=None)
         fields, attempts, problems = extract_record(group.passages, schema, chat, record=0,
             counter=counters["fields"], structured=structured,
-            bounded_document=method.context == "bounded", page=page)
-        fields, invalid = _typed_reading(fields, schema.record_nodes)
-        candidates[index], answered[index] = fields, (attempts, problems + invalid)
+            bounded_document=method.context == "bounded", page=page, read_fields=_typed_reading)
+        candidates[index], answered[index] = fields, (attempts, problems)
         if on_context is not None:
             done = [number for number, each in enumerate(answered) if each is not None]  # source order
+            done_groups = [groups[number] for number in done]
+            done_sources = {}
             so_far, conflicts, _, _ = (assemble_document([candidates[number] for number in done],
-                                                         sharing([groups[number] for number in done]))
+                                                         sharing(done_groups), item_sources=done_sources)
                                        if len(done) != 1 else (candidates[done[0]], [], [], []))
+            so_far = conform(so_far, schema.record_nodes)
             failed = sum(not _answered(answered[number][0]) for number in done)  # cumulative
-            on_context(index, len(groups), len(done), failed, group, fields, conform(so_far, schema.record_nodes),
+            on_context(index, len(groups), len(done), failed, group, fields, so_far,
                        _read_in(value_disagreements(candidates, conflicts, schema.record_nodes), groups),
-                       _answered(attempts), attempts)
+                       _answered(attempts), attempts, _item_segments(so_far, done_groups, done_sources))
     for each in answered:  # calls and issues in source order: the artifact is the same whatever the order of work
         if each is not None:
             calls += each[0]
@@ -319,7 +326,8 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                for join in joined]
     return Records([item], [(list(passages), root)], calls, issues,
                    [{"record": 0, **conflict} for conflict in contested], [groups], origins,
-                   _read_in(value_disagreements(candidates, contested, schema.record_nodes), groups))
+                   _read_in(value_disagreements(candidates, contested, schema.record_nodes), groups),
+                   _item_segments(root, groups, item_sources))
 
 
 

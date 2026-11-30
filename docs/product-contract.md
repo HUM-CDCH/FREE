@@ -288,8 +288,12 @@ field without `valueSource`); batch suggestions additionally use
 execution, Python
 [`Schema`](../apps/parsing_service/src/kei_exp/kie/extract/schema.py) requires
 at least one field, unique sibling names, and the same `valueSource` /
-`recordIdentity` placement and type constraints, and builds strict call schemas;
+`recordIdentity` placement and type constraints, and builds strict call schemas.
 [`durableValueSchema`](../packages/extraction/src/durable-contract.ts)
-validates each saved value and its producer Evidence. Historical Schema
-Revisions remain pinned, readable research records, not retroactively
+validates the saved value envelope, including identities, the producing schema
+node, grounding and processing state, disagreement structure, check judgments,
+and producer Evidence. In PostgreSQL, `extraction_runtime.publish_snapshot`
+uses `valid_value` and `valid_disagreement` to validate `modelValue` and
+disagreement alternatives recursively against the producing schema node.
+Historical Schema Revisions remain pinned, readable research records, not retroactively
 revalidated or rewritten to match a later executable-input rule.

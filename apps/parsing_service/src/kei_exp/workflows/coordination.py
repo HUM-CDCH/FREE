@@ -6,6 +6,7 @@ process lease is separate from the immutable attempt/capture attribution.
 from __future__ import annotations
 
 import queue
+import re
 import threading
 from time import monotonic, sleep
 from uuid import uuid4
@@ -22,10 +23,10 @@ ROUTINES = frozenset({"capabilities", "claim", "heartbeat", "publish_plan", "cap
 
 
 def _storable(value):
-    """PostgreSQL text cannot hold NUL (22P05). A native PDF exposes it for an unmapped glyph, so it is stored as
-    U+FFFD: one code point either way, so character offsets into the source still hold."""
+    """Replace each NUL (forbidden in PostgreSQL text) and surrogate (unencodable in UTF-8)
+    with one U+FFFD, preserving character offsets into the source."""
     if isinstance(value, str):
-        return value.replace("\x00", "\ufffd")
+        return re.sub(r"[\x00\ud800-\udfff]", "\ufffd", value)
     if isinstance(value, (list, tuple)):
         return [_storable(item) for item in value]
     if isinstance(value, dict):

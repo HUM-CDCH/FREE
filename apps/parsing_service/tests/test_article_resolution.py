@@ -694,7 +694,8 @@ def test_an_uncertain_item_is_saved_with_its_final_value_and_survives_replay(mon
     assert issue["path"] == fees["path"] == ["records", 0, "fees"] and fees["modelValue"] == [10, 10]
     assert json.loads(issue["detail"]) == {"path": ["fees"], "items": [{"index": 0, "of": "", "label": "UNSURE"}]}
     assert completion["coverage"]["finalizedAttempt"]["attemptId"] == lease.attempt
-    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items() if k != "records"}
+    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items()
+                                                      if k not in ("records", "articleItemSegments")}
     before, count = deepcopy(lease.publications), len(chat.calls)
     assert finish(lease, chat, extract)["issues"] == result["issues"] and len(chat.calls) == count
     assert lease.publications == before
@@ -746,7 +747,8 @@ def test_a_rejected_list_reply_reports_non_application_through_completion_and_re
     assert rejected and all(issue["path"] == ["records", 0, "fees"] for issue in rejected)
     assert all(json.loads(issue["detail"]) == {"path": ["fees"], "reason": "invalid_list_reply"} for issue in rejected)
     completion = final_snapshot(lease)
-    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items() if k != "records"}
+    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items()
+                                                      if k not in ("records", "articleItemSegments")}
     before, count = deepcopy(lease.publications), len(chat.calls)
     assert finish(lease, chat, extract)["issues"] == result["issues"]
     assert len(chat.calls) == count
@@ -983,7 +985,8 @@ def test_a_shortened_header_name_and_cited_authors_leave_through_durable_complet
     assert [json.loads(issue["detail"]) for issue in result["issues"] if issue["code"] == "dropped_items"] == [
         {"path": ["authors"], "dropped": ["A. LOVELACE", "Noether E"], "of": ["", CUT]}]
     completion = final_snapshot(lease)
-    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items() if k != "records"}
+    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items()
+                                                      if k not in ("records", "articleItemSegments")}
     count = len(chat.calls)
     assert finish(lease, chat, extract)["issues"] == result["issues"] and len(chat.calls) == count
 

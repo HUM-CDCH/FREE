@@ -925,6 +925,20 @@ const reviewPage=(snapshotVersion=1,feedbackVersion=0)=>({extractionId:'extracti
 const pausedState={extractionId:'extraction',projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
   selection:{id:'selection',ordinal:1},pendingSelection:null,counts:{saved:3,inFlight:0}}
 
+it('names the unavailable support check when the other checks assessed the value', async () => {
+  const page = reviewPage()
+  const saved = page.values[0]!
+  const path = saved.path
+  saved.check = {protocol: 2, judgments: [
+    {technique: 'token', path, status: 'ok', label: 1},
+    {technique: 'embedding', path, status: 'ok', label: 1},
+  ], support: {protocol: 1, model: {}, judgments: [{path, status: 'unavailable', label: null}]}}
+  vi.mocked(readDurable).mockResolvedValue({state: pausedState, page} as never)
+  render(<Results attempt={{extractionId: 'extraction', strategy: 'CATALOG'} as ExtractionAttempt}
+    document={null} currentSchema={null} onEvidence={() => {}} />)
+  expect(await screen.findByText('The automatic support check could not run for 1 value. That says nothing about it.')).toBeVisible()
+})
+
 function readTitle(snapshotVersion: number, title: string, uncertain?: boolean, assessmentVersion = 0) {
   const path = ['records', 0, 'title']
   return {
