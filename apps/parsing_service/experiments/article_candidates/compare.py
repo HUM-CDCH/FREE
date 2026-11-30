@@ -35,9 +35,10 @@ FROZEN = {
     "AMENDMENT-02.md": "8cfc2c7eece1e700b25f16d6194c0b62db80e9b058de06aa804b89e4d6e1a582",
     "AMENDMENT-03.md": "0275db92f778cfbb9ea6fb22de2010803efe63b7a3d1cb393559fb40c2eb28aa",
     "AMENDMENT-04.md": "8e6220f11c7cb1d7d77625a8c31c97fdf36f4342688ccd664a3d84d33eccfeea",
+    "AMENDMENT-05.md": "69b08b5d0157ab2a780ac6ffba5dc6de1c87d36f6960b040cab4ba7548dc57de",
 }
-# AMENDMENT-03 section 2: the one selected paper whose tables need OCR uses production's hybrid route.
-HYBRID = {"pone-0218326"}
+# AMENDMENT-03 section 2 and AMENDMENT-05: the selected papers whose tables need OCR use production's hybrid route.
+HYBRID = {"pone-0218326", "pone-0236961", "pone-0248803", "pone-0254360", "pone-0263823"}
 # AMENDMENT-01 section 3: one Danish document, any Creative Commons licence (AMENDMENT-02), never in the M9 gate.
 LICENCES = {
     "holdout": r"https?://creativecommons[.]org/(licenses/by|publicdomain/zero)/[0-9.]+/?",
