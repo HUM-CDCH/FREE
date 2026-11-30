@@ -22,11 +22,15 @@ captured request fail its retry with `immutable input conflict`.
   Pydantic and Zod schemas. Distinguish editable Schema Revisions, batch suggestions (unique sibling names),
   executable inputs, saved results with Evidence, and correction compatibility. A historical revision reopens
   under its saved contract even when it cannot run. Other shared shapes include the Extraction Method,
-  display package, workflow inputs, Span and Issue.
+  display package, workflow inputs, Span and Issue. The generated saved-value decoder must also check that
+  each Evidence producer path starts with the enclosing value's path, including its record index, and that
+  the anchor ID matches the producer. Evidence from a different record fails even when its shape is valid.
 - **A digest keeps its encoding.** Python identities keep the bytes they hash today. Studio keeps `stableJson`
-  for review bindings, finalization, schemas and selections. SQL plans, checkpoints, snapshots, resolved
-  configurations and captured requests keep `content_hash` wherever it produced their digest. Reads, comparisons
-  and retries use the original encoding. For new shared identities, use Python's `canonical_json` bytes and
+  for review bindings, finalization, schemas and the Producing Input Selection digest. The equal-selection
+  batch UUID keeps `JSON.stringify` over its identity inputs with the options in method order. SQL plans,
+  checkpoints, snapshots, resolved configurations and captured requests keep `content_hash` wherever it
+  produced their digest. Reads, comparisons and retries use the original encoding.
+  For new shared identities, use Python's `canonical_json` bytes and
   require both languages to reproduce them from lossless inputs. Changing an existing identity requires a
   versioned migration of its writers, readers and references, including replay of captures made under the old version.
 - **SQL keeps validating writes.** Keep the PL/pgSQL validators hand-written. Run them and the generated

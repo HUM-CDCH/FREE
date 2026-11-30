@@ -21,7 +21,11 @@ See the [Markdown producer](../../apps/studio/api/_kei_exp.ts) and the
   whose text survives rendering, the package maps source code-point boundaries to UTF-8 byte offsets in that
   Markdown, including any heading or code prefix. Where rendering rewrites the text and an exact range is
   unavailable, identify the whole block as the fallback.
-- **Studio reads the package through 0005's typed interface.** It looks up both ends of a record range in the
+- **Extend 0005's typed interface with a Markdown-only target.** Today a v2 text anchor requires a PDF
+  observation with a valid box, so an off-page paragraph can keep its text but lose its anchor. The new
+  package must resolve the saved anchor ID to a typed target with the block ID and Markdown byte span and
+  no PDF occurrence. Studio highlights that span in Markdown and draws no mark on the PDF.
+- **Studio reads the package through the versioned interface.** It looks up both ends of a record range in the
   supplied mapping. A block-only highlight stays marked inexact, as it is today for a rewritten list or a
   record with only a start segment. Studio can then retire its Markdown builder, offset conversion and cell search.
 - **Keep 0005's representation rules.** The content stream, footnotes and captions, sanitized provenance and
@@ -31,5 +35,8 @@ See the [Markdown producer](../../apps/studio/api/_kei_exp.ts) and the
 
 - Schema Suggestion, the chat and the document view can use the same Markdown and offsets. The producer
   must account for each linked anchor, including those without drawable geometry.
-- A change to the display format is a change to the package contract. Generations already saved need their
-  package written before Studio retires its translator.
+- An Extraction reopens the archive pinned by its Source Representation Revision and verifies the SHA-256
+  of the whole archive. For an existing revision, keep those bytes and that pin. Record a reference and digest
+  for a separate display package against the revision and its original archive digest. Its offset map indexes
+  the pinned Markdown bytes. Studio must look up and verify that package through the pin even after
+  reprocessing. Retire the translator only once every retained revision can reopen this way.

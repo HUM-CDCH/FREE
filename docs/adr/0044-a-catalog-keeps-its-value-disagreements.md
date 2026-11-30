@@ -10,7 +10,8 @@ Catalog sends competing accepted readings of a record scalar to arbitration. If 
 become proposals. Arbitration groups numbers by JSON spelling, but retention compares their values. It can
 therefore report an unresolved contest for `1` and `1.0` and then publish `1`. Several distinct proposals can
 also leave a place empty without ever entering arbitration. Both strategies assemble document-level fields
-separately and keep scalar conflicts there in diagnostics.
+separately and keep scalar conflicts there in diagnostics. The model-reply decoder can also round distinct
+decimals such as `0.1000000000000000001` and `0.1000000000000000002` to the same float before assembly.
 
 Article review already exposes a precision limit. JavaScript decodes the saved integers `9007199254740992` and
 `9007199254740993` as the same number. Studio submits that number, and the server takes the first matching
@@ -21,6 +22,8 @@ alternative. The saved decision cannot tell us which reading the researcher mean
 - **A contest needs two distinct readings of the same scalar.** For Catalog records, use only the typed,
   located readings accepted into arbitration. For document-level fields under either strategy, use the
   non-null, correctly typed readings of that place across contexts and keep the segments each was read in.
+  Preserve numeric tokens losslessly from model-reply decoding through Field type checks, assembly, comparison
+  and publication.
   Use PostgreSQL `jsonb` scalar equality in arbitration, retention and publication. Thus `1` and `1.0` are one
   reading with both locations and cannot by themselves form a contest. If a Catalog record has only the
   proposals `"42"` and `"43"`, the place stays empty. Disagreements never descend into lists.
@@ -33,6 +36,10 @@ alternative. The saved decision cannot tell us which reading the researcher mean
   and saves the exact typed choice. Binding a decision to a later snapshot compares the exact value and sets
   of readings under 0018, independent of order or additional segments. A legacy decision whose choice is
   ambiguous stays in history and cannot approve a later snapshot by inference.
+- **Keep the original Finalized Review readable.** If the exact choice cannot be recovered, “Latest reviewed”
+  and exports of that pair must show the saved decision value, even if it matches none of the exact stored
+  alternatives. Both must list the alternatives without marking a winner and flag the value as possibly
+  rounded. Only a new decision and finalization can establish an exact reviewed choice.
 - **Export from the saved readings.** In single and batch JSON an undecided place is null. Its disagreement
   entry gives the review status, typed alternatives and where each was read. A path that cannot be resolved
   against the producing schema fails export. JSON must emit exact numeric tokens for the choice and its

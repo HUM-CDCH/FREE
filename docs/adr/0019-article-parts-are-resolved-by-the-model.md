@@ -81,14 +81,14 @@ settle what it can.
   separate items, and two readings of one own item that differ (one part read a
   sample's temperature, another its imino content) are both kept: neither is a
   repeat. Each item is shown whole, without its empty fields, where its least
-  printed value is. A scalar read alike by several parts is not
-  asked; one read by a single part is, so a cited work's value cannot pass
-  alone.
+  printed value is. Resolution skips a scalar read alike by several parts.
+  It asks about a scalar read by only one part because it may belong to a cited work.
 - **What the model settles is a model value**, marked not checked like any
   other; its alternatives and dropped items stay in the run's issues
-  (`resolved_value`, `dropped_items` with each item's `of`). **UNSURE, a failed or
-  raising call, or an answer outside its labels changes nothing**: the place stays a Value Disagreement
-  and the list keeps every item, as under 0018.
+  (`resolved_value`, `dropped_items` with each item's `of`). **If scalar resolution answers UNSURE,
+  fails or gives an invalid answer, it keeps what assembly produced.** A contested place stays null with
+  its Value Disagreement. A lone non-null reading stays as the model value, marked not checked.
+  An item labelled UNSURE stays in the list. A failed or invalid list answer keeps the list.
 - List resolution filters the assembled occurrences after overlap joins. Kept items
   retain their original reply coordinates, including nested positions; overlap
   diagnostics follow their retained indices. A failed resolution stays visible in

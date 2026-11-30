@@ -14,7 +14,10 @@ export and evaluation must cover.
 
 - **Every new Article selection pins the product method.** Single and batch admission and Change inputs on an
   existing Extraction must pin the reference Article method. Changing just the template on an older Article
-  therefore pins the reference settings too. The server refuses nonreference Article settings on either request.
+  therefore pins the reference settings too. Admission first checks for an identical admitted single start or
+  equal-selection batch and returns that Extraction or Batch Extraction with its original method. Reusing an
+  identity for a different request remains a conflict. The server refuses nonreference Article settings only
+  when the request would create a new selection.
 - **Run today's reference method.** Read the whole source, falling back to parts when the root request and
   reply reserve exceed the served context. Verification uses source labels for nonblank strings and numbers
   in record fields, including list items. Large checks run in windows. If a claim cannot fit even the smallest

@@ -13,8 +13,8 @@ aggregation's explicit scalar proposals, review binding); amended by
 
 > Amended by [0019](0019-article-parts-are-resolved-by-the-model.md): an Article
 > read in parts has its readings resolved by the model first. A place it settles
-> with a reading or NONE is no longer a Value Disagreement; a place it leaves
-> UNSURE, or a failed or invalid resolution, stays one as decided here.
+> with a reading or NONE is no longer a Value Disagreement. A contested place
+> stays one if resolution answers UNSURE, fails or returns an invalid answer.
 
 ## Context
 
@@ -69,7 +69,8 @@ needs and the source of its bugs.
 - The retained value gains an optional `disagreement`; values without one keep
   their digests and export bytes.
 - Finalized Review requires decisions that fit the current readings. Older
-  finalized pairs stay valid.
+  finalized pairs stay valid. Under 0044, an unrecoverable choice in such a
+  pair must be flagged in “Latest reviewed” and in exports of that pair.
 - Grounding counts disagreeing places as unverified claims, so a run with one
   never reports grounding complete.
 - Document-level fields, cited authors accumulating in lists, reviewable

@@ -9,7 +9,8 @@
 > [`apps/studio/api/_kei_exp.ts`](../../apps/studio/api/_kei_exp.ts) produces it
 > from the Parsing Service's result. Proposed in
 > [0046](0046-the-parsing-service-writes-the-document-studio-shows.md): the
-> Parsing Service writes it instead, and Studio only decodes it.
+> Parsing Service writes the display package, and the next interface version
+> also represents Markdown-only targets for saved links without PDF geometry.
 
 The typed, page-scoped semantic content stream is authoritative for ordered
 content, physical pages, table placement, canonical Markdown, and text
