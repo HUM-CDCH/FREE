@@ -615,8 +615,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       selectValue(request.key,true)
     }
   },[request,id,page,railOpen,selection,choose,selectValue])
-  // The selected row has expanded and its record is now open. Move only the
-  // Results pane, once per explicit Evidence click, never on a background read.
+  // Once the record and review are open, reveal the linked part or value in Results.
+  // An explicit Evidence click moves the pane once.
   useEffect(()=>{
     const container=resultsContainer.current,key=pendingReveal.current
     if(!container||!key||review?.value.id!==markValueId(key)||focus||!railOpen)return
@@ -624,8 +624,11 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     const row=rows.find(element=>element.dataset.resultKey===key)??rows.find(element=>element.dataset.resultKey===markValueId(key))
     if(!row)return
     pendingReveal.current=null
-    scrollWithinPane(container,row)
-    row.querySelector<HTMLButtonElement>('button')?.focus({preventScroll:true})
+    const part=[...row.querySelectorAll<HTMLButtonElement>('[data-result-part-key]')]
+      .find(button=>button.dataset.resultPartKey===key)
+    scrollWithinPane(container,part??row)
+    const button=part??row.querySelector<HTMLButtonElement>('button')
+    button?.focus({preventScroll:true})
   },[review,focus,railOpen,passageKeys])
   useEffect(()=> {
     if(!model||!page||!id)return

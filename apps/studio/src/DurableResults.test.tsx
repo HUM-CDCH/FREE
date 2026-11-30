@@ -1519,6 +1519,41 @@ it('picks a part of a composite value: its mark, its Evidence, and back to the w
   expect(marks().selected).toBe(tooth)
 })
 
+it('reveals each linked cell in a long Sections value when its Evidence is clicked',async()=>{
+  const path=['records',0,'sections']
+  const links=[0,1].map(index=>({evidenceAnchorId:'a_p1_s0',resultPath:[...path,index,'title'],precision:'segment'}))
+  const page=skeletPage(null,links)
+  const value=page.values[0]!
+  Object.assign(value,{fieldId:'sections',path,node:{id:'sections',name:'sections',type:'array',children:[
+    {id:'title',name:'title',type:'string'},
+  ]},modelValue:[{title:'Earlier section'},{title:'Later section'}]})
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page} as never)
+  const selection=createSelectionChannel(),onEvidence=vi.fn()
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={onEvidence}/>)
+  const row=await screen.findByRole('button',{name:/^To check Sections/i})
+  const pane=row.closest<HTMLElement>('.overflow-y-auto')!
+  const scrollTo=pane.scrollTo=vi.fn()
+  const geometry=vi.spyOn(HTMLElement.prototype,'getBoundingClientRect').mockImplementation(function(this:HTMLElement){
+    if(this===pane)return new DOMRect(0,0,350,100)
+    if(this.getAttribute('aria-label')?.includes('Earlier section'))return new DOMRect(0,320,350,20)
+    if(this.getAttribute('aria-label')?.includes('Later section'))return new DOMRect(0,900,350,20)
+    return new DOMRect(0,0,350,1000)
+  })
+  try {
+    const saved=selection.snapshot().marks!.savedLinks
+    for(const [index,title,top] of [[0,'Earlier section',280],[1,'Later section',860]] as const) {
+      const key=saved.find(item=>item.link===links[index])!.key
+      act(()=>{selection.select(key,false,'extraction')})
+      const cell=within(screen.getByRole('table',{name:'sections'})).getByRole('button',{name:new RegExp(title)})
+      expect(cell).toHaveAttribute('aria-pressed','true')
+      expect(scrollTo).toHaveBeenLastCalledWith({top,left:0,behavior:'auto'})
+      expect(cell).toHaveFocus()
+    }
+    expect(scrollTo).toHaveBeenCalledTimes(2)
+    expect(onEvidence).not.toHaveBeenCalled()
+  } finally {geometry.mockRestore()}
+})
+
 it('shows approval only for the saved cell at its named snapshot',async()=>{
   const {page}=await openSkelet()
   const path=['records',0,'skelet','dele',0,'note']

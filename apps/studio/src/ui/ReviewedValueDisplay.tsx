@@ -24,7 +24,7 @@ function Display({ node, value, path = [], pick }: {
     if (!pick) return <span className="break-words">{shownValue(value)}</span>
     const key = partKey(pick.valueId, path), part = pick.parts.get(key), selected = pick.selected === key, linked = Boolean(part?.link)
     const state = stateOf(pick, part)
-    return <button type="button" aria-pressed={selected}
+    return <button type="button" aria-pressed={selected} data-result-part-key={key}
       aria-label={part ? `${part.name}: ${shownValue(value)}${state && state !== 'unread' ? `, ${PART_STATE_WORD[state].toLowerCase()}` : ''}` : undefined}
       title={linked ? undefined : 'Source not found'}
       onClick={() => pick.onPick(selected ? null : key)}
