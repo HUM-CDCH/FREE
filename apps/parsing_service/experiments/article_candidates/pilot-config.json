@@ -1,0 +1,12 @@
+{
+  "seed": 20261129,
+  "documents": [
+    {"id":"u2-pilot-1","template":"article","seed":4282901,"records":2},
+    {"id":"u2-pilot-2","template":"article","seed":4282902,"records":3,"repeat_values":true,"missing_year_every":2,"repeat_entries":1,"contradiction":true,"padding_pages":6}
+  ],
+  "providers": [
+    {"id":"generator-config","base_url_env":"U2_REASONING_BASE_URL","model":"nvidia/Qwen3.8-27B-NVFP4","context_tokens":32768,"max_tokens":4096,"timeout":300}
+  ],
+  "methods": [{"id":"article-source","options":{"strategy":"article","article":{"context":"full","grounding":"semantic","grounding_overflow":"windows"}}}],
+  "repeats": 1
+}

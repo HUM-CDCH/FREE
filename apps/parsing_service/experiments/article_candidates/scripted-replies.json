@@ -1,0 +1,18 @@
+[
+  {
+    "id": "toy-orchid",
+    "text": "Our study site was Alder.",
+    "gold": "Alder",
+    "baseline": {"fields": [{"site":"Birch"}], "reasoning": [{"C1":"NONE"}]},
+    "candidate": {"fields": [{"site":[{"value":"Alder","quote":"study site was Alder","origin":"p1_s0"}]}], "reasoning": [{"site":"C1"}]},
+    "supported": [["Alder","study site was Alder"]]
+  },
+  {
+    "id": "toy-cedar",
+    "text": "The control was Pine. Measurements came from Elm.",
+    "gold": "Elm",
+    "baseline": {"fields": [{"site":"Elm"}], "reasoning": [{"C1":"E1"}]},
+    "candidate": {"fields": [{"site":[{"value":"Elm","quote":"The control was Pine.","origin":"p1_s0"}]}], "reasoning": [{"site":"C1"}]},
+    "supported": [["Elm","The control was Pine. Measurements came from Elm."]]
+  }
+]
