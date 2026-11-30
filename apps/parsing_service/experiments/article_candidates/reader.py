@@ -20,12 +20,13 @@ from kei_exp.kie.extract.stages import DOCUMENT, GUARDRAIL, REPLY_TOKENS, Issue,
 from kei_exp.kie.passages import Evidence, Passage
 from kei_exp.pagefile import TableCell
 
-VERSION = "article-candidates-v1"
+VERSION = "article-candidates-v2"
 READ = (
     "Read each scalar as an array of alternatives. Each alternative gives the typed value, an exact contiguous "
-    "quote supporting that value for this field, and the printed origin label for that quote. Give [] when absent. "
-    "Keep the source's list items distinct; their scalar leaves each have their own alternatives. Use cell labels "
-    "for quotes in a specific table cell. Never copy a label as part of a quote."
+    "quote supporting that value for this field, and as origin the bracketed tag, such as [p1_s4], that heads the "
+    "passage holding the quote. Give [] when absent. Keep the source's list items distinct; their scalar leaves each "
+    "have their own alternatives. Use a cell's tag for a quote in a specific table cell. The origin is never a "
+    "printed field name, and a quote never includes a tag."
 )
 RESOLVE = (
     "Choose the document's own readings using their value, quote, source origin and original item path. Return "
@@ -173,6 +174,8 @@ def _collect(nodes, reply, group, index, candidates, rejected):
         rejected.append({"context": index, "path": list(path), "reading": answer, "reason": reason})
 
     def leaf(node, answers, path):
+        if isinstance(answers, dict):
+            answers = [answers]  # NuExtract returns a list member's single alternative without its list (pilot, v2).
         if not isinstance(answers, list):
             return reject(path, answers)
         for answer in answers:
@@ -180,6 +183,8 @@ def _collect(nodes, reply, group, index, candidates, rejected):
                 reject(path, answer)
                 continue
             value, quote, origin = answer["value"], answer["quote"], answer["origin"]
+            if isinstance(origin, str) and origin.startswith("[") and origin.endswith("]"):
+                origin = origin[1:-1]  # The tag as the request prints it.
             unit = units.get(origin) if isinstance(origin, str) else None
             if node.type == "integer" and type(value) is float and value.is_integer():
                 value = int(value)  # Same whole-number reading accepted by Article.

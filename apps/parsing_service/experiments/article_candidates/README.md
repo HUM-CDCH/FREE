@@ -1,6 +1,6 @@
 # Article candidate comparison · issue 428
 
-The [frozen registration](REGISTRATION.md) defines the draw, two model roles, methods, scoring and M9 gate. This directory runs independently of Studio and the worker. The baseline dispatches the production Article method. The experimental reader asks for typed values, exact quotes and labelled passage/cell origins at the first read. Its resolver sees all validated alternatives for a field and selects observed IDs. It records rejected quotes, unresolved conflicts and failed calls. Context admission can differ because the two requests have different lengths.
+The [frozen registration](REGISTRATION.md) defines the draw, two model roles, methods, scoring and M9 gate. Its dated amendments ([01](AMENDMENT-01.md), [02](AMENDMENT-02.md), [03](AMENDMENT-03.md)) govern where they differ. This directory runs independently of Studio and the worker. The baseline dispatches the production Article method. The experimental reader asks for typed values, exact quotes and labelled passage/cell origins at the first read. Its resolver sees all validated alternatives for a field and selects observed IDs. It records rejected quotes, unresolved conflicts and failed calls. Context admission can differ because the two requests have different lengths.
 
 ## How to run the comparison
 

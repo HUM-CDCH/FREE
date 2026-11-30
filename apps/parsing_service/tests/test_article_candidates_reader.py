@@ -75,6 +75,26 @@ def test_read_and_resolve_typed_alternatives_keep_quote_and_cell():
                                          "quote": cell.text, "start": 18, "end": 33, "attribution": "model_attested"}]
 
 
+def test_live_pilot_reply_shapes_bracketed_tag_and_bare_member_alternative():
+    """AMENDMENT-03: the shapes NuExtract actually returned in the v1 pilot."""
+    plan = request({"name": "ref", "type": "string"}, {"name": "themes", "type": "array", "itemType": "string"})
+
+    def read(system, user, shape):
+        assert "bracketed tag" in system and "printed origin label" not in system
+        return {"ref": [candidate("SUR-1", "SUR-1", "[p1_s0]"), candidate("SUR-1", "SUR-1", "Document reference")],
+                "themes": [candidate("trade", "trade", "[p1_s1]"), candidate("craft", "craft", "[p1_s1]")]}
+
+    def resolve(system, user, shape):
+        assert [(c["value"], c["origin"]) for c in json.loads(user)] == [
+            ("SUR-1", "p1_s0"), ("trade", "p1_s1"), ("craft", "p1_s1")]
+        return {"ref": "C1", "themes": ["C2", "C3"]}
+
+    result = run(passages(["Document reference: SUR-1", "Theme: trade; craft"]), plan, read, resolve)
+    assert result["records"] == [{"ref": "SUR-1", "themes": ["trade", "craft"]}]
+    assert [(r["reason"], r["reading"]["origin"]) for r in result["rejected"]] == [
+        ("invalid_origin", "Document reference")]
+
+
 def test_bounded_read_rejects_neighbor_and_unresolved_keeps_every_valid_alternative():
     class Split(FixedCounter):
         def request_tokens(self, system, user, schema=None):

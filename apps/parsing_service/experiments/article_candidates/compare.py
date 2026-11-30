@@ -33,7 +33,10 @@ FROZEN = {
     "plos-frame.txt": "003e1f4064f6a7b77250a63174b565a087f3734de32e480b07f781a3cb811211",
     "AMENDMENT-01.md": "18eb180cd46918d34e289508d1e79260b382518b2a0ee43dc6e44d788e09c4ff",
     "AMENDMENT-02.md": "8cfc2c7eece1e700b25f16d6194c0b62db80e9b058de06aa804b89e4d6e1a582",
+    "AMENDMENT-03.md": "0275db92f778cfbb9ea6fb22de2010803efe63b7a3d1cb393559fb40c2eb28aa",
 }
+# AMENDMENT-03 section 2: the one selected paper whose tables need OCR uses production's hybrid route.
+HYBRID = {"pone-0218326"}
 # AMENDMENT-01 section 3: one Danish document, any Creative Commons licence (AMENDMENT-02), never in the M9 gate.
 LICENCES = {
     "holdout": r"https?://creativecommons[.]org/(licenses/by|publicdomain/zero)/[0-9.]+/?",
@@ -169,7 +172,7 @@ def inputs(draft, base):
         pdf_hash = digest((run_dir / "input.pdf").read_bytes())
         manifest_path = run_dir / "result/result.json"
         parse = read(manifest_path)
-        if (parse["recipe"]["transcriber"] != "native"
+        if (parse["recipe"]["transcriber"] != ("hybrid" if doc_id in HYBRID else "native")
                 or {int(n) for n in parse["pages"]} != set(range(1, parse["page_count"] + 1))):
             raise ValueError(f"{doc_id}: registration requires all physical pages of a native generation")
         if pdf_hash in pdfs or parse["recipe"]["source_sha256"] != pdf_hash:
