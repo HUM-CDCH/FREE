@@ -31,7 +31,10 @@ captured request fail its retry with `immutable input conflict`.
   checkpoints, snapshots, resolved configurations and captured requests keep `content_hash` wherever it
   produced their digest. Reads, comparisons and retries use the original encoding.
   For new shared identities, use Python's `canonical_json` bytes and
-  require both languages to reproduce them from lossless inputs. Changing an existing identity requires a
+  require both languages to reproduce them from lossless inputs. Today's encoder writes floats and rejects
+  `Decimal`, so it cannot hash a preserved numeric token. The new identity version first hashes each number as
+  its normalized exact decimal string, matching `jsonb` equality: `1` and `1.0` hash alike, while
+  `0.1000000000000000001` and `0.1000000000000000002` differ. Fixtures in both languages prove both cases. Changing an existing identity requires a
   versioned migration of its writers, readers and references, including replay of captures made under the old version.
 - **SQL keeps validating writes.** Keep the PL/pgSQL validators hand-written. Run them and the generated
   validators against the fixtures for the boundary each enforces.

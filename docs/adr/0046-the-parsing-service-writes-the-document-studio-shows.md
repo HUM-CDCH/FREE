@@ -24,7 +24,10 @@ See the [Markdown producer](../../apps/studio/api/_kei_exp.ts) and the
 - **Extend 0005's typed interface with a Markdown-only target.** Today a v2 text anchor requires a PDF
   observation with a valid box, so an off-page paragraph can keep its text but lose its anchor. The new
   package must resolve the saved anchor ID to a typed target with the block ID and Markdown byte span and
-  no PDF occurrence. Studio highlights that span in Markdown and draws no mark on the PDF.
+  no PDF occurrence. Studio highlights that span in Markdown and draws no mark on the PDF. A linked block
+  can also have no Markdown at all: Python's `strip()` keeps a segment holding only U+FEFF, which Studio's
+  `trim()` drops. The package then resolves the anchor ID to a typed target that marks the Markdown
+  unavailable, and Studio keeps the link and shows it as unlocated instead of dropping it.
 - **Studio reads the package through the versioned interface.** It looks up both ends of a record range in the
   supplied mapping. A block-only highlight stays marked inexact, as it is today for a rewritten list or a
   record with only a start segment. Studio can then retire its Markdown builder, offset conversion and cell search.

@@ -50,7 +50,7 @@ alternative. The saved decision cannot tell us which reading the researcher mean
 - Export already uses the same rule for both strategies. Publication must now carry eligible conflicts all
   the way to review, including the segments from document assembly even when a Catalog has no records.
   A review digest that rounds these readings cannot bind an exact choice. Its replacement needs the
-  versioned migration in [0047](0047-saved-json-has-one-contract.md).
+  versioned migration and the numeric form defined in [0047](0047-saved-json-has-one-contract.md).
 - The defaults 11 to 12 migration preserved Catalog snapshots but moved Resume and Retry to 12. This change
   requires executable versions of both the old and new disagreement rules for Catalog and Article. Pin the
   behaviour on each Producing Input Selection before rollout. Existing selections use the pre-change rules
