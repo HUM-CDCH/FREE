@@ -484,4 +484,12 @@ describe('deriveSchemaProposal', () => {
     ])
     expect(result.issues).toContainEqual({ kind: 'unknown-key', key: 'entries.missing.label' })
   })
+
+  it('preserves recordIdentity on eligible scalar type changes and drops it on ineligible types', () => {
+    const original: SchemaNode[] = [{ id: 'rid', name: 'record_id', type: 'string', recordIdentity: true }]
+    const kept = deriveSchemaProposal(original, proposed({ rid: { name: 'record_id', type: 'verbatim-string', removed: false } }))
+    expect(kept.nodes[0]).toEqual({ id: 'rid', name: 'record_id', type: 'verbatim-string', recordIdentity: true })
+    const dropped = deriveSchemaProposal(original, proposed({ rid: { name: 'record_id', type: 'boolean', removed: false } }))
+    expect(dropped.nodes[0]).toEqual({ id: 'rid', name: 'record_id', type: 'boolean' })
+  })
 })

@@ -2065,3 +2065,30 @@ it('disables all authoring entry points during a pending proposal and enables th
   for (const name of ['Import from Excel codebook…', 'Edit as code', 'Clear template'])
     expect(screen.getByRole('menuitem', { name })).toBeEnabled()
 })
+
+it('toggles recordIdentity for eligible top-level fields, moves it exclusively across fields, and displays the Record ID badge', () => {
+  const setup = renderPanel({ panelNodes: [
+    { id: 'rid', name: 'record_id', type: 'verbatim-string', recordIdentity: true },
+    { id: 'alt', name: 'accession_no', type: 'string' },
+    { id: 'doc', name: 'edition', type: 'integer', valueSource: 'document' },
+    { id: 'grp', name: 'details', type: 'object', children: [{ id: 'sub', name: 'code', type: 'string' }] },
+  ] })
+  expect(screen.getByRole('button', { name: 'Record ID' })).toBeInTheDocument()
+
+  // Nested and valueSource fields do not offer the Record ID toggle.
+  fireEvent.click(screen.getByRole('button', { name: 'Edit edition' }))
+  expect(screen.queryByRole('checkbox', { name: /Identifies each record/ })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel field edit' }))
+
+  fireEvent.click(screen.getByRole('button', { name: 'Edit code' }))
+  expect(screen.queryByRole('checkbox', { name: /Identifies each record/ })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel field edit' }))
+
+  // Checking recordIdentity on another top-level scalar clears it from the previous one.
+  fireEvent.click(screen.getByRole('button', { name: 'Edit accession_no' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /Identifies each record/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  const updated = setup.schema.snapshot().draft!.schemaNodes
+  expect(updated[0]).toEqual({ id: 'rid', name: 'record_id', type: 'verbatim-string' })
+  expect(updated[1]).toEqual({ id: 'alt', name: 'accession_no', type: 'string', recordIdentity: true })
+})

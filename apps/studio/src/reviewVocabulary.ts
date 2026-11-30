@@ -42,6 +42,8 @@ export type RailRow = {
   settled?: boolean
   /** Where the value is, said on its row when it is shown away from its record: among the values checked first. */
   place?: string
+  /** Shown early inside "Check first" as an ordinary sample from the rest of the document. */
+  early?: true
   /** Populated original scalars in document order; they share this row's saved value identity. */
   parts?: readonly RailRow[]
   /** A part that is a table cell, approved on its own: approving the whole value leaves it as it was. */

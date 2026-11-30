@@ -1,4 +1,4 @@
-import { enumerateFieldPaths, type SchemaNode } from 'extraction/schema'
+import { enumerateFieldPaths, isRecordIdentityFieldType, type SchemaNode } from 'extraction/schema'
 
 export type SchemaDrag = {
   id: string
@@ -96,6 +96,7 @@ function nodeWithChildren(node: SchemaNode, children: SchemaNode[]): SchemaNode 
   }
   delete group.itemType
   delete group.allowedValues
+  delete group.recordIdentity
   // A conversion, not a restore into (or a drop onto) an existing group.
   if (node.children === undefined) delete group.valueSource
   return group as SchemaNode
@@ -301,6 +302,7 @@ export type SchemaTreeViolation =
 export function newSchemaTreeViolation(before: readonly SchemaNode[], after: readonly SchemaNode[]): SchemaTreeViolation | null {
   function violations(nodes: readonly SchemaNode[]) {
     const found = new Map<string, SchemaTreeViolation>()
+    const identityIds: string[] = []
     function level(nodes: readonly SchemaNode[], nested: boolean) {
       const names = new Map<string, string[]>()
       for (const node of nodes) {
@@ -308,6 +310,12 @@ export function newSchemaTreeViolation(before: readonly SchemaNode[], after: rea
         ids.push(node.id)
         names.set(node.name, ids)
         if (nested && node.valueSource) found.set(`source:${node.id}`, { reason: 'validation', message: 'valueSource is allowed only on top-level fields.' })
+        if (nested && node.recordIdentity) found.set(`identity-nested:${node.id}`, { reason: 'validation', message: 'recordIdentity is allowed only on top-level fields.' })
+        if (!nested && node.recordIdentity) {
+          if (node.valueSource !== undefined) found.set(`identity-source:${node.id}`, { reason: 'validation', message: 'recordIdentity cannot be combined with valueSource.' })
+          if (!isRecordIdentityFieldType(node.type)) found.set(`identity-type:${node.id}`, { reason: 'validation', message: 'recordIdentity is allowed only on verbatim-string, string, integer, number, or date fields.' })
+          identityIds.push(node.id)
+        }
         if (node.children) level(node.children, true)
       }
       for (const [name, ids] of names) {
@@ -315,6 +323,8 @@ export function newSchemaTreeViolation(before: readonly SchemaNode[], after: rea
       }
     }
     level(nodes, false)
+    if (identityIds.length > 1)
+      found.set(`identity-multiple:${identityIds.sort().join(':')}`, { reason: 'validation', message: 'At most one field may be marked as recordIdentity.' })
     return found
   }
   const previous = violations(before)

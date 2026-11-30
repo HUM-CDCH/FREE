@@ -172,7 +172,7 @@ function linkedModelValue(value: RetainedValue, link: EvidenceLink): unknown {
 
 /** Identity and producing types come from the fixed saved page; edits use their correction Evidence.
  * Display paths never identify a correction or transfer a decision. With `part`, the row's Evidence
- * is that part's own link (or none), page and chip; the decision stays the whole value's. */
+ * is that part's own link (or none), page and chip; `durableRailModel` sets table cells' own approval kind. */
 export function durableRailRow(value: RetainedValue, document: ParsedDocument | null, part?: ValuePart): RailRow {
   const action = value.correction?.decision?.action
   const link: ReviewEvidenceLink | null = part ? part.link : valueEvidenceLink(value)

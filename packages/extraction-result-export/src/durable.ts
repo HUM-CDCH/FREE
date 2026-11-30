@@ -1,7 +1,7 @@
 import type { SchemaNode } from "extraction/schema";
 import type { DurableValue } from "extraction/durable-contract";
 import { filledIn, originPages, partName, reviewedValue } from "extraction/value-disagreement";
-import { buildExportTable, type CellValue, type ExportChoices, type Table } from "./table.js";
+import { buildExportTable, formatExportPath, type CellValue, type ExportChoices, type Table } from "./table.js";
 
 /**
  * One saved value of a durable Extraction, as its fixed result page projects it: one top-level schema field of one
@@ -17,8 +17,9 @@ export interface DurableExportValue {
   readonly modelValue: unknown;
   readonly processing: "saved" | "absent" | "unprocessed" | "failed";
   readonly grounding: "grounded" | "ungrounded" | "provisional";
-  readonly links?: readonly { readonly evidenceAnchorId: string }[];
+  readonly links?: readonly { readonly evidenceAnchorId: string; readonly resultPath?: readonly (string | number)[] }[];
   readonly disagreement?: DurableValue["disagreement"];
+  readonly approvedCells?: readonly (readonly (string | number)[])[];
   readonly correction?: {
     readonly decision: {
       readonly action: "APPROVED" | "EDITED" | "REJECTED" | "PENDING";
@@ -251,24 +252,43 @@ export function buildDurableDisagreementsTable(values: readonly DurableExportVal
   })};
 }
 
+const samePath = (left: readonly (string | number)[], right: readonly (string | number)[]) =>
+  left.length === right.length && left.every((step, index) => step === right[index]);
+
+const valueAtPath = (root: unknown, relative: readonly (string | number)[]): unknown => {
+  let current = root;
+  for (const step of relative) {
+    if (typeof step === "number") {
+      if (!Array.isArray(current) || step < 0 || step >= current.length) return null;
+      current = current[step];
+    } else {
+      if (!isObject(current) || !Object.hasOwn(current, step)) return null;
+      current = current[step];
+    }
+  }
+  return current ?? null;
+};
+
 /** The compact Evidence sheet: one row per saved field with its extracted value, decision, reviewed value, Evidence
- *  status and anchors, so a workbook keeps what the Results sheet's one cell per field cannot say. */
+ *  status and anchors, plus rows for any individually approved table cells so a workbook preserves cell approvals. */
 export function buildDurableEvidenceTable(values: readonly DurableExportValue[], registry: FieldRegistry = createFieldRegistry(values)): Table {
   const ordinals = new Map(durableRecords(values, registry).map((record) => [record.recordId, record.ordinal]));
   return {
     columns: ["Record", "Field", "Extracted value", "Decision", "Reviewed value", "Evidence",
       "Evidence anchors", "Schema revision", "Note",
       "Extracted evidence anchors", "Correction evidence occurrences"],
-    rows: values.map((value) => {
+    rows: values.flatMap((value) => {
       const ordinal = value.node.valueSource ? null : ordinals.get(value.recordId) ?? null;
+      const record = ordinal === null ? DOCUMENT_RECORD : ordinal + 1;
+      const field = registry.column(value.node).name;
       const extractedAnchors = value.links?.map(link => link.evidenceAnchorId).join(", ") || null;
       const decision = value.correction?.decision;
       const correctionEvidence = decision?.evidence ?? [];
       const anchors = decision?.action === "EDITED"
         ? correctionEvidence.map(evidence => evidence.anchorId).join(", ") || null : extractedAnchors;
-      return {
-        Record: ordinal === null ? DOCUMENT_RECORD : ordinal + 1,
-        Field: registry.column(value.node).name,
+      const rows: Record<string, CellValue>[] = [{
+        Record: record,
+        Field: field,
         "Extracted value": value.processing === "saved" ? scalarCell(value.modelValue) : null,
         Decision: decisionWords(value),
         "Reviewed value": scalarCell(reviewedValue(value, null)),
@@ -279,7 +299,29 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
         "Extracted evidence anchors": extractedAnchors,
         "Correction evidence occurrences": correctionEvidence.length
           ? JSON.stringify(correctionEvidence) : null,
-      };
+      }];
+      if (value.processing === "saved" && !value.disagreement && decision?.action !== "EDITED" && decision?.action !== "REJECTED" && value.approvedCells?.length) {
+        for (const cellPath of value.approvedCells) {
+          if (cellPath.length <= value.path.length || !value.path.every((step, index) => cellPath[index] === step)) continue;
+          const relative = cellPath.slice(value.path.length);
+          const cellLinks = value.links?.filter((link) => link.resultPath !== undefined && samePath(link.resultPath, cellPath)) ?? [];
+          const cellAnchors = cellLinks.map((link) => link.evidenceAnchorId).join(", ") || null;
+          rows.push({
+            Record: record,
+            Field: formatExportPath(field, relative),
+            "Extracted value": scalarCell(valueAtPath(value.modelValue, relative)),
+            Decision: "Approved",
+            "Reviewed value": null,
+            Evidence: cellLinks.length ? "Evidence linked" : value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked",
+            "Evidence anchors": cellAnchors,
+            "Schema revision": value.schemaRevisionId,
+            Note: "Individual cell approval.",
+            "Extracted evidence anchors": cellAnchors,
+            "Correction evidence occurrences": null,
+          });
+        }
+      }
+      return rows;
     }),
   };
 }

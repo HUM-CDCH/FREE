@@ -141,3 +141,8 @@ test('approving a disagreement takes exactly one of its own readings per place, 
   const title=durableValueSchema.parse({...saved,modelValue:null,disagreement:[{path:[],alternatives:titles.alternatives}]})
   assert.equal(resolvedValue(title,[{path:[],value:'A'}]),'A')
 })
+
+test('recordIdentity is a catalog discovery property and does not change fieldMeaning', () => {
+  const plain: SchemaNode = { id: 'rid', name: 'record_id', type: 'verbatim-string', description: 'Unique identifier.' }
+  assert.equal(fieldMeaning({ ...plain, recordIdentity: true }), fieldMeaning(plain))
+})

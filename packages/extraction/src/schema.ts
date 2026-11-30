@@ -15,10 +15,19 @@ type SchemaNodeBase = {
   descriptionSource?: 'suggested'
   valueSource?: ValueSource
   evidencePolicy?: EvidencePolicy
+  recordIdentity?: true
 }
 
 export type ValueSource = 'document' | 'source-filename'
 export type EvidencePolicy = 'quoted' | 'derived' | 'unverified'
+export const RECORD_IDENTITY_FIELD_TYPES = ['verbatim-string', 'string', 'integer', 'number', 'date'] as const
+export type RecordIdentityFieldType = (typeof RECORD_IDENTITY_FIELD_TYPES)[number]
+
+export const isRecordIdentityFieldType = (type: SchemaNode['type']): type is RecordIdentityFieldType =>
+  (RECORD_IDENTITY_FIELD_TYPES as readonly string[]).includes(type)
+
+export const recordIdentityNode = (nodes: readonly SchemaNode[]): SchemaNode | null =>
+  nodes.find((node) => node.recordIdentity === true) ?? null
 
 export type SchemaNode =
   | (SchemaNodeBase & { type: 'string'; allowedValues?: string[]; itemType?: never; children?: never })
@@ -33,6 +42,7 @@ const schemaNodeBaseShape = {
   descriptionSource: z.literal('suggested').optional(),
   valueSource: z.enum(['document', 'source-filename']).optional(),
   evidencePolicy: z.enum(['quoted', 'derived', 'unverified']).optional(),
+  recordIdentity: z.literal(true).optional(),
 }
 
 export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
@@ -73,6 +83,17 @@ export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
 export const schemaNodesSchema = z.array(schemaNodeSchema).superRefine((nodes, context) => {
   if (nodes.some((node) => node.children?.some(hasNestedValueSource)))
     context.addIssue({ code: 'custom', message: 'valueSource is allowed only on top-level schema fields' })
+  if (nodes.some((node) => node.children?.some(hasNestedRecordIdentity)))
+    context.addIssue({ code: 'custom', message: 'recordIdentity is allowed only on top-level schema fields' })
+  if (nodes.some((node) => node.recordIdentity && node.valueSource !== undefined))
+    context.addIssue({ code: 'custom', message: 'recordIdentity cannot be combined with valueSource' })
+  if (nodes.some((node) => node.recordIdentity && !isRecordIdentityFieldType(node.type)))
+    context.addIssue({
+      code: 'custom',
+      message: 'recordIdentity is allowed only on verbatim-string, string, integer, number, or date fields',
+    })
+  if (nodes.filter((node) => node.recordIdentity).length > 1)
+    context.addIssue({ code: 'custom', message: 'at most one schema field may be marked as recordIdentity' })
 })
 export const recordDescriptionSchema = z.string().trim().min(1).max(1_000)
 export const schemaDefinitionSchema = z
@@ -157,6 +178,10 @@ export function parseSchemaNodes(value: unknown): SchemaNode[] {
 
 function hasNestedValueSource(node: SchemaNode): boolean {
   return node.valueSource !== undefined || Boolean(node.children?.some(hasNestedValueSource))
+}
+
+function hasNestedRecordIdentity(node: SchemaNode): boolean {
+  return node.recordIdentity !== undefined || Boolean(node.children?.some(hasNestedRecordIdentity))
 }
 
 export type EnumeratedField = {

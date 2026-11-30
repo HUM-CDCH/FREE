@@ -253,6 +253,19 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
               <Pill tone="neutral" size="compact" className={PILL_FIT}><span className="truncate">{typeWords}</span></Pill>
             </button>
           )}
+          {node.recordIdentity && (
+            isDiff ? (
+              <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries in Catalog runs)">
+                Record ID
+              </Pill>
+            ) : (
+              <button type="button" data-row-pill className={PILL_BUTTON}
+                title="Identifies each record (merges repeated entries in Catalog runs) — click to edit"
+                disabled={editDisabled || readOnly} onClick={onEdit}>
+                <Pill tone="accent" size="compact">Record ID</Pill>
+              </button>
+            )
+          )}
           {node.allowedValues && (isDiff ? (
             // A proposal row still shows the closed set it carries; it is reviewed, not edited, here.
             <Pill outline size="compact" className="shrink-0" title={`Allowed values: ${node.allowedValues.join(', ')}`}>

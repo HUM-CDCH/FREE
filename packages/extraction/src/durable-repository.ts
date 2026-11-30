@@ -279,9 +279,18 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const listed = plan ?? partial
       const records = listed ? plannedRecords(listed.units) : null
       const feedbackVersion = (await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1', [head.projectId])).rows[0]?.version as number ?? 0
+      const latestFinalizationRow = (await client.query(
+        `SELECT id, "feedbackVersion" FROM extraction_runtime.finalization
+         WHERE "extractionId"=$1 AND "snapshotVersion"=$2 AND "feedbackVersion"<=$3
+         ORDER BY "feedbackVersion" DESC LIMIT 1`,
+        [id, head.snapshotVersion, feedbackVersion],
+      )).rows[0] as { id: string; feedbackVersion: number } | undefined
+      const latestFinalization = latestFinalizationRow
+        ? { id: latestFinalizationRow.id, feedbackVersion: latestFinalizationRow.feedbackVersion }
+        : null
       return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status:durableStatus(head), controlVersion:head.controlVersion,
         pendingResume:head.pendingResume, selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
-        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,counts,failure,records,recordsFinal:plan!==undefined,reading,
+        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,latestFinalization,counts,failure,records,recordsFinal:plan!==undefined,reading,
         attempt:attempt?{id:attempt.id,workflowId:attempt.workflowId}:null }
     }) },
     command(id: string, raw: unknown) {

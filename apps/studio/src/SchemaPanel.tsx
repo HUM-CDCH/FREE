@@ -21,6 +21,7 @@ import {
   type RecordScope,
   type SchemaNode,
   enumerateFieldPaths,
+  isRecordIdentityFieldType,
   mkId,
   parseSchemaDefinition,
   schemaDefinitionToTemplate,
@@ -99,6 +100,7 @@ type FieldEditing = {
   type: FieldType
   itemType?: ScalarFieldType | null
   allowedValues?: string[]
+  recordIdentity?: true
   description?: string
   newField?: boolean
   newValue?: string
@@ -119,8 +121,17 @@ function withEditedDescription(node: SchemaNode, text: string | undefined, origi
   return { ...next, ...editedDescription(original, text) }
 }
 
-function editedField(node: SchemaNode, name: string, editing: FieldEditing): SchemaNode {
-  const base = { id: node.id, name, ...editedDescription(node, editing.description), ...(node.valueSource && { valueSource: node.valueSource }), ...(node.evidencePolicy && { evidencePolicy: node.evidencePolicy }) }
+function editedField(node: SchemaNode, name: string, editing: FieldEditing, allowRecordIdentity = false): SchemaNode {
+  const keepIdentity = allowRecordIdentity && editing.recordIdentity === true
+    && node.valueSource === undefined && isRecordIdentityFieldType(editing.type)
+  const base = {
+    id: node.id,
+    name,
+    ...editedDescription(node, editing.description),
+    ...(node.valueSource && { valueSource: node.valueSource }),
+    ...(node.evidencePolicy && { evidencePolicy: node.evidencePolicy }),
+    ...(keepIdentity && { recordIdentity: true as const }),
+  }
   if (editing.type === 'object') {
     return { ...base, type: 'object', children: node.children ?? [] }
   }
@@ -147,6 +158,7 @@ function editingOf(node: SchemaNode): FieldEditing {
     description: node.description,
     name: node.name,
     type: node.type,
+    ...(node.recordIdentity ? { recordIdentity: true as const } : {}),
     itemType: node.type === 'array' ? (node.children === undefined ? node.itemType : null) : undefined,
     allowedValues: node.type === 'string' ? node.allowedValues : undefined,
   }
@@ -203,11 +215,12 @@ function fitDescriptionRows(element: HTMLTextAreaElement) {
 }
 
 // Field editing uses stable ids, not paths.
-function FieldEditForm({ editing, error, focus = 'name', onChange, onSave, onCancel }: {
+function FieldEditForm({ editing, error, focus = 'name', canBeRecordIdentity = false, onChange, onSave, onCancel }: {
   editing: FieldEditing
   error: string | null
   /** The input focused on opening: the name, or the allowed values when the row's values pill opened the form. */
   focus?: 'name' | 'values' | 'notes'
+  canBeRecordIdentity?: boolean
   onChange: (e: FieldEditing) => void
   onSave: () => void
   onCancel: () => void
@@ -321,6 +334,22 @@ function FieldEditForm({ editing, error, focus = 'name', onChange, onSave, onCan
             <Button onClick={addValue}>Add</Button>
           </div>
         </div>
+      )}
+      {canBeRecordIdentity && (
+        <label className="flex cursor-pointer items-center gap-2 text-compact text-ink">
+          <input
+            type="checkbox"
+            className="shrink-0 accent-accent"
+            checked={editing.recordIdentity === true}
+            onChange={(event) => {
+              const next = { ...editing }
+              if (event.target.checked) next.recordIdentity = true
+              else delete next.recordIdentity
+              onChange(next)
+            }}
+          />
+          <span>Identifies each record (merges repeated entries in Catalog runs)</span>
+        </label>
       )}
       <label htmlFor={notesId} className="text-secondary">Field notes
         <textarea id={notesId} aria-label="Field notes" className="block w-full rounded border border-line bg-surface p-2" value={editing.description ?? ''} onChange={e => onChange({ ...editing, description: e.target.value })} />
@@ -702,7 +731,20 @@ function SchemaPanel({
       if (edit.type === 'string' && edit.allowedValues?.length === 1) throw new Error('Need at least 2 allowed values.')
       const name = edit.name.trim().toLowerCase().replace(/\s+/g, '_')
       if (!name) throw new Error('Enter a field name.')
-      return { ...base, schemaNodes: newField ? [...base.schemaNodes, editedField(node, name, edit)] : updateSchemaNode(base.schemaNodes, node.id, current => editedField(current, name, edit)) }
+      const nextNodes = newField
+        ? [...base.schemaNodes, editedField(node, name, edit, true)]
+        : updateSchemaNode(base.schemaNodes, node.id, current =>
+            editedField(current, name, edit, base.schemaNodes.some(top => top.id === current.id)))
+      const savedIsIdentity = nextNodes.some(top => top.id === node.id && top.recordIdentity === true)
+      const schemaNodes = savedIsIdentity
+        ? nextNodes.map(top => {
+            if (top.id === node.id || !top.recordIdentity) return top
+            const next = { ...top }
+            delete next.recordIdentity
+            return next
+          })
+        : nextNodes
+      return { ...base, schemaNodes }
     })
   }
   function focusAfterEdit() {
@@ -790,9 +832,15 @@ function SchemaPanel({
   const losesChildren = originalField?.children?.length && editing?.type !== 'object' && !(editing?.type === 'array' && editing.itemType === null)
   const losesValues = originalField?.allowedValues?.length && editing?.type !== 'string'
   const losesItemType = originalField?.itemType && editing?.type !== 'array'
+  const canBeRecordIdentity = Boolean(
+    editing
+    && (editing.newField || nodes.some(top => top.id === editing.id))
+    && !originalField?.valueSource
+    && isRecordIdentityFieldType(editing.type),
+  )
   const editForm = editing && <>
     {(losesChildren || losesValues || losesItemType) && <p role="status" className="text-compact text-danger">Saving this type will remove {losesChildren ? 'child fields and their metadata' : losesValues ? 'allowed values' : 'the array item type'}.</p>}
-    <FieldEditForm editing={editing} error={editingError} focus={editFocus} onChange={setEditing} onSave={saveEdit} onCancel={cancelEdit} />
+    <FieldEditForm editing={editing} error={editingError} focus={editFocus} canBeRecordIdentity={canBeRecordIdentity} onChange={setEditing} onSave={saveEdit} onCancel={cancelEdit} />
   </>
 
   // Render helpers for field rows
