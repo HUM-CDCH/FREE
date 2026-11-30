@@ -135,7 +135,7 @@ export default function ReviewList({
         <p className={`m-0 ${strip}`}><span>First <b className="tabular-nums text-ink">{order.done}</b> checked · <span className="tabular-nums">{model.counts.toCheck}</span> left in the document</span></p>
       )}
       {moves.map((move) => <ReviewMoveLine key={`${move.kind}:${move.reason}`} move={move} onKeep={onKeep} />)}
-      {failed > 0 && <p className="m-0 px-1 text-compact text-ink-muted">Automatic checks could not run for {failed} {failed === 1 ? 'value' : 'values'}. That says nothing about {failed === 1 ? 'it' : 'them'}.</p>}
+      {failed > 0 && <p className="m-0 px-1 text-compact text-ink-muted">The automatic support check could not run for {failed} {failed === 1 ? 'value' : 'values'}. That says nothing about {failed === 1 ? 'it' : 'them'}.</p>}
       {first.length > 0 && <section aria-label="Check first" className={section}>{first}</section>}
       {first.length > 0 && <Overline as="h3" className="m-0 px-1 pt-1">The rest, in the document</Overline>}
       {model.document.some((row) => !priorityKeys.has(row.key)) && (

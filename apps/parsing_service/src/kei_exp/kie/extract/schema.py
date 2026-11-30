@@ -233,3 +233,52 @@ def typed(value, node: Node) -> bool:
     return not (type(value) not in types or (isinstance(value, str) and not value.strip()) or (
         type(value) is float and not math.isfinite(value)) or (
         node.allowed_values is not None and value not in node.allowed_values))
+
+
+def typed_reading(answer: dict, nodes: Sequence[Node]) -> tuple[dict, list[dict]]:
+    """Conform an Article reply and validate its scalar leaves. Issues address the original reply.
+
+    Walk source and destination paths together so dropping a list member moves its successors
+    and their token sources by the same amount, even when two surviving values are identical.
+    """
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, Reading
+
+    invalid = []
+    sources = {}
+
+    def fields(value, children, original, destination):
+        return {child.name: field(value.get(child.name), child, (*original, child.name), (*destination, child.name))
+                for child in children}
+
+    def field(value, node, original, destination):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if node.type == "array" and isinstance(value, list):
+            element = (Node(id=node.id, name=node.name, type=node.item_type, allowed_values=node.allowed_values)
+                       if node.item_type else Node(id=node.id, name=node.name, type="object", children=node.children))
+            kept = []
+            for index, item in enumerate(value):
+                result = field(item, element, (*original, index), (*destination, len(kept)))
+                if result is not None:
+                    kept.append(result)
+            return kept or None
+        if node.type == "object" and isinstance(value, dict):
+            return fields(value, node.children, original, destination)
+        result = value
+        if node.type == "integer" and type(value) is float and math.isfinite(value) and value.is_integer():
+            result = int(value)
+        if not typed(result, node):
+            invalid.append({"path": original, "value": value})
+            return None
+        if isinstance(answer, CapturedAnswer):
+            sources[destination] = [answer.source(original, value)]
+        elif isinstance(answer, Reading):
+            sources[destination] = answer.sources.get(original, [])
+        if type(result) is not type(value) and destination in sources:
+            sources[destination] = [{**source, "reason": "coerced"} for source in sources[destination]]
+        return result
+
+    result = fields(answer, nodes, (), ())
+    if isinstance(answer, (CapturedAnswer, Reading)):
+        result = Reading(result, sources)
+    return result, invalid

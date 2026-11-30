@@ -49,7 +49,7 @@ flowchart LR
 | `discovery.py` | The unified Catalog's source units, counted windows and record discovery with its source ledger. |
 | `durable.py` | Plan and capture calls for every method: planning runs the algorithms against committed call outputs, and an unexecuted request yields to the durable workflow instead of reaching a provider. |
 | `captured_provider.py` | Send a captured request's saved HTTP body without recomposition. |
-| `retained.py` | Validate typed values, bind stable record and field identities and publish retained snapshots, always from validated stage objects, never debug files. |
+| `retained.py` | Bind validated stage values to stable record and field identities and publish retained snapshots. |
 | `experiments/extraction/` | Register inputs/comparisons, capture and resume calls, and analyze completed cells. |
 
 These are ordinary Python functions. There is no plugin graph or separate
@@ -83,7 +83,7 @@ method; later calls never substitute a newer revision for those producing inputs
 | Canonical input | `plan_next` loads verified canonical `Evidence`/`Passage`s with [`passages.load`](../src/kei_exp/kie/passages.py) and refuses a generation different from the source pin. [`run.dispatch`](../src/kei_exp/kie/extract/run.py) chooses Article or unified Catalog from the pinned strategy. |
 | Captured calls | [`CapturePlanner`](../src/kei_exp/kie/extract/durable.py) reserves exact model requests and correction context before execution. [`extractionCallV1` / `invoke_capture`](../src/kei_exp/workflows/durable_extract.py) durably saves each response before acknowledgement. Recovery and unchanged-input Retry reuse committed successful outputs; failed responses remain attempt-specific history. |
 | Result assembly | [`assembly.artifact`](../src/kei_exp/kie/extract/assembly.py) and [`unified.extract`](../src/kei_exp/kie/extract/unified.py) assemble the Article version-1 and Catalog version-3 internal results, including values, Evidence and diagnostics. Unified execution/discovery records and entry work are assembled in memory; deleted stage files are not checkpoints. |
-| Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) validate typed values, bind stable record/field identities, retain producing selections and producer Evidence, and call `publish_snapshot`. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
+| Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) bind stage values to stable record and field identities and retain producing selections and producer Evidence. PostgreSQL's `publish_snapshot` checks the values against the producing schema. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
 | Studio read and review | The [`durable repository`](../../../packages/extraction/src/durable-repository.ts) reads fixed snapshots and numbered correction versions. [`kei-evidence`](../../../packages/extraction/src/kei-evidence.ts) projects producer Evidence against the pinned Source Representation; corrections and finalization use the durable routes. No legacy workflow or HTTP artifact reader participates. |
 
 ### Model calls
@@ -130,15 +130,18 @@ Every row above sends its request through the same execution seam,
    as its template (`nuextract_template`) and the instructions in
    `chat_template_kwargs`, with the source as the only user message; a schema it
    cannot express raises `TemplateError`, with no fallback to another model.
-4. A `finish_reason` of `length` or text `llm.parse_json` cannot read is a failed
-   call with a null answer; nothing is repaired. A counted request whose served
-   prompt count differs is failed too.
+4. A `finish_reason` of `length`, text `llm.parse_json` cannot read, or a
+   non-object reply to an object schema produces a failed call with a null answer.
+   Reported input usage must match an exact count. For an upper-bound counter,
+   the reported count must be positive and within the reserved bound.
 5. Every attempt becomes a `Call`, the refused one included, in order.
 
-`llm.parse_json` accepts literal control characters inside strings and keeps
-their exact value, like their escaped spellings; it removes only a leading
-thinking envelope and a code fence. Malformed structure, missing delimiters,
-trailing objects and truncated replies still fail.
+`llm.parse_json` removes a leading thinking envelope and a code fence before
+decoding. Its only extension to RFC 8259 syntax is to accept literal control
+characters inside strings, preserving their exact value. It rejects NaN,
+Infinity, -Infinity, numbers that overflow to infinity, and unpaired UTF-16
+surrogates. Malformed structure, missing delimiters, trailing objects and
+truncated replies still fail.
 
 A provider exception (connection error, timeout, HTTP error) is not a `Call`:
 [`invoke_capture`](../src/kei_exp/workflows/durable_extract.py) marks that

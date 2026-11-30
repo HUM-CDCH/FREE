@@ -1,9 +1,11 @@
 """Retained values are produced from validated stage objects, never debug files."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import nullcontext
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.durable import canonical, digest
 from kei_exp.kie.extract.schema import Schema, conform, typed
 
@@ -40,14 +42,24 @@ def plan_records(router, stage, scopes, *, partial=False):
         router.runtime.plan_records(stage,scopes,partial=partial)
 
 
-def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, fresh_subtrees=None, names=()):
+def _item_key(value):
+    """Compare JSON objects independent of key order and numbers by their stored decimal value."""
+    if isinstance(value, dict):
+        return frozenset((name, _item_key(item)) for name, item in value.items())
+    if isinstance(value, list):
+        return tuple(_item_key(item) for item in value)
+    return scalar_key(value)
+
+
+def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, reread: bool = False,
+                       fresh_subtrees=None, names=()):
     """Merge one adopted Article value. On request, record (reading path, published path) for each
     complete subtree actually taken from the new reading. Conflict paths use schema IDs; reading paths use names."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
         if later is not None and later not in held[path]:
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
         return None
-    if later is None or later == earlier:
+    if later is None:
         return earlier
     if earlier is None:
         if fresh_subtrees is not None:
@@ -55,12 +67,25 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, f
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
-                    conflicts, held, (*path, child["id"]), fresh_subtrees=fresh_subtrees, names=(*names, child["name"]))
+                    conflicts, held, (*path, child["id"]), reread=reread,
+                    fresh_subtrees=fresh_subtrees, names=(*names, child["name"]))
                 for child in node.get("children", [])}
     if node["type"] == "array":
-        if fresh_subtrees is not None:
-            fresh_subtrees.extend(((*names, i), (*names, len(earlier) + i)) for i in range(len(later)))
-        return [*earlier, *later]
+        # A reread can account for each historical occurrence once, in any order.
+        remaining = Counter(map(_item_key, earlier)) if reread else None
+        merged = list(earlier)
+        for i, item in enumerate(later):
+            if remaining is not None:
+                key = _item_key(item)
+                if remaining[key] > 0:
+                    remaining[key] -= 1
+                    continue
+            if fresh_subtrees is not None:
+                fresh_subtrees.append(((*names, i), (*names, len(merged))))
+            merged.append(item)
+        return merged
+    if later == earlier:
+        return earlier
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
     return earlier
 
@@ -73,7 +98,7 @@ def _at(node, value, path):
     return value
 
 
-def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
+def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh_subtrees=None):
     """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
     it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
     value."""
@@ -87,7 +112,8 @@ def adopted(node, earlier, carried, later, fresh, *, fresh_subtrees=None):
         else:
             conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
                           for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
-    return merge_contribution(node, earlier, later, conflicts, held, fresh_subtrees=fresh_subtrees), [*carried, *kept], conflicts
+    value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, fresh_subtrees=fresh_subtrees)
+    return value, [*carried, *kept], conflicts
 
 
 def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(), complete=False, field_ids=None,
@@ -104,6 +130,9 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
     completed_document_fields = old_snapshot.get("coverage", {}).get("completedDocumentFields", {})
     prior = {v["fieldId"]: v for v in old_snapshot.get("values", []) if v["recordId"] == record_id}
     reprocess = set(historical.get("manifest", {}).get("coverage", {}).get("reprocessValueIds", []))
+    reread = scope == "document" and any(
+        v.get("grounding") == "provisional" or v["id"] in reprocess for v in prior.values()
+    )
     values, proposals, adopted_subtrees = [], {}, {}
     for node in raw["schemaNodes"]:
         if field_ids is not None and node["id"] not in field_ids:
@@ -115,26 +144,28 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
         lineage = []
         if old and old["id"] not in reprocess:
             from kei_exp.kie.extract.durable import field_meaning, adapt_value
+            same_meaning = field_meaning(old["node"]) == field_meaning(node)
             # An identical completed rereading still finishes a provisional document field.
             confirms_document = (
                 complete and scope == "document-fields" and node.get("valueSource") == "document"
                 and node["name"] in produced and value == old["modelValue"]
                 and old["grounding"] == "provisional" and not completed_document_fields.get(old["id"])
-                and field_meaning(old["node"]) == field_meaning(node)
+                and same_meaning
             )
             # Empty remaining-source output never erases a saved contribution; a fresh disagreement is saved.
-            # Identical carried values retain their original selection too.
+            # Even an identical Article object can contain new occurrences in a disjoint reading.
+            merge_composite = scope == "document" and (isinstance(value, list) or (same_meaning and isinstance(value, dict)))
             if not confirms_document and not disagreement and (
-                value is None or (value == old["modelValue"] and not (isinstance(value, list) and scope == "document"))
+                value is None or (value == old["modelValue"] and not merge_composite)
             ):
                 continue
-            if confirms_document or field_meaning(old["node"]) == field_meaning(node):
+            if same_meaning:
                 conflicts = []
                 if scope == "document":
                     adopted_subtrees[node["id"]] = []
                     value, disagreement, conflicts = adopted(
                         node, adapt_value(old["node"], node, old["modelValue"]), old.get("disagreement", []),
-                        value, disagreement, fresh_subtrees=adopted_subtrees[node["id"]])
+                        value, disagreement, reread=reread, fresh_subtrees=adopted_subtrees[node["id"]])
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
                 if not confirms_document and value == old["modelValue"] and disagreement == old.get("disagreement", []):
@@ -204,9 +235,10 @@ def document_complete(result):
 
 
 def _reviewable_scalars(fields, nodes, proposals, record):
-    """The durable review keeps a single doubtful scalar, without promoting its proposed spans to Evidence.
-    The accepted-only artifact stays unchanged. Lists keep their existing occurrence identities; competing
-    proposals stay in diagnostics rather than choosing a reading on the researcher's behalf."""
+    """Unified fills an empty field in its Catalog record with a single schema-valid scalar proposal.
+    The proposal and its spans stay in `proposed`. Only accepted links enter `evidence`.
+    Durable publication applies the same idempotent projection to the records in `publish_final`.
+    Lists keep their occurrence identities and competing proposals stay in diagnostics."""
     choices = {}
     for proposal in proposals:
         path = proposal["path"]

@@ -738,6 +738,69 @@ def test_article_adoption_keeps_old_contributions_and_emits_explicit_lineage():
     assert historical["values"][0]["modelValue"]=="Saved title"
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "inside-object"])
+@pytest.mark.parametrize("history,earlier,later,expected,fresh", [
+    ("provisional", ["Alice"], ["Alice", "Bob"], ["Alice", "Bob"], [(1, 1)]),
+    ("provisional", ["Alice"], ["Alice", "Alice"], ["Alice", "Alice"], [(1, 1)]),
+    ("provisional", ["Alice", "Bob"], ["Alice"], ["Alice", "Bob"], []),
+    ("provisional", ["Alice", "Bob"], ["New", "Bob", "Tail"], ["Alice", "Bob", "New", "Tail"], [(0, 2), (2, 3)]),
+    ("disjoint", ["Repeat"], ["Repeat"], ["Repeat", "Repeat"], [(0, 1)]),
+    ("reprocess-sibling", ["Alice"], ["Bob", "Alice"], ["Alice", "Bob"], [(0, 1)]),
+])
+def test_article_adoption_stages_only_new_array_occurrences(nested, history, earlier, later, expected, fresh):
+    from json import dumps
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, capture_evidence, conformed_reading, reading_rows
+
+    class Lease(MemoryLease):
+        def call(self, name, *args):
+            if name == "stage_review_tokens":
+                self.staged = args[1]
+                return True
+            return super().call(name, *args)
+
+    authors = {"id": "authors", "name": "authors", "type": "array", "itemType": "string"}
+    node = {"id": "work", "name": "work", "type": "object", "children": [authors]} if nested else authors
+    path = ["records", 0, *(["work"] if nested else []), "authors"]
+
+    def fields(names):
+        return {"work": {"authors": names}} if nested else {"authors": names}
+
+    lease = Lease({"recordDescription": "An Article", "schemaNodes": [node, TITLE]})
+    before = publish_values(lease, {**fields(earlier), "title": "Title"}, "document", complete=history != "provisional")
+    old, title = before["values"]
+    lease.historical = {"snapshot": {"id": "snapshot-old", "values": before["values"]},
+                        "manifest": {"coverage": {"reprocessValueIds": [title["id"]] if history == "reprocess-sibling" else []}}}
+    lease.state["selection"]["id"] = str(uuid4())
+
+    raw = fields(later)
+    text = dumps(raw)
+    tokens = [{"bytes": [byte], "logprob": -index / 100} for index, byte in enumerate(text.encode(), start=1)]
+    capture = CapturedAnswer(raw, str(uuid4()), capture_evidence(text, {"content": tokens}), "f" * 64)
+    signals = reading_rows(conformed_reading(capture, raw), 0)
+    publish_final(lease, {"strategy": "article", "records": [raw], "calls": [], "issues": [], "reviewTokenSignals": signals})
+
+    published = list(lease.publications.values())[-1]
+    updates = [value for value in published["values"] if value["id"] == old["id"]]
+    if expected == earlier:
+        assert updates == []
+        assert old["modelValue"] == fields(expected)[node["name"]]
+    else:
+        value, = updates
+        assert value["modelValue"] == fields(expected)[node["name"]]
+        assert value["lineage"] == ["snapshot-old:" + old["id"]]
+    assert all(signal["score"] is not None for signal in signals)
+    assert lease.staged == [{**signals[src], "valueId": old["id"], "path": [*path, dst]} for src, dst in fresh]
+
+
+def test_reread_array_keys_preserve_json_types_and_compare_numbers_inside_objects():
+    earlier = [True, False, "1", {"n": 2, "items": [3, True]}]
+    later = [1, 0, {"items": [3.0, True], "n": 2.0}, {"items": [3, 1], "n": 2}]
+    fresh = []
+    merged = retained.merge_contribution({"type": "array"}, earlier, later, [], reread=True, fresh_subtrees=fresh)
+    assert merged == [*earlier, 1, 0, later[3]]
+    assert fresh == [((0,), (4,)), ((1,), (5,)), ((3,), (6,))]
+
+
 def test_failed_primary_record_remains_eligible_for_adoption():
     from kei_exp.kie.extract.retained import publish_values
     lease=MemoryLease({"recordDescription":"entry","schemaNodes":[{"id":"name","name":"name","type":"string"}]})

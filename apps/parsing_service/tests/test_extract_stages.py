@@ -1,6 +1,7 @@
 """The stages over a scripted model: Article's document-root record call, model verification of every claim, and
 the merge into one grounded artifact. Passages are built by hand; the parse-run projection has its own tests."""
 import dataclasses
+import json
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from kei_exp.kie.extract.assembly import PROMPT_VERSION, fingerprint
 from kei_exp.kie.extract.run import ExtractRequest, extract
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.kie.extract.grounding import verify
-from kei_exp.kie.extract.stages import contains, extract_record, merge
+from kei_exp.kie.extract.stages import Issue, contains, extract_document, extract_record, merge
 from kei_exp.kie.passages import Evidence, Passage
 from kei_exp.result import write_result
 from tests.helpers.chat import FakeChat
@@ -91,6 +92,68 @@ def test_a_truncated_or_unreadable_answer_is_a_failed_call_with_null_fields():
     fields, (call,), issues = extract_record(passages()[1:3], SCHEMA, cut, counter=FixedCounter())
     assert fields == {"entry_no": None, "site": None, "year": None, "finds": None}
     assert not call.ok and "length" in (call.error or "") and issues[0].code == "call_failed"
+
+
+@pytest.mark.parametrize("reply", [None, [], "text", 123, False])
+def test_object_requests_fail_on_non_object_json_and_leave_the_article_unanswered(reply):
+    from kei_exp.kie.extract.article import RootUnanswered
+    from kei_exp.kie.extract.calls import complete
+
+    chat = FakeChat(lambda *_: reply)
+    answer, (call,) = complete(chat, stage="record", record=0, system="", user="", schema={"type": "object"})
+    assert answer is None and not call.ok
+    assert call.error == f"the reply is not a JSON object ({type(reply).__name__})"
+    for fields, (last,), issues in (
+        extract_record(passages(), SCHEMA, chat, counter=FixedCounter(), record=0),
+        extract_document(evidence(), SCHEMA, chat, counter=FixedCounter()),
+    ):
+        assert fields and all(value is None for value in fields.values())
+        assert not last.ok and issues == [Issue("call_failed", call.error, last.record)]
+    request = ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    with pytest.raises(RootUnanswered, match="article_root_unanswered"):
+        extract_over(evidence(), request, chat)
+
+
+def test_old_successful_non_object_checkpoints_fail_at_both_value_stages(monkeypatch):
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.token_lineage import Reading
+
+    def checkpoint(_chat, *, stage, record, **_request):
+        return [], [Call(stage, record, 10, 5, 0.1, "stop", True)]
+
+    monkeypatch.setattr("kei_exp.kie.extract.stages.complete", checkpoint)
+    for fields, (last,), issues in (
+        extract_record(passages(), SCHEMA, None, counter=FixedCounter(), record=3),
+        extract_document(evidence(), SCHEMA, None, counter=FixedCounter()),
+    ):
+        assert not isinstance(fields, Reading) and all(value is None for value in fields.values())
+        assert not last.ok and last.error == f"the {last.stage} reply is not a JSON object"
+        assert issues == [Issue("call_failed", last.error, last.record)]
+
+
+def test_article_reports_invalid_containers_and_nested_items_at_original_reply_paths():
+    nodes = [
+        {"id": "items", "name": "items", "type": "array", "itemType": "string"},
+        {"id": "dates", "name": "dates", "type": "array", "itemType": "integer"},
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "author", "name": "author", "type": "string"},
+            {"id": "page", "name": "page", "type": "integer"}]},
+        {"id": "work", "name": "work", "type": "object", "children": []},
+    ]
+    request = ExtractRequest(schema={"recordDescription": "An article", "schemaNodes": nodes},
+                             options={"strategy": "article"})
+    raw = {"items": [123, None, " ", {"a": 1}, "spear"], "dates": 5, "work": [],
+           "rows": ["", 17, {"author": 123, "page": "bad"}, {}]}
+    result = extract_over(evidence(), request, FakeChat(lambda *_: raw))
+    assert result["records"] == [{"items": ["spear"], "dates": None, "work": None,
+                                  "rows": [{"author": None, "page": None}, {"author": None, "page": None}]}]
+    issues = [issue for issue in result["issues"] if issue["code"] == "invalid_value"]
+    assert all(issue["record"] == 0 for issue in issues)
+    assert [json.loads(issue["detail"]) for issue in issues] == [
+        {"path": ["items", 0], "value": 123}, {"path": ["items", 3], "value": {"a": 1}},
+        {"path": ["dates"], "value": 5}, {"path": ["rows", 1], "value": 17},
+        {"path": ["rows", 2, "author"], "value": 123}, {"path": ["rows", 2, "page"], "value": "bad"},
+        {"path": ["work"], "value": []}]
 
 
 def test_a_reply_that_loops_on_whitespace_is_named_as_such():

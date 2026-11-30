@@ -117,11 +117,11 @@ and disappear when verification replaces them or the run settles. Reloading
 reconstructs them from the saved values and source; previews never enter an
 export.
 
-A unified Catalog's final saved values also retain a single, schema-valid scalar
-proposal when no accepted value occupies that field. It remains ungrounded and
-has no Evidence until reviewed; its proposed quote and reason stay in diagnostics.
-Competing proposals never choose a winner, and this projection never reconstructs
-list identities. The accepted-only extraction artifact remains unchanged.
+A unified Catalog's `records` include a single, schema-valid scalar proposal
+when no accepted value occupies that field. Durable publication retains that
+same scalar as ungrounded. The `proposed` diagnostics keep its proposed quote
+and reason, and `evidence` contains only accepted links. Competing proposals
+never choose a winner, and this projection never reconstructs list identities.
 
 NuExtract entry calls also stream at the captured transport, including a new
 physical Retry of an already finalized request. Guard `nuextract-item-text-v1`

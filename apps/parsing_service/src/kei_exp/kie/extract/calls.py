@@ -6,12 +6,12 @@ schema, interpretation, conformance, reconciliation and grounding.
 This module owns only what every call shares:
 
 - routing: a `models.Router` sends the call to the chat serving its stage's role (`models.ROLE`);
-- served-context admission: with a counter, the request is counted on the serving endpoint first, and one that does
-  not fit beside its output allowance is a failed call that is never sent;
+- served-context admission: a counted request must fit beside its output allowance. Reported input usage must match
+  an exact count, or be positive and within the reservation for a counter that supplies an upper bound;
 - invocation through the chat adapter (`llm.OpenAIChat`, `llm.NuExtractChat`), whose protocol, output-format
   fallback and HTTP request are its own;
-- reading the reply: a cut-off reply (`finish_reason` length) or text `llm.parse_json` cannot read is a failed call
-  and a null answer, never repaired; a counted request whose served prompt count differs is a failed call too;
+- reading the reply: truncation, unreadable JSON, or a non-object reply to an object schema fails the call and
+  yields a null answer. Callers interpret the fields of an object, including an empty or partial one;
 - accounting: every attempt, in order, as a `Call`, the artifact's record of a model call. A failed call's `error`
   may quote the start of the server's refusal or of the unreadable reply; it never carries the request.
 
@@ -96,8 +96,9 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
              max_tokens: int | None = None, counter: TokenCounter | None = None,
              minimum_reply_tokens: int | None = None, unit: str | None = None,
              page: int | None = None) -> tuple[Any, list[Call]]:
-    """One call, read as JSON; a truncated or unreadable reply is a failed call and a null answer. The calls are the
-    attempts in order, the last one the call whose reply this is: a refused earlier attempt is a failed call too.
+    """One call, read as JSON. A truncated or unreadable reply, or a non-object for an object schema, fails the call
+    and yields a null answer. Attempts are returned in order. The last owns the reply, and a refused earlier
+    attempt is recorded as a failed call too.
     A router sends the call to the model serving the stage's role. `unit` names the record the call reads apart from
     its number, for a durable run's capture identity, and `page` the page it reads, for the call's priority
     (`durable.CapturePlanner.complete`); nothing else reads them."""
@@ -203,6 +204,8 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
             parsed = parse_json(reply.text)
         except ModelOutputError as exc:
             error = str(exc)
+    if error is None and isinstance(schema, dict) and schema.get("type") == "object" and not isinstance(parsed, dict):
+        error = f"the reply is not a JSON object ({type(parsed).__name__})"
     if error is None and counted is not None:
         upper_bound = getattr(counter, "upper_bound", False)
         if upper_bound:
