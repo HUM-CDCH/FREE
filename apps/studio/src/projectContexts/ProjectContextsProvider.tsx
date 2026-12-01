@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMachine } from '@xstate/react'
 import { sourceIngestionMachine } from '../sourceIngestionMachine'
 import { isLiveIngestion, MAX_NAMED_INGESTIONS } from '../../shared/sourceDocumentIngestion.contract'
@@ -31,6 +31,18 @@ import {
 import type { SourceDocumentReprocessResponse } from '../../shared/sourceDocumentReprocess.contract'
 import { sourceDocumentFilenameFailure } from '../../shared/sourceDocumentFilename'
 
+// Project Context IDs are unique across accounts, so one key serves every account in this browser profile.
+const PINNED_KEY = 'free.pinnedProjects.v1'
+
+function storedPins(): ReadonlySet<string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(PINNED_KEY) ?? '[]')
+    return new Set(Array.isArray(value) ? value.filter((id) => typeof id === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
 function withSourceDocumentCount(
   projects: ProjectContext[],
   projectContextId: string,
@@ -61,6 +73,17 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     Record<string, string>
   >({})
   const [projects, setProjects] = useState<ProjectContext[]>([])
+  const [pinned, setPinned] = useState(storedPins)
+  const togglePin = (projectContextId: string) => {
+    const next = new Set(pinned)
+    if (!next.delete(projectContextId)) next.add(projectContextId)
+    setPinned(next)
+    try { localStorage.setItem(PINNED_KEY, JSON.stringify([...next])) } catch { /* kept for this page only */ }
+  }
+  const orderedProjects = useMemo(
+    () => projects.toSorted((a, b) => Number(pinned.has(b.projectContextId)) - Number(pinned.has(a.projectContextId))),
+    [projects, pinned],
+  )
   const [recentActivity, setRecentActivity] = useState<
     ProjectContextActivityEvent[]
   >([])
@@ -624,7 +647,9 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   return (
     <ProjectContextsContext
       value={{
-        projects,
+        projects: orderedProjects,
+        pinned,
+        togglePin,
         recentActivity,
         listState,
         branches,

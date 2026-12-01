@@ -302,6 +302,7 @@ function projectListResponse(
 
 afterEach(() => {
   cleanup()
+  localStorage.clear()
   document.querySelector('base')?.remove()
   vi.unstubAllGlobals()
   history.replaceState(null, '', '/')
@@ -709,6 +710,34 @@ describe('Studio home', () => {
     expect(
       await home().findByRole('button', { name: project.name }),
     ).toHaveTextContent('1 Source Document · 2 changed since extraction')
+  })
+
+  it('lists a pinned Project Context first, on the home page and in the rail, after a reload too', async () => {
+    const fetch = lifecycleFetch({ projects: [project, secondProject] })
+    const homeOrder = () =>
+      home().getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)
+    const firstRailRow = () =>
+      rail().getAllByRole('button', { name: /Source Documents in / })[0]
+    renderRoutes(fetch)
+    await home().findByRole('button', { name: secondProject.name })
+    expect(homeOrder()).toEqual([project.name, secondProject.name])
+
+    fireEvent.click(home().getByRole('button', { name: `Pin ${secondProject.name}` }))
+
+    expect(homeOrder()).toEqual([secondProject.name, project.name])
+    expect(firstRailRow()).toHaveAccessibleName(railRow(secondProject.name))
+    expect(
+      home().getByRole('button', { name: `Pin ${secondProject.name}` }),
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    cleanup()
+    renderRoutes(fetch)
+    await home().findByRole('button', { name: secondProject.name })
+    expect(homeOrder()).toEqual([secondProject.name, project.name])
+
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${secondProject.name}` }))
+    fireEvent.click(screen.getByRole('button', { name: 'Unpin project' }))
+    expect(homeOrder()).toEqual([project.name, secondProject.name])
   })
 })
 
@@ -1170,8 +1199,8 @@ describe('Project Context navigation', () => {
     )
     expect(screen.queryByLabelText('Open a PDF (dev)')).not.toBeInTheDocument()
     // Exactly seven: the row's disclosure, add-sources and actions controls,
-    // the menu's open/delete actions, and the Source Document's open/delete actions.
-    expect(rail().getAllByRole('button')).toHaveLength(6)
+    // the menu's open/pin/delete actions, and the Source Document's open/delete actions.
+    expect(rail().getAllByRole('button')).toHaveLength(7)
     // The list, the branch, and the uploads the server is still ingesting.
     expect(fetch).toHaveBeenCalledTimes(3)
 

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { ReprocessSourceModal } from './ReprocessSourceModal'
 import GearIcon from '../GearIcon'
-import { DisclosureGlyph, DocumentGlyph } from '../ui/icons'
+import { DisclosureGlyph, DocumentGlyph, PinGlyph } from '../ui/icons'
 import PlusIcon from '../PlusIcon'
 import PanelToggleIcon from '../PanelToggleIcon'
 import type { NavigableRoute } from '../projectNavigation'
@@ -135,6 +135,8 @@ export function ProjectContextRail({
     ingestions,
     deleteProject,
     deleteSourceDocument,
+    pinned,
+    togglePin,
   } = useProjectContexts()
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [collapsedRouted, setCollapsedRouted] = useState<ReadonlySet<string>>(
@@ -361,6 +363,9 @@ export function ProjectContextRail({
                     >
                       <WrappedName name={project.name} />
                     </span>
+                    {pinned.has(projectContextId) && (
+                      <PinGlyph filled className="text-ink-faint" />
+                    )}
                   </button>
                   <details className="relative shrink-0">
                     <summary
@@ -389,6 +394,19 @@ export function ProjectContextRail({
                         }}
                       >
                         Open project
+                      </button>
+                      <button
+                        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none"
+                        type="button"
+                        onClick={(event) => {
+                          event.currentTarget
+                            .closest('details')
+                            ?.removeAttribute('open')
+                          togglePin(projectContextId)
+                        }}
+                      >
+                        <PinGlyph filled={pinned.has(projectContextId)} />
+                        {pinned.has(projectContextId) ? 'Unpin project' : 'Pin project'}
                       </button>
                       <AddSourceDocumentsControl
                         projectContextId={projectContextId}
