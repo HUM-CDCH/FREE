@@ -1292,7 +1292,7 @@ export function DocumentWorkspace({
                 onNavigate={goToPage}
                 onClose={() => { setPagesOpen(false); pagesToggleRef.current?.focus() }}
                 thumbnails={thumbnails} />}
-              <div className="relative min-w-0 flex-1 sm:mb-5">
+              <div className="relative min-w-0 flex-1">
                 <div className={`pdf-viewer scrollbar-subtle absolute inset-0 overflow-auto py-4 sm:py-6.5 ${marksShown ? '' : 'evidence-marks-off'}`} ref={setContainerNode}>
                   <div className="pdfViewer" ref={setViewerNode} />
                 </div>
