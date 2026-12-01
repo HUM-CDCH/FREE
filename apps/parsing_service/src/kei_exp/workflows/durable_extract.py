@@ -67,7 +67,7 @@ class FieldPreview:
     def __init__(self, record, catalog_nodes, support=None):
         self.support = support
         from .streamed_fields import StreamedFields
-        self.started = monotonic()
+        self.first_value_at = None
         self.record = record
         self.catalog_nodes = catalog_nodes
         self.fields = StreamedFields()
@@ -76,9 +76,12 @@ class FieldPreview:
     def feed(self, delta):
         self.fields.feed(delta)
         now = monotonic()
-        interval = 0.25 if now - self.started < 5 else 1.0
+        # Prefill and reasoning can take longer than the title itself. Start the fast window at visible output.
+        interval = 0.08 if self.first_value_at is None or now - self.first_value_at < 5 else 1.0
         if now - self.at >= interval:
-            self.done()
+            visible = self.done()
+            if visible and self.first_value_at is None:
+                self.first_value_at = now
             self.at = now
 
     def done(self):
@@ -88,6 +91,7 @@ class FieldPreview:
             preview = catalog_values(preview, self.catalog_nodes)
         checks = self.support.update(preview) if self.support is not None else {}
         show("fields", {**preview, **checks, "record": self.record})
+        return bool(preview["values"])
 
 
 class Shown:

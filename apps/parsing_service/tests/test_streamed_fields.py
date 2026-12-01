@@ -83,3 +83,19 @@ def test_model_checks_a_closed_field_while_the_stream_continues(monkeypatch):
     finally:
         finish.set()
         checks.close()
+
+
+def test_first_field_streams_even_after_slow_prefill(monkeypatch):
+    from kei_exp.workflows import durable_extract as workflow
+
+    clock = [1.]
+    titles = []
+    monkeypatch.setattr(workflow, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(workflow, "show", lambda key, view: titles.append(view["values"].get("heading")))
+    stream = workflow.FieldPreview(0, None)
+    clock[0] += 12
+    stream.feed('{"heading":')
+    for delta in ['"A', ' book', ' title"']:
+        clock[0] += .11
+        stream.feed(delta)
+    assert titles == [None, "A", "A book", "A book title"]

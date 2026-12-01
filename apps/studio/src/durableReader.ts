@@ -114,10 +114,11 @@ export function createDurableReader(seed: ExtractionAttempt) {
       failures = 0
       accept(next)
       const startingFields = consumers > 0 && next.state.status==='RUNNING' && next.state.snapshotVersion===0 &&
-        (next.state.strategy==='ARTICLE' || Boolean(next.state.fieldPreview?.length))
-      if (startingFields) firstFieldRead ??= Date.now()
-      else firstFieldRead = undefined
-      delay = firstFieldRead!==undefined && Date.now()-firstFieldRead<5_000 ? 250 : quick() ? LIVE_MS : SETTLED_MS
+        ((next.state.strategy==='ARTICLE' && next.state.selection?.resolved?.fieldPreviewVersion===1) || Boolean(next.state.fieldPreview?.length))
+      if (!startingFields) firstFieldRead = undefined
+      else if (next.state.fieldPreview?.some(field=>Object.keys(field.values).length)) firstFieldRead ??= Date.now()
+      const firstFields=startingFields && (firstFieldRead===undefined || Date.now()-firstFieldRead<5_000)
+      delay = firstFields ? (next.state.fieldPreview?.length ? 100 : 250) : quick() ? LIVE_MS : SETTLED_MS
     } catch (error) {
       if (disposed) return
       // A refresh() hidden mid-read stays forced, so it also restarts a stopped reader; if the tab showed again

@@ -47,6 +47,24 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+it('keeps the first-field fast window for actual output after a long prefill', async () => {
+  let text=''
+  const server=serve(url=>Response.json(url===root?{...state('RUNNING',1,0),strategy:'ARTICLE',
+    fieldPreview:[{capture:'c',record:0,values:text?{heading:text}:{},open:[['heading']]}]}:page(0)))
+  const {reader}=start()
+  const release=reader.wantPages()
+  await flush()
+  await vi.advanceTimersByTimeAsync(8000)
+  const before=server.states()
+  text='A'
+  await vi.advanceTimersByTimeAsync(110)
+  text='A book'
+  await vi.advanceTimersByTimeAsync(110)
+  expect(server.states()-before).toBeGreaterThanOrEqual(2)
+  expect(reader.snapshot().state?.fieldPreview?.[0]?.values.heading).toBe('A book')
+  release()
+})
+
 it('reads 1.5 s after each read while the run is live, then every 30 s and on focus once it settles', async () => {
   let status = 'RUNNING'
   const server = serve(() => Response.json(state(status)))
