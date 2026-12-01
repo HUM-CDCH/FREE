@@ -1051,9 +1051,10 @@ export function DocumentWorkspace({
   const railColumn = (
     <>
     {effectiveRailOpen && (
-      // The grip at mid-height, on the rail's border, says the edge can be dragged.
+      // The handle straddles the rail's border and takes no width of its own, so no strip of the canvas shows between
+      // the document and the rail.
       <div
-        className="relative z-5 -mr-0.75 w-1.25 shrink-0 cursor-col-resize bg-transparent transition-colors after:absolute after:inset-x-0 after:top-1/2 after:h-10 after:-translate-y-1/2 after:rounded-full after:bg-line-strong after:transition-colors hover:bg-accent-soft hover:after:bg-accent max-[860px]:hidden"
+        className="z-5 -ml-0.5 -mr-0.75 w-1.25 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-accent-soft max-[860px]:hidden"
         title="Drag to resize"
         onMouseDown={startResize}
       />
@@ -1062,7 +1063,7 @@ export function DocumentWorkspace({
     <aside
       ref={railElement}
       style={{ width: 'var(--rail-width)', '--rail-width': effectiveRailWidth } as React.CSSProperties}
-      className={`flex min-h-0 shrink-0 flex-col border-l border-line-strong bg-chat max-[860px]:absolute max-[860px]:inset-y-0 max-[860px]:right-0 max-[860px]:z-30 ${
+      className={`flex min-h-0 shrink-0 flex-col border-l border-line/60 bg-chat max-[860px]:absolute max-[860px]:inset-y-0 max-[860px]:right-0 max-[860px]:z-30 ${
         // No `100%`: portaled into AppFrame's chat column, whose width is 0 while the rail overlays, it made the rail 0 wide.
         effectiveRailOpen
           ? 'max-[860px]:!w-[min(90vw,32rem)] max-[860px]:shadow-xl'
