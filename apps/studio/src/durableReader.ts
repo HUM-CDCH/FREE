@@ -50,6 +50,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
   let listening = false, disposed = false, reads = 0, consumers = 0, failures = 0
   let inFlight: AbortController | null = null, again = false, forced = false, forcePage = false, suspended = false
   /** The newest receipt's controlVersion: an observation below it was read before that command answered. */
+  let firstFieldRead: number | undefined
   let floor = -1
   let timer: ReturnType<typeof setTimeout> | undefined
   /** `refresh()` calls the next read answers. */
@@ -112,7 +113,11 @@ export function createDurableReader(seed: ExtractionAttempt) {
       if (disposed) return
       failures = 0
       accept(next)
-      delay = quick() ? LIVE_MS : SETTLED_MS
+      const startingFields = consumers > 0 && next.state.status==='RUNNING' && next.state.snapshotVersion===0 &&
+        (next.state.strategy==='ARTICLE' || Boolean(next.state.fieldPreview?.length))
+      if (startingFields) firstFieldRead ??= Date.now()
+      else firstFieldRead = undefined
+      delay = firstFieldRead!==undefined && Date.now()-firstFieldRead<5_000 ? 250 : quick() ? LIVE_MS : SETTLED_MS
     } catch (error) {
       if (disposed) return
       // A refresh() hidden mid-read stays forced, so it also restarts a stopped reader; if the tab showed again

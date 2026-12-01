@@ -16,6 +16,7 @@ import ReviewRow from './ReviewRow'
 import ProposedValueChange, { type ProposedChange } from './ProposedValueChange'
 import type { PartPick } from './ui/ReviewedValueDisplay'
 import ReviewFocus from './ReviewFocus'
+import ArticleFieldPreview from './ArticleFieldPreview'
 import ReviewList from './ReviewList'
 import ResultsHeader from './ResultsHeader'
 import ResultsMenu, { type MenuItem } from './ResultsMenu'
@@ -992,10 +993,11 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===latestPage.feedbackVersion} review={page.finalization?.id??null} onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
       </div>,historySlot)}
       {page.coverage?.historicalProposals&&Object.keys(page.coverage.historicalProposals).length>0&&<details className="rounded-md border border-line p-3"><summary className="cursor-pointer text-secondary font-semibold">Remaining-source proposals need review</summary><pre className="whitespace-pre-wrap break-words text-compact">{JSON.stringify(page.coverage.historicalProposals,null,2)}</pre></details>}
+      {!pinned && state.status==='RUNNING' && state.fieldPreview && <ArticleFieldPreview fields={state.fieldPreview}/>}
       <RunDiagnostics page={page}/>
       {review&&(focus||!inline)&&<div data-result-key={review.value.id} style={evidenceColorVars(fieldColor(fieldOrder,review.value.node.name))} className="space-y-2 border-b border-line pb-3">{valueReview}</div>}
       {focus&&!review&&<p role="status" className="py-4 text-center text-secondary">All saved values are checked. New ones show up here as they arrive.</p>}
-      {!focus&&(article&&page.total===0&&active?<p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">Reading the document…</p>
+      {!focus&&(article&&page.total===0&&active?(!pinned && state.fieldPreview?.length ? null : <p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">Reading the document…</p>)
         :<ReviewList model={model} article={article} hasParts={hasParts} finding={!article&&page.total===0&&active&&!state.records} filter={filter}
           selectedKey={inlineKey} linkedKeys={linkedKeys} selection={selection} isOpen={isOpen} prioritized={prioritized} order={order} documentRecords={!wantReading} moves={learning.moves} onKeep={learning.keep}
           onToggle={record=>setToggledRecords(previous=>new Map(previous).set(record.key!,!isOpen(record)))} renderRow={renderValue}>
