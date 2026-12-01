@@ -544,12 +544,12 @@ def running_footer_copies(passages: Sequence[Passage]) -> frozenset[str]:
                 and passage.status == "ok" and passage.precision == "segment"
                 and passage.table is None and passage.boxes_pt is None)
 
-    copies: set[str] = set()
+    placements: dict[tuple[int, str], set[tuple[str, ...]]] = {}
     for reference in passages:
         if reference.label != "PageFooter" or not in_footer_margin(reference):
             continue
         printed = " ".join(reference.text.split())
-        if not any(char.isalpha() for char in printed):
+        if not printed or printed.isdecimal():
             continue  # a standalone page number need not be a repeat
         x0, y0, x1, y1 = reference.bbox_pt
         for neighbour in (reference.page - 1, reference.page + 1):
@@ -566,13 +566,16 @@ def running_footer_copies(passages: Sequence[Passage]) -> frozenset[str]:
                 end = start
                 while part := candidates.get(end):
                     if remaining == part:
-                        copies.update(page[index].id for index in range(start, end + 1))
+                        matched = tuple(page[index].id for index in range(start, end + 1))
+                        placements.setdefault((neighbour, printed), set()).add(matched)
                         break
                     if not remaining.startswith(part + " "):
                         break
                     remaining = remaining[len(part) + 1:]
                     end += 1
-    return frozenset(copies)
+    # Several references can confirm a placement, but a second possible location leaves both as body text.
+    return frozenset(segment for matches in placements.values() if len(matches) == 1
+                     for segment in next(iter(matches)))
 
 
 def locate_continued_links(
@@ -643,6 +646,8 @@ def _continued_link(
             return at
 
         text = {p.id: p.text for p in passages[edge(-1):edge(1) + 1] if not ignored(p)}
+        if len(text) < 2:
+            return [], text
         block = BlockText.of([(segment, body, Span(segment_id=segment, start=0, end=len(body)))
                               for segment, body in text.items()])
         matches = [spans for spans in locate(block, value)

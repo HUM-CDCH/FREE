@@ -329,7 +329,7 @@ the support judgment is `unavailable` if there are Evidence links and
   page end without a hyphen adds no such context. A unique full text match through the primary passage can locate
   a value across adjacent body blocks and across page breaks. The match skips parser-labelled page headers and
   footers and stops at unread passages or tables. If there is no match, a second search can exclude a complete
-  copy of a neighbouring page's labelled footer in the same bottom margin. Complete structured replies are
+  copy of a neighbouring page's labelled footer with one placement in the same bottom margin. Structured replies are
   budgeted before admission.
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.

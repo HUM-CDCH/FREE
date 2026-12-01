@@ -23,9 +23,10 @@ A value's **printing** is one place where its text, or for a number one spelling
   body segments. The complete normalized printing must have exactly one occurrence through the chosen passage.
   When the verifier chose a source span or a uniquely placed quotation, the printing must overlap its range.
   The search skips parser-labelled page headers and footers. If that finds no printing, it also skips a
-  complete copy of a neighbouring page’s labelled footer at the same place in the bottom margin,
-  including copies split into consecutive blocks. An unread passage, a table, or a gap of more than
-  one page stops either search. Footnotes and other body text participate in the match.
+  complete copy of a neighbouring page's labelled footer with exactly one placement in the same bottom margin,
+  including copies split into consecutive blocks. A string of digits alone does not establish a repeated footer.
+  An unread passage, a table, or a gap of more than one page stops either search. Footnotes and other body text
+  participate in the match.
   The link gains `location = {spans: [{segment, start, end}], raw}`. Spans are ordered, non-overlapping half-open
   code-point ranges, including one in the primary segment. For a continued printing, `raw` joins the exact
   canonical slices with a newline. `link_json` omits `location` when no printing was located.
