@@ -127,6 +127,7 @@ def test_durable_retry_uses_finalized_input_and_successful_checkpoint_is_reused(
     saved = {"checkpoint": None, "intent": "RUN", "input": {"digest": "fixed", "request": deepcopy(request)}}
     committed, posted = [], []
     class Lease:
+        state = {"selection": {"resolved": {"options": {"strategy": "catalog"}}, "schemaTree": {"schemaNodes": []}}}
         def __init__(self, *_): pass
         def __enter__(self): return self
         def __exit__(self, *_): pass

@@ -92,6 +92,8 @@ Article captures independent grounding batches in one planning round and retains
 the union of their available replies when that round yields or finishes; a pause
 or stop leaves the preceding saved cut intact. Pause, Resume, Retry and Stop take the run button's place.
 
+New input selections pin field preview transport version 1. Earlier selections retain their captured transport during recovery and replay. Article and Catalog field calls for version 1 use the same transport to show read-only previews. A preview follows the active capture and attempt. Text becomes visible during generation, including inside list items, and a field is marked complete when its JSON value ends. Saved results, evidence, review and export use the checked reply. A provider returning a single response yields no intermediate text.
+
 Discovery's reply is streamed by the transport only: the captured request is
 sent unchanged plus the provider's `stream` and usage options, and the call is
 read, checked and committed exactly as an unstreamed one (a server that ignores
