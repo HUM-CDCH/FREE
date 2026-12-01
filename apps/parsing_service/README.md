@@ -328,7 +328,9 @@ the support judgment is `unavailable` if there are Evidence links and
   a hyphen splits at a page or column end is cited with its other half as context, whichever half was chosen, and a
   page end without a hyphen adds no such context. A unique full text match through the primary passage can locate
   a value across adjacent body blocks and across page breaks. The match skips parser-labelled page headers and
-  footers and stops at unread passages or tables. Complete structured replies are budgeted before admission.
+  footers and stops at unread passages or tables. If there is no match, a second search can exclude a complete
+  copy of a neighbouring page's labelled footer in the same bottom margin. Complete structured replies are
+  budgeted before admission.
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.

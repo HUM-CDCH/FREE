@@ -200,3 +200,54 @@ def test_article_continuation_does_not_skip_a_page_with_only_furniture():
     link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
     positions = {passage.id: index for index, passage in enumerate(source)}
     assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions) == [link]
+
+
+@pytest.mark.parametrize("footer", ["running", "different", "body", "retained"])
+def test_article_continues_across_split_running_footer_like_the_footer_on_a_neighbour(footer):
+    opening = "The inventory describes how the collection is stored."
+    middle = "The index records every object in the archive."
+    note = "1 Here an object can also be a fragment."
+    ending = "The catalogue will be checked again next year."
+    journal = "Archive Reports"
+    issue = "Summer 1988\nVolume Eight\nNumber Two"
+    source = [
+        replace(passages([opening], 2)[0], page_height_pt=800),
+        Passage("p2_s1", 2, 1, middle, "Text", (55, 550, 290, 680), "block", page_height_pt=800),
+        Passage("p2_s2", 2, 2, note, "Footnote", (55, 720, 210, 730), "block", page_height_pt=800),
+    ]
+    furniture = [
+        (journal, "SectionHeader", (310, 724, 370, 762)),
+        ("Spring 1988" if footer == "different" else "Summer 1988", "Text", (430, 727, 489, 732)),
+        ("Volume Eight", "Text", (430, 738, 479, 743)),
+        ("Number Two", "Text", (430, 749, 475, 754)),
+    ]
+    for index, (text, label, bbox) in enumerate(furniture, 3):
+        if footer == "body":
+            bbox = (bbox[0], bbox[1] - 100, bbox[2], bbox[3] - 100)
+        source.append(Passage(f"p2_s{index}", 2, index, text, label, bbox, "block", page_height_pt=800))
+    source.extend([
+        replace(passages([ending], 3)[0], page_height_pt=800),
+        Passage("p3_s1", 3, 1, journal, "PageFooter", (315, 735, 375, 774), "block", page_height_pt=800),
+        Passage("p3_s2", 3, 2, issue, "PageFooter", (435, 738, 494, 765), "block", page_height_pt=800),
+    ])
+    included = [*source[:3], *(source[3:7] if footer == "retained" else []), source[7]]
+    values = {"section": " ".join(p.text for p in included)}
+    schema = Schema(recordDescription="A section.", schemaNodes=[{"id": "s", "name": "section", "type": "string"}])
+    context = Context(tuple(source))
+    batches = []
+    result = assembly.ground_records([(source, values)], schema,
+        CountingChat(lambda *_: {"C1": "E1"}), counter=WordCounter(), method=ArticleOptions(),
+        identities=[{"label": "Document", "identity": {}}], contexts=[context], value_contexts=[[context]],
+        origins=[value_origins([values], values)], on_batch=batches.extend)
+
+    assert not result.issues and batches == result.links
+    [link] = result.links
+    assert link.segment == "p2_s0"
+    if footer in ("running", "retained"):
+        assert link.verbatim
+        assert link.location == {
+            "spans": [{"segment": p.id, "start": 0, "end": len(p.text)} for p in included],
+            "raw": "\n".join(p.text for p in included),
+        }
+    else:
+        assert not link.verbatim and link.location is None
