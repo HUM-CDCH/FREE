@@ -314,7 +314,7 @@ export function DocumentWorkspace({
   // save declares); null until one is chosen. The selector never changes the strategy of an active or persisted attempt.
   const nextExtractionStrategy: ExtractionStrategy | null =
     schemaSnap.recordScope === null ? null : strategyOf(schemaSnap.recordScope)
-  const [railOpen, setRailOpen] = useState(() => Boolean(routedValue) || window.innerWidth >= 860)
+  const [railOpen, setRailOpen] = useState(true)
   const [railWidth, setRailWidth] = useState<number | null>(null)
   const railElement = useRef<HTMLElement>(null)
   const [railView, setRailView] = useState<RailView>(() => routedValue ? 'results' : 'chat')
