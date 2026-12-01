@@ -353,10 +353,12 @@ the support judgment is `unavailable` if there are Evidence links and
   A missing or unlocated quote stays an ungrounded proposal (`_reviewable_scalars`) without Evidence. Links
   keep record attribution context alongside value spans. Disagreeing located values go to arbitration with
   their source (`_settle`).
-  Known limits: because defaults 13 removes inherited-value verification, an entry value inherited from an
-  admitted heading or quoted from another part of the record's admitted context is accepted lexically without
-  a separate LLM check for superseded headings or sibling-item bleed; researchers inspect values and Evidence
-  spans in Studio review.
+  Known limits: a heading value is inherited only when the entry model quotes the heading, although the entry
+  prompt (`ENTRY`) says `CONTEXT` is not part of the record; a model that obeys strictly leaves the field null.
+  Because defaults 13 removes inherited-value verification, an entry value inherited from an admitted heading or
+  quoted from another part of the record's admitted context (or a list item's value quoted from a sibling item's
+  text) is accepted lexically without a separate LLM check for superseded headings or sibling-item bleed;
+  researchers inspect values and Evidence spans in Studio review.
   There is no verification switch: Studio's Pro mode (every value judged again) is retired, unmeasured on this
   version, and a request naming `verification` is refused. Studio admits defaults 13 for every new Catalog. Execution records name prompt version 13. The
   [pipeline map](docs/extraction-experiments.md#pipeline-map) traces each method's calls.

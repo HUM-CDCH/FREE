@@ -320,10 +320,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     """The version 3 artifact for `request` (the validated `run.ExtractRequest`) over `evidence`; the execution,
     discovery and entry records live only in the artifact (`run_dir` is read only for the PDF the retained links'
     value marks are placed from, ADR 0031). Entries run `chunks` at a time, nearest `options.start_page` first
-    (`work_order`), assembled in source order. A durable run's planning reads the entries of
+    (`work_order`), assembled in source order. A durable run's planning reads the settled entries of
     the windows already read while discovery still waits on later ones (`NeedsCall`), publishing them under
-    `unified-prefix`, and verifies them once discovery is complete; a run that is not durable reads discovery whole
-    first, so its artifact is the same."""
+    `unified-prefix` and reusing their compiled work once discovery is complete; a run that is not durable reads
+    discovery whole first, so its artifact is the same."""
     started, clock = datetime.now(UTC).isoformat(), time.monotonic()
     schema, options = request.schema_, request.options.unified
     if isinstance(chat.fields, gliformer.GLiFormerFields):
