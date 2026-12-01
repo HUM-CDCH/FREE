@@ -47,6 +47,87 @@ async function seedNative(page:Page,project:string,sourceId:string,method:Method
   return id
 }
 
+const continuedArticles = [
+  {
+    name: 'harbor-notice',
+    pages: [['Harbor tide notice', 'Inspection results follow.', 'Both gates opened before dawn.', 'The east gate will close at noon.']],
+    lines: ['Inspection results follow.', 'Both gates opened before dawn.', 'The east gate will close at noon.'],
+    expectedPages: [1],
+    openings: 1,
+  },
+  {
+    name: 'orchard-notebook',
+    pages: [
+      ['Orchard field notes', 'Observations begin here.', 'The southern plot flowered first.', 'Observations begin here.'],
+      ['Pruning created three healthy shoots.', 'Bees visited before noon.', 'Irrigation restarted after lunch.'],
+    ],
+    lines: ['Observations begin here.', 'Pruning created three healthy shoots.', 'Bees visited before noon.'],
+    expectedPages: [1, 2],
+    openings: 2,
+  },
+]
+
+for (const article of continuedArticles) {
+  test(`multi-block Article evidence in ${article.name}`, async ({ page }, testInfo) => {
+    test.skip(Boolean(process.env.FREE_REAL_EXTRACT_URL), 'This case scripts which source block the verifier selects.')
+    const section = article.lines.join(' ')
+    const service = await startRealService(testInfo.outputPath('continued-evidence-worker.log'), {
+      articleReading: () => ({ section }),
+      articleGrounding: prompt => {
+        const openings = [...prompt.matchAll(/^(E\d+): (.*)$/gm)]
+          .filter(([, , text]) => text?.includes(article.lines[0]!))
+        if (openings.length !== article.openings)
+          throw new Error(`Expected ${article.openings} independently labelled openings, got ${openings.length}.`)
+        return { C1: openings.at(-1)![1]! }
+      },
+    })
+    try {
+      await loginResearcher(page, randomUUID())
+      const created = await page.request.post('/api/project-contexts', {
+        headers: { Origin: E2E_ORIGIN }, data: { name: 'Continued Article evidence' },
+      })
+      expect(created.status()).toBe(201)
+      const project = (await created.json()).projectContext.projectContextId as string
+      const ingestion = await settle(page, project,
+        await admit(page, project, textPdf(article.pages), `${article.name}.pdf`), 180_000)
+      expect(ingestion.status, JSON.stringify(ingestion)).toBe('succeeded')
+      if (ingestion.status !== 'succeeded') throw new Error('The native PDF was not published.')
+      const sourceId = ingestion.sourceDocumentId
+      const id = await seedNative(page, project, sourceId, 'article', {
+        nodes: [{ id: 'section', name: 'section', type: 'string' }],
+      })
+      await service.reconcileDurable()
+      const root = `/api/extractions/${id}/durable`
+      await expect.poll(async () => {
+        const state = await (await page.request.get(root)).json()
+        if (state.status === 'FAILED') throw new Error(JSON.stringify(state.failure))
+        return state.status
+      }, { timeout: 120_000 }).toBe('COMPLETED')
+
+      const saved = await (await page.request.get(`${root}/values`)).json()
+      expect(saved.values[0].modelValue).toBe(section)
+      const link = saved.values[0].links[0]
+      expect(link.verbatim).toBe(true)
+      const spans = link.location.textSpans as { segment: string }[]
+      expect(spans.length).toBeGreaterThan(1)
+      expect([...new Set(spans.map(({ segment }) => Number(segment.slice(1).split('_')[0])))]).toEqual(article.expectedPages)
+
+      await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}`)
+      await openRailView(page, 'Results')
+      await page.getByRole('button', { name: /^To check section / }).click()
+      for (const { segment } of spans)
+        await expect(page.locator(`.parsed-evidence-highlight.selected[data-evidence-anchor-id="a_${segment}"]`).first()).toBeAttached()
+      await page.screenshot({ path: testInfo.outputPath('pdf-evidence.png') })
+
+      await page.getByRole('group', { name: 'Document view' }).getByRole('button', { name: 'Markdown', exact: true }).click()
+      const marks = page.getByLabel('Parsed Markdown').locator('button[data-evidence-anchor-id][aria-current="true"]')
+      await expect(marks).toHaveCount(spans.length)
+      expect((await marks.allTextContents()).join(' ').replace(/\s+/g, ' ')).toBe(section)
+      await page.screenshot({ path: testInfo.outputPath('markdown-evidence.png') })
+    } finally { await service.close() }
+  })
+}
+
 for(const method of methods) {
   test(`native ${method} controls drain a real worker and retained review survives reload and export`,async({page},testInfo)=>{
     // The counted hold belongs to the deterministic provider. Real-model

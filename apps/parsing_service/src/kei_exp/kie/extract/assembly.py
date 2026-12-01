@@ -18,6 +18,7 @@ import json
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 
 from kei_exp.canonical import canonical_json
 from kei_exp.kie.extract import grounding
@@ -162,18 +163,28 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
                    method: ArticleOptions, identities: Sequence[dict],
                    contexts: Sequence[Context] = (), value_contexts: Sequence[Sequence[Context]] = (),
                    origins: Sequence[Sequence[dict]] = (), resume: frozenset = frozenset(),
-                   on_batch: Callable[[Sequence[Link]], None] | None = None) -> GroundingResult:
+                   withheld: Sequence[Passage] = (), on_batch: Callable[[Sequence[Link]], None] | None = None) -> GroundingResult:
     """Keep input values fixed while evaluating support; hints never create evidence.
 
     Article supplies identities and complete source contexts; each claim is routed to the context its value was read
     from first (`routing.verify_routed`: exhaustive fallback, stopping at support) and shown with its enclosing items'
-    fields rather than the whole root (`grounding.verify`), each link with its value's one printing when there is one.
+    fields rather than the whole root (`grounding.verify`), each link with its value's unique printing through the selected passage when there is one.
     This stage never extracts or reconciles values. `resume` names paths an earlier grounding of the same values
     already supported: they are not checked again. `on_batch` runs after each grounding batch with the links it made.
     """
     result = GroundingResult()
     verifier = grounding.technique(method.grounding)
-    for number, (_, fields) in enumerate(slices):
+    for number, (passages, fields) in enumerate(slices):
+        source = sorted((*passages, *withheld), key=lambda p: (p.page, p.index)) if withheld else passages
+        refine = partial(grounding.locate_continued_links,
+            values={("records", number, *path): value for path, value in leaves(fields)},
+            passages=source, positions={p.id: index for index, p in enumerate(source)},
+            proofs=result.proofs if method.grounding in ("quoted", "spans") else None)
+
+        def publish(links: Sequence[Link], refine=refine):
+            if on_batch is not None:
+                on_batch(refine(links))
+
         skipped_paths = set()
         if method.evidence_policy == "schema":
             for path, _ in leaves(fields):
@@ -187,12 +198,12 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
         verification = dict(record=number, counter=counter,
             record_context=(identities[number]["label"] + "\n" + json.dumps(identities[number]["identity"],
                 ensure_ascii=False)),
-            proofs=result.proofs, on_batch=on_batch)
+            proofs=result.proofs, on_batch=publish if on_batch is not None else None)
         links, calls, issues, routes = verify_routed(contexts, fields, schema, chat,
             origins=origins[number], value_contexts=value_contexts[number],
             skip_paths=frozenset(skipped_paths | resume), verifier=verifier,
             windows=method.grounding_overflow == "windows", **verification)
-        result.links += links
+        result.links += refine(links)
         result.calls += calls
         result.issues += issues
         result.routes += routes

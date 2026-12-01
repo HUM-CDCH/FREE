@@ -172,7 +172,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     try:
         support = ground_records(extracted.slices, schema, chat,
             counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=contexts,
-            value_contexts=extracted.value_contexts, origins=extracted.origins, on_batch=grounded.extend)
+            value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
+            on_batch=grounded.extend)
     except NeedsCall:
         retain_links()
         raise

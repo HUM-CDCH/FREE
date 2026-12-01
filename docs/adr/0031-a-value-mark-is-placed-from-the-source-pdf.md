@@ -66,7 +66,8 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   link's anchor, a span or a status: it only places a printing that canonical text already located. This is the one
   exception to "Extraction reads canonical results only".
 - **Which links.** A version 1 link's `location`; a version 2 link's `spans`; a version 3 link's `spans` when its
-  support is `literal`. Every span must lie in the link's own segment. A cell link is placed inside its cell's box
+  support is `literal`. Every span must lie in the link's own segment. A continued Article location uses the
+  anchor boxes for its spans. A cell link is placed inside its cell's box
   from the cell's own text. Not placed: a `supporting` passage (it does not print the value), an `input`-precision
   link (it has no box to draw in), a whole table, and anything on a rotated page. A table the OCR model read is
   always a whole table: only the PDF's own text yields cells (`transcription/native.py`).
@@ -154,8 +155,7 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
 - Extraction opens the PDF for the pages its links cite, under the process-wide pdfium lock only while pdfium
   runs: once for the final result, and once more for each partial publication (an Article retain round, a finished
   unified Catalog entry). A page is rendered only where an OCR-read block is placed on.
-- A rollback of Studio past this change refuses links that carry the boxes, as a rollback past 0029 refuses
-  `location`.
+- Studio versions predating this change ignore the optional boxes and show the anchor mark.
 - Printed Lines (0024) stay the way to narrow what the page image does not place. How their line boxes would reach
   a link written before they exist is not decided here.
 - From the page image, coverage is partial by design. Not placed: a value beside punctuation its span leaves out,

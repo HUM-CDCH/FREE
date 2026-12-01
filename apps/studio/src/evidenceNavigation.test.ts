@@ -4,6 +4,16 @@ import { describe, expect, it } from 'vitest'
 import { anchorOccurrences, sourceEvidenceLinks, verifiedEvidenceBbox } from './evidenceNavigation'
 
 describe('source-document Evidence navigation', () => {
+  it('expands an Article location across pages while keeping its primary anchor and boxes', () => {
+    const link = { resultPath: ['records', 0, 'content'], evidenceAnchorId: 'a_p1_s3', precision: 'segment' as const,
+      location: { textSpans: [{ segment: 'p1_s3', start: 0, end: 6 }, { segment: 'p2_s0', start: 0, end: 4 }],
+        raw: 'Before\nnext' }, valueBoxes: [{ x0: 1, y0: 2, x1: 3, y1: 4 }] }
+    const result = sourceEvidenceLinks(link, new Set(['a_p1_s3', 'a_p2_s0']))
+    expect(result).toHaveLength(2)
+    expect(result[0]).toBe(link)
+    expect(result[1]).toMatchObject({ evidenceAnchorId: 'a_p2_s0', location: link.location, valueBoxes: undefined })
+  })
+
   it('opens attribution context without copying value highlights onto it', () => {
     const link = { resultPath: ['records', 0, 'country'], evidenceAnchorId: 'a_p1_s1', precision: 'segment' as const,
       contextSpans: [{ segment: 'p1_s0', start: 0, end: 12 }, { segment: 'p1_s0', start: 15, end: 20 }],
