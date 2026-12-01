@@ -102,6 +102,20 @@ function Results({reader:given,selection:givenSelection,...props}:Omit<Component
   return <DurableResults {...props} reader={reader} selection={selection}/>
 }
 
+it('retries the inspected failed extraction using its own control version',async()=>{
+  const attempt={extractionId:'older',strategy:'ARTICLE'} as ExtractionAttempt
+  const state={extractionId:'older',projectId:'project',status:'FAILED',controlVersion:4,snapshotVersion:1,
+    selection:{id:'original',ordinal:1},pendingSelection:null,counts:{saved:0,inFlight:0}}
+  const page={extractionId:'older',snapshotVersion:1,feedbackVersion:0,values:[],total:0,coverage:{},
+    reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0}}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  vi.mocked(durableRequest).mockResolvedValue({controlVersion:5})
+  render(<Results attempt={attempt} controlled={false} readOnly document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Retry this extraction'}))
+  expect(durableRequest).toHaveBeenCalledWith('/api/extractions/older/durable/control',
+    {id:expect.any(String),expectedVersion:4,action:'retry'})
+})
+
 it('follows the latest saved results while the run reads its records, and keeps an open edit',async()=>{
   const value={id:'value',recordId:'first',fieldId:'title',path:['records',0,'title'],selectionId:'original',schemaRevisionId:'schema',
     node:{id:'title',name:'title',type:'string'},modelValue:'Completed title',evidence:[],links:[],grounding:'ungrounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null}

@@ -930,6 +930,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       chips={!focus} filter={filter} onFilter={setFilter} detailsOpen={detailsOpen} menuOpen={menuOpen} menuRef={menuButton}
       onDetails={()=>setDetailsOpen(open=>!open)} onMenu={()=>setMenuOpen(open=>!open)} onShowDetails={()=>setDetailsOpen(true)}
       onOneByOne={openOneByOne} onSaveReview={()=>finalize()} onList={()=>{++selectedGeneration.current;setFocus(false)}}/>
+    {!controlled && !pinned && state.status==='FAILED' && !state.pendingSelection &&
+      <div className="shrink-0 border-b border-line px-3 py-2">
+        <Button disabled={busy} onClick={()=>void command('retry')}>Retry this extraction</Button>
+      </div>}
     {(blocks.length>0||previews.length>0)&&<p role="note" className="m-0 shrink-0 border-b border-line px-3 py-1 text-compact text-ink-muted">
       {blocks.length>0&&<span>Light blue, dashed: a record still being found, its limits may change. Light blue, underlined: a record with settled limits. Other highlights are Evidence. </span>}
       {previews.length>0&&<span>Preview highlights show matching text. Citations are still being checked.</span>}</p>}
