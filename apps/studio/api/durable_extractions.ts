@@ -9,6 +9,28 @@ import { ApiError, json, noStore, noStoreError, parseJsonRequest, persistenceUna
 import { requestDurableReconciliation } from '../server/durable-extraction-workflow.js'
 import { studioDbos } from '../server/dbos.js'
 
+async function fieldPreviews(id:string, attempt:string) {
+  try {
+    const calls=await pool.query(`SELECT id FROM extraction_runtime.capture WHERE "extractionId"=$1
+      AND "reservationAttemptId"=$2 AND "inFlight" AND descriptor->>'stage' IN ('record','document','entry') ORDER BY id`,[id,attempt])
+    const events=studioDbos().kei
+    const previews=await Promise.all(calls.rows.map(async ({id:capture})=>{
+      const event=await events.getEvent<unknown>(`kei-call:${attempt}:${capture}`,'fields',0).catch(()=>null)
+      const result=fieldPreviewEvent.safeParse(event)
+      return result.success?[{capture,...result.data}]:[]
+    }))
+    return previews.flat()
+  } catch {
+    return []
+  }
+}
+
+const fieldPreviewEvent=z.object({
+  values:z.record(z.string(),z.unknown()),
+  open:z.array(z.array(z.union([z.string(),z.number().int().nonnegative()]))),
+  record:z.number().int().nullable().optional(),
+})
+
 type DiscoveryRun={found:{segment:string;label:string|null;ranges?:unknown}[];windows:{capture:string;lines:{segment:string}[]}[]}
 /** Consecutive lines as the text they cover, one range for each run in a segment; none unless every line says where
  *  its text lies (an earlier worker's line names its segment alone). */
@@ -93,8 +115,12 @@ export function createResearcherApiHandlers(store: ResearcherProjectStore) {
       if(request.method==='GET') {
         if(!action) {
           const state=await repository.read(id)
-          // While discovery still looks for the records, the ones it has found so far show on the source as previews.
-          return json(state.status==='RUNNING'&&state.strategy==='CATALOG'&&!state.recordsFinal?{...state,discovery:await discoveryProgress(state.attempt)}:state,{headers:noStore})
+          if(state.status!=='RUNNING') return json(state,{headers:noStore})
+          const [fields,discovery]=await Promise.all([
+            state.attempt && state.counts?.inFlight ? fieldPreviews(id,state.attempt.id) : [],
+            state.strategy==='CATALOG'&&!state.recordsFinal ? discoveryProgress(state.attempt) : undefined,
+          ])
+          return json({...state,...(fields.length?{fieldPreview:fields}:{}),discovery},{headers:noStore})
         }
         if(action==='source') {
           const head=await repository.read(id)

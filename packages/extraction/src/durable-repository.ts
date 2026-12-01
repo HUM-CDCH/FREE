@@ -200,7 +200,7 @@ export async function initializeDurableExtraction(client: PoolClient, id: string
     VALUES ($1,$2,$3,$4,$5,'source')`,[randomUUID(),id,representation.artifactReference,representation.artifactSha256,source.generation])
   const method = canonicalIntent({models:pins.requestedModels,settings:pins.requestedSettings}, pins.strategy)
   if (!method) throw new DurableInvalid('The Extraction method is invalid.')
-  const resolved = { protocol: 1, plannerVersion: 1, promptVersion: 1, options: {...keiMethodOptions(extractionMethod(pins.strategy,pins.requestedModels,pins.requestedSettings)), ...(pins.startPage ? {start_page:pins.startPage} : {})}, startPage: pins.startPage ?? null }
+  const resolved = { protocol: 1, plannerVersion: 1, promptVersion: 1, fieldPreviewVersion: 1, options: {...keiMethodOptions(extractionMethod(pins.strategy,pins.requestedModels,pins.requestedSettings)), ...(pins.startPage ? {start_page:pins.startPage} : {})}, startPage: pins.startPage ?? null }
   await client.query(`INSERT INTO extraction_runtime.selection
     (id,"extractionId",ordinal,"schemaRevisionId","schemaHash","schemaTree",method,resolved,digest)
     VALUES ($1,$2,1,$3,$4,$5,$6,$7,$8)`, [selection,id,pins.schemaRevisionId,hash(tree),tree,method,resolved,hash([tree,method,resolved,source])])
@@ -344,7 +344,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         refuseIncompatibleGliformer(method,executionDefinition(tree))
         const ordinal = (await client.query('SELECT coalesce(max(ordinal),0)+1 AS n FROM extraction_runtime.selection WHERE "extractionId"=$1', [id])).rows[0].n
         const selectionId = randomUUID()
-        const resolved = {...prior.resolved,options:{...keiMethodOptions(extractionMethod(head.strategy,method.models,method.settings)),
+        const resolved = {...prior.resolved,fieldPreviewVersion:1,options:{...keiMethodOptions(extractionMethod(head.strategy,method.models,method.settings)),
           ...(prior.resolved.startPage ? {start_page:prior.resolved.startPage} : {})}}
         await client.query(`INSERT INTO extraction_runtime.selection
           (id,"extractionId",ordinal,"schemaRevisionId","schemaHash","schemaTree",method,resolved,digest)

@@ -159,7 +159,6 @@ def test_a_call_asks_with_its_priority_only_a_server_that_schedules_by_it_and_sa
         monkeypatch, scheduled):
     from kei_exp.kie.extract import captured_provider
     from kei_exp.kie.extract.llm import OpenAIChat
-    from tests.test_extract_llm import response
     schema = {"type": "object"}
     http_request = OpenAIChat(model="fixture/model").request_body(system="s", user="u", schema=schema, max_tokens=256)
     saved = {"digest": "fixed", "request": {
@@ -170,7 +169,7 @@ def test_a_call_asks_with_its_priority_only_a_server_that_schedules_by_it_and_sa
     committed, posted = [], []
 
     class Lease:
-        state = {"selection": {"resolved": {"options": {"strategy": "article"}}}}
+        state = {"selection": {"resolved": {"fieldPreviewVersion": 1, "options": {"strategy": "article"}}}}
         def __init__(self, *_): pass
         def __enter__(self): return self
         def __exit__(self, *_): pass
@@ -185,10 +184,10 @@ def test_a_call_asks_with_its_priority_only_a_server_that_schedules_by_it_and_sa
     monkeypatch.setattr(worker, "coordinator", lambda: None)
     monkeypatch.setattr(worker, "chat_for", lambda _: SimpleNamespace())
     monkeypatch.setattr(worker.config, "PRIORITY_URLS", frozenset({"http://model"} if scheduled else {"http://other"}))
-    monkeypatch.setattr(captured_provider.requests, "post", lambda url, json, **_: posted.append(json) or response(
-        200, {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}], "usage": {}}))
+    monkeypatch.setattr(captured_provider.requests, "post", lambda url, json, **_: posted.append(json) or Streamed("{}"))
     assert inspect.unwrap(worker.invoke_capture)("extraction", "attempt", "capture", 2)["capture"] == "capture"
-    assert posted == [{**saved["request"]["body"]["httpRequest"], **({"priority": 2} if scheduled else {})}]
+    assert posted == [{**saved["request"]["body"]["httpRequest"], "stream": True, "stream_options": {"include_usage": True},
+                       **({"priority": 2} if scheduled else {})}]
     assert committed[0][0] == "fixed"  # the output is saved against the request as it was finalized
 
 
@@ -305,7 +304,8 @@ def test_streamed_places_are_only_the_closed_ones():
     assert completed == [1, 2]
 
 
-def test_discovery_reply_streams_its_places_and_saves_the_unstreamed_output(monkeypatch):
+@pytest.mark.parametrize("stage", ["discovery", "record"])
+def test_streamed_progress_saves_the_same_output_in_one_request(monkeypatch, stage):
     from kei_exp.kie.extract import captured_provider
     posted, shown, committed = [], [], {}
     def post(url, json, timeout, stream=False):
@@ -315,6 +315,7 @@ def test_discovery_reply_streams_its_places_and_saves_the_unstreamed_output(monk
     monkeypatch.setattr(worker, "show", lambda key, value: shown.append((key, deepcopy(value))))
     saved_request = {"model": "fixture/model", "messages": [{"role": "user", "content": "[L1] 1. Hill"}]}
     class Lease:
+        state = {"selection": {"resolved": {"fieldPreviewVersion": 1, "options": {"strategy": "article"}}}}
         def __init__(self, *_): pass
         def __enter__(self): return self
         def __exit__(self, *_): pass
@@ -324,7 +325,7 @@ def test_discovery_reply_streams_its_places_and_saves_the_unstreamed_output(monk
                     "provider": {"url": "http://model/v1/chat/completions", "timeout": 5, "model": "fixture/model",
                                  "adapter": "instruct", "adapterVersion": 1, "maxTokens": 4096},
                     "budget": {"context": 32768, "counted": 120, "reserve": 4096},
-                    "body": {"stage": "discovery", "record": None, "system": "s", "user": "u", "schema": {},
+                    "body": {"stage": stage, "record": None, "system": "s", "user": "u", "schema": {},
                              "max_tokens": 4096, "max_whitespace": None, "httpRequest": deepcopy(saved_request)}}}}
             if routine == "begin_call": return True
             if routine == "commit_output":
@@ -338,9 +339,12 @@ def test_discovery_reply_streams_its_places_and_saves_the_unstreamed_output(monk
     assert posted == [("http://model/v1/chat/completions", {**saved_request, "stream": True,
                        "stream_options": {"include_usage": True}}, True)]
     assert committed["output"]["parsed"] == json.loads(REPLY)
-    assert committed["output"]["calls"][0] | {"seconds": 0} == asdict(Call("discovery", None, 120, 40, 0, "stop", True,
+    assert committed["output"]["calls"][0] | {"seconds": 0} == asdict(Call(stage, None, 120, 40, 0, "stop", True,
                                                                          None, 120, 32768, 4096))
-    assert shown[-1] == ("places", json.loads(REPLY)["places"])
+    if stage == "discovery":
+        assert shown[-1] == ("places", json.loads(REPLY)["places"])
+    else:
+        assert shown[-1] == ("fields", {"values": json.loads(REPLY), "open": [], "record": None})
 
 
 def test_a_server_that_ignores_the_stream_is_read_as_the_unstreamed_reply(monkeypatch):
@@ -468,7 +472,7 @@ def test_captured_non_object_reply_policy(monkeypatch, strategy, stage, requires
         outputs.append(args[2])
         return {}
 
-    lease = SimpleNamespace(state={"selection": {"resolved": {"options": {"strategy": strategy}}}}, call=coordinate)
+    lease = SimpleNamespace(state={"selection": {"resolved": {"options": {"strategy": strategy}}, "schemaTree": {"schemaNodes": []}}}, call=coordinate)
     chat = FakeChat(lambda *_: [])
     chat.token_scores = None
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))

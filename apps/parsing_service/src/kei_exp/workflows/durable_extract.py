@@ -63,6 +63,31 @@ def show(key, value):
         pass
 
 
+class FieldPreview:
+    def __init__(self, record, catalog_nodes):
+        from .streamed_fields import StreamedFields
+        self.started = monotonic()
+        self.record = record
+        self.catalog_nodes = catalog_nodes
+        self.fields = StreamedFields()
+        self.at = 0.0
+
+    def feed(self, delta):
+        self.fields.feed(delta)
+        now = monotonic()
+        interval = 0.25 if now - self.started < 5 else 1.0
+        if now - self.at >= interval:
+            self.done()
+            self.at = now
+
+    def done(self):
+        from .streamed_fields import catalog_values
+        preview = self.fields.preview()
+        if self.catalog_nodes is not None:
+            preview = catalog_values(preview, self.catalog_nodes)
+        show("fields", {**preview, "record": self.record})
+
+
 class Shown:
     """A discovery reply's places as they are generated, shown at most every half second and once complete."""
 
@@ -206,6 +231,10 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             if request["provider"].get("url") in config.PRIORITY_URLS:
                 http_request={**http_request,"priority":priority}
             shown=Shown() if body["stage"]=="discovery" else None
+            if body["stage"] in ("record", "document", "entry") and lease.state["selection"]["resolved"].get("fieldPreviewVersion") == 1:
+                selected = lease.state["selection"]
+                catalog = selected["resolved"]["options"].get("strategy") != "article"
+                shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None)
             client=CapturedChat(request["provider"],http_request,on_text=shown.feed if shown else None,
                                 stage=body["stage"])
         if not lease.call("begin_call", capture):
