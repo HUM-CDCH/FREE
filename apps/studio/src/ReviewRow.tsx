@@ -89,11 +89,12 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
   const decided = row.kind === 'approved' || row.kind === 'edited' || row.kind === 'rejected'
   const style = row.chip?.style ?? 'neutral'
   const support = supportNote(row)
+  const earlySample = row.kind === 'to-check' && !row.reason && Boolean(row.early)
   const composite = row.value !== null && typeof row.value === 'object'
   return (
     <div className={`rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
       <button ref={rowRef} type="button" disabled={locked} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
-        aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${row.place ? `, ${row.place}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
+        aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${!selected && earlySample ? ', From the rest of the document' : ''}${row.place ? `, ${row.place}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
         className={`${grid} min-h-7.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-accent animate-fadeup`}>
         <span className="flex h-4.5 items-center"><RowGlyph row={row} /><span className="sr-only">{stateLabel(row)}</span></span>
         <span className="min-w-0">
@@ -110,6 +111,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
             <span className={`text-content font-medium text-ink [overflow-wrap:anywhere] ${selected ? 'block' : 'line-clamp-2'}`}>{composite ? reviewedValueSummary(node, row.value) : rowText(row)}</span>
           )}
           {!selected && row.kind === 'to-check' && row.reason && <span className="flex items-start gap-1 text-compact text-stale-ink"><DoubtGlyph /><span>{row.reason}</span></span>}
+          {!selected && earlySample && <span className="block text-compact text-ink-muted">From the rest of the document</span>}
           {pinned && <span className="block text-compact text-ink-muted italic">outside the current filter</span>}
           {row.changed && <span className="block text-compact text-stale-ink">Changed since you checked it, please check again</span>}
         </span>
@@ -127,6 +129,11 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
           {support && <p className="m-0 flex items-start gap-1.5 text-secondary text-ink"><DoubtGlyph /><span>{support.text}</span></p>}
           {row.kind === 'to-check' && assessmentNotes(row).map(reason =>
             <p key={reason.text} className="m-0 text-secondary text-ink"><b>{reason.text}.</b> {reason.advice}</p>)}
+          {earlySample && (
+            <p className="m-0 rounded-md border border-line px-2.5 py-1.5 text-compact text-ink-muted">
+              <b className="font-semibold text-ink">From the rest of the document.</b> Nothing unusual here. A few come early so you can see how the rest reads.
+            </p>
+          )}
           {!linked && row.evidence && (
             <>
               <p className="m-0 text-compact font-semibold text-ink">{row.evidence.label}</p>

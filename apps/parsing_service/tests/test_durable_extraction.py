@@ -33,7 +33,20 @@ def test_saved_composite_retains_rule_spans_without_claiming_whole_value_grounde
           "bbox_pt":None, "verbatim":True, "linked_by":"key", "spans":[{"segment":"p1_s1","start":7,"end":11}],
           "alternatives":[], "provenance":"token", "key_spans":[{"segment":"p1_s1","start":0,"end":5}],
           "heading":None, "precision":"segment", "raw":"Book", "normalized":None}
-    saved=publish_values(lease,{"work":{"title":"Book","selected":False}},"document",links=[link],complete=True)
+    fields = {"work": {"title": "Book", "selected": False}}
+    primary = [{"segment": "p1_s1", "start": 7, "end": 11}]
+    lease.state["selection"].update(id="selection", schemaRevisionId="schema")
+    lease.state["source"]["sourceRevisionId"] = "source"
+    running = publish_values(lease, fields, "document", links=[link], primary=primary)
+    # The deployed publisher (961616f2) emitted this ID and coverage for the same live cut.
+    assert list(lease.publications) == ["1bba41ee-2e65-58e0-9176-f0c181d473f4"]
+    assert running["coverage"] == {
+        "sourceGeneration": "g1", "primaryScope": "document", "recordScope": None, "processingComplete": False,
+        "denominator": None, "incomplete": True,
+        "completedScopes": {digest(primary): {"scope": "document", "primary": primary}},
+        "historicalProposals": {}, "completedDocumentFields": {},
+    }
+    saved=publish_values(lease,fields,"document",links=[link],complete=True)
     value=saved["values"][0]
     assert value["modelValue"] == {"title":"Book","selected":False}
     assert value["grounding"] == "ungrounded"
@@ -53,6 +66,9 @@ class MemoryLease:
         self.candidates, self.historical, self.intent = [], {}, "RUN"
 
     def call(self, name, *args):
+        if name == "read_latest_snapshot":
+            rows = {row["id"]: row for cut in self.publications.values() for row in cut["values"]}
+            return {"values": deepcopy(list(rows.values()))}
         if name == "historical_coverage":
             return deepcopy(self.historical)
         if name == "publish_plan":
@@ -120,6 +136,11 @@ def finish(lease, chat, extract):
     raise AssertionError("method never completed")
 
 
+def final_snapshot(lease):
+    snapshot, = [saved for saved in lease.publications.values() if "finalizedAttempt" in saved["coverage"]]
+    return snapshot
+
+
 def test_article_retry_keeps_its_plan_and_reuses_completed_calls():
     from kei_exp.kie.extract.contexts import Context
 
@@ -135,8 +156,8 @@ def test_article_retry_keeps_its_plan_and_reuses_completed_calls():
     old_plan = deepcopy(lease.plans["article-contexts"])
     old_units = deepcopy(lease.units)
     lease.attempt = str(uuid4())
-    extract = lambda router, counter: run.dispatch(None, source, request, router,
-        counter={"fields": counter, "reasoning": counter})
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
     result = finish(lease, chat, extract)
     assert result["records"] == [{"title": "Target"}]
     assert len(result["value_contexts"][0]) == 1
@@ -161,7 +182,8 @@ def test_each_method_uses_call_checkpoints_and_retains_validated_values(tmp_path
         source=unified_evidence("1. Hill. Material: gold. Gilded. Find: bead (2)","2. Valley. Material: flint.")
         request=unified_request()
         chat=CountingChat(Model(source))
-        extract=lambda router,counter: run.dispatch(None,source,request,router,counter=counter,chunks=2)
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter=counter, chunks=2)
     else:
         source=evidence(passages(["1. Hill 1827.","2. Valley 1828."]))
         request=run.ExtractRequest(schema=SCHEMA,options={"strategy":"article" if method=="article" else "catalog"})
@@ -172,7 +194,8 @@ def test_each_method_uses_call_checkpoints_and_retains_validated_values(tmp_path
                 return {key:{"label":"NONE","attribution":False} for key in schema["properties"]}
             return {"site":"Hill","year":1827}
         chat=CountingChat(answer)
-        extract=lambda router,counter: run.dispatch(None,source,request,router,counter={"fields":counter,"reasoning":counter})
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter={"fields":counter,"reasoning":counter})
     chat.max_tokens=1024
     tree=request.schema_.model_dump(by_alias=True,exclude_none=True)
     lease=MemoryLease(tree)
@@ -197,7 +220,8 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
         source = unified_evidence(f"1. Hill. {claim}.", f"2. Valley. {claim}.")
         request = unified_request(tree)
         chat = CountingChat(Model(source, entry=lambda *_: {"selected": {"value": boolean, "quote": claim}}))
-        extract = lambda router, counter: run.dispatch(None, source, request, router, counter=counter)
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter=counter)
     else:
         source = evidence(passages([f"1. Hill. {claim}.", f"2. Valley. {claim}."]))
         request = run.ExtractRequest.model_validate({"schema": tree, "options": {
@@ -211,13 +235,11 @@ def test_boolean_results_keep_their_typed_review_value_and_evidence_state(tmp_pa
             return {"selected": boolean}
 
         chat = CountingChat(answer)
-        extract = lambda router, counter: run.dispatch(None, source, request, router,
-                                                       counter={"fields": counter, "reasoning": counter})
+        def extract(router, counter):
+            return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
     lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
     result = finish(lease, chat, extract)
-    final_values = [value for publication in lease.publications.values()
-                    if publication["coverage"].get("processingComplete") is True
-                    for value in publication["values"]]
+    final_values = final_snapshot(lease)["values"]
     assert final_values
     assert all(value["modelValue"] is boolean and value["processing"] == "saved" for value in final_values)
     assert all(value["grounding"] == ("grounded" if method == "unified" else "ungrounded")
@@ -238,17 +260,18 @@ def test_catalog_publishes_an_unmatched_reading_for_review():
 
     finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
 
-    (saved,) = [field for publication in lease.publications.values()
-                if publication["coverage"].get("processingComplete") is True for field in publication["values"]]
+    saved, = final_snapshot(lease)["values"]
     assert (saved["modelValue"], saved["processing"], saved["grounding"], saved["evidence"]) == (
         value, "saved", "ungrounded", [])
 
 
 def linked_while_running(lease):
     """Each value's Evidence as published before, and with, the final publication."""
-    linked=lambda complete: {value["id"]:value["evidence"] for publication in lease.publications.values()
-        if publication["coverage"].get("processingComplete") is complete for value in publication["values"] if value["evidence"]}
-    return linked(False),linked(True)
+    running = {value["id"]: value["evidence"] for publication in lease.publications.values()
+               if publication["coverage"].get("processingComplete") is False
+               for value in publication["values"] if value["evidence"]}
+    final = {value["id"]: value["evidence"] for value in final_snapshot(lease)["values"] if value["evidence"]}
+    return running, final
 
 
 def test_unified_entry_publishes_its_final_evidence_before_the_run_finishes():
@@ -279,9 +302,11 @@ def test_unified_planning_shows_discovery_progress_until_its_records_are_planned
     request=unified_request()
     lease=MemoryLease(request.schema_.model_dump(by_alias=True,exclude_none=True))
     chat=CountingChat(Model(source))
-    extract=lambda router,counter: run.dispatch(None,source,request,router,counter=counter)
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter=counter)
     def plan():
-        counter=Counter();planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
+        counter=Counter()
+        planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
         try:
             extract(Router(chat,chat,planner),counter)
         except NeedsCall:
@@ -317,7 +342,8 @@ def test_a_paused_unified_run_plans_on_without_its_execution_record():
     request=unified_request()
     lease=MemoryLease(request.schema_.model_dump(by_alias=True,exclude_none=True))
     lease.intent="PAUSE"
-    counter=Counter();planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
+    counter=Counter()
+    planner=CapturePlanner(lease,{"fields":counter,"reasoning":counter})
     stages,call=[],lease.call
     lease.call=lambda name,*args:(stages.append(args[1]) if name=="publish_plan" else None,call(name,*args))[1]
     with pytest.raises(Boundary):
@@ -359,9 +385,10 @@ def test_article_grounding_batch_publishes_its_links_before_the_run_finishes():
 def test_empty_final_publication_saves_completion_proof_without_inventing_values(complete):
     lease=MemoryLease({"recordDescription":"document","schemaNodes":[]})
     publish_final(lease,{"records":[],"completeness":{"processing":complete}})
-    final=next(iter(lease.publications.values()))
+    final, = lease.publications.values()
     assert final["values"]==[]
     assert final["coverage"]["finalizedAttempt"]["complete"] is complete
+    assert final["coverage"]["diagnostics"] == {"completeness": {"processing": complete}}
 
 
 def test_capture_freezes_guidance_before_provider_and_pause_refuses_new_units():
@@ -377,11 +404,13 @@ def test_capture_freezes_guidance_before_provider_and_pause_refuses_new_units():
     candidate={"id":"correction","fieldId":"field","meaning":field_meaning(node),
                "value":{"title":"corrected without Evidence","site":None},"grounded":False,"node":node}
     lease.candidates=[{"id":"revision","candidate":candidate}]
-    chat=CountingChat(lambda *_:{"title":"target"});chat.max_tokens=10
+    chat=CountingChat(lambda *_:{"title":"target"})
+    chat.max_tokens=10
     args=dict(stage="record",record=0,system="Read target only",user="source",schema={"type":"object"})
     with pytest.raises(NeedsCall):
         CapturePlanner(lease,{"fields":Counter()}).complete(chat,**args)
-    unit=next(iter(lease.units.values()));captured=deepcopy(unit["input"])
+    unit=next(iter(lease.units.values()))
+    captured=deepcopy(unit["input"])
     assert captured["request"]["examples"]==[candidate]
     system = captured["request"]["body"]["system"]
     assert "Researcher note." in system and "corrected without Evidence" in system
@@ -712,6 +741,66 @@ def test_article_adoption_keeps_old_contributions_and_emits_explicit_lineage():
     assert historical["values"][0]["modelValue"]=="Saved title"
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "inside-object"])
+@pytest.mark.parametrize("history,earlier,later,expected,fresh", [
+    ("provisional", ["Alice"], ["Alice", "Bob"], ["Alice", "Bob"], [(1, 1)]),
+    ("provisional", ["Alice"], ["Alice", "Alice"], ["Alice", "Alice"], [(1, 1)]),
+    ("provisional", ["Alice", "Bob"], ["Alice"], ["Alice", "Bob"], []),
+    ("provisional", ["Alice", "Bob"], ["New", "Bob", "Tail"], ["Alice", "Bob", "New", "Tail"], [(0, 2), (2, 3)]),
+    ("disjoint", ["Repeat"], ["Repeat"], ["Repeat", "Repeat"], [(0, 1)]),
+    ("reprocess-sibling", ["Alice"], ["Bob", "Alice"], ["Alice", "Bob"], [(0, 1)]),
+])
+def test_article_adoption_stages_only_new_array_occurrences(nested, history, earlier, later, expected, fresh):
+    from json import dumps
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, capture_evidence, conformed_reading, reading_rows
+
+    class Lease(MemoryLease):
+        def call(self, name, *args):
+            if name == "stage_review_tokens":
+                self.staged = args[1]
+                return True
+            return super().call(name, *args)
+
+    authors = {"id": "authors", "name": "authors", "type": "array", "itemType": "string"}
+    node = {"id": "work", "name": "work", "type": "object", "children": [authors]} if nested else authors
+    path = ["records", 0, *(["work"] if nested else []), "authors"]
+
+    def fields(names):
+        return {"work": {"authors": names}} if nested else {"authors": names}
+
+    lease = Lease({"recordDescription": "An Article", "schemaNodes": [node, TITLE]})
+    before = publish_values(lease, {**fields(earlier), "title": "Title"}, "document", complete=history != "provisional")
+    old, title = before["values"]
+    lease.historical = {"snapshot": {"id": "snapshot-old", "values": before["values"]},
+                        "manifest": {"coverage": {"reprocessValueIds": [title["id"]] if history == "reprocess-sibling" else []}}}
+    lease.state["selection"]["id"] = str(uuid4())
+
+    raw = fields(later)
+    text = dumps(raw)
+    tokens = [{"bytes": [byte], "logprob": -index / 100} for index, byte in enumerate(text.encode(), start=1)]
+    capture = CapturedAnswer(raw, str(uuid4()), capture_evidence(text, {"content": tokens}), "f" * 64)
+    signals = reading_rows(conformed_reading(capture, raw), 0)
+    publish_final(lease, {"strategy": "article", "records": [raw], "calls": [], "issues": [], "reviewTokenSignals": signals})
+
+    published = list(lease.publications.values())[-1]
+    updates = [value for value in published["values"] if value["id"] == old["id"]]
+    value, = updates
+    assert value["modelValue"] == fields(expected)[node["name"]]
+    assert value["lineage"] == ["snapshot-old:" + old["id"]]
+    assert value["grounding"] == "ungrounded"
+    assert all(signal["score"] is not None for signal in signals)
+    assert lease.staged == [{**signals[src], "valueId": old["id"], "path": [*path, dst]} for src, dst in fresh]
+
+
+def test_reread_array_keys_preserve_json_types_and_compare_numbers_inside_objects():
+    earlier = [True, False, "1", {"n": 2, "items": [3, True]}]
+    later = [1, 0, {"items": [3.0, True], "n": 2.0}, {"items": [3, 1], "n": 2}]
+    fresh = []
+    merged = retained.merge_contribution({"type": "array"}, earlier, later, [], reread=True, fresh_subtrees=fresh)
+    assert merged == [*earlier, 1, 0, later[3]]
+    assert fresh == [((0,), (4,)), ((1,), (5,)), ((3,), (6,))]
+
+
 def test_failed_primary_record_remains_eligible_for_adoption():
     from kei_exp.kie.extract.retained import publish_values
     lease=MemoryLease({"recordDescription":"entry","schemaNodes":[{"id":"name","name":"name","type":"string"}]})
@@ -740,6 +829,14 @@ def test_field_meaning_reads_a_suggested_note_as_no_note():
         {**node["children"][0],"description":"Generated.","descriptionSource":"suggested"},node["children"][1]]}
     assert field_meaning(suggested)=="f9283904936a43435df32890e041320ea421d6b269ae281ca876ebc11e659626"
     assert field_meaning({**node,"description":"Generated."})!=field_meaning(node)
+
+
+def test_field_meaning_and_guidance_node_ignore_record_identity():
+    from kei_exp.kie.extract.durable import _guidance_node, field_meaning
+    plain = {"id": "rid", "name": "record_id", "type": "verbatim-string", "description": "Unique identifier."}
+    identified = {**plain, "recordIdentity": True}
+    assert field_meaning(identified) == field_meaning(plain)
+    assert _guidance_node(identified) == plain
 
 
 def test_renamed_composites_carry_typed_children_and_keep_conflicting_proposals():
@@ -800,7 +897,8 @@ def test_entry_replies_may_use_the_context_their_counted_input_leaves():
     source=unified_evidence(*(f"{n}. Site{n}. Material: m{n}." for n in range(1,5)))
     request=unified_request()
     lease=MemoryLease(request.schema_.model_dump(by_alias=True,exclude_none=True))
-    extract=lambda router,counter: run.dispatch(None,source,request,router,counter=counter,chunks=2)
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter=counter, chunks=2)
     result,_,_=drive(lease,CountingChat(Model(source)),extract,2)
     entries=[unit["input"]["request"] for unit in lease.units.values() if unit["descriptor"]["stage"]=="entry"]
     assert entries and all(each["body"]["max_tokens"]==each["budget"]["context"]-each["budget"]["counted"]>4096
@@ -889,12 +987,12 @@ def test_article_disagreement_survives_every_publication_and_replay():
     request, source = disagreement_article_input(grounding="quoted")
     lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
     chat = CountingChat(disagreement_article_reply)
-    extract = lambda router, counter: run.dispatch(None, source, request, router,
-        counter={"fields": counter, "reasoning": counter})
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
     result = finish(lease, chat, extract)
     assert len(result["value_contexts"][0]) == 3
     publications = list(lease.publications.values())
-    finished = next(saved for saved in reversed(publications) if saved["coverage"].get("processingComplete"))
+    finished = final_snapshot(lease)
     expected = {v["fieldId"]: v["disagreement"] for v in finished["values"] if "disagreement" in v}
     assert set(expected) == {"title-id", "year-id"}
     assert publications[-1]["coverage"]["finalizedAttempt"]["complete"] is True
@@ -932,8 +1030,7 @@ def test_a_disagreements_retained_values_do_not_depend_on_start_page():
         result = finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router,
             counter={"fields": counter, "reasoning": counter}))
         assert len(result["value_contexts"][0]) == 3
-        finals.append(next(saved["values"] for saved in reversed(lease.publications.values())
-            if saved["coverage"].get("processingComplete")))
+        finals.append(final_snapshot(lease)["values"])
     assert any("disagreement" in value for value in finals[0])
     assert all(each == finals[0] for each in finals)
 
@@ -977,7 +1074,7 @@ def test_article_document_fields_wait_for_every_context(failed_second):
     assert result["records"][0]["filename"] == "bauer.pdf"
     snapshots = list(lease.publications.values())
     field_values = [(saved["coverage"], value) for saved in snapshots for value in saved["values"]
-                    if saved["coverage"].get("primaryScope") == "document-fields"]
+                    if value["node"].get("valueSource") in ("document", "source-filename")]
     titles = [(coverage, value) for coverage, value in field_values if value["fieldId"] == "title"]
     first_coverage, first = titles[0]
     assert first["modelValue"] == "First title"
@@ -1117,3 +1214,218 @@ def test_article_adoption_completes_a_confirmed_provisional_document_field(
             assert coverage["completedDocumentFields"] == {value["id"]: True}
     assert lease.historical["snapshot"]["values"] == lease.publications[snapshot_id]["values"] == [provisional]
     assert list(lease.publications.values())[-1]["coverage"]["finalizedAttempt"]["complete"] is True
+
+
+def test_catalog_completed_document_halves_replace_their_failed_parent_window():
+    source = unified_evidence("Vorwort first Echo", "Index second Echo")
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "title", "name": "title", "type": "string", "valueSource": "document"}]}
+    request = unified_request(tree, overlap=0)
+    lease = MemoryLease(tree)
+
+    def document(window):
+        if "first" in window and "second" in window:
+            return Reply("", 10, 0, "length", 0)
+        return {"title": {"value": "Echo", "quote": "Echo"}}
+
+    model = CountingChat(Model(source, document=document))
+    result = finish(lease, model, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
+    assert [call["ok"] for call in result["calls"] if call["stage"] == "document"] == [False, True, True]
+    assert result["records"] == []
+    assert result["processing"]["document"] == {"applicable": True, "windows": 2, "failed": 0}
+    for cut in lease.publications.values():
+        title, = cut["values"]
+        assert title["modelValue"] == "Echo" and title["grounding"] == "ungrounded"
+        assert cut["coverage"]["completedDocumentFields"] == {title["id"]: True}
+
+
+def test_adopted_array_evidence_follows_occurrences_and_presentation_renames():
+    title = {"id": "author", "name": "name", "type": "string"}
+    authors = {"id": "people", "name": "authors", "type": "array", "children": [title]}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [authors]})
+    old_path = ["records", 0, "authors"]
+    saved = publish_values(lease, {"authors": [{"name": n} for n in ("Alice", "Alice", "Eve")]}, "document",
+                           links=[{"path": [*old_path, 0, "name"], "segment": "old", "cell": "t1"}])
+    old, = saved["values"]
+    old["evidence"][0]["occurrenceIds"] = ["occurrence"]
+    lease.historical = {"snapshot": {"id": "cut", **saved}}
+    history = deepcopy(lease.historical)
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.state["selection"]["schemaTree"]["schemaNodes"] = [
+        {**authors, "name": "people", "children": [{**title, "name": "by"}]}]
+    path = ["records", 0, "people"]
+    fields = {"people": [{"by": name} for name in ("Bob", "Alice", "Alice")]}
+    links = [{"path": [*path, i, "by"], "segment": seg} for i, seg in ((0, "bob"), (1, "covered"), (2, "alice"))]
+    links.append(deepcopy(links[0]))
+    original_links = deepcopy(links)
+    live = publish_values(lease, fields, "document", links=links, historical=lease.historical)
+    publish_final(lease, {"strategy": "article", "records": [fields], "evidence": links})
+
+    for snapshot, grounding in [(live, "provisional"), (final_snapshot(lease), "ungrounded")]:
+        value, = snapshot["values"]
+        assert value["modelValue"] == [{"by": n} for n in ("Alice", "Alice", "Eve", "Bob")]
+        assert value["grounding"] == grounding
+        assert value["lineage"] == ["cut:" + old["id"]]
+        assert value["evidence"] == [
+            {**old["evidence"][0], "producer": {"path": [*path, 0, "by"], "segment": "old", "cell": "t1"}},
+            {"anchorId": "a_bob", "occurrenceIds": [], "producer": {**links[0], "path": [*path, 3, "by"]}},
+            {"anchorId": "a_alice", "occurrenceIds": [], "producer": {**links[2], "path": [*path, 1, "by"]}},
+        ]
+    assert lease.historical == history and links == original_links
+
+
+@pytest.mark.parametrize("provisional", [True, False])
+def test_adopted_object_evidence_only_supports_kept_children(provisional):
+    children = [{"id": n, "name": n, "type": "string"} for n in ("title", "author", "date")]
+    node = {"id": "work", "name": "work", "type": "object", "children": children}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node]})
+    def link(field, segment):
+        return {"path": ["records", 0, "work", field], "segment": segment}
+    old_title = link("title", "old")
+    before = publish_values(lease, {"work": {"title": "Saved", "author": "Alice"}}, "document",
+                            links=[old_title], complete=not provisional)
+    lease.historical = {"snapshot": {"id": "cut", **before}}
+    fields = {"work": {"title": "Rejected", "author": "Alice", "date": "1827"}}
+    author, date = link("author", "confirmed"), link("date", "new")
+    publish_final(lease, {"strategy": "article", "records": [fields], "evidence": [link("title", "wrong"), author, date]})
+    final = final_snapshot(lease)
+    value, = final["values"]
+    assert value["modelValue"] == {"title": "Saved", "author": "Alice", "date": "1827"}
+    assert [entry["producer"] for entry in value["evidence"]] == [old_title, date] + ([author] if provisional else [])
+    assert final["coverage"]["historicalProposals"][value["id"]]["conflicts"] == [
+        {"path": ["title"], "historical": "Saved", "proposed": "Rejected"}]
+
+
+@pytest.mark.parametrize("earlier,later,old_link,expected_segment", [
+    ("Saved", "Saved", False, "new"), ("Saved", "Saved", True, "old"),
+    ("Saved", None, True, "old"), ("Saved", "Conflict", False, None), (None, None, False, None),
+])
+def test_final_article_settles_unread_and_confirmed_provisional_scalars(earlier, later, old_link, expected_segment):
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [TITLE]})
+    path = ["records", 0, "title"]
+    old = publish_values(lease, {"title": earlier}, "document",
+                         links=[{"path": path, "segment": "old"}] if old_link else [])
+    lease.historical = {"snapshot": {"id": "cut", **old}}
+    links = [{"path": path, "segment": "new"}] if later else []
+    publish_final(lease, {"strategy": "article", "records": [{"title": later} if later else {}], "evidence": links})
+    value, = final_snapshot(lease)["values"]
+    assert value["modelValue"] == earlier
+    assert value["lineage"] == ["cut:" + old["values"][0]["id"]]
+    assert value["processing"] == ("saved" if earlier else "absent")
+    assert value["grounding"] == ("grounded" if expected_segment else "ungrounded")
+    assert [entry["producer"]["segment"] for entry in value["evidence"]] == ([expected_segment] if expected_segment else [])
+
+
+def test_unchanged_array_with_changed_meaning_keeps_its_existing_row():
+    node = {"id": "items", "name": "items", "type": "array", "itemType": "string"}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node]})
+    fields = {"items": ["bronze"]}
+    old = publish_values(lease, fields, "document", complete=True)
+    lease.historical = {"snapshot": {"id": "cut", **old}}
+    lease.state["selection"]["schemaTree"]["schemaNodes"] = [{**node, "description": "Updated"}]
+    publish_final(lease, {"strategy": "article", "records": [fields]})
+    assert final_snapshot(lease)["values"] == []
+
+
+@pytest.mark.parametrize("context,grounded,expected", [
+    ("A", "B", ["bronze", "bronze"]), ("B", "A", ["bronze"]),
+    ("B", None, ["bronze", "bronze"]), ("A", None, ["bronze"]), (None, None, ["bronze"]),
+])
+def test_reread_compares_grounded_segment_then_primary_context_with_completed_scopes(context, grounded, expected):
+    node = {"id": "items", "name": "items", "type": "array", "itemType": "string"}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node]})
+    fields = {"items": ["bronze"]}
+    path = ["records", 0, "items", 0]
+    old = publish_values(lease, fields, "document", primary=[{"segment": "A", "start": 0, "end": 6}])
+    old["coverage"]["completedScopes"]["other"] = {"scope": "document-fields", "primary": [{"segment": "B"}]}
+    lease.historical = {"snapshot": {"id": "cut", **old}}
+    links = [{"path": path, "segment": grounded}] if grounded else []
+    publish_final(lease, {"strategy": "article", "records": [fields], "evidence": links,
+                          "articleItemSegments": [[path, [context]]] if context else []})
+    final = final_snapshot(lease)
+    value, = final["values"]
+    assert value["modelValue"] == expected
+    if links:
+        assert value["evidence"][0]["producer"]["path"] == [*path[:-1], len(expected) - 1]
+    assert "articleItemSegments" not in final["coverage"]["diagnostics"]
+
+
+@pytest.mark.parametrize("multiple", [True, False])
+def test_live_and_final_article_use_primary_passages_of_the_producing_context(monkeypatch, multiple):
+    from kei_exp.kie.extract import article
+    from kei_exp.kie.extract.contexts import Context
+
+    tree = {"recordDescription": "Article", "schemaNodes": [
+        {"id": "items", "name": "items", "type": "array", "itemType": "string"}]}
+    request = run.ExtractRequest(schema=tree, options={"strategy": "article", "start_page": 2, "article": {
+        "context": "bounded", "context_tokens": 8192, "grounding": "off"}})
+    a, = passages(["First part"])
+    b, = passages(["Second part"], page=2)
+    groups = ([Context((a,))] if multiple else []) + [Context((b,), overlap=(a,))]
+    monkeypatch.setattr(article, "source_contexts", lambda *_: groups)
+    lease = MemoryLease(tree)
+    old = publish_values(lease, {"items": ["bronze"]}, "document", primary=[{"segment": a.id, "start": 0, "end": 10}])
+    lease.historical = {"snapshot": {"id": "cut", **old}, "manifest": {"coverage": {}}}
+    def extract(router, counter):
+        source = router.runtime.filter_evidence(evidence([a, b]))
+        assert source.passages == (a, b)
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+    model = CountingChat(lambda system, user, schema:
+                         {"items": ["bronze"] if "Second part" in user else []} if "items" in schema["properties"] else {})
+    result = finish(lease, model, extract)
+    assert result["articleItemSegments"] == [[["records", 0, "items", 0], [b.id]]]
+    live, = [snap for snap in lease.publications.values()
+             if any(part["primary"][0]["segment"] == b.id for part in snap["coverage"].get("completedScopes", {}).values())]
+    for snap in (live, final_snapshot(lease)):
+        assert snap["values"][0]["modelValue"] == ["bronze", "bronze"]
+        assert "articleItemSegments" not in snap["coverage"].get("diagnostics", {})
+
+
+@pytest.mark.parametrize("stage", ["discovery", "entry"])
+def test_catalog_splits_a_window_after_replaying_its_parsed_non_object_reply(stage):
+    source = unified_evidence("1. Ort.\nFind: F1 (1).\nFind: F2 (2).\nFind: F3 (3).")
+    request = unified_request(overlap=0)
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    model = Model(source)
+    prompt = {"discovery": "You find where records begin", "entry": "You extract structured data from one record"}
+    first = True
+
+    def answer(system, user, schema):
+        nonlocal first
+        if first and system.startswith(prompt[stage]):
+            first = False
+            return []
+        return model(system, user, schema)
+
+    result = finish(lease, CountingChat(answer),
+                    lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
+    checkpoints = [unit["checkpoint"]["output"] for unit in lease.units.values()
+                   if unit["descriptor"]["stage"] == stage]
+    assert len(checkpoints) >= 3
+    assert checkpoints[0]["parsed"] == [] and checkpoints[0]["calls"][-1]["ok"]
+    assert all(isinstance(output["parsed"], dict) for output in checkpoints[1:])
+    assert any(issue["code"] == "reply_malformed" for issue in result["issues"])
+    assert result["processing"]["discovery" if stage == "discovery" else "entries"]["failed"] == 0
+    assert result["records"][0]["site"] == "Ort"
+
+
+def test_final_article_retracts_a_live_append_when_grounding_locates_the_historical_occurrence():
+    node = {"id": "items", "name": "items", "type": "array", "itemType": "string"}
+    lease = MemoryLease({"recordDescription": "Article", "schemaNodes": [node, TITLE]})
+    path = ["records", 0, "items", 0]
+    link = {"path": path, "segment": "A"}
+    fields = {"items": ["bronze"]}
+    old = publish_values(lease, fields, "document", primary=[{"segment": "A", "start": 0, "end": 6}],
+                         links=[link], complete=True)
+    items, title = old["values"]
+    lease.historical = {"snapshot": {"id": "cut", **old}, "manifest": {"coverage": {"reprocessValueIds": [title["id"]]}}}
+    lease.state["selection"]["id"] = str(uuid4())
+    live = publish_values(lease, fields, "document", item_segments={tuple(path): {"B"}})
+    assert live["values"][0]["modelValue"] == ["bronze", "bronze"]
+    assert live["values"][0]["grounding"] == "provisional"
+    result = {"strategy": "article", "records": [fields], "evidence": [link], "articleItemSegments": [[path, ["B"]]]}
+    publish_final(lease, result)
+    publish_final(lease, result)
+    value = next(row for row in final_snapshot(lease)["values"] if row["id"] == items["id"])
+    assert value["modelValue"] == ["bronze"] and value["grounding"] == "ungrounded"
+    assert value["lineage"] == ["cut:" + items["id"]] and value["evidence"] == items["evidence"]

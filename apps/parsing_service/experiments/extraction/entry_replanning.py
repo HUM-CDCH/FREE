@@ -195,10 +195,8 @@ def replay(args):
     total = time.perf_counter() - started
     lease.state["recordScopes"] = planner.scopes
     planned = dict(lease.publications)
-    publish_final(lease, result)
-    # The final publication's diagnostics carry the run's own clock: compared without them, by content.
-    final = sorted(digest([each["values"], {k: v for k, v in each["coverage"].items() if k != "diagnostics"}])
-                   for identity, each in lease.publications.items() if identity not in planned)
+    publish_final(lease, {**result, "started": "fixed-replay-clock", "seconds": 0})
+    final_id, = lease.publications.keys() - planned.keys()
     tokens.forget(scope)
     report = {
         "records": saved["records"], "defaults": saved["defaults"], "chunks": chunks, "timing_only": args.timing,
@@ -210,7 +208,7 @@ def replay(args):
         "inputs": {key: digest(unit["input"]) for key, unit in lease.units.items()},
         "descriptors": {key: unit["descriptor"] | {"planDigest": None} for key, unit in lease.units.items()},
         "publications": {identity: digest(each) for identity, each in planned.items()},
-        "final_publications": final,
+        "final_publications": [digest(lease.publications[final_id])],
         "key_records": {key: [unit["descriptor"]["stage"], unit["input"]["request"]["body"].get("record")]
                         for key, unit in lease.units.items()},
         "snapshot_records": {identity: sorted({value["path"][1] for value in each["values"]})

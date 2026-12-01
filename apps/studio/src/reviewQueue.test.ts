@@ -17,6 +17,19 @@ const inexact = (record: number, name: string, priority?: ReviewPriority): RailR
   ({ ...row(record, name, 'to-check', 'Not an exact match'), link: { resultPath: [], evidenceAnchorId: name, verbatim: false }, priority })
 
 describe('Check first across the saved snapshot', () => {
+  it('settles abstention with a support verdict independently from complete abstention', () => {
+    const abstention = (name: string, priority?: ReviewPriority, kind: RowKind = 'to-check'): RailRow =>
+      ({ ...row(0, name, kind), priority, assessmentReasons: ['unavailable'] })
+    const approved = ['a', 'b', 'c'].map(name => abstention(name, 'supported', 'approved'))
+    const input = model([record(0, [...approved, abstention('partial', 'supported'), abstention('all')])])
+    const settled = settledReasons(reviewTallies(oneByOneQueue(input)), new Set())
+    expect([...settled]).toEqual(['Model and field checks unavailable'])
+    const pending = oneByOneQueue(settle(input, settled)).filter(item => item.row.kind === 'to-check')
+    expect(pending.map(({row}) => [checkReason(row), checkFirst(row)])).toEqual([
+      ['No automatic signal available', true], ['Model and field checks unavailable', false],
+    ])
+  })
+
   it('settles token doubt independently while a field comparison still warrants inspection', () => {
     const approved = ['a','b','c'].map(name => ({...row(0,name,'approved'),assessmentReasons:['token'] as const}))
     const both = {...row(0,'both'),assessmentReasons:['token','embedding'] as const}

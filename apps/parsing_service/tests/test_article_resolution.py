@@ -6,7 +6,7 @@ from dataclasses import replace
 import jsonschema
 import pytest
 
-from kei_exp.kie.extract.contexts import Context, assemble_document, sharing
+from kei_exp.kie.extract.contexts import Context, assemble_document, sharing, value_disagreements
 from kei_exp.kie.extract.resolution import (LIST_CHUNK, OF_CHARS, OTHER, REPEAT, UNSURE, _attributed, _form_of, _shown,
                                             resolve)
 from kei_exp.kie.extract.routing import value_origins
@@ -15,7 +15,7 @@ from kei_exp.kie.extract import article, resolution, run
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.passages import Passage
 from tests.test_article_occurrence_origins import occurrence_input, occurrence_reply
-from tests.test_durable_extraction import MemoryLease, finish, linked_while_running
+from tests.test_durable_extraction import MemoryLease, final_snapshot, finish, linked_while_running
 from tests.helpers.extraction import CountingChat, WordCounter, keeps_every_reading, resolving
 from tests.test_extract_stages import evidence, passages
 
@@ -213,6 +213,35 @@ def test_a_value_is_shown_where_it_is_printed_as_a_whole_number():
     assert "Our study had 10 participants" in shown and "210" not in shown
 
 
+def test_integral_float_readings_show_each_equivalent_printed_occurrence():
+    text = "We enrolled 10 participants. The table reports 10.0 participants."
+    shown = _shown(10.0, Context(tuple(passages([text]))))
+    assert shown == f"10.0 — page 1 (printed 2 times; which one was read is not known): …{text}… | …{text}…"
+
+
+@pytest.mark.parametrize("first,second", [(1, 1.0), (1.0, 1), (10**23, 1e23)])
+def test_equal_numeric_readings_share_one_disagreement_alternative(first, second):
+    schema = Schema(schemaNodes=[{"id": "n", "name": "amount", "type": "number"}], recordDescription="One study")
+    readings = [{"amount": value} for value in (first, second, 2)]
+    root, conflicts, _, _ = assemble_document(readings)
+    assert root == {"amount": None}
+    disagreement, = value_disagreements(readings, conflicts, schema.nodes)
+    assert disagreement["alternatives"] == [{"value": first, "readings": [0, 1]}, {"value": 2, "readings": [2]}]
+    assert type(disagreement["alternatives"][0]["value"]) is type(first)
+    agreed, conflicts, _, _ = assemble_document(readings[:2])
+    assert agreed == {"amount": first} and not conflicts
+
+
+@pytest.mark.parametrize("first,second", [(1, 1.0), (1e23, 10**23)])
+def test_agreed_numeric_readings_bypass_arbitration(first, second):
+    schema = Schema(schemaNodes=[{"id": "n", "name": "amount", "type": "number"}], recordDescription="One study")
+    readings = [{"amount": value} for value in (first, second)]
+    chat = valid(lambda *_: {"S1": "NONE"})
+    (root, conflicts, _, _, calls, _), _ = assembled(readings, chat, schema=schema)
+    assert not calls and not chat.calls
+    assert not conflicts and root == {"amount": first} and type(root["amount"]) is type(first)
+
+
 @pytest.mark.parametrize("answer,expected", [("C2", 12), ("NONE", None)])
 def test_a_disagreeing_scalar_settled_to_a_reading_or_none_replaces_its_conflict(answer, expected):
     schema = Schema(schemaNodes=[{"id": "n", "name": "participants", "type": "number"}],
@@ -233,6 +262,10 @@ def test_a_disagreeing_scalar_settled_to_a_reading_or_none_replaces_its_conflict
     (10, "See pp. 5-10 of the report.", True),
     (10, "See pp. 5\u201310 of the report.", True),
     (10, "As shown on p.10 of the report.", True),
+    (10.0, "We enrolled 10 participants.", True),
+    ("10.0", "We enrolled 10 participants.", False),
+    (1e23, "The count was 100000000000000000000000.", True),
+    (1e23, "The count was 99999999999999991611392.", False),
     # Digits that end another number are not printed: its sign, minus, leading point or exponent starts it before them.
     (10, "A cited value was -10.", False),
     (10, "A cited value was \u221210.", False),
@@ -643,32 +676,29 @@ def test_an_own_method_citing_a_borrowed_method_leaves_only_when_the_model_calls
     assert doubts(issues) == ([{"index": 0, "of": NAGAI, "label": UNSURE}] if label == UNSURE else [])
 
 
-def test_an_uncertain_item_is_saved_with_the_record_publication_and_survives_replay(monkeypatch):
-    """The issue naming a kept, uncertain item reaches the durable record publication's diagnostics and the completion
-    publication the review page reads, at its kept index, and a replay publishes the same without a new call."""
+def test_an_uncertain_item_is_saved_with_its_final_value_and_survives_replay(monkeypatch):
     source, request = occurrence_input(monkeypatch, "semantic")
     lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
     chat = valid(lambda s, u, schema: labelling(L1={"I1": "UNSURE"})(s, u, schema) if resolving(u)
                  else occurrence_reply(s, u, schema))
     def extract(router, counter):
-        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+        result = run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+        return {**result, "started": "fixed-replay-clock", "seconds": 0}
     result = finish(lease, chat, extract)
     assert result["records"] == [{"fees": [10, 10]}]
-    def saved(publications):
-        return [issue for publication in publications for issue in
-                publication["coverage"].get("diagnostics", {}).get("issues", []) if issue["code"] == "uncertain_items"]
-    first = saved(lease.publications.values())
-    assert len(first) == 2 and first[0] == first[1] and first[0]["path"] == ["records", 0, "fees"]
-    assert json.loads(first[0]["detail"]) == {"path": ["fees"], "items": [{"index": 0, "of": "", "label": "UNSURE"}]}
-    def completions():
-        return [p["coverage"] for p in lease.publications.values() if "finalizedAttempt" in p["coverage"]]
-    [completion] = completions()
-    assert completion["finalizedAttempt"]["attemptId"] == lease.attempt
-    assert completion["diagnostics"] == {"issues": result["issues"]}
-    before, count = set(lease.publications), len(chat.calls)
+    completion = final_snapshot(lease)
+    fees, = completion["values"]
+    issue, = [issue for publication in lease.publications.values()
+              for issue in publication["coverage"].get("diagnostics", {}).get("issues", [])
+              if issue["code"] == "uncertain_items"]
+    assert issue["path"] == fees["path"] == ["records", 0, "fees"] and fees["modelValue"] == [10, 10]
+    assert json.loads(issue["detail"]) == {"path": ["fees"], "items": [{"index": 0, "of": "", "label": "UNSURE"}]}
+    assert completion["coverage"]["finalizedAttempt"]["attemptId"] == lease.attempt
+    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items()
+                                                      if k not in ("records", "articleItemSegments")}
+    before, count = deepcopy(lease.publications), len(chat.calls)
     assert finish(lease, chat, extract)["issues"] == result["issues"] and len(chat.calls) == count
-    assert saved(lease.publications[key] for key in set(lease.publications) - before) in ([], first[:1])
-    assert completions() == [completion]
+    assert lease.publications == before
 
 
 def test_an_attempt_planned_again_under_a_changed_resolution_prompt_asks_it_anew_and_reuses_every_other_call(
@@ -709,19 +739,20 @@ def test_a_rejected_list_reply_reports_non_application_through_completion_and_re
     # Valid JSON, but I1 is missing: runtime validation must still reject the list.
     chat = CountingChat(lambda s, u, schema: {"L1": {}} if resolving(u) else occurrence_reply(s, u, schema))
     def extract(router, counter):
-        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+        result = run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+        return {**result, "started": "fixed-replay-clock", "seconds": 0}
     result = finish(lease, chat, extract)
     assert result["records"] == [{"fees": [10, 10]}]
     rejected = [issue for issue in result["issues"] if issue["code"] == "resolution_not_applied"]
     assert rejected and all(issue["path"] == ["records", 0, "fees"] for issue in rejected)
     assert all(json.loads(issue["detail"]) == {"path": ["fees"], "reason": "invalid_list_reply"} for issue in rejected)
-    [completion] = [p for p in lease.publications.values() if "finalizedAttempt" in p["coverage"]]
-    assert completion["coverage"]["diagnostics"] == {"issues": result["issues"]}
+    completion = final_snapshot(lease)
+    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items()
+                                                      if k not in ("records", "articleItemSegments")}
     before, count = deepcopy(lease.publications), len(chat.calls)
     assert finish(lease, chat, extract)["issues"] == result["issues"]
     assert len(chat.calls) == count
-    assert all(lease.publications[key] == publication for key, publication in before.items())
-    assert [p for p in lease.publications.values() if "finalizedAttempt" in p["coverage"]] == [completion]
+    assert lease.publications == before
 
 
 # An Article read in parts (ADR 0019): a later part reads an author's name from a running header that shortens it, and
@@ -953,8 +984,9 @@ def test_a_shortened_header_name_and_cited_authors_leave_through_durable_complet
         ("records", 0, "authors", index): "p1_s0" for index in range(3)}
     assert [json.loads(issue["detail"]) for issue in result["issues"] if issue["code"] == "dropped_items"] == [
         {"path": ["authors"], "dropped": ["A. LOVELACE", "Noether E"], "of": ["", CUT]}]
-    [completion] = [p["coverage"] for p in lease.publications.values() if "finalizedAttempt" in p["coverage"]]
-    assert completion["diagnostics"] == {"issues": result["issues"]}
+    completion = final_snapshot(lease)
+    assert completion["coverage"]["diagnostics"] == {k: v for k, v in result.items()
+                                                      if k not in ("records", "articleItemSegments")}
     count = len(chat.calls)
     assert finish(lease, chat, extract)["issues"] == result["issues"] and len(chat.calls) == count
 

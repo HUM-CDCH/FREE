@@ -13,6 +13,7 @@ that already looped on whitespace uses it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -251,20 +252,42 @@ def _free_leaf(free_type: str) -> str:
     raise TemplateError(f"FREE field type {free_type!r} has no NuExtract type")
 
 
-_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
-_FENCE = re.compile(r"\A```(?:json)?\s*|\s*```\Z")
+_THINK = re.compile(r"\A[ \t\r\n]*<think>.*?</think>[ \t\r\n]*", re.DOTALL)
+_FENCE = re.compile(r"\A```(?:json)?[ \t\r\n]*|[ \t\r\n]*```\Z")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _no_constant(token: str):
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _finite_float(token: str) -> float:
+    parsed = float(token)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite JSON number {token}")
+    return parsed
 
 
 def parse_json(text: str) -> Any:
     """Read a reply without rewriting copied source strings.
 
-    Permit literal control characters inside strings (the decoder's sole extension
-    to JSON syntax). Tables and native PDF text can contain them. This preserves
-    their exact value, like their escaped JSON spelling; malformed structure still
-    raises. Never repair missing delimiters or a truncated response.
+    Literal control characters inside strings are the only extension to RFC 8259
+    syntax. Preserve them exactly as copied from tables and native PDF text.
+    Reject NaN, infinities, numbers that overflow to infinity, and unpaired surrogates.
     """
-    cleaned = _FENCE.sub("", _THINK.sub("", text).strip()).strip()
+    cleaned = _FENCE.sub("", _THINK.sub("", text).strip(" \t\r\n"))
     try:
-        return json.loads(cleaned, strict=False)
-    except json.JSONDecodeError as error:
+        decoded = json.loads(cleaned, strict=False, parse_constant=_no_constant, parse_float=_finite_float)
+        pending = [decoded]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str) and _SURROGATE.search(value):
+                raise ValueError("unpaired surrogate in JSON string")
+            if isinstance(value, dict):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+        return decoded
+    except (ValueError, RecursionError) as error:
         raise ModelOutputError(f"the model did not return JSON ({error}): {text[:500]!r}") from error

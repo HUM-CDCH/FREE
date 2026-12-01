@@ -58,6 +58,11 @@ export const MoreGlyph = () => <svg aria-hidden="true" className="size-4" viewBo
 export const OneByOneGlyph = () => <Glyph><rect x="2.5" y="3.5" width="11" height="9" rx="1.5" /><path d="M7 6.5l2.5 1.5L7 9.5z" fill="currentColor" /></Glyph>
 /** Two page thumbnails beside the page they lead to. */
 export const ThumbnailsGlyph = () => <Glyph strokeWidth={1.4}><rect x="1.5" y="2" width="4.5" height="5" rx="1" /><rect x="1.5" y="9" width="4.5" height="5" rx="1" /><rect x="8.5" y="2" width="6" height="12" rx="1.2" /></Glyph>
+export const DocumentGlyph = () => <Glyph><path d="M3 1.5h6l4 4v9H3z M9 1.5v4h4" /></Glyph>
+export const FitWidthGlyph = () => <Glyph><path d="M1.5 3v10M14.5 3v10M3.5 8h9M5.5 6l-2 2 2 2M10.5 6l2 2-2 2" /></Glyph>
+export const ClearGlyph = () => <Glyph><path d="m8 7 3.5-5a1 1 0 0 1 1.7 1l-2.7 5M3 9l2-3 6 3-2 5H3l2-4" /></Glyph>
+export const OpenGlyph = () => <Glyph><path d="M8 3H3v10h10V8M9 2h5v5M14 2 7.5 8.5" /></Glyph>
+export const SendGlyph = () => <Glyph><path d="m1.5 7 13-5-4.5 12-2.4-4.5L1.5 7ZM7.6 9.5 14 2.5" /></Glyph>
 export const ListGlyph = () => <Glyph strokeWidth={1.5}><path d="M3 4h10M3 8h10M3 12h10" /></Glyph>
 export const UndoGlyph = () => <Glyph><path d="M5.5 4L3 6.5 5.5 9M3 6.5h6.5a3.5 3.5 0 010 7H7" /></Glyph>
 export const DisclosureGlyph = ({ open }: { open: boolean }) => <Glyph className={`transition-transform motion-reduce:transition-none ${open ? '' : '-rotate-90'}`}><path d="M4.5 6.5l3.5 3.5 3.5-3.5" /></Glyph>

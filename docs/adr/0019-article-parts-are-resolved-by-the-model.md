@@ -1,7 +1,9 @@
 # 0019: An Article's separately read parts are resolved by the model
 
-Date: 2026-10-11. Status: proposed; amends
-[0018](0018-value-disagreements-stay-saved.md) (FREE picks no winner).
+Date: 2026-10-11. Status: accepted, 2026-10-13; amends
+[0018](0018-value-disagreements-stay-saved.md) (FREE picks no winner); amended by
+[0044](0044-a-catalog-keeps-its-value-disagreements.md) (a Catalog arbitration that answers NONE will leave
+a Value Disagreement).
 
 ## Context
 
@@ -79,14 +81,14 @@ settle what it can.
   separate items, and two readings of one own item that differ (one part read a
   sample's temperature, another its imino content) are both kept: neither is a
   repeat. Each item is shown whole, without its empty fields, where its least
-  printed value is. A scalar read alike by several parts is not
-  asked; one read by a single part is, so a cited work's value cannot pass
-  alone.
+  printed value is. Resolution skips a scalar read alike by several parts.
+  It asks about a scalar read by only one part because it may belong to a cited work.
 - **What the model settles is a model value**, marked not checked like any
   other; its alternatives and dropped items stay in the run's issues
-  (`resolved_value`, `dropped_items` with each item's `of`). **UNSURE, a failed or
-  raising call, or an answer outside its labels changes nothing**: the place stays a Value Disagreement
-  and the list keeps every item, as under 0018.
+  (`resolved_value`, `dropped_items` with each item's `of`). **If scalar resolution answers UNSURE,
+  fails or gives an invalid answer, it keeps what assembly produced.** A contested place stays null with
+  its Value Disagreement. A lone non-null reading stays as the model value, marked not checked.
+  An item labelled UNSURE stays in the list. A failed or invalid list answer keeps the list.
 - List resolution filters the assembled occurrences after overlap joins. Kept items
   retain their original reply coordinates, including nested positions; overlap
   diagnostics follow their retained indices. A failed resolution stays visible in
@@ -103,10 +105,10 @@ settle what it can.
 
 - `ARTICLE_VERSION` 12, 13 for token-sized list parts and repeats of
   OTHER items, 14 for attributed list answers, 15 for group summaries and 16 for cut attributions and forms
-  (version 10 adds the context fallback). Replays of earlier artifacts (`fixed_upstream`) skip resolution, which
-  they did not make. A version 12, 13, 14 or 15 artifact is refused and must be run again: version 13 sizes, counts
-  and decides its list parts differently, and versions 14, 15 and 16 each ask and decide list items differently. A
-  durable call is captured under its exact request, system prompt included, and the admitted method pins no prompt,
+  (version 10 added the context fallback). At version 16 the `fixed_upstream` study skipped resolution for
+  artifacts that predated it and refused versions 12 through 15, whose list decisions differed. Today the study
+  requires the current Article version. An artifact from any other version must be run again.
+- A durable call is captured under its exact request, system prompt included, and the admitted method pins no prompt,
   so an attempt planned again after the prompt changed replays only the calls whose requests are unchanged: each
   resolution request is asked anew under the changed prompt, and grounding requests built from a changed resolution
   are new calls too. An earlier prompt's reply is never reused.

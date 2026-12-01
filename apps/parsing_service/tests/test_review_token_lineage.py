@@ -3,8 +3,9 @@ import base64
 import hashlib
 import inspect
 import json
+import sys
 import zlib
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from json import dumps
 
 import pytest
@@ -24,6 +25,78 @@ def probabilities(text):
     return [{"bytes": [byte], "logprob": -(index + 1) / 100,
              "top_logprobs": [{"bytes": [byte], "logprob": -0.1}, {"bytes": [9], "logprob": -2}]}
             for index, byte in enumerate(text.encode())]
+
+
+@pytest.mark.parametrize("alternative", [False, 10**400], ids=["boolean", "oversized-int"])
+def test_invalid_alternative_preserves_chosen_score(alternative):
+    content = probabilities("1")
+    content[0]["top_logprobs"][0]["logprob"] = alternative
+    capture = capture_evidence("1", {"content": content})
+    row, = capture["rows"]
+    assert row["reason"] is None and row["mean"] == 0.01 and row["margin"] is None
+
+
+def test_oversized_chosen_logprob_abstains_only_on_its_own_scalar():
+    text = "[1,2]"
+    content = probabilities(text)
+    content[1]["logprob"] = -(10**400)
+    capture = capture_evidence(text, {"content": content})
+    first, second = capture["rows"]
+    assert first["reason"] == "null_logprob" and first["mean"] is None
+    assert second["reason"] is None and second["mean"] == 0.04
+
+
+def test_extreme_finite_logprobs_have_a_finite_weighted_mean():
+    content = probabilities("12")
+    for token in content:
+        token["logprob"] = -1e308
+    row, = capture_evidence("12", {"content": content})["rows"]
+    assert row["reason"] is None and row["mean"] == row["maximum"] == 1e308
+
+
+def test_fractional_overlaps_keep_the_largest_finite_nll():
+    content = [{"bytes": list(token), "logprob": -sys.float_info.max} for token in (b"[1", b"2] ")]
+    row, = capture_evidence("[12] ", {"content": content})["rows"]
+    assert row["reason"] is None and row["mean"] == row["maximum"] == sys.float_info.max
+
+
+def test_literal_tab_in_a_key_preserves_token_scores_for_both_fields():
+    text = '{"a\tb": 2, "ok": 1}'
+    scores = capture_evidence(text, {"content": probabilities(text)})
+    parsed = json.loads(text, strict=False)
+    answer = checkpoint_answer({"id": "capture", "checkpoint": {"output": {"parsed": parsed, "tokenLogprobs": scores}}})
+    for key, value in parsed.items():
+        source = answer.source((key,), value)
+        assert source["reason"] is None and source["mean"] == (text.index(str(value)) + 1) / 100
+
+
+def test_conformed_reading_maps_nested_lists_in_one_scan_per_container():
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, raw_path
+
+    class CountedList(list):
+        visits = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.visits += 1
+                yield item
+
+    items = CountedList([None, " ", *range(16), 42.0])
+    rows = CountedList([None, {"items": items}])
+    answer = CapturedAnswer({"rows": rows}, "capture", {})
+    fields = {"rows": [{"items": [*range(16), 42]}]}
+    reading = conformed_reading(answer, fields)
+    assert rows.visits <= len(rows) and items.visits <= len(items)
+    for index in range(16):
+        path = ("rows", 0, "items", index)
+        expected = ("rows", 1, "items", index + 2)
+        assert raw_path(answer, fields, path) == expected
+        source, = reading.sources[path]
+        assert source["path"] == list(expected)
+    changed = ("rows", 0, "items", 16)  # 42.0 became 42
+    assert raw_path(answer, fields, changed) is None
+    source, = reading.sources[changed]
+    assert source["reason"] == "coerced" and source["path"] is None
 
 
 def response(data):
@@ -65,14 +138,7 @@ def test_captured_unicode_duplicate_keys_and_storage_rewrites():
     assert capture_evidence(text, {"content": content[1:]})["reason"] == "unspelled"
 
 
-@pytest.mark.parametrize("method", ["catalog", "article"])
-def test_durable_capture_compilation_and_retry(monkeypatch, method):
-    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
-        {"id": "s", "name": "site", "type": "string"}, {"id": "g", "name": "gilded", "type": "boolean"}]}
-    source = evidence("1. Adorf. Gilded.")
-    request = catalog_request(tree) if method == "catalog" else run.ExtractRequest.model_validate({
-        "schema": tree, "options": {"strategy": "article", "article": {"grounding": "off"}}})
-    model = Model(source) if method == "catalog" else lambda *_: {"site": "Adorf", "gilded": True}
+def captured_extraction(monkeypatch, source, request, model, content=probabilities):
     client = OpenAIChat(url="http://test/v1/chat/completions", model=MODEL)
     provider = {"url": client.url, "model": MODEL, "timeout": 10, "maxTokens": client.max_tokens,
                 "adapter": "instruct", "adapterVersion": 1, "key": "instruct"}
@@ -89,11 +155,15 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
                 self.active["checkpoint"] = {"output": output, "inputDigest": digest}
                 return self.active["checkpoint"]
             if name == "stage_review_tokens":
-                self.token_rows[args[0]] = args[1]
+                snapshot, signals = args
+                if snapshot in self.publications:
+                    assert self.token_rows[snapshot] == signals
+                self.token_rows[snapshot] = signals
                 return None
             return super().call(name, *args)
 
     lease = Lease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+    lease.state["selection"]["resolved"] = {"options": {"strategy": request.options.strategy}}
     lease.token_rows = {}
     lease.state["effective"].update(models={role: provider for role in ("fields", "reasoning")},
                                     protocols={"reviewToken": capability(provider)})
@@ -107,7 +177,7 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
         raw = dumps(model(body["system"], body["user"], body["schema"]))
         sent.append(body["stage"])
         return response({"choices": [{"message": {"content": raw}, "finish_reason": "stop",
-            **({"logprobs": {"content": probabilities(raw)}} if payload.get("logprobs") else {})}],
+            **({"logprobs": {"content": content(raw)}} if payload.get("logprobs") else {})}],
             "usage": {"prompt_tokens": logical["budget"]["counted"], "completion_tokens": len(raw)}})
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
     monkeypatch.setattr(worker, "coordinator", lambda: None)
@@ -127,6 +197,19 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
         break
     else:
         pytest.fail("planning never completed")
+    lease.state["recordScopes"] = planner.scopes
+    return result, lease, sent
+
+
+@pytest.mark.parametrize("method", ["catalog", "article"])
+def test_durable_capture_compilation_and_retry(monkeypatch, method):
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "s", "name": "site", "type": "string"}, {"id": "g", "name": "gilded", "type": "boolean"}]}
+    source = evidence("1. Adorf. Gilded.")
+    request = catalog_request(tree) if method == "catalog" else run.ExtractRequest.model_validate({
+        "schema": tree, "options": {"strategy": "article", "article": {"grounding": "off"}}})
+    model = Model(source) if method == "catalog" else lambda *_: {"site": "Adorf", "gilded": True}
+    result, lease, sent = captured_extraction(monkeypatch, source, request, model)
     assert sent.count("entry" if method == "catalog" else "record") == 1
     assert result["records"] == [{"site": "Adorf", "gilded": True}]
     rows = {row["path"][-1]: row for row in result["reviewTokenSignals"]}
@@ -136,15 +219,48 @@ def test_durable_capture_compilation_and_retry(monkeypatch, method):
         assert len(origin["inputDigest"]) == len(origin["responseDigest"]) == len(row["inputDigest"]) == 64
         assert origin["path"] == ([name, "value"] if method == "catalog" else [name])
     assert set(rows) == {"site", "gilded"}
-    lease.state["recordScopes"] = planner.scopes
+    live = set(lease.publications)
     publish_final(lease, result)
     snapshot, = lease.token_rows
-    assert "finalizedAttempt" in lease.publications[snapshot]["coverage"]
-    ids = {v["id"] for publication in lease.publications.values() for v in publication["values"]}
-    assert {r["valueId"] for r in lease.token_rows[snapshot]} == ids
+    assert set(lease.publications) - live == {snapshot}
+    final = lease.publications[snapshot]
+    assert final["coverage"]["finalizedAttempt"]["attemptId"] == lease.attempt
+    ids = {tuple(value["path"]): value["id"] for value in final["values"]}
+    assert set(ids) == {tuple(row["path"]) for row in result["reviewTokenSignals"]}
+    assert lease.token_rows[snapshot] == [
+        {**row, "valueId": ids[tuple(row["path"])]} for row in result["reviewTokenSignals"]]
     publish_final(lease, result)
     assert list(lease.token_rows) == [snapshot]
     assert all("reviewTokenSignals" not in str(publication) for publication in lease.publications.values())
+
+
+@pytest.mark.postgres
+def test_staged_tokens_keep_both_record_paths_when_catalog_scopes_collide(database, coordination_database):
+    import psycopg
+    from kei_exp.kie.extract.durable import digest
+    from kei_exp.kie.extract.token_lineage import signal_row
+    from kei_exp.workflows.coordination import CoordinationPool, Lease
+    from tests.test_durable_entry_reuse_postgres import seed
+
+    ids = seed(database, "fixture")
+    scope = [{"segment": "p1_s0", "start": 0, "end": 8}]
+    records = [{"site": "First"}, {"site": "Last"}]
+    signals = [signal_row(("records", i, "site"), record["site"], []) for i, record in enumerate(records)]
+    with (closing(CoordinationPool(coordination_database)) as pool,
+          Lease(pool, ids["extraction"], ids["attempt"]) as lease):
+        lease.state["recordScopes"] = {"0": scope, "1": scope}
+        publish_final(lease, {"strategy": "catalog", "records": records, "reviewTokenSignals": signals})
+        final = lease.call("read_latest_snapshot")
+
+    assert final["version"] == 1
+    assert final["coverage"]["finalizedAttempt"]["attemptId"] == ids["attempt"]
+    site, = (value for value in final["values"] if value["fieldId"] == "s")
+    site_id = digest([digest(["record", ids["source"], scope]), "s"])
+    assert (site["id"], site["path"], site["modelValue"]) == (site_id, ["records", 1, "site"], "Last")
+    with psycopg.connect(database) as db:
+        staged = db.execute('''SELECT "snapshotId"::text, "attemptId"::text, signals
+            FROM extraction_runtime."reviewTokenStage"''').fetchall()
+    assert staged == [(final["id"], ids["attempt"], [{**row, "valueId": site_id} for row in signals])]
 
 
 @pytest.mark.parametrize("admitted_without_capture", [False, True])
@@ -361,7 +477,8 @@ def test_article_arbitration_drops_the_first_equal_item_and_scores_the_kept_capt
         assert row["score"] > 0 and only["path"] == row["path"][2:]
 
 
-def test_article_integer_coercion_has_no_token_score_for_the_transformed_value():
+@pytest.mark.parametrize("field_type", ["integer", "number"])
+def test_article_whole_number_float_keeps_its_score_only_when_its_type_is_preserved(field_type):
     from uuid import uuid4
     from kei_exp.kie.extract.article import _typed_reading
     from kei_exp.kie.extract.schema import Schema, conform
@@ -371,9 +488,260 @@ def test_article_integer_coercion_has_no_token_score_for_the_transformed_value()
     text = json.dumps(raw)
     capture = CapturedAnswer(raw, str(uuid4()), capture_evidence(text, {"content": probabilities(text)}), "d" * 64)
     schema = Schema.model_validate({"recordDescription": "Article", "schemaNodes": [
-        {"id": "count-id", "name": "count", "type": "integer"}]})
+        {"id": "count-id", "name": "count", "type": field_type}]})
     reading, issues = _typed_reading(conformed_reading(capture, conform(capture, schema.nodes)), schema.nodes)
     row, = reading_rows(reading, 0)
-    assert not issues and type(row["modelValue"]) is int
-    assert row["reason"] == "coerced" and row["score"] is None
+    assert not issues and row["modelValue"] == 4.0
+    if field_type == "number":
+        assert type(row["modelValue"]) is float
+        assert row["score"] == capture.source(("count",), 4.0)["mean"] > 0
+    else:
+        assert type(row["modelValue"]) is int
+        assert row["reason"] == "coerced" and row["score"] is None
     assert row["sources"][0]["captureId"] == capture.capture_id
+
+
+@pytest.mark.parametrize("stage", ["document", "record"])
+def test_article_array_validation_keeps_the_score_of_each_surviving_occurrence(monkeypatch, stage):
+    from kei_exp.kie.extract import article, stages
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer, reading_rows
+    from tests.test_extract_stages import FixedCounter, evidence
+
+    nodes = [{"name": "years", "id": "years", "type": "array", "itemType": "integer"},
+             {"name": "title", "id": "title", "type": "string"}]
+    if stage == "document":
+        nodes = [{**node, "valueSource": "document"} for node in nodes]
+    schema = Schema.model_validate({"recordDescription": "Article", "schemaNodes": nodes})
+    raw = {"years": [1827.0, "bad", 1828], "title": 1}
+    text = json.dumps(raw)
+    capture = CapturedAnswer(raw, "capture", capture_evidence(text, {"content": probabilities(text)}))
+    call = Call(stage, None if stage == "document" else 0, 10, 5, 0.1, "stop", True)
+    # Exercise both immutable capture paths and an already materialized Reading.
+    answer = capture if stage == "document" else conformed_reading(capture, raw)
+    monkeypatch.setattr(stages, "complete", lambda *args, **kwargs: (answer, [call]))
+    source = evidence()
+    if stage == "document":
+        fields, _, issues = stages.extract_document(source, schema, None, counter=FixedCounter())
+    else:
+        fields, _, issues = stages.extract_record(source.passages, schema, None, counter=FixedCounter(),
+                                                  record=0, read_fields=article._typed_reading)
+    assert fields == {"years": [1827, 1828], "title": None} and type(fields["years"][0]) is int
+    assert [(issue.code, issue.record, json.loads(issue.detail)) for issue in issues] == [
+        ("invalid_value", call.record, {"path": ["years", 1], "value": "bad"}),
+        ("invalid_value", call.record, {"path": ["title"], "value": 1})]
+    first, second = reading_rows(fields, 0)
+    assert first["reason"] == "coerced" and first["score"] is None
+    assert first["sources"][0]["path"] == ["years", 0]
+    original = capture.source(("years", 2), 1828)
+    assert second["path"] == ["records", 0, "years", 1]
+    assert fields.sources[("years", 1)] == [original] and second["score"] == original["mean"] > 0
+
+
+def test_article_nested_arrays_keep_raw_leaf_paths_across_both_compactions():
+    from kei_exp.kie.extract.article import _typed_reading
+    from kei_exp.kie.extract.schema import Node
+    from kei_exp.kie.extract.token_lineage import CapturedAnswer
+
+    node = Node(id="rows", name="rows", type="array", children=[
+        Node(id="names", name="names", type="array", item_type="string")])
+    raw = {"rows": [7, {"names": [1, "Echo", None, "Echo"]}, {"names": [False]}]}
+    text = json.dumps(raw)
+    capture = CapturedAnswer(raw, "capture", capture_evidence(text, {"content": probabilities(text)}))
+    fields, issues = _typed_reading(capture, [node])
+    assert fields == {"rows": [{"names": ["Echo", "Echo"]}, {"names": None}]}
+    assert [json.loads(issue.detail) for issue in issues] == [
+        {"path": ["rows", 0], "value": 7}, {"path": ["rows", 1, "names", 0], "value": 1},
+        {"path": ["rows", 2, "names", 0], "value": False}]
+    assert fields.sources == {("rows", 0, "names", index): [capture.source(("rows", 1, "names", original), "Echo")]
+                              for index, original in enumerate([1, 3])}
+
+
+def test_offline_article_tracer_scores_the_original_index_after_validation(monkeypatch, tmp_path):
+    from experiments.review_signals.lineage import Tracer, TokenScores
+    from tests.helpers.chat import FakeChat
+    from tests.test_extract_stages import FixedCounter, evidence, extract_over
+
+    request = run.ExtractRequest(schema={"recordDescription": "Article", "schemaNodes": [
+        {"id": "years", "name": "years", "type": "array", "itemType": "integer"}]},
+        options={"strategy": "article"})
+    monkeypatch.setattr("kei_exp.kie.extract.tokens.counter_for", lambda _: FixedCounter())
+    tracer = Tracer(tmp_path)
+    tracer.last = "fields-0001"
+    seen = []
+
+    def reply_doubt(call, path):
+        seen.append((call, path))
+        return TokenScores(mean=0.25, maximum=0.5)
+
+    monkeypatch.setattr(tracer, "reply_doubt", reply_doubt)
+    with tracer.article():
+        extract_over(evidence(), request, FakeChat(lambda *_: {"years": [1827.0, "bad", 1828]}))
+    scores = tracer.article_doubts()
+    assert scores[("years", 0)]["reason"] == "coerced"
+    assert scores[("years", 1)]["doubt"] == 0.25
+    assert seen == [("fields-0001", ("years", 2))]
+
+
+def test_catalog_document_list_scores_follow_raw_occurrences_after_compaction(monkeypatch):
+    from kei_exp.review_signals.assessment import assess
+
+    source = evidence("1. Echo Echo")
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "titles", "name": "titles", "type": "array", "itemType": "string", "valueSource": "document"}]}
+    echo = {"value": "Echo", "quote": "Echo"}
+    model = Model(source, document=lambda _: {"titles": [None, echo, echo]})
+
+    def content(text):
+        boundary = text.rfind('{"value": "Echo"')
+        return [{"bytes": [byte], "logprob": -1.0 if 0 <= boundary <= i else -0.00001}
+                for i, byte in enumerate(text.encode())]
+
+    result, lease, _ = captured_extraction(monkeypatch, source, catalog_request(tree), model, content)
+    assert result["processing"]["document"]["windows"] == 1
+    assert result["records"] == [{"titles": ["Echo", "Echo"]}]
+    publish_final(lease, result)
+    snapshot, = lease.token_rows
+    saved, = lease.publications[snapshot]["values"]
+    staged = lease.token_rows[snapshot]
+    assessments = assess({"final": True, "strategy": "CATALOG", "values": [saved], "tokenSignals": staged})
+    labels = {row["path"][-1]: row["label"] for row in assessments if row["technique"] == "token"}
+    assert labels == {0: 1, 1: 0}
+    assert [row["score"] for row in staged] == pytest.approx([0.00001, 1.0])
+    assert [(row["path"], row["valueId"], row["sources"][0]["path"]) for row in staged] == [
+        (["records", 0, "titles", 0], saved["id"], ["titles", 1, "value"]),
+        (["records", 0, "titles", 1], saved["id"], ["titles", 2, "value"]),
+    ]
+
+
+def test_catalog_without_records_stages_saved_document_token(monkeypatch):
+    source = evidence("Vorwort Echo")
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "site", "name": "site", "type": "string"},
+        {"id": "title", "name": "title", "type": "string", "valueSource": "document"},
+        {"id": "file", "name": "filename", "type": "string", "valueSource": "source-filename"}]}
+    model = Model(source, document=lambda _: {"title": {"value": "Echo", "quote": "Echo"}})
+
+    result, lease, _ = captured_extraction(monkeypatch, source, catalog_request(tree), model)
+    assert result["records"] == []
+    signal, = result["reviewTokenSignals"]
+    assert signal["modelValue"] == "Echo" and signal["score"] > 0
+    publish_final(lease, result)
+    snapshot, = lease.token_rows
+    final = lease.publications[snapshot]
+    saved = {value["fieldId"]: value for value in final["values"]}
+    assert {key: value["modelValue"] for key, value in saved.items()} == {"title": "Echo", "file": source.source_name}
+    assert final["coverage"]["completedDocumentFields"] == {value["id"]: True for value in saved.values()}
+    assert lease.token_rows[snapshot] == [{**signal, "valueId": saved["title"]["id"]}]
+    assert signal["path"] == saved["title"]["path"] == ["records", 0, "title"]
+    assert "document_values" not in final["coverage"]["diagnostics"]
+
+
+@pytest.mark.parametrize("first,second", [(1, 1.0), (10**23, 1e23)])
+def test_catalog_equal_numbers_of_different_types_across_document_windows_abstain(monkeypatch, first, second):
+    source = evidence(f"1. First {first}. " + "word " * 260, f"Vorwort Second {second}. " + "word " * 260)
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "amount", "name": "amount", "type": "number", "valueSource": "document"}]}
+
+    def document(window):
+        value = first if "First" in window else second
+        return {"amount": {"value": value, "quote": str(value)}}
+
+    def content(text):
+        logprob = -1.0 if f'"value": {second}' in text else -0.00001
+        return [{"bytes": [byte], "logprob": logprob} for byte in text.encode()]
+
+    request = catalog_request(tree, input_tokens=512, output_tokens=64, overlap=0)
+    result, _, _ = captured_extraction(monkeypatch, source, request, Model(source, document=document), content)
+    assert result["processing"]["document"]["windows"] == 2
+    row, = result["reviewTokenSignals"]
+    assert type(row["modelValue"]) is int and row["modelValue"] == first
+    assert row["score"] is None and row["reason"] == "coerced"
+    assert len({origin["captureId"] for origin in row["sources"]}) == 2
+
+
+@pytest.mark.parametrize("first,second", [(1.0, 1), (10**23, 1e23)])
+def test_article_equal_numbers_of_different_types_keep_both_token_origins(monkeypatch, first, second):
+    source = evidence(f"First reading: {first}. " + "word " * 3000, f"Second reading: {second}. " + "word " * 3000)
+    request = run.ExtractRequest.model_validate({
+        "schema": {"recordDescription": "One study", "recordScope": "document", "schemaNodes": [
+            {"id": "n", "name": "amount", "type": "number"}]},
+        "options": {"strategy": "article", "article": {"context": "bounded", "context_tokens": 8192,
+                                                       "grounding": "off"}}})
+
+    def model(system, user, schema):
+        return {"amount": first if "First reading" in user else second}
+
+    result, _, sent = captured_extraction(monkeypatch, source, request, model)
+    assert sent == ["record", "record"]
+    row, = result["reviewTokenSignals"]
+    assert row["modelValue"] == first and type(row["modelValue"]) is type(first)
+    assert row["reason"] == "coerced" and row["score"] is None
+    assert len({origin["captureId"] for origin in row["sources"]}) == 2
+    assert all(origin["path"] == ["amount"] for origin in row["sources"])
+
+
+@pytest.mark.parametrize("partial", ["failed_window", "unread_source"])
+def test_catalog_without_records_keeps_partial_document_readings_provisional(monkeypatch, partial):
+    from tests.test_unified_catalog import passage
+
+    withheld = (passage("p3_s0", "Unread text"),) if partial == "unread_source" else ()
+    source = evidence("Vorwort Echo " + "word " * 260, "Index end " + "word " * 260, withheld=withheld)
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "title", "name": "title", "type": "string", "valueSource": "document"},
+        {"id": "file", "name": "filename", "type": "string", "valueSource": "source-filename"}]}
+
+    def document(window):
+        if "Echo" in window:
+            return {"title": {"value": "Echo", "quote": "Echo"}}
+        return {} if partial == "failed_window" else {"title": None}
+
+    request = catalog_request(tree, input_tokens=512, output_tokens=64, overlap=0)
+    result, lease, _ = captured_extraction(monkeypatch, source, request, Model(source, document=document))
+    assert result["records"] == []
+    assert result["processing"]["document"]["failed"] == (1 if partial == "failed_window" else 0)
+    assert result["processing"]["source"]["unread"] == len(withheld)
+    publish_final(lease, result)
+    final = next(snapshot for snapshot in lease.publications.values() if "finalizedAttempt" in snapshot["coverage"])
+    titles = [(value, cut["coverage"]) for cut in lease.publications.values() for value in cut["values"]
+              if value["fieldId"] == "title"]
+    assert titles
+    for title, coverage in titles:
+        assert title["modelValue"] == "Echo" and title["grounding"] == "provisional"
+        assert title["id"] not in coverage["completedDocumentFields"]
+    title, = (value for value in final["values"] if value["fieldId"] == "title")
+    assert title["processing"] == "saved"
+    filename, = (value for value in final["values"] if value["fieldId"] == "file")
+    assert filename["modelValue"] == source.source_name
+    assert final["coverage"]["completedDocumentFields"] == {filename["id"]: True}
+    assert not any(lease.token_rows.values())
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_catalog_publication_requires_every_document_call_to_have_succeeded_or_recovered(recovered):
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "title", "name": "title", "type": "string", "valueSource": "document"}]}
+    lease = MemoryLease(tree)
+    publish_final(lease, {"strategy": "catalog", "records": [], "document_values": {"title": "Echo"},
+                         "calls": [{"stage": "document", "ok": False, "recovered": recovered}]})
+    final, = lease.publications.values()
+    title, = final["values"]
+    assert (title["modelValue"], title["processing"]) == ("Echo", "saved")
+    assert title["grounding"] == ("ungrounded" if recovered else "provisional")
+    assert final["coverage"]["completedDocumentFields"] == ({title["id"]: True} if recovered else {})
+
+
+def test_catalog_without_records_or_document_reads_still_publishes_filename(monkeypatch):
+    source = evidence("Vorwort")
+    tree = {"recordDescription": "A numbered entry", "schemaNodes": [
+        {"id": "file", "name": "filename", "type": "string", "valueSource": "source-filename"}]}
+    result, lease, sent = captured_extraction(monkeypatch, source, catalog_request(tree), Model(source))
+    assert result["records"] == [] and "document" not in sent
+    publish_final(lease, result)
+    final, = lease.publications.values()
+    filename, = final["values"]
+    assert filename["modelValue"] == source.source_name and filename["processing"] == "saved"
+    assert final["coverage"]["completedDocumentFields"] == {filename["id"]: True}
+    assert "document_values" not in final["coverage"]["diagnostics"]
+    assert not lease.token_rows

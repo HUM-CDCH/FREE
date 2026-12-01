@@ -1,0 +1,50 @@
+{
+  "generation": "20261129T211511.460802Z-11b95c84",
+  "page": 5,
+  "size_pt": [
+    595.2760009765625,
+    841.8900146484375
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2760009765625,
+        841.8900146484375
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "5 Section 5 Page 5 describes test unit 5. Unit 5 lay along an invented axis; nothing here comes from a real source.",
+      "html": "<p>5 Section 5 Page 5 describes test unit 5. Unit 5 lay along an invented axis; nothing here comes from a real source.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        72.0,
+        63.99200999999994,
+        427.828,
+        102.16701
+      ],
+      "bbox_pt": [
+        72.0,
+        63.99200999999994,
+        427.828,
+        102.16701
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "5 Section 5 Page 5 describes test unit 5. Unit 5 lay along an invented axis; nothing here comes from a real source.",
+  "complete": true,
+  "warnings": []
+}

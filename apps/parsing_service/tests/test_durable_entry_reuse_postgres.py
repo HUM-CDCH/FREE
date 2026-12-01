@@ -3,10 +3,10 @@
 A unified Catalog attempt is seeded straight into `extraction_runtime` and read from a stub OpenAI server
 (scripted replies, `/tokenize` with token ids, so counts are kept and reuse is active). In process, the undecorated
 worker steps drive it with and without reuse: the database ends the same, only repeated lookups and publications go.
-In worker processes, a SIGKILL around an entry's publication, or after a lookup in a round that reused entries, is
-recovered by a fresh process (nothing kept) to the uninterrupted result; and an attempt begun by the unmodified
-worker (BASELINE_SRC) is finished by this one.
+Worker processes recover after a SIGKILL during entry reuse or publication, including after the final snapshot
+commits. An attempt begun by the unmodified worker (BASELINE_SRC) is finished by this one.
 """
+import base64
 import inspect
 import json
 import os
@@ -17,16 +17,21 @@ import sys
 import threading
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from random import Random
 
 import psycopg
 import pytest
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from kei_exp.kie.extract import tokens
+from kei_exp.kie.extract.retained import publish_final, publish_values
 from kei_exp.kie.passages import load
+from kei_exp.workflows.coordination import CoordinationPool, Lease
 from tests.helpers import catalogue
 from tests.helpers import postgres as postgres_helper
 from tests.test_unified_catalog import Model, SCHEMA
@@ -52,7 +57,7 @@ def write_source(runs, run_id, pages):
     return load(runs / run_id)
 
 
-def seed(owner, run_id, ids=IDS, case=""):
+def seed(owner, run_id, ids=IDS, case="", *, schema=SCHEMA):
     """One admitted attempt, as Studio's admission leaves it (durable-repository.ts initializeDurableExtraction)."""
     ids = {name: value[:-len(case)] + case if case else value for name, value in ids.items()}
     pin = {"runId": run_id, "generation": catalogue.GENERATION, "sourceRevisionId": ids["source"]}
@@ -66,7 +71,7 @@ def seed(owner, run_id, ids=IDS, case=""):
         connection.execute('''INSERT INTO extraction_runtime.selection
           (id,"extractionId",ordinal,"schemaRevisionId","schemaHash","schemaTree",method,resolved,digest)
           VALUES (%s,%s,1,%s,%s,%s,'{}',%s,%s)''', (ids["selection"], ids["extraction"], ids["revision"], "a" * 64,
-                                                    Jsonb(SCHEMA), Jsonb({"options": OPTIONS}), "a" * 64))
+                                                    Jsonb(schema), Jsonb({"options": OPTIONS}), "a" * 64))
         connection.execute('''INSERT INTO extraction_runtime.attempt (id,"extractionId","selectionId",fence,"workflowId")
           VALUES (%s,%s,%s,1,%s)''', (ids["attempt"], ids["extraction"], ids["selection"], "kei-extract:" + ids["attempt"]))
         connection.execute('INSERT INTO extraction_runtime."feedbackHead" (id,version) VALUES (%s,0) ON CONFLICT DO NOTHING',
@@ -129,9 +134,15 @@ def migrated(postgres):
 
 
 def state(owner, extraction=IDS["extraction"]):
-    """Everything the run left that anyone reads, with each call's clock and the final record's run clock removed."""
-    def clockless(output):
-        return {**output, "calls": [{k: v for k, v in call.items() if k != "seconds"} for call in output.get("calls", [])]}
+    """Compare the stored results across independent runs, including diagnostics apart from the run clock."""
+    def comparable_snapshot(version, identity, values, coverage):
+        if "diagnostics" in coverage:
+            # The final identity and SQL digest both include the run clock.
+            coverage["diagnostics"] = {k: v for k, v in coverage["diagnostics"].items() if k not in ("seconds", "started")}
+            del coverage["publicationDigest"]
+            identity = None
+        return version, identity, values, coverage
+
     with psycopg.connect(owner, autocommit=True) as connection:
         plans = connection.execute('SELECT stage,digest FROM extraction_runtime.plan WHERE "extractionId"=%s ORDER BY stage',
                                    (extraction,)).fetchall()
@@ -144,12 +155,8 @@ def state(owner, extraction=IDS["extraction"]):
             WHERE "extractionId"=%s ORDER BY version''', (extraction,)).fetchall()
         head = connection.execute('SELECT acknowledgement,"snapshotVersion" FROM extraction_runtime.head WHERE id=%s',
                                   (extraction,)).fetchone()
-    return {"plans": plans, "head": head,
-            "captures": [(*row[:8], row[8], clockless(row[9]) if row[9] else None) for row in captures],
-            "snapshots": [(version, None if "diagnostics" in coverage else identity, values,
-                           {k: v for k, v in coverage.items()  # the final record's digest covers its run clock
-                            if "diagnostics" not in coverage or k not in ("diagnostics", "publicationDigest")})
-                          for version, identity, values, coverage in snapshots]}
+    return {"plans": plans, "head": head, "captures": captures,
+            "snapshots": [comparable_snapshot(*row) for row in snapshots]}
 
 
 def records(owner, extraction=IDS["extraction"]):
@@ -174,7 +181,6 @@ def drive(monkeypatch, worker_url, url, runs, *, reuse, expire=None):
     the earliest started answered first through the real begin_call/commit_output."""
     from kei_exp.kie.extract.models import DEFAULTS, EXTRACT_MODELS
     from kei_exp.workflows import config, durable_extract as worker
-    from dataclasses import replace
     from kei_exp import runs as run_store
     key = next(key for key, model in EXTRACT_MODELS.items() if model.adapter == "instruct")
     monkeypatch.setitem(EXTRACT_MODELS, key, replace(EXTRACT_MODELS[key], url=url))
@@ -216,6 +222,79 @@ def drive(monkeypatch, worker_url, url, runs, *, reuse, expire=None):
         tokens.forget(f"{extraction}/{attempt}")
 
 
+def publication_stats(owner, extraction=IDS["extraction"]):
+    with psycopg.connect(owner, row_factory=dict_row) as connection:
+        return connection.execute('''
+            SELECT h."snapshotVersion" AS head, count(s.id) AS snapshots,
+                coalesce(array_agg(s.version ORDER BY s.version)
+                    FILTER (WHERE s.coverage ? 'finalizedAttempt'), '{}') AS finalized,
+                coalesce(array_agg(s.version ORDER BY s.version)
+                    FILTER (WHERE s.coverage->'finalizedAttempt'->'complete' = 'true'::jsonb), '{}') AS completed,
+                count(*) FILTER (WHERE s.coverage ? 'diagnostics') AS diagnostics, count(j."snapshotId") AS jobs,
+                sum(pg_column_size(s.values) + pg_column_size(s.coverage)) AS total_bytes,
+                sum(pg_column_size(s.values) + pg_column_size(s.coverage))
+                    FILTER (WHERE NOT s.coverage ?| array['diagnostics', 'finalizedAttempt']) AS live_bytes
+            FROM extraction_runtime.head h
+            LEFT JOIN extraction_runtime.snapshot s ON s."extractionId" = h.id
+            LEFT JOIN extraction_runtime."reviewJob" j ON j."snapshotId" = s.id
+            WHERE h.id = %s GROUP BY h.id
+        ''', (extraction,)).fetchone()
+
+
+def test_scripted_catalog_final_storage(postgres, tmp_path, monkeypatch):
+    pages = texts(4, 6)
+    runs = tmp_path / "runs"
+    source = write_source(runs, "catalog-24", pages)
+    with migrated(postgres) as (owner, worker_url), stub(source) as (url, _):
+        seed(owner, "catalog-24")
+        drive(monkeypatch, worker_url, url, runs, reuse=True)
+        stats = publication_stats(owner)
+        print("24-entry worker:", stats)
+        assert stats["snapshots"] == 26  # one per live entry, one live document field, one final
+        assert stats["finalized"] == stats["completed"] == [stats["head"]]
+        assert stats["diagnostics"] == stats["jobs"] == 1
+        expected = []
+        for n in range(1, 25):
+            fields = {"label": str(n), "site": f"Site{n}", "material": f"m{n}",
+                      "finds": [{"name": f"f{n}", "count": n % 9 + 1}]}
+            expected.extend((n - 1, field, json.dumps(value, sort_keys=True)) for field, value in fields.items())
+        assert records(owner) == sorted(expected)
+
+
+def test_catalog_publisher_final_storage_and_replay(postgres):
+    # Match the U5 publisher workload, including the weakly compressible model output and run diagnostics.
+    schema = {"recordDescription": "One catalogue entry.", "schemaNodes": [{"id": "name-node", "name": "name",
+                                                                          "type": "string"}]}
+    random = Random(428)
+
+    def text(length):
+        return base64.b64encode(random.randbytes(length)).decode().rstrip("=")
+
+    entries = [{"name": text(580)} for _ in range(128)]
+    evidence = [{"path": ["records", i, "name"], "segment": f"p{i + 1}_s1"} for i in range(128)]
+    proposed = [{"path": ["records", i, "name"], "value": text(95), "segment": f"p{i + 1}_s{j + 2}"}
+                for i in range(128) for j in range(5)]
+    result = {"strategy": "catalog", "records": entries, "evidence": evidence, "proposed": proposed,
+              "issues": [], "calls": [], "completeness": {"processing": True}, "started": "synthetic-start", "seconds": 2.5}
+    with migrated(postgres) as (owner, worker_url), closing(CoordinationPool(worker_url)) as pool:
+        ids = seed(owner, "publisher-128", schema=schema)
+        with Lease(pool, ids["extraction"], ids["attempt"]) as lease:
+            scopes = {str(i): f"p{i + 1}" for i in range(128)}
+            lease.state["recordScopes"] = scopes
+            for i, entry in enumerate(entries):
+                publish_values(lease, entry, scopes[str(i)], record=i, links=evidence)
+            publish_final(lease, result)
+            stats = publication_stats(owner)
+            print("128-record publisher:", stats)
+            assert stats["snapshots"] == 129
+            assert stats["finalized"] == stats["completed"] == [stats["head"]]
+            assert stats["diagnostics"] == stats["jobs"] == 1
+            assert stats["total_bytes"] < 10 * 1024 * 1024
+            assert records(owner) == [(i, "name", json.dumps(entry["name"])) for i, entry in enumerate(entries)]
+            publish_final(lease, result)
+            assert publication_stats(owner) == stats
+
+
 def expired(owner):
     def expire():
         with psycopg.connect(owner, autocommit=True) as connection:
@@ -229,6 +308,14 @@ def test_reuse_leaves_the_coordination_database_as_it_was(postgres, tmp_path, mo
     """With `epochs` the lease expires before every round. A finished capture then keeps the reservation epoch of its
     last lookup, the round before it was reused, not the latest; only an unfinished capture's call (finalize, begin,
     commit, fail) checks it, so that column is the one permitted difference."""
+    # Discovery hashes the model's elapsed milliseconds. Give the two independent scripted runs identical timings.
+    from kei_exp.workflows.durable_extract import CapturedChat
+    complete = CapturedChat.complete
+
+    def scripted_reply(chat, **kwargs):
+        return replace(complete(chat, **kwargs), seconds=0.125)
+
+    monkeypatch.setattr(CapturedChat, "complete", scripted_reply)
     pages = texts(3, 3)
     evidence = write_source(tmp_path / "runs", "run-reuse", pages)
     ends, counts = {}, {}
@@ -279,7 +366,7 @@ EXTRACT_MODELS[key]=replace(EXTRACT_MODELS[key],url=os.environ['MODEL_URL'])
 DEFAULTS.update(fields=key,reasoning=key)
 config.CATALOG_CHUNKS=2
 url,fault=os.environ['WORKER_URL'],os.environ.get('FAULT','')
-seen={'entries':0,'reused':False}
+seen={'entries':0,'final_records':0,'reused':False}
 if hasattr(tokens,'compiled'):  # the unmodified worker has no reuse to observe
     compiled=tokens.compiled
     def observed(*args):
@@ -291,11 +378,16 @@ def die():
     Path(os.environ['CRASHED']).write_text(fault);os.kill(os.getpid(),signal.SIGKILL)
 original=CoordinationPool.call
 def faulted(pool,routine,*args):
-    entry=routine=='publish_snapshot' and isinstance(args[-1].get('primaryScope'),list)
+    coverage=args[-1] if routine=='publish_snapshot' else {}
+    entry=isinstance(coverage.get('primaryScope'),list)
     if entry:seen['entries']+=1
     if fault=='before_entry_publication' and entry and seen['entries']==2:die()
     result=original(pool,routine,*args)
     if fault in('after_entry_publication','baseline_then_candidate') and entry and seen['entries']==2:die()
+    if fault=='after_final_publication' and 'finalizedAttempt' in coverage:die()
+    if fault=='baseline_mid_final' and entry and 'diagnostics' in coverage and 'finalizedAttempt' not in coverage:
+        seen['final_records']+=1
+        if seen['final_records']==2:die()
     if fault=='after_reused_lookup' and routine=='capture_unit' and seen['reused']:die()
     return result
 CoordinationPool.call=faulted
@@ -317,7 +409,7 @@ def until(predicate, timeout=90):
     raise AssertionError("condition timed out")
 
 
-CASES = ["", "after_entry_publication", "before_entry_publication", "after_reused_lookup"]
+CASES = ["", "after_entry_publication", "before_entry_publication", "after_reused_lookup", "after_final_publication"]
 
 
 def recover_workers(postgres, tmp_path, cases):
@@ -354,7 +446,7 @@ def recover_workers(postgres, tmp_path, cases):
                 ids = seed(owner, "run-crash", case=f"{index + 1:02d}")
                 (tmp_path / "crashed").unlink(missing_ok=True)
                 made = len(requests)
-                first = start(fault, BASELINE_SRC if fault == "baseline_then_candidate" else SRC)
+                first = start(fault, BASELINE_SRC if fault.startswith("baseline_") else SRC)
                 if client is None:
                     client = DBOSClient(system_database_url=worker_url, dbos_system_schema="kei_dbos",
                                         application_name="kei")
@@ -370,6 +462,15 @@ def recover_workers(postgres, tmp_path, cases):
                 if fault:
                     until(lambda: first.poll() is not None or (ended() and pytest.fail(f"{fault}: ended before its fault")))
                     assert first.returncode == -signal.SIGKILL and (tmp_path / "crashed").read_text() == fault
+                    at_crash = publication_stats(owner, ids["extraction"])
+                    checkpointed = [s["function_name"] for s in client.list_workflow_steps(workflow, load_output=False)]
+                    assert "publishExtractionResultV1" not in checkpointed, fault
+                    if fault == "after_final_publication":
+                        assert at_crash["finalized"] == at_crash["completed"] == [at_crash["head"]]
+                        assert at_crash["jobs"] == at_crash["diagnostics"] == 1
+                    elif fault == "baseline_mid_final":
+                        assert at_crash["finalized"] == [] and at_crash["jobs"] == 0
+                        assert at_crash["diagnostics"] >= 2  # the old worker also finalizes document fields
                     with psycopg.connect(owner, autocommit=True) as connection:  # the dead owner's lease, expired
                         connection.execute('''UPDATE extraction_runtime.head SET "leaseUntil"=clock_timestamp()-interval '1 second'
                                               WHERE id=%s''', (ids["extraction"],))
@@ -378,6 +479,8 @@ def recover_workers(postgres, tmp_path, cases):
                     second = first
                 status = until(ended)
                 assert status.status == "SUCCESS", status.error
+                checkpointed = [s["function_name"] for s in client.list_workflow_steps(workflow, load_output=False)]
+                assert checkpointed[-2:] == ["publishExtractionResultV1", "acknowledgeExtractionV1"]
                 stop(second)
                 end = state(owner, ids["extraction"])
                 captures = [row for row in end["captures"]]
@@ -388,7 +491,18 @@ def recover_workers(postgres, tmp_path, cases):
                 if reference is None:
                     reference = saved
                 assert saved == reference, fault
-                print(f"recovery case passed: {fault or 'uninterrupted'}", flush=True)
+                published = publication_stats(owner, ids["extraction"])
+                assert published["finalized"] == published["completed"] == [published["head"]], fault
+                assert published["jobs"] == 1, fault
+                if fault == "baseline_mid_final":
+                    # The old worker's diagnostic rows remain readable. Recovery appends just the new final cut.
+                    assert published["snapshots"] == at_crash["snapshots"] + 1
+                    assert published["diagnostics"] == at_crash["diagnostics"] + 1
+                else:
+                    assert published["diagnostics"] == 1, fault
+                if fault == "after_final_publication":
+                    assert published == at_crash
+                print(f"recovery case passed: {fault or 'uninterrupted'} {published}", flush=True)
         finally:
             for process in workers:
                 if process.poll() is None:
@@ -415,4 +529,4 @@ def test_a_killed_worker_is_recovered_by_a_fresh_process_to_the_uninterrupted_re
 def test_baseline_then_candidate_recovery(postgres, tmp_path):
     """Cross-version recovery is a separately reported check, never silently omitted from the crash matrix."""
     assert (Path(BASELINE_SRC) / "kei_exp/workflows/durable_extract.py").is_file(), "invalid BASELINE_SRC"
-    recover_workers(postgres, tmp_path, ["", "baseline_then_candidate"])
+    recover_workers(postgres, tmp_path, ["", "baseline_then_candidate", "baseline_mid_final"])

@@ -13,8 +13,7 @@ from kei_exp.kie.extract.retained import publish_final
 
 
 class RecordingLease:
-    """The lease `publish_final` writes through, recording publications instead of calling the database. A fresh
-    extraction has no history; values are upserted by ID, as the SQL publication does."""
+    """Record the final values from a fresh, offline extraction."""
     attempt = "benchmark-attempt"
 
     def __init__(self, schema: dict, generation: str, scopes: dict):
@@ -22,16 +21,16 @@ class RecordingLease:
                       "selection": {"id": "benchmark-selection", "schemaRevisionId": "benchmark-schema",
                                     "schemaTree": schema},
                       "recordScopes": scopes}
-        self.values, self.coverages = {}, []
+        self.values = []
 
     def call(self, name, *args):
         if name == "historical_coverage":
             return {}
+        if name == "stage_review_tokens":
+            return  # The offline population uses the published values. Tracer reads scores from captured replies.
         if name != "publish_snapshot":
             raise ValueError(f"publish_final made an unexpected call: {name}")
-        identity, _, values, coverage = args
-        self.values.update({value["id"]: value for value in values})
-        self.coverages.append(coverage)
+        identity, _, self.values, _ = args
         return {"snapshotId": identity}
 
 
@@ -51,7 +50,7 @@ def snapshot(cell: Path) -> list[dict]:
     started, artifact = read(cell / "started.json"), read(cell / "artifact.json")
     lease = RecordingLease(started["request"]["schema"], started["generation"], record_scopes(artifact))
     publish_final(lease, artifact)
-    return [lease.values[key] for key in sorted(lease.values)]
+    return sorted(lease.values, key=lambda value: value["id"])
 
 
 def scalars(values: list[dict]) -> list[dict]:

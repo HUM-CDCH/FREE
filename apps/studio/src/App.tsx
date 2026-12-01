@@ -35,7 +35,7 @@ import { savedMethodFor, useSavedMethod } from './savedMethod'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
 import { SegmentedControl, Spinner, Toast } from './ui'
 import { PageNavigation } from './PageNavigation'
-import { ThumbnailsGlyph } from './ui/icons'
+import { FitWidthGlyph, ThumbnailsGlyph } from './ui/icons'
 import { createThumbnailRenderer } from './PageThumbnails'
 import PagePager from './PagePager'
 import { AnnotationEditorType, AnnotationMode } from 'pdfjs-dist'
@@ -307,7 +307,7 @@ export function DocumentWorkspace({
   const [controlling, setControlling] = useState(false)
   // The page the viewer shows (pdf.js `pagechanging`).
   const [currentPage, setCurrentPage] = useState(1)
-  const [pagesOpen, setPagesOpen] = useState(true)
+  const [pagesOpen, setPagesOpen] = useState(false)
   const pageNavigationId = useId()
   const pagesToggleRef = useRef<HTMLButtonElement>(null)
   // Article or Catalog is the schema's own saved record scope (the Current Schema Revision's, or the choice its next
@@ -315,7 +315,7 @@ export function DocumentWorkspace({
   const nextExtractionStrategy: ExtractionStrategy | null =
     schemaSnap.recordScope === null ? null : strategyOf(schemaSnap.recordScope)
   const [railOpen, setRailOpen] = useState(true)
-  const [railWidth, setRailWidth] = useState(344)
+  const [railWidth, setRailWidth] = useState<number | null>(null)
   const railElement = useRef<HTMLElement>(null)
   const [railView, setRailView] = useState<RailView>(() => routedValue ? 'results' : 'chat')
   // The History tab follows one value when set, until "Whole document"; it belongs to the document it was opened on.
@@ -477,16 +477,17 @@ export function DocumentWorkspace({
         // setDocument initializes page views asynchronously. Setting a scale
         // before the first page exists makes pdf.js try (and fail) to scroll
         // to page 1 while updating the scale.
-        await pdfViewer.firstPagePromise
+        const firstPage = await pdfViewer.firstPagePromise
         if (abortController.signal.aborted) {
           return
         }
 
-        // The base scale stays unset until something calls setScale; pin it to
-        // the current (100%) value so updateScale() has a valid baseline.
-        if (!pdfViewer.currentScaleValue) {
-          pdfViewer.currentScaleValue = String(pdfViewer.currentScale)
-        }
+        // Open at a readable paper width. PDF.js scales the canvas and the evidence layers together.
+        const availableWidth = containerRef.current?.clientWidth ?? 0
+        const naturalWidth = firstPage?.getViewport({ scale: 96 / 72 }).width
+        pdfViewer.currentScaleValue = naturalWidth && availableWidth > 32
+          ? String(Math.min(1, Math.min(724, availableWidth - 32) / naturalWidth))
+          : String(pdfViewer.currentScale)
         setZoomPercent(Math.round(pdfViewer.currentScale * 100))
         setLoadState({ status: 'ready', pageCount: pdf.numPages })
       } catch (error) {
@@ -635,7 +636,7 @@ export function DocumentWorkspace({
     const controller = new AbortController()
     resizeControllerRef.current = controller
     const startX = event.clientX
-    const startWidth = railWidth
+    const startWidth = railElement.current?.getBoundingClientRect().width ?? RAIL_MIN
     let width = startWidth
     const onMove = (moveEvent: MouseEvent) => {
       const dx = moveEvent.clientX - startX
@@ -664,7 +665,8 @@ export function DocumentWorkspace({
   const railOnResultsRef = useRef(false)
   // The document pane shows the PDF or the parsed Markdown.
   const [documentView, setDocumentView] = useState<'pdf' | 'markdown'>('pdf')
-  const effectiveRailWidth = effectiveRailOpen ? railWidth : COLLAPSED_WIDTH
+  const openRailWidth = railWidth === null ? 'clamp(344px, 25.55vw, 520px)' : `${railWidth}px`
+  const effectiveRailWidth = effectiveRailOpen ? openRailWidth : `${COLLAPSED_WIDTH}px`
 
   // The account's saved method: a run re-reads it at the click and submits that, and admission refuses it if an Apply
   // changed it since.
@@ -1048,8 +1050,8 @@ export function DocumentWorkspace({
     {/* max-[860px] is `width < 860px`, AppFrame's narrowViewport: the rail overlays exactly while the nav does. */}
     <aside
       ref={railElement}
-      style={{ width: 'var(--rail-width)', '--rail-width': `${effectiveRailWidth}px` } as React.CSSProperties}
-      className={`flex min-h-0 shrink-0 flex-col border-l border-line bg-surface max-[860px]:absolute max-[860px]:inset-y-0 max-[860px]:right-0 max-[860px]:z-30 ${
+      style={{ width: 'var(--rail-width)', '--rail-width': effectiveRailWidth } as React.CSSProperties}
+      className={`flex min-h-0 shrink-0 flex-col border-l border-line/60 bg-chat max-[860px]:absolute max-[860px]:inset-y-0 max-[860px]:right-0 max-[860px]:z-30 ${
         // No `100%`: portaled into AppFrame's chat column, whose width is 0 while the rail overlays, it made the rail 0 wide.
         effectiveRailOpen
           ? 'max-[860px]:!w-[min(90vw,32rem)] max-[860px]:shadow-xl'
@@ -1144,8 +1146,6 @@ export function DocumentWorkspace({
       onPaste={handleClipboard}
       onKeyDown={handleKeyDown}
     >
-      {/* Portalled into DocumentTabBar's (AppFrame.tsx) own tab-strip row, so the open Source Document's run action costs
-          no extra vertical space. */}
       {/* The open document's tab carries the review's progress as a ring, and says it. */}
       {approvingSchema && project?.summary.currentSchemaRevisionId && (
         <ApproveSchemaDialog
@@ -1183,19 +1183,18 @@ export function DocumentWorkspace({
       <div className="min-h-0 flex-1 overflow-hidden">
         <div className="relative flex h-full min-h-0 overflow-hidden">
           {/* Reserve COLLAPSED_WIDTH for the schema rail when it becomes an overlay. */}
-          <section className="relative flex min-h-0 min-w-0 flex-1 flex-col max-[860px]:mr-[46px]" aria-label="PDF document">
-            <div className="flex h-[34px] shrink-0 items-center gap-2 border-b border-line bg-surface px-2">
+          <section className="document-pane relative flex min-h-0 min-w-0 flex-1 flex-col max-[860px]:mr-[46px]" aria-label="PDF document">
+            <div className="document-toolbar flex shrink-0 flex-wrap items-center gap-2 rounded-card border border-line bg-surface shadow-lift">
               {/* Above the thumbnail rail it opens; held down while the rail is shown. */}
               <button ref={pagesToggleRef} type="button" aria-label="Page thumbnails" aria-expanded={pagesOpen} aria-controls={pageNavigationId}
                 title={pagesOpen ? 'Hide page thumbnails' : 'Show page thumbnails'}
                 disabled={loadState.status !== 'ready'} onClick={() => setPagesOpen((open) => !open)}
-                className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-[3px] text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-default disabled:opacity-40 aria-expanded:bg-surface-muted aria-expanded:text-ink">
+                className="grid h-8 w-9 shrink-0 cursor-pointer place-items-center rounded-control border border-line-strong bg-surface shadow-control text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-default disabled:opacity-40 aria-expanded:bg-surface-muted aria-expanded:text-ink">
                 <ThumbnailsGlyph />
               </button>
               {loadState.status === 'ready' ? (
                 <PagePager page={currentPage} pageCount={loadState.pageCount}
                   onNavigate={(page) => {
-                    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state.
                     if (pdfViewer) pdfViewer.currentPageNumber = page
                   }} />
               ) : (
@@ -1206,14 +1205,14 @@ export function DocumentWorkspace({
                 </p>
               )}
               {loadState.status === 'ready' && (
-                <div className="flex shrink-0 items-center rounded-full border border-line bg-surface-muted p-0.5" role="group" aria-label="PDF zoom">
+                <div className="flex shrink-0 items-center rounded-control bg-surface-muted p-0.5" role="group" aria-label="PDF zoom">
                   <button
                     type="button"
                     aria-label="Zoom out"
                     title="Zoom out (Ctrl + -)"
                     disabled={zoomPercent <= 10}
                     onClick={() => pdfViewer?.decreaseScale()}
-                    className="flex size-6.5 items-center justify-center rounded-full text-[15px] leading-none text-ink-muted outline-none transition-colors hover:bg-surface hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted"
+                    className="flex size-7 items-center justify-center rounded-full text-[15px] leading-none text-ink-muted outline-none transition-colors hover:bg-surface hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted"
                   >
                     −
                   </button>
@@ -1222,28 +1221,44 @@ export function DocumentWorkspace({
                     aria-label="Reset zoom to 100%"
                     title="Reset zoom to 100%"
                     onClick={() => {
-                      // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state.
                       if (pdfViewer) pdfViewer.currentScale = 1
                     }}
-                    className="min-w-11 rounded-full px-1.5 text-center text-compact font-medium text-ink-muted outline-none transition-colors hover:bg-surface hover:text-ink"
+                    className="min-w-12 rounded-control px-1.5 text-center text-secondary font-medium text-ink-muted outline-none transition-colors hover:bg-surface hover:text-ink"
                   >
                     {zoomPercent}%
                   </button>
+                  <label className="relative grid h-7 w-6 shrink-0 place-items-center rounded-control hover:bg-surface has-focus-visible:outline-2 has-focus-visible:outline-accent">
+                    <span aria-hidden="true">⌄</span>
+                    <select aria-label="Zoom presets" title="Zoom presets" value="" className="absolute inset-0 w-full cursor-pointer opacity-0"
+                      onChange={(event) => {
+                        if (pdfViewer) pdfViewer.currentScale = Number(event.target.value) / 100
+                      }}>
+                      <option value="" disabled>Zoom level</option>
+                      {[50, 75, 100, 125, 150, 200].map(percent => <option key={percent} value={percent}>{percent}%</option>)}
+                    </select>
+                  </label>
                   <button
                     type="button"
                     aria-label="Zoom in"
                     title="Zoom in (Ctrl + +)"
                     disabled={zoomPercent >= 2500}
                     onClick={() => pdfViewer?.increaseScale()}
-                    className="flex size-6.5 items-center justify-center rounded-full text-[15px] leading-none text-ink-muted outline-none transition-colors hover:bg-surface hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted"
+                    className="flex size-7 items-center justify-center rounded-full text-[15px] leading-none text-ink-muted outline-none transition-colors hover:bg-surface hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted"
                   >
                     +
                   </button>
                 </div>
               )}
-              <button type="button" aria-pressed={marksShown} onClick={() => setMarksShown((shown) => !shown)}
-                className="ml-auto inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent aria-pressed:text-ink">
-                <span aria-hidden="true" className={`h-2.5 w-4.5 rounded-full border border-ev ${marksShown ? 'bg-ev' : 'bg-surface'}`} />Evidence marks
+              {loadState.status === 'ready' && documentView === 'pdf' && (
+                <button type="button" aria-label="Fit page width" title="Fit page width"
+                  className="grid h-8 w-9 place-items-center rounded-control border border-line-strong bg-surface text-ink shadow-control hover:bg-surface-muted"
+                  onClick={() => {
+                    if (pdfViewer) pdfViewer.currentScaleValue = 'page-width'
+                  }}><FitWidthGlyph /></button>
+              )}
+              <button type="button" aria-label="Evidence marks" aria-pressed={marksShown} onClick={() => setMarksShown((shown) => !shown)}
+                className="ml-auto inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent aria-pressed:text-ink">
+                <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Evidence marks</span>
               </button>
               <SegmentedControl aria-label="Document view" value={documentView} onChange={setDocumentView}
                 options={[{ value: 'pdf', label: 'PDF' }, { value: 'markdown', label: 'Markdown' }]} />
@@ -1252,13 +1267,12 @@ export function DocumentWorkspace({
               {loadState.status === 'ready' && pagesOpen && <PageNavigation
                 id={pageNavigationId} pageCount={loadState.pageCount} currentPage={currentPage}
                 onNavigate={(page) => {
-                    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state.
                     if (pdfViewer) pdfViewer.currentPageNumber = page
                   }}
                 onClose={() => { setPagesOpen(false); pagesToggleRef.current?.focus() }}
                 thumbnails={thumbnails} />}
-              <div className="relative min-w-0 flex-1">
-                <div className={`pdf-viewer scrollbar-subtle absolute inset-0 overflow-auto py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`} ref={setContainerNode}>
+              <div className="relative min-w-0 flex-1 sm:mb-5">
+                <div className={`pdf-viewer scrollbar-subtle absolute inset-0 overflow-auto py-4 sm:py-6.5 ${marksShown ? '' : 'evidence-marks-off'}`} ref={setContainerNode}>
                   <div className="pdfViewer" ref={setViewerNode} />
                 </div>
                 {/* Where the Evidence sits in the whole document: ticks over the PDF's scrollbar (pdf-viewer.css). */}
@@ -1271,7 +1285,7 @@ export function DocumentWorkspace({
                   </div>
                 )}
               </div>
-              {/* Under the 34px toolbar, over the page: the toast never covers the toolbar's controls. Above the loading
+              {/* Under the document toolbar, over the page: the toast never covers the toolbar's controls. Above the loading
                   cover (z-20), which a notice outliving a switch of Source Representation shows under, and above the
                   rail (z-30), which under 860px overlays the page's right side when open: the toast and its action
                   stay visible and take the pointer there. No ancestor up to the workspace sets a stacking context, so

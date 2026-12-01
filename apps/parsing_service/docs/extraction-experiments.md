@@ -49,7 +49,7 @@ flowchart LR
 | `discovery.py` | The unified Catalog's source units, counted windows and record discovery with its source ledger. |
 | `durable.py` | Plan and capture calls for every method: planning runs the algorithms against committed call outputs, and an unexecuted request yields to the durable workflow instead of reaching a provider. |
 | `captured_provider.py` | Send a captured request's saved HTTP body without recomposition. |
-| `retained.py` | Validate typed values, bind stable record and field identities and publish retained snapshots, always from validated stage objects, never debug files. |
+| `retained.py` | Bind validated stage values to stable record and field identities and publish retained snapshots. |
 | `experiments/extraction/` | Register inputs/comparisons, capture and resume calls, and analyze completed cells. |
 
 These are ordinary Python functions. There is no plugin graph or separate
@@ -83,7 +83,7 @@ method; later calls never substitute a newer revision for those producing inputs
 | Canonical input | `plan_next` loads verified canonical `Evidence`/`Passage`s with [`passages.load`](../src/kei_exp/kie/passages.py) and refuses a generation different from the source pin. [`run.dispatch`](../src/kei_exp/kie/extract/run.py) chooses Article or unified Catalog from the pinned strategy. |
 | Captured calls | [`CapturePlanner`](../src/kei_exp/kie/extract/durable.py) reserves exact model requests and correction context before execution. [`extractionCallV1` / `invoke_capture`](../src/kei_exp/workflows/durable_extract.py) durably saves each response before acknowledgement. Recovery and unchanged-input Retry reuse committed successful outputs; failed responses remain attempt-specific history. |
 | Result assembly | [`assembly.artifact`](../src/kei_exp/kie/extract/assembly.py) and [`unified.extract`](../src/kei_exp/kie/extract/unified.py) assemble the Article version-1 and Catalog version-3 internal results, including values, Evidence and diagnostics. Unified execution/discovery records and entry work are assembled in memory; deleted stage files are not checkpoints. |
-| Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) validate typed values, bind stable record/field identities, retain producing selections and producer Evidence, and call `publish_snapshot`. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
+| Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) bind stage values to stable record and field identities and retain producing selections and producer Evidence. PostgreSQL's `publish_snapshot` checks the values against the producing schema. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
 | Studio read and review | The [`durable repository`](../../../packages/extraction/src/durable-repository.ts) reads fixed snapshots and numbered correction versions. [`kei-evidence`](../../../packages/extraction/src/kei-evidence.ts) projects producer Evidence against the pinned Source Representation; corrections and finalization use the durable routes. No legacy workflow or HTTP artifact reader participates. |
 
 ### Model calls
@@ -94,8 +94,8 @@ the source and builds the prompt and reply schema, and who interprets the answer
 
 | Strategy | Stage → role | Initiated by | Source, prompt and reply schema | Interpretation |
 | --- | --- | --- | --- | --- |
-| Article | `document` → fields | [`assembly.document_values`](../src/kei_exp/kie/extract/assembly.py), per source context | [`stages.extract_document`](../src/kei_exp/kie/extract/stages.py): `_instruction` over the document fields, the context's complete text as `text_of` or `rendering.structured_source`, [`schema.json_schema`](../src/kei_exp/kie/extract/schema.py); counted, 2,048 output tokens | `schema.conform`; contexts assembled by `contexts.assemble_document`; listed as `unverified` |
-| Article | `record` → fields | [`article.document_root`](../src/kei_exp/kie/extract/article.py), per value context | [`stages.record_request`](../src/kei_exp/kie/extract/stages.py) under `stages.DOCUMENT`, no identity, over each value context (by default the complete source); counted; the reply may use the served context the input leaves, at least 4,096 tokens | `schema.conform`; contexts assembled by `contexts.assemble_document` |
+| Article | `document` → fields | [`assembly.document_values`](../src/kei_exp/kie/extract/assembly.py), per source context | [`stages.extract_document`](../src/kei_exp/kie/extract/stages.py): `_instruction` over the document fields, the context's complete text as `text_of` or `rendering.structured_source`, [`schema.json_schema`](../src/kei_exp/kie/extract/schema.py); counted, 2,048 output tokens | `schema.typed_reading` validates scalars, drops invalid array members and reports `invalid_value` via `stages.validated_reading`; contexts assembled by `contexts.assemble_document`; listed as `unverified` |
+| Article | `record` → fields | [`article.document_root`](../src/kei_exp/kie/extract/article.py), per value context | [`stages.record_request`](../src/kei_exp/kie/extract/stages.py) under `stages.DOCUMENT`, no identity, over each value context (by default the complete source); counted; the reply may use the served context the input leaves, at least 4,096 tokens | `schema.typed_reading` validates scalars, drops invalid array members and reports `invalid_value` via `article._typed_reading` and `stages.validated_reading`; contexts assembled by `contexts.assemble_document` |
 | Article | `arbitration` → reasoning | [`resolution.resolve`](../src/kei_exp/kie/extract/resolution.py), when the source is split and at least one part answered | `RESOLUTION` over the document opening, scalar readings and assembled list items with source snippets; labelled choices, packed into counted batches | A chosen scalar or NONE replaces its conflict; lists keep selected occurrences with their original origins. UNSURE, a null list, invalid labels or a failed or raising resolution preserve assembly; failures remain recoverable attempt-local history |
 | Article | `grounding` → reasoning | [`assembly.ground_records`](../src/kei_exp/kie/extract/assembly.py) → `grounding.technique` (default `semantic`), each claim first in the context its value was read from (`routing.verify_routed`) | [`grounding.verify`](../src/kei_exp/kie/extract/grounding.py): `RECORD_GROUNDING` (`semantic`, which also asks once per list item for the evidence attributing its claims), `QUOTED_GROUNDING` or `SPAN_GROUNDING`, the record's scalar fields, each claim beside the scalar fields of the list items enclosing it, and complete evidence; per-batch reply schema enumerating eligible labels; counted, 2,048 output tokens (`semantic`: more when its longest possible reply needs them), batches split to fit | `grounding.verify` accepts only offered labels (and, when quoted, exact substrings with attribution) as `Link`s; every claim is verified by the model, with exhaustive fallback stopping at support |
 | Unified Catalog | `discovery` → reasoning | `discovery.discover`, per counted source window, with bounded splitting on failed replies | `discovery.DISCOVERY`, also identifying shared table qualifications | Locate copied starts in source; unique neighbouring-line starts can be relocated; unresolved ranges remain explicit |
@@ -130,15 +130,20 @@ Every row above sends its request through the same execution seam,
    as its template (`nuextract_template`) and the instructions in
    `chat_template_kwargs`, with the source as the only user message; a schema it
    cannot express raises `TemplateError`, with no fallback to another model.
-4. A `finish_reason` of `length` or text `llm.parse_json` cannot read is a failed
-   call with a null answer; nothing is repaired. A counted request whose served
-   prompt count differs is failed too.
+4. Truncation (`finish_reason: length`) and unreadable JSON produce a failed call with a null answer.
+   Article value stages (`document` and `record`) set `require_object=True`, so a non-object
+   reply to their object schema also fails (`ok=False`). Catalog discovery and entry receive
+   parsed non-object replies and use their `reply_malformed` window-split recovery.
+   Reported input usage must match an exact count. For an upper-bound counter,
+   the reported count must be positive and within the reserved bound.
 5. Every attempt becomes a `Call`, the refused one included, in order.
 
-`llm.parse_json` accepts literal control characters inside strings and keeps
-their exact value, like their escaped spellings; it removes only a leading
-thinking envelope and a code fence. Malformed structure, missing delimiters,
-trailing objects and truncated replies still fail.
+`llm.parse_json` removes a leading thinking envelope and a code fence before
+decoding. Its only extension to RFC 8259 syntax is to accept literal control
+characters inside strings, preserving their exact value. It rejects NaN,
+Infinity, -Infinity, numbers that overflow to infinity, and unpaired UTF-16
+surrogates. Malformed structure, missing delimiters, trailing objects and
+truncated replies still fail.
 
 A provider exception (connection error, timeout, HTTP error) is not a `Call`:
 [`invoke_capture`](../src/kei_exp/workflows/durable_extract.py) marks that
@@ -237,8 +242,8 @@ source ends inside, with no unread text after it, ends `source_end` and does not
 make boundaries incomplete. Nonblank withheld text anywhere in the source,
 counted in `processing.source.unread`, makes processing incomplete, so a durable
 Extraction over it does not publish as complete. The internal result carries the execution record
-(pins and resolved budgets), the discovery record and each entry's work;
-retained snapshots keep the execution and discovery records as diagnostics.
+(pins and resolved budgets), the discovery record and each entry's work.
+The final snapshot keeps the execution and discovery records as diagnostics.
 
 ## Research boundary
 

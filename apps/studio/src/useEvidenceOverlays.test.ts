@@ -345,25 +345,43 @@ describe('dimming in one-by-one', () => {
     expect(container.querySelectorAll('.evidence-dim')).toHaveLength(0)
   })
 
-  it('leaves both places of a passage continued in the next column clear', async () => {
+  it.each(['one anchor', 'two anchors', 'two pages'] as const)('leaves both linked places clear with %s', async mode => {
     const fixture = decodeParsedDocument(parsedFixture)
     const [anchor, ...others] = fixture.evidence_index.anchors
+    if (anchor.kind !== 'text') throw new Error('test fixture requires text evidence')
     const first = anchor.producer_observations[0]
-    // The fixture's passage at the head of the left column, continued at the foot of the right one.
-    const continued = { ...first, occurrence_id: `${first.occurrence_id}_1`, bbox: { x0: 330, y0: 700, x1: 560, y1: 740 } }
-    const parsedDocument = decodeParsedDocument({ ...fixture, evidence_index: { anchors: [
-      { ...anchor, producer_observations: [first, continued] }, ...others,
-    ] } })
+    const sameAnchor = mode === 'one anchor'
+    const acrossPages = mode === 'two pages'
+    const primaryId = sameAnchor ? anchor.anchor_id : 'a_p1_s0'
+    const continuation = acrossPages ? 'p2_s0' : 'p1_s1'
+    const continued = { ...first, occurrence_id: `${first.occurrence_id}_1`,
+      page_number: acrossPages ? 2 : 1, bbox: { x0: 330, y0: 700, x1: 560, y1: 740 } }
+    const secondAnchor = { ...anchor, anchor_id: 'a_' + continuation, producer_observations: [continued] }
+    const pages = acrossPages ? [...fixture.pages, { ...fixture.pages[0]!, page_number: 2 }] : fixture.pages
+    const anchors = [
+      { ...anchor, anchor_id: primaryId, producer_observations: sameAnchor ? [first, continued] : [first] },
+      ...(sameAnchor ? [] : [secondAnchor]), ...others,
+    ]
+    const parsedDocument = { ...fixture, pages, evidence_index: { anchors } }
+    const location = sameAnchor ? undefined : { raw: 'title\ncontinued', textSpans: [
+      { segment: 'p1_s0', start: 0, end: 5 },
+      { segment: continuation, start: 0, end: 9 },
+    ] }
     const container = document.createElement('div')
     container.innerHTML = `<div class="page" data-page-number="${first.page_number}"></div>`
+    if (acrossPages) container.insertAdjacentHTML('beforeend', '<div class="page" data-page-number="2"></div>')
     document.body.append(container)
+    const dimLink: EvidenceLink = { resultPath: ['records', 0, 'title'], evidenceAnchorId: primaryId, precision: 'segment', location }
+    const key = 'title'
+    const savedLinks = sourceEvidenceLinks(dimLink, new Set(anchors.map(each => each.anchor_id))).map(link => ({ key, link }))
+    const describe = new Map([[key, { name: 'title', value: 'title continued', word: null, style: 'link' as const }]])
     renderHook(() => usePublishedEvidence({
       containerRef: { current: container }, viewer: { scrollPageIntoView: vi.fn() } as never,
       parsedDocument, attempt: null, active: true,
-      dimLink: { resultPath: ['records', 0, 'title'], evidenceAnchorId: anchor.anchor_id, precision: 'segment' },
+      dimLink, marks: { describe, selected: key, savedLinks, onSelect: ignoreSelection },
     }))
     // In percent of the 612 x 792 pt page: each place grown by 24pt.
-    const holes = [[12, 12, 124, 78], [306, 676, 584, 764]]
+    const holes = [[12, 12, 124, 78], ...(acrossPages ? [] : [[306, 676, 584, 764]])]
       .map(([x0, y0, x1, y1]) => [x0! / 6.12, y0! / 7.92, x1! / 6.12, y1! / 7.92])
     const shades = [...container.querySelectorAll<HTMLElement>('.evidence-dim')].map((shade) => {
       const [left, top, width, height] = [shade.style.left, shade.style.top, shade.style.width, shade.style.height].map(Number.parseFloat)
@@ -374,7 +392,11 @@ describe('dimming in one-by-one', () => {
       * Math.max(0, Math.min(a[3]!, b[3]!) - Math.max(a[1]!, b[1]!))
     for (const shade of shades) for (const hole of holes) expect(overlap(shade, hole)).toBeCloseTo(0)
     // Shaded: the whole page but the two places, nothing twice.
-    expect(shades.reduce((sum, shade) => sum + area(shade), 0)).toBeCloseTo(100 * 100 - area(holes[0]!) - area(holes[1]!))
+    expect(shades.reduce((sum, shade) => sum + area(shade), 0)).toBeCloseTo(100 * 100 - holes.reduce((sum, hole) => sum + area(hole), 0))
+    if (acrossPages) {
+      expect(container.querySelector('[data-page-number="2"] .evidence-dim')).toBeNull()
+      expect(container.querySelector('[data-page-number="2"] .parsed-evidence-highlight.selected')).not.toBeNull()
+    }
   })
 })
 

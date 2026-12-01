@@ -35,6 +35,29 @@ function TestMarkdown({ marks, channel, ...props }: Pick<ComponentProps<typeof D
 }
 
 describe('the Markdown view', () => {
+  it('marks exact Article ranges on both pages and leaves the interposed footer plain', () => {
+    const texts = ['Start. Café', 'Journal footer', 'résumé. End.']
+    const segments = ['p1_s2', 'p1_s3', 'p2_s0']
+    const markdown = texts.join('\n\n')
+    const content_stream = texts.map((text, index) => ({ kind: 'paragraph', block_id: 'b_' + segments[index], text }))
+    const anchors = content_stream.map(({ block_id, text }, index) => {
+      const start = bytes(markdown.slice(0, markdown.indexOf(text)))
+      return { kind: 'text', anchor_id: 'a_' + segments[index], block_id, markdown_span: { start, end: start + bytes(text) } }
+    })
+    const document = { content_stream, evidence_index: { anchors } } as unknown as ParsedDocument
+    const location = { raw: 'Café\nrésumé', textSpans: [
+      { segment: 'p1_s2', start: 7, end: 11 },
+      { segment: 'p2_s0', start: 0, end: 6 },
+    ] }
+    const link: EvidenceLink = { evidenceAnchorId: 'a_p1_s2', resultPath: ['section'], precision: 'segment', location }
+    const savedLinks = sourceEvidenceLinks(link, new Set(anchors.map(anchor => anchor.anchor_id))).map(link => ({ key, link }))
+    const describe = new Map([[key, { name: 'section', value: 'Café résumé', word: null, style: 'link' as const }]])
+    render(<TestMarkdown markdown={markdown} document={document} marks={{ describe, selected: key, savedLinks, onSelect: vi.fn() }} />)
+    const marks = screen.getAllByRole('button', { name: 'section: Café résumé' })
+    expect(marks.map(mark => mark.textContent)).toEqual(['Café', 'résumé'])
+    expect(screen.getByLabelText('Parsed Markdown').textContent).toBe(markdown)
+  })
+
   it.each([null, 'name'])('keeps attribution context out of a precise value click with %s selected', selected => {
     const markdown = 'Name: Book\n\nYear: 1901'
     const anchors = ['Name: Book', 'Year: 1901'].map((text, index) => ({

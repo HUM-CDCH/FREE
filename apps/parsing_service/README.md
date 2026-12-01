@@ -326,8 +326,12 @@ the support judgment is `unavailable` if there are Evidence links and
   primary evidence; the context attributing a list item or nested object is asked once for that item's claims and
   retained on each of them, and a claim of the record itself carries none. The model's evidence stays primary: a word
   a hyphen splits at a page or column end is cited with its other half as context, whichever half was chosen, and a
-  page end without a hyphen joins nothing. Complete structured replies are budgeted before admission; oversized
-  batches split without truncating source evidence. Unanswered claims and malformed context replies remain
+  page end without a hyphen adds no such context. A unique full text match through the primary passage can locate
+  a value across adjacent body blocks and across page breaks. The match skips parser-labelled page headers and
+  footers and stops at unread passages or tables. If there is no match, a second search can exclude a complete
+  copy of a neighbouring page's labelled footer with one placement in the same bottom margin. Structured replies are
+  budgeted before admission.
+  Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?}` runs the unified
@@ -337,7 +341,10 @@ the support judgment is `unavailable` if there are Evidence links and
   the schema, identifies shared table qualifications, and pipelines children discovery for settled records. A child
   owns its lines and reads its enclosing record's remaining text as context. Durable runs save entries once their
   ranges and context are settled, while discovery continues over later windows. Later discoveries cannot change
-  already captured calls. An entry's reply may use the served context its input leaves, with its reply reserve as
+  already captured calls. When a schema declares a `recordIdentity` field, discovery instead reconciles
+  non-adjacent repeated labels across the document (`unique_labels`), defers entry extraction until discovery
+  completes so final record ranges are settled before reading, and isolates non-contiguous fragments in entry
+  prompts (`[...]`), `BlockText` gaps, children carving, and earliest-fragment table-row grounding. An entry's reply may use the served context its input leaves, with its reply reserve as
   the floor. Field instructions preserve complete source expressions and identifying qualifications, without
   field-specific cleanup.
   Each value is read once, and a value located in its record's own text is linked by rule (`lexical`): locality uses
@@ -483,7 +490,8 @@ Linux aarch64 included, keep PyPI's wheels.
 | Command after `pnpm --filter parsing-service` | Requirements and effects |
 | --- | --- |
 | `test` | Unit/contract checks; no PostgreSQL, container or model loading |
-| `test:postgres` | Caller-provisioned disposable PostgreSQL; creates/drops guarded `free_test_parsing_*` databases |
+| `test:postgres` | Creates and drops guarded `free_test_parsing_*` databases on caller-provisioned PostgreSQL 17, including those for the durable replay mutation checks |
+| `test:durable-replay` | Replays six recorded extractions offline on disposable PostgreSQL 17 and compares SQL histories, snapshots and Studio exports byte for byte. Requires the locked Node workspace dependencies. |
 | `test:live-model` | Real Docling/layout conversions; model weights may download; no PostgreSQL |
 | `test:service` | A real native PDF through a `kei-worker` process and DBOS, read back over HTTP; PostgreSQL and Docling models |
 | `test:recovery` | Worker process recovery (kill and restart, SIGSTOP, publication crashes); PostgreSQL |
@@ -491,16 +499,18 @@ Linux aarch64 included, keep PyPI's wheels.
 Database tiers require `PARSING_TEST_DATABASE_URL` naming an existing disposable
 database: user `postgres`, loopback host, port 5432, database `free_test_*`.
 The account must be able to create databases. The guard runs before connecting;
-tests never fall back to a runtime database URL. Tests create fresh databases
-per case, launch a DBOS worker in the test process on each (the recovery and
-service tiers spawn `kei-worker` processes instead), and remove only those
-databases in cleanup.
+tests never fall back to a runtime database URL. Tests create and remove fresh
+databases per case. Recovery and service checks spawn `kei-worker` processes.
+Durable replay runs the worker’s extraction code against a migrated database
+as its restricted worker role.
 
-Most PDF inputs are generated within the test temporary directory. The golden
-and replay cases run over the committed synthetic eight-page A4 text PDF
-`tests/fixtures/synthetic-main.pdf`, whose sha256 the recorded run and the
-goldens pin; it cannot be regenerated byte for byte, so replacing it means
-updating those hashes. A few catalogue-layout cases need a scanned catalogue
+Most PDF inputs are generated within the test temporary directory. The goldens
+and the `native-report` durable replay case pin the SHA-256 of the committed
+eight-page A4 text PDF `tests/fixtures/synthetic-main.pdf`. Regenerating that
+PDF changes its bytes and requires updating its pins. The other five durable
+replay cases each use their own generated PDF and truth file. The
+[fixture guide](tests/fixtures/durable-replay/README.md) lists the cases and
+capture procedure. A few catalogue-layout cases need a scanned catalogue
 spread; they skip unless `PARSING_FIXTURE_DIR` supplies one as `scan.pdf`. The
 service smoke uses the generated eight-page native PDF by default, or
 `KEI_SMOKE_PDF` for a supplied native document.

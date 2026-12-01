@@ -2,6 +2,8 @@
 from types import SimpleNamespace
 import json
 
+import pytest
+
 from experiments.review_signals.lineage import json_spans, raw_path, token_doubt, token_max_doubt
 
 
@@ -42,6 +44,51 @@ def test_raw_paths_map_conformed_list_positions_and_refuse_coercions():
     assert raw_path(raw, conformed, ("rows", 0, "n")) == ("rows", 1, "n")
     assert raw_path(raw, {**conformed, "rows": [{"n": 2}]}, ("rows", 0, "n")) is None  # a float read as an integer
     assert raw_path(raw, conformed, ("year",)) is None
+
+
+@pytest.mark.parametrize("scope", ["entry", "document"])
+@pytest.mark.parametrize("published,other,coerced", [
+    (1, 1.0, True),
+    (1_000_000_000_000_000_100, 1.0000000000000001e18, True),
+    (1_000_000_000_000_000_128, 1.0000000000000001e18, False),
+    (1, True, False),
+], ids=["int-float", "same-json-number", "different-json-number", "boolean"])
+def test_catalog_replay_binds_numeric_contributors(scope, published, other, coerced, tmp_path, monkeypatch):
+    from experiments.review_signals.lineage import Tracer, TokenScores
+    from kei_exp.kie.extract.unified import _Found, _Work
+
+    path = ("count",)
+    document = scope == "document"
+    fields = {"count": published}
+    found = [_Found(path, value, None, window, kind="proposed" if document else "accepted")
+             for window, value in enumerate((published, other))]
+    work = _Work(found=found, values=fields, windows=2 if document else 1)
+    tracer = Tracer(tmp_path)
+    tracer.document = work if document else None
+    tracer.entries = [] if document else [work]
+    monkeypatch.setattr(tracer, "found_doubt", lambda each: TokenScores(mean=0.1, maximum=0.1, margin=0.5))
+
+    result = tracer.catalog_doubts({"records": [] if document else [fields]})
+    row = result[(None if document else 0, path)]
+    if coerced:
+        assert row == {"doubt": None, "max_doubt": None, "margin": None, "reason": "coerced", "sources": 2}
+    else:
+        assert row == {"doubt": 0.1, "max_doubt": 0.1, "margin": 0.5, "reason": None, "sources": 1}
+
+
+def test_offline_snapshot_includes_partial_document_values_from_a_catalog_without_records(tmp_path):
+    from experiments.review_signals.snapshot import snapshot
+
+    schema = {"recordDescription": "One entry", "schemaNodes": [
+        {"id": "title", "name": "title", "type": "string", "valueSource": "document"}]}
+    (tmp_path / "started.json").write_text(json.dumps({"generation": "g1", "request": {"schema": schema}}))
+    artifact = {"strategy": "catalog", "records": [], "discovery": {"entries": []},
+                "document_values": {"title": "Echo"}, "processing": {"document": {"failed": 1}},
+                "reviewTokenSignals": [{"path": ["records", 0, "title"], "modelValue": "Echo"}]}
+    (tmp_path / "artifact.json").write_text(json.dumps(artifact))
+
+    title, = snapshot(tmp_path)
+    assert (title["modelValue"], title["grounding"], title["processing"]) == ("Echo", "provisional", "saved")
 
 
 def test_a_record_whose_id_names_no_gold_record_takes_the_id_of_the_record_it_matches():

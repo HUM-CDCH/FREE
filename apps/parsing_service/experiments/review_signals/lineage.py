@@ -16,14 +16,14 @@ from unittest.mock import patch
 
 from experiments.extraction.manifest import read
 from experiments.extraction.replay_reference import Captured
-from experiments.synthetic_pdf.run import Probes, capture_calls
 from kei_exp.kie.extract import article, stages, unified
 from kei_exp.kie.extract.llm import OpenAIChat
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.run import ExtractRequest, extract
 
 from kei_exp.kie.extract.token_lineage import (
-    TokenScores, json_spans, raw_path, scalar_leaves, token_doubt, token_doubts_pair, token_max_doubt, token_scores,
+    Reading, TokenScores, contributor_binding, json_spans, raw_path, scalar_leaves, token_doubt, token_doubts_pair,
+    token_max_doubt, token_scores,
 )
 
 
@@ -53,12 +53,15 @@ class Tracer:
         def answered(*args, **kwargs):
             answer, attempts = complete(*args, **kwargs)
             if kwargs.get("stage") == "record":
-                self.pending = {"answer": answer, "call": self.last if attempts and attempts[-1].ok else None}
+                self.pending = self.last if attempts and attempts[-1].ok else None
             return answer, attempts
 
         def reading(answer, nodes):
-            fields, issues = typed(answer, nodes)
-            self.readings[id(fields)] = (fields, self.pending)  # the reading keeps its object alive
+            # Let production's validation carry each raw index through compaction and flag coerced leaves.
+            raw = Reading(answer, {path: [{"path": path}] for path, _ in scalar_leaves(answer)})
+            mapped, issues = typed(raw, nodes)
+            fields = dict(mapped)  # replay scores the sidecar offline, outside the durable token pipeline
+            self.readings[id(fields)] = (fields, self.pending, mapped.sources)
             self.pending = None
             return fields, issues
 
@@ -130,6 +133,14 @@ class Tracer:
         """Doubt per (record, path) of the published records, document fields under record None. A final scalar's
         sources are the kept candidates at its renumbered path, else the uncited proposals `_reviewable_scalars`
         promoted; document fields' are the window candidates at that path."""
+        def combined(sources, value):
+            scores = []
+            for each in sources:
+                reason = contributor_binding(each.value, value)
+                if reason != "no_origin":
+                    scores.append(TokenScores(reason=reason) if reason else self.found_doubt(each))
+            return combine(scores)
+
         result, document = {}, self.document.values if self.document else {}
         for number, entry in enumerate(self.entries):
             kept = unified._kept_in_items(entry.found)
@@ -144,14 +155,14 @@ class Tracer:
                 sources = ([each for each in entry.found if kept(each) and each.path == path] or
                            [each for each in entry.found if each.kind == "proposed" and each.item is None
                             and each.path == path])
-                result[(number, path)] = combine([self.found_doubt(each) for each in sources if each.value == value])
+                result[(number, path)] = combined(sources, value)
         for path, value in scalar_leaves(document):
             if any(isinstance(step, int) for step in path) and self.document.windows > 1:
                 result[(None, path)] = combine([TokenScores(reason="several_windows")])  # window-local list positions
                 continue
             # Only a window's candidates are assembled (`unified.document`); they are proposals by then.
-            result[(None, path)] = combine([self.found_doubt(each) for each in self.document.found
-                                            if each.kind == "proposed" and each.path == path and each.value == value])
+            sources = (each for each in self.document.found if each.kind == "proposed" and each.path == path)
+            result[(None, path)] = combined(sources, value)
         return result
 
     def reply_doubt(self, call: str, raw: tuple) -> TokenScores:
@@ -180,13 +191,13 @@ class Tracer:
         return token_scores(sidecar, spans[raw])
 
     def source_doubt(self, unit_reading, candidate_path) -> TokenScores:
-        fields, pending = unit_reading
-        if pending is None or pending["call"] is None:
+        _, call, paths = unit_reading
+        if call is None:
             return TokenScores(reason="no_capture")
-        raw = raw_path(pending["answer"], fields, candidate_path)
-        if raw is None:
-            return TokenScores(reason="coerced")
-        return self.reply_doubt(pending["call"], raw)
+        source, = paths[tuple(candidate_path)]
+        if source.get("reason"):
+            return TokenScores(reason=source["reason"])
+        return self.reply_doubt(call, source["path"])
 
     def article_doubts(self) -> dict:
         """Doubt per root leaf path of the document record, from every context that returned it (`combined`)."""
@@ -219,6 +230,8 @@ def combine(seen: list[TokenScores]) -> dict:
 
 def replay(dataset: Path, cell: Path, tracer: Tracer, scope) -> dict:
     """Production's extraction of `cell`, every call answered from its capture, inside `scope` (a tracer context)."""
+    from experiments.synthetic_pdf.run import Probes, capture_calls
+
     receipt = read(cell / "started.json")
     provider, chats, counters, captures = receipt["provider"], {}, {}, {}
     for role in ("fields", "reasoning"):

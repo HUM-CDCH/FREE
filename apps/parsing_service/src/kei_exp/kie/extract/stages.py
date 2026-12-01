@@ -2,24 +2,25 @@
 
 This module owns Article's value prompts: the guardrail and schema instruction (`_instruction`), and the document and
 record requests (`extract_document`, and `record_request`, which asks for Article's document-scope root under
-`DOCUMENT`). Each is one structured-output call under that guardrail with served-token admission; its answer is
-conformed to the schema here. The merge orders a record's fields as the schema does and adds the document-level and
+`DOCUMENT`). Each requires an object reply. `validated_reading` uses `schema.typed_reading` to validate scalars, drop
+invalid array members and report `invalid_value` issues. The merge orders a record's fields as the schema does and adds the document-level and
 filename fields. The call itself — routing to a role's model, admission, invocation, reading the reply and its `Call`
 accounting — is `calls.complete`. Article's value contexts live in `article.py`. Grounding the extracted values lives
 in `grounding.py`, which uses the value helpers defined here.
 """
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.rendering import structured_source
-from kei_exp.kie.extract.schema import Schema, conform, json_schema, notes
+from kei_exp.kie.extract.schema import Node, Schema, conform, json_schema, notes, typed_reading
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import Evidence, Passage, text_of
 
@@ -44,7 +45,7 @@ class Link:
     segment: str
     page: int
     bbox_pt: tuple[float, float, float, float]
-    verbatim: bool                      # the value occurs as a bounded token in the passage
+    verbatim: bool                      # the value prints in the linked Evidence
     linked_by: str                      # model: the grounding call chose the passage
     cell: str | None = None             # local cell identity within segment, only with measured geometry
     precision: str = "segment"
@@ -65,34 +66,52 @@ def _instruction(schema: Schema, nodes: Sequence) -> str:
     return "\n".join(lines)
 
 
+def validated_reading(answer: dict, nodes: Sequence[Node], record: int | None = None) -> tuple[dict, list[Issue]]:
+    fields, invalid = typed_reading(answer, nodes)
+    return fields, [Issue("invalid_value", json.dumps(detail, ensure_ascii=False), record) for detail in invalid]
+
+
+def _value_reply(answer, attempts, nodes, *, read_fields=None):
+    last = attempts[-1]
+    if last.ok and not isinstance(answer, dict):
+        # Legacy checkpoints can mark non-object JSON successful. Retry replays the immutable
+        # checkpoint. Change inputs (generation + 1) to execute the call again.
+        last = replace(last, ok=False, error=f"the {last.stage} reply is not a JSON object")
+        attempts[-1] = last
+    if not last.ok:
+        return conform(None, nodes), attempts, [Issue("call_failed", last.error or f"{last.stage} extraction failed",
+                                                     last.record)]
+    fields, issues = (validated_reading(answer, nodes, last.record) if read_fields is None
+                      else read_fields(answer, nodes))
+    return fields, attempts, issues
+
+
 def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter: TokenCounter,
                      structured: bool = False) -> tuple[dict, list[Call], list[Issue]]:
     """The fields that belong to the document as a whole, from one counted call over its text."""
     nodes = schema.document_nodes
     if not nodes:
         return {}, [], []
-    issues: list[Issue] = []
     source = structured_source(evidence.passages) if structured else text_of(evidence.passages)
     user = f"### Source document\n{source}\n\nReturn the JSON object now."
     answer, attempts = complete(chat, stage="document", record=None, system=_instruction(schema, nodes), user=user,
-                                schema=json_schema(nodes), counter=counter, max_tokens=2048)
-    if not attempts[-1].ok:
-        issues.append(Issue("call_failed", attempts[-1].error or "document extraction failed"))
-    from kei_exp.kie.extract.token_lineage import conformed_reading
-    return conformed_reading(answer, conform(answer, nodes)), attempts, issues
+                                schema=json_schema(nodes), counter=counter, max_tokens=2048, require_object=True)
+    return _value_reply(answer, attempts, nodes)
 
 
 def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counter: TokenCounter,
                    record: int | None = None, structured: bool = False,
-                   bounded_document: bool = False, page: int | None = None) -> tuple[dict, list[Call], list[Issue]]:
+                   bounded_document: bool = False, page: int | None = None,
+                   read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None
+                   ) -> tuple[dict, list[Call], list[Issue]]:
     """The document's own root (Article) from one structured-output call over one of its value contexts. The root
     restates every item its context gives, so its reply may use the served context its counted input leaves, and a
     context too full for `REPLY_TOKENS` is refused before sending (`calls.complete`). `page` is the page the call is
-    read for, which sets its priority (`calls.complete`)."""
+    read for, which sets its priority (`calls.complete`). Article passes its reading function so the offline
+    tracer can observe the same validation step as durable extraction."""
     nodes = schema.record_nodes
     if not nodes:
         return {}, [], []
-    issues: list[Issue] = []
     source = structured_source(passages) if structured else text_of(passages)
     system, user, reply_schema = record_request(source, schema)
     counted = counter.request_tokens(system, user, reply_schema)
@@ -100,11 +119,8 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
     max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)
     answer, attempts = complete(chat, stage="record", record=record, system=system, user=user,
                                 schema=reply_schema, counter=counter, max_tokens=max_tokens,
-                                minimum_reply_tokens=minimum_reply_tokens, page=page)
-    if not attempts[-1].ok:
-        issues.append(Issue("call_failed", attempts[-1].error or "record extraction failed", record))
-    from kei_exp.kie.extract.token_lineage import conformed_reading
-    return conformed_reading(answer, conform(answer, nodes)), attempts, issues
+                                minimum_reply_tokens=minimum_reply_tokens, page=page, require_object=True)
+    return _value_reply(answer, attempts, nodes, read_fields=read_fields)
 
 
 def record_request(source: str, schema: Schema):

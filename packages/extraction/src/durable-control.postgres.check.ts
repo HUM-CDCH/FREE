@@ -172,8 +172,11 @@ test('cell decisions persist at their named cut and aggregate only after each po
   assert.deepEqual(complete.values[0]?.approvedCells,[firstPath,secondPath,thirdPath])
   assert.equal(complete.reviewCounts.approved,1)
   assert.equal(complete.finalization,null)
+  assert.equal((await secondView.read(id)).latestFinalization,null)
   await assert.rejects(owner.finalize(id,{snapshotVersion:2,feedbackVersion:last.feedbackVersion}),/Review each saved value/)
   await owner.finalize(id,completedCut)
+  // After finalizing snapshot 1, read() still checks head.snapshotVersion (2) until head moves or snapshot 2 is finalized.
+  assert.equal((await secondView.read(id)).latestFinalization,null)
 
   const undone = await owner.saveCellApproval(id,valueId,{...approval,expectedRevision:last.revision,approved:false})
   const live = await secondView.page(id,{snapshotVersion:1})
@@ -194,6 +197,10 @@ test('cell decisions persist at their named cut and aggregate only after each po
     value:[{count:2,seen:true}]},async()=>{})
   await assert.rejects(owner.saveCellApproval(id,valueId,{...approval,snapshotVersion:2,expectedRevision:edited.revision}),/Undo the whole-value decision/)
   assert.equal((await secondView.page(id)).values[0]?.approvedCells,undefined)
+  await owner.finalize(id,{snapshotVersion:2,feedbackVersion:edited.feedbackVersion})
+  const afterFinalize = await secondView.read(id)
+  assert.ok(afterFinalize.latestFinalization?.id)
+  assert.equal(afterFinalize.latestFinalization?.feedbackVersion,edited.feedbackVersion)
 })
 
 test('feedback reports the guidance the runtime captures after a schema change and a cell approval', async t => {

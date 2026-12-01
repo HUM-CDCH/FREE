@@ -1,8 +1,13 @@
 """Grounding is an interchangeable technique: `run.extract` calls whatever `grounding.technique` returns."""
+from dataclasses import replace
+
 import pytest
 
-from kei_exp.kie.extract import grounding, run
+from kei_exp.kie.extract import assembly, grounding, run
+from kei_exp.kie.extract.contexts import Context
+from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.models import Router
+from kei_exp.kie.extract.routing import value_origins
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.kie.extract.stages import Link
 from kei_exp.kie.passages import Passage
@@ -102,3 +107,178 @@ def test_a_correct_unique_claim_links_only_after_the_model_attests_it():
     birth = {link.path: link for link in links}[("records", 0, "birth_year")]
     assert (birth.segment, birth.linked_by, birth.verbatim) == ("p1_s0", "model", True)
     assert "lexical" not in {link.linked_by for link in links}
+
+@pytest.mark.parametrize("footer_label", ["PageFooter", "Text", None])
+def test_article_locates_each_complete_section_from_its_own_repeated_opening(footer_label):
+    opening = "The modules follow:"
+    first_body = "The reader stores the inputs. The printer writes the results."
+    before_break, after_break = "The index records the number of items in", "each line. The editor removes duplicates."
+    footer = replace(passages(["Journal Volume 15"], 1)[0], id="p1_s4", index=4, label=footer_label or "PageFooter")
+    source = [
+        *passages([opening, first_body, opening, before_break], 1),
+        *([footer] if footer_label else []),
+        *passages([after_break], 2),
+    ]
+    values = {"first": f"{opening} {first_body}", "second": f"{opening} {before_break} {after_break}"}
+    schema = Schema(recordDescription="Two sections.", schemaNodes=[
+        {"id": key, "name": key, "type": "string"} for key in values])
+    batches = []
+    result = assembly.ground_records([(source, values)], schema,
+        CountingChat(lambda *_: {"C1": "E1", "C2": "E3"}), counter=WordCounter(), method=ArticleOptions(),
+        identities=[{"label": "Document", "identity": {}}], contexts=[Context(tuple(source[:4]))],
+        value_contexts=[[Context(tuple(source))]], origins=[value_origins([values], values)],
+        withheld=[] if footer_label else [replace(footer, status="failed")], on_batch=batches.extend)
+
+    assert not result.issues
+    assert batches == result.links
+    first, second = result.links
+    assert first.segment == "p1_s0" and first.verbatim
+    assert first.location == {
+        "spans": [{"segment": segment, "start": 0, "end": len(text)}
+                  for segment, text in [("p1_s0", opening), ("p1_s1", first_body)]],
+        "raw": f"{opening}\n{first_body}",
+    }
+    assert second.segment == "p1_s2"
+    if footer_label == "PageFooter":
+        assert second.verbatim
+        assert second.location == {
+            "spans": [{"segment": segment, "start": 0, "end": len(text)}
+                      for segment, text in [("p1_s2", opening), ("p1_s3", before_break), ("p2_s0", after_break)]],
+            "raw": f"{opening}\n{before_break}\n{after_break}",
+        }
+    else:
+        assert not second.verbatim and second.location is None
+
+
+@pytest.mark.parametrize(("texts", "value", "anchors"), [
+    (["A B", "A B A B", "A B", "A different section."], "A B A B A B", [1, 3]),
+    (["Alpha", "Alpha" + " " * 34, "Alpha", "Alpha", "Stop"], "Alpha Alpha Alpha", [2]),
+])
+def test_article_continuation_does_not_replace_the_chosen_placement_or_resolve_ambiguity(texts, value, anchors):
+    source = passages(texts)
+    indexes = {passage.id: index for index, passage in enumerate(source)}
+    for index in anchors:
+        anchor = source[index]
+        link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
+        assert grounding.locate_continued_links([link], {link.path: value}, source, indexes) == [link]
+
+
+@pytest.mark.parametrize("method, label, quote, verbatim", [
+    ("spans", "E1", None, False),
+    ("spans", "E2", None, True),
+    ("quoted", "E1", "Unrelated context.", False),
+    ("quoted", "E1", "Exact opening", True),
+    ("quoted", "E1", "Repeated notes.", False),
+])
+def test_article_continuation_respects_the_verifiers_selected_range(method, label, quote, verbatim):
+    opening = "Unrelated context. " + "Repeated notes. " * 40 + "Exact opening"
+    source = [*passages([opening]), *passages(["continued here."], 2)]
+    fields = {"section": "Exact opening continued here."}
+    schema = Schema(recordDescription="A section.", schemaNodes=[{"id": "s", "name": "section", "type": "string"}])
+    reply = {"label": label, "attribution": True}
+    if quote:
+        reply["quote"] = quote
+    context = Context(tuple(source))
+    batches = []
+    result = assembly.ground_records([(source, fields)], schema, CountingChat(lambda *_: {"C1": reply}),
+        counter=WordCounter(), method=ArticleOptions(grounding=method), identities=[{"label": "Document", "identity": {}}],
+        contexts=[context], value_contexts=[[context]], origins=[value_origins([fields], fields)], on_batch=batches.extend)
+
+    assert not result.issues and batches == result.links
+    [link] = result.links
+    assert link.segment == "p1_s0" and link.verbatim is verbatim
+    if verbatim:
+        assert link.location["raw"] == "Exact opening\ncontinued here."
+    else:
+        assert link.location is None
+
+
+def test_article_continuation_does_not_skip_a_page_with_only_furniture():
+    header = replace(passages(["Journal"], 2)[0], label="PageHeader")
+    source = [*passages(["Alpha"], 1), header, *passages(["Beta"], 3)]
+    anchor = source[0]
+    link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
+    positions = {passage.id: index for index, passage in enumerate(source)}
+    assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions) == [link]
+
+
+@pytest.mark.parametrize("footer", [
+    "running", "different", "body", "retained", "ambiguous", "numeric_issue", "already_labelled",
+])
+def test_article_continues_across_split_running_footer_like_the_footer_on_a_neighbour(footer):
+    opening = "The inventory describes how the collection is stored."
+    middle = "The index records every object in the archive."
+    note = "1 Here an object can also be a fragment."
+    ending = "The catalogue will be checked again next year."
+    journal = "Archive Reports"
+    issue_lines = ["Summer 1988", "Volume Eight", "Number Two"]
+    if footer == "numeric_issue":
+        issue_lines = ["1988", "/", "08"]
+    issue = "\n".join(issue_lines)
+    source = [
+        replace(passages([opening], 2)[0], page_height_pt=800),
+        Passage("p2_s1", 2, 1, middle, "Text", (55, 550, 290, 680), "block", page_height_pt=800),
+        Passage("p2_s2", 2, 2, note, "Footnote", (55, 720, 210, 730), "block", page_height_pt=800),
+    ]
+    furniture = [
+        (journal, "SectionHeader", (310, 724, 370, 762)),
+        ("Spring 1988" if footer == "different" else issue_lines[0], "Text", (430, 727, 489, 732)),
+        (issue_lines[1], "Text", (430, 738, 479, 743)),
+        (issue_lines[2], "Text", (430, 749, 475, 754)),
+    ]
+    for index, (text, label, bbox) in enumerate(furniture, 3):
+        if footer == "body":
+            bbox = (bbox[0], bbox[1] - 100, bbox[2], bbox[3] - 100)
+        source.append(Passage(f"p2_s{index}", 2, index, text, label, bbox, "block", page_height_pt=800))
+    if footer in ("ambiguous", "already_labelled"):
+        label = "PageFooter" if footer == "already_labelled" else "Text"
+        source.append(Passage("p2_s7", 2, 7, journal, label, (311, 761, 369, 770), "block", page_height_pt=800))
+    continuation = replace(passages([ending], 3)[0], page_height_pt=800)
+    source.extend([
+        continuation,
+        Passage("p3_s1", 3, 1, journal, "PageFooter", (315, 735, 375, 774), "block", page_height_pt=800),
+        Passage("p3_s2", 3, 2, issue, "PageFooter", (435, 738, 494, 765), "block", page_height_pt=800),
+    ])
+    included = [*source[:3], *(source[3:7] if footer == "retained" else []), continuation]
+    values = {"section": " ".join(p.text for p in included)}
+    schema = Schema(recordDescription="A section.", schemaNodes=[{"id": "s", "name": "section", "type": "string"}])
+    context = Context(tuple(source))
+    batches = []
+    result = assembly.ground_records([(source, values)], schema,
+        CountingChat(lambda *_: {"C1": "E1"}), counter=WordCounter(), method=ArticleOptions(),
+        identities=[{"label": "Document", "identity": {}}], contexts=[context], value_contexts=[[context]],
+        origins=[value_origins([values], values)], on_batch=batches.extend)
+
+    assert not result.issues and batches == result.links
+    [link] = result.links
+    assert link.segment == "p2_s0"
+    if footer in ("running", "retained", "numeric_issue"):
+        assert link.verbatim
+        assert link.location == {
+            "spans": [{"segment": p.id, "start": 0, "end": len(p.text)} for p in included],
+            "raw": "\n".join(p.text for p in included),
+        }
+    else:
+        assert not link.verbatim and link.location is None
+
+
+def test_article_does_not_combine_overlapping_copies_from_different_reference_footers():
+    def margin(page, index, text, label, top, bottom):
+        return Passage(f"p{page}_s{index}", page, index, text, label, (310, top, 400, bottom), "block",
+                       page_height_pt=800)
+
+    anchor = passages(["Alpha"], 2)[0]
+    source = [
+        margin(1, 0, "Archive Reports", "PageFooter", 720, 745),
+        anchor,
+        margin(2, 1, "Archive", "Text", 721, 729),
+        margin(2, 2, "Reports", "Text", 733, 741),
+        margin(2, 3, "Quarterly", "Text", 746, 754),
+        *passages(["Beta"], 3),
+        margin(3, 1, "Reports Quarterly", "PageFooter", 730, 755),
+    ]
+    positions = {p.id: index for index, p in enumerate(source)}
+    link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
+    copies = grounding.running_footer_copies(source)
+    assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions,
+                                            footer_copies=copies) == [link]

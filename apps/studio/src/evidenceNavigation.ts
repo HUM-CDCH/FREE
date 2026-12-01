@@ -14,15 +14,15 @@ export function anchorOccurrences(anchor: ParsedEvidenceAnchor): EvidenceOccurre
 }
 
 /** A continued value keeps its primary precision and locates its other source segments by their canonical anchors. */
-export function sourceEvidenceLinks(link: EvidenceLink, anchors: ReadonlySet<string>): SourceEvidenceLink[] {
+export function sourceEvidenceLinks(link: EvidenceLink, anchors: Pick<ReadonlySet<string>, 'has'>): SourceEvidenceLink[] {
   const links: SourceEvidenceLink[] = [link]
   if (link.precision === 'input' && !link.contextSpans?.length) return links
-  for (const { segment } of link.grounding?.textSpans ?? []) {
+  for (const { segment } of link.location?.textSpans ?? link.grounding?.textSpans ?? []) {
     const id = `a_${segment}`
     // A primary cell already locates this segment more precisely; keep it alone.
     if (link.evidenceAnchorId === id || link.evidenceAnchorId.startsWith(`${id}_`) || !anchors.has(id)
       || links.some(each => each.evidenceAnchorId === id)) continue
-    links.push({ ...link, evidenceAnchorId: id, precision: 'segment' })
+    links.push({ ...link, evidenceAnchorId: id, precision: 'segment', valueBoxes: undefined })
   }
   for (const { segment } of link.contextSpans ?? []) {
     const id = `a_${segment}`

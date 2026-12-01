@@ -181,7 +181,11 @@
 
 /* .page has a 9px transparent border in pdf_viewer.css, so the shadow belongs
    on a pseudo-element aligned with the visible white PDF rectangle. */
+.pdf-viewer .pdfViewer .page { border-radius: calc(var(--radius-control) + 9px); }
+.pdf-viewer .pdfViewer .canvasWrapper { border-radius: var(--radius-control); overflow: clip; }
+
 .pdf-viewer .pdfViewer .page::before {
+  border-radius: var(--radius-control);
   content: "";
   position: absolute;
   inset: 0;

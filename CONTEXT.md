@@ -61,7 +61,7 @@ An Extraction Strategy whose result is exactly one document-level object (Record
 _Avoid_: article mode, narrative mode, direct extraction
 
 **Catalog Extraction Strategy**:
-An Extraction Strategy whose result is a collection of record objects (Record Scope `records`), each of which may contain arrays. It discovers the repeated records in canonical Source Context, extracts each separately, and combines them under the result's records collection; an empty collection is a valid result. Unified is the only Catalog method.
+An Extraction Strategy whose result is a collection of record objects (Record Scope `records`), each of which may contain arrays. It discovers the repeated records in canonical Source Context, extracts each separately, and combines them under the result's records collection; an empty collection is a valid result. Unified is the only Catalog method. When a top-level record field declares `recordIdentity: true`, non-adjacent repeated occurrences sharing that identifier merge into the first entry seen ([ADR 0048](docs/adr/0048-schema-declared-record-identity-reconciles-catalog-discovery.md)).
 _Avoid_: catalog mode, hierarchical extraction, schema-guided extraction
 
 **Record Scope**:
@@ -77,7 +77,7 @@ A structured value or attribute that can appear in an extraction schema.
 _Avoid_: property, column, metadata
 
 **Extraction Schema**:
-A structure that belongs to exactly one Project Context: a record description and the Fields FREE should extract. Every Extraction applies one of its Schema Revisions, which keeps extraction precise and repeatable. Saving a schema, whether written, suggested or imported, does not approve it; the researcher's approval for runs beyond a pilot is the stabilisation of one Schema Revision.
+A structure that belongs to exactly one Project Context: a record description and the Fields FREE should extract. Every Extraction applies one of its Schema Revisions, which keeps extraction precise and repeatable. Saving a schema, whether written, suggested or imported, does not approve it; the researcher's approval for runs beyond a pilot is the stabilisation of one Schema Revision. At most one top-level non-boolean scalar record field (without `valueSource`) may declare `recordIdentity: true` so Catalog discovery reconciles non-adjacent repeated occurrences of the same record ([ADR 0048](docs/adr/0048-schema-declared-record-identity-reconciles-catalog-discovery.md)).
 Studio's interface calls it a *template* (and a Schema Revision a template revision, Schema Suggestion a template suggestion) so the word explains itself to researchers, as the Model Configuration page calls the Interaction Route the *Assistant model*; code, contracts, the API and these documents keep the Extraction Schema terms. Exports keep their column names.
 _Avoid_ (in code and documents): template, which there names NuExtract's own template; extraction target, target list
 
@@ -196,7 +196,7 @@ A Researcher Account's choice of the Parsing Service's extraction models by role
 _Avoid_: extraction model, extraction route, model setting
 
 **Extraction Method Settings**:
-A Researcher Account's saved choices, per Extraction Strategy, of how future Extractions run, set on the Model Configuration page's Advanced tab; unset settings keep the service defaults, except that an Article Extraction started from a current Studio page records Studio's own Article default explicitly (the whole source, large checks in windows). They never edit an Extraction Schema: whether verification follows the schema's evidence policies is a setting, the policies are the schema's.
+A Researcher Account's saved choices, per Extraction Strategy, of how future Extractions run, set on the Model Configuration page's Advanced tab. Unset settings use the service defaults. Studio explicitly records the shared Article default that the Parsing Service uses when Article settings are omitted: the whole source, with large checks in windows. They never edit an Extraction Schema: whether verification follows the schema's evidence policies is a setting, the policies are the schema's.
 _Avoid_: preset, profile, pipeline configuration, advanced extraction
 
 **Extraction Method**:

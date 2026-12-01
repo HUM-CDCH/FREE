@@ -198,3 +198,18 @@ def test_two_copies_of_a_repetitive_passage_are_never_one_place():
 
 def test_printed_text_joins_a_word_hyphenated_at_a_break_and_drops_soft_hyphens():
     assert printed("Groß-\nsteingrab mit Trag\xadsteinen, Nord-\nSüd") == "Großsteingrab mit Tragsteinen, Nord- Süd"
+
+
+def test_fragment_gap_blocks_exact_nearly_and_hyphen_join_matches_while_keeping_offsets():
+    frag0 = "First fragment ends with Groß-"
+    frag1 = "steingrab and Mbl. 2457."
+    view = BlockText.of(
+        [("p1_s0", frag0, Span(segment_id="p1_s0", start=0, end=len(frag0))),
+         ("p4_s0", frag1, Span(segment_id="p4_s0", start=0, end=len(frag1)))],
+        breaks=frozenset({1}),
+    )
+    assert locate(view, "Groß- steingrab") == []
+    assert locate(view, "Großsteingrab") == []
+    assert nearly(view, "with Groß- steingrab and", 3) == []
+    (exact,) = locate(view, "Mbl. 2457")
+    assert exact == [Span(segment_id="p4_s0", start=frag1.index("Mbl. 2457"), end=frag1.index("Mbl. 2457") + 9)]

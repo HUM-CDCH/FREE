@@ -268,7 +268,7 @@ JSON property names relative to that field. For example, `["a.b"]` addresses the
 literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
 addresses the entire field value. `part` is a dotted display label. An internal
 path that cannot be resolved against the producing schema fails the JSON export.
-Typed columns and JSON fields stay typed.
+Typed columns and JSON fields stay typed. Individually approved table cells appear on the XLSX `Evidence` sheet alongside their parent field rows (unless the whole parent field is edited or rejected). Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
 
 ## Pipeline reference
 
@@ -281,12 +281,19 @@ Neither model keys nor document content enter Studio's workflow inputs.
 
 Schemas pass different validation boundaries, not equivalent validators:
 [`parseSchemaDefinition`](../packages/extraction/src/schema.ts) accepts an
-editable TypeScript tree (including zero fields); batch suggestions
-additionally use `parseBatchSuggestionDefinition` to forbid repeated sibling
-field names. At execution, Python
+editable TypeScript tree (including zero fields) and validates top-level-only
+rules (`valueSource`, and at most one non-boolean scalar `recordIdentity`
+field without `valueSource`); batch suggestions additionally use
+`parseBatchSuggestionDefinition` to forbid repeated sibling field names. At
+execution, Python
 [`Schema`](../apps/parsing_service/src/kei_exp/kie/extract/schema.py) requires
-at least one field and unique sibling names and builds strict call schemas;
+at least one field, unique sibling names, and the same `valueSource` /
+`recordIdentity` placement and type constraints, and builds strict call schemas.
 [`durableValueSchema`](../packages/extraction/src/durable-contract.ts)
-validates each saved value and its producer Evidence. Historical Schema
-Revisions remain pinned, readable research records, not retroactively
+validates the saved value envelope, including identities, the producing schema
+node, grounding and processing state, disagreement structure, check judgments,
+and producer Evidence. In PostgreSQL, `extraction_runtime.publish_snapshot`
+uses `valid_value` and `valid_disagreement` to validate `modelValue` and
+disagreement alternatives recursively against the producing schema node.
+Historical Schema Revisions remain pinned, readable research records, not retroactively
 revalidated or rewritten to match a later executable-input rule.

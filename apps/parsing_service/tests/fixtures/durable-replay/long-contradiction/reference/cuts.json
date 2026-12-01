@@ -1,0 +1,23 @@
+{
+  "ownerId": "3bf97b35-833e-45a4-bd4b-d76ebeca7c25",
+  "extractionId": "2c6a1eaf-a1c5-5744-85c4-53a5536c97d5",
+  "sourceSha256": "56f063dd842f28e9e97f4fdb96ed9508c9cbe20e336a2f825f65f29ddccfedbc",
+  "sourceName": "long-contradiction.pdf",
+  "cuts": [
+    {
+      "snapshotVersion": 1,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 2,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    },
+    {
+      "snapshotVersion": 3,
+      "feedbackVersion": 0,
+      "assessmentVersion": 0
+    }
+  ]
+}

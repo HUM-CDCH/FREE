@@ -28,12 +28,24 @@ const linkSchema = z.object({
   value_boxes_pt: z.array(valueBox).min(1).max(64).optional(),
   context: z.array(span.strict().refine(each => each.start < each.end)).min(1).optional(),
 })
-/** One grounded value's evidence (version 1). An Article link may carry `location`: the value's unique printing in its
- *  selected candidate, as code-point spans and the printed text. */
+/** Article locations cover the unique printing through the selected passage, in canonical reading order. */
 export const evidenceSchema = linkSchema.extend({
-  location: z.object({ spans: z.array(span.strict()).length(1), raw: z.string().min(1) }).strict().optional(),
-}).refine(link => link.location?.spans.every(each => each.segment === link.segment && each.start < each.end) ?? true,
-  { path: ['location'], message: 'location spans must be non-empty ranges in the link\'s segment' })
+  location: z.object({ spans: z.array(span.strict()).min(1), raw: z.string().min(1) }).strict().optional(),
+}).refine(link => {
+  const spans = link.location?.spans
+  if (!spans) return true
+  if (spans.length > 1 && (!link.verbatim || link.cell || link.precision === 'input')) return false
+  let previousPage = 0, previousIndex = -1, previousEnd = 0
+  for (const { segment, start, end } of spans) {
+    const [page, index] = segment.slice(1).split('_s').map(Number) as [number, number]
+    if (start >= end || page < previousPage || (page === previousPage &&
+        (index < previousIndex || (index === previousIndex && start < previousEnd)))) return false
+    previousPage = page
+    previousIndex = index
+    previousEnd = end
+  }
+  return spans.some(each => each.segment === link.segment)
+}, { path: ['location'], message: 'location must contain ordered, non-overlapping ranges including the link’s segment' })
 /** Version 3 evidence (`kie/extract/unified.py` `_link`): a located value, its literal span or the passage that
  *  supports a yes/no, a label or a derived value, and the occurrence of the list item it belongs to. `verification`:
  *  an independent reading accepted the inherited value; `lexical`: code alone located it in its record's text. */

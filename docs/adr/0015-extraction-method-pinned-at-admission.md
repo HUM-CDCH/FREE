@@ -4,8 +4,9 @@ Date: 2026-09-29. Status: accepted; amends 0011 (the Extraction Model Choice is
 submitted with each start, not applied from the account per request); amended
 by [0017](0017-durable-extraction-control-and-call-checkpoints.md) (the pin
 applies to each durable input selection), on 2026-10-12 (single Run shows
-no method and submits the saved one) and on 2026-11-02 (Studio's Article
-default).
+no method and submits the saved one), on 2026-11-02 (Studio's Article
+default). [0045](0045-an-article-runs-one-method.md) will pin one Article
+method on every new Producing Input Selection.
 
 ## Context
 
@@ -84,16 +85,15 @@ show the method a single Run was admitted with.
 
 ## Amendment (2026-11-02)
 
-For Article, `{}` no longer means the Parsing Service's defaults. Studio
-resolves an account without saved Article settings to its own default,
-`REFERENCE_ARTICLE`: the whole source, with large checks in windows
-(`grounding_overflow=windows`). Current Studio pages submit it, and admission
-records it, explicitly. The service's default is what an omitted
-`options.article` runs, and what an Extraction recorded with `article: null`
-replays: the whole source without windows. A Studio page loaded before this
-default still submits `article: null`. For an account without saved Article
-settings, admission accepts that as recorded, without windows. Catalog's `{}`
-is unchanged.
+Studio began submitting `REFERENCE_ARTICLE` explicitly for an account without
+saved Article settings: the whole source, with large checks in windows
+(`grounding_overflow=windows`). At that rollout the service ran an omitted
+`options.article` without windows, and admission still accepted the explicit
+`article: null` sent by an older Studio page for such an account.
+
+Today Studio and the Parsing Service share the windowed reference method.
+Omitting `options.article` selects it. The service and Studio admission both
+refuse explicit null.
 
 ## Amendment (2026-11-16)
 

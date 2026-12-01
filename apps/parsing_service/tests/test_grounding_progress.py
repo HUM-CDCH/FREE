@@ -203,9 +203,12 @@ def test_the_fallback_round_waits_for_every_precise_reply_and_the_replay_is_the_
     assert shown[-3:] == [["field0", "field2", "field3"], ["field4", "field6", "field7"], ["field1", "field5"]]
 
 
-@pytest.mark.parametrize("reply", [Reply("not json", 10, 5, "stop", 0.0), ["not", "an", "object"]],
-                         ids=["failed", "malformed"])
-def test_a_failed_or_malformed_batch_is_read_beside_its_pending_peers_as_in_a_direct_run(reply):
+@pytest.mark.parametrize("reply, issue_code", [
+    (Reply("not json", 10, 5, "stop", 0.0), "call_failed"),
+    (["not", "an", "object"], "missing_claim"),
+    ({}, "missing_claim"),
+], ids=["unreadable", "non-object", "empty-object"])
+def test_a_failed_or_malformed_batch_is_read_beside_its_pending_peers_as_in_a_direct_run(reply, issue_code):
     schema, fields = article(8)
     source = passages([" ".join(fields.values())])
     script = lambda system, user, reply_schema: reply if "C1 (" in user else attested(system, user, reply_schema)
@@ -229,9 +232,8 @@ def test_a_failed_or_malformed_batch_is_read_beside_its_pending_peers_as_in_a_di
     assert pending == [] and shown == [[], ["field4", "field5", "field6", "field7"]]
     assert dumped(result) == dumped(grounding.quoted(source, fields, schema, CountingChat(script), record=0,
                                                      counter=Counter()))
-    failed = isinstance(reply, Reply)
-    assert result[1][0].ok is not failed and len(result[1]) == 2
-    assert [issue.code for issue in result[2]] == ["call_failed" if failed else "missing_claim"] * 4
+    assert [call.ok for call in result[1]] == [issue_code != "call_failed", True]
+    assert [issue.code for issue in result[2]] == [issue_code] * 4
 
 
 def test_routed_units_of_a_round_are_captured_together_and_the_next_round_waits_for_every_reply():

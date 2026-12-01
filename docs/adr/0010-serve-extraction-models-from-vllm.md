@@ -1,7 +1,8 @@
 # 0010: Serve extraction models from vLLM, one server per model
 
 Date: 2026-09-23. Status: accepted; amends the model-server part of
-[0009](0009-own-parsing-and-extraction-service-in-free.md).
+[0009](0009-own-parsing-and-extraction-service-in-free.md). Amended on
+2026-10-26 (NuExtract processor).
 
 ## Context
 
@@ -48,6 +49,12 @@ volume are removed; Studio's own Ollama Model Connections are unaffected
 (raw NuExtract on Ollama is retired in [0011](0011-one-model-configuration-page.md)).
 First GPU startup downloads about 38 GB of extraction weights, and the image
 must support the `qwen3_5` architecture and FP8 on the target GPU. The
-NuExtract server runs its repository's processor code (`--trust-remote-code`).
+NuExtract server originally ran its repository's processor code.
 Extraction results record the model per role, so results from different
 routings stay distinguishable.
+
+## Amendment (2026-10-26)
+
+Commit `6e14b47f` removed `--trust-remote-code` from the NuExtract server.
+It uses the architecture, tokenizer and processor supplied by vLLM and
+Transformers. No code from the model repository runs.

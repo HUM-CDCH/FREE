@@ -31,7 +31,8 @@ def digest(body):
 
 def field_meaning(node):
     # A suggested note never reaches extraction, so it counts as no note (as in `_guidance_node`).
-    hidden=("id","name","children","descriptionSource")+(("description",) if node.get("descriptionSource")=="suggested" else ())
+    # `recordIdentity` controls Catalog discovery merging, not a field's extracted value meaning.
+    hidden=("id","name","children","descriptionSource","recordIdentity")+(("description",) if node.get("descriptionSource")=="suggested" else ())
     meaning={k:v for k,v in node.items() if k not in hidden}
     if "children" in node:
         meaning["children"]=sorted([[child["id"],field_meaning(child)] for child in node["children"]])
@@ -40,6 +41,7 @@ def field_meaning(node):
 
 def _guidance_node(node: dict) -> dict:
     projected = dict(node)
+    projected.pop("recordIdentity", None)
     if projected.pop("descriptionSource", None) == "suggested":
         projected.pop("description", None)
     if "children" in projected:
@@ -368,10 +370,11 @@ class CapturePlanner:
             examples = proposed
         return examples, omissions
 
-    def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=()):
+    def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=(), item_segments=None):
         from kei_exp.kie.extract.retained import publish_values
         self.scopes[record] = scope
         record_fields = {node["id"] for node in self.selection["schemaTree"]["schemaNodes"]
                          if node.get("valueSource") is None}
         return publish_values(self.lease, fields, scope, record=record, links=links, primary=primary,
-                              field_ids=record_fields, historical=self.historical, disagreements=disagreements)
+                              field_ids=record_fields, historical=self.historical, disagreements=disagreements,
+                              item_segments=item_segments)

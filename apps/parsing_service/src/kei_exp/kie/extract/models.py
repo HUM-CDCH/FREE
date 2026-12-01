@@ -35,6 +35,7 @@ class ExtractModel:
     url: str                           # chat completions URL, or the native service base URL
     adapter: Literal["instruct", "nuextract", "gliformer", "codex-cli", "claude-code"]
     roles: frozenset[Role]
+    timeout: float = llm.EXTRACT_TIMEOUT    # deployment timeout for vLLM clients
 
     def chat(self) -> Chat | GLiFormerFields:
         if self.adapter == "gliformer":
@@ -47,7 +48,7 @@ class ExtractModel:
             from kei_exp.kie.extract.claude_code import ClaudeCodeChat
             return ClaudeCodeChat(model=self.repo, url=self.url)
         kind = OpenAIChat if self.adapter == "instruct" else NuExtractChat
-        return kind(url=self.url, model=self.repo)
+        return kind(url=self.url, model=self.repo, timeout=self.timeout)
 
 
 def registry(environ: Mapping[str, str]) -> dict[str, ExtractModel]:
@@ -66,12 +67,13 @@ def registry(environ: Mapping[str, str]) -> dict[str, ExtractModel]:
         if not model or not MODEL_ID.fullmatch(model):
             raise ValueError("Claude Code extraction requires KEI_EXTRACT_MODEL to name a full model ID")
         return {"instruct": ExtractModel("instruct", model, URL, "claude-code", frozenset(ROLES))}
+    timeout = float(environ.get("KEI_EXTRACT_TIMEOUT", llm.EXTRACT_TIMEOUT))
     models = {"instruct": ExtractModel("instruct", environ.get("KEI_EXTRACT_MODEL", llm.EXTRACT_MODEL),
                                        environ.get("KEI_EXTRACT_URL", llm.EXTRACT_URL), "instruct",
-                                       frozenset(ROLES))}
+                                       frozenset(ROLES), timeout)}
     if environ.get("KEI_NUEXTRACT_URL"):
         models["nuextract"] = ExtractModel("nuextract", environ.get("KEI_NUEXTRACT_MODEL", llm.NUEXTRACT_MODEL),
-                                           environ["KEI_NUEXTRACT_URL"], "nuextract", frozenset({"fields"}))
+                                           environ["KEI_NUEXTRACT_URL"], "nuextract", frozenset({"fields"}), timeout)
     if environ.get("KEI_GLIFORMER_URL"):
         models["gliformer"] = ExtractModel("gliformer", "knowledgator/gliformer-large-v1",
                                            environ["KEI_GLIFORMER_URL"], "gliformer", frozenset({"fields"}))

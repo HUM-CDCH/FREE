@@ -18,14 +18,19 @@ human adjudication; this change carries the location and keeps every mark at blo
 
 A value's **printing** is one place where its text, or for a number one spelling of it, occurs in the source text.
 
-- **Located when linked, in the Parsing Service.** When Article grounding links a value to its chosen candidate (a
-  table cell, a `SourceSpan` or the whole passage), a helper opted into by Article alone locates the value in the
-  passage's full text with `locate`'s `within` set to the candidate's range. The link gains
-  `location = {spans: [{segment, start, end}], raw}`: one contiguous half-open code-point range of the link's own
-  segment, and the text it covers. Before writing it the producer checks that its offsets lie inside the passage
-  text and form one range of the link's segment, and that `raw` is exactly the text they cover; a location failing
-  a check is not written. `link_json` writes no `location` key when there is none, so the generic Catalog's
-  version 1 results are unchanged byte for byte.
+- **Located when linked, in the Parsing Service.** Article grounding first locates the value inside the chosen
+  candidate, using its range in the passage's text. A text value with a coarse link can also match across adjacent
+  body segments. The complete normalized printing must have exactly one occurrence through the chosen passage.
+  When the verifier chose a source span or a uniquely placed quotation, the printing must overlap its range.
+  The search skips parser-labelled page headers and footers. If that finds no printing, it also skips a
+  complete copy of a neighbouring page's labelled footer with exactly one placement in the same bottom margin,
+  including copies split into consecutive blocks. Labelled placements count toward uniqueness, and competing
+  placements sharing a block are left in the search. A string of digits alone does not establish a repeated footer.
+  An unread passage, a table, or a gap of more than one page stops either search. Footnotes and other body text
+  participate in the match.
+  The link gains `location = {spans: [{segment, start, end}], raw}`. Spans are ordered, non-overlapping half-open
+  code-point ranges, including one in the primary segment. For a continued printing, `raw` joins the exact
+  canonical slices with a newline. `link_json` omits `location` when no printing was located.
 - **Only a unique printing.** The value is located only when it prints exactly once in the candidate's range; no
   printing or several leave the link coarse, as does a value that does not occur in the text (often a yes/no, a label
   or a derived value). For a typed number, every numeric token in the range one of whose readings equals it is a
@@ -49,17 +54,16 @@ A value's **printing** is one place where its text, or for a number one spelling
   `value_not_in_quote` or takes the quote as supporting for a derived field or one with allowed values. Where the
   quote also prints the value whole, that printing is taken, and a keyed field whose value follows its key only in
   such a form reports `key_context_missing`.
-- **Local to the candidate.** `location` says where the value prints inside the passage or cell grounding chose. It
-  does not change which candidate was chosen or `verbatim`. The repetition diagnostic retained here was later
-  retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). A
-  link to a whole table, not to one of its cells, is never located: the table's text holds its caption, which its
-  box leaves out.
+- **Anchored to the candidate.** The chosen candidate remains primary. A unique complete continued printing sets
+  `verbatim` to true. A single-passage location retains the existing `verbatim` decision. The repetition diagnostic
+  was retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). Table locations require a cell
+  because the whole table's box excludes the caption in its text.
 - **Beside grounding, not in it.** `plainEvidenceLink` projects it to `EvidenceLink.location` (`textSpans`, `raw`),
   never into `grounding`: grounding records how a value was accepted, which a version 1 link does not, and `location`
   would only refine how its anchor's box is drawn. Evidence is still located by its anchor's identity, as
-  [0005](0005-parsed-document-v2-canonical-content-stream.md) requires, and a value's Evidence status is unchanged.
-  The link readers on both sides accept it as optional and validate its shape; the evidence union's order is
-  unchanged. Producer and readers share `apps/parsing_service/tests/fixtures/contracts/article-location-link.json`.
+  [0005](0005-parsed-document-v2-canonical-content-stream.md) requires. Deploy the multi-range reader before
+  the writer because a single-span reader rejects the new locations. The reader accepts optional locations.
+  Producer and readers share `apps/parsing_service/tests/fixtures/contracts/article-location-link.json`.
 - **PDF placement is decided separately.** Studio accepts and validates `location` but does not use it or
   `grounding.textSpans` to narrow a PDF mark: placement follows [ADR 0031](0031-a-value-mark-is-placed-from-the-source-pdf.md).
   Narrowing a mark to
@@ -71,8 +75,8 @@ A value's **printing** is one place where its text, or for a number one spelling
   A table-cell anchor uses saved literal offsets in its containing `kei-exp` table block, whose Markdown is the
   canonical segment text. Studio checks the covered text against the saved `raw` and keeps the cell's anchor identity.
   A cell without checked offsets stays unmarked: the package does not retain its individual Markdown byte span.
-- **Never shown to a model.** The correction context (`modelEvidence` in `durable-feedback.ts`) strips `location`,
-  so a drawing refinement never changes a prompt.
+- **Correction context.** The correction context (`modelEvidence` in `durable-feedback.ts`) omits the ranges
+  and raw text in `location`. It retains the saved `verbatim` decision.
 - **Written once.** A link is written with its saved value and never rewritten (`retained.py`). Locating it then
   keeps the location in the link's lifecycle, computed from the passage text it was linked to; a read-time locator
   (a Python sidecar, or a TypeScript port of `locate`) would locate against whatever text and code read it. The field
@@ -84,10 +88,10 @@ A value's **printing** is one place where its text, or for a number one spelling
 
 ## Consequences
 
-- An Article link carries a `location` only where its value prints once in the chosen passage or cell. Markdown
-  can draw that saved range independently of PDF placement; PDF value marks require the gate in ADR 0031.
-- Extractions linked earlier carry no `location`. Nothing backfills: a value gains one only when a later run links it
-  afresh; one a later snapshot carries unchanged keeps its saved links.
+- An Article link can locate a printing through multiple passages while retaining its primary Evidence Anchor.
+  Markdown draws the saved ranges. The PDF uses the corresponding block boxes when the printing crosses
+  segments. Within a segment, PDF value marks still require the gate in ADR 0031.
+- Earlier links retain their saved form. Only newly linked values can gain a continued location.
 - Not decided here:
   - Narrowing a mark to its value, from `location`, `grounding.textSpans` or the PDF itself, and the gate it must
     pass.

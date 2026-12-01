@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SchemaNode } from 'extraction/schema'
-import { moveSchemaNodes, removeSchemaNode, restoreSchemaNode, schemaDragMode } from './schemaEditorTree'
+import { moveSchemaNodes, newSchemaTreeViolation, removeSchemaNode, restoreSchemaNode, schemaDragMode } from './schemaEditorTree'
 
 const field = (id: string): SchemaNode => ({ id, name: id, type: 'string' })
 const group = (id: string, children: SchemaNode[]): SchemaNode => ({
@@ -166,4 +166,19 @@ it('Undo refuses an identity reused by a newer independent field', () => {
   const current: SchemaNode[] = [{ id: 'reused', name: 'new', type: 'string' }]
   expect(restoreSchemaNode(current, { id: 'reused', name: 'old', type: 'string' }, null, 0)).toBeNull()
   expect(current[0].name).toBe('new')
+})
+
+it('refuses moving a recordIdentity field into a group and flags nested or duplicate recordIdentity violations', () => {
+  const nodes: SchemaNode[] = [
+    { id: 'g', name: 'grave', type: 'object', children: [field('depth')] },
+    { id: 'rid', name: 'record_id', type: 'string', recordIdentity: true },
+  ]
+  expect(moveSchemaNodes(nodes, { id: 'rid', parentId: null, isGroup: false }, { type: 'group', id: 'g' }, 0, 30)).toBeNull()
+  expect(newSchemaTreeViolation(nodes, [
+    { id: 'g', name: 'grave', type: 'object', children: [field('depth'), { id: 'rid', name: 'record_id', type: 'string', recordIdentity: true }] },
+  ])).toMatchObject({ reason: 'validation', message: 'recordIdentity is allowed only on top-level fields.' })
+  expect(newSchemaTreeViolation(nodes, [
+    { id: 'rid', name: 'record_id', type: 'string', recordIdentity: true },
+    { id: 'r2', name: 'other_id', type: 'string', recordIdentity: true },
+  ])).toMatchObject({ reason: 'validation', message: 'At most one field may be marked as recordIdentity.' })
 })

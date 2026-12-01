@@ -34,6 +34,10 @@ def identifier(value: str) -> str:
 
 def schemas() -> dict:
     record = read(TEMPLATES / "record-schema.json")
+    catalog_nodes = [
+        {**node, "recordIdentity": True} if node["name"] == "record_id" else node
+        for node in record["schemaNodes"]
+    ]
     metadata = [
         {"id": "document.id", "name": "document_id", "type": "verbatim-string", "description": "Document reference."},
         {"id": "document.title", "name": "collection_title", "type": "verbatim-string",
@@ -47,7 +51,7 @@ def schemas() -> dict:
                     "recordScope": "document", "schemaNodes": metadata + [
                         {"id": "document.items", "name": "items", "type": "array",
                          "description": record["recordDescription"], "children": record["schemaNodes"]}]},
-        "catalog": {**record, "recordScope": "records", "schemaNodes": record["schemaNodes"] + [
+        "catalog": {**record, "recordScope": "records", "schemaNodes": catalog_nodes + [
             {**node, "valueSource": "document"} for node in metadata]},
     }
 

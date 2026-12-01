@@ -1,14 +1,20 @@
 # 0018: Disagreeing readings stay saved as a Value Disagreement
 
-Date: 2026-10-10; narrowed 2026-10-11. Status: proposed; amends
+Date: 2026-10-10; narrowed 2026-10-11. Status: accepted 2026-11-29; amends
 [0017](0017-durable-extraction-control-and-call-checkpoints.md) (Article
 aggregation's explicit scalar proposals, review binding); amended by
-[0019](0019-article-parts-are-resolved-by-the-model.md).
+[0019](0019-article-parts-are-resolved-by-the-model.md) and by
+[0044](0044-a-catalog-keeps-its-value-disagreements.md) (every Record Scope).
+
+> Amended by [0044](0044-a-catalog-keeps-its-value-disagreements.md), not yet
+> implemented: the same review rules will cover unresolved Catalog arbitration
+> and document-level contests in either strategy. Studio must identify the
+> exact saved alternative when a researcher chooses a reading (0044).
 
 > Amended by [0019](0019-article-parts-are-resolved-by-the-model.md): an Article
 > read in parts has its readings resolved by the model first. A place it settles
-> with a reading or NONE is no longer a Value Disagreement; a place it leaves
-> UNSURE, or a failed or invalid resolution, stays one as decided here.
+> with a reading or NONE is no longer a Value Disagreement. A contested place
+> stays one if resolution answers UNSURE, fails or returns an invalid answer.
 
 ## Context
 
@@ -51,10 +57,10 @@ needs and the source of its bugs.
   until the value is reprocessed, or its field changes meaning and a new
   reading replaces it; any other new reading is a historical proposal, as for
   any value.
-- **Every publication carries it.** The disagreement lives in the retained
-  value itself, not in snapshot diagnostics, so live, grounding-batch, final,
-  completion-only and replayed publications keep it; the database validates
-  it.
+- **Every publication carries it.** The database validates the disagreement
+  on the retained value. Live and grounding-batch snapshots keep it, as does
+  the final snapshot that publishes the values and attempt proof together.
+  Replaying a publication preserves the same readings.
 - **Exports stay honest.** A draft export marks an undecided value as such and
   lists its alternatives; it never fills the cell with one nobody chose.
 
@@ -63,7 +69,8 @@ needs and the source of its bugs.
 - The retained value gains an optional `disagreement`; values without one keep
   their digests and export bytes.
 - Finalized Review requires decisions that fit the current readings. Older
-  finalized pairs stay valid.
+  finalized pairs stay valid. Under 0044, an unrecoverable choice in such a
+  pair must be flagged in “Latest reviewed” and in exports of that pair.
 - Grounding counts disagreeing places as unverified claims, so a run with one
   never reports grounding complete.
 - Document-level fields, cited authors accumulating in lists, reviewable
@@ -71,6 +78,6 @@ needs and the source of its bugs.
   work.
 - Rejected: keeping the first reading with a warning (it reaches review and
   export as the answer), a candidate ledger table (unneeded for one field's
-  readings), a diagnostics-only record (dropped by the completion
-  publication and not reviewable), and choosing by an edit (it freezes the
-  whole field, a growing list included, and can become model guidance).
+  readings), a diagnostics-only record (not reviewable), and choosing by an
+  edit (it freezes the whole field, a growing list included, and can become
+  model guidance).

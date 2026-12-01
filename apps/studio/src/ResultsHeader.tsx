@@ -45,13 +45,15 @@ export type HeaderActions = {
  * status line is drawn in the rail's own header (`slot`).
  */
 export default function ResultsHeader({
-  status, counts, running, reviewSaved = false, changedAfterReview = false, readOnlyNote, actions, chips, filter, onFilter,
+  status, counts, running, hasParts = false, reviewSaved = false, changedAfterReview = false, readOnlyNote, actions, chips, filter, onFilter,
   detailsOpen, menuOpen, menuRef, slot = null, onDetails, onMenu, onShowDetails,
   onOneByOne, onSaveReview, onList,
 }: {
   status: StatusLine
   counts: RailCounts
   running: boolean
+  /** Composite values were expanded into parts in one-by-one review: label the header count as values. */
+  hasParts?: boolean
   /** The review of the results shown is saved: said beside the count, whatever the run's own status. */
   reviewSaved?: boolean
   /** A value changed since the review was marked: it is to be marked again. */
@@ -76,7 +78,9 @@ export default function ResultsHeader({
 }) {
   const fraction = (count: number) => counts.required === 0 ? 0 : count / counts.required * 100
   const checked = counts.approved + counts.edited + counts.rejected
-  const progress = `of ${checked + counts.toCheck} checked${running ? ' so far' : ''}${reviewSaved ? ' · reviewed' : changedAfterReview ? ' · changed after review' : ''}`
+  const total = checked + counts.toCheck
+  const unit = hasParts ? (total === 1 ? ' value' : ' values') : ''
+  const progress = `of ${total}${unit} checked${running ? ' so far' : ''}${reviewSaved ? ' · reviewed' : changedAfterReview ? ' · changed after review' : ''}`
   // A filter with nothing behind it is not offered, unless it is the one in use.
   const chipList = ([
     { value: 'check', label: 'To check' },
@@ -117,7 +121,7 @@ export default function ResultsHeader({
         <p className="m-0 text-secondary text-ink-muted">{status.failure} <button type="button" className={linkButton} onClick={onShowDetails}>Show details</button></p>
       )}
       <div role="img" className="flex h-1.5 shrink-0 overflow-hidden rounded-full bg-line"
-        aria-label={`${counts.approved} approved, ${counts.edited} edited, ${counts.rejected} rejected, ${counts.toCheck} to check, of ${counts.required}`}>
+        aria-label={`${counts.approved} approved, ${counts.edited} edited, ${counts.rejected} rejected, ${counts.toCheck} to check, of ${counts.required}${hasParts ? (counts.required === 1 ? ' value' : ' values') : ''}`}>
         <span className="bg-green" style={{ width: `${fraction(counts.approved)}%` }} />
         <span className="bg-ink-muted" style={{ width: `${fraction(counts.edited)}%` }} />
         <span className="bg-danger" style={{ width: `${fraction(counts.rejected)}%` }} />

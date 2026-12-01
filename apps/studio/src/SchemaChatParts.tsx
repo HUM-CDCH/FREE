@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { SchemaChat } from './useSchemaChat'
+import type { ChatMsg, SchemaChat } from './useSchemaChat'
 import { chatMessageClass } from './chatMessageClass'
 import { InstructionItem } from './SchemaInstructions'
 
@@ -33,6 +33,43 @@ export function RunningRequests({ recovery }: { recovery: SchemaChat['recovery']
   ))
 }
 
+type AnsweredStep = Extract<ChatMsg, { role: 'step' }>
+
+/** Keep each run of answered steps beside the messages and document it belongs to. */
+function transcriptItems(messages: readonly ChatMsg[]) {
+  const items: (Exclude<ChatMsg, AnsweredStep> | { role: 'steps'; steps: AnsweredStep[] })[] = []
+  for (const message of messages) {
+    if (message.role !== 'step') {
+      items.push(message)
+      continue
+    }
+    const previous = items.at(-1)
+    if (previous?.role === 'steps') previous.steps.push(message)
+    else items.push({ role: 'steps', steps: [message] })
+  }
+  return items
+}
+
+function AnsweredSteps({ steps }: { steps: AnsweredStep[] }) {
+  const entries = steps.map((step, index) => (
+    <li key={index} className="flex items-baseline gap-2 text-secondary text-ink-muted">
+      <span aria-hidden="true" className="text-green">✓</span>
+      <span className="min-w-0 [overflow-wrap:anywhere]" title={`${step.title} · ${step.choice}`}><strong>{step.title}</strong> · {step.choice}</span>
+    </li>
+  ))
+  if (steps.length === 1) return <ul>{entries}</ul>
+  return (
+    <details className="group rounded-card bg-surface-muted">
+      <summary className="flex cursor-pointer list-none items-center gap-3 rounded-card px-4 py-3 text-content font-semibold [&::-webkit-details-marker]:hidden">
+        <span aria-hidden="true" className="text-green">✓</span>
+        {steps.length} steps completed
+        <span aria-hidden="true" className="ml-auto transition-transform group-open:rotate-180">⌄</span>
+      </summary>
+      <ul className="space-y-2 px-4 pb-4">{entries}</ul>
+    </details>
+  )
+}
+
 /** The edit chat's conversation: running requests, the messages and answered steps, and a reply on its way. */
 /** The conversation in the order it was said: messages, answered steps, document turns, and the instructions and
  *  questions kept for generation where they were said. `after` follows it, e.g. a reply still coming. */
@@ -44,7 +81,7 @@ export function ChatTranscript({ chat, empty, before, after }: { chat: SchemaCha
       {chat.messages.length === 0 && chat.recovery.running.length === 0 && !chat.loading && !before && !after && (
         <p className="text-secondary leading-relaxed text-ink-faint">{empty}</p>
       )}
-      {chat.messages.map((message, index) => message.role === 'instruction' ? (
+      {transcriptItems(chat.messages).map((message, index) => message.role === 'instruction' ? (
         <InstructionItem key={message.id} instructions={chat.instructions} id={message.id} messageClass={chatMessageClass} />
       ) : message.role === 'document' ? (
         // A turn to another Source Document: what follows was said about it.
@@ -53,12 +90,8 @@ export function ChatTranscript({ chat, empty, before, after }: { chat: SchemaCha
           <span className="min-w-0 truncate normal-case tracking-normal" title={message.name}>{message.name}</span>
           <span aria-hidden="true" className="h-px flex-1 bg-line" />
         </p>
-      ) : message.role === 'step' ? (
-        // An answered step folds to one line: what was asked and what the researcher chose.
-        <p key={index} className="flex min-w-0 items-baseline gap-1.5 self-stretch text-compact text-ink-muted">
-          <span aria-hidden="true" className="text-green">✓</span>
-          <span className="min-w-0 truncate" title={`${message.title} · ${message.choice}`}><span className="font-semibold text-ink">{message.title}</span> · {message.choice}</span>
-        </p>
+      ) : message.role === 'steps' ? (
+        <AnsweredSteps key={index} steps={message.steps} />
       ) : (
         <div key={index} className={`${chatMessageClass(message.role)} [overflow-wrap:anywhere]`}>{message.text}</div>
       ))}

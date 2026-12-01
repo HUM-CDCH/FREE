@@ -925,6 +925,68 @@ const reviewPage=(snapshotVersion=1,feedbackVersion=0)=>({extractionId:'extracti
 const pausedState={extractionId:'extraction',projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
   selection:{id:'selection',ordinal:1},pendingSelection:null,counts:{saved:3,inFlight:0}}
 
+it('names the unavailable support check when the other checks assessed the value', async () => {
+  const page = reviewPage()
+  const saved = page.values[0]!
+  const path = saved.path
+  saved.check = {protocol: 2, judgments: [
+    {technique: 'token', path, status: 'ok', label: 1},
+    {technique: 'embedding', path, status: 'ok', label: 1},
+  ], support: {protocol: 1, model: {}, judgments: [{path, status: 'unavailable', label: null}]}}
+  vi.mocked(readDurable).mockResolvedValue({state: pausedState, page} as never)
+  render(<Results attempt={{extractionId: 'extraction', strategy: 'CATALOG'} as ExtractionAttempt}
+    document={null} currentSchema={null} onEvidence={() => {}} />)
+  expect(await screen.findByText('The automatic support check could not run for 1 value. That says nothing about it.')).toBeVisible()
+})
+
+function readTitle(snapshotVersion: number, title: string, uncertain?: boolean, assessmentVersion = 0) {
+  const path = ['records', 0, 'title']
+  return {
+    state: {...pausedState, snapshotVersion, assessmentVersion, counts: {saved: 1, inFlight: 0}},
+    page: {...reviewPage(snapshotVersion), assessmentVersion, total: 1, reviewCounts: {required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0}, values: [{
+      ...reviewValue('title', title), grounding: 'grounded', links: [{resultPath: path, evidenceAnchorId: 'anchor', verbatim: true}],
+      check: uncertain === undefined ? undefined : {protocol: 2, judgments: [{technique: 'token', path, status: 'ok', label: uncertain ? 0 : 1}]},
+    }]},
+  } as never
+}
+
+it.each([false, true])('keeps the open snapshot’s token assessment when its value changes (originally flagged: %s)', async flagged => {
+  vi.mocked(readDurable).mockResolvedValue(readTitle(1, 'Old title', flagged))
+  const reader = createDurableReader(article)
+  render(<Results reader={reader} attempt={article} document={null} currentSchema={null} onEvidence={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', {name: 'Review one by one'}))
+  const card = within(screen.getByRole('region', {name: 'Review title'}))
+  expect(card.getByRole('heading', {name: 'Old title'})).toBeVisible()
+  vi.mocked(readDurable).mockResolvedValue(readTitle(2, 'New title', !flagged))
+  await act(async () => { await reader.refresh() })
+  expect(card.getByText(/A newer version of this value was saved/)).toBeVisible()
+  expect(card.getByRole('heading', {name: 'Old title'})).toBeVisible()
+  if (flagged) expect(card.getByText('Uncertain model reading.')).toBeVisible()
+  else expect(card.queryByText('Uncertain model reading.')).toBeNull()
+})
+
+it.each([1, 2])('keeps a late assessment and open draft when results %i arrive', async version => {
+  vi.mocked(readDurable).mockResolvedValue(readTitle(1, 'Old title'))
+  const reader = createDurableReader(article)
+  render(<Results reader={reader} attempt={article} document={null} currentSchema={null} onEvidence={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', {name: 'Review one by one'}))
+  const card = within(screen.getByRole('region', {name: 'Review title'}))
+  fireEvent.click(card.getByRole('button', {name: /^Edit/}))
+  fireEvent.change(card.getByRole('textbox', {name: 'Reviewed value'}), {target: {value: 'Unsaved draft'}})
+  expect(card.queryByText('Uncertain model reading.')).toBeNull()
+  vi.mocked(readDurable).mockResolvedValue(readTitle(1, 'Old title', true, 1))
+  await act(async () => { await reader.refresh() })
+  expect(card.getByText('Uncertain model reading.')).toBeVisible()
+  // A read can omit a check. A new snapshot can have a different judgment for the same value ID.
+  vi.mocked(readDurable).mockResolvedValue(version === 1
+    ? readTitle(1, 'Old title', undefined, 1) : readTitle(2, 'New title', false, 2))
+  await act(async () => { await reader.refresh() })
+  expect(card.getByRole('textbox', {name: 'Reviewed value'})).toHaveValue('Unsaved draft')
+  fireEvent.click(card.getByRole('button', {name: 'Cancel'}))
+  expect(card.getByRole('heading', {name: 'Old title'})).toBeVisible()
+  expect(card.getByText('Uncertain model reading.')).toBeVisible()
+})
+
 it.each(['ARTICLE', 'CATALOG'] as const)('reviews ungrounded true and false values before explicitly saving the %s review (#161)', async strategy => {
   const bool = (id: string, modelValue: boolean): DurablePage['values'][number] => ({...reviewValue(id, ''),
     node: {id, name: id, type: 'boolean'}, modelValue, grounding: 'ungrounded', processing: 'saved', correctionCompatibility: 'compatible'})
@@ -1266,6 +1328,52 @@ it('keeps a cut the researcher opens while the review is being saved',async()=> 
   await waitFor(()=>expect(vi.mocked(readDurable).mock.calls.length).toBeGreaterThan(reads))
 })
 
+it('updates the live rail and JSON export to reviewed immediately after Mark as reviewed without reload',async()=>{
+  const actualApi=await vi.importActual<typeof import('./durableExtractionApi')>('./durableExtractionApi')
+  vi.mocked(readDurable).mockImplementation(actualApi.readDurable)
+  vi.mocked(durableRequest).mockImplementation(actualApi.durableRequest)
+  let downloaded:Blob|null=null
+  vi.spyOn(URL,'createObjectURL').mockImplementation((blob:Blob|MediaSource)=>{downloaded=blob as Blob;return 'blob:mock'})
+  vi.spyOn(URL,'revokeObjectURL').mockImplementation(()=>{})
+  const clickSpy=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{})
+  let finalized=false
+  const baseValue={id:'doc-id',recordId:'record-1',fieldId:'doc_id',path:['records',0,'doc_id'],selectionId:'original',schemaRevisionId:'schema',
+    node:{id:'doc_id',name:'doc_id',type:'string'},modelValue:'SUR-1',evidence:[],links:[],grounding:'ungrounded',processing:'saved',lineage:[],
+    correction:{revision:1,feedbackVersion:11,decision:{action:'APPROVED' as const}},historicalCorrection:null}
+  const basePage={extractionId:'extraction',snapshotVersion:3,feedbackVersion:11,assessmentVersion:0,status:'COMPLETED',
+    reviewCounts:{required:1,toCheck:0,approved:1,edited:0,rejected:0},values:[baseValue],total:1,next:null,coverage:{},finalization:null,review:null}
+  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+    const url=String(input)
+    if(url==='/api/extractions/extraction/durable')return Response.json({
+      protocol:1,projectId:'project',extractionId:'extraction',strategy:'ARTICLE',status:'COMPLETED',controlVersion:1,pendingResume:false,
+      selection:{id:'original',ordinal:1,schemaTree:{recordDescription:'Doc',schemaNodes:[baseValue.node]},resolved:{startPage:null}},
+      pendingSelection:null,schemaRevisions:[],source:{},sourceRevisionId:'source-rev',snapshotVersion:3,assessmentVersion:0,assessmentAwaited:false,
+      feedbackVersion:11,latestFinalization:finalized?{id:'final-1',feedbackVersion:11}:null,counts:{inFlight:0,saved:1,pending:0},failure:null,records:null,recordsFinal:true,reading:[],attempt:null,
+    })
+    if(url.startsWith('/api/extractions/extraction/durable/values'))return Response.json({
+      ...basePage,finalization:finalized?{id:'final-1',snapshotVersion:3,feedbackVersion:11,createdAt:'2026-11-30T15:00:00.000Z'}:null,
+    })
+    if(url==='/api/extractions/extraction/durable/finalize'){finalized=true;return Response.json({snapshotVersion:3,feedbackVersion:11,decisionDigest:'digest'})}
+    return Response.json([])
+  }))
+  try {
+    render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE',sourceDocumentId:'doc'} as ExtractionAttempt} document={null} currentSchema={null} sourceDocumentName="article-long.pdf" onEvidence={()=>{}}/>)
+    fireEvent.click(await screen.findByRole('button',{name:'Mark as reviewed'}))
+    expect(await screen.findByText('Marked as reviewed.')).toBeVisible()
+    expect(screen.getByText('Reviewed')).toBeVisible()
+    expect(screen.getByText(/checked · reviewed/)).toBeVisible()
+    expect(screen.queryByRole('button',{name:'Mark as reviewed'})).toBeNull()
+    fireEvent.click(screen.getByRole('button',{name:'More result actions'}))
+    fireEvent.click(screen.getByRole('menuitem',{name:'Export…'}))
+    fireEvent.click(screen.getByRole('button',{name:'JSON file'}))
+    await waitFor(()=>expect(clickSpy).toHaveBeenCalled())
+    expect(JSON.parse(await downloaded!.text())).toMatchObject({resultsVersion:3,decisionsVersion:11,reviewed:true})
+  } finally {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  }
+})
+
 it('opens an explicit finalized cut and names the later live work beside it',async()=> {
   const current={...reviewPage(3,4)},historical={...reviewPage(1,2),finalization:{id:'final',snapshotVersion:1,feedbackVersion:2,createdAt:'2026-10-05T09:00:00.000Z'}}
   vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,snapshotVersion:3},page:current} as never)
@@ -1411,6 +1519,41 @@ it('picks a part of a composite value: its mark, its Evidence, and back to the w
   expect(marks().selected).toBe(tooth)
 })
 
+it('reveals each linked cell in a long Sections value when its Evidence is clicked',async()=>{
+  const path=['records',0,'sections']
+  const links=[0,1].map(index=>({evidenceAnchorId:'a_p1_s0',resultPath:[...path,index,'title'],precision:'segment'}))
+  const page=skeletPage(null,links)
+  const value=page.values[0]!
+  Object.assign(value,{fieldId:'sections',path,node:{id:'sections',name:'sections',type:'array',children:[
+    {id:'title',name:'title',type:'string'},
+  ]},modelValue:[{title:'Earlier section'},{title:'Later section'}]})
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page} as never)
+  const selection=createSelectionChannel(),onEvidence=vi.fn()
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={onEvidence}/>)
+  const row=await screen.findByRole('button',{name:/^To check Sections/i})
+  const pane=row.closest<HTMLElement>('.overflow-y-auto')!
+  const scrollTo=pane.scrollTo=vi.fn()
+  const geometry=vi.spyOn(HTMLElement.prototype,'getBoundingClientRect').mockImplementation(function(this:HTMLElement){
+    if(this===pane)return new DOMRect(0,0,350,100)
+    if(this.getAttribute('aria-label')?.includes('Earlier section'))return new DOMRect(0,320,350,20)
+    if(this.getAttribute('aria-label')?.includes('Later section'))return new DOMRect(0,900,350,20)
+    return new DOMRect(0,0,350,1000)
+  })
+  try {
+    const saved=selection.snapshot().marks!.savedLinks
+    for(const [index,title,top] of [[0,'Earlier section',280],[1,'Later section',860]] as const) {
+      const key=saved.find(item=>item.link===links[index])!.key
+      act(()=>{selection.select(key,false,'extraction')})
+      const cell=within(screen.getByRole('table',{name:'sections'})).getByRole('button',{name:new RegExp(title)})
+      expect(cell).toHaveAttribute('aria-pressed','true')
+      expect(scrollTo).toHaveBeenLastCalledWith({top,left:0,behavior:'auto'})
+      expect(cell).toHaveFocus()
+    }
+    expect(scrollTo).toHaveBeenCalledTimes(2)
+    expect(onEvidence).not.toHaveBeenCalled()
+  } finally {geometry.mockRestore()}
+})
+
 it('shows approval only for the saved cell at its named snapshot',async()=>{
   const {page}=await openSkelet()
   const path=['records',0,'skelet','dele',0,'note']
@@ -1447,6 +1590,39 @@ it('one-by-one advances to the next unread cell only once the current approval i
 
 const nrCell='skelet › dele › #1 › nr',noteCell='skelet › dele › #1 › note'
 const cellPath=(column:string)=>['records',0,'skelet','dele',0,column]
+
+it.each([false, true])('uses the selected cell’s approval for its explanation and the owner’s for whole-value actions (cell approved: %s)', async cellApproved => {
+  const ownerDecision = cellApproved ? null : {revision: 1, decision: {action: 'APPROVED', included: false, evidence: []}}
+  const page = skeletPage(ownerDecision, [skeletArt, {...skeletNote, verbatim: true}])
+  const path = cellPath('note')
+  const value = {...page.values[0], approvedCells: cellApproved ? [path] : [], check: {protocol: 2, judgments: [
+    {technique: 'token', path, status: 'ok', label: 0}, {technique: 'embedding', path, status: 'ok', label: 0},
+  ]}}
+  vi.mocked(readDurable).mockResolvedValue({state: pausedState, page: {...page, values: [value]}} as never)
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', {name: 'Review one by one'}))
+  const card = within(screen.getByRole('region', {name: 'Review skelet'}))
+  const cell = card.getByRole('button', {name: new RegExp('^' + noteCell + ': Tooth')})
+  if (cell.getAttribute('aria-pressed') !== 'true') fireEvent.click(cell)
+  expect(card.getByRole('heading', {name: 'Tooth'})).toBeVisible()
+  if (cellApproved) {
+    expect(card.queryByText('Uncertain model reading.')).toBeNull()
+    expect(card.queryByText('Unusual value for this field.')).toBeNull()
+    expect(card.getByText('Approved')).toBeVisible()
+    expect(card.getByRole('button', {name: /Approve value and next/})).toBeEnabled()
+    expect(card.getByRole('button', {name: /^Edit/})).toBeEnabled()
+    expect(card.getByRole('button', {name: /^Reject/})).toBeEnabled()
+  } else {
+    expect(card.getByText('Uncertain model reading.')).toBeVisible()
+    expect(card.getByText('Unusual value for this field.')).toBeVisible()
+    expect(card.queryByText('Approved')).toBeNull()
+    expect(card.getByText('Value approved')).toBeVisible()
+    expect(card.getByText('No individual approval recorded')).toBeVisible()
+    expect(card.getByRole('button', {name: 'Undo'})).toBeEnabled()
+    expect(card.queryByRole('button', {name: /Approve value and next/})).toBeNull()
+  }
+})
+
 /** Each cell save of `page`'s value answers with its receipt once `gate` opens; a read of the value after it holds
  *  every cell saved so far. Returns the saves requested. */
 const cellSaves=(page:DurablePage,gate?:Promise<unknown>)=> {
@@ -1492,6 +1668,40 @@ it('shows a cell approval in its review although another of its cells was chosen
   approveCell(noteCell)
   await screen.findByRole('button',{name:`${noteCell}: Tooth, approved`})
   expect(saves[1]).toMatchObject({expectedRevision:1,path:cellPath('note')})
+})
+
+it('labels top-level values and nested parts consistently across the header and one-by-one review, and places shortcut A on the cell button',async()=>{
+  const base=skeletPage(null,[skeletArt,skeletNote])
+  const extra=reviewValue('b','Second title') as unknown as DurablePage['values'][number]
+  const page={...base,values:[...base.values,extra],total:2,reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0}} as unknown as DurablePage
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,status:'COMPLETED'},page} as never)
+  const path=['records',0,'skelet','dele',0,'nr']
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined
+    ? {id:'cell',revision:1,feedbackVersion:1,included:false}
+    : {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1},extra]}) as never)
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  expect(await screen.findByText('of 2 values checked')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
+  expect(screen.getByText('Check first').parentElement).toHaveTextContent('Check first · 2 values left (4 parts)')
+
+  // On a reviewable cell of a mixed composite, shortcut A sits on the cell's Approve and next button, not whole-value Approve value and next.
+  const cellGroup=screen.getByRole('group',{name:`Decision for ${nrCell}`})
+  expect(within(cellGroup).getByRole('button',{name:/^Approve and next/})).toHaveTextContent('Approve and next A')
+  const wholeApprove=screen.getByRole('button',{name:/^Approve value and next/})
+  expect(wholeApprove.querySelector('kbd')).toBeNull()
+  expect(wholeApprove).toHaveTextContent(/^Approve value and next$/)
+
+  fireEvent.click(within(cellGroup).getByRole('button',{name:/^Approve and next/}))
+  await waitFor(()=>expect(screen.getByText('Check first').parentElement).toHaveTextContent('Check first · 2 values left (3 parts)'))
+  expect(screen.getByText('of 2 values checked')).toBeVisible()
+
+  // Whole-value approvals leave unapproved cells clearly labelled as cells left.
+  const approvedAllPage={...page,reviewCounts:{required:2,toCheck:0,approved:2,edited:0,rejected:0},
+    values:[{...page.values[0],approvedCells:[path],correction:{revision:2,feedbackVersion:2,decision:{action:'APPROVED'}}},{...extra,correction:{revision:1,feedbackVersion:2,decision:{action:'APPROVED'}}}]} as unknown as DurablePage
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,status:'COMPLETED',feedbackVersion:2},page:approvedAllPage} as never)
+  fireEvent.focus(window)
+  expect(await screen.findByText('of 2 values checked')).toBeVisible()
+  expect(await screen.findByText('The rest, in the document · 1 cell left')).toBeVisible()
 })
 
 it.each([['the list',false],['one-by-one review',true]] as const)('keeps the saved review that opened while a cell approval was being saved in %s',async(_view,oneByOne)=>{
@@ -1914,7 +2124,8 @@ it('learns from the approvals of this review: the rest of a kind returns to its 
   expect(said()).toBeUndefined()
   const first=screen.getByRole('region',{name:'Check first'})
   expect(within(first).getByRole('button',{name:/^To check d Title d.*Not an exact match, Record 4/})).toBeVisible()
-  expect(screen.getByText('to check first, then the rest')).toHaveTextContent('1 to check first, then the rest')
+  expect(within(first).getByRole('button',{name:/^To check e Title e.*From the rest of the document/})).toBeVisible()
+  expect(screen.getByRole('button',{name:'Show in their place'}).parentElement).toHaveTextContent('1 to check first, plus 1 from the rest')
   expect(durableRequest).toHaveBeenCalledTimes(3)
 })
 
@@ -1932,14 +2143,17 @@ it('keeps the learned order of the live page until an opened cut replaces it',as
   vi.mocked(readValues).mockReturnValue(historicalRead.promise)
   render(<Results attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
   const leading=()=>within(screen.getByRole('region',{name:'Check first'})).getAllByRole('button').map(row=>row.getAttribute('aria-label')!.match(/Title \w/)![0])
-  // The plain value comes early among the four to check first.
+  // The plain value comes early among the four to check first, and the strip counts both clearly.
   await waitFor(()=>expect(leading()).toEqual(['Title a','Title b','Title c','Title e','Title d']))
+  expect(screen.getByRole('button',{name:'Show in their place'}).parentElement).toHaveTextContent('4 to check first, plus 1 from the rest')
+  expect(within(screen.getByRole('region',{name:'Check first'})).getByText('From the rest of the document')).toBeVisible()
   fireEvent.click(await screen.findByRole('button',{name:'Open finalized review of results 1'}))
   expect(leading()).toEqual(['Title a','Title b','Title c','Title e','Title d'])
   // The saved cut shows its sequence as it was built.
   await act(async()=>historicalRead.resolve({...learningPage(),finalization:{id:'final',snapshotVersion:1,feedbackVersion:0}} as DurablePage))
   await screen.findByText(/Showing saved results 1/)
   expect(leading()).toEqual(['Title a','Title b','Title c','Title d'])
+  expect(screen.getByRole('button',{name:'Show in their place'}).parentElement).toHaveTextContent('4 to check first, then the rest')
 })
 
 it.each(['a','c'])('starts with the strongest reason from %s and keeps open drafts on their card',async(start)=>{
@@ -2016,9 +2230,11 @@ it('shows the one of the rest that follows the third value to check first where 
   render(<Results attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}}/>)
   const rows=within(await screen.findByRole('region',{name:'Check first'})).getAllByRole('button')
   expect(rows).toHaveLength(4)
-  expect(rows[3]).toHaveAccessibleName(/^To check f Title f/)
+  expect(rows[3]).toHaveAccessibleName(/^To check f Title f.*From the rest of the document/)
+  expect(screen.getByRole('button',{name:'Show in their place'}).parentElement).toHaveTextContent('3 to check first, plus 1 from the rest')
+  fireEvent.click(rows[3]!)
+  expect(within(screen.getByRole('region',{name:'Check first'})).getByText('From the rest of the document.')).toBeVisible()
   fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
-  fireEvent.click(within(screen.getByText('Up next').parentElement!).getByRole('button',{name:/Title f/}))
   expect(screen.getByRole('heading',{name:'Title f'})).toBeVisible()
   expect(screen.getByText('From the rest of the document.')).toBeVisible()
 })

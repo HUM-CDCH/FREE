@@ -265,6 +265,37 @@ it('CSV and XLSX keep disagreements explicit, including typed choices and batch 
   expect(cells(batch.getWorksheet('Disagreements')!)[1]).toEqual(['one.pdf',1,'year',null,1827,'p. 3','Not checked','Readings differ'])
 })
 
+it('includes individually approved table cells in single and batch workbook Evidence sheets', async () => {
+  const items: SchemaNode = {
+    id: 'items', name: 'items', type: 'array', children: [
+      { id: 'obs', name: 'observations', type: 'array', children: [
+        { id: 'sample_id', name: 'sample_id', type: 'string' },
+        { id: 'count', name: 'count', type: 'integer' },
+      ] },
+    ],
+  };
+  const cellPath = ['records', 0, 'items', 1, 'observations', 0, 'count'];
+  const itemsValue = value(0, items, [
+    { observations: [{ sample_id: 'S1', count: 10 }] },
+    { observations: [{ sample_id: 'S1', count: 42 }, { sample_id: 'S2', count: 9 }] },
+  ], {
+    grounding: 'grounded',
+    links: [{ evidenceAnchorId: 'a_p2_s9_r1_c1', resultPath: cellPath }],
+    approvedCells: [cellPath],
+    correction: { revision: 2, decision: { action: 'APPROVED' } },
+  });
+  const member = { extractionId: 'extraction', sourceDocumentId: 'one', sourceDocumentName: 'article-long.pdf', sourceRevisionId: 'source' };
+  const singleBook = await workbook(await durableExportBlob(fixed, [itemsValue], 'xlsx', root, 'article-long.pdf'));
+  const batchBook = await workbook(await durableBatchExportBlob({ batchExtractionId: 'batch' }, [member], [{ fixed, member, values: [itemsValue] }], 'xlsx', root));
+  for (const [book, expectedPrefix] of [[singleBook, []], [batchBook, ['article-long.pdf']]] as const) {
+    const rows = cells(book.getWorksheet('Evidence')!);
+    expect(rows.slice(1)).toHaveLength(2);
+    expect(rows[2]!.slice(0, expectedPrefix.length + 9)).toEqual([
+      ...expectedPrefix, 1, 'items.1.observations.0.count', 42, 'Approved', null, 'Evidence linked', 'a_p2_s9_r1_c1', 'historical', 'Individual cell approval.',
+    ]);
+  }
+});
+
 it('a batch export stops when a member\'s values cannot be read', async () => {
   vi.stubGlobal('fetch', vi.fn(async (input: string) => String(input).includes('/values')
     ? new Response('<html>Bad gateway</html>', { status: 502 })

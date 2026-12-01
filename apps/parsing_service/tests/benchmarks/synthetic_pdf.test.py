@@ -54,6 +54,8 @@ def test_byte_determinism_and_ground_truth(corpus, tmp_path):
     assert again == truth
     assert truth["expected"]["article"]["records"] == expected(truth, "article")
     assert truth["expected"]["catalog"]["records"] == expected(truth, "catalog")
+    assert next(n for n in truth["schemas"]["catalog"]["schemaNodes"] if n["name"] == "record_id").get("recordIdentity") is True
+    assert "recordIdentity" not in next(n for n in truth["schemas"]["article"]["schemaNodes"] if n["name"] == "items")["children"][0]
     assert (directory / "source.pdf").read_bytes() == (tmp_path / "again/source.pdf").read_bytes()
     changed = copy.deepcopy(truth)
     changed["annotations"][0]["value_text"] = "unprinted value"

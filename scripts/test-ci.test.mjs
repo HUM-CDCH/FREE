@@ -142,7 +142,7 @@ describe('CI without Python', () => {
     )
     assert.equal(
       scripts['test:all'],
-      'pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm test:safety && pnpm test:postgres && pnpm test:e2e && pnpm test:service',
+      'pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm test:safety && pnpm test:postgres && pnpm test:durable-replay && pnpm test:e2e && pnpm test:service',
     )
     assert.ok(!scripts['test:unit:node'].includes('parsing-service'))
     assert.ok(!scripts['test:postgres:node'].includes('parsing-service'))
@@ -171,7 +171,7 @@ describe('CI step reporting', () => {
   it('splits the chosen aggregate into its pnpm scripts', () => {
     assert.deepEqual(ciSteps(nodeEnvironment()), nodeSteps)
     assert.deepEqual(ciSteps(validEnvironment()), [
-      'typecheck', 'lint', 'build', 'test:unit', 'test:safety', 'test:postgres', 'test:e2e', 'test:service',
+      'typecheck', 'lint', 'build', 'test:unit', 'test:safety', 'test:postgres', 'test:durable-replay', 'test:e2e', 'test:service',
     ])
   })
 
@@ -239,7 +239,7 @@ describe('verify workflow', () => {
       parsingUrl: CI_DATABASE_URLS.parsing,
     })
     assert.deepEqual(ciSteps(environment), [
-      'typecheck', 'lint', 'build', 'test:unit', 'test:safety', 'test:postgres', 'test:e2e', 'test:service',
+      'typecheck', 'lint', 'build', 'test:unit', 'test:safety', 'test:postgres', 'test:durable-replay', 'test:e2e', 'test:service',
     ])
     // The service container creates the project store; test:ci migrates both Studio targets itself.
     assert.match(job('verify'), /POSTGRES_DB: free_test_project_store$/m)

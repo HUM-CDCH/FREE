@@ -150,7 +150,7 @@ export default function AppFrame({
 }: AppFrameProps) {
   const [navOpen, setNavOpen] = useState(true)
   const [narrowNavOpen, setNarrowNavOpen] = useState(false)
-  const [navWidth, setNavWidth] = useState(212)
+  const [customNavWidth, setNavWidth] = useState<number | null>(null)
   const navElement = useRef<HTMLDivElement>(null)
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const [providersOpen, setProvidersOpen] = useState(false)
@@ -181,6 +181,7 @@ export default function AppFrame({
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  const navWidth = customNavWidth ?? Math.round(Math.max(212, Math.min(290, viewportWidth * 0.151)))
   const narrowViewport = viewportWidth < 860
   // On a narrow viewport the rail is an overlay, so anything that moves the
   // researcher somewhere else also dismisses it.
@@ -471,21 +472,21 @@ export default function AppFrame({
         data-project-rail
         ref={navElement}
         style={{ width: 'var(--nav-width)', '--nav-width': `${effectiveNavWidth}px` } as React.CSSProperties}
-        className={`flex shrink-0 flex-col overflow-hidden border-r border-line bg-surface transition-[width] duration-200 motion-reduce:transition-none ${
+        className={`flex shrink-0 flex-col overflow-hidden group/nav border-r border-line/60 bg-navigation transition-[width] duration-200 motion-reduce:transition-none ${
           narrowViewport
             ? 'fixed inset-y-0 left-0 z-46 shadow-xl'
             : 'relative'
         }`}
       >
         <div
-          className={`flex h-14 shrink-0 items-center gap-2.5 border-b border-line ${
-            effectiveNavOpen ? 'justify-start px-4' : 'justify-center px-2'
+          className={`flex h-14 shrink-0 items-center gap-2.5 ${
+            effectiveNavOpen ? 'justify-start px-6' : 'justify-center px-2'
           }`}
         >
           <a
             href={browserStudioPath('/projects')}
             aria-label="Studio home"
-            className="outline-none"
+            className="inline-flex items-center rounded-control outline-none"
             onClick={(event) => {
               if (
                 event.button !== 0 ||
@@ -500,11 +501,7 @@ export default function AppFrame({
             }}
           >
             {effectiveNavOpen ? (
-              <img
-                src={browserStudioPath('/free-logo.png')}
-                alt=""
-                className="size-20 shrink-0 -translate-y-1 object-contain"
-              />
+              <img src={browserStudioPath('/free-logo.png')} alt="" className="h-12 w-[104px] shrink-0 object-contain" />
             ) : (
               <img
                 src={browserStudioPath('/favicon.png')}
@@ -516,7 +513,7 @@ export default function AppFrame({
           {effectiveNavOpen && (
             <button
               data-rail-toggle
-              className="ml-auto cursor-pointer rounded-sm p-1 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
+              className="ml-auto cursor-pointer rounded-sm [@media(hover:hover)]:opacity-0 group-hover/nav:opacity-100 focus-visible:opacity-100 p-1 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
               type="button"
               aria-label="Collapse projects"
               title="Collapse projects"
@@ -556,9 +553,7 @@ export default function AppFrame({
           onKeyDown={(event) => {
             if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
             event.preventDefault()
-            setNavWidth((width) =>
-              clampNavWidth(width + (event.key === 'ArrowLeft' ? -10 : 10)),
-            )
+            setNavWidth(clampNavWidth(navWidth + (event.key === 'ArrowLeft' ? -10 : 10)))
           }}
         />
       )}

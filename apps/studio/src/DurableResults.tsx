@@ -26,7 +26,7 @@ import { durableRailModel, durableRailRow, reviewState, evidenceColorVars, field
 import { provisionalMarks } from './provisionalMarks'
 import { recordBlocks, type RecordBlock } from './recordBlocks'
 import type { MarkInfo } from './useEvidenceOverlays'
-import { checkFirst, hasPriority, nextToCheck, oneByOneQueue, previousInQueue, rowReason, type QueueItem } from './reviewQueue'
+import { checkFirst, hasPriority, nextToCheck, oneByOneQueue, previousInQueue, reviewReason, rowReason, type QueueItem } from './reviewQueue'
 import { useReviewLearning, type ReviewMove } from './reviewLearning'
 import { fieldWords, passesFilter, shownValue, stateLabel, type RailRecord, type RailRow, type ValueFilter } from './reviewVocabulary'
 import type { EvidenceLink } from 'extraction/durable-types'
@@ -43,14 +43,14 @@ const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
 const ACTIVE:ReadonlySet<string>=new Set(['QUEUED','RUNNING','PAUSING','STOPPING'])
 
-function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellsChanged,order,notice,onKeep}:{
+function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellsChanged,order,notice,onKeep}:{
   id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onClose:()=>void;
   /** Shared list and one-by-one order. */
   order?:{priority:boolean;onToggle:()=>void};notice?:ReviewMove|null;onKeep?:(reason:string)=>void;
   /** The results shown now hold another version of this value; the open review stays on its own. */
   newer?:boolean;
   focus:boolean;onNext:()=>void;onPrevious:()=>void;onGo:(key:string)=>void;
-  queue:readonly QueueItem[];blocked:ReadonlySet<string>;readOnly?:boolean;
+  queue:readonly QueueItem[];valuesLeft?:number;sameSnapshot:boolean;blocked:ReadonlySet<string>;readOnly?:boolean;
 
   keyboardRoot:RefObject<HTMLDivElement|null>;headerSlot?:HTMLElement|null;
   menuOpen:boolean;detailsOpen:boolean;exportOpen:boolean;onCloseOverlay:(overlay:'menu'|'drawer'|'dialog')=>void;
@@ -70,7 +70,9 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const savePending=savingCell||state.matches('saving')||state.matches('undoing')||state.matches('saved')
   useEffect(()=>{if(!savePending)onSaveEnd()},[savePending,onSaveEnd])
   // A new assessment changes the reason shown in an open detail without replacing its decision or draft.
-  const row=durableRailRow({...state.context.value,check:value.check},document,part)
+  const baseRow=durableRailRow({...state.context.value,check:value.check},document,part)
+  const queueItem=sameSnapshot?queue.find(item=>item.key===(part?.key??value.id)):undefined
+  const row=order?.priority&&queueItem?.early&&!reviewReason(baseRow)?{...baseRow,early:true as const}:baseRow
   const busy=savingCell||state.matches('saving')||state.matches('reloading')||state.matches('undoing')
   // An edit is guidance for the model's later calls by default (`reviewDraft`): the researcher's fix reaches its context.
   const decide=(action:'APPROVED'|'EDITED'|'REJECTED'|'PENDING',edited?:unknown)=> {
@@ -144,7 +146,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   })
   return <section aria-label={`Review ${fieldWords(value.node.name)}`} className="space-y-2">
     <div>
-      {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
+      {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} valuesLeft={valuesLeft} sameSnapshot={sameSnapshot} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
         recordLabel={recordLabel}
         headingRef={headingRef} onNext={onNext} onPrevious={onPrevious} onGo={onGo}/>
         :<ReviewRow {...common} row={row} selected pinned={false} onSelect={onClose} canDecide={!busy&&!readOnly&&Boolean(row.retained?.reviewable||row.retained?.fillable)}
@@ -464,7 +466,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const pageBehindState=!pinned&&Boolean(state&&latestPage&&(
     latestPage.snapshotVersion<state.snapshotVersion
     ||(latestPage.snapshotVersion===state.snapshotVersion&&(latestPage.feedbackVersion<state.feedbackVersion
-      ||(latestPage.assessmentVersion??0)<(state.assessmentVersion??0)))
+      ||(latestPage.assessmentVersion??0)<(state.assessmentVersion??0)
+      ||(state.latestFinalization!==undefined&&(latestPage.finalization?.id??latestPage.review?.id??null)!==(state.latestFinalization?.id??null))))
   ))
   const livePage=!pinned||Boolean(loadedCut?.kept)
   // A receipt informs this snapshot's review order only until its value is read at that revision or later.
@@ -612,8 +615,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       selectValue(request.key,true)
     }
   },[request,id,page,railOpen,selection,choose,selectValue])
-  // The selected row has expanded and its record is now open. Move only the
-  // Results pane, once per explicit Evidence click, never on a background read.
+  // Once the record and review are open, reveal the linked part or value in Results.
+  // An explicit Evidence click moves the pane once.
   useEffect(()=>{
     const container=resultsContainer.current,key=pendingReveal.current
     if(!container||!key||review?.value.id!==markValueId(key)||focus||!railOpen)return
@@ -621,8 +624,11 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     const row=rows.find(element=>element.dataset.resultKey===key)??rows.find(element=>element.dataset.resultKey===markValueId(key))
     if(!row)return
     pendingReveal.current=null
-    scrollWithinPane(container,row)
-    row.querySelector<HTMLButtonElement>('button')?.focus({preventScroll:true})
+    const part=[...row.querySelectorAll<HTMLButtonElement>('[data-result-part-key]')]
+      .find(button=>button.dataset.resultPartKey===key)
+    scrollWithinPane(container,part??row)
+    const button=part??row.querySelector<HTMLButtonElement>('button')
+    button?.focus({preventScroll:true})
   },[review,focus,railOpen,passageKeys])
   useEffect(()=> {
     if(!model||!page||!id)return
@@ -784,7 +790,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     const cut={snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}
     void durableRequest(`${durableRoot(id)}/finalize`,cut).then(async()=>{
       if(pinnedRef.current&&generation===readGenerations.current.snapshot)await selectPage(historical?cut:{snapshotVersion:cut.snapshotVersion})
-      else await reader.refresh()
+      else await reader.refresh({forcePage:true})
       setError(null);setNotice('Marked as reviewed.')
       onReviewFinalized?.()
       then?.()
@@ -867,10 +873,18 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     else if(markValueId(next)!==value.id)selectValue(next)
     else setPart(next)
   }
-  const openValue=review&&shownVersion&&page.snapshotVersion===review.version?{...review.value,check:shownVersion.check}:review?.value
-  const valueReview=review&&openValue&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={openValue} snapshotVersion={review.version} document={document}
-    recordLabel={recordOf(review.value.id)} newer={Boolean(shownVersion)&&!sameValue(review.value,shownVersion!)} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
-    order={order} notice={focus?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
+  const sameSnapshot=page.snapshotVersion===review?.version
+  // Keep an assessment that arrives after opening the card when the results advance to another snapshot.
+  if(review&&sameSnapshot&&shownVersion?.check&&shownVersion.check!==review.value.check){
+    setReview({...review,value:{...review.value,check:shownVersion.check}})
+  }
+  const hasParts=queue.some(item=>item.key!==item.ownerKey)
+  const savingOpenOwners=new Set([...model.document,...model.records.flatMap(record=>record.rows)]
+    .filter(row=>row.kind==='to-check'&&(blocked.has(row.key)||confirmed.has(row.key))).map(row=>row.key)).size
+  const valuesLeft=Math.max(0,counts.toCheck-savingOpenOwners)
+  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
+    recordLabel={recordOf(review.value.id)} newer={Boolean(shownVersion)&&!sameValue(review.value,shownVersion!)} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} valuesLeft={valuesLeft} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
+    sameSnapshot={sameSnapshot} order={order} notice={focus&&sameSnapshot?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
     menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical}/>
   const linkedKeys=new Set(passageKeys.flatMap(key=>[key,markValueId(key)]))
   const anchoredKey=listAnchor&&review?.value.id===markValueId(listAnchor)?listAnchor:null
@@ -908,7 +922,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   return <div ref={keyboardRoot} className="relative flex h-full min-h-0 flex-col"
     onKeyDown={event=>{if((!focus||readOnly||!review)&&event.key==='Escape'&&menuOpen&&!event.defaultPrevented&&!event.repeat&&!event.altKey&&!event.ctrlKey&&!event.metaKey&&!event.currentTarget.closest('[hidden]')){event.preventDefault();setMenuOpen(false)}}}>
     <ResultsHeader status={status} slot={headerSlot}
-      counts={counts} running={active} reviewSaved={reviewed==='reviewed'} changedAfterReview={reviewed==='changed'} readOnlyNote={readOnly?'Saved review, view only.':undefined}
+      counts={counts} running={active} hasParts={hasParts} reviewSaved={reviewed==='reviewed'} changedAfterReview={reviewed==='changed'} readOnlyNote={readOnly?'Saved review, view only.':undefined}
       actions={{oneByOne:!readOnly&&!focus?{disabled:queue.length===0?(active?'Available once a record is read':'Nothing to review here'):nextToCheck(queue,null,blocked)===null?'Nothing left to check here':null}:null,
         saveReview:canSave?'Mark as reviewed':null,list:focus}}
       chips={!focus} filter={filter} onFilter={setFilter} detailsOpen={detailsOpen} menuOpen={menuOpen} menuRef={menuButton}
@@ -981,7 +995,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {review&&(focus||!inline)&&<div data-result-key={review.value.id} style={evidenceColorVars(fieldColor(fieldOrder,review.value.node.name))} className="space-y-2 border-b border-line pb-3">{valueReview}</div>}
       {focus&&!review&&<p role="status" className="py-4 text-center text-secondary">All saved values are checked. New ones show up here as they arrive.</p>}
       {!focus&&(article&&page.total===0&&active?<p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">Reading the document…</p>
-        :<ReviewList model={model} article={article} finding={!article&&page.total===0&&active&&!state.records} filter={filter}
+        :<ReviewList model={model} article={article} hasParts={hasParts} finding={!article&&page.total===0&&active&&!state.records} filter={filter}
           selectedKey={inlineKey} linkedKeys={linkedKeys} selection={selection} isOpen={isOpen} prioritized={prioritized} order={order} documentRecords={!wantReading} moves={learning.moves} onKeep={learning.keep}
           onToggle={record=>setToggledRecords(previous=>new Map(previous).set(record.key!,!isOpen(record)))} renderRow={renderValue}>
           {inline&&valueReview&&createPortal(valueReview,reviewHost)}
