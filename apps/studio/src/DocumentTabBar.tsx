@@ -92,10 +92,10 @@ function DocumentTabBar({
             role="tab"
             aria-selected={active}
             tabIndex={0}
-            className={`group flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-control inset-ring px-1.5 py-2 outline-none transition-colors ${
+            className={`group flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1.5 relative rounded-control px-1.5 py-2 outline-none transition-colors ${
               active
-                ? 'inset-ring-line-strong text-ink'
-                : 'inset-ring-line/70 text-ink-muted hover:bg-canvas/60 hover:text-ink'
+                ? 'text-ink after:absolute after:inset-x-1.5 after:bottom-0 after:h-px after:bg-accent/60'
+                : 'text-ink-muted hover:bg-canvas/60 hover:text-ink'
             }`}
             onClick={() => onActivate(tab.sourceDocumentId)}
             onKeyDown={(event) => {
