@@ -75,7 +75,7 @@ function DocumentTabBar({
   navigationToggle,
 }: DocumentTabBarProps) {
   return (
-    <div className="flex min-h-[52px] shrink-0 items-center gap-2 bg-surface px-2 sm:px-6">
+    <div className="flex min-h-[52px] shrink-0 items-center gap-2 border-b border-line/60 bg-surface px-2 sm:px-6">
       {navigationToggle}
       {projectName !== null && (
         <ProjectChip name={projectName} onNavigateProject={onNavigateProject} onBackToBatch={onBackToBatch} />

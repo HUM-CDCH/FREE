@@ -31,6 +31,14 @@ it('aligns a result taller than its pane at the top so its field and controls ar
   expect(container.scrollTo).toHaveBeenCalledWith({top:892,left:0,behavior:'auto'})
 })
 
+it('brings an item out from under the strip the pane keeps clear at its top',()=>{
+  const {container,element}=pane(20)
+  container.scrollTop=500
+  vi.stubGlobal('getComputedStyle',()=>({scrollPaddingTop:'80px'}))
+  scrollWithinPane(container,element)
+  expect(container.scrollTo).toHaveBeenCalledExactlyOnceWith({top:500+20-80-210,left:0,behavior:'smooth'})
+})
+
 it('respects reduced motion for short hops',()=>{
   vi.stubGlobal('matchMedia',vi.fn(()=>({matches:true})))
   const {container,element}=pane(650)

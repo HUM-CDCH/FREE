@@ -2,8 +2,10 @@
 export function scrollWithinPane(container: HTMLElement, element: HTMLElement | DOMRect) {
   const view = container.getBoundingClientRect(), target = element instanceof HTMLElement ? element.getBoundingClientRect() : element
   if (!view.width || !view.height) return
-  if (target.top >= view.top && target.bottom <= view.bottom && target.left >= view.left && target.right <= view.right) return
-  const deltaY = target.top - view.top - Math.max(8, (view.height - target.height) / 2)
+  // The pane's scroll-padding-top is the strip its floating toolbar covers: a target under it is not in view.
+  const top = view.top + (parseFloat(getComputedStyle(container).scrollPaddingTop) || 0)
+  if (target.top >= top && target.bottom <= view.bottom && target.left >= view.left && target.right <= view.right) return
+  const deltaY = target.top - top - Math.max(8, (view.bottom - top - target.height) / 2)
   const deltaX = target.left - view.left - Math.max(0, (view.width - target.width) / 2)
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
   container.scrollTo({

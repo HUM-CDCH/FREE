@@ -64,5 +64,9 @@ export const ClearGlyph = () => <Glyph><path d="m8 7 3.5-5a1 1 0 0 1 1.7 1l-2.7 
 export const OpenGlyph = () => <Glyph><path d="M8 3H3v10h10V8M9 2h5v5M14 2 7.5 8.5" /></Glyph>
 export const SendGlyph = () => <Glyph><path d="m1.5 7 13-5-4.5 12-2.4-4.5L1.5 7ZM7.6 9.5 14 2.5" /></Glyph>
 export const ListGlyph = () => <Glyph strokeWidth={1.5}><path d="M3 4h10M3 8h10M3 12h10" /></Glyph>
-export const UndoGlyph = () => <Glyph><path d="M5.5 4L3 6.5 5.5 9M3 6.5h6.5a3.5 3.5 0 010 7H7" /></Glyph>
+export const MinusGlyph = () => <Glyph><path d="M3.5 8h9" /></Glyph>
+export const PlusGlyph = () => <Glyph><path d="M8 3.5v9M3.5 8h9" /></Glyph>
+export const PreviousGlyph = () => <Glyph><path d="M9.5 4.5 6 8l3.5 3.5" /></Glyph>
+export const NextGlyph = () => <Glyph><path d="M6.5 4.5 10 8l-3.5 3.5" /></Glyph>
+export const UndoGlyph =() => <Glyph><path d="M5.5 4L3 6.5 5.5 9M3 6.5h6.5a3.5 3.5 0 010 7H7" /></Glyph>
 export const DisclosureGlyph = ({ open }: { open: boolean }) => <Glyph className={`transition-transform motion-reduce:transition-none ${open ? '' : '-rotate-90'}`}><path d="M4.5 6.5l3.5 3.5 3.5-3.5" /></Glyph>

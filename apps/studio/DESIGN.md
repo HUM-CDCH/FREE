@@ -97,6 +97,12 @@ The shared primitives are exported from [`src/ui/index.ts`](src/ui/index.ts).
 - **Variants**: the open tab uses `bg-accent-soft text-accent` with a fine `accent/25` edge; the others rest on `bg-surface-muted` in muted ink. Both share one weight, so choosing a tab moves no neighbour.
 - **States**: hover darkens the fill and turns the text to ink. The open tab always shows its close; the others show it on hover or focus, in space they already hold. Tabs narrow to a minimum width before the strip scrolls.
 
+### Document toolbar
+- **Placement**: a card floating over the top of the document area, as far below the header as from the pane's sides, never touching the header. The header ends in a hairline. The PDF and the Markdown scroll under the card and fade out behind it. At the top of the document the first page starts below the card, and a page jump or a focused Evidence lands clear of it (the scrollers' `scroll-padding-top`). The thumbnail rail is a second card under it.
+- **Structure**: page controls (thumbnails, pager), a hairline, view controls (zoom, fit width), then Evidence marks and the document view at the far end, which wrap together in a narrow pane. Every control is 32px tall.
+- **Variants**: icon buttons share `tool-button` (`index.css`): no border at rest, `bg-surface-muted` and ink on hover, the same fill while pressed. Values sit in hairline fields: the page number, and the zoom percentage with its presets caret, where the percentage resets the zoom.
+- **States**: glyphs are SVG from `src/ui/icons.tsx`, never text characters, so they centre in their buttons.
+
 ### Action Button
 - **Structure**: compact rounded button with border.
 - **Variants**: green positive, danger, surface secondary, rounded pill; `outline-positive` (green text and icon, `border-green/40`, `--color-green-soft` on hover) and `outline-danger` (the same in danger) for the rail's positive and destructive actions; `ghost` (muted text, no border, surface-muted on hover) for quiet text actions; disabled is a line fill. Secondary and pill hover to ink on `line-strong`/`surface-muted`, never to terracotta; only their focus ring is terracotta.
