@@ -31,7 +31,8 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
     return (
       <section aria-label={title} className="flex min-h-0 flex-1 flex-col bg-chat">
         {actions && <div className="flex shrink-0 items-center justify-end gap-1.5 px-4 pt-1.5">{actions}</div>}
-        <div ref={bodyRef} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3.5 py-4">{children}</div>
+        {/* Messages scrolled up fade out over the top padding, so no line is cut flush against what stands above. */}
+        <div ref={bodyRef} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3.5 py-4 [mask-image:linear-gradient(to_bottom,transparent,black_1rem)]">{children}</div>
         {bar}
         {/* A step card can carry the composer itself (its way past the step); the drawer then draws none. */}
         {composer != null && <ChatComposer>{composer}</ChatComposer>}

@@ -245,7 +245,7 @@ describe('RightRail Results', () => {
     const onViewChange = vi.fn()
     renderRail({ extraction: { ...defaultController, attempt }, onViewChange })
     const context = screen.getByRole('navigation', { name: 'Template and results' })
-    fireEvent.click(within(context).getByRole('button', { name: 'Open results: test.pdf · paused' }))
+    fireEvent.click(within(context).getByRole('button', { name: 'Open results: paused · test.pdf' }))
     expect(onViewChange).toHaveBeenLastCalledWith('results')
     fireEvent.click(within(context).getByRole('button', { name: 'Open template: 2 fields · Article' }))
     expect(onViewChange).toHaveBeenLastCalledWith('schema')

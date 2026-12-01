@@ -51,12 +51,16 @@ function transcriptItems(messages: readonly ChatMsg[]) {
 }
 
 function AnsweredSteps({ steps }: { steps: AnsweredStep[] }) {
-  const entries = steps.map((step, index) => (
-    <li key={index} className="flex items-baseline gap-2 text-secondary text-ink-muted">
-      <span aria-hidden="true" className="text-green">✓</span>
-      <span className="min-w-0 [overflow-wrap:anywhere]" title={`${step.title} · ${step.choice}`}><strong>{step.title}</strong> · {step.choice}</span>
-    </li>
-  ))
+  const entries = steps.map((step, index) => {
+    // A choice named as its step ("Approve template · Approve template") is said once.
+    const choice = step.choice === step.title ? '' : ` · ${step.choice}`
+    return (
+      <li key={index} className="flex items-baseline gap-2 text-secondary text-ink-muted">
+        <span aria-hidden="true" className="text-green">✓</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]" title={`${step.title}${choice}`}><strong>{step.title}</strong>{choice}</span>
+      </li>
+    )
+  })
   if (steps.length === 1) return <ul>{entries}</ul>
   return (
     <details className="group rounded-card bg-surface-muted">

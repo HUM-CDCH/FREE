@@ -261,7 +261,8 @@ function RightRail({
     : schemaReady ? [`${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`, scopeWord].filter(Boolean).join(' · ')
       : 'Not created yet'
   // The schema is the project's; results are one document's, named so the chat never reads as that document's own.
-  const resultsDetail = `${sourceDocumentName} · ${shown ? shown.executionStatus.toLowerCase() : 'not run yet'}`
+  // The status leads: the line truncates, and a long file name must not push it out of view.
+  const resultsDetail = `${shown ? shown.executionStatus.toLowerCase() : 'not run yet'} · ${sourceDocumentName}`
   // Each workflow line's own action, reachable whatever step the chat is on: (re)generating the template, or (re)running
   // this document's extraction. What blocks one is said on it.
   const readOnly = inspection.readOnly
@@ -358,15 +359,16 @@ function RightRail({
                 <h3 className="font-bold text-ink">Extraction completed</h3>
                 <p className="mt-0.5 text-secondary text-ink-muted">
                   Template: {shown.strategy === 'ARTICLE' ? 'Article' : 'Catalog'}
-                  {resultCount != null && <> · Results: {resultCount} {shown.strategy === 'ARTICLE' ? (resultCount === 1 ? 'field' : 'fields') : (resultCount === 1 ? 'value' : 'values')}</>}
+                  {resultCount != null && <> · <span className="whitespace-nowrap">Results: {resultCount} {shown.strategy === 'ARTICLE' ? (resultCount === 1 ? 'field' : 'fields') : (resultCount === 1 ? 'value' : 'values')}</span></>}
                 </p>
               </div>
               {generateAction && <button type="button" aria-label={generateAction.name} title={generateAction.reason ?? generateAction.name}
                 disabled={generateAction.disabled} onClick={generateAction.run} className={iconButtonClass}>{generateAction.label}</button>}
             </div>
-            <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9">
-              <Button className="flex-1" aria-label={`Open template: ${schemaDetail}`} onClick={() => onViewChange('schema')}>View template</Button>
-              <Button variant="primary" className="flex-1" aria-label={`Open results: ${resultsDetail}`} onClick={() => onViewChange('results')}>Open results</Button>
+            {/* A button that does not fit takes the next row whole: no label breaks inside its button. */}
+            <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9 [&>button]:flex-auto [&>button]:whitespace-nowrap">
+              <Button aria-label={`Open template: ${schemaDetail}`} onClick={() => onViewChange('schema')}>View template</Button>
+              <Button variant="primary" aria-label={`Open results: ${resultsDetail}`} onClick={() => onViewChange('results')}>Open results</Button>
               {runAction && <Button aria-label={runAction.name} title={runAction.reason ?? runAction.name} disabled={runAction.disabled} onClick={runAction.run}><AgainIcon /> Re-run extraction</Button>}
             </div>
           </> : <>
