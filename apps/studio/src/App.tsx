@@ -492,11 +492,9 @@ export function DocumentWorkspace({
           return
         }
 
-        // Open at a readable paper width. PDF.js scales the canvas and the evidence layers together.
-        const availableWidth = containerRef.current?.clientWidth ?? 0
-        const naturalWidth = firstPage?.getViewport({ scale: 96 / 72 }).width
-        pdfViewer.currentScaleValue = naturalWidth && availableWidth > 32
-          ? String(Math.min(1, Math.min(724, availableWidth - 32) / naturalWidth))
+        // Open fitted to the pane width. PDF.js scales the canvas and the evidence layers together.
+        pdfViewer.currentScaleValue = firstPage && (containerRef.current?.clientWidth ?? 0) > 32
+          ? 'page-width'
           : String(pdfViewer.currentScale)
         setZoomPercent(Math.round(pdfViewer.currentScale * 100))
         setLoadState({ status: 'ready', pageCount: pdf.numPages })

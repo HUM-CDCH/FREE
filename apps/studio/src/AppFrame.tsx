@@ -513,7 +513,7 @@ export default function AppFrame({
           {effectiveNavOpen && (
             <button
               data-rail-toggle
-              className="ml-auto cursor-pointer rounded-sm [@media(hover:hover)]:opacity-0 group-hover/nav:opacity-100 focus-visible:opacity-100 p-1 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
+              className="ml-auto cursor-pointer rounded-sm p-1 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
               type="button"
               aria-label="Collapse projects"
               title="Collapse projects"
@@ -652,7 +652,7 @@ export default function AppFrame({
               </Suspense>
             </RouteLoadBoundary>
           ) : route.kind === 'root' ? (
-            <StudioHome onNavigate={onNavigate} />
+            <StudioHome onNavigate={onNavigate} onOpenSourceDocument={openSourceDocument} />
           ) : (
             <EmptyWorkspace
               route={route}

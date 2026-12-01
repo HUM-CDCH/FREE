@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState, type MouseEvent } from 'react'
 import type { NavigableRoute } from '../projectNavigation'
 import type { ProjectContext } from './transport'
 import { Button, EmptyState, Overline, PhaseProgress } from '../ui'
@@ -87,6 +87,8 @@ function FolderIcon() {
  * the window, so a viewport breakpoint promotes to three columns while the pane
  * is still too narrow for them and collapses the name track to nothing.
  */
+const PAGE_SIZE = 20
+
 const projectColumns =
   'grid-cols-1 @2xl:grid-cols-[minmax(0,1fr)_15rem_6.5rem]'
 
@@ -140,12 +142,61 @@ function FirstRun({ onCreate }: { onCreate: () => void }) {
  */
 export function StudioHome({
   onNavigate,
+  onOpenSourceDocument,
 }: {
   onNavigate: (route: NavigableRoute) => void
+  onOpenSourceDocument: (projectContextId: string, sourceDocumentId: string, name: string) => void
 }) {
-  const { projects, recentActivity, listState, retryList, createProject } =
+  const { projects, recentActivity, listState, retryList, createProject, branches, loadBranch } =
     useProjectContexts()
   const [creating, setCreating] = useState(false)
+  const [query, setQuery] = useState('')
+  const needle = query.trim().toLowerCase()
+  const searching = needle !== ''
+
+  // shortcut: reads every project's Source Documents through the rail's branch cache; add a server-side search
+  // endpoint when projects number in the hundreds.
+  useEffect(() => {
+    if (searching) for (const project of projects) loadBranch(project.projectContextId)
+  }, [searching, projects, loadBranch])
+
+  const matches = searching
+    ? projects.flatMap((project) => {
+        const branch = branches[project.projectContextId]
+        return branch?.status === 'ready'
+          ? branch.detail.sourceDocuments
+              .filter((document) => document.name.toLowerCase().includes(needle))
+              .map((document) => ({ project, document }))
+          : []
+      })
+    : []
+  const [page, setPage] = useState(0)
+  const total = searching ? matches.length : projects.length
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  // Clamped, not reset in an effect: a shrinking list (new query, deletion) lands on its last page.
+  const shownPage = Math.min(page, pageCount - 1)
+  const pageStart = shownPage * PAGE_SIZE
+  const onPage = <T,>(items: T[]) => items.slice(pageStart, pageStart + PAGE_SIZE)
+  const goTo = (next: number, event: MouseEvent<HTMLElement>) => {
+    setPage(next)
+    event.currentTarget.closest('.overflow-y-auto')?.scrollTo({ top: 0 })
+  }
+  const pager = pageCount > 1 && (
+    <nav aria-label="Pages" className="mt-4 flex items-center justify-end gap-3 text-[11px] text-ink-faint">
+      <span>
+        {pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, total)} of {total}
+      </span>
+      <Button variant="secondary" size="sm" disabled={shownPage === 0} onClick={(event) => goTo(shownPage - 1, event)}>
+        Previous
+      </Button>
+      <Button variant="secondary" size="sm" disabled={shownPage >= pageCount - 1} onClick={(event) => goTo(shownPage + 1, event)}>
+        Next
+      </Button>
+    </nav>
+  )
+  const unread = projects.filter((project) => branches[project.projectContextId]?.status !== 'ready')
+  const pending = unread.filter((project) => branches[project.projectContextId]?.status !== 'error').length
+  const failed = unread.length - pending
 
   const open = (projectContextId: string) =>
     onNavigate({ kind: 'project', projectContextId, tab: 'sources' })
@@ -226,6 +277,59 @@ export function StudioHome({
         ) : (
           <div className="flex items-start gap-16">
             <div className="min-w-0 flex-1">
+              <div className="relative mb-6">
+                <svg
+                  aria-hidden="true"
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 20 20"
+                  fill="none"
+                >
+                  <circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" strokeWidth="1.5" />
+                  <path d="m13 13 4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+                <input
+                  className="h-9 w-full rounded-md border border-line bg-surface pl-9 pr-3 text-xs text-ink outline-none placeholder:text-ink-faint focus-visible:border-accent"
+                  type="search"
+                  aria-label="Search Source Documents in all projects"
+                  placeholder="Search Source Documents in all projects"
+                  value={query}
+                  onChange={(event) => {
+                    setQuery(event.target.value)
+                    setPage(0)
+                  }}
+                />
+              </div>
+              {searching ? (
+                <section aria-label="Source Document search results">
+                  <p role="status" className="border-b border-line pb-2 text-[11px] text-ink-faint">
+                    {matches.length} {matches.length === 1 ? 'Source Document' : 'Source Documents'}
+                    {pending > 0 && ` · searching ${pending} more ${pending === 1 ? 'project' : 'projects'}…`}
+                    {failed > 0 && ` · ${failed} ${failed === 1 ? 'project' : 'projects'} could not be read`}
+                  </p>
+                  <ul className="divide-y divide-line">
+                    {onPage(matches).map(({ project, document }) => (
+                      <li key={document.sourceDocumentId}>
+                        <button
+                          type="button"
+                          className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer flex-col gap-1 rounded-xs px-2 py-3 text-left outline-none hover:bg-line/20 focus-visible:bg-line/20"
+                          onClick={() =>
+                            onOpenSourceDocument(project.projectContextId, document.sourceDocumentId, document.name)
+                          }
+                        >
+                          <span className="text-secondary font-semibold text-ink [overflow-wrap:anywhere]">
+                            {document.name}
+                          </span>
+                          <span className="text-[11px] text-ink-faint [overflow-wrap:anywhere]">{project.name}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  {pager}
+                </section>
+              ) : (
+              <>
               <div
                 aria-hidden="true"
                 className={`grid items-center gap-6 border-b border-line pb-2 ${projectColumns}`}
@@ -235,7 +339,7 @@ export function StudioHome({
                 <Overline className="hidden @2xl:block">Updated</Overline>
               </div>
               <ul className="divide-y divide-line">
-                {projects.map((project) => (
+                {onPage(projects).map((project) => (
                   <li key={project.projectContextId}>
                     {/* `-mx-2 px-2` keeps the hover fill wider than the row while
                         the row itself stays flush with its column headings. */}
@@ -280,6 +384,9 @@ export function StudioHome({
                   </li>
                 ))}
               </ul>
+              {pager}
+              </>
+              )}
             </div>
             {/* No panel chrome and nothing at all when there is no activity. */}
             {recentActivity.length > 0 && (

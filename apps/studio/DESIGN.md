@@ -75,7 +75,7 @@ Spacing uses Tailwind's default scale, in steps of 0.25rem (4px); FREE defines n
 ### Grid
 
 - Layout is a three-pane work surface: project nav, source document, right rail.
-- Navigation and chat start at approximately 15% and 26% of a wide viewport. Both remain resizable. The PDF opens with thumbnails folded and a paper width up to 724px at its initial reading scale. The toolbar wraps within the document pane.
+- Navigation and chat start at approximately 15% and 26% of a wide viewport. Both remain resizable. The PDF opens with thumbnails folded and the page fitted to the pane width. The toolbar wraps within the document pane.
 - Right rail remains dense and resizable; avoid landing-page spacing.
 
 ### Rules
