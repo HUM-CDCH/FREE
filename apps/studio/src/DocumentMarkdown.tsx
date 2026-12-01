@@ -164,7 +164,7 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
     at = span.end
   }
   parts.push(...highlighted(at, bytes.length))
-  return <pre ref={root} aria-label="Parsed Markdown" className="mx-auto m-0 max-w-[816px] bg-surface px-10 py-8 font-mono text-secondary whitespace-pre-wrap text-ink shadow-page">
+  return <pre ref={root} aria-label="Parsed Markdown" className="mx-auto m-0 w-[calc(100%-2rem)] max-w-[724px] rounded-control bg-surface px-5 py-8 sm:px-10 font-mono text-secondary whitespace-pre-wrap text-ink shadow-page">
     {parts}
   </pre>
 }

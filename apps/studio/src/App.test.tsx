@@ -897,6 +897,7 @@ describe('reopened Source Document workspace', () => {
   it('the toolbar pager navigates on Enter and ignores an invalid page', async () => {
     await renderReopened()
     expect(screen.getByText('/ 3')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Page thumbnails' }))
     const input = screen.getByLabelText('Current page')
     fireEvent.change(input, { target: { value: '3' } })
     fireEvent.keyDown(input, { key: 'Enter' })
@@ -938,6 +939,8 @@ describe('reopened Source Document workspace', () => {
     render(<Profiler id="workspace" onRender={commits}><DocumentWorkspace {...reopened} /></Profiler>)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     const rail = screen.getByRole('complementary', { name: 'Chat, template and results' })
+    // jsdom has no layout engine. Start the drag at a rendered width inside the fluid range.
+    vi.spyOn(rail, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 420, 800))
     const separator = document.querySelector('[title="Drag to resize"]')!
     commits.mockClear()
     fireEvent.mouseDown(separator, { clientX: 500 })
@@ -946,7 +949,7 @@ describe('reopened Source Document workspace', () => {
     fireEvent.mouseUp(window)
     expect(commits.mock.calls.length).toBe(1)
     expect(rail).toHaveStyle({ width: 'var(--rail-width)' })
-    expect(rail.style.getPropertyValue('--rail-width')).toBe('364px')
+    expect(rail.style.getPropertyValue('--rail-width')).toBe('440px')
     expect(document.body.style.cursor).toBe('')
   })
 
@@ -2301,6 +2304,9 @@ describe('reopened Source Document workspace', () => {
       destroy: destroyLoadingTask,
     })
     await renderReopened()
+    const toggle = screen.getByRole('button', { name: 'Page thumbnails' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggle)
     const navigation = within(await screen.findByRole('navigation', { name: 'Page navigation' }))
     const firstPage = navigation.getByRole('button', { name: 'Go to page 1' })
     expect(navigation.getAllByRole('button', { name: /^Go to page/ })[0]!.querySelector('canvas')).toBeInTheDocument()

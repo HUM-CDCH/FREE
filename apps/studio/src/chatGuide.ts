@@ -525,7 +525,8 @@ function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run:
   if (!queue.some(({ waits }) => waits)) return null
   // Before the schema's approval every review is its pilot's.
   // The round says whether it was a trial; a document run alone is one before the template's approval.
-  const title = (round?.trial ?? !project.summary.schemaStabilised) ? 'Review the trial results' : 'Review results'
+  const trial = round?.trial ?? !project.summary.schemaStabilised
+  const title = trial ? 'Review the trial results' : 'Review results'
   // A member whose document was run again since is that run's to review, never this round's progress.
   const progress = round && batchExtractionProgress(currentBatch(round, project.latest ? new Set(project.latest.newest) : null))
   const detail: [string, string][] | undefined = progress && [['Progress', `${progress.reviewed} of ${plural(progress.reviewable, 'document')} reviewed`]]
@@ -538,7 +539,7 @@ function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run:
     return {
       key: `review:${here.extractionId}`,
       title,
-      question: input.resultsShown ? undefined : 'Check each value against its source in Results, then mark it as reviewed.',
+      question: input.resultsShown ? undefined : trial ? 'Review the trial results and decide how to proceed.' : 'Check each value against its source in Results, then mark it as reviewed.',
       notice: input.resultsShown ? 'Check each value against its highlighted source, then mark it as reviewed.' : undefined,
       detail,
       options: [...input.resultsShown ? [] : [{ action: 'review', label: 'Open Results', tone: 'positive' } as const],

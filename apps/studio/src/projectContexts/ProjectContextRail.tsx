@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { ReprocessSourceModal } from './ReprocessSourceModal'
 import GearIcon from '../GearIcon'
+import { DisclosureGlyph, DocumentGlyph } from '../ui/icons'
 import PlusIcon from '../PlusIcon'
 import PanelToggleIcon from '../PanelToggleIcon'
 import type { NavigableRoute } from '../projectNavigation'
@@ -267,22 +268,22 @@ export function ProjectContextRail({
   return (
     <div className="flex h-full min-h-0 flex-col" ref={railRef}>
       {/* The collapse toggle sits on the logo row above this rail. */}
-      <header className="flex shrink-0 items-center justify-between py-4 pl-4 pr-3">
+      <header className="flex shrink-0 items-center justify-between pb-5 pt-4 pl-6 pr-3">
         <Overline as="h2">Projects</Overline>
         <button
           ref={createTrigger}
-          className="cursor-pointer rounded-sm p-1 text-green outline-none transition-colors hover:bg-green-soft"
+          className="inline-flex cursor-pointer items-center gap-2 rounded-control bg-green px-3 py-1.5 text-secondary font-semibold text-white shadow-control hover:brightness-110"
           type="button"
           aria-label="Create project"
           title="Create project"
           onClick={() => setCreating(true)}
         >
-          <PlusIcon />
+          <PlusIcon /> New
         </button>
       </header>
 
       <nav
-        className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto pb-3 pl-3 pr-2"
+        className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3 pb-3"
         aria-label="Projects"
       >
         {listState.status === 'loading' && (
@@ -334,14 +335,14 @@ export function ProjectContextRail({
               })),
             ]
             return (
-              <li key={projectContextId} className="py-1.5">
+              <li key={projectContextId} className="py-0.5">
                 {/* The chevron and the name are one control: either discloses
                     Source Documents. Opening the Project Context page and
                     adding to it live in the row's own menu. */}
-                <div className="flex items-center gap-0.5">
+                <div className="group/row flex items-center gap-0.5">
                   <button
                     data-project-row
-                    className={`flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-sm py-1 pl-1 pr-1 text-left outline-none transition-colors hover:bg-accent-ghost focus-visible:bg-accent-ghost ${
+                    className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-control py-1.5 pl-2.5 pr-1 text-left outline-none transition-colors hover:bg-accent-ghost focus-visible:bg-accent-ghost ${
                       active ? 'text-accent' : 'text-ink-faint hover:text-ink'
                     }`}
                     type="button"
@@ -352,12 +353,10 @@ export function ProjectContextRail({
                     } Source Documents in ${project.name}`}
                     onClick={() => toggle(projectContextId)}
                   >
-                    <span aria-hidden="true" className="text-accent">
-                      {isExpanded ? '▾' : '▸'}
-                    </span>
+                    <DisclosureGlyph open={isExpanded} />
                     <span
-                      className={`min-w-0 flex-1 break-words text-[11px] font-bold uppercase tracking-[0.07em] ${
-                        active ? 'text-accent' : 'text-ink-muted'
+                      className={`min-w-0 flex-1 break-words text-[13.5px] font-semibold ${
+                        active ? 'text-accent' : 'text-ink'
                       }`}
                     >
                       <WrappedName name={project.name} />
@@ -365,7 +364,7 @@ export function ProjectContextRail({
                   </button>
                   <details className="relative shrink-0">
                     <summary
-                      className="flex size-6 cursor-pointer list-none items-center justify-center rounded-sm text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink [&::-webkit-details-marker]:hidden"
+                      className="flex size-6 cursor-pointer list-none [@media(hover:hover)]:opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 in-open:opacity-100 items-center justify-center rounded-sm text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink [&::-webkit-details-marker]:hidden"
                       role="button"
                       aria-label={`Actions for ${project.name}`}
                     >
@@ -414,7 +413,7 @@ export function ProjectContextRail({
                 </div>
 
                 {isExpanded && (
-                  <div className="ml-1.5">
+                  <div className="ml-6">
                     {/* In-flight first: an added Source Document is visible
                         here, grayed out, before its parsing finishes. */}
                     {pending.map((row) => (
@@ -476,15 +475,15 @@ export function ProjectContextRail({
                           document.sourceDocumentId === activeSourceDocumentId
                         return (
                           <div
-                            className={`flex items-center border-l pl-3 ${
-                              documentActive ? 'border-accent' : 'border-line'
+                            className={`flex items-center rounded-control px-2 ${
+                              documentActive ? 'bg-accent-soft text-accent' : 'text-ink-muted hover:bg-surface-muted'
                             }`}
                             key={document.sourceDocumentId}
                           >
                             <button
-                              className={`min-w-0 flex-1 cursor-pointer break-words rounded-sm py-1.5 pr-1 text-left text-xs leading-snug outline-none transition-colors ${
+                              className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 break-words rounded-control py-1.5 pr-1 text-left text-secondary leading-snug outline-none transition-colors ${
                                 documentActive
-                                  ? 'font-bold text-ink'
+                                  ? 'font-bold text-accent'
                                   : 'font-medium text-ink-muted hover:text-ink'
                               }`}
                               type="button"
@@ -510,7 +509,7 @@ export function ProjectContextRail({
                                 })
                               }}
                             >
-                              <WrappedName name={document.name} />
+                              <DocumentGlyph /><span className="min-w-0"><WrappedName name={document.name} /></span>
                             </button>
                           </div>
                         )
@@ -523,7 +522,7 @@ export function ProjectContextRail({
         </ul>
       </nav>
 
-      <footer className="shrink-0 border-t border-line px-3 py-2.5">
+      <footer className="mx-4 shrink-0 border-t border-line py-4">
         <div className="flex items-center">
           <SessionControls />
           <button

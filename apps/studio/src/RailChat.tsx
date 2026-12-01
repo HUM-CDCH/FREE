@@ -1,4 +1,6 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { ClearGlyph, OpenGlyph, SendGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
 import { nodesToTemplate } from 'extraction/schema'
 import { countTemplateFields } from '../shared/template'
@@ -22,6 +24,7 @@ const NO_REGENERATE_REPLY = 'The template cannot be generated again here.'
 const PRE_SCHEMA_EMPTY = "Ask about the document, or say what to extract. I'll suggest a template when you're ready."
 
 export type RailChatProps = {
+  actionsSlot?: HTMLElement | null
   chat: SchemaChat
   schema: SchemaEditorController
   sourceDocumentName: string
@@ -77,7 +80,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, resultsShown = false, templateShown = false, onShowView, mode = 'full', onReviewFollowing }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, resultsShown = false, templateShown = false, onShowView, mode = 'full', onReviewFollowing }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -384,12 +387,12 @@ export default function RailChat({ chat, schema, sourceDocumentName, onGenerate,
   const clear = !readOnly && (chat.messages.length > 0 || instructions.items.length > 0) && (
     <button ref={clearRef} type="button" disabled={clearBusy} onClick={() => setConfirmingClear(true)}
       title={clearBusy ? 'Clear the conversation once the reply or proposal is settled' : 'Clear the conversation'}
-      className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-compact text-ink-muted outline-none transition-colors hover:bg-surface hover:text-danger disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted">
-      Clear conversation
+      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-2 py-1.5 text-compact text-ink-muted outline-none transition-colors hover:bg-surface hover:text-danger disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted">
+      <ClearGlyph /> Clear conversation
     </button>
   )
   const composerClass = 'min-w-0 flex-1 resize-none bg-transparent font-sans text-secondary leading-relaxed text-ink outline-none placeholder:text-ink-faint disabled:opacity-50'
-  const sendClass = 'grid size-7 shrink-0 cursor-pointer place-items-center rounded-md bg-green text-compact text-white outline-none hover:brightness-108 disabled:opacity-40'
+  const sendClass = 'grid h-9 w-10 shrink-0 cursor-pointer place-items-center rounded-control bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40'
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
   const composerHint = sayInCard && (preSchema || editable) ? sayOption!.label
     : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
@@ -406,7 +409,7 @@ export default function RailChat({ chat, schema, sourceDocumentName, onGenerate,
           onClick={chat.stopAsking} title="Stop and edit the message" aria-label="Stop the reply">■</button>
       ) : (
         <button type="button" aria-label="Send message" className={sendClass}
-          disabled={!instructions.draft.trim()} onClick={ask}>↑</button>
+          disabled={!instructions.draft.trim()} onClick={ask}><SendGlyph /></button>
       )}
     </>
   ) : (
@@ -419,7 +422,7 @@ export default function RailChat({ chat, schema, sourceDocumentName, onGenerate,
           onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request">■</button>
       ) : (
         <button type="button" className={sendClass}
-          aria-label="Send" disabled={!editable || !chat.input.trim() || blocked} onClick={send}>↑</button>
+          aria-label="Send" disabled={!editable || !chat.input.trim() || blocked} onClick={send}><SendGlyph /></button>
       )}
     </>
   )
@@ -443,8 +446,9 @@ export default function RailChat({ chat, schema, sourceDocumentName, onGenerate,
   const shownCard = foldedStep || (step && (sayInCard ? card(composer) : card(null)))
   return (
     <>
+      {actionsSlot && open && clear && createPortal(clear, actionsSlot)}
       <ChatDrawer open={open} fill={open} onCollapse={() => onShowView('chat')} onExpand={() => onShowView('chat')}
-        title="Conversation" label={sentLine || shownCard || generate ? <>{sentLine}{shownCard || generate}</> : undefined} dot={dot} actions={clear || undefined} bodyRef={bodyRef}
+        title="Conversation" label={sentLine || shownCard || generate ? <>{sentLine}{shownCard || generate}</> : undefined} dot={dot} actions={actionsSlot ? undefined : clear || undefined} bodyRef={bodyRef}
         bar={shownCard || generate || undefined} composer={sayInCard ? null : composer}>
         <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} />
       </ChatDrawer>
@@ -478,10 +482,10 @@ export default function RailChat({ chat, schema, sourceDocumentName, onGenerate,
 
 /** The next step, folded or open, is one raised card with one badge, so it is told apart from the conversation and
  *  found again in the same place: tinted where folded (its title line), the same tint heading it when open. */
-const STEP_CARD = 'rounded-md border border-accent/30 border-l-[3px] border-l-accent shadow-lift'
+const STEP_CARD = 'rounded-card border border-line bg-surface-muted shadow-control'
 function NextStepBadge({ busy = false }: { busy?: boolean }) {
   return (
-    <span aria-hidden="true" className="flex shrink-0 items-center gap-1 rounded-[3px] bg-accent-soft px-1.5 py-px text-[10px] font-bold tracking-wide text-accent uppercase">
+    <span aria-hidden="true" className="flex shrink-0 items-center gap-1 text-overline font-bold tracking-[0.12em] text-ink-muted uppercase">
       {busy && <span className="size-2.5 shrink-0 animate-spin rounded-full border-2 border-accent/30 border-t-accent" />}
       Next step
     </span>
@@ -561,9 +565,10 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
   const options = card.options.map((option) =>
     scopeDisabled && option.action.startsWith('scope:') ? { ...option, disabled: true }
       : option.picks ? { ...option, label: pickedLabel(option, count), disabled: option.disabled || !pickable(card, count) } : option)
+  const review = card.key.startsWith('review:') && !onFold
   const dismiss = options.find(({ action }) => action === 'dismiss')
   return (
-    <section aria-label={card.title} className={`mx-4 shrink-0 overflow-hidden bg-surface ${STEP_CARD} ${dismiss ? 'mt-2 mb-3' : 'my-2'}`}
+    <section aria-label={card.title} className={`mx-3.5 max-h-[60%] shrink-0 overflow-y-auto ${STEP_CARD} ${dismiss ? 'mt-2 mb-3' : 'my-2'}`}
       onKeyDown={(event) => {
         // Typing goes to the field; only Esc still closes the step from there.
         if ((event.target as HTMLElement).matches('textarea, input') && event.key !== 'Escape') return
@@ -575,9 +580,9 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         if (option.action === 'dismiss' && !escape) onSay()
         else onChoose(option)
       }}>
-      <div className="flex items-center gap-2 border-b border-accent/20 bg-accent-ghost px-2.5 py-1.5">
+      <div className={`flex items-center gap-2 px-4 ${review ? "pt-3.5" : "pt-3"}`}>
         <NextStepBadge busy={card.busy} />
-        <span className="min-w-0 flex-1 truncate text-secondary font-bold text-ink" title={card.title}>{card.title}</span>
+        <span className={review ? "sr-only" : "min-w-0 flex-1 truncate text-secondary font-bold text-ink"} title={card.title}>{card.title}</span>
         {onFold && (
           <button type="button" aria-label="Fold the step" title="Fold" onClick={onFold}
             className="shrink-0 cursor-pointer rounded-md px-1 leading-none text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink">
@@ -591,7 +596,7 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
           </button>
         )}
       </div>
-      <div className="flex flex-col gap-2 px-2.5 py-2">
+      <div className="flex flex-col gap-2.5 px-4 py-3">
         {card.detail && (
           <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 text-compact">
             {card.detail.map(([term, value]) => (
@@ -604,7 +609,7 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         )}
         {card.error && <p role="alert" className="text-compact leading-snug text-danger [overflow-wrap:anywhere]">{card.error}</p>}
         {card.notice && <p role="status" className="text-compact leading-snug text-ink-muted [overflow-wrap:anywhere]">{card.notice}</p>}
-        {card.question && <p className="text-secondary font-semibold text-ink [overflow-wrap:anywhere]">{card.question}</p>}
+        {card.question && <p className="text-secondary text-ink-muted [overflow-wrap:anywhere]">{card.question}</p>}
         {card.picker && picked && (
           <fieldset className="scrollbar-subtle flex max-h-44 min-w-0 flex-col gap-0.5 overflow-y-auto rounded-[3px] border border-line bg-surface-muted px-2 py-1.5">
             <legend className="sr-only">Documents</legend>
@@ -627,7 +632,7 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         )}
         {scopeDescription && <p id={scopeDescriptionId} className="text-compact leading-snug text-ink-muted">{scopeDescription}</p>}
         {options.length > 0 && (
-          <div className="flex flex-col gap-1">
+          <div className={review ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
             {options.map((option, index) => option.action === 'dismiss' ? (
               // The way past the step is the chat's composer itself, numbered as the card's last option.
               <div key={option.action}
@@ -639,9 +644,9 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
               <button key={option.action} type="button" disabled={option.disabled}
                 aria-describedby={scopeDescription && option.action.startsWith('scope:') ? scopeDescriptionId : undefined}
                 title={option.description} aria-description={option.description}
-                className={`flex min-h-7 cursor-pointer items-baseline gap-2 rounded-[3px] border px-2 py-1 text-left text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-50 ${optionClass[option.tone]}`}
+                className={`flex cursor-pointer gap-2 rounded-control border px-2.5 py-1.5 text-left ${review ? "min-h-11 flex-auto items-center justify-center shadow-control" : "min-h-7 items-baseline"} text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-50 ${review && option.action === 'review' ? 'border-accent bg-accent text-white hover:brightness-110' : optionClass[option.tone]}`}
                 onClick={() => onChoose(option)}>
-                <span aria-hidden="true" className="w-3 shrink-0 font-mono opacity-70">{index + 1}</span>
+                {review && option.action === 'review' ? <OpenGlyph /> : <span aria-hidden="true" className={review ? 'sr-only' : 'w-3 shrink-0 font-mono opacity-70'}>{index + 1}</span>}
                 <span className="min-w-0 [overflow-wrap:anywhere]">
                   {option.label}
                   {option.hint && <span className="block font-normal opacity-80">{option.hint}</span>}
