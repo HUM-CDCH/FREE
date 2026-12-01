@@ -156,8 +156,8 @@ export type GuideInput = {
 const ACTIVE: ReadonlySet<ExtractionExecutionStatus> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
 const notYet: StepOption = { action: 'dismiss', label: 'Something else? Say what to do instead…', tone: 'dismiss' }
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
-export const RUN_LABEL = '▶ Run extraction'
-export const RERUN_LABEL = '↻ Re-run extraction'
+export const RUN_LABEL = 'Run extraction'
+export const RERUN_LABEL = 'Re-run extraction'
 
 /** The way to the template from the steps that follow its generation, unless it is already in view. */
 const viewTemplate = (input: GuideInput): StepOption[] =>
@@ -176,7 +176,7 @@ function runDescription(input: GuideInput, rerun: boolean): string {
 function controlStep(input: GuideInput): StepCard | null {
   const { latest, control } = input
   if (!latest || !control || !(ACTIVE.has(latest.status) || latest.status === 'PAUSED' || latest.status === 'FAILED')) return null
-  const stop: StepOption = { action: 'stop', label: '■ Stop', tone: 'danger', disabled: control.busy,
+  const stop: StepOption = { action: 'stop', label: 'Stop', tone: 'danger', disabled: control.busy,
     description: 'Stop the extraction; its saved values and decisions stay' }
   const continuing = (action: 'resume' | 'retry', label: string): StepOption => ({ action, label, tone: 'positive',
     disabled: control.busy || control.continueBlocked !== null, description: control.continueDescription })
@@ -185,13 +185,13 @@ function controlStep(input: GuideInput): StepCard | null {
   const halted = latest.status === 'PAUSED' || latest.status === 'FAILED'
   const earlierTemplate = halted && !!input.run && input.revision.id !== null
     && latest.schemaRevisionId !== input.revision.id && latest.sameTemplate !== true
-  const restart: StepOption = { action: 'restart', label: '▶ Run again with the current template', tone: 'positive', disabled: control.busy,
+  const restart: StepOption = { action: 'restart', label: 'Run again with the current template', tone: 'positive', disabled: control.busy,
     description: `Stops this extraction (its saved values and decisions stay), then runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}` }
   const lead = (option: StepOption): StepOption[] => earlierTemplate ? [restart, { ...option, tone: 'secondary' }] : [option]
-  const options: StepOption[] = latest.status === 'PAUSED' ? [...lead(continuing('resume', '▶ Resume extraction')), stop]
-    : latest.status === 'FAILED' ? [...lead(continuing('retry', '↻ Retry extraction')), stop]
+  const options: StepOption[] = latest.status === 'PAUSED' ? [...lead(continuing('resume', 'Resume extraction')), stop]
+    : latest.status === 'FAILED' ? [...lead(continuing('retry', 'Retry extraction')), stop]
       : latest.status === 'QUEUED' || latest.status === 'RUNNING'
-        ? [{ action: 'pause', label: '❚❚ Pause extraction', tone: 'secondary', disabled: control.busy, description: control.pauseDescription }, stop]
+        ? [{ action: 'pause', label: 'Pause extraction', tone: 'secondary', disabled: control.busy, description: control.pauseDescription }, stop]
         // Pausing waits for the call under way; Stop still ends the extraction.
         : latest.status === 'PAUSING' ? [stop] : []
   return {
@@ -370,7 +370,7 @@ function projectStep(input: GuideInput): StepCard | null {
       options: [
         // An approved template's batch is followed on the project page (ADR 0041); a trial round, here.
         ...summary.schemaStabilised ? [{ action: 'open-project', label: 'Open project page', tone: 'secondary' } as const] : [],
-        ...running.length === 0 ? [] : [{ action: 'stop-batch', label: '■ Stop batch extraction', tone: 'danger', disabled: project.busy,
+        ...running.length === 0 ? [] : [{ action: 'stop-batch', label: 'Stop batch extraction', tone: 'danger', disabled: project.busy,
           description: 'Stop every document still being extracted; finished ones keep their results' } as const]] }
   }
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null

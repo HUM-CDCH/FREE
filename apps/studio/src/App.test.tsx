@@ -15,8 +15,8 @@ import type { ParsedDocument } from 'extraction/parsed-document'
 /** The chat's composer: its own hint, or the way past the step whose card carries it. */
 const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
 
-// The run action is "▶ Run extraction" until the document has an Extraction, then "↻ Re-run extraction".
-const RUN_EXTRACTION = /^(▶ Run|↻ Re-run) extraction$/
+// The run action is "Run extraction" until the document has an Extraction, then "Re-run extraction".
+const RUN_EXTRACTION = /^(Run|Re-run) extraction$/
 /** The rail, whose views open from the chat's context lines and lead back to the chat. */
 const railScope = () => within(screen.getByRole('complementary', { name: 'Chat, template and results' }))
 /** Opens a rail view as the researcher does: back to the chat, then its context line (History: its button). */
@@ -545,12 +545,12 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() => expect(order).toEqual(['refresh', 'post']))
     expect(shownRailView()).toBe('Results')
     extractionResponse.resolve(Response.json({ ...runningAttempt('51000000-0000-4000-8006-000000000031') }, { status: 201 }))
-    expect(await screen.findByRole('button', { name: '❚❚ Pause extraction' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
     expect(shownRailView()).toBe('Results')
     expect(screen.getByRole('button', { name: 'Collapse panel' })).toBeVisible()
     // An admitted Extraction is paused or stopped where it was run; Pause is not the screen's positive.
-    expect(screen.getByRole('button', { name: '❚❚ Pause extraction' }).className).not.toMatch(/(^|\s)bg-green(\s|$)/)
-    expect(screen.getByRole('button', { name: '■ Stop' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Pause extraction' }).className).not.toMatch(/(^|\s)bg-green(\s|$)/)
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
   })
 
   // Starting opens Results, so completion names its saved values. A run restored on Schema announces completion there.
@@ -582,7 +582,7 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     if (origin !== 'restored while running') {
       fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
-      expect(await screen.findByRole('button', { name: '❚❚ Pause extraction' })).toBeEnabled()
+      expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
     }
     expect(await screen.findByText(message, undefined, { timeout: 4_000 })).toBeVisible()
     // One toast: hydrating a reopened completed Extraction says nothing.
@@ -621,7 +621,7 @@ describe('reopened Source Document workspace', () => {
     const view = render(<DocumentWorkspace {...reopened} persistedExtraction={null} latestReviewedExtraction={reviewed} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
-    await screen.findByRole('button', { name: '❚❚ Pause extraction' })
+    await screen.findByRole('button', { name: 'Pause extraction' })
     openRailView('Results')
     expect(await screen.findByText('Elmbrooke')).toBeVisible()
     if (inspection === 'the rail collapses') fireEvent.click(screen.getByTitle('Collapse panel'))
@@ -669,7 +669,7 @@ describe('reopened Source Document workspace', () => {
     expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
     const step = screen.getByRole('region', { name: 'Extraction' })
     if (status === 'PAUSED' || status === 'FAILED')
-      expect(within(step).getByRole('button', { name: status === 'PAUSED' ? '▶ Resume extraction' : '↻ Retry extraction' })).toBeInTheDocument()
+      expect(within(step).getByRole('button', { name: status === 'PAUSED' ? 'Resume extraction' : 'Retry extraction' })).toBeInTheDocument()
     else expect(within(step).getByRole('status')).toHaveTextContent(status === 'PAUSING' ? 'Pausing…' : 'Stopping…')
     expect(posts).toEqual([])
   })
@@ -703,11 +703,11 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened} persistedExtraction={latest} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '❚❚ Pause extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Pause extraction' }))
     await waitFor(() => expect(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('status')).toHaveTextContent('Pausing…'))
     expect(commands).toEqual([expect.objectContaining({ expectedVersion: 1, action: 'pause' })])
     status = 'PAUSED'
-    expect(await screen.findByRole('button', { name: '▶ Resume extraction' }, { timeout: 4_000 })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Resume extraction' }, { timeout: 4_000 })).toBeEnabled()
     expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
   }, 6_000)
 
@@ -880,7 +880,7 @@ describe('reopened Source Document workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(posts).toHaveLength(1))
     expect(saved.refresh).toHaveBeenCalledTimes(2)
-    expect(await screen.findByRole('button', { name: '❚❚ Pause extraction' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
     expect(screen.queryByText('Saved advanced settings could not be read. Nothing was started.')).not.toBeInTheDocument()
   })
 
@@ -2543,7 +2543,7 @@ describe('reopened Source Document workspace', () => {
       await act(async()=>{newValues.resolve(Response.json(page));await newValues.promise})
       expect(await screen.findByText('Current article metadata')).toBeVisible()
       expect(screen.queryByText('Elmbrooke')).not.toBeInTheDocument()
-      expect(screen.getByRole('button',{name:'▶ Resume extraction'})).toBeVisible()
+      expect(screen.getByRole('button',{name:'Resume extraction'})).toBeVisible()
     })
 
     it('History opens the routed Extraction again after an unrouted run showed the new one', async () => {
@@ -3411,7 +3411,7 @@ describe('reopened Source Document workspace', () => {
     )
     await waitFor(() =>
       expect(
-        screen.getByRole('button', { name: '❚❚ Pause extraction' }),
+        screen.getByRole('button', { name: 'Pause extraction' }),
       ).toBeInTheDocument(),
     )
     // The record scope is the schema's own, and is locked while the run is active.
@@ -3419,7 +3419,7 @@ describe('reopened Source Document workspace', () => {
     openRailView('Results')
     // The durable reader owns the running Extraction's status in Results.
     expect(await screen.findByText('Elmbrooke')).toBeVisible()
-    expect(screen.getByRole('button', { name: '❚❚ Pause extraction' })).toHaveAccessibleName('❚❚ Pause extraction')
+    expect(screen.getByRole('button', { name: 'Pause extraction' })).toHaveAccessibleName('Pause extraction')
 
     mounted.rerender(
       <StrictMode>
@@ -3437,7 +3437,7 @@ describe('reopened Source Document workspace', () => {
     )
     await new Promise((resolve) => window.setTimeout(resolve, 2_100))
     expect(
-      screen.queryByRole('button', { name: '❚❚ Pause extraction' }),
+      screen.queryByRole('button', { name: 'Pause extraction' }),
     ).not.toBeInTheDocument()
   }, 8_000)
 
@@ -3616,8 +3616,8 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     stubWorkspace({}, 'FAILED')
     await renderView(pinnedView(attempt))
     expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '↻ Retry extraction' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: '■ Stop' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Retry extraction' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
   })
 
   it.each([

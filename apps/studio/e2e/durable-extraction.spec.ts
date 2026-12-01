@@ -101,7 +101,7 @@ test('results identify an older template and a new Article admission survives re
         sourceRepresentationRevisionId:fixture.sourceRepresentationRevisionId,schemaRevisionId:revision,strategy:'ARTICLE', 
         requestedModels:null,requestedSettings:{ article: REFERENCE_ARTICLE },executionStatus:'COMPLETED',finalizedReview:null,batchExtractionId:null,createdAt:new Date().toISOString()}})
     })
-    await page.getByRole('button',{name:'↻ Re-run extraction',exact:true}).click()
+    await page.getByRole('button',{name:'Re-run extraction',exact:true}).click()
     await expect(page.getByText('New article metadata',{exact:true})).toBeVisible()
     await expect(page.getByText('Old reference 17',{exact:true})).toHaveCount(0)
     await expect(page).toHaveURL(new RegExp(`extractionId=${admitted}`))
@@ -260,13 +260,13 @@ test('saved live review survives reload, rejects another owner and exports its f
     await expect(page.getByText(/checked · reviewed/)).toBeVisible()
     // The paused Extraction's controls are the chat's step (ADR 0026).
     const extractionStep=page.getByRole('region',{name:'Extraction',exact:true})
-    await expect(extractionStep.getByRole('button',{name:'▶ Resume extraction',exact:true})).toBeVisible()
-    await extractionStep.getByRole('button',{name:'■ Stop',exact:true}).click()
+    await expect(extractionStep.getByRole('button',{name:'Resume extraction',exact:true})).toBeVisible()
+    await extractionStep.getByRole('button',{name:'Stop',exact:true}).click()
     // Stopped, the step and its controls go and the chat leads the project again: with this document's review saved,
     // the approval asks whether the template is good for batch extraction (ADR 0041).
     await expect(page.getByRole('region',{name:'Approve template',exact:true}).getByRole('button',{name:'Yes',exact:true})).toBeVisible()
     await expect(extractionStep).toHaveCount(0)
-    await expect(page.getByRole('button',{name:'▶ Resume extraction',exact:true})).toHaveCount(0)
+    await expect(page.getByRole('button',{name:'Resume extraction',exact:true})).toHaveCount(0)
     const stopped=await (await page.request.get(`/api/extractions/${id}/durable`)).json()
     expect(stopped.status).toBe('STOPPED')
     expect((await page.request.post(`/api/extractions/${id}/durable/control`,{data:{id:randomUUID(),expectedVersion:stopped.controlVersion,action:'resume'},headers:{Origin:new URL(page.url()).origin}})).status()).toBe(409)

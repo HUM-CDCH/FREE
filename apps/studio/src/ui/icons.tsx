@@ -61,7 +61,8 @@ export const ThumbnailsGlyph = () => <Glyph strokeWidth={1.4}><rect x="1.5" y="2
 export const DocumentGlyph = () => <Glyph><path d="M3 1.5h6l4 4v9H3z M9 1.5v4h4" /></Glyph>
 export const FitWidthGlyph = () => <Glyph><path d="M1.5 3v10M14.5 3v10M3.5 8h9M5.5 6l-2 2 2 2M10.5 6l2 2-2 2" /></Glyph>
 export const ClearGlyph = () => <Glyph><path d="m8 7 3.5-5a1 1 0 0 1 1.7 1l-2.7 5M3 9l2-3 6 3-2 5H3l2-4" /></Glyph>
-export const OpenGlyph = () => <Glyph><path d="M8 3H3v10h10V8M9 2h5v5M14 2 7.5 8.5" /></Glyph>
+/** A box with an arrow leaving its corner, drawn on the again ring's 11px box so the two sit as a pair. */
+export const OpenGlyph = () => <Glyph><path d="M7 2.5H4.5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2V9M9.5 2.5h4v4M13.5 2.5 7.5 8.5" /></Glyph>
 export const SendGlyph = () => <Glyph><path d="m1.5 7 13-5-4.5 12-2.4-4.5L1.5 7ZM7.6 9.5 14 2.5" /></Glyph>
 export const ListGlyph = () => <Glyph strokeWidth={1.5}><path d="M3 4h10M3 8h10M3 12h10" /></Glyph>
 export const MinusGlyph = () => <Glyph><path d="M3.5 8h9" /></Glyph>
@@ -69,4 +70,12 @@ export const PlusGlyph = () => <Glyph><path d="M8 3.5v9M3.5 8h9" /></Glyph>
 export const PreviousGlyph = () => <Glyph><path d="M9.5 4.5 6 8l3.5 3.5" /></Glyph>
 export const NextGlyph = () => <Glyph><path d="M6.5 4.5 10 8l-3.5 3.5" /></Glyph>
 export const UndoGlyph =() => <Glyph><path d="M5.5 4L3 6.5 5.5 9M3 6.5h6.5a3.5 3.5 0 010 7H7" /></Glyph>
+/** The "again" ring both re-do actions share; what it holds says which: the template's fields, or the run's ▶. */
+const AgainRing = () => <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" />
+export const RegenerateTemplateGlyph = () => <Glyph><AgainRing /><path d="M5.75 6.75h4.5M5.75 9.25h3" /></Glyph>
+export const RerunExtractionGlyph = () => <Glyph><AgainRing /><path d="M6.75 5.9v4.2L10.1 8z" fill="currentColor" strokeWidth={1} /></Glyph>
+/** Run, pause and stop: filled, on the same 11px box as the ring, so a control row reads as one set. */
+export const PlayGlyph = () => <Glyph strokeWidth={1.2}><path d="M4.5 3v10l9-5z" fill="currentColor" /></Glyph>
+export const PauseGlyph = () => <Glyph strokeWidth={1.2}><path d="M4 3h2.6v10H4zM9.4 3H12v10H9.4z" fill="currentColor" /></Glyph>
+export const StopGlyph = () => <Glyph strokeWidth={1.2}><rect x="3.25" y="3.25" width="9.5" height="9.5" rx="1.5" fill="currentColor" /></Glyph>
 export const DisclosureGlyph = ({ open }: { open: boolean }) => <Glyph className={`transition-transform motion-reduce:transition-none ${open ? '' : '-rotate-90'}`}><path d="M4.5 6.5l3.5 3.5 3.5-3.5" /></Glyph>

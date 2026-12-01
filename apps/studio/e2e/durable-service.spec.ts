@@ -153,7 +153,7 @@ for(const method of methods) {
       await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}`)
       await openRailView(page,'Results')
       const rail=page.getByRole('complementary',{name:'Chat, template and results'})
-      await page.getByRole('button',{name:'❚❚ Pause extraction',exact:true}).click()
+      await page.getByRole('button',{name:'Pause extraction',exact:true}).click()
       await expect(rail.getByText('Pausing',{exact:true})).toBeVisible()
       expect((await state()).counts.inFlight).toBeGreaterThan(0)
       const before=await (await page.request.get(`/api/extractions/${id}/durable/history`)).json()
@@ -169,7 +169,7 @@ for(const method of methods) {
         return head.status
       },{timeout:60_000}).toBe('PAUSED')
       expect((await state()).counts.inFlight).toBe(0)
-      await page.getByRole('button',{name:'▶ Resume extraction',exact:true}).click()
+      await page.getByRole('button',{name:'Resume extraction',exact:true}).click()
       await expect.poll(async()=>{
         const head=await state()
         if(head.status==='FAILED')throw new Error(JSON.stringify(head.failure))
@@ -230,7 +230,7 @@ test('native unified: a Pause while discovery still reads keeps and shows every 
     await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}`)
     await openRailView(page,'Results')
     const rail=page.getByRole('complementary',{name:'Chat, template and results'})
-    await page.getByRole('button',{name:'❚❚ Pause extraction',exact:true}).click()
+    await page.getByRole('button',{name:'Pause extraction',exact:true}).click()
     await expect(rail.getByText('Pausing',{exact:true})).toBeVisible()
     service.releaseExtraction()
     await expect.poll(async()=>{
@@ -254,7 +254,7 @@ test('native unified: a Pause while discovery still reads keeps and shows every 
       .some((v:{correction:{decision:{value?:unknown}}|null})=>v.correction?.decision.value==='Correction from the paused window')).toBe(true)
     // The chat's step notice says the same: the count is the Results view's.
     await expect(rail.getByRole('group',{name:'Results status'}).getByText(new RegExp(`${read.size} records? read`))).toBeVisible()
-    await page.getByRole('button',{name:'▶ Resume extraction',exact:true}).click()
+    await page.getByRole('button',{name:'Resume extraction',exact:true}).click()
     await expect.poll(async()=>{
       const head=await state()
       if(head.status==='FAILED')throw new Error(JSON.stringify(head.failure))
@@ -586,13 +586,13 @@ for(const defaults of [12] as const) test(`native unified live results (defaults
     await shot('04-edited-mid-run')
 
     // 5. Pause and resume from the run button.
-    await page.getByRole('button',{name:'❚❚ Pause extraction',exact:true}).click()
-    await expect(page.getByRole('button',{name:'▶ Resume extraction',exact:true})).toBeVisible({timeout:600_000})
+    await page.getByRole('button',{name:'Pause extraction',exact:true}).click()
+    await expect(page.getByRole('button',{name:'Resume extraction',exact:true})).toBeVisible({timeout:600_000})
     await shot('05-paused')
     const paused=await values()
-    await page.getByRole('button',{name:'▶ Resume extraction',exact:true}).click()
+    await page.getByRole('button',{name:'Resume extraction',exact:true}).click()
     // Running again: the chat's step offers Pause, or says it is pausing.
-    await expect(page.getByRole('region',{name:'Extraction',exact:true}).getByText(/❚❚ Pause extraction|Pausing…/).first()).toBeVisible({timeout:60_000})
+    await expect(page.getByRole('region',{name:'Extraction',exact:true}).getByText(/Pause extraction|Pausing…/).first()).toBeVisible({timeout:60_000})
 
     // 6. Completion.
     await expect.poll(async()=>{

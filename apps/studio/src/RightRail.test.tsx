@@ -541,7 +541,7 @@ describe('RightRail carries out what a chat message asks for', () => {
     await waitFor(() => expect(run.start).toHaveBeenCalledOnce())
     expect(vi.mocked(requestSchemaEdit).mock.calls[0]![5]).toBe('Run extraction: Run the extraction on test.pdf?')
     // The step answered is noted in the conversation, as a click on it is.
-    expect(screen.getByTitle('Run extraction · ▶ Run extraction')).toBeInTheDocument()
+    expect(screen.getByTitle('Run extraction')).toBeInTheDocument()
   })
 
   it('says so when a yes has nothing to go ahead with', async () => {

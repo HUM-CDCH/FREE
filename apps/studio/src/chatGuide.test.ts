@@ -113,7 +113,7 @@ describe('nextStep', () => {
 
   it('offers the run, and says why it cannot start', () => {
     expect(nextStep(base)).toMatchObject({ key: 'run:first', title: 'Run extraction',
-      options: [{ action: 'run', label: '▶ Run extraction', disabled: false }, { action: 'review-schema' }, { action: 'dismiss' }] })
+      options: [{ action: 'run', label: 'Run extraction', disabled: false }, { action: 'review-schema' }, { action: 'dismiss' }] })
     const blocked = nextStep({ ...base, run: { unavailableReason: 'The document is still being indexed', available: false } })
     expect(blocked?.notice).toBe('The document is still being indexed')
     expect(blocked?.options[0]?.disabled).toBe(true)
@@ -122,7 +122,7 @@ describe('nextStep', () => {
 
   it('follows a running Extraction with its own controls, the chat being their only place', () => {
     expect(nextStep({ ...base, latest: latest('RUNNING') })).toMatchObject({ busy: true, notice: 'Reading records · 3 of 14',
-      options: [{ action: 'pause', label: '❚❚ Pause extraction', description: 'Pause.' }, { action: 'stop', label: '■ Stop' }] })
+      options: [{ action: 'pause', label: 'Pause extraction', description: 'Pause.' }, { action: 'stop', label: 'Stop' }] })
     expect(actions({ latest: latest('PAUSED') })).toEqual(['resume', 'stop'])
     expect(actions({ latest: latest('FAILED') })).toEqual(['retry', 'stop'])
     // Pausing waits for the call under way: Stop still ends the extraction.
@@ -135,7 +135,7 @@ describe('nextStep', () => {
     const failed = nextStep({ ...base, latest: latest('FAILED', 'revision-1') })
     expect(failed?.question).toBe('It ran with an earlier template. Retry keeps that one; run the current template instead?')
     expect(failed?.options.map(({ action, tone }) => [action, tone])).toEqual([['restart', 'positive'], ['retry', 'secondary'], ['stop', 'danger']])
-    expect(failed?.options[0]).toMatchObject({ label: '▶ Run again with the current template',
+    expect(failed?.options[0]).toMatchObject({ label: 'Run again with the current template',
       description: 'Stops this extraction (its saved values and decisions stay), then runs template revision 2' })
     expect(actions({ latest: latest('PAUSED', 'revision-1') })).toEqual(['restart', 'resume', 'stop'])
     // The same template under another revision, or no way to run here, keeps Retry first.
@@ -153,7 +153,7 @@ describe('nextStep', () => {
 
   it('keeps a finished run in view: Results while values wait, and a new run of the same revision', () => {
     expect(nextStep({ ...base, latest: latest('COMPLETED') })).toMatchObject({ question: 'Review the 2 values to check?',
-      options: [{ action: 'review', tone: 'positive' }, { action: 'run', label: '↻ Re-run extraction', tone: 'secondary' }] })
+      options: [{ action: 'review', tone: 'positive' }, { action: 'run', label: 'Re-run extraction', tone: 'secondary' }] })
     expect(actions({ latest: latest('COMPLETED'), resultsShown: true })).toEqual(['run'])
     expect(nextStep({ ...base, latest: { ...latest('COMPLETED'), toCheck: 0 } })).toMatchObject({ question: undefined,
       options: [{ action: 'review', tone: 'secondary' }, { action: 'run' }] })
@@ -236,7 +236,7 @@ describe('nextStep in a project', () => {
     const running = { ...member('b'), executionStatus: 'RUNNING' as const, completed: false }
     const waiting = { summary: summary({ runningBatch: { completedMemberCount: 1, memberCount: 2 } }) }
     expect(step({ ...waiting, batches: [batch([member('a'), running])] })).toMatchObject({ key: 'project-running', busy: true,
-      options: [{ action: 'stop-batch', label: '■ Stop batch extraction', tone: 'danger', disabled: false }] })
+      options: [{ action: 'stop-batch', label: 'Stop batch extraction', tone: 'danger', disabled: false }] })
     expect(step({ ...waiting, batches: [batch([member('a'), running])], busy: true })?.options[0]).toMatchObject({ disabled: true })
     // Every member finished, or the batches not read yet: nothing to stop.
     expect(step({ ...waiting, batches: [batch([member('a')])] })?.options).toEqual([])
@@ -511,7 +511,7 @@ describe('nextStep in a project', () => {
     expect(step({ summary: reviewing, batches: [round], latest: unreviewed, currentDocumentId: 'a' })?.key).toBe('review:extraction-a2')
     // Its own card keeps the run step's re-run: a run that saved no values can never be reviewed.
     expect(step({ summary: reviewing, batches: [round], latest: unreviewed, currentDocumentId: 'a' }, { resultsShown: true })?.options)
-      .toEqual([expect.objectContaining({ action: 'run', label: '↻ Re-run extraction', tone: 'secondary' })])
+      .toEqual([expect.objectContaining({ action: 'run', label: 'Re-run extraction', tone: 'secondary' })])
     expect(step({ summary: reviewing, batches: [batch([member('b', true)])], latest: unreviewed })?.key).toBe('review-next:extraction-a2')
     // Of an older template, even in the pilot phase where every round counts, it leaves this document to its run again.
     const older = read([{ ...a2, review: null, schemaRevisionId: 'revision-1' }])

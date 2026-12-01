@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ClearGlyph, OpenGlyph, SendGlyph } from './ui/icons'
+import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, SendGlyph, StopGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
 import { nodesToTemplate } from 'extraction/schema'
 import { countTemplateFields } from '../shared/template'
@@ -8,7 +8,7 @@ import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer from './ChatDrawer'
 import { DeleteDialog } from './ui'
 import type { SchemaEditorController } from './currentSchemaRevision'
-import { confirmedOption, correctionStep, extractStep, rerunOfferStep, nextStep, reviewFollowing, type ChatOffer, type GuideInput, type ProjectGuideInput, type StepAction,
+import { RERUN_LABEL, confirmedOption, correctionStep, extractStep, rerunOfferStep, nextStep, reviewFollowing, type ChatOffer, type GuideInput, type ProjectGuideInput, type StepAction,
   type StepCard, type StepOption } from './chatGuide'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
 import { ChatTranscript } from './SchemaChatParts'
@@ -499,6 +499,12 @@ const optionClass: Record<StepOption['tone'], string> = {
   dismiss: 'border-transparent bg-transparent text-ink-muted hover:bg-surface-muted hover:text-ink',
 }
 
+/** The glyph beside an option, the same as the workflow card's for the same action. */
+const OPTION_GLYPHS: Partial<Record<StepAction, ReactNode>> = {
+  review: <OpenGlyph />, run: <PlayGlyph />, restart: <PlayGlyph />, resume: <PlayGlyph />, 'apply-run': <PlayGlyph />, retry: <RerunExtractionGlyph />,
+  pause: <PauseGlyph />, stop: <StopGlyph />, 'stop-batch': <StopGlyph />, 'stop-generation': <StopGlyph />,
+}
+
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 /** A picking option's label with the documents it acts on. */
 const pickedLabel = (option: StepOption, count: number) => option.label.replace('{n}', plural(count, 'document'))
@@ -567,6 +573,8 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
       : option.picks ? { ...option, label: pickedLabel(option, count), disabled: option.disabled || !pickable(card, count) } : option)
   const review = card.key.startsWith('review:') && !onFold
   const dismiss = options.find(({ action }) => action === 'dismiss')
+  // A few plain choices stand side by side, as the review's do; a step that also says something, or offers more, lists them.
+  const inline = review || (!onFold && !dismiss && options.length <= 3 && options.every((option) => !option.hint))
   return (
     <section aria-label={card.title} className={`mx-3.5 max-h-[60%] shrink-0 overflow-y-auto ${STEP_CARD} ${dismiss ? 'mt-2 mb-3' : 'my-2'}`}
       onKeyDown={(event) => {
@@ -632,7 +640,7 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         )}
         {scopeDescription && <p id={scopeDescriptionId} className="text-compact leading-snug text-ink-muted">{scopeDescription}</p>}
         {options.length > 0 && (
-          <div className={review ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
+          <div className={inline ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
             {options.map((option, index) => option.action === 'dismiss' ? (
               // The way past the step is the chat's composer itself, numbered as the card's last option.
               <div key={option.action}
@@ -644,9 +652,11 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
               <button key={option.action} type="button" disabled={option.disabled}
                 aria-describedby={scopeDescription && option.action.startsWith('scope:') ? scopeDescriptionId : undefined}
                 title={option.description} aria-description={option.description}
-                className={`flex cursor-pointer gap-2 rounded-control border px-2.5 py-1.5 text-left ${review ? "min-h-11 flex-auto items-center justify-center shadow-control" : "min-h-7 items-baseline"} text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-50 ${review && option.action === 'review' ? 'border-accent bg-accent text-white hover:brightness-110' : optionClass[option.tone]}`}
+                className={`flex min-h-10 cursor-pointer items-center gap-2 rounded-control border px-2.5 py-1.5 text-left text-compact font-semibold shadow-control outline-none transition-colors disabled:cursor-default disabled:opacity-50 [&>svg]:size-5 ${inline ? 'flex-auto justify-center' : ''} ${review && option.action === 'review' ? 'border-accent bg-accent text-white hover:brightness-110' : optionClass[option.tone]}`}
                 onClick={() => onChoose(option)}>
-                {review && option.action === 'review' ? <OpenGlyph /> : <span aria-hidden="true" className={review ? 'sr-only' : 'w-3 shrink-0 font-mono opacity-70'}>{index + 1}</span>}
+                {/* Side by side, an option's number is only a key; listed, it leads the line as in a permission prompt. */}
+                <span aria-hidden="true" className={inline ? 'sr-only' : 'w-3 shrink-0 font-mono opacity-70'}>{index + 1}</span>
+                {option.label === RERUN_LABEL ? <RerunExtractionGlyph /> : OPTION_GLYPHS[option.action]}
                 <span className="min-w-0 [overflow-wrap:anywhere]">
                   {option.label}
                   {option.hint && <span className="block font-normal opacity-80">{option.hint}</span>}

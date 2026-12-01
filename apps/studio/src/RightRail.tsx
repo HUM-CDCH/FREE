@@ -3,7 +3,7 @@ import { isDeveloperUiEnabled } from './developerUi'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { SelectionChannel } from './selectionChannel'
 import PanelToggleIcon from './PanelToggleIcon'
-import { ApprovedGlyph } from './ui/icons'
+import { ApprovedGlyph, PauseGlyph, PlayGlyph, RegenerateTemplateGlyph, RejectedGlyph, RerunExtractionGlyph, SpinnerGlyph, StopGlyph } from './ui/icons'
 import { Button } from './ui'
 import SchemaPanel, { type SchemaPanelProps } from './SchemaPanel'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
@@ -103,53 +103,23 @@ function HistoryIcon() {
   )
 }
 
-/** A workflow line's own action: generating the template, or running this document's extraction. Its name is told
- *  apart from the chat step's options, which say the same things. */
-type WorkflowAction = { label: ReactNode; name: string; tone: 'positive' | 'secondary' | 'danger'; disabled: boolean; reason: string | null; run: () => void }
+/** The card's own action: generating the template, or running this document's extraction. Its name is told apart from
+ *  the chat step's options, which say the same things. One done once already (`again`) is an icon in the card's corner,
+ *  its words the tooltip; a first one is a button with its words. */
+type WorkflowAction = { label: string; icon?: ReactNode; again?: boolean; name: string; tone: 'positive' | 'secondary' | 'danger'; disabled: boolean; reason: string | null; run: () => void }
+const actionVariant = { positive: 'positive', secondary: 'secondary', danger: 'outline-danger' } as const
 
-const workflowButton = 'inline-flex h-6 min-w-7 shrink-0 cursor-pointer items-center justify-center rounded-[3px] border px-2 text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-45'
-const workflowTone: Record<WorkflowAction['tone'], string> = {
-  positive: 'border-green bg-green text-white hover:brightness-108',
-  secondary: 'border-line bg-surface text-ink hover:border-line-strong hover:bg-surface-muted',
-  danger: 'border-danger/40 bg-surface text-danger hover:border-danger hover:bg-danger-soft',
+/** Where the document's workflow stands: its headline and tone, the card's tint and badge following the tone. */
+type CardTone = 'done' | 'busy' | 'failed' | 'halted' | 'todo'
+const STATUS_HEADLINES: Record<ExtractionAttempt['executionStatus'], readonly [string, CardTone]> = {
+  QUEUED: ['Extraction queued', 'busy'], RUNNING: ['Extraction running', 'busy'], PAUSING: ['Pausing extraction…', 'busy'],
+  PAUSED: ['Extraction paused', 'halted'], STOPPING: ['Stopping extraction…', 'busy'], STOPPED: ['Extraction stopped', 'halted'],
+  FAILED: ['Extraction failed', 'failed'], COMPLETED: ['Extraction completed', 'done'],
 }
-
-/** "Again": a circular arrow, drawn so it sits on the text's line at any font, unlike the ⟳ glyph. */
-function AgainIcon() {
-  return (
-    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="block">
-      <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
-      <path d="M13.5 2.5v3h-3" />
-    </svg>
-  )
-}
-
-/** One step of the workflow under the chat's header: where the template or the results are now, a way to open them
- *  in full, and the step's own action, always within reach whatever the chat's step is. */
-function WorkflowLine({ step, label, detail, state, onOpen, action }: {
-  step: number; label: string; detail: string; state: 'todo' | 'busy' | 'done'; onOpen: () => void; action: WorkflowAction | null
-}) {
-  return (
-    <div className="flex min-w-0 items-center gap-2 px-1.5 py-1">
-      {state === 'busy'
-        ? <span aria-hidden="true" className="size-4 shrink-0 animate-spin rounded-full border-2 border-line-strong border-t-ink" />
-        : <span aria-hidden="true" className={`grid size-4 shrink-0 place-items-center rounded-full text-[10px] font-bold ${state === 'done' ? 'bg-green text-white' : 'border border-line-strong text-ink-muted'}`}>
-            {state === 'done' ? '✓' : step}
-          </span>}
-      <span className="shrink-0 text-compact font-bold text-ink">{label}</span>
-      <span className="min-w-0 flex-1 truncate text-compact text-ink-muted" title={detail}>{detail}</span>
-      <button type="button" onClick={onOpen} aria-label={`Open ${label.toLowerCase()}: ${detail}`} title={`Open ${label.toLowerCase()}`}
-        className={`${workflowButton} ${workflowTone.secondary}`}>
-        {label === 'Template' ? 'View' : 'Open'}
-      </button>
-      {action && (
-        <button type="button" onClick={action.run} disabled={action.disabled} aria-label={action.name}
-          title={action.reason ? `${action.name}: ${action.reason}` : action.name} className={`${workflowButton} ${workflowTone[action.tone]}`}>
-          {action.label}
-        </button>
-      )}
-    </div>
-  )
+const CARD_TINT: Record<CardTone, string> = { done: 'bg-green-soft', failed: 'bg-danger-soft', busy: 'bg-surface', halted: 'bg-surface', todo: 'bg-surface' }
+const BADGE: Record<CardTone, string> = {
+  done: 'bg-green', failed: 'bg-danger', busy: 'border border-line-strong bg-surface', halted: 'border border-line-strong bg-surface text-ink-muted',
+  todo: 'border border-line-strong bg-surface text-compact font-bold text-ink-muted',
 }
 
 function RightRail({
@@ -271,26 +241,32 @@ function RightRail({
   const [nextReview, setNextReview] = useState<NextReview | null>(null)
   const generateAction: WorkflowAction | null = !onGenerateInstructions || readOnly ? null
     : schemaSnap.generating
-      ? { label: 'Stop', name: 'Stop the template generation', tone: 'danger', disabled: false, reason: null, run: () => schema.cancelGeneration() }
+      ? { label: 'Stop generating', icon: <StopGlyph />, name: 'Stop the template generation', tone: 'danger', disabled: false, reason: null, run: () => schema.cancelGeneration() }
       : (() => {
           const reason = schemaSnap.useBlockedReason ?? (chat.asking !== null || chat.loading ? 'wait for the reply' : null)
           return schemaReady
             // Generating again asks first, as the Template view's Regenerate does.
-            ? { label: <AgainIcon />, name: 'Generate the template again from the document', tone: 'secondary', disabled: reason !== null, reason,
-                run: () => setRegenerating(schemaSnap.replacementVersion) }
-            : { label: 'Generate', name: 'Generate the template from the document', tone: 'positive', disabled: reason !== null, reason,
+            ? { label: 'Regenerate template', icon: <RegenerateTemplateGlyph />, again: true, name: 'Generate the template again from the document', tone: 'secondary',
+                disabled: reason !== null, reason, run: () => setRegenerating(schemaSnap.replacementVersion) }
+            : { label: 'Generate template', name: 'Generate the template from the document', tone: 'positive', disabled: reason !== null, reason,
                 run: () => onGenerateInstructions(chat.instructions.text) }
         })()
   const latestActive = latestAttempt ? ACTIVE_STATUSES.has(latestAttempt.executionStatus) : false
   const runAction: WorkflowAction | null = !run || readOnly || latestActive ? null : (() => {
     const reason = !schemaReady ? 'create the template first' : run.available ? null : runUnavailableReason ?? 'it cannot start now'
     return latestAttempt
-      ? { label: <AgainIcon />, name: 'Extract this document again', tone: schemaReady ? 'positive' : 'secondary', disabled: reason !== null, reason, run: run.start }
-      : { label: '▶ Run', name: 'Extract this document', tone: schemaReady ? 'positive' : 'secondary', disabled: reason !== null, reason, run: run.start }
+      ? { label: 'Re-run extraction', icon: <RerunExtractionGlyph />, again: true, name: 'Extract this document again', tone: 'secondary', disabled: reason !== null, reason, run: run.start }
+      : { label: 'Run extraction', icon: <PlayGlyph />, name: 'Extract this document', tone: schemaReady ? 'positive' : 'secondary', disabled: reason !== null, reason, run: run.start }
   })()
+  const actions = [generateAction, runAction].filter((action): action is WorkflowAction => action !== null)
 
-  const completed = shown?.executionStatus === 'COMPLETED' && shown.extractionId === latestAttempt?.extractionId && !readOnly && !extraction.admitting && !extraction.retryAdmission
-  const resultCount = latestPage?.total
+  // The shown Extraction's state leads; before one, the template's.
+  const [headline, tone]: readonly [string, CardTone] = schemaSnap.generating ? ['Generating template…', 'busy']
+    : shown ? STATUS_HEADLINES[shown.executionStatus]
+      : schemaReady ? ['Ready to extract', 'todo'] : ['No template yet', 'todo']
+  const templateWord = schemaSnap.generating ? 'generating…' : !schemaReady ? 'not created yet'
+    : shown ? (shown.strategy === 'ARTICLE' ? 'Article' : 'Catalog') : scopeWord ?? `${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`
+  const resultCount = shown && shown.extractionId === latestAttempt?.extractionId ? latestPage?.total : undefined
 
   return (
     <>
@@ -351,32 +327,48 @@ function RightRail({
         </button>
       </div>
       {activeView === 'chat' && (
-        <nav aria-label="Template and results" className={`mx-3.5 mt-3.5 shrink-0 rounded-card border border-line px-3 pt-3.5 pb-2.5 ${completed ? 'bg-green-soft' : 'divide-y divide-line bg-surface'}`}>
-          {completed ? <>
-            <div className="flex items-start gap-3">
-              <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-green"><ApprovedGlyph className="text-white" /></span>
-              <div className="min-w-0 flex-1">
-                <h3 className="font-bold text-ink">Extraction completed</h3>
-                <p className="mt-0.5 text-secondary text-ink-muted">
-                  Template: {shown.strategy === 'ARTICLE' ? 'Article' : 'Catalog'}
-                  {resultCount != null && <> · <span className="whitespace-nowrap">Results: {resultCount} {shown.strategy === 'ARTICLE' ? (resultCount === 1 ? 'field' : 'fields') : (resultCount === 1 ? 'value' : 'values')}</span></>}
-                </p>
+        <nav aria-label="Template and results" className={`mx-3.5 mt-3.5 shrink-0 rounded-card border border-line px-3 pt-3.5 pb-2.5 ${CARD_TINT[tone]}`}>
+          <div className="flex items-start gap-3">
+            <span aria-hidden="true" className={`mt-0.5 grid size-7 shrink-0 place-items-center rounded-full ${BADGE[tone]}`}>
+              {tone === 'done' ? <ApprovedGlyph className="text-white" /> : tone === 'failed' ? <RejectedGlyph className="text-white" />
+                : tone === 'busy' ? <SpinnerGlyph /> : tone === 'halted' ? (shown?.executionStatus === 'PAUSED' ? <PauseGlyph /> : <StopGlyph />)
+                  : schemaReady ? 2 : 1}
+            </span>
+            <div className="min-w-0 flex-1">
+              <h3 className="font-bold text-ink">{headline}</h3>
+              <p className="mt-0.5 text-secondary text-ink-muted">
+                Template: {templateWord}
+                {resultCount != null && shown && <> · <span className="whitespace-nowrap">Results: {resultCount} {shown.strategy === 'ARTICLE' ? (resultCount === 1 ? 'field' : 'fields') : (resultCount === 1 ? 'value' : 'values')}</span></>}
+              </p>
+            </div>
+            {/* Doing either step again. The tooltip shows at once on hover and on keyboard focus, unlike a title, and
+                says what blocks the action; it opens leftwards so the rail's edge never clips it. */}
+            {actions.some((action) => action.again) && (
+              <div role="group" aria-label="Do again" className="flex shrink-0 gap-1.5">
+                {actions.filter((action) => action.again).map((action) => (
+                  <span key={action.name} className="group relative">
+                    <button type="button" aria-label={action.name} aria-description={action.reason ?? undefined} disabled={action.disabled} onClick={action.run}
+                      className="grid size-9 cursor-pointer place-items-center rounded-control border border-line-strong bg-surface text-ink shadow-control outline-none transition-colors hover:bg-surface-muted focus-visible:border-accent disabled:cursor-default disabled:opacity-60 [&>svg]:size-5">
+                      {action.icon}
+                    </button>
+                    <span aria-hidden="true" className="pointer-events-none absolute top-full right-0 z-20 mt-1.5 hidden w-max max-w-56 rounded-control bg-ink px-2 py-1 text-compact font-semibold text-white shadow-control group-hover:block group-has-focus-visible:block">
+                      {action.label}
+                      {action.reason && <span className="block font-normal opacity-80">Not now: {action.reason}</span>}
+                    </span>
+                  </span>
+                ))}
               </div>
-              {generateAction && <button type="button" aria-label={generateAction.name} title={generateAction.reason ?? generateAction.name}
-                disabled={generateAction.disabled} onClick={generateAction.run} className={iconButtonClass}>{generateAction.label}</button>}
-            </div>
-            {/* A button that does not fit takes the next row whole: no label breaks inside its button. */}
-            <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9 [&>button]:flex-auto [&>button]:whitespace-nowrap">
-              <Button aria-label={`Open template: ${schemaDetail}`} onClick={() => onViewChange('schema')}>View template</Button>
-              <Button variant="primary" aria-label={`Open results: ${resultsDetail}`} onClick={() => onViewChange('results')}>Open results</Button>
-              {runAction && <Button aria-label={runAction.name} title={runAction.reason ?? runAction.name} disabled={runAction.disabled} onClick={runAction.run}><AgainIcon /> Re-run extraction</Button>}
-            </div>
-          </> : <>
-          <WorkflowLine step={1} label="Template" detail={schemaDetail} onOpen={() => onViewChange('schema')} action={generateAction}
-            state={schemaSnap.generating ? 'busy' : schemaReady ? 'done' : 'todo'} />
-          <WorkflowLine step={2} label="Results" detail={resultsDetail} onOpen={() => onViewChange('results')} action={runAction}
-            state={latestActive ? 'busy' : shown?.executionStatus === 'COMPLETED' ? 'done' : 'todo'} />
-          </>}
+            )}
+          </div>
+          {/* A button that does not fit takes the next row whole: no label breaks inside its button. */}
+          <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9 [&>button]:flex-auto [&>button]:whitespace-nowrap [&_svg]:size-5">
+            <Button aria-label={`Open template: ${schemaDetail}`} onClick={() => onViewChange('schema')}>View template</Button>
+            {actions.filter((action) => !action.again).map((action) => (
+              <Button key={action.name} variant={actionVariant[action.tone]} aria-label={action.name} title={action.reason ? `${action.name}: ${action.reason}` : action.name}
+                disabled={action.disabled} onClick={action.run}>{action.icon}{action.label}</Button>
+            ))}
+            <Button variant={shown ? 'primary' : 'secondary'} aria-label={`Open results: ${resultsDetail}`} onClick={() => onViewChange('results')}>Open results</Button>
+          </div>
         </nav>
       )}
 
