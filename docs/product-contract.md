@@ -44,7 +44,8 @@ FREE's normative product and safety contract is:
    the extraction found nothing for can only be filled in, by an edit. An
    individual table-cell approval belongs to its result snapshot and Decision
    Version. The researcher can reopen it in another browser. Other cells keep
-   their own review state. A whole-table decision alone cannot establish
+   their own review state. One decision version can approve or undo several
+   named cells, each still an individual approval. A whole-table decision alone cannot establish
    individual cell approvals. A concurrent write reports a conflict. Review is finalized only by an explicit action on one named
    result snapshot and decision version, never by saving a correction, and
    finalizing never freezes the Extraction. When an Article's source is read

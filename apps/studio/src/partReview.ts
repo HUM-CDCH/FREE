@@ -23,5 +23,6 @@ export type PartsReview = {
   open: boolean
   wholeApproved?: boolean
   advance?: boolean
-  onApproval: (part: ValuePart, approved: boolean) => void
+  /** One cell, a row's or every open cell: one correction either way. */
+  onApproval: (parts: readonly ValuePart[], approved: boolean) => void
 }

@@ -503,7 +503,7 @@ test('one ranked table cell approval survives reload and an independent owner se
     const cell = (view: Page) => table(view).getByRole('button', { name: `${name}: 22`, exact: false })
     const decision = (view: Page) => view.getByRole('group', { name: `Decision for ${name}`, exact: true })
     const checkOnlyTargetApproved = async (view: Page) => {
-      await expect(table(view).getByRole('button')).toHaveCount(9)
+      await expect(table(view).locator('[data-result-part-key]')).toHaveCount(9)
       await expect(table(view).getByRole('button', { name: /, approved$/i })).toHaveCount(1)
       await expect(cell(view)).toHaveAccessibleName(`${name}: 22, approved`)
       await expect(view.getByText(/accepted, not read/i)).toHaveCount(0)
@@ -624,6 +624,41 @@ test('leaving a saved table review closes its historical detail', async ({ page 
     await expect(approved).toHaveCount(3)
     await expect(first).toHaveAccessibleName('measurements › #1 › baseline: 22, to check')
     expect(writes).toEqual([])
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('a long-text Article sections table reads as row cards, approves a cell in place and the rest in one write', async ({ page }) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  try {
+    const columns = ['heading', 'content'].map(name => ({ id: name, name, type: 'string' as const }))
+    const rows = Array.from({ length: 6 }, (_, index) => ({ heading: `Section ${index + 1}`,
+      content: `Paragraph ${index + 1}. ` + 'Long running text that does not fit a narrow column. '.repeat(12) }))
+    const { id } = await savedExtraction(fixture, [{ id: 'sections', name: 'sections', type: 'array', children: columns }], [rows])
+    const writes: unknown[] = []
+    page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/cells')) writes.push(request.postDataJSON()) })
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    await openRailView(page, 'Results')
+    await page.locator('button[aria-controls="expansion-sections"]').click()
+    const cards = page.getByRole('list', { name: 'sections', exact: true })
+    await expect(cards.getByRole('listitem')).toHaveCount(6)
+    await expect(page.getByRole('table', { name: 'sections', exact: true })).toHaveCount(0)
+    // The last row's cell: its decision opens under it, in view, not below the whole value.
+    const last = cards.getByRole('listitem', { name: 'sections #6', exact: true })
+    await last.getByRole('button', { name: /^sections › #6 › heading: Section 6/ }).click()
+    const decision = last.getByRole('group', { name: 'Decision for sections › #6 › heading', exact: true })
+    await expect(decision).toBeInViewport()
+    await decision.getByRole('button', { name: 'Approve', exact: true }).click()
+    await expect(last.getByRole('button', { name: 'sections › #6 › heading: Section 6, approved', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Approve remaining 11 cells', exact: true }).click()
+    await expect(cards.getByRole('button', { name: /, approved$/ })).toHaveCount(12)
+    expect(writes).toEqual([expect.objectContaining({ path: ['records', 0, 'sections', 5, 'heading'] }),
+      expect.objectContaining({ paths: expect.arrayContaining([['records', 0, 'sections', 0, 'content']]) })])
+    expect((writes[1] as { paths: unknown[] }).paths).toHaveLength(11)
+    const saved = await (await page.request.get(`/api/extractions/${id}/durable/values/sections`)).json()
+    expect(saved).toMatchObject({ reviewCounts: { approved: 1, toCheck: 0 } })
+    expect(saved.values[0].approvedCells).toHaveLength(12)
   } finally {
     await fixture.close()
   }

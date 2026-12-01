@@ -105,10 +105,11 @@ export const durableValueSchema = z.object({
 })
 export type DurableValue = z.infer<typeof durableValueSchema>
 export type ResultPath = z.infer<typeof resultPathSchema>
+/** One cell (`path`) or several (`paths`, e.g. a row or every cell) approved or undone in one correction. */
 export const durableCellApprovalSchema = z.object({
   snapshotVersion: z.number().int().positive(), expectedRevision: z.number().int().nonnegative(),
-  path: resultPathSchema.min(1), approved: z.boolean(),
-}).strict()
+  path: resultPathSchema.min(1).optional(), paths: z.array(resultPathSchema.min(1)).min(1).optional(), approved: z.boolean(),
+}).strict().refine(input => (input.path === undefined) !== (input.paths === undefined), 'Name one path or several paths.')
 
 export const durableCorrectionSchema = z.object({
   expectedRevision: z.number().int().nonnegative(), snapshotVersion: z.number().int().positive(),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { durableValueSchema, plannedRecords } from './durable-contract.js'
+import { durableCellApprovalSchema, durableValueSchema, plannedRecords } from './durable-contract.js'
 import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
 import { tableCellReview } from './table-cell-review.js'
 import type { SchemaNode } from './schema.js'
@@ -22,6 +22,14 @@ test('only original populated scalar table cells can supply a whole value approv
     paths:[[...path,'table',0,'count'],[...path,'table',0,'label']],wholeValue:false,
   })
   assert.deepEqual(tableCellReview({...value,processing:'unprocessed'}),{paths:[],wholeValue:false})
+})
+
+test('a cell approval names one path or several, never both or none', () => {
+  const base = {snapshotVersion:1,expectedRevision:0,approved:true}, cell = ['records',0,'table',0,'count']
+  assert.deepEqual(durableCellApprovalSchema.parse({...base,path:cell}).path,cell)
+  assert.equal(durableCellApprovalSchema.parse({...base,paths:[cell,['records',0,'table',1,'count']]}).paths?.length,2)
+  for (const invalid of [base,{...base,path:cell,paths:[cell]},{...base,paths:[]},{...base,paths:[[]]}])
+    assert.equal(durableCellApprovalSchema.safeParse(invalid).success,false)
 })
 
 test('retained model Evidence preserves leaf attribution and rejects a different value or anchor',()=> {

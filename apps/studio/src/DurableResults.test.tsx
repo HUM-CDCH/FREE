@@ -56,16 +56,17 @@ it('shows every saved table row and absent cell in list and one-by-one review',a
     selection:{id:'original',ordinal:1},pendingSelection:null,counts:{saved:1,inFlight:0}},page} as never)
   render(<Results attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}}/>)
   fireEvent.click(await screen.findByRole('button',{name:/^To check remains (?!›)/}))
+  // Too wide for the rail as columns: each row is a card of its fields.
   const checkTable=()=>{
-    const table=screen.getByRole('table',{name:'parts'})
-    expect(within(table).getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['number','description','notes'])
-    expect(within(table).getAllByRole('row')).toHaveLength(4)
-    for(const text of ['A-1','Tooth','A-2','Recovered while cleaning','A-3','Bone fragments'])expect(within(table).getByText(text)).toBeVisible()
-    expect(within(table).getAllByText('No value')).toHaveLength(3)
+    const rows=screen.getByRole('list',{name:'parts'})
+    expect(within(rows).getAllByRole('listitem').map(row=>row.getAttribute('aria-label'))).toEqual(['parts #1','parts #2','parts #3'])
+    expect(within(within(rows).getByRole('listitem',{name:'parts #2'})).getAllByRole('term').map(term=>term.textContent)).toEqual(['number','description','notes'])
+    for(const text of ['A-1','Tooth','A-2','Recovered while cleaning','A-3','Bone fragments'])expect(within(rows).getByText(text)).toBeVisible()
+    expect(within(rows).getAllByText('No value')).toHaveLength(3)
   }
   checkTable()
   fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
-  await screen.findByRole('table',{name:'parts'})
+  await screen.findByRole('list',{name:'parts'})
   checkTable()
 })
 
@@ -1127,7 +1128,7 @@ it('offers the unchecked list after saving and undoing an edit, then cancelling 
   expect(samplesReview).toBeVisible()
   expect(within(samplesReview).getByRole('button',{name:'Approve and next'})).toBeEnabled()
   // The restored cell itself: Up next may say the same value.
-  expect(within(within(samplesReview).getByRole('table',{name:'samples'})).getByText('10')).toBeVisible()
+  expect(within(within(samplesReview).getByRole('list',{name:'samples'})).getByText('10')).toBeVisible()
 })
 
 it('reveals and scrolls shared Evidence in a collapsed record through a filter, without moving the source or scrolling on refresh',async()=>{
@@ -1626,9 +1627,9 @@ it.each([false, true])('uses the selected cell’s approval for its explanation 
 /** Each cell save of `page`'s value answers with its receipt once `gate` opens; a read of the value after it holds
  *  every cell saved so far. Returns the saves requested. */
 const cellSaves=(page:DurablePage,gate?:Promise<unknown>)=> {
-  const saves:{path:unknown[]}[]=[]
-  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:{path:unknown[]})=> {
-    if(!body)return {...page,feedbackVersion:saves.length,values:[{...page.values[0],approvedCells:saves.map(save=>save.path),reviewRevision:saves.length}]}
+  const saves:{path?:unknown[];paths?:unknown[][]}[]=[]
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:{path?:unknown[];paths?:unknown[][]})=> {
+    if(!body)return {...page,feedbackVersion:saves.length,values:[{...page.values[0],approvedCells:saves.flatMap(save=>save.paths??[save.path]),reviewRevision:saves.length}]}
     saves.push(body)
     await gate
     return {id:'cell',revision:saves.length,feedbackVersion:saves.length,included:false}
@@ -1668,6 +1669,15 @@ it('shows a cell approval in its review although another of its cells was chosen
   approveCell(noteCell)
   await screen.findByRole('button',{name:`${noteCell}: Tooth, approved`})
   expect(saves[1]).toMatchObject({expectedRevision:1,path:cellPath('note')})
+})
+
+it('approves every open cell of a value in one save',async()=>{
+  const {page}=await openSkelet(),saves=cellSaves(page)
+  fireEvent.click(screen.getByRole('button',{name:'Approve all 2 cells'}))
+  await screen.findByRole('button',{name:`${noteCell}: Tooth, approved`})
+  expect(screen.getByRole('button',{name:`${nrCell}: 1, approved`})).toBeVisible()
+  expect(saves).toEqual([{snapshotVersion:1,expectedRevision:0,paths:[cellPath('nr'),cellPath('note')],approved:true}])
+  expect(screen.queryByRole('button',{name:/^Approve (all|remaining)/})).toBeNull()
 })
 
 it('labels top-level values and nested parts consistently across the header and one-by-one review, and places shortcut A on the cell button',async()=>{

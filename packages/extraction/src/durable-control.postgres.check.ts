@@ -185,7 +185,20 @@ test('cell decisions persist at their named cut and aggregate only after each po
   assert.ok((await secondView.page(id,completedCut)).finalization)
   assert.deepEqual((await secondView.page(id,completedCut)).values[0]?.approvedCells,[firstPath,secondPath,thirdPath])
 
-  const whole = await owner.saveCorrection(id,valueId,{snapshotVersion:2,expectedRevision:undone.revision,action:'APPROVED'},async()=>{})
+  // Several cells in one correction: each must be a populated original cell changing state; all of them completes the value.
+  const bulk = {snapshotVersion:1,approved:true}
+  await assert.rejects(owner.saveCellApproval(id,valueId,{...bulk,expectedRevision:undone.revision,paths:[firstPath,[...path,1,'seen']]}),/populated original table cell/)
+  await assert.rejects(owner.saveCellApproval(id,valueId,{...bulk,expectedRevision:undone.revision,paths:[firstPath,secondPath]}),/already approved/)
+  const cleared = await owner.saveCellApproval(id,valueId,{...bulk,expectedRevision:undone.revision,paths:[secondPath,thirdPath],approved:false})
+  assert.deepEqual((await secondView.page(id,{snapshotVersion:1})).values[0]?.approvedCells ?? [],[])
+  const all = await owner.saveCellApproval(id,valueId,{...bulk,expectedRevision:cleared.revision,paths:[thirdPath,firstPath,secondPath]})
+  assert.equal(all.revision,cleared.revision+1)
+  const allCut = await secondView.page(id,{snapshotVersion:1})
+  assert.deepEqual(allCut.values[0]?.approvedCells,[firstPath,secondPath,thirdPath])
+  assert.equal(allCut.reviewCounts.approved,1)
+  const restored = await owner.saveCellApproval(id,valueId,{...bulk,expectedRevision:all.revision,paths:[firstPath],approved:false})
+
+  const whole = await owner.saveCorrection(id,valueId,{snapshotVersion:2,expectedRevision:restored.revision,action:'APPROVED'},async()=>{})
   const legacy = await secondView.page(id)
   assert.equal(legacy.reviewCounts.approved,1)
   assert.equal(legacy.values[0]?.approvedCells,undefined)
@@ -196,6 +209,7 @@ test('cell decisions persist at their named cut and aggregate only after each po
   const edited = await owner.saveCorrection(id,valueId,{snapshotVersion:2,expectedRevision:explicit.revision+1,action:'EDITED',
     value:[{count:2,seen:true}]},async()=>{})
   await assert.rejects(owner.saveCellApproval(id,valueId,{...approval,snapshotVersion:2,expectedRevision:edited.revision}),/Undo the whole-value decision/)
+  await assert.rejects(owner.saveCellApproval(id,valueId,{snapshotVersion:2,expectedRevision:edited.revision,paths:[firstPath,secondPath],approved:true}),/Undo the whole-value decision/)
   assert.equal((await secondView.page(id)).values[0]?.approvedCells,undefined)
   await owner.finalize(id,{snapshotVersion:2,feedbackVersion:edited.feedbackVersion})
   const afterFinalize = await secondView.read(id)
