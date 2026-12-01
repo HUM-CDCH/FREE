@@ -8,7 +8,7 @@ import { keiRunOf } from './kei-handoff.js'
 import { durableAdoptSchema, durableCommandSchema, durableCorrectionSchema, durableHeadSchema,
   durableSelectionSchema, durableStatus, durableValueSchema, durableCellApprovalSchema, plannedRecords,
   valueCheckSchema, type DurableHead, type DurableValue, type ResultPath } from './durable-contract.js'
-import { tableCellReview } from './table-cell-review.js'
+import { cellNode, tableCellReview, type CellEdit } from './table-cell-review.js'
 import { correctionValueFits, fieldMeaning, adaptedCorrection, modelDigest, resolvedValue } from './durable-feedback.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
 import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
@@ -30,7 +30,7 @@ async function resultSchemaRevisions(client: PoolClient, head: DurableHead): Pro
     JOIN public."extractionSchema" s ON s.id=r."extractionSchemaId"
     WHERE i."extractionId"=$1 AND s."projectContextId"=$2 ORDER BY r."revisionNumber",r.id`, [head.id,head.projectId])).rows
 }
-type CorrectionDecision = z.output<typeof durableCorrectionSchema> & { approvedCells?: ResultPath[] }
+type CorrectionDecision = z.output<typeof durableCorrectionSchema> & { approvedCells?: ResultPath[]; editedCells?: CellEdit[] }
 type Correction = {
   id: string; projectId: string; extractionId: string; valueId: string; revision: number; feedbackVersion: number;
   snapshotVersion: number; selectionId: string; included: boolean; createdAt: Date;
@@ -61,7 +61,7 @@ function reviewProjection<C extends Parameters<typeof reviewFits>[0]>(historical
     historicalCorrection:compatible ? null : historicalCorrection,correctionCompatibility:compatible ? 'compatible' as const : 'incompatible' as const}
 }
 
-/** Cell approvals belong to the named snapshot. A whole-value edit, rejection or reset clears them. */
+/** Cell approvals and cell edits belong to the named snapshot. A whole-value edit, rejection or reset clears them. */
 async function cutCorrections(client: PoolClient, id: string, snapshotVersion: number, feedbackVersion: number,
   valueId?: string) {
   return (await client.query(`WITH revisions AS (
@@ -72,7 +72,8 @@ async function cutCorrections(client: PoolClient, id: string, snapshotVersion: n
     FROM extraction_runtime.correction WHERE "extractionId"=$1 AND "feedbackVersion"<=$2
       AND ($4::text IS NULL OR "valueId"=$4) GROUP BY "valueId"
   )
-  SELECT review.*, revisions."valueId", revisions."reviewRevision", cells.decision->'approvedCells' AS "cutApprovedCells"
+  SELECT review.*, revisions."valueId", revisions."reviewRevision", cells.decision->'approvedCells' AS "cutApprovedCells",
+    cells.decision->'editedCells' AS "cutEditedCells"
   FROM revisions
   LEFT JOIN extraction_runtime.correction review ON review."extractionId"=$1
     AND review."valueId"=revisions."valueId" AND review.revision=revisions."projectedRevision"
@@ -86,8 +87,10 @@ async function cutCorrections(client: PoolClient, id: string, snapshotVersion: n
 async function cutDecisions(client: PoolClient, id: string, snapshotVersion: number, feedbackVersion: number) {
   return (await cutCorrections(client,id,snapshotVersion,feedbackVersion))
     .filter(correction=>correction.id)
-    .map(({reviewRevision: _reviewRevision,cutApprovedCells,...correction})=>
-      cutApprovedCells===null ? correction : {...correction,decision:{...correction.decision,approvedCells:cutApprovedCells}})
+    // A cut without cell edits digests as it did before they existed.
+    .map(({reviewRevision: _reviewRevision,cutApprovedCells,cutEditedCells,...correction})=>
+      cutApprovedCells===null ? correction : {...correction,decision:{...correction.decision,approvedCells:cutApprovedCells,
+        ...(cutEditedCells?{editedCells:cutEditedCells}:{})}})
 }
 
 async function valueInSnapshot(client: PoolClient, id: string, version: number, valueId: string) {
@@ -413,9 +416,10 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
             const saved = correctionsByValue.get(value.id)
             const projection = reviewProjection(saved?.id ? saved : null,value)
             const approvedCells: ResultPath[] | undefined = saved?.cutApprovedCells ?? undefined
+            const editedCells: CellEdit[] | undefined = saved?.cutEditedCells ?? undefined
             const revision:number|undefined=saved?.reviewRevision
             return {...value,links,...projection,...(revision===undefined?{}:{reviewRevision:revision}),
-              ...(approvedCells===undefined?{}:{approvedCells})}
+              ...(approvedCells===undefined?{}:{approvedCells}),...(editedCells===undefined?{}:{editedCells})}
           })
         const saved=projected.filter(value=>value.processing==='saved')
         const count=(action:string)=>saved.filter(value=>value.correction?.decision.action===action).length
@@ -469,19 +473,33 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         if (wholeDecision?.action === 'EDITED' || wholeDecision?.action === 'REJECTED')
           throw new DurableInvalid('Undo the whole-value decision before reviewing its original cells.')
         const [prior] = await cutCorrections(client,id,input.snapshotVersion,target.feedbackVersion-1,valueId)
-        const paths: ResultPath[] = prior?.cutApprovedCells ?? []
+        const paths: ResultPath[] = prior?.cutApprovedCells ?? [], priorEdits: CellEdit[] = prior?.cutEditedCells ?? []
         const approvals = new Set(paths.map(path=>JSON.stringify(path)))
-        if ([...requested].some(key=>approvals.has(key) === input.approved))
-          throw new DurableInvalid(input.approved ? 'This cell is already approved.' : 'This cell has no approval to undo.')
-        for (const key of requested) if (input.approved) approvals.add(key); else approvals.delete(key)
+        const edits = new Map(priorEdits.map(edit=>[JSON.stringify(edit.path),edit.value]))
+        if (input.value !== undefined) {
+          // A cell is approved as read or edited, never both: its edit replaces an earlier edit only.
+          const key = JSON.stringify(input.path), relative = input.path!.slice(value.path.length), node = cellNode(value.node,relative)
+          if (approvals.has(key)) throw new DurableInvalid('Undo this cell\'s approval before editing it.')
+          if (!node || !correctionValueFits(node,input.value)) throw new DurableInvalid('The correction does not fit its producing field.')
+          const read = relative.reduce<unknown>((at,step)=>at !== null && typeof at === 'object' ? (at as Record<string|number,unknown>)[step] : undefined,value.modelValue)
+          if (input.value === read) throw new DurableInvalid('Enter a value that differs from the extracted one, or approve the cell.')
+          edits.set(key,input.value)
+        } else {
+          if (input.approved && [...requested].some(key=>edits.has(key))) throw new DurableInvalid('Undo this cell\'s edit before approving it.')
+          if ([...requested].some(key=>(approvals.has(key) || edits.has(key)) === input.approved))
+            throw new DurableInvalid(input.approved ? 'This cell is already approved.' : 'This cell has no approval to undo.')
+          for (const key of requested) if (input.approved) approvals.add(key); else { approvals.delete(key); edits.delete(key) }
+        }
         // shortcut: decisions store the approved paths so far, switch to per-path events if large tables make history expensive.
         const approvedCells = cells.paths.filter(path=>approvals.has(JSON.stringify(path)))
-        const complete = cells.wholeValue && approvedCells.length === cells.paths.length
+        const editedCells: CellEdit[] = cells.paths.flatMap(path=>{const key=JSON.stringify(path);return edits.has(key)?[{path,value:edits.get(key)!}]:[]})
+        const complete = cells.wholeValue && approvedCells.length + editedCells.length === cells.paths.length
         return publishCorrection(client,target,{
           ...(wholeDecision?.action === 'APPROVED' ? wholeDecision : {
             action: complete ? 'APPROVED' : 'PENDING', evidence: [], included: false,
           }),
-          approvedCells, expectedRevision: input.expectedRevision, snapshotVersion: input.snapshotVersion,
+          approvedCells, ...(editedCells.length ? {editedCells} : {}),
+          expectedRevision: input.expectedRevision, snapshotVersion: input.snapshotVersion,
         },undefined)
       })
     },

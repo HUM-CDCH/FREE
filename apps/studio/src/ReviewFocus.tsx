@@ -147,7 +147,7 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
             {canApproveWhole && !current.disagreement && <Button variant="outline-positive" size="md" className="col-span-2 h-11" onClick={() => onDecide('APPROVED')}>
               <ApprovedGlyph className="text-current" />{pick?.parts.size ? 'Approve value' : 'Approve'} and next {!part?.reviewable && <Kbd>A</Kbd>}
             </Button>}
-            <Button size="md" className="h-11 @max-[264px]:col-span-1" onClick={onEdit}><EditedGlyph className="text-current" />Edit <Kbd>E</Kbd></Button>
+            <Button size="md" className="h-11 @max-[264px]:col-span-1" onClick={onEdit}><EditedGlyph className="text-current" />Edit {!(part?.reviewable && !part.approved) && <Kbd>E</Kbd>}</Button>
             <Button variant="outline-danger" size="md" className="h-11" onClick={() => onDecide('REJECTED')}><RejectedGlyph className="text-current" />Reject <Kbd>R</Kbd></Button>
           </div>
         )}

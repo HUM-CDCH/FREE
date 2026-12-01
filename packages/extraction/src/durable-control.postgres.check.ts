@@ -8,6 +8,7 @@ import { createGarbageReferences } from '../../db/src/garbage-references.js'
 import { createDurableRepository,initializeDurableExtraction,DurableConflict,DurableNotFound,collectDeletedDurableGraphs,reconcileDurableAttempts,setFeedbackIncluded } from './durable-repository.js'
 import { createResearcherExtractionPersistence } from './postgres-persistence.js'
 import { REFERENCE_ARTICLE } from './extraction-method.js'
+import { reviewedValue } from './value-disagreement.js'
 
 test('boolean review requires decisions and finalizes without legacy grounding claims (#161)', async t => {
   const base = process.env.EXTRACTION_TEST_DATABASE_URL
@@ -198,7 +199,28 @@ test('cell decisions persist at their named cut and aggregate only after each po
   assert.equal(allCut.reviewCounts.approved,1)
   const restored = await owner.saveCellApproval(id,valueId,{...bulk,expectedRevision:all.revision,paths:[firstPath],approved:false})
 
-  const whole = await owner.saveCorrection(id,valueId,{snapshotVersion:2,expectedRevision:restored.revision,action:'APPROVED'},async()=>{})
+  // One cell edited rather than approved: the reviewed table carries it, the other cells keep their approvals, it
+  // completes the value as an approval does, and its undo clears it. Like approvals, it belongs to its snapshot.
+  const cellEdit = {snapshotVersion:1,expectedRevision:restored.revision,path:firstPath}
+  await assert.rejects(owner.saveCellApproval(id,valueId,{...cellEdit,value:'seven'}),/does not fit its producing field/)
+  await assert.rejects(owner.saveCellApproval(id,valueId,{...cellEdit,value:0}),/differs from the extracted one/)
+  await assert.rejects(owner.saveCellApproval(id,valueId,{...cellEdit,path:secondPath,value:true}),/approval before editing/)
+  const editedCell = await owner.saveCellApproval(id,valueId,{...cellEdit,value:7})
+  const editedCut = await secondView.page(id,{snapshotVersion:1})
+  assert.deepEqual(editedCut.values[0]?.editedCells,[{path:firstPath,value:7}])
+  assert.deepEqual(editedCut.values[0]?.approvedCells,[secondPath,thirdPath])
+  assert.deepEqual(reviewedValue(editedCut.values[0]!),[{count:7,seen:false},{count:1,seen:null}])
+  assert.equal(editedCut.reviewCounts.approved,1)
+  assert.equal((await secondView.page(id)).values[0]?.editedCells,undefined)
+  await assert.rejects(owner.saveCellApproval(id,valueId,{...approval,expectedRevision:editedCell.revision}),/edit before approving/)
+  const reEdited = await owner.saveCellApproval(id,valueId,{...cellEdit,expectedRevision:editedCell.revision,value:8})
+  assert.deepEqual((await secondView.page(id,{snapshotVersion:1})).values[0]?.editedCells,[{path:firstPath,value:8}])
+  const unedited = await owner.saveCellApproval(id,valueId,{...approval,expectedRevision:reEdited.revision,approved:false})
+  const uneditedCut = await secondView.page(id,{snapshotVersion:1})
+  assert.equal(uneditedCut.values[0]?.editedCells,undefined)
+  assert.equal(uneditedCut.reviewCounts.toCheck,1)
+
+  const whole = await owner.saveCorrection(id,valueId,{snapshotVersion:2,expectedRevision:unedited.revision,action:'APPROVED'},async()=>{})
   const legacy = await secondView.page(id)
   assert.equal(legacy.reviewCounts.approved,1)
   assert.equal(legacy.values[0]?.approvedCells,undefined)

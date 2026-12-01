@@ -558,6 +558,20 @@ test('one ranked table cell approval survives reload and an independent owner se
       snapshotVersion: 1, feedbackVersion: 2, reviewCounts: { approved: 0, toCheck: 1 },
       values: [{ approvedCells: [], modelValue: rows }],
     })
+    // The same cell edited instead: its own decision, the other cells still to check; its undo restores the reading.
+    await decision(second).getByRole('button', { name: 'Edit', exact: true }).click()
+    await decision(second).getByRole('spinbutton', { name: 'Reviewed value' }).fill('24')
+    await decision(second).getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(table(second).getByRole('button', { name: `${name}: 24, edited`, exact: true })).toBeVisible()
+    await expect(table(second).getByRole('button', { name: /, (approved|edited)$/i })).toHaveCount(1)
+    expect(await read(second)).toMatchObject({
+      snapshotVersion: 1, feedbackVersion: 3, reviewCounts: { approved: 0, toCheck: 1 },
+      values: [{ approvedCells: [], editedCells: [{ path, value: 24 }], modelValue: rows }],
+    })
+    await expect(decision(second)).toContainText('Original: 22')
+    await decision(second).getByRole('button', { name: 'Undo edit', exact: true }).click()
+    await expect(cell(second)).toBeVisible()
+    expect((await read(second)).values[0].editedCells).toBeUndefined()
     expect((await read(second, `?snapshotVersion=1&feedbackVersion=${approved.feedbackVersion}`)).values[0].approvedCells).toEqual([path])
     expect((await (await second.request.get(`${root}/history`)).json()).finalizations).toEqual([])
   } finally {

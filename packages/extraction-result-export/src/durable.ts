@@ -20,6 +20,7 @@ export interface DurableExportValue {
   readonly links?: readonly { readonly evidenceAnchorId: string; readonly resultPath?: readonly (string | number)[] }[];
   readonly disagreement?: DurableValue["disagreement"];
   readonly approvedCells?: readonly (readonly (string | number)[])[];
+  readonly editedCells?: readonly { readonly path: readonly (string | number)[]; readonly value: string | number | boolean }[];
   readonly correction?: {
     readonly decision: {
       readonly action: "APPROVED" | "EDITED" | "REJECTED" | "PENDING";
@@ -270,7 +271,7 @@ const valueAtPath = (root: unknown, relative: readonly (string | number)[]): unk
 };
 
 /** The compact Evidence sheet: one row per saved field with its extracted value, decision, reviewed value, Evidence
- *  status and anchors, plus rows for any individually approved table cells so a workbook preserves cell approvals. */
+ *  status and anchors, plus rows for any individually approved or edited table cells so a workbook preserves them. */
 export function buildDurableEvidenceTable(values: readonly DurableExportValue[], registry: FieldRegistry = createFieldRegistry(values)): Table {
   const ordinals = new Map(durableRecords(values, registry).map((record) => [record.recordId, record.ordinal]));
   return {
@@ -291,7 +292,7 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
         Field: field,
         "Extracted value": value.processing === "saved" ? scalarCell(value.modelValue) : null,
         Decision: decisionWords(value),
-        "Reviewed value": scalarCell(reviewedValue(value, null)),
+        "Reviewed value": scalarCell(value.editedCells?.length ? reviewedValue(value) : reviewedValue(value, null)),
         Evidence: evidenceWords(value),
         "Evidence anchors": anchors,
         "Schema revision": value.schemaRevisionId,
@@ -300,8 +301,10 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
         "Correction evidence occurrences": correctionEvidence.length
           ? JSON.stringify(correctionEvidence) : null,
       }];
-      if (value.processing === "saved" && !value.disagreement && decision?.action !== "EDITED" && decision?.action !== "REJECTED" && value.approvedCells?.length) {
-        for (const cellPath of value.approvedCells) {
+      if (value.processing === "saved" && !value.disagreement && decision?.action !== "EDITED" && decision?.action !== "REJECTED") {
+        // An edited cell's Evidence is the extracted value's: the edit links none of its own.
+        for (const { path: cellPath, edit } of [...(value.approvedCells ?? []).map(path => ({ path, edit: undefined })),
+          ...(value.editedCells ?? []).map(edit => ({ path: edit.path, edit }))]) {
           if (cellPath.length <= value.path.length || !value.path.every((step, index) => cellPath[index] === step)) continue;
           const relative = cellPath.slice(value.path.length);
           const cellLinks = value.links?.filter((link) => link.resultPath !== undefined && samePath(link.resultPath, cellPath)) ?? [];
@@ -310,12 +313,13 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
             Record: record,
             Field: formatExportPath(field, relative),
             "Extracted value": scalarCell(valueAtPath(value.modelValue, relative)),
-            Decision: "Approved",
-            "Reviewed value": null,
-            Evidence: cellLinks.length ? "Evidence linked" : value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked",
-            "Evidence anchors": cellAnchors,
+            Decision: edit ? "Edited" : "Approved",
+            "Reviewed value": edit ? scalarCell(edit.value) : null,
+            Evidence: edit ? "No correction Evidence linked"
+              : cellLinks.length ? "Evidence linked" : value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked",
+            "Evidence anchors": edit ? null : cellAnchors,
             "Schema revision": value.schemaRevisionId,
-            Note: "Individual cell approval.",
+            Note: edit ? "Individual cell edit." : "Individual cell approval.",
             "Extracted evidence anchors": cellAnchors,
             "Correction evidence occurrences": null,
           });

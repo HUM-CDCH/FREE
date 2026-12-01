@@ -1,5 +1,6 @@
 import { schemaPathNames, type SchemaNode } from './schema.js'
 import { segmentPage } from './parsed-document.js'
+import { withCellEdits, type CellEdit } from './table-cell-review.js'
 
 /** A disagreeing place's dotted field names inside its value; '' is the value itself. */
 export const partName = (node: SchemaNode, path: readonly string[]): string => schemaPathNames(node,path)?.join('.') ?? ''
@@ -18,9 +19,10 @@ export function originPages(segments: readonly string[]): string | null {
 }
 
 /** The value a researcher's decision gives its field: an edit, or the readings chosen at a Value Disagreement;
- *  otherwise `model`, the model's own value by default. */
-export function reviewedValue(value: {readonly modelValue: unknown; readonly correction?: {readonly decision: {readonly action: string; readonly value?: unknown; readonly choices?: unknown}} | null},
-  model: unknown = value.modelValue): unknown {
+ *  otherwise `model`, by default the model's own value with the cells the researcher edited one by one. */
+export function reviewedValue(value: {readonly modelValue: unknown; readonly path?: readonly (string | number)[]; readonly editedCells?: readonly CellEdit[];
+  readonly correction?: {readonly decision: {readonly action: string; readonly value?: unknown; readonly choices?: unknown}} | null},
+  model: unknown = withCellEdits(value.modelValue, value.path ?? [], value.editedCells)): unknown {
   const decision = value.correction?.decision
   return decision?.action === 'EDITED' || decision?.choices ? decision.value : model
 }

@@ -22,7 +22,7 @@ import ResultsHeader from './ResultsHeader'
 import ResultsMenu, { type MenuItem } from './ResultsMenu'
 import { ResultSchemaNotice } from './ResultSchemaNotice'
 import { quietRevision, resultSchemaLabel, type CurrentResultSchema } from './resultSchema'
-import { durableRailModel, durableRailRow, reviewState, evidenceColorVars, fieldColor, markValueId, partKey, statusLine, valueEvidenceLink, valueParts, type ReviewEvidenceLink, type RunProgress, type ValuePart } from './durableRailModel'
+import { decidedCells, durableRailModel, durableRailRow, reviewState, evidenceColorVars, fieldColor, markValueId, statusLine, valueEvidenceLink, valueParts, type ReviewEvidenceLink, type RunProgress, type ValuePart } from './durableRailModel'
 import { provisionalMarks } from './provisionalMarks'
 import { recordBlocks, type RecordBlock } from './recordBlocks'
 import type { MarkInfo } from './useEvidenceOverlays'
@@ -64,8 +64,11 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const [editing,setEditing]=useState(false)
   const [savingCell,setSavingCell]=useState(false)
   const [cellError,setCellError]=useState<string|null>(null)
+  // The cell whose own editor is open: it closes when another part is chosen.
+  const [editingCell,setEditingCell]=useState<string|null>(null)
+  const cellEditing=editingCell!==null&&editingCell===parts?.selected
   const headingRef=useRef<HTMLHeadingElement>(null)
-  useEffect(()=>{if(focus&&!editing&&!menuOpen&&!detailsOpen&&!exportOpen)headingRef.current?.focus({preventScroll:true})},[focus,editing,menuOpen,detailsOpen,exportOpen,part?.key])
+  useEffect(()=>{if(focus&&!editing&&!cellEditing&&!menuOpen&&!detailsOpen&&!exportOpen)headingRef.current?.focus({preventScroll:true})},[focus,editing,cellEditing,menuOpen,detailsOpen,exportOpen,part?.key])
   useEffect(()=> {if(state.matches('saved')&&state.context.acknowledgement) onSaved(state.context.acknowledgement)},[state,onSaved])
   const savePending=savingCell||state.matches('saving')||state.matches('undoing')||state.matches('saved')
   useEffect(()=>{if(!savePending)onSaveEnd()},[savePending,onSaveEnd])
@@ -90,30 +93,34 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const undo=()=>{if(busy||readOnly)return;onSaveStart();send({type:'undo'})}
   const cells=tableCellReview(state.context.value)
   const canApproveWhole=!cells.wholeValue
-  const canUndoWhole=!(cells.wholeValue&&state.context.value.approvedCells?.length===cells.paths.length)
+  const canUndoWhole=!(cells.wholeValue&&decidedCells(state.context.value).size===cells.paths.length)
   const valueUrl=durableRoot(id)+'/values/'+encodeURIComponent(value.id)
-  const saveCell=async(change?:{parts:readonly ValuePart[];approved:boolean})=> {
+  // `approved` approves or undoes the cells; `value` is one cell's edit.
+  const saveCell=async(change?:{parts:readonly ValuePart[];approved?:boolean;value?:unknown})=> {
     if(busy||readOnly||editing)return
     if(change)onSaveStart()
     setSavingCell(true)
     setCellError(null)
+    setEditingCell(null)
     try {
       // One cell goes as `path`, which a server without `paths` takes too (dev:spark against a deployed Studio).
       if(change)await durableRequest(valueUrl+'/cells',{snapshotVersion,expectedRevision:reviewRevision(state.context.value),
-        ...(change.parts.length===1?{path:change.parts[0]!.path}:{paths:change.parts.map(part=>part.path)}),approved:change.approved})
+        ...(change.parts.length===1?{path:change.parts[0]!.path}:{paths:change.parts.map(part=>part.path)}),
+        ...(change.value===undefined?{approved:change.approved}:{value:change.value})})
       const page=await durableRequest<DurablePage>(valueUrl+'?snapshotVersion='+snapshotVersion)
       const savedValue=page.values[0]
       if(!savedValue)throw new Error('The saved value could not be reloaded.')
-      // One by one goes on after the last cell this save approved: a row's last, or the value's for all of them.
-      const approved=new Set(savedValue.approvedCells?.map(path=>partKey(savedValue.id,path)))
-      const approvedKey=change?.approved?change.parts.map(part=>part.key).findLast(key=>approved.has(key)):undefined
+      // One by one goes on after the last cell this save decided: a row's last, or the value's for all of them.
+      const decided=decidedCells(savedValue)
+      const approvedKey=change&&change.approved!==false?change.parts.map(part=>part.key).findLast(key=>decided.has(key)):undefined
       onCellsChanged(savedValue,page.feedbackVersion,approvedKey)
     } catch(error) {
       setCellError(error instanceof Error?error.message:'Unable to update this cell.')
     } finally {setSavingCell(false)}
   }
   const openCells=!busy&&!readOnly&&!editing&&Boolean(row.retained?.reviewable)
-  const pick=parts?{...parts,review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved})}}:undefined
+  const pick=parts?{...parts,onPick:(key:string|null)=>{setEditingCell(null);parts.onPick(key)},review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved}),
+    edit:{active:cellEditing,start:()=>setEditingCell(parts.selected),cancel:()=>setEditingCell(null),save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
   const common={pick,onChoose,editing,canApproveWhole,canUndoWhole,node:value.node,locked:busy||readOnly,onDecide:decide,onEdit:()=>setEditing(true),
     onCancelEdit:()=>setEditing(false),onUndo:undo,onTypedEdit:(edited:unknown)=>decide('EDITED',edited)}
   useEffect(()=> {
@@ -121,13 +128,13 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     if(!focus||readOnly||!root)return
     const keys=(event:KeyboardEvent)=> {
       if(event.defaultPrevented||root.closest('[hidden]')||event.target instanceof HTMLElement&&event.target.closest('input,textarea,select,[contenteditable="true"]'))return
-      const action=keyAction(event,{readable:true,saving:busy,editing:editing&&!exportOpen,dialog:exportOpen,drawer:detailsOpen,menu:menuOpen,
+      const action=keyAction(event,{readable:true,saving:busy,editing:(editing||cellEditing)&&!exportOpen,dialog:exportOpen,drawer:detailsOpen,menu:menuOpen,
         oneByOne:focus,approvable:part?.reviewable?!part.approved:canApproveWhole&&!row.disagreement&&!row.retained?.fillable,
         canUndo:part?.reviewable?Boolean(part.approved):canUndoWhole&&row.kind!=='to-check'&&row.kind!=='missing',
         current:row.kind==='to-check'||(event.key.toLowerCase()==='a'&&part?.reviewable&&!part.approved)?'open':'decided'})
       if(!action)return
       event.preventDefault();event.stopPropagation()
-      if(action==='cancel-edit')setEditing(false)
+      if(action==='cancel-edit'){setEditing(false);setEditingCell(null)}
       else if(action==='close-dialog')onCloseOverlay('dialog')
       else if(action==='close-drawer')onCloseOverlay('drawer')
       else if(action==='close-menu')onCloseOverlay('menu')
@@ -136,6 +143,8 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       else if(action==='previous')onPrevious()
       else if(action==='undo'&&part?.reviewable)void saveCell({parts:[part],approved:false})
       else if(action==='undo')undo()
+      // On a cell still to check, E edits that cell; the whole value's Edit stays a button.
+      else if(action==='edit'&&part?.reviewable&&!part.approved)setEditingCell(part.key)
       else if(action==='edit')setEditing(true)
       else if(action==='approve'&&part?.reviewable)void saveCell({parts:[part],approved:true})
       else if((action==='approve'||action==='reject')&&!row.retained?.fillable)decide(action==='approve'?'APPROVED':'REJECTED')
@@ -653,7 +662,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       return [...value.links.flatMap(link=> {
         const part=parts.get(JSON.stringify(link.resultPath))
         if(part&&parent)describe.set(part.key,{...parent,name:part.name,value:shownValue(part.value),
-          word:part.approved?'Approved':null,style:durableRailRow(value,document,part).chip?.style??'neutral'})
+          word:part.edited?'Edited':part.approved?'Approved':null,style:durableRailRow(value,document,part).chip?.style??'neutral'})
         return sourceEvidenceLinks(link,anchors).map(each=>({key:part?.key??value.id,link:each}))
       }),
       ...own.map((evidence:{anchorId:string;occurrenceIds:string[]})=>({key:`${value.id}#correction`,link:{resultPath:value.path,evidenceAnchorId:evidence.anchorId},occurrenceIds:evidence.occurrenceIds})),
@@ -865,7 +874,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     // The review the save was made in shows it, also when another of its cells was chosen meanwhile.
     setReview(previous=>previous?.value.id===value.id&&previous.version===version&&previous.cutGeneration===cutGeneration?{...previous,value,feedbackVersion}:previous)
     if(selectedGeneration.current!==cellReviewGeneration||!focus||!approvedKey)return
-    const approved=new Set(value.approvedCells?.map(path=>partKey(value.id,path)))
+    const approved=decidedCells(value)
     // As a saved decision does: the sequence this approval makes, by what the review learns from it.
     const next=learning.nextAfter(
       durableRailModel({...page,values:page.values.map(each=>each.id===value.id?value:each)},document,pinned?null:progress,fieldOrder),

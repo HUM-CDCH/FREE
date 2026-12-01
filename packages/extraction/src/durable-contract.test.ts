@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { durableCellApprovalSchema, durableValueSchema, plannedRecords } from './durable-contract.js'
 import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
-import { tableCellReview } from './table-cell-review.js'
+import { cellNode, tableCellReview } from './table-cell-review.js'
+import { reviewedValue } from './value-disagreement.js'
 import type { SchemaNode } from './schema.js'
 
 test('only original populated scalar table cells can supply a whole value approval', () => {
@@ -30,6 +31,27 @@ test('a cell approval names one path or several, never both or none', () => {
   assert.equal(durableCellApprovalSchema.parse({...base,paths:[cell,['records',0,'table',1,'count']]}).paths?.length,2)
   for (const invalid of [base,{...base,path:cell,paths:[cell]},{...base,paths:[]},{...base,paths:[[]]}])
     assert.equal(durableCellApprovalSchema.safeParse(invalid).success,false)
+})
+
+test('a cell edit names one cell and its value, in place of an approval', () => {
+  const {approved: _approved,...base} = {snapshotVersion:1,expectedRevision:0,approved:true}, cell = ['records',0,'table',0,'count']
+  assert.equal(durableCellApprovalSchema.parse({...base,path:cell,value:4}).value,4)
+  for (const invalid of [{...base,path:cell},{...base,path:cell,value:4,approved:true},{...base,paths:[cell],value:4},
+    {...base,path:cell,value:' '},{...base,path:cell,value:null},{...base,path:cell,value:[4]}])
+    assert.equal(durableCellApprovalSchema.safeParse(invalid).success,false)
+})
+
+test('the reviewed value carries each edited cell in place of the one read, and only there', () => {
+  const path = ['records',0,'table'], modelValue = [{count:0,label:'A'},{count:1,label:'B'}]
+  const editedCells = [{path:[...path,1,'label'],value:'C'}]
+  const table: SchemaNode = {id:'table',name:'table',type:'array',children:[{id:'count',name:'count',type:'integer'},{id:'label',name:'label',type:'string'}]}
+  assert.deepEqual(reviewedValue({modelValue,path,editedCells}),[{count:0,label:'A'},{count:1,label:'C'}])
+  assert.deepEqual(modelValue[1],{count:1,label:'B'})
+  assert.equal(reviewedValue({modelValue,path}),modelValue)
+  // A whole-value edit is the value: cell edits never apply over it.
+  assert.deepEqual(reviewedValue({modelValue,path,editedCells,correction:{decision:{action:'EDITED',value:[]}}}),[])
+  assert.equal(cellNode(table,[1,'label'])?.id,'label')
+  assert.equal(cellNode(table,[1,'missing']),undefined)
 })
 
 test('retained model Evidence preserves leaf attribution and rejects a different value or anchor',()=> {

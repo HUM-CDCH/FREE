@@ -119,7 +119,8 @@ A researcher's choice to approve, edit, or reject a schema suggestion or
 extraction result. For an Extraction it is a revisioned correction of one saved
 value, bound to that value's stable identity and producing type, and saved in a
 numbered Decision Version of its Project. Within a table, a researcher can
-approve one cell. The cell's path identifies the occurrence reviewed in the
+approve one cell, or edit it to their own value (ADR 0049). The cell's path
+identifies the occurrence reviewed in the
 named result snapshot. A whole-value decision alone gives no evidence about
 which cells the researcher examined. The chat may propose edits and
 rejections of values the researcher names, checked against their fields; only

@@ -268,6 +268,16 @@ test("the Evidence sheet includes individually approved table cells alongside th
   const emptyCells = { ...pending, approvedCells: [] };
   assert.equal(buildDurableEvidenceTable([emptyCells]).rows.length, 1);
 
+  // A cell the researcher edited: its own row says so with its value, and the field's reviewed value carries it.
+  const cellEdited = { ...pending, approvedCells: [], editedCells: [{ path: cellPath, value: 40 }] };
+  const editedRows = buildDurableEvidenceTable([cellEdited]).rows;
+  assert.deepEqual(
+    [editedRows[1].Field, editedRows[1]["Extracted value"], editedRows[1].Decision, editedRows[1]["Reviewed value"], editedRows[1].Evidence, editedRows[1]["Evidence anchors"], editedRows[1].Note],
+    ["items.1.observations.0.count", 42, "Edited", 40, "No correction Evidence linked", null, "Individual cell edit."],
+  );
+  assert.match(String(editedRows[0]["Reviewed value"]), /"count":40/);
+  assert.deepEqual((exportedValue(cellEdited) as typeof modelValue)[1].observations[0], { sample_id: "S1", count: 40 });
+
   const editedParent = { ...pending, correction: { decision: { action: "EDITED" as const, value: [] } } };
   assert.equal(buildDurableEvidenceTable([editedParent]).rows.length, 1);
 

@@ -1498,7 +1498,7 @@ const openSkelet=async(correction:unknown=null,links:unknown[]=[skeletArt,skelet
   return {onEvidence,marks:()=>selection.snapshot().marks!,selection,page}
 }
 
-it('picks a part of a composite value: its mark, its Evidence, and back to the whole value',async()=>{
+it('picks a part of a composite value: its mark, its Evidence, and its own editor when picked again',async()=>{
   const {onEvidence,marks,selection}=await openSkelet()
   expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s0',undefined,skeletArt)
   // Each linked part is its own mark; the open value outlines them all.
@@ -1510,10 +1510,15 @@ it('picks a part of a composite value: its mark, its Evidence, and back to the w
   expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s2_r1_c1',undefined,skeletNote)
   expect(note()).toHaveAttribute('aria-pressed','true')
   expect(marks().selected).toBe(tooth)
-  // A part with no link shows none; picking the chosen part again chooses the whole value.
+  // A part with no link shows none; picking the chosen cell again edits it, and it stays the chosen one.
   expect(screen.getByRole('button',{name:'skelet › dele › #1 › nr: 1, to check'})).toHaveAttribute('title','Source not found')
   fireEvent.click(note())
-  expect(marks().selected).toBe('v1')
+  const editor=screen.getByRole('textbox',{name:'Reviewed value'})
+  expect(editor).toHaveValue('Tooth')
+  expect(marks().selected).toBe(tooth)
+  fireEvent.keyDown(editor,{key:'Escape'})
+  expect(screen.queryByRole('textbox',{name:'Reviewed value'})).toBeNull()
+  expect(note()).toHaveAttribute('aria-pressed','true')
   // A part's mark selects its value and that part.
   act(()=>{selection.select(tooth,false,'extraction')})
   await waitFor(()=>expect(note()).toHaveAttribute('aria-pressed','true'))
@@ -1570,6 +1575,24 @@ it('shows approval only for the saved cell at its named snapshot',async()=>{
   expect(vi.mocked(durableRequest)).toHaveBeenCalledWith('/api/extractions/extraction/durable/values/v1/cells',
     {snapshotVersion:1,expectedRevision:0,path,approved:true})
   expect(screen.queryByText(/accepted, not read/i)).toBeNull()
+})
+
+it('edits one cell from its own decision: the save names the cell and its value, and the other cells stay to check',async()=>{
+  const {page}=await openSkelet()
+  const path=['records',0,'skelet','dele',0,'note']
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined
+    ? {id:'correction',revision:1,feedbackVersion:1,included:false}
+    : {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[],editedCells:[{path,value:'Molar'}],reviewRevision:1}]}) as never)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  const decision=()=>within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'}))
+  fireEvent.click(decision().getByRole('button',{name:'Edit'}))
+  fireEvent.change(decision().getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Molar'}})
+  fireEvent.click(decision().getByRole('button',{name:'Save'}))
+  expect(await screen.findByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'})).toHaveAttribute('aria-pressed','true')
+  expect(vi.mocked(durableRequest)).toHaveBeenCalledWith('/api/extractions/extraction/durable/values/v1/cells',
+    {snapshotVersion:1,expectedRevision:0,path,value:'Molar'})
+  expect(decision().getByRole('button',{name:'Undo edit'})).toBeEnabled()
+  expect(screen.getByRole('button',{name:'skelet › dele › #1 › nr: 1, to check'})).toBeEnabled()
 })
 
 it('one-by-one advances to the next unread cell only once the current approval is saved',async()=>{

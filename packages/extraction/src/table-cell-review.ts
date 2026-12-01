@@ -36,3 +36,27 @@ export function tableCellReview(value: Pick<DurableValue, 'node' | 'modelValue' 
   if (value.processing === 'saved') visit(value.node, value.modelValue, value.path)
   return { paths, wholeValue: paths.length > 0 && otherParts === 0 && !value.disagreement }
 }
+
+/** A researcher's own value for one original cell, named by the cell's result path. */
+export type CellEdit = { readonly path: readonly (string | number)[]; readonly value: string | number | boolean }
+
+/** The schema node of the part at `relative`, a path inside `node`'s own value: a row index stays on its table. */
+export const cellNode = (node: SchemaNode, relative: readonly (string | number)[]): SchemaNode | undefined =>
+  relative.reduce<SchemaNode | undefined>((at, step) => typeof step === 'number' ? at : at?.children?.find(child => child.name === step), node)
+
+const edited = new WeakMap<readonly CellEdit[], unknown>()
+/** `model` with each edited cell's value in place of the one read there; `root` is the value's own result path. */
+export function withCellEdits(model: unknown, root: readonly (string | number)[], edits: readonly CellEdit[] | undefined): unknown {
+  if (!edits?.length) return model
+  // Review reads a value once per cell: one copy per saved list of edits.
+  if (edited.has(edits)) return edited.get(edits)
+  const copy = structuredClone(model)
+  for (const edit of edits) {
+    const steps = edit.path.slice(root.length)
+    let at: unknown = copy
+    for (const step of steps.slice(0, -1)) at = at !== null && typeof at === 'object' ? (at as Record<string | number, unknown>)[step] : undefined
+    if (at !== null && typeof at === 'object') (at as Record<string | number, unknown>)[steps.at(-1)!] = edit.value
+  }
+  edited.set(edits, copy)
+  return copy
+}
