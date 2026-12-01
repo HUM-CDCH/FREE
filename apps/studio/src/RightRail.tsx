@@ -313,8 +313,8 @@ function RightRail({
     {/* Collapsed, the rail keeps everything below mounted, so a collapse never destroys work in it. `hidden` beats
         `flex` only through the preflight's `[hidden] { display: none !important }`. */}
     <div hidden={!open} className="flex h-full min-h-0 flex-col">
-      {/* As tall as the tab strip and the navigation's header, so the three columns' top lines meet. */}
-      <div className="flex min-h-14 shrink-0 items-center gap-1 bg-navigation py-1.5 pl-5 pr-2">
+      {/* As tall as the document's tab strip, so their bottom lines meet; the title starts at the cards' left edge. */}
+      <div className="flex min-h-[52px] shrink-0 items-center gap-1 bg-navigation py-1.5 pl-3.5 pr-2">
         {activeView === 'chat' ? (
           <div className="min-w-0 flex-1">
             <h2 className="m-0 truncate text-overline font-bold uppercase tracking-[0.12em] text-ink-muted">Project chat</h2>
@@ -351,7 +351,7 @@ function RightRail({
         </button>
       </div>
       {activeView === 'chat' && (
-        <nav aria-label="Template and results" className={`mx-3.5 mt-4 shrink-0 rounded-card border border-line px-3 pt-3.5 pb-2.5 ${completed ? 'bg-green-soft' : 'divide-y divide-line bg-surface'}`}>
+        <nav aria-label="Template and results" className={`mx-3.5 mt-3.5 shrink-0 rounded-card border border-line px-3 pt-3.5 pb-2.5 ${completed ? 'bg-green-soft' : 'divide-y divide-line bg-surface'}`}>
           {completed ? <>
             <div className="flex items-start gap-3">
               <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-green"><ApprovedGlyph className="text-white" /></span>
