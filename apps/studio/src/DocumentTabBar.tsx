@@ -17,7 +17,7 @@ export type DocumentTabBarProps = {
    *  (a pilot round or any other batch) — review progress across that
    *  batch's members, plus a way to jump straight to the next unreviewed
    *  one without going back through the grid or member list. */
-  /** DocumentWorkspace (App.tsx) portals its run action and transient status
+  /** DocumentWorkspace (App.tsx) portals its indexing and template-save status
       into this node, so they share the tab-strip row instead of costing a
       second one. */
   slotRef: (element: HTMLDivElement | null) => void
@@ -37,7 +37,7 @@ function ProjectChip({ name, onNavigateProject, onBackToBatch }: {
     <div className="flex shrink-0 items-center self-center">
       <button
         type="button"
-        className={`flex h-7 max-w-48 cursor-pointer items-center border ${onBackToBatch ? 'rounded-l-[3px]' : 'rounded-[3px]'} border-line bg-surface px-2 text-compact font-semibold text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink`}
+        className="max-w-40 cursor-pointer truncate rounded-control px-1 py-1 text-base font-bold text-accent outline-none hover:underline"
         aria-label={`Open project ${name}`}
         onClick={onNavigateProject}
       >
@@ -52,6 +52,7 @@ function ProjectChip({ name, onNavigateProject, onBackToBatch }: {
           items={[{ id: 'batch', label: 'Back to Batch Extraction', onSelect: onBackToBatch }]}
         />
       )}
+      <span aria-hidden="true" className="ml-2 text-line-strong">/</span>
     </div>
   )
 }
@@ -73,9 +74,7 @@ function DocumentTabBar({
   navigationToggle,
 }: DocumentTabBarProps) {
   return (
-    // h-14 matches the sidebar logo header (AppFrame.tsx) so the two border-b lines meet at the same height across the
-    // divider. On a narrow viewport the row wraps and the slot takes its own line.
-    <div className="flex min-h-14 shrink-0 flex-wrap items-end gap-2 border-b border-line bg-surface pl-2 sm:h-14 sm:flex-nowrap">
+    <div className="flex min-h-[52px] shrink-0 items-center gap-2 bg-surface px-2 sm:px-6">
       {navigationToggle}
       {projectName !== null && (
         <ProjectChip name={projectName} onNavigateProject={onNavigateProject} onBackToBatch={onBackToBatch} />
@@ -83,7 +82,7 @@ function DocumentTabBar({
       <div
         role="tablist"
         aria-label="Open Source Documents"
-        className="scrollbar-subtle flex h-14 min-w-0 flex-1 items-end gap-1 overflow-x-auto sm:h-auto"
+        className="scrollbar-subtle flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
       >
       {tabs.map((tab) => {
         const active = tab.sourceDocumentId === activeSourceDocumentId
@@ -93,9 +92,9 @@ function DocumentTabBar({
             role="tab"
             aria-selected={active}
             tabIndex={0}
-            className={`group flex min-w-0 max-w-52 shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg px-3 py-2 outline-none transition-colors ${
+            className={`group flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-1.5 py-2 outline-none transition-colors ${
               active
-                ? 'bg-canvas text-ink'
+                ? 'text-ink'
                 : 'text-ink-muted hover:bg-canvas/60 hover:text-ink'
             }`}
             onClick={() => onActivate(tab.sourceDocumentId)}
@@ -107,7 +106,7 @@ function DocumentTabBar({
             }}
           >
             <span
-              className={`min-w-0 flex-1 truncate text-xs font-medium ${
+              className={`min-w-0 flex-1 truncate text-base font-medium ${
                 active ? 'font-semibold text-ink' : ''
               }`}
               title={tab.name}
@@ -133,7 +132,7 @@ function DocumentTabBar({
       </div>
       <div
         ref={slotRef}
-        className="scrollbar-subtle flex w-full shrink-0 items-center gap-3 self-center overflow-x-auto border-t border-line px-3 py-2 sm:w-auto sm:border-t-0 sm:py-0"
+        className="scrollbar-subtle flex max-w-[40%] shrink-0 empty:hidden items-center gap-3 self-center overflow-x-auto px-1 py-1"
       />
     </div>
   )

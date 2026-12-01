@@ -29,9 +29,9 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
   const height = !open ? '' : bar ? 'max-h-[75%]' : 'h-[40%] min-h-48'
   if (fill)
     return (
-      <section aria-label={title} className="flex min-h-0 flex-1 flex-col bg-surface-muted">
+      <section aria-label={title} className="flex min-h-0 flex-1 flex-col bg-chat">
         {actions && <div className="flex shrink-0 items-center justify-end gap-1.5 px-4 pt-1.5">{actions}</div>}
-        <div ref={bodyRef} className="scrollbar-subtle min-h-16 flex-1 overflow-y-auto px-4 py-2.5">{children}</div>
+        <div ref={bodyRef} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3.5 py-4">{children}</div>
         {bar}
         {/* A step card can carry the composer itself (its way past the step); the drawer then draws none. */}
         {composer != null && <ChatComposer>{composer}</ChatComposer>}
@@ -70,12 +70,12 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
  *  The box is the same size in and out of the drawer, so the chat keeps its size once a schema exists. */
 export function ChatComposer({ standalone = false, label, leading, children }: { standalone?: boolean; label?: ReactNode; leading?: ReactNode; children: ReactNode }) {
   return (
-    <div className={`flex shrink-0 flex-col gap-1.5 px-4 pb-3 pt-2.5 ${standalone ? 'border-t border-line bg-surface-muted' : ''}`}>
+    <div className={`flex shrink-0 flex-col gap-1.5 px-3.5 pb-5 pt-3 ${standalone ? 'border-t border-line bg-surface-muted' : ''}`}>
       {label}
       {children != null ? (
         <div className="flex min-w-0 items-end gap-2">
           {leading}
-          <div className="chat-composer flex min-w-0 flex-1 items-end gap-2 rounded-[12px] border border-line-strong bg-surface px-3 py-2.5 shadow-sm focus-within:border-ink-faint">{children}</div>
+          <div className="chat-composer flex min-w-0 flex-1 items-end gap-2 rounded-[18px] border border-accent/50 bg-surface px-4 py-3 shadow-control focus-within:border-accent">{children}</div>
         </div>
       ) : leading}
     </div>

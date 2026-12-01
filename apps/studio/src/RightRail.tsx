@@ -3,6 +3,7 @@ import { isDeveloperUiEnabled } from './developerUi'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { SelectionChannel } from './selectionChannel'
 import PanelToggleIcon from './PanelToggleIcon'
+import { ApprovedGlyph } from './ui/icons'
 import { Button } from './ui'
 import SchemaPanel, { type SchemaPanelProps } from './SchemaPanel'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
@@ -253,6 +254,7 @@ function RightRail({
   // Results renders its guidance and saved versions into the History view's body.
   const [historySlot, setHistorySlot] = useState<HTMLDivElement | null>(null)
   // Results draws its status line and ⓘ ⋯ in the header's free width, where they stand in for the view's title.
+  const [chatActionsSlot, setChatActionsSlot] = useState<HTMLDivElement | null>(null)
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
   const scopeWord = recordScope?.value === 'records' ? 'Catalog' : recordScope?.value === 'document' ? 'Article' : null
   const schemaDetail = schemaSnap.view === 'generating' ? 'Generating…'
@@ -286,6 +288,9 @@ function RightRail({
       : { label: '▶ Run', name: 'Extract this document', tone: schemaReady ? 'positive' : 'secondary', disabled: reason !== null, reason, run: run.start }
   })()
 
+  const completed = shown?.executionStatus === 'COMPLETED' && shown.extractionId === latestAttempt?.extractionId && !readOnly && !extraction.admitting && !extraction.retryAdmission
+  const resultCount = latestPage?.total
+
   return (
     <>
     {!open && (
@@ -308,11 +313,11 @@ function RightRail({
         `flex` only through the preflight's `[hidden] { display: none !important }`. */}
     <div hidden={!open} className="flex h-full min-h-0 flex-col">
       {/* As tall as the tab strip and the navigation's header, so the three columns' top lines meet. */}
-      <div className="flex min-h-14 shrink-0 items-center gap-1 border-b border-line py-1.5 pl-3 pr-1">
+      <div className="flex min-h-14 shrink-0 items-center gap-1 bg-navigation py-1.5 pl-5 pr-2">
         {activeView === 'chat' ? (
           <div className="min-w-0 flex-1">
             <h2 className="m-0 truncate text-overline font-bold uppercase tracking-[0.12em] text-ink-muted">Project chat</h2>
-            {projectName && <p className="m-0 truncate text-[13px] font-bold text-ink" title={projectName}>{projectName}</p>}
+            {projectName && <span className="sr-only">{projectName}</span>}
           </div>
         ) : (
           <>
@@ -324,6 +329,7 @@ function RightRail({
             <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={activeView !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />
           </>
         )}
+        {activeView === 'chat' && <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />}
         {activeView === 'chat' && showDeveloperUi && (
           <button type="button" className={`${iconButtonClass} w-auto px-1.5 text-overline font-bold uppercase`} title="Evidence" aria-label="Evidence"
             onClick={() => onViewChange('evidence')}>Ev{parsedDocument ? ` ${parsedDocument.evidence_index.anchors.length}` : ''}</button>
@@ -344,11 +350,31 @@ function RightRail({
         </button>
       </div>
       {activeView === 'chat' && (
-        <nav aria-label="Template and results" className="flex shrink-0 flex-col divide-y divide-line border-b border-line px-1.5 py-0.5">
+        <nav aria-label="Template and results" className={`mx-3.5 mt-4 shrink-0 rounded-card border border-line px-3 pt-3.5 pb-2.5 ${completed ? 'bg-green-soft' : 'divide-y divide-line bg-surface'}`}>
+          {completed ? <>
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-green"><ApprovedGlyph className="text-white" /></span>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-bold text-ink">Extraction completed</h3>
+                <p className="mt-0.5 text-secondary text-ink-muted">
+                  Template: {shown.strategy === 'ARTICLE' ? 'Article' : 'Catalog'}
+                  {resultCount != null && <> · Results: {resultCount} {shown.strategy === 'ARTICLE' ? (resultCount === 1 ? 'field' : 'fields') : (resultCount === 1 ? 'value' : 'values')}</>}
+                </p>
+              </div>
+              {generateAction && <button type="button" aria-label={generateAction.name} title={generateAction.reason ?? generateAction.name}
+                disabled={generateAction.disabled} onClick={generateAction.run} className={iconButtonClass}>{generateAction.label}</button>}
+            </div>
+            <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9">
+              <Button className="flex-1" aria-label={`Open template: ${schemaDetail}`} onClick={() => onViewChange('schema')}>View template</Button>
+              <Button variant="primary" className="flex-1" aria-label={`Open results: ${resultsDetail}`} onClick={() => onViewChange('results')}>Open results</Button>
+              {runAction && <Button aria-label={runAction.name} title={runAction.reason ?? runAction.name} disabled={runAction.disabled} onClick={runAction.run}><AgainIcon /> Re-run extraction</Button>}
+            </div>
+          </> : <>
           <WorkflowLine step={1} label="Template" detail={schemaDetail} onOpen={() => onViewChange('schema')} action={generateAction}
             state={schemaSnap.generating ? 'busy' : schemaReady ? 'done' : 'todo'} />
           <WorkflowLine step={2} label="Results" detail={resultsDetail} onOpen={() => onViewChange('results')} action={runAction}
             state={latestActive ? 'busy' : shown?.executionStatus === 'COMPLETED' ? 'done' : 'todo'} />
+          </>}
         </nav>
       )}
 
@@ -369,7 +395,7 @@ function RightRail({
           <EvidenceTab document={parsedDocument} onSelectAnchor={onSelectEvidence} />
         </div>
       )}
-      <div id="rail-panel-schema" role="region" aria-label="Template" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'schema'}>
+      <div id="rail-panel-schema" role="region" aria-label="Template" tabIndex={-1} className="template-pane min-h-0 flex-1" hidden={activeView !== 'schema'}>
         <SchemaPanel
           schema={schema}
           onGenerateInstructions={onGenerateInstructions}
@@ -427,6 +453,7 @@ function RightRail({
         <div ref={setHistorySlot} />
       </div>}
       <RailChat
+        actionsSlot={chatActionsSlot}
         chat={chat}
         schema={schema}
         sourceDocumentName={sourceDocumentName}
