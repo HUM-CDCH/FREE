@@ -83,7 +83,7 @@ FREE's normative product and safety contract is:
    service defaults. Article records the shared Studio and Parsing Service
    default explicitly: the whole source, large checks in windows. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
-   defaults 12, with no verification switch (Pro mode is retired). Saved settings never edit an
+   defaults 13, with no verification switch (Pro mode is retired). Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The
    Model Configuration page supports Ollama, OpenAI, Anthropic, Google, vLLM
    and OpenAI-compatible connections. A researcher's API keys stay in their
@@ -136,7 +136,13 @@ FREE's normative product and safety contract is:
    Results, corrections, saved snapshots, plans and call captures are
    unchanged, so the execution record of a saved result still names defaults
    11. Resume and Retry use the existing Producing Input Selection under
-   defaults 12.
+   defaults 12 under that release. The forward migration from 12 to 13
+   requires the same drain and advances the same five executable pins,
+   including the effective configuration digest. Selection digests, corrections,
+   finalizations, snapshots, execution plans, captures, finalized inputs and
+   checkpoints retain their history. A saved execution still identifies defaults
+   11 or 12. Under 13, Resume and Retry can reuse unchanged discovery and entry
+   checkpoints without issuing inherited-value verification calls.
 9. **Proxy parity.** Production runs behind the host-managed nginx or the
    bundled nginx container; local uses containerized nginx. All render the
    same version-controlled proxy fragment for `/free` routing, forwarded

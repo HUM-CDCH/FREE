@@ -69,7 +69,7 @@ def scaled(evidence: Evidence, copies: int, first: int, last: int, directory: Pa
 
 def once(evidence: Evidence, gold: dict[str, int], by: str, workers: int, overlap: int | None) -> dict:
     request = run.ExtractRequest.model_validate({"schema": SCHEMA, "options": {"strategy": "catalog", "unified": {
-        "defaults": 12, **({"overlap": overlap} if overlap is not None else {})}}})
+        "defaults": 13, **({"overlap": overlap} if overlap is not None else {})}}})
     chat = chats_for(request.options)
     counters = counters_for(chat)
     execution = unified._execution(evidence, request.schema_, request.options.unified, chat, counters)

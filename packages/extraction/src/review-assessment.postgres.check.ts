@@ -15,7 +15,7 @@ for (const strategy of ['CATALOG','ARTICLE'] as const) test(`${strategy} assessm
   const pins=await seedResearchPins(db), document=pins.documents.d1, id=randomUUID()
   const catalog=strategy==='CATALOG'
   const schemaRevisionId=catalog?pins.revisions.catalog:pins.revisions.article
-  const requestedSettings=catalog?{unified:{defaults:12}}:{article:REFERENCE_ARTICLE}
+  const requestedSettings=catalog?{unified:{defaults:13}}:{article:REFERENCE_ARTICLE}
   const stage=catalog?'entry':'record'
   const tree={...CATALOG_TREE,schemaNodes:[...CATALOG_TREE.schemaNodes,{id:'counts',name:'counts',type:'array',itemType:'integer'}]}
   const {preprocessId}=(await db.query('SELECT "preprocessId" FROM public."sourceRepresentationRevision" WHERE id=$1',[document.sourceRepresentationRevisionId])).rows[0]

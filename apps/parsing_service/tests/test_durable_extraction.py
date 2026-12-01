@@ -333,7 +333,78 @@ def test_a_durable_unified_run_keeps_its_execution_record_with_its_plans():
     kept=kept[0]
     assert kept["units"]==[] and kept["execution"]==result["execution"]
     assert kept["execution"]["effective"]["overlap"]==3
-    assert kept["execution"]["method"]=={"defaults":12}
+    assert kept["execution"]["method"]=={"defaults":13}
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["singleton-checkpoint", "shared-checkpoint"])
+def test_defaults_13_reuses_identical_defaults_12_checkpoints_without_verification(monkeypatch, mixed):
+    heading = "the ward at Northgate"
+    lines = ["Index: " + heading, "1. First vessel."]
+    if mixed:
+        lines.extend(["2. Region West.", "3. Last vessel."])
+    source = unified_evidence("\n".join(lines))
+    request = unified_request({"recordDescription": "One numbered vessel", "schemaNodes": [
+        {"id": "p", "name": "place", "type": "string"}]})
+    lease = MemoryLease(request.schema_.model_dump(by_alias=True, exclude_none=True))
+
+    def entry(record, *_):
+        value = "West" if "West" in record else heading
+        return {"place": {"value": value, "quote": value}}
+
+    model = Model(source, entry=entry)
+
+    def dispatch(router, counter):
+        return run.dispatch(None, source, request, router, counter=counter)
+
+    chat = CountingChat(model)
+    with monkeypatch.context() as legacy:
+        legacy.setitem(unified.DEFAULTS, 12, unified.DEFAULTS[13])
+        legacy.setattr(unified, "PROMPT_VERSION", 12)
+        legacy.setattr(request.options, "unified", request.options.unified.model_copy(update={"defaults": 12}))
+        old = finish(lease, chat, dispatch)
+
+    # Seed one historical defaults 12 verification capture alongside the 12 execution record to verify history stays untouched.
+    hist_verif = {"stage": "verification", "record": 0, "system": "legacy defaults 12 verifier",
+                  "user": "legacy source", "schema": {"type": "object", "properties": {"R1": {"type": ["string", "null"]}}},
+                  "max_tokens": 2048}
+    lease.units["historical-verif-12"] = {
+        "id": "unit-verif-12", "attemptId": lease.attempt,
+        "descriptor": {"stage": "verification"},
+        "input": {"request": {"body": hist_verif}},
+        "checkpoint": {"output": {"parsed": {"R1": "Northgate"}, "calls": []}},
+    }
+    expected_keys = {
+        "4ed8e5491ba92b87da81b00c74d72688352dbf9631d52f14d7ef37898c8e3708",
+        "a75ef77e57d78cbbd2b43bfed9a14d13231ed69ad0bf9f0485a3590ed2390f91",
+        "e1f90d8046c6f02ce73dc72f8ae6c690ba7c727ae4d6fac1bb07207a111f2656",
+        "3d61cc8b197659f255bf66628fee8338413011add4c37fa55a5abc54b01bf5a0",
+        "66ca72359b48ee77750fdad02a3601833c989ed2d403050e3a8e1285a13b4bc2",
+        "historical-verif-12",
+    } if mixed else {
+        "8df158bd8e9862d6ddcd0d4a382b2ff754a884791612a21fd7aee4f701cfcf9a",
+        "74a170cb1baf2e14843bfe078a3c38732e61dd0a5edafc6c26f08afdf33b8d89",
+        "66ca72359b48ee77750fdad02a3601833c989ed2d403050e3a8e1285a13b4bc2",
+        "historical-verif-12",
+    }
+    assert lease.units.keys() == expected_keys
+    assert all(u["input"] and u["checkpoint"] for u in lease.units.values())
+    old_units, old_plans = deepcopy(lease.units), deepcopy(lease.plans)
+    lease.attempt = str(uuid4())
+    chat.calls.clear()
+    result = finish(lease, chat, dispatch)
+    assert result["records"] == ([{"place": heading}, {"place": "West"}, {"place": heading}] if mixed
+                                 else [{"place": heading}])
+    assert all(link["linked_by"] == "lexical" for link in result["evidence"])
+    assert not any(call["stage"] == "verification" for call in result["calls"])
+    assert all(lease.units[key] == unit for key, unit in old_units.items())
+    assert lease.units.keys() == old_units.keys() and len(chat.calls) == 0
+    executions = [k for k in lease.plans if k.startswith("unified-execution:")]
+    assert len(executions) == 2 and executions[0] == "unified-execution:aa40d73e6f201410"
+    for version, stage, execution in zip((12, 13), executions, (old["execution"], result["execution"]), strict=True):
+        assert execution["method"]["defaults"] == execution["prompt_version"] == version
+        assert stage == "unified-execution:" + digest(execution)[:16]
+        assert lease.plans[stage]["manifest"]["execution"] == execution
+    assert lease.plans[executions[0]] == old_plans[executions[0]]
 
 
 def test_a_paused_unified_run_plans_on_without_its_execution_record():

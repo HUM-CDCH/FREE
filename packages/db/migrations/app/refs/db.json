@@ -11,6 +11,7 @@
     "extraction-runtime.value-disagreement",
     "retired-contracts.require-current-data",
     "retired-contracts.retained-article-options",
-    "unified-catalog.defaults-12"
+    "unified-catalog.defaults-12",
+    "unified-catalog.defaults-13"
   ]
 }

@@ -14,7 +14,7 @@
       "batchExtractionId": null,
       "requestedSettings": {
         "unified": {
-          "defaults": 12
+          "defaults": 13
         }
       },
       "sourceRepresentationRevisionId": "ffe08ad0-47a3-462c-9414-eb53cf3b03cb"
@@ -236,7 +236,7 @@
         },
         "settings": {
           "unified": {
-            "defaults": 12
+            "defaults": 13
           }
         }
       },
@@ -248,7 +248,7 @@
             "reasoning": "instruct"
           },
           "unified": {
-            "defaults": 12
+            "defaults": 13
           },
           "strategy": "catalog"
         },
