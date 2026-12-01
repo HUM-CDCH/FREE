@@ -179,6 +179,7 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
         refine = partial(grounding.locate_continued_links,
             values={("records", number, *path): value for path, value in leaves(fields)},
             passages=source, positions={p.id: index for index, p in enumerate(source)},
+            footer_copies=grounding.running_footer_copies(source),
             proofs=result.proofs if method.grounding in ("quoted", "spans") else None)
 
         def publish(links: Sequence[Link], refine=refine):

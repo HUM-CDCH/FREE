@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -531,13 +532,69 @@ def _location(candidate: _Candidate | SourceSpan, value: Any) -> dict | None:
     return {"spans": [{"segment": passage.id, "start": start, "end": end}], "raw": text[start:end]}
 
 
+def running_footer_copies(passages: Sequence[Passage]) -> frozenset[str]:
+    """Recover a mislabelled copy of a neighbouring page's labelled footer, even when split into lines."""
+    pages: dict[int, list[Passage]] = {}
+    for passage in passages:
+        pages.setdefault(passage.page, []).append(passage)
+
+    def in_footer_margin(passage: Passage) -> bool:
+        _, top, _, bottom = passage.bbox_pt
+        height = passage.page_height_pt
+        return (height is not None and height * 0.9 <= top < bottom <= height
+                and passage.status == "ok" and passage.precision == "segment"
+                and passage.table is None and passage.boxes_pt is None)
+
+    placements: dict[tuple[int, str], set[tuple[str, ...]]] = {}
+    for reference in passages:
+        if reference.label != "PageFooter" or not in_footer_margin(reference):
+            continue
+        printed = " ".join(reference.text.split())
+        if not printed or printed.isdecimal():
+            continue  # a standalone page number need not be a repeat
+        x0, y0, x1, y1 = reference.bbox_pt
+        for neighbour in (reference.page - 1, reference.page + 1):
+            page = pages.get(neighbour, [])
+            candidates: dict[int, str] = {}
+            for index, passage in enumerate(page):
+                left, top, right, bottom = passage.bbox_pt
+                # Require the same area of the margin, allowing for scan alignment and the different segmentation.
+                if (passage.label in {"Text", "text", "SectionHeader", "Title", "PageFooter"} and in_footer_margin(passage)
+                        and x0 - 18 <= left < right <= x1 + 18 and y0 - 24 <= top < bottom <= y1 + 24):
+                    candidates[index] = " ".join(passage.text.split())
+            for start in candidates:
+                remaining = printed
+                end = start
+                while part := candidates.get(end):
+                    if remaining == part:
+                        matched = tuple(page[index].id for index in range(start, end + 1))
+                        placements.setdefault((neighbour, printed), set()).add(matched)
+                        break
+                    if not remaining.startswith(part + " "):
+                        break
+                    remaining = remaining[len(part) + 1:]
+                    end += 1
+    # A labelled footer can account for the repeat. A second placement, or different matching runs sharing a block,
+    # leaves the uncertain blocks in the search.
+    uses = Counter(segment for matches in placements.values() for match in matches for segment in match)
+    known = {passage.id for passage in passages if passage.label == "PageFooter"}
+    copies = set()
+    for matches in placements.values():
+        if len(matches) != 1:
+            continue
+        match, = matches
+        if all(uses[segment] == 1 for segment in match):
+            copies.update(match)
+    return frozenset(copies - known)
+
+
 def locate_continued_links(
     links: Sequence[Link], values: Mapping[tuple, Any], passages: Sequence[Passage], positions: Mapping[str, int],
-    *, proofs: Sequence[dict] | None = None,
+    *, proofs: Sequence[dict] | None = None, footer_copies: frozenset[str] = frozenset(),
 ) -> list[Link]:
     # The span and quote techniques produce one proof per accepted claim. Semantic grounding chooses a whole passage.
     scoped = {tuple(proof["path"]): proof for proof in proofs} if proofs is not None else None
-    return [_continued_link(link, values.get(link.path), passages, positions.get(link.segment), scoped)
+    return [_continued_link(link, values.get(link.path), passages, positions.get(link.segment), scoped, footer_copies)
             for link in links]
 
 
@@ -555,6 +612,7 @@ def _proof_range(proof: dict, anchor: Passage) -> tuple[int, int] | None:
 
 def _continued_link(
     link: Link, value: Any, passages: Sequence[Passage], position: int | None, scoped: Mapping[tuple, dict] | None,
+    footer_copies: frozenset[str],
 ) -> Link:
     """Refine the verifier's own anchor with the whole printing through it, if there is exactly one."""
     if (link.verbatim or link.location is not None or link.linked_by != "model" or link.cell
@@ -579,27 +637,36 @@ def _continued_link(
 
     needle_length = len(normalise(value).text)
 
-    def edge(step: int) -> int:
-        # Bound by searchable characters, plus room for a word boundary. Joining blocks may drop a terminal hyphen.
-        limit, at = needle_length + 1, position
-        body_page = anchor.page
-        while limit > 0 and 0 <= at + step < len(passages):
-            neighbour = passages[at + step]
-            if abs(neighbour.page - body_page) > 1 or not readable(neighbour):
-                break
-            at += step
-            if neighbour.label not in FURNITURE:
-                body_page = neighbour.page
-                limit -= len(normalise(neighbour.text).text.removesuffix("-"))
-        return at
+    def search(excluded: frozenset[str]) -> tuple[list[list[Span]], dict[str, str]]:
+        def ignored(passage: Passage) -> bool:
+            return passage.label in FURNITURE or passage.id in excluded
 
-    text = {p.id: p.text for p in passages[edge(-1):edge(1) + 1] if p.label not in FURNITURE}
-    if len(text) < 2:
-        return link
-    block = BlockText.of([(segment, body, Span(segment_id=segment, start=0, end=len(body)))
-                          for segment, body in text.items()])
-    matches = [spans for spans in locate(block, value)
-               if any(span.segment_id == anchor.id and span.start < high and low < span.end for span in spans)]
+        def edge(step: int) -> int:
+            # Bound by searchable characters, plus room for a word boundary. Joining blocks may drop a terminal hyphen.
+            limit, at = needle_length + 1, position
+            body_page = anchor.page
+            while limit > 0 and 0 <= at + step < len(passages):
+                neighbour = passages[at + step]
+                if abs(neighbour.page - body_page) > 1 or not readable(neighbour):
+                    break
+                at += step
+                if not ignored(neighbour):
+                    body_page = neighbour.page
+                    limit -= len(normalise(neighbour.text).text.removesuffix("-"))
+            return at
+
+        text = {p.id: p.text for p in passages[edge(-1):edge(1) + 1] if not ignored(p)}
+        if len(text) < 2:
+            return [], text
+        block = BlockText.of([(segment, body, Span(segment_id=segment, start=0, end=len(body)))
+                              for segment, body in text.items()])
+        matches = [spans for spans in locate(block, value)
+                   if any(span.segment_id == anchor.id and span.start < high and low < span.end for span in spans)]
+        return matches, text
+
+    matches, text = search(frozenset())
+    if not matches and footer_copies and anchor.id not in footer_copies:
+        matches, text = search(footer_copies)
     if len(matches) != 1 or len(matches[0]) < 2:
         return link
     spans = matches[0]

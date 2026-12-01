@@ -200,3 +200,85 @@ def test_article_continuation_does_not_skip_a_page_with_only_furniture():
     link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
     positions = {passage.id: index for index, passage in enumerate(source)}
     assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions) == [link]
+
+
+@pytest.mark.parametrize("footer", [
+    "running", "different", "body", "retained", "ambiguous", "numeric_issue", "already_labelled",
+])
+def test_article_continues_across_split_running_footer_like_the_footer_on_a_neighbour(footer):
+    opening = "The inventory describes how the collection is stored."
+    middle = "The index records every object in the archive."
+    note = "1 Here an object can also be a fragment."
+    ending = "The catalogue will be checked again next year."
+    journal = "Archive Reports"
+    issue_lines = ["Summer 1988", "Volume Eight", "Number Two"]
+    if footer == "numeric_issue":
+        issue_lines = ["1988", "/", "08"]
+    issue = "\n".join(issue_lines)
+    source = [
+        replace(passages([opening], 2)[0], page_height_pt=800),
+        Passage("p2_s1", 2, 1, middle, "Text", (55, 550, 290, 680), "block", page_height_pt=800),
+        Passage("p2_s2", 2, 2, note, "Footnote", (55, 720, 210, 730), "block", page_height_pt=800),
+    ]
+    furniture = [
+        (journal, "SectionHeader", (310, 724, 370, 762)),
+        ("Spring 1988" if footer == "different" else issue_lines[0], "Text", (430, 727, 489, 732)),
+        (issue_lines[1], "Text", (430, 738, 479, 743)),
+        (issue_lines[2], "Text", (430, 749, 475, 754)),
+    ]
+    for index, (text, label, bbox) in enumerate(furniture, 3):
+        if footer == "body":
+            bbox = (bbox[0], bbox[1] - 100, bbox[2], bbox[3] - 100)
+        source.append(Passage(f"p2_s{index}", 2, index, text, label, bbox, "block", page_height_pt=800))
+    if footer in ("ambiguous", "already_labelled"):
+        label = "PageFooter" if footer == "already_labelled" else "Text"
+        source.append(Passage("p2_s7", 2, 7, journal, label, (311, 761, 369, 770), "block", page_height_pt=800))
+    continuation = replace(passages([ending], 3)[0], page_height_pt=800)
+    source.extend([
+        continuation,
+        Passage("p3_s1", 3, 1, journal, "PageFooter", (315, 735, 375, 774), "block", page_height_pt=800),
+        Passage("p3_s2", 3, 2, issue, "PageFooter", (435, 738, 494, 765), "block", page_height_pt=800),
+    ])
+    included = [*source[:3], *(source[3:7] if footer == "retained" else []), continuation]
+    values = {"section": " ".join(p.text for p in included)}
+    schema = Schema(recordDescription="A section.", schemaNodes=[{"id": "s", "name": "section", "type": "string"}])
+    context = Context(tuple(source))
+    batches = []
+    result = assembly.ground_records([(source, values)], schema,
+        CountingChat(lambda *_: {"C1": "E1"}), counter=WordCounter(), method=ArticleOptions(),
+        identities=[{"label": "Document", "identity": {}}], contexts=[context], value_contexts=[[context]],
+        origins=[value_origins([values], values)], on_batch=batches.extend)
+
+    assert not result.issues and batches == result.links
+    [link] = result.links
+    assert link.segment == "p2_s0"
+    if footer in ("running", "retained", "numeric_issue"):
+        assert link.verbatim
+        assert link.location == {
+            "spans": [{"segment": p.id, "start": 0, "end": len(p.text)} for p in included],
+            "raw": "\n".join(p.text for p in included),
+        }
+    else:
+        assert not link.verbatim and link.location is None
+
+
+def test_article_does_not_combine_overlapping_copies_from_different_reference_footers():
+    def margin(page, index, text, label, top, bottom):
+        return Passage(f"p{page}_s{index}", page, index, text, label, (310, top, 400, bottom), "block",
+                       page_height_pt=800)
+
+    anchor = passages(["Alpha"], 2)[0]
+    source = [
+        margin(1, 0, "Archive Reports", "PageFooter", 720, 745),
+        anchor,
+        margin(2, 1, "Archive", "Text", 721, 729),
+        margin(2, 2, "Reports", "Text", 733, 741),
+        margin(2, 3, "Quarterly", "Text", 746, 754),
+        *passages(["Beta"], 3),
+        margin(3, 1, "Reports Quarterly", "PageFooter", 730, 755),
+    ]
+    positions = {p.id: index for index, p in enumerate(source)}
+    link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
+    copies = grounding.running_footer_copies(source)
+    assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions,
+                                            footer_copies=copies) == [link]

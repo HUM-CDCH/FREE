@@ -48,6 +48,7 @@ class Passage:
     # the OCR model read it: any crop, or a transcriber other than native or hybrid (whose crop-free blocks are the
     # PDF's own text); a value mark on it needs its page image's check (ADR 0031)
     ocr: bool = False
+    page_height_pt: float | None = None
 
     @property
     def precision(self) -> str:
@@ -115,7 +116,7 @@ def load(run_dir: Path) -> Evidence:
                               unit=segment.unit, crop=segment.crop, crop_order=crop.order if crop else None,
                               crop_bbox_pt=tuple(crop.bbox_pt) if crop else None, status=segment.status,
                               table=table, boxes_pt=tuple(map(tuple, segment.boxes_pt)) if segment.boxes_pt else None,
-                              ocr=not text_layer or segment.crop is not None)
+                              ocr=not text_layer or segment.crop is not None, page_height_pt=page.size_pt[1])
             (passages if segment.status == "ok" else withheld).append(passage)
     manifest = loaded.manifest
     return Evidence(run_id=run_dir.name, generation=manifest.generation, digest=manifest.digest,
