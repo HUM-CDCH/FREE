@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -558,7 +559,7 @@ def running_footer_copies(passages: Sequence[Passage]) -> frozenset[str]:
             for index, passage in enumerate(page):
                 left, top, right, bottom = passage.bbox_pt
                 # Require the same area of the margin, allowing for scan alignment and the different segmentation.
-                if (passage.label in {"Text", "text", "SectionHeader", "Title"} and in_footer_margin(passage)
+                if (passage.label in {"Text", "text", "SectionHeader", "Title", "PageFooter"} and in_footer_margin(passage)
                         and x0 - 18 <= left < right <= x1 + 18 and y0 - 24 <= top < bottom <= y1 + 24):
                     candidates[index] = " ".join(passage.text.split())
             for start in candidates:
@@ -573,9 +574,18 @@ def running_footer_copies(passages: Sequence[Passage]) -> frozenset[str]:
                         break
                     remaining = remaining[len(part) + 1:]
                     end += 1
-    # Several references can confirm a placement, but a second possible location leaves both as body text.
-    return frozenset(segment for matches in placements.values() if len(matches) == 1
-                     for segment in next(iter(matches)))
+    # A labelled footer can account for the repeat. A second placement, or different matching runs sharing a block,
+    # leaves the uncertain blocks in the search.
+    uses = Counter(segment for matches in placements.values() for match in matches for segment in match)
+    known = {passage.id for passage in passages if passage.label == "PageFooter"}
+    copies = set()
+    for matches in placements.values():
+        if len(matches) != 1:
+            continue
+        match, = matches
+        if all(uses[segment] == 1 for segment in match):
+            copies.update(match)
+    return frozenset(copies - known)
 
 
 def locate_continued_links(

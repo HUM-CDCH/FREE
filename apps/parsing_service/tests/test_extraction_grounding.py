@@ -202,7 +202,9 @@ def test_article_continuation_does_not_skip_a_page_with_only_furniture():
     assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions) == [link]
 
 
-@pytest.mark.parametrize("footer", ["running", "different", "body", "retained", "ambiguous", "numeric_issue"])
+@pytest.mark.parametrize("footer", [
+    "running", "different", "body", "retained", "ambiguous", "numeric_issue", "already_labelled",
+])
 def test_article_continues_across_split_running_footer_like_the_footer_on_a_neighbour(footer):
     opening = "The inventory describes how the collection is stored."
     middle = "The index records every object in the archive."
@@ -228,8 +230,9 @@ def test_article_continues_across_split_running_footer_like_the_footer_on_a_neig
         if footer == "body":
             bbox = (bbox[0], bbox[1] - 100, bbox[2], bbox[3] - 100)
         source.append(Passage(f"p2_s{index}", 2, index, text, label, bbox, "block", page_height_pt=800))
-    if footer == "ambiguous":
-        source.append(Passage("p2_s7", 2, 7, journal, "Text", (311, 761, 369, 770), "block", page_height_pt=800))
+    if footer in ("ambiguous", "already_labelled"):
+        label = "PageFooter" if footer == "already_labelled" else "Text"
+        source.append(Passage("p2_s7", 2, 7, journal, label, (311, 761, 369, 770), "block", page_height_pt=800))
     continuation = replace(passages([ending], 3)[0], page_height_pt=800)
     source.extend([
         continuation,
@@ -257,3 +260,25 @@ def test_article_continues_across_split_running_footer_like_the_footer_on_a_neig
         }
     else:
         assert not link.verbatim and link.location is None
+
+
+def test_article_does_not_combine_overlapping_copies_from_different_reference_footers():
+    def margin(page, index, text, label, top, bottom):
+        return Passage(f"p{page}_s{index}", page, index, text, label, (310, top, 400, bottom), "block",
+                       page_height_pt=800)
+
+    anchor = passages(["Alpha"], 2)[0]
+    source = [
+        margin(1, 0, "Archive Reports", "PageFooter", 720, 745),
+        anchor,
+        margin(2, 1, "Archive", "Text", 721, 729),
+        margin(2, 2, "Reports", "Text", 733, 741),
+        margin(2, 3, "Quarterly", "Text", 746, 754),
+        *passages(["Beta"], 3),
+        margin(3, 1, "Reports Quarterly", "PageFooter", 730, 755),
+    ]
+    positions = {p.id: index for index, p in enumerate(source)}
+    link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
+    copies = grounding.running_footer_copies(source)
+    assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions,
+                                            footer_copies=copies) == [link]
