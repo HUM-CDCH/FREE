@@ -92,6 +92,11 @@ The shared primitives are exported from [`src/ui/index.ts`](src/ui/index.ts).
 - **Variants**: active uses `bg-selected text-white`; inactive uses surface and muted ink.
 - **States**: hover, focus-visible, `aria-pressed`.
 
+### Document tabs
+- **Structure**: a strip of chips after the project chip; each holds the document's name and a close button, and the open one its review ring.
+- **Variants**: the open tab uses `bg-accent-soft text-accent` with a fine `accent/25` edge; the others rest on `bg-surface-muted` in muted ink. Both share one weight, so choosing a tab moves no neighbour.
+- **States**: hover darkens the fill and turns the text to ink. The open tab always shows its close; the others show it on hover or focus, in space they already hold. Tabs narrow to a minimum width before the strip scrolls.
+
 ### Action Button
 - **Structure**: compact rounded button with border.
 - **Variants**: green positive, danger, surface secondary, rounded pill; `outline-positive` (green text and icon, `border-green/40`, `--color-green-soft` on hover) and `outline-danger` (the same in danger) for the rail's positive and destructive actions; `ghost` (muted text, no border, surface-muted on hover) for quiet text actions; disabled is a line fill. Secondary and pill hover to ink on `line-strong`/`surface-muted`, never to terracotta; only their focus ring is terracotta.

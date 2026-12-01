@@ -1164,7 +1164,7 @@ export function DocumentWorkspace({
         const progress=durableReviewProgress?.extractionId===inspectedAttempt.extractionId?durableReviewProgress:null
         const fraction=progress&&progress.required>0?(progress.required-progress.toCheck)/progress.required:0
         return <><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" className="order-first shrink-0">
-          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2.5" className="stroke-line"/>
+          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2.5" className="stroke-accent/20"/>
           <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2.5" className="stroke-green" strokeDasharray={`${(fraction*44).toFixed(1)} 44`} transform="rotate(-90 9 9)"/>
         </svg><span className="sr-only">{inspectedAttempt.executionStatus.toLowerCase()}{progress?`, ${progress.toCheck} saved values to check in results ${progress.snapshotVersion}${progress.finalized?', this review is finalized':''}`:', loading saved review progress'}</span></>
       })(), tabRingSlot)}

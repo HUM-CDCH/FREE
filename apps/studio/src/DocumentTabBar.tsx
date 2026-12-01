@@ -1,4 +1,5 @@
 import ActionsMenu from './ActionsMenu'
+import { XIcon } from './ui/icons'
 import type { DocumentTab } from './useOpenDocumentTabs'
 import type { ReactNode } from 'react'
 
@@ -82,7 +83,8 @@ function DocumentTabBar({
       <div
         role="tablist"
         aria-label="Open Source Documents"
-        className="scrollbar-subtle flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        // The padding leaves the scroll box room for a tab's focus ring.
+        className="scrollbar-subtle flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1"
       >
       {tabs.map((tab) => {
         const active = tab.sourceDocumentId === activeSourceDocumentId
@@ -92,10 +94,12 @@ function DocumentTabBar({
             role="tab"
             aria-selected={active}
             tabIndex={0}
-            className={`group flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-control bg-linear-to-t to-transparent to-72% from-line/70 hover:from-line/80 px-1.5 py-2 outline-none transition-colors ${
+            // Tabs narrow to their minimum before the strip scrolls. Both states share one
+            // weight, so choosing a tab moves none of its neighbours.
+            className={`group flex h-9 min-w-32 max-w-64 cursor-pointer items-center gap-2 rounded-control pl-3 pr-1.5 outline-none transition-colors ${
               active
-                ? 'text-ink'
-                : 'text-ink-muted'
+                ? 'bg-accent-soft text-accent ring-1 ring-inset ring-accent/25'
+                : 'bg-surface-muted text-ink-muted hover:bg-line/70 hover:text-ink'
             }`}
             onClick={() => onActivate(tab.sourceDocumentId)}
             onKeyDown={(event) => {
@@ -105,12 +109,7 @@ function DocumentTabBar({
               }
             }}
           >
-            <span
-              className={`min-w-0 flex-1 truncate text-base font-medium ${
-                active ? 'font-semibold text-ink' : ''
-              }`}
-              title={tab.name}
-            >
+            <span className="min-w-0 flex-1 truncate text-content font-medium" title={tab.name}>
               {tab.name}
             </span>
             {/* The ring draws first (order-first); its spoken progress follows the name. */}
@@ -118,13 +117,16 @@ function DocumentTabBar({
             <button
               type="button"
               aria-label={`Close ${tab.name}`}
-              className="shrink-0 rounded-sm text-ink-faint opacity-0 outline-none transition-opacity hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
+              // The open tab always offers its close; the others on hover or focus, in space they already hold.
+              className={`grid size-6 shrink-0 place-items-center rounded-md outline-none transition-opacity hover:bg-ink/10 focus-visible:opacity-100 group-hover:opacity-100 ${
+                active ? '' : 'opacity-0'
+              }`}
               onClick={(event) => {
                 event.stopPropagation()
                 onClose(tab.sourceDocumentId)
               }}
             >
-              ✕
+              <XIcon size={12} />
             </button>
           </div>
         )
