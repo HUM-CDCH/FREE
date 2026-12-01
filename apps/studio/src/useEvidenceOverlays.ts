@@ -7,6 +7,7 @@ import type {
 import type { EvidenceLink } from 'extraction/durable-types'
 import {
   anchorOccurrences,
+  sourceEvidenceLinks,
   type EvidenceOccurrence,
   type SourceEvidenceLink,
   verifiedEvidenceBbox,
@@ -113,7 +114,7 @@ function appendOverlay(
   return overlay
 }
 
-/** Dims the page of a passage's first occurrence around each of its occurrences there:
+/** Dims the primary Evidence page around every linked occurrence on that page:
  *  canvas-coloured rectangles at 45% outside every bbox grown by 24pt, so the page reads through at .55 and the
  *  passage stays clear, both places of a paragraph continued in the next column included; they take no pointer hits. */
 function appendDimming(pages: PageMap, parsedDocument: ParsedDocument, occurrences: readonly EvidenceOccurrence[]) {
@@ -371,7 +372,12 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
           }
         }
         const link = marks ? selection.snapshot().dim : null, anchor = link && anchors.get(link.evidenceAnchorId)
-        if (anchor && (link?.precision === 'segment' || link?.precision === 'cell')) dim = anchorOccurrences(anchor)
+        if (anchor && link && (link.precision === 'segment' || link.precision === 'cell')) {
+          dim = sourceEvidenceLinks(link, anchors).flatMap(each => {
+            const target = each.contextOnly ? undefined : anchors.get(each.evidenceAnchorId)
+            return target ? anchorOccurrences(target) : []
+          })
+        }
       }
       // Precedence is a property of the evidence, not state inferred back from CSS or DOM. Invalid geometry cannot
       // suppress a focus. Keep the exact located anchor: correction navigation may restrict its occurrences.

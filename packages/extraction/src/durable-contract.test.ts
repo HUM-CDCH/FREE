@@ -69,10 +69,17 @@ test('an Article version-1 link keeps its location as a plain producer and proje
   assert.ok(!('grounding' in link) && !('linkedBy' in link))
   const { location: _location, ...unlocated } = link
   assert.deepEqual(unlocated, plainEvidenceLink(plain, 'a_p1_s3'))
-  // A location is a single valid printing in the link's own segment, or the producer does not parse.
+  const next = { segment: 'p2_s0', start: 0, end: 4 }
+  const continued = { ...fixture.with_location, location: { spans: [span, next], raw: raw + '\ntext' } }
+  const parsedContinued = producerSchema.parse(continued)
+  assert.deepEqual(parsedContinued, continued)
+  assert.ok(!('support' in parsedContinued))
+  assert.deepEqual(plainEvidenceLink(parsedContinued, 'a_p1_s3').location,
+    { textSpans: [span, next], raw: continued.location.raw })
+  // Locations are ordered ranges that include their primary segment.
   for (const location of [
     { spans: [{ ...span, segment: 'p1_s4' }], raw }, { spans: [{ ...span, end: span.start }], raw },
-    { spans: [{ ...span, start: -1 }], raw }, { spans: [], raw }, { spans: [span, span], raw },
+    { spans: [{ ...span, start: -1 }], raw }, { spans: [], raw }, { spans: [span, span], raw }, { spans: [next, span], raw },
     { spans: [span], raw: '' }, { spans: [span] }, { spans: [{ ...span, page: 1 }], raw }, { spans: [span], raw, boxes: [] },
   ]) assert.equal(producerSchema.safeParse({ ...fixture.with_location, location }).success, false, JSON.stringify(location))
 })

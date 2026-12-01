@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
@@ -33,7 +33,9 @@ from kei_exp.kie.extract.calls import Call, complete
 from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.llm import Chat
-from kei_exp.kie.extract.locate import GROUPING, JOINERS, SIGNS, BlockText, _before, _bounded, _whole_number, forms, locate
+from kei_exp.kie.extract.locate import (
+    GROUPING, JOINERS, SIGNS, BlockText, _before, _bounded, _whole_number, forms, locate, normalise,
+)
 from kei_exp.kie.extract.method import GroundingChoice
 from kei_exp.kie.extract.schema import Schema, describe
 from kei_exp.kie.extract.stages import Issue, Link, _text, contains, leaves
@@ -527,6 +529,85 @@ def _location(candidate: _Candidate | SourceSpan, value: Any) -> dict | None:
     if not 0 <= start < end <= len(text):
         return None
     return {"spans": [{"segment": passage.id, "start": start, "end": end}], "raw": text[start:end]}
+
+
+def locate_continued_links(
+    links: Sequence[Link], values: Mapping[tuple, Any], passages: Sequence[Passage], positions: Mapping[str, int],
+    *, proofs: Sequence[dict] | None = None,
+) -> list[Link]:
+    # The span and quote techniques produce one proof per accepted claim. Semantic grounding chooses a whole passage.
+    scoped = {tuple(proof["path"]): proof for proof in proofs} if proofs is not None else None
+    return [_continued_link(link, values.get(link.path), passages, positions.get(link.segment), scoped)
+            for link in links]
+
+
+def _proof_range(proof: dict, anchor: Passage) -> tuple[int, int] | None:
+    if proof["segment"] != anchor.id:
+        return None
+    if "span" in proof:
+        return proof["start"], proof["end"]
+    quote = proof["quote"]
+    start = anchor.text.find(quote)
+    if start < 0 or anchor.text.find(quote, start + 1) >= 0:
+        return None
+    return start, start + len(quote)
+
+
+def _continued_link(
+    link: Link, value: Any, passages: Sequence[Passage], position: int | None, scoped: Mapping[tuple, dict] | None,
+) -> Link:
+    """Refine the verifier's own anchor with the whole printing through it, if there is exactly one."""
+    if (link.verbatim or link.location is not None or link.linked_by != "model" or link.cell
+            or link.precision != "segment" or position is None or not isinstance(value, str)
+            or not value.strip() or _NUMBER.fullmatch(value)):
+        return link
+
+    def readable(passage: Passage) -> bool:
+        return (passage.status == "ok" and passage.precision == "segment"
+                and passage.table is None and passage.label != "Table")
+
+    anchor = passages[position]
+    if not readable(anchor) or anchor.label in FURNITURE:
+        return link
+    bounds = (0, len(anchor.text))
+    if scoped is not None:
+        proof = scoped.get(link.path)
+        bounds = _proof_range(proof, anchor) if proof else None
+        if bounds is None:
+            return link
+    low, high = bounds
+
+    needle_length = len(normalise(value).text)
+
+    def edge(step: int) -> int:
+        # Bound by searchable characters, plus room for a word boundary. Joining blocks may drop a terminal hyphen.
+        limit, at = needle_length + 1, position
+        body_page = anchor.page
+        while limit > 0 and 0 <= at + step < len(passages):
+            neighbour = passages[at + step]
+            if abs(neighbour.page - body_page) > 1 or not readable(neighbour):
+                break
+            at += step
+            if neighbour.label not in FURNITURE:
+                body_page = neighbour.page
+                limit -= len(normalise(neighbour.text).text.removesuffix("-"))
+        return at
+
+    text = {p.id: p.text for p in passages[edge(-1):edge(1) + 1] if p.label not in FURNITURE}
+    if len(text) < 2:
+        return link
+    block = BlockText.of([(segment, body, Span(segment_id=segment, start=0, end=len(body)))
+                          for segment, body in text.items()])
+    matches = [spans for spans in locate(block, value)
+               if any(span.segment_id == anchor.id and span.start < high and low < span.end for span in spans)]
+    if len(matches) != 1 or len(matches[0]) < 2:
+        return link
+    spans = matches[0]
+    location = {
+        "spans": [{"segment": span.segment_id, "start": span.start, "end": span.end} for span in spans],
+        "raw": "\n".join(text[span.segment_id][span.start:span.end] for span in spans),
+    }
+    return replace(link, verbatim=True, location=location)
 
 
 Grounding = Callable[..., tuple[list[Link], list[Call], list[Issue]]]

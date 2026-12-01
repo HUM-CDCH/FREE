@@ -18,7 +18,7 @@ export type EvidenceLink = Readonly<{
   resultPath: ResultPath
   evidenceAnchorId: string
   precision?: 'cell' | 'segment' | 'input'
-  /** The value occurs as a bounded token in the linked anchor. Unified links may instead carry supporting Evidence,
+  /** The value prints in the linked Evidence. Unified links may instead carry supporting Evidence,
    *  including for boolean values. Absent on a provisional mark Studio places itself (`provisionalMarks`). */
   verbatim?: boolean
   /** How the link was made when not by the grounder: code found the value in
@@ -26,7 +26,7 @@ export type EvidenceLink = Readonly<{
   linkedBy?: 'lexical'
   /** Catalog Evidence: the verified value's literal span or supporting passage. Absent on Article links. */
   grounding?: VerifiedGrounding
-  /** An Article (version 1) link's value printing: its one code-point span in the linked segment and the printed text.
+  /** An Article (version 1) link's value printing: its ordered code-point spans through the linked segment and the printed text.
    *  Where to draw it only; it claims no rule, so it is never `grounding`. */
   location?: Readonly<{ textSpans: readonly TextSpan[]; raw: string }>
   contextSpans?: readonly TextSpan[]

@@ -61,7 +61,14 @@ const DOCUMENT_INSTRUCTION = 'The document is the one object to extract:'
 /** Only the model boundary is scripted. Responses are derived from the real parser text in each prompt.
  *  `unansweredClaimValue`: the verifier leaves the claim whose value is this text unanswered, so the Parsing Service
  *  records it as not completed (`missing_claim`). */
-async function modelServer(options: { discoveryTokensPerRecord?: number; unansweredClaimValue?: string; articleReading?: (prompt:string)=>Record<string,unknown> } = {}) {
+type ScriptedModelOptions = {
+  discoveryTokensPerRecord?: number
+  unansweredClaimValue?: string
+  articleReading?: (prompt: string) => Record<string, unknown>
+  articleGrounding?: (prompt: string) => Record<string, string>
+}
+
+async function modelServer(options: ScriptedModelOptions = {}) {
   let calls = 0
   const requests: unknown[] = []
   let holdNext = false
@@ -133,14 +140,18 @@ async function modelServer(options: { discoveryTokensPerRecord?: number; unanswe
           answer = { sites: records }
         }
       } else if (Object.keys(properties).every(key => /^[CG]\d+$/.test(key))) {
-        const claims = [...prompt.matchAll(/^(C\d+) \([^\n]*\): ([^\n]+)$/gm)]
-        const evidence = [...prompt.matchAll(/^(E\d+): ([^\n]+)$/gm)]
-        const heading = evidence.find(([, , text]) => text.includes('Site catalogue'))?.[1]
-        // Article asks each list item's attribution context once (G keys); a claim (C keys) answers with its label.
-        answer = Object.fromEntries([
-          ...Object.keys(properties).filter(key => key.startsWith('G')).map(group => [group, heading ? [heading] : []]),
-          ...claims.filter(([, , value]) => value !== options.unansweredClaimValue).map(([, claim, value]) =>
-            [claim, evidence.find(([, , text]) => text.includes(value))?.[1] ?? 'NONE'])])
+        if (options.articleGrounding) {
+          answer = options.articleGrounding(prompt)
+        } else {
+          const claims = [...prompt.matchAll(/^(C\d+) \([^\n]*\): ([^\n]+)$/gm)]
+          const evidence = [...prompt.matchAll(/^(E\d+): ([^\n]+)$/gm)]
+          const heading = evidence.find(([, , text]) => text.includes('Site catalogue'))?.[1]
+          // Article asks each list item's attribution context once (G keys); a claim (C keys) answers with its label.
+          answer = Object.fromEntries([
+            ...Object.keys(properties).filter(key => key.startsWith('G')).map(group => [group, heading ? [heading] : []]),
+            ...claims.filter(([, , value]) => value !== options.unansweredClaimValue).map(([, claim, value]) =>
+              [claim, evidence.find(([, , text]) => text.includes(value))?.[1] ?? 'NONE'])])
+        }
       } else throw new Error(`Unexpected model template: ${JSON.stringify(properties)}`)
       calls++
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -176,7 +187,7 @@ async function modelServer(options: { discoveryTokensPerRecord?: number; unanswe
 type Process = { child: ChildProcess; exited: Promise<number | null> }
 
 export async function startRealService(logFile: string,
-  options: { holdConversion?: boolean; discoveryTokensPerRecord?: number; unansweredClaimValue?: string; articleReading?: (prompt:string)=>Record<string,unknown> } = {}) {
+  options: ScriptedModelOptions & { holdConversion?: boolean } = {}) {
   const url = process.env.FREE_PLAYWRIGHT_SERVICE_URL
   if (!url) throw new Error('Run this test with playwright.service.config.ts.')
   const address = new URL(url)

@@ -45,7 +45,7 @@ class Link:
     segment: str
     page: int
     bbox_pt: tuple[float, float, float, float]
-    verbatim: bool                      # the value occurs as a bounded token in the passage
+    verbatim: bool                      # the value prints in the linked Evidence
     linked_by: str                      # model: the grounding call chose the passage
     cell: str | None = None             # local cell identity within segment, only with measured geometry
     precision: str = "segment"

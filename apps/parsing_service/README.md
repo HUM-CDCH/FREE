@@ -326,8 +326,10 @@ the support judgment is `unavailable` if there are Evidence links and
   primary evidence; the context attributing a list item or nested object is asked once for that item's claims and
   retained on each of them, and a claim of the record itself carries none. The model's evidence stays primary: a word
   a hyphen splits at a page or column end is cited with its other half as context, whichever half was chosen, and a
-  page end without a hyphen joins nothing. Complete structured replies are budgeted before admission; oversized
-  batches split without truncating source evidence. Unanswered claims and malformed context replies remain
+  page end without a hyphen adds no such context. A unique full text match through the primary passage can locate
+  a value across adjacent body blocks and across page breaks. The match skips parser-labelled page headers and
+  footers and stops at unread passages or tables. Complete structured replies are budgeted before admission.
+  Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?}` runs the unified
