@@ -1,3 +1,5 @@
+import * as documentSearch from '../../../packages/db/src/document-search.js'
+import { createResearcherApiHandlers as createDocumentSearchHandlers } from '../api/source_document_search.js'
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import {
   emptyProjectContextActivitySummary,
@@ -715,6 +717,7 @@ function researcherModule(factory: ResearcherApiHandlerFactory) {
 
 function ownershipRegistry(fixture: TwoAccountStores) {
   return createApiHandlerRegistry({
+    '../api/source_document_search.ts': researcherModule(createDocumentSearchHandlers),
     '../api/project_contexts.ts': researcherModule((store) => ({
       GET: createGetProjectContexts(store, fixture.readArtifact),
       ...createProjectContextWrites(store),
@@ -921,6 +924,26 @@ const forbiddenB = [
 ] as const
 
 describe('two-account project and source API isolation', () => {
+  it('uses the verified session as the only account identity for document search', async () => {
+    const fixture = await appFixture()
+    const search = vi.spyOn(documentSearch, 'searchDocumentNames').mockResolvedValue({ total: 0, documents: [] })
+    try {
+      const path = `/api/source-document-search?q=Report&page=0&researcherAccountId=${ids.accountB}`
+      const headers = { 'x-user-id': ids.accountB }
+      const anonymous = await fixture.app.request(`${ORIGIN}${path}`, { headers }, CLIENT)
+      expect(anonymous.status).toBe(401)
+      expect(search).not.toHaveBeenCalled()
+
+      for (const account of [ids.accountA, ids.accountB] as const) {
+        const response = await api(fixture, account, path, { headers })
+        expect(response.status).toBe(200)
+        expect(search).toHaveBeenLastCalledWith(account, 'Report', 0, 20)
+      }
+    } finally {
+      search.mockRestore()
+    }
+  })
+
   it('binds list, read, create, rename, and delete to the authenticated account', async () => {
     const fixture = await appFixture()
 

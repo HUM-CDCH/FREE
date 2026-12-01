@@ -37,6 +37,7 @@ describe('eager API dispatcher', () => {
       generate_schema: scopedModule(),
       project_contexts: scopedModule(),
       source_documents: scopedModule(),
+      source_document_search: scopedModule(),
       source_ingestions: scopedModule(),
       project_chat: scopedModule(),
       document_reopen: scopedModule(),
@@ -60,6 +61,7 @@ describe('eager API dispatcher', () => {
       ['/api/generate_schema', 'generate_schema'],
       ['/api/extractions/extraction/durable/values/table/cells', 'durable_extractions'],
       ['/api/project-contexts', 'project_contexts'],
+      ['/api/source-document-search', 'source_document_search'],
       ['/api/project-contexts/project', 'project_contexts'],
       [
         '/api/project-contexts/project/source-documents',

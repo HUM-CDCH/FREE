@@ -7,6 +7,7 @@ import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import type { z } from 'zod'
 import {
   documentReopenResponseSchema,
+  documentSearchResponseSchema,
   projectContextErrorResponseSchema,
   projectContextErrorSchema,
   projectContextListItemSchema,
@@ -111,6 +112,11 @@ async function request<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   return schema.parse(await read(url, { signal }))
+}
+
+export function searchSourceDocuments(query: string, page: number, signal: AbortSignal) {
+  const params = new URLSearchParams({ q: query, page: String(page) })
+  return request(`/api/source-document-search?${params}`, documentSearchResponseSchema, signal)
 }
 
 async function write(url: string, method: 'POST' | 'PATCH', name: string) {
