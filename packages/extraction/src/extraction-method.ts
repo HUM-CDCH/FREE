@@ -57,7 +57,8 @@ export const ARTICLE_KEYS = [
 /** Article's shared default: the whole source, with oversized checks read in windows. */
 export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows' }))
 
-export const UNIFIED_CATALOG_DEFAULTS_VERSION = 12 as const
+/** Candidate-only shared readings verify inherited values with permissive agreement grounded in the admitted heading. */
+export const UNIFIED_CATALOG_DEFAULTS_VERSION = 13 as const
 /** The unified Catalog's service defaults (`unified.py` `DEFAULTS`), pinned to it by the shared contract fixture:
  *  reply reserves per stage, overlap in source lines, heading context, window halvings, and an entry reply that may
  *  use the context its counted input leaves (its reserve the floor). Each value is read once; a value located in its

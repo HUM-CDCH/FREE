@@ -194,7 +194,9 @@ FREE_ENTRA_CLIENT_CERT_THUMBPRINT=<sha256-certificate-thumbprint>
   the `extraction.catalogRecipe` column; live unified preferences and Article Extractions stay, and
   `20261123T1500` removes the retired Article controls from their resolved options too, so Resume and Retry run.
   Unified Catalog defaults 12 replaced 11 with a data-only migration that moves the stored Catalog method pins to
-  12 and leaves saved results as they are. Each of these migrations refuses to run while an Extraction is queued or
+  12 and leaves saved results as they are. The defaults 13 migration advances the same executable pins from
+  12 to 13 and recomputes effective configuration digests. Historical plans, captures and checkpoints retain
+  their recorded contents. Studio and the Parsing Service must both admit 13 when work resumes. Each of these migrations refuses to run while an Extraction is queued or
   running. The same releases removed workflow patches without changing `studio@1` or `kei@1`: drain both DBOS
   schemas as [Application versions](#durable-execution-dbos) describes before deploying them.
 - `FREE_ADMIN_DATABASE_URL`'s role must own database `free` or hold `CREATE`

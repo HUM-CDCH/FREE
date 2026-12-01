@@ -1307,11 +1307,11 @@ describe('BatchExtractionsPanel', () => {
     await screen.findByLabelText('Extraction Template fields')
     await waitFor(() => expect(screen.getByLabelText('Batch extraction strategy')).toBeEnabled())
     fireEvent.change(screen.getByLabelText('Batch extraction strategy'), { target: { value: 'CATALOG' } })
-    expect(await screen.findByText('Saved advanced settings: Unified Catalog, defaults version 12')).toBeInTheDocument()
+    expect(await screen.findByText('Saved advanced settings: Unified Catalog, defaults version 13')).toBeInTheDocument()
     fireEvent.click(screen.getByText('Failed.pdf').closest('label')!.querySelector('input')!)
     fireEvent.click(await enabledRun('Run 1 Source Document'))
     await waitFor(() => expect(posted).toHaveLength(1))
-    expect(posted[0]).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { unified: { defaults: 12 } } } })
+    expect(posted[0]).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { unified: { defaults: 13 } } } })
   })
 
 
@@ -1520,7 +1520,7 @@ describe('BatchExtractionsPanel', () => {
       expect.objectContaining({
         strategy: 'CATALOG',
         schemaRevisionId: appendedRevisionId,
-        method: { models: { fields: 'instruct' }, settings: { unified: { defaults: 12, input_tokens: 30_000 } } },
+        method: { models: { fields: 'instruct' }, settings: { unified: { defaults: 13, input_tokens: 30_000 } } },
       }),
     )
   })

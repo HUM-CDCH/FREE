@@ -124,3 +124,15 @@ record for that selection, including both versions when a run resumed after an u
 first model call. A snapshot's own execution record, when present, describes its publication; retained values can
 come from earlier executions and keep their lineage. History never infers a missing execution record from the
 migrated method pin or another snapshot.
+
+## Amendment (2026-12-01)
+
+Unified Catalog defaults 13 replaces 12. The shared verifier labels only records with an inherited candidate
+for the field. The independent reading can agree with a grounded qualifier variation while preserving the
+entry's original value and evidence. The individual verifier keeps its previous prompt.
+
+After all Extractions drain, `20261201T1200_unified_defaults_13` advances the Catalog method in Extraction
+and Batch Extraction settings, both selection pins and the effective configuration with its content digest.
+Selection digests and historical results, plans, corrections, captures, finalized inputs and checkpoints retain
+their original contents. Resume records a new execution plan for 13 and can reuse an identical request's
+checkpoint. A changed shared reading acquires its own capture.

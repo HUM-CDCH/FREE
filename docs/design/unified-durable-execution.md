@@ -661,33 +661,60 @@ queue.
     `KEI_CATALOG_CHUNKS` without contiguous chunks: it bounds how many of its
     calls execute at once per model role. Entries are read nearest the start page first and
     assembled in source order.
-    - **Defaults 1 and 2.** Discovery asks its windows that many at a time,
-      so a planning round yields at most that many discovery calls; the
-      entries are read once discovery has ended.
-    - **Defaults 3 and 4 (pipelined).** Discovery keeps that many windows asked, a
-      failed window's halves at once. Meanwhile each round reads the entries
-      that the windows already read decide, lists them under
-      `unified-prefix:<attempt>:<count>` and shows their candidates;
-      verification waits until discovery has ended, so the reasoning model
-      reads discovery's windows first.
-    - **Defaults 6 (single pass).** Verification is off, so nothing waits for
-      discovery: an entry's checked values are final once its own entry calls,
-      and any arbitration between disagreeing located values, have returned.
-    - **Defaults 8 and 9 (children pass).** One more discovery reading carves
-      the records printed inside a record out of it, which changes that
-      record's ranges and the numbers of the records after it. No entry is
-      read or listed before the whole discovery and its children windows,
-      which are asked one per planning round.
-    - **Defaults 10 (children pass, pipelined).** The discovery and entry
-      readings of defaults 9. Each round carves the records the windows
-      already read settle, and reads and lists an entry once nothing can
-      change it. No children window crosses the entries one discovery window
-      settles, so nothing found later changes a window already asked; an
-      entry is final once every children window up to its last line is
-      answered, and a table entry also once the notes after its table are
-      read. A children call is admitted before the next discovery window, and
-      the windows that wait are asked together. The first records wait for
-      the first discovery window alone.
+    - **Defaults 1–2 (retired, Regime A).** Defaults 1 used budget-sized
+      discovery windows with one unit of overlap. Defaults 2 bounded them by
+      page with three units of overlap. Entry extraction followed whole
+      discovery. The verifier judged all candidates as `supported`,
+      `unsupported` or `unclear`.
+    - **Defaults 3–4 (retired, pipelined Regime A).** Durable discovery kept
+      a bounded frontier, including both halves of a failed window. Settled
+      prefixes could be read and shown under `unified-prefix:<attempt>:<count>`
+      while discovery continued. Universal verification waited for discovery
+      to end. In defaults 4 an entry reply could use spare context above its
+      reserve floor. Explicit reply overrides and native fields kept the reserve.
+    - **Defaults 5 (retired, Regime B).** Budget-sized discovery windows could
+      cross page breaks. `VERIFY_COMPLETE` could correct a scalar with a new
+      `{value, quote}`. List items retained the three verdicts. Verification
+      reserved 4096 reply tokens.
+    - **Defaults 6–7 (retired, single pass).** With verification off, code
+      linked located candidates as `lexical`. Entry reads and any arbitration
+      could settle them before discovery ended. Defaults 7 added counted,
+      newest-first heading selection and literal scalar inheritance
+      (`ENTRY_HEADING`). Its optional verification switch judged fixed
+      candidates with `VERIFY_HEADING`.
+    - **Defaults 8–10 (retired, children pass).** `discovery.children` carved
+      child records out of enclosing records. Defaults 8 and 9 waited for all
+      discovery and children windows before reading entries. Defaults 9 used
+      schema-defined peer records and asked for complete text expressions.
+      Defaults 10 pipelined children and entry reads. A children window ended
+      at a settled discovery boundary and had priority over the next discovery
+      call. Entries could be read as soon as their ranges and table notes settled.
+    - **Defaults 11 (retired, selective inherited verification).** Record
+      links retained attribution ranges. Local values kept lexical links.
+      Only scalars located outside owned ranges received an independent
+      reading, shared under one heading (up to 16 records per field,
+      `VERIFY_RECORDS`) or individual (`VERIFY_RECORD`). Acceptance
+      required agreement and a locatable quote from the verifier.
+    - **Defaults 12 (retired, Regime C).** The verifier returned a value or null,
+      checked typed equality, and requested a verdict for every discovered member
+      of a shared group. Agreement retained the entry's located quote.
+    - **Defaults 13 (currently admitted).** The value-only verifier checks
+      intervening source for heading changes. Within a
+      group of up to 16, `_Run._shared` labels only records with an inherited
+      candidate for the field (`### RECORD R1` through `Rm`). Intervening
+      siblings appear as `### CONTEXT RECORD`. A single target reads alone.
+      `inherited_reading_agrees` accepts typed equality and, for free text,
+      normalized spellings or a controlled qualifier grounded in the admitted
+      heading. The original candidate keeps its located evidence. The individual prompt remains byte-identical to version 12.
+      Paired Stage A inference on `nvidia/Qwen3.8-27B-NVFP4` used the same
+      104 candidates across eight persisted runs. With permissive agreement,
+      both prompts kept 35 valid candidates (eight more than exact agreement),
+      caught 40 errors, accepted zero true errors and lost 29 valid values.
+      Ignored verdicts fell from 129 to zero, completion tokens from 3,284 to
+      1,257 and cumulative call time from 137.98 to 79.88 seconds. Prompt tokens
+      increased from 147,611 to 153,068. Both arms made 26 calls. Eleven
+      shared chunks fell back to the individual prompt, and all 104 outcomes
+      stayed the same across the two prompt arms.
     - **Durable planning reads in turn.** A planning round never waits on a
       model: each call replays its saved reply or is captured and raises
       `NeedsCall`. The round visits every known entry in start-page priority,

@@ -416,7 +416,9 @@ it('shows stored methods with their input selections, and names unresolved effec
 
 it.each([
   {name:'a completed run migrated from defaults 11',versions:[11]},
+  {name:'a completed run migrated from defaults 12',versions:[12]},
   {name:'a run resumed with defaults 12',versions:[11,12]},
+  {name:'a run resumed with defaults 13',versions:[12,13]},
   {name:'a selection without an execution record',versions:[]},
 ])('keeps recorded executions separate from migrated selection settings for $name',async({versions})=>{
   const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}} as unknown as DurablePage
@@ -425,8 +427,8 @@ it.each([
   const execution=(defaults:number)=>({version:1,method:{defaults},models:{fields:`recorded-model-${defaults}`},
     effective:{stages:{entry:{input_tokens:8192,output_tokens:4096}}},prompt_version:defaults})
   const history={
-    selections:[{id:'original',ordinal:1,schemaRevisionId:'schema-first',schemaTree:{},method:{models:null,settings:{unified:{defaults:12}}},resolved:{}}],
-    effective:[{id:'original',configuration:{models:{},options:{unified:{defaults:12}},planner:1,protocols:{calls:1,source:'document'}}}],
+    selections:[{id:'original',ordinal:1,schemaRevisionId:'schema-first',schemaTree:{},method:{models:null,settings:{unified:{defaults:13}}},resolved:{}}],
+    effective:[{id:'original',configuration:{models:{},options:{unified:{defaults:13}},planner:1,protocols:{calls:1,source:'document'}}}],
     plans:[...versions.map(defaults=>({id:`plan-${defaults}`,generation:1,stage:`unified-execution:record-${defaults}`,
       manifest:{selectionId:'original',execution:execution(defaults)}})),
       {id:'discovery',generation:1,stage:'unified-discovery',manifest:{selectionId:'original',units:[]}},
@@ -447,7 +449,7 @@ it.each([
   openDetails(await screen.findByText('Input selection 1 · template schema-f'))
   expect(screen.queryByRole('heading',{name:'Method used'})).toBeNull()
   const stored=within(screen.getByRole('region',{name:'Stored settings for input selection 1'}))
-  expect(stored.getByText('Stored method').nextElementSibling).toHaveTextContent('"defaults": 12')
+  expect(stored.getByText('Stored method').nextElementSibling).toHaveTextContent('"defaults": 13')
   const recorded=within(screen.getByRole('region',{name:'Recorded execution plans for input selection 1'}))
   expect(recorded.queryByText(/defaults 99/)).toBeNull()
   expect(recorded.getByText(/A resumed extraction can have more than one recorded plan/)).toBeVisible()
@@ -461,7 +463,7 @@ it.each([
     expect(within(publication).getByText(/"execution":/)).toHaveTextContent(`digest-${defaults}`)
     expect(within(publication).getByText(/Retained values can come from earlier executions/)).toBeVisible()
   }
-  if(!versions.includes(12))expect(recorded.queryByText('Catalog defaults 12 · generation 1')).toBeNull()
+  if(!versions.includes(13))expect(recorded.queryByText('Catalog defaults 13 · generation 1')).toBeNull()
   const without=openDetails(screen.getByText('Saved result snapshot 3 · values and lineage'))
   expect(within(without).queryByText('Execution recorded at publication')).toBeNull()
   expect(JSON.stringify(history)).toBe(unchanged)

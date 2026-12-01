@@ -1,0 +1,9 @@
+{
+  "from": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "to": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "providedInvariants": [
+    "unified-catalog.defaults-13"
+  ],
+  "createdAt": "2026-12-01T12:20:52.692Z",
+  "migrationHash": "sha256:13ced52112635bc8810f7ac2c624a769ae068a9a264c4739c5bfaa84334acc71"
+}

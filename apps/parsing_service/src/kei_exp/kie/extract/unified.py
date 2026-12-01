@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -56,7 +58,7 @@ from kei_exp.kie.extract.catalog_result import evidence_link, place, spans_json
 from kei_exp.kie.extract.contexts import assemble_document, printed_once_in
 from kei_exp.kie.extract.discovery import Window, occurrences, plan, ranges_json, split, text_of
 from kei_exp.kie.extract.durable import NeedsCall
-from kei_exp.kie.extract.locate import BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range
+from kei_exp.kie.extract.locate import BlockText, _bounded, _spans, forms, locate, nearly, normalise, printed, raw_range
 from kei_exp.kie.extract.llm import bounded
 from kei_exp.kie.extract.models import ROLE, Router
 from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes
@@ -67,7 +69,7 @@ from kei_exp.kie.passages import Evidence
 from kei_exp.pagefile import PageTable
 
 EXTRACTION_VERSION = 3
-PROMPT_VERSION = 12  # 3: compact discovery places; 4: discovery WINDOW labels name their layout kinds;
+PROMPT_VERSION = 13  # 3: compact discovery places; 4: discovery WINDOW labels name their layout kinds;
 # 5: entry, verification and document input retain the horizontal whitespace delimiting empty table cells.
 # 6 (defaults 5): verification may correct a scalar, with its complete source quote.
 # 7 (defaults 6): the entry call shows the requested value structure and asks for complete values.
@@ -77,7 +79,9 @@ PROMPT_VERSION = 12  # 3: compact discovery places; 4: discovery WINDOW labels n
 # (`CHILD`; the child verification prompt went with the verification switch).
 # 11 (defaults 9): schema-defined peer records versus containers/indices, and complete text expressions.
 # 12 (defaults 12): the independent readings of an inherited value (`VERIFY_RECORD` and `VERIFY_RECORDS`, which
-# defaults 11 added under version 11) answer with the value alone; no other word of either prompt changed.
+# defaults 11 added under version 11) answer with the value alone.
+# 13 (defaults 13): VERIFY_RECORDS labels only inherited candidates. Other siblings appear under
+# “### CONTEXT RECORD (context only — do not output a label)”. VERIFY_RECORD is byte-identical to version 12.
 RECORD_VERSION = 1  # the execution record's layout
 # The entry records' layout and checks, versioned apart from the execution record.
 # 2: a value printed in the table row whose cell the quote names is literal there.
@@ -159,7 +163,12 @@ _RESERVES = {"discovery": 4096, "entry": 4096, "verification": 2048, "arbitratio
 # every admitted run has (budget windows, pipelined entries and children, nearby boundaries, one reading per value,
 # complete text values, record evidence) is code, not a default. The verification switch (Studio's Pro mode, which
 # also judged every value a record states) is retired, unmeasured on this version; version 5's corrections with it.
-DEFAULTS_VERSION = 12
+# 13: inherited_reading_agrees admits controlled qualifier variants grounded in the admitted heading.
+# Paired Stage A readings on nvidia/Qwen3.8-27B-NVFP4 over 8 persisted runs and 104 inherited candidates:
+# both prompts kept 35 valid values (+8 vs exact), caught 40 errors, accepted 0 true errors and lost 29 valid values.
+# Candidate-only shared readings cut ignored verdicts from 129 to 0, completion tokens from 3,284 to 1,257
+# and cumulative seconds from 137.98 to 79.88.
+DEFAULTS_VERSION = 13
 DEFAULTS = {DEFAULTS_VERSION: {"reserves": _RESERVES, "overlap": 3, "headings": True, "splits": 6,
                                "entry_reply": "context"}}
 
@@ -168,7 +177,7 @@ class UnifiedOptions(BaseModel):
     """`options.unified`: the versioned defaults the method was admitted under and the overrides of its controls,
     absent where the defaults apply. Budgets change how primary text is partitioned, never how much of it is read."""
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)  # as Studio's schema: "yes" is no boolean
-    defaults: Literal[12]  # DEFAULTS_VERSION
+    defaults: Literal[13]  # DEFAULTS_VERSION
     input_tokens: int | None = Field(default=None, ge=512, le=1_048_576)
     output_tokens: int | None = Field(default=None, ge=64, le=65_536)
     overlap: int | None = Field(default=None, ge=0, le=4)
@@ -407,11 +416,12 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         if schema.identity_node is not None
         else {}
     )
-    run = _Run(schema, budget, {passage.id: passage.text for passage in evidence.passages}, effective,
-               {passage.id: passage.table for passage in evidence.passages if passage.table is not None},
-               found["entries"], entry_breaks=entry_breaks)
     passages = {passage.id: passage for passage in evidence.passages}
     pages = {passage.id: passage.page for passage in (*evidence.passages, *evidence.withheld)}
+
+    run = _Run(schema, budget, {passage.id: passage.text for passage in evidence.passages}, effective,
+               {passage.id: passage.table for passage in evidence.passages if passage.table is not None},
+               found["entries"], entry_breaks=entry_breaks, pages=pages)
 
     def read(entries: list[dict]) -> list:
         """Every entry's work, nearest the start page first; the first failure in entry order is raised, and an entry
@@ -420,18 +430,29 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         once (durable_extract), so an entry waiting on its verification holds no entry back. A run that is
         not durable reads `chunks` entries at once, and its first failure stops the rest. Until discovery is complete,
         verification waits, so that the reasoning model reads discovery's windows; candidates are shown meanwhile."""
-        def one(number: int) -> _Work:
+        order = work_order(entries, pages, request.options.start_page)
+        works: list[_Work | None] = [None] * len(entries)
+        places = {}
+        raised = {}
+
+        def prepare(number: int) -> None:
             entry = entries[number]
-            unit = f"{entry['id']}#{digest(entry['ranges'])[:16]}"
-            page = pages.get(entry["ranges"][0]["segment"]) if entry.get("ranges") else None  # as `work_order` reads it
-            # A finished entry is a function of these, its counts and its saved replies: an earlier round of the
-            # attempt that read and saved it leaves nothing to read or save again (a phase change, verification once
-            # discovery is complete, is another key).
-            place, kept = tokens.compiled([execution_sha256, number, entry, complete, unit],
-                                         counters.values()) if durable else (None, None)
-            if kept is not None:  # its scope is listed with every entry's (`plan_records`)
-                return kept
+            unit, page = run.capture_place(entry)
+            if durable:
+                places[number], kept = tokens.compiled([execution_sha256, number, entry, complete, unit],
+                                                       counters.values())
+                if kept is not None:
+                    works[number] = kept
+                    run.register_prepared_paths(number, kept.inherited_paths)
+                    return
+            if complete:
+                run.prepare_entry(number, entry, unit=unit, page=page)
+
+        def finish(number: int) -> None:
+            entry = entries[number]
+            unit, page = run.capture_place(entry)
             work = run.entry(number, entry, verify=complete, unit=unit, page=page)
+            works[number] = work
             if not work.failed and not work.undecided:
                 # A finished entry's accepted values are settled: their links are the final artifact's, so the
                 # researcher sees them on the source while the other entries are still read.
@@ -439,38 +460,45 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                          for each in work.found if each.kind == "accepted"]
                 place_links(links, evidence.passages, pdf)  # as `run.dispatch` places the artifact's
                 saved_record(chat, work.record, entry["ranges"], record=number, primary=entry["ranges"], links=links)
-                if place is not None:
+                if (place := places.get(number)) is not None:
                     tokens.keep_compiled(place, work)
-            return work
-        order, works = work_order(entries, pages, request.options.start_page), [None] * len(entries)
-        raised: dict[int, BaseException] = {}
-        if durable:
-            for number in order:
-                try:
-                    works[number] = one(number)
-                except (NeedsCall, Boundary) as waiting:  # the entries after it are still compiled
-                    raised[number] = waiting
-                except BaseException as error:  # noqa: BLE001 - raised below, the first in entry order
-                    raised[number] = error
-                    break
-        else:
+
+        def phase(action, numbers) -> None:
+            if durable:
+                for number in numbers:
+                    try:
+                        action(number)
+                    except (NeedsCall, Boundary) as waiting:
+                        raised[number] = waiting
+                        if action is prepare:
+                            run._prepare_wait[number] = waiting
+                return
             halt = threading.Event()
 
-            def guarded(number: int) -> _Work | None:
-                if halt.is_set():
-                    return None
-                try:
-                    return one(number)
-                except BaseException:
-                    halt.set()
-                    raise
+            def guarded(number: int) -> None:
+                if not halt.is_set():
+                    try:
+                        action(number)
+                    except BaseException:
+                        halt.set()
+                        raise
             with ThreadPoolExecutor(max_workers=max(1, chunks), thread_name_prefix="catalog-entry") as pool:
-                futures = {number: pool.submit(guarded, number) for number in order}
-            for number, future in futures.items():
-                if (error := future.exception()) is not None:
-                    raised[number] = error
-                else:
-                    works[number] = future.result()
+                futures = {number: pool.submit(guarded, number) for number in numbers}
+            errors = {number: error for number, future in futures.items() if (error := future.exception())}
+            if errors:
+                raise errors[min(errors)]
+
+        # With no sharing dependencies the two phases can run back to back per entry. This also pins each
+        # independent durable computation to the cache generation in which that entry starts.
+        if complete and (not durable or any(len(members) > 1 for _, members in run.groups.values())):
+            phase(prepare, order)
+            phase(finish, [n for n in order if works[n] is None and n not in raised])
+        else:
+            def independent(number: int) -> None:
+                prepare(number)
+                if works[number] is None:
+                    finish(number)
+            phase(independent, order)
         if raised:
             raise raised[min(raised)]
         return works
@@ -512,6 +540,90 @@ class _Found:
     repaired: bool = False            # its quote was restored from the source
     verified: bool = False
     token_sources: list[dict] = field(default_factory=list, compare=False, repr=False)
+
+
+_NON_QUALIFIERS = frozenset("""
+    not no non ne pas sans ohne nicht kein keine uden ikke and or et ou und oder og eller
+    formerly ex late ci-devant ehem ehemalig
+""".split())
+_NAME_MODIFIERS = frozenset("""
+    north south east west northern southern eastern western new old upper lower greater lesser inner outer
+    little great grand petit petite haut haute bas basse nord sud est ouest ost neu alt ober unter gross
+    klein saint sainte st san santa sankt
+""".split())
+_TYPOGRAPHY = str.maketrans(dict.fromkeys("‐‑‒–—―−", "-") | dict.fromkeys("‘’", "'"))
+
+
+def exact_reading_agrees(candidate: Any, reading: Any, node: Node) -> bool:
+    """Typed scalar equality used by the original value-only verifier."""
+    a, b = typed_value(candidate, node), typed_value(reading, node)
+    return a is not None and b is not None and isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def _fold_inherited(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", normalise(text).text)
+    folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn").translate(_TYPOGRAPHY)
+    punctuation = " .,;:!?[]\"'"
+    folded = " ".join(folded.split()).strip(punctuation)
+    # Parentheses enclosing the entire value are punctuation. Keep a qualifier's closing parenthesis
+    # (including nested parentheses, so the structural check can reject them).
+    if "(" not in folded:
+        folded = folded.rstrip(") ")
+    if ")" not in folded:
+        folded = folded.lstrip("( ")
+    while folded.startswith("(") and folded.endswith(")"):
+        depth = 0
+        for i, char in enumerate(folded):
+            depth += (char == "(") - (char == ")")
+            if depth == 0:
+                break
+        if depth or i != len(folded) - 1:
+            break
+        folded = folded[1:-1].strip(punctuation)
+    return folded
+
+
+def _occurs_in_heading(folded_phrase: str, folded_heading: str) -> bool:
+    at = folded_heading.find(folded_phrase)
+    while at >= 0:
+        if _bounded(folded_heading, at, at + len(folded_phrase)):
+            return True
+        at = folded_heading.find(folded_phrase, at + 1)
+    return False
+
+
+def _qualifies(short: str, long: str) -> bool:
+    if sum(ch.isalnum() for ch in short) < 3 or re.findall(r"\d+", short) != re.findall(r"\d+", long):
+        return False
+    if long.startswith(short + " (") and long.endswith(")"):
+        inner = long[len(short) + 2:-1]
+        return bool(inner.strip()) and not any(ch in "()" or ch.isdigit() for ch in inner)
+    if not long.endswith(" " + short):
+        return False
+    prefix = long[:-len(short)].strip()
+    words = [word.strip(".'-()") for word in prefix.split()]
+    return (1 <= len(words) <= 4 and not any(mark in prefix for mark in ",;:/&")
+            and not _NON_QUALIFIERS.intersection(words)
+            and not any(part in _NON_QUALIFIERS for word in words for part in re.split("[-']", word))
+            and (len(words) > 1 or words[0] not in _NAME_MODIFIERS))
+
+
+def inherited_reading_agrees(candidate: Any, reading: Any, node: Node, *, heading_text: str | None = None) -> bool:
+    """Compare a located inherited candidate with an independent reading, preserving the entry's own evidence."""
+    a, b = typed_value(candidate, node), typed_value(reading, node)
+    if a is None or b is None or isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if a == b:
+        return True
+    if node.type not in ("string", "verbatim-string") or node.allowed_values is not None:
+        return False
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    short, long = sorted((_fold_inherited(a), _fold_inherited(b)), key=len)
+    if short == long:
+        return bool(short)
+    return _qualifies(short, long) and (
+        heading_text is None or _occurs_in_heading(long, _fold_inherited(heading_text)))
 
 
 def _value(node: Node) -> dict:
@@ -846,16 +958,12 @@ VERIFY_RECORD = (
 # One reading per record of a field the records under one admitted heading may inherit from it (`_Run._shared`).
 VERIFY_RECORDS = (
     "Read the source independently for each marked record. A record is: {description}\n{notes}\n"
-    "FIELD names one field to read again. For each record label return that field's value for THAT RECORD, or null "
-    "if the source does not give it. Read every record on its own, and the field's meaning, not just a matching "
-    "word. "
-    "CONTEXT contains surrounding source, including other records: only an applicable shared heading or an "
-    "explicitly shared table qualification may supply a value from outside a record's own text; another record's "
-    "text never supplies it. Follow headings in source order: a later statement replaces an earlier value only "
-    "when it changes the same field for the records that follow it; preserve compatible higher-level context. A "
-    "group heading that follows a record does not apply to it. Attribute each value to the requested subject and "
-    "relationship; do not transfer properties from related entities unless the source supports that attribution. "
-    "Return only the requested JSON object. Do not infer missing values.")
+    "For ### RECORD R1 through ### END RECORD R1, R2, etc., return FIELD's value or null under each label. "
+    "### CONTEXT RECORD through ### END CONTEXT RECORD preserves surrounding records and heading changes. "
+    "Omit their keys. Another record's text never supplies a value. ### CONTEXT (not part of the records) "
+    "shows headings and transitions. Apply shared headings or table qualifications in order. Later headings "
+    "replace only the same field for subsequent records. Preserve compatible higher-level context. "
+    "Respect the requested subject and relationship. Return only the JSON object.")
 # shortcut: a fixed number of records per shared reading, sized so that their replies stay well inside the
 # verification reserve (2048 tokens; a reading measured 21 to 44 when it also quoted its source); count the replies if
 # readings grow longer.
@@ -999,21 +1107,63 @@ class _Work:
     # The calls and issues of the readings this entry shares with others, by reading: counted once (`_artifact`).
     shared: dict = field(default_factory=dict)
     page: int | None = None  # the entry's first page, for its calls' priority (`calls.complete`)
+    inherited_paths: frozenset[tuple] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """An entry's pre-verification observations. Settlement always takes its own mutable copies."""
+    units: tuple[Unit, ...]
+    admitted_heading: tuple[Unit, ...]
+    replies: tuple[tuple[Window, dict | None], ...]
+    parent: bool
+    found: tuple[_Found, ...]
+    inherited_paths: frozenset[tuple]
+    items: tuple[dict, ...]
+    omitted: tuple[dict, ...]
+    calls: tuple[Call, ...]
+    issues: tuple[Issue, ...]
+    windows: int
+    failed: int
+    unit: str | None
+    page: int | None
+    native: tuple | None
+
+    @classmethod
+    def from_read(cls, out: _Work, units=(), admitted=(), replies=(), parent=False) -> _Prepared:
+        return cls(units=tuple(units), admitted_heading=admitted, replies=tuple(replies), parent=parent,
+                   found=tuple(out.found), inherited_paths=out.inherited_paths, items=tuple(out.items),
+                   omitted=tuple(out.omitted), calls=tuple(out.calls), issues=tuple(out.issues), windows=out.windows,
+                   failed=out.failed, unit=out.unit, page=out.page,
+                   native=None if out.native is None else tuple(out.native))
+
+    def work(self) -> _Work:
+        return _Work(found=[replace(f, value=deepcopy(f.value), spans=list(f.spans),
+                                    alternatives=deepcopy(f.alternatives), token_sources=deepcopy(f.token_sources))
+                            for f in self.found], inherited_paths=self.inherited_paths,
+                     items=deepcopy(list(self.items)), omitted=deepcopy(list(self.omitted)),
+                     calls=list(self.calls), issues=list(self.issues), windows=self.windows, failed=self.failed,
+                     unit=self.unit, page=self.page, native=None if self.native is None else deepcopy(list(self.native)))
 
 
 class _Run:
     def __init__(self, schema: Schema, budget: _Budget, texts: dict[str, str], effective: dict,
                  tables: dict[str, PageTable] | None = None, entries: Sequence[dict] = (),
-                 *, entry_breaks: dict[str, frozenset[int]] | None = None):
+                 *, entry_breaks: dict[str, frozenset[int]] | None = None, pages: dict[str, int] | None = None):
         self.schema, self.budget, self.texts, self.effective = schema, budget, texts, effective
         self.tables = tables or {}
         self.nodes = schema.record_nodes
         self.scalars = dict(_scalar_nodes(self.nodes))
         self.order = {segment: index for index, segment in enumerate(texts)}  # each segment's place in source order
         self.entries = entries
+        self.pages = pages or {}
+        self._preparing: dict[int, threading.Lock] = {}
+        self._prepared: dict[int, _Prepared] = {}
+        self._prepared_paths: dict[int, frozenset[tuple]] = {}
+        self._prepare_wait: dict[int, BaseException] = {}
         self.entry_breaks = entry_breaks or {}
         # Entry number -> (the earliest heading admitted for it, the entries sharing that heading in source order).
-        # Complete discovery alone decides it, so every member composes the same shared reading (`_shared`). A child,
+        # Discovery fixes group boundaries. Prepared entry paths determine the labels for each field. A child,
         # or an entry with context that does not precede it (a table qualification), is in none and reads alone.
         self.groups: dict[int, tuple[Unit, tuple[int, ...]]] = {}
         self._readings: dict[tuple, Any] = {}
@@ -1099,12 +1249,32 @@ class _Run:
         out.windows += len(replies)
         return replies
 
-    def entry(self, number: int, entry: dict, *, verify: bool = True, unit: str | None = None,
-              page: int | None = None) -> _Work:
-        """The entry's windows read and checked, its candidates settled. Code settles a value located in the record at
-        once; only a value inherited from a heading other records may share waits on `verify` (discovery complete), a
-        proposal meanwhile (`_shared`). `unit` names it
-        for the capture identity of its calls, `page` for their priority."""
+    def capture_place(self, entry: dict) -> tuple[str | None, int | None]:
+        unit = f"{entry['id']}#{digest(entry['ranges'])[:16]}" if "id" in entry else None
+        page = self.pages.get(entry["ranges"][0]["segment"]) if entry.get("ranges") else None
+        return unit, page
+
+    def register_prepared_paths(self, number: int, paths: frozenset[tuple]) -> None:
+        self._prepared_paths[number] = paths
+
+    def _inherited_paths_for(self, number: int) -> frozenset[tuple]:
+        return self._prepared_paths[number]
+
+    def prepare_entry(self, number: int, entry: dict, *, unit: str | None = None, page: int | None = None) -> None:
+        self._prepare(number, entry, unit=unit, page=page)
+
+    def _prepare(self, number: int, entry: dict, *, unit: str | None = None, page: int | None = None) -> _Prepared:
+        with self._preparing.setdefault(number, threading.Lock()):
+            if number not in self._prepared:
+                if unit is None:
+                    unit, default_page = self.capture_place(entry)
+                    page = default_page if page is None else page
+                template = self._read_entry(number, entry, unit, page)
+                self._prepared[number] = template
+                self.register_prepared_paths(number, template.inherited_paths)
+            return self._prepared[number]
+
+    def _read_entry(self, number: int, entry: dict, unit: str | None, page: int | None) -> _Prepared:
         out = _Work(unit=unit, page=page)
         if isinstance(self.budget.chat.fields, gliformer.GLiFormerFields):
             out.native = []
@@ -1112,16 +1282,16 @@ class _Run:
                 out.failed = 1
                 out.issues.append(Issue("entry_boundary_unresolved", "GLiFormer did not read an entry with an "
                                         "unresolved end", number))
-                return out
+                return _Prepared.from_read(out)
             out.native, calls = gliformer.read_entry(
                 self.budget.chat.fields, self.budget.counters["fields"], self.schema, entry, self.texts,
                 ceiling=self.budget.stages["entry"]["input_tokens"], overlap=self.effective["overlap"],
                 number=number, unit=unit)
             out.calls = [replace(call, record=number) for call in calls]
             out.windows = len(out.native)
-            return out
+            return _Prepared.from_read(out)
         if not self.nodes:
-            return out
+            return _Prepared.from_read(out)
         units = [Unit(each["segment"], each["start"], each["end"]) for each in entry["ranges"]]
         heading = tuple(Unit(each["segment"], each["start"], each["end"]) for each in entry["context"]) \
             if self.effective["headings"] else ()
@@ -1149,7 +1319,18 @@ class _Run:
                        for path in sorted({_field_path(each.path) for each in found if each.repaired})]
         out.found, out.items = _merged(found, view, _edges(replies), out.issues, number)
         replies = self._record_evidence(units, heading, parent, replies, out, view)
-        self._verify(number, replies, out, owned=units, parent=parent, settled=verify)
+        self._classify(out, units)
+        return _Prepared.from_read(out, units, heading, replies, parent)
+
+    def entry(self, number: int, entry: dict, *, verify: bool = True, unit: str | None = None,
+              page: int | None = None) -> _Work:
+        prepared = self._prepare(number, entry, unit=unit, page=page)
+        out = prepared.work()
+        if not prepared.units:
+            return out
+        units, replies = prepared.units, prepared.replies
+        self._verify(number, replies, out, owned=units, parent=prepared.parent, settled=verify,
+                     admitted_heading=prepared.admitted_heading)
         in_source = lambda unit: (self.order[unit.segment], unit.start, unit.end)
         view = _view(sorted({*(unit for window, _ in replies for unit in window.heading), *units}, key=in_source),
                      self.texts)
@@ -1195,18 +1376,23 @@ class _Run:
         return [(replace(window, heading=heading), answer) for window, answer in replies]
 
     def _shared(self, number: int, path: tuple, out: _Work) -> Any:
-        """This record's independent reading of `path`, the field's value alone or null, from the one call the records
-        under its heading share, or `_ALONE`. The request shows the source from that heading to the last of up to
-        `SHARED` records once, each record under its label and everything else as context, so a heading between them
-        that supersedes it is still seen, and it holds no candidate value. It is composed from discovery alone:
-        whichever record asks first asks for all, a durable round captures it once, and no record waits on another's
-        entry call. A request over the budget or without a valid reply is asked again in halves; a record left alone
-        reads alone."""
+        """Read only inherited candidates under this heading. Context records retain their source boundaries.
+        A failed request splits its targets; a final singleton reads its fields together in VERIFY_RECORD."""
         if number not in self.groups:
             return _ALONE
         earliest, members = self.groups[number]
         first = members.index(number) // SHARED * SHARED
         chunk = members[first:first + SHARED]
+        if len(chunk) <= 1:
+            return _ALONE
+        for member in chunk:
+            if member in self._prepare_wait:
+                raise self._prepare_wait[member]
+            if member not in self._prepared_paths:
+                self.prepare_entry(member, self.entries[member])
+        targets = tuple(member for member in chunk if path in self._inherited_paths_for(member))
+        if len(targets) <= 1 or number not in targets:
+            return _ALONE
         system = VERIFY_RECORDS.format(description=self.schema.record_description, notes=_notes(self.nodes))
         node = self.scalars[path]
         names = list(self.texts)
@@ -1216,29 +1402,36 @@ class _Run:
             return [unit for index in range(start[0], end[0] + 1) for unit in discovery.trimmed(
                 names[index], self.texts[names[index]], start[1] if index == start[0] else 0,
                 end[1] if index == end[0] else len(self.texts[names[index]]))]
-        while len(chunk) > 1:
-            key = (chunk, path)
-            with self._asking.setdefault(key, threading.Lock()):  # setdefault is atomic: one lock per reading
+
+        def render(member: int | None, units: list[Unit], labels: dict[int, str]) -> str:
+            source = _source_text(units, self.texts, self.tables)
+            if member is None:
+                return f"### CONTEXT (not part of the records)\n{source}"
+            if member in labels:
+                label = labels[member]
+                return f"### RECORD {label}\n{source}\n### END RECORD {label}"
+            return f"### CONTEXT RECORD (context only — do not output a label)\n{source}\n### END CONTEXT RECORD"
+
+        while len(targets) > 1:
+            key = (targets, path)
+            with self._asking.setdefault(key, threading.Lock()):
                 if key not in self._readings:
-                    labels = [f"R{n}" for n in range(1, len(chunk) + 1)]
-                    owned = sorted(((Unit(each["segment"], each["start"], each["end"]), label)
-                                    for label, member in zip(labels, chunk, strict=True)
-                                    for each in self.entries[member]["ranges"]),
+                    labels = [f"R{n}" for n in range(1, len(targets) + 1)]
+                    marked = dict(zip(targets, labels, strict=True))
+                    shown = chunk[:chunk.index(targets[-1]) + 1]
+                    owned = sorted(((Unit(each["segment"], each["start"], each["end"]), member)
+                                    for member in shown for each in self.entries[member]["ranges"]),
                                    key=lambda each: (order[each[0].segment], each[0].start))
-                    blocks: list[tuple[str | None, list[Unit]]] = []
+                    blocks: list[tuple[int | None, list[Unit]]] = []
                     at = (order[earliest.segment], earliest.start)
-                    for unit, label in owned:
-                        for owner, units in ((None, between(at, (order[unit.segment], unit.start))), (label, [unit])):
+                    for unit, member in owned:
+                        for owner, units in ((None, between(at, (order[unit.segment], unit.start))), (member, [unit])):
                             if units and blocks and blocks[-1][0] == owner:
                                 blocks[-1][1].extend(units)
                             elif units:
                                 blocks.append((owner, units))
                         at = max(at, (order[unit.segment], unit.end))
-                    user = "\n\n".join(
-                        f"### CONTEXT (not part of the records)\n{_source_text(units, self.texts, self.tables)}"
-                        if owner is None else
-                        f"### RECORD {owner}\n{_source_text(units, self.texts, self.tables)}\n### END RECORD {owner}"
-                        for owner, units in blocks) + \
+                    user = "\n\n".join(render(owner, units, marked) for owner, units in blocks) + \
                         f"\n\n### FIELD\n{'.'.join(str(step) for step in _field_path(path))}" \
                         "\n\nReturn the JSON object now."
                     schema = {"type": "object", "properties": dict.fromkeys(labels, _value(node)),
@@ -1247,7 +1440,7 @@ class _Run:
                     issues: list = []
                     try:
                         answer = self.budget.ask(
-                            "verification", chunk[0], system, user, schema, calls, issues,
+                            "verification", targets[0], system, user, schema, calls, issues,
                             out.unit and f"heading:{earliest.segment}:{earliest.start}", out.page) \
                             if self.budget.fits("verification", system, user, schema) else None
                         if answer is not None and any(isinstance(answer[label], (dict, list)) for label in labels):
@@ -1262,18 +1455,12 @@ class _Run:
             if calls or issues:
                 out.shared[key] = (calls, issues)
             if answer is not None:
-                return answer[f"R{chunk.index(number) + 1}"]
-            half = len(chunk) // 2
-            chunk = chunk[:half] if chunk.index(number) < half else chunk[half:]
+                return answer[f"R{targets.index(number) + 1}"]
+            half = len(targets) // 2
+            targets = targets[:half] if targets.index(number) < half else targets[half:]
         return _ALONE
 
-    def _verify(self, number: int, replies: list[tuple[Window, dict | None]], out: _Work, *,
-                owned: list[Unit], parent: bool = False, settled: bool = True) -> None:
-        """Code accepts a value it located in the record (linked `lexical`). A field with a scalar located outside it
-        (inherited from a heading) is read again, independently and never shown its candidate, in counted requests per
-        window that are halved on failure; the reading answers with the value alone, and a candidate it equals is
-        accepted where code located the entry's quote. `settled` says discovery is complete, so the records sharing a
-        heading, which share that reading, are known (`_shared`)."""
+    def _classify(self, out: _Work, owned: Sequence[Unit]) -> None:
         # A lexical match outside the record is never accepted without that reading.
         outside = lambda found: any(not any(own.segment == span.segment_id and own.start <= span.start
                                             and span.end <= own.end for own in owned) for span in found.spans)
@@ -1285,6 +1472,24 @@ class _Run:
                 found.kind, found.reason = "proposed", f"evidence_policy_{policy}"
             elif not outside(found):  # code located this candidate in the record: linked `lexical`
                 found.kind, found.reason = "accepted", None
+        out.inherited_paths = frozenset(leaf.path for leaf in out.found if leaf.kind == "candidate")
+
+    def _verify(self, number: int, replies: Sequence[tuple[Window, dict | None]], out: _Work, *,
+                owned: Sequence[Unit], parent: bool = False, settled: bool = True,
+                admitted_heading: Sequence[Unit] | None = None) -> None:
+        """Code accepts a value it located in the record (linked `lexical`). A field with a scalar located outside it
+        (inherited from a heading) is read again, independently and never shown its candidate, in counted requests per
+        window that are halved on failure; the reading answers with the value alone, and an agreeing candidate is
+        accepted where code located the entry's quote. `settled` says discovery is complete, so the records sharing a
+        heading, which share that reading, are known (`_shared`)."""
+        if not out.inherited_paths and any(f.kind == "candidate" for f in out.found):  # standalone invocation
+            self._classify(out, owned)
+        if not settled:
+            for found in out.found:
+                if found.kind == "candidate":
+                    found.kind, found.reason = "proposed", "verification_pending"
+            return
+        heading_text = text_of(admitted_heading, self.texts) if admitted_heading is not None else None
         system = VERIFY_RECORD.format(description=self.schema.record_description, notes=_notes(self.nodes))
         # The candidates left are quoted values code located outside the record, each read again. Only a scalar is: a
         # list item would need its identity rediscovered, and code locates its values in the record's own text alone
@@ -1296,9 +1501,6 @@ class _Run:
             shared, waiting = {}, None
             if number in self.groups:
                 for found in batch:
-                    if not settled:
-                        found.kind, found.reason = "proposed", "verification_pending"
-                        continue
                     try:
                         reading = self._shared(number, found.path, out)
                     except NeedsCall as captured:  # the other fields' readings are captured in this round too
@@ -1308,7 +1510,7 @@ class _Run:
                         shared[id(found)] = reading
             if waiting is not None:
                 raise waiting
-            alone = [found for found in batch if id(found) not in shared and found.reason != "verification_pending"]
+            alone = [found for found in batch if id(found) not in shared]
             pending = [[found] for found in batch if id(found) in shared] + ([alone] if alone else [])
             while pending:
                 group = pending.pop(0)
@@ -1330,9 +1532,8 @@ class _Run:
                                              out.unit, out.page) if fits else None
                 if answer is not None and all(not isinstance(answer[label], (dict, list)) for label in labels):
                     for label, found in zip(labels, group, strict=True):
-                        # The reading is the value alone. Its own candidate, when equal, keeps the spans, alternatives
-                        # and support code located for the entry's quote; a null or another value rejects it.
-                        if typed_value(answer[label], self.scalars[found.path]) == found.value:
+                        if inherited_reading_agrees(found.value, answer[label], self.scalars[found.path],
+                                                    heading_text=found.quote if heading_text is None else heading_text):
                             found.kind, found.reason, found.verified = "accepted", None, True
                         else:
                             found.kind, found.reason = "rejected", "verification_rejected"

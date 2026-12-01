@@ -333,10 +333,10 @@ the support judgment is `unavailable` if there are Evidence links and
   budgeted before admission.
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
-  Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
+  Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 13.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted; the number is recorded as the execution's provenance, never read as a switch.
+  version 13 is accepted; the number is recorded as the execution's provenance, never read as a switch.
   Discovery reads records across physical pages within counted token budgets, discovers peer records according to
   the schema, identifies shared table qualifications, and pipelines children discovery for settled records. A child
   owns its lines and reads its enclosing record's remaining text as context. Durable runs save entries once their
@@ -347,19 +347,22 @@ the support judgment is `unavailable` if there are Evidence links and
   prompts (`[...]`), `BlockText` gaps, children carving, and earliest-fragment table-row grounding. An entry's reply may use the served context its input leaves, with its reply reserve as
   the floor. Field instructions preserve complete source expressions and identifying qualifications, without
   field-specific cleanup.
-  Each value is read once, and a value located in its record's own text is linked by rule (`lexical`): locality uses
-  the record's owned ranges, not a list item's identifying anchor cell. A missing or unlocated quote stays a proposal
+  The entry read links a locally located, quoted-policy value by rule (`lexical`). Locality includes all
+  owned ranges of the record, including cells outside a list item's identifying anchor. A missing or unlocated quote stays a proposal
   without Evidence. Links keep record attribution context alongside value spans. A scalar located outside the
   record's owned ranges (inherited from a heading) requires an independent reading without the candidate value,
   using intervening source to expose superseded headings. That reading returns the field's value alone, or null,
-  with no quote: only a candidate it equals receives Evidence (`verification`), at the place code located for the
-  entry's own quote; a null or a different value rejects the candidate, and the check never substitutes a different
-  value. Only the record's own text or its admitted context can supply that quote: intervening records are shown
-  to judge supersession, not to supply inherited values. Records that share their earliest admitted heading are
-  read in one call per field, up to 16 records at a time: the source from that heading to the last of them is shown
-  once, each record under its own label, and each record's reading is still judged alone. With multiple inherited
-  fields, sharing can require more calls than the individual check, which batches those fields per record. A child,
-  a record whose context does not all precede it, and a shared reply that is not valid keep one call per record.
+  and never substitutes its reading for the original candidate. Agreement preserves the value and the place
+  located for the entry's own quote (`verification`). Numbers, booleans, dates and allowed-value labels require typed equality.
+  Free text also admits normalized spelling (case, accents, punctuation and typography), and a bounded leading
+  qualifier or trailing parenthetical when the longer form occurs in the admitted heading. An intervening
+  record can expose a heading change but cannot ground the qualifier. A null or disagreeing reading rejects
+  the inherited candidate. Local scalars and list-item values keep their deterministic lexical checks.
+  Records sharing their earliest admitted heading form groups of up to 16. For each inherited field,
+  `_shared` labels only candidate records (`### RECORD R1` through `Rm`) and shows intervening siblings as
+  `### CONTEXT RECORD`, with no reply key. A chunk with a single target uses the individual `VERIFY_RECORD`,
+  which can batch several fields of the record. A child or a record whose context does not all precede it also
+  reads individually. Oversized or invalid shared requests retry with half as many targets.
   Which records share a heading is known once discovery is complete: a durable run that reads entries earlier keeps
   such a value as a `verification_pending` proposal until then. A value whose own check cannot fit the verification
   budget (the source from its heading to the record is too long) stays a `verification_over_budget` proposal:
@@ -373,7 +376,7 @@ the support judgment is `unavailable` if there are Evidence links and
   the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
   then stays an unresolved proposal.
   There is no verification switch: Studio's Pro mode (every value judged again) is retired, unmeasured on this
-  version, and a request naming `verification` is refused. Studio admits defaults 12 for every new Catalog. The
+  version, and a request naming `verification` is refused. Studio admits defaults 13 for every new Catalog. Execution records name prompt version 13. The
   [pipeline map](docs/extraction-experiments.md#pipeline-map) traces each method's calls.
 
 Limitations:

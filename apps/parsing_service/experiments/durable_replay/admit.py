@@ -121,7 +121,7 @@ def prepare(studio, args):
         if args.strategy == "ARTICLE":
             settings = {"article": preferences.get("article") or {"grounding_overflow": "windows"}}
         else:
-            settings = {"unified": {"defaults": 12, **preferences.get("catalog", {}).get("unified", {})}}
+            settings = {"unified": {"defaults": 13, **preferences.get("catalog", {}).get("unified", {})}}
         models = {key: value for key, value in config["extractionModels"].items() if value}
         method = {"models": models or None, "settings": settings}
     state = json.loads(args.state.read_text()) if args.state.exists() else None

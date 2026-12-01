@@ -134,9 +134,9 @@
       "sha256": {
         "source.pdf": "f96b4a8a951bf96d7b85d6e0d031fb35d80fa4f0af19bd745992c76f5c51178e",
         "schema.json": "2e1fe5851cd1b98d76eead32f3928fc1f057d595e8157a708e69690fd9421974",
-        "admission.json": "9ece5ea85d4ff8cdd3eef9f05c125df255d86bd7dfb847a80bef3041530aa280",
+        "admission.json": "e806719cbca96f40d8a86a48d06d1b7d754df7434c25d7aac3b60f92fe26bc6b",
         "deployment.json": "2fbd04b04e8b68ffd5a76d811498dfe9d4a86578df4bb467591960e5020d97ea",
-        "effective.json": "ba8f3a16cc18f12dcfbe045e8db0f9d330ae73c4dd537737757cef20cccbe9b9",
+        "effective.json": "48a8cafc75df926d3f6bbf4e0741f272c91a0dd59e03f548867f215065fd0621",
         "steps.json": "8651fdb712e75d567a72de639f1d0c5953710a9194b95212fe64bbf95b1d7bcb",
         "transport.json": "35b4d3f2b478026231af1a4817c385f7dd359de395c12213a282f60134e5810f",
         "truth.json": "5352b8835fd7b0a6815c7d3bbf84787e9e795a7dd9f7ad884dd242ef3482df2d",
@@ -317,9 +317,9 @@
       "sha256": {
         "source.pdf": "7fab567fd2c44a301f1d1f1f1a30b491e6b21f241ca393512c0e8d6b4a932ddb",
         "schema.json": "2e1fe5851cd1b98d76eead32f3928fc1f057d595e8157a708e69690fd9421974",
-        "admission.json": "2e84c069391d2c1924bc9e9bdff1af5fea16bee1939b7980d8ea72998e0137a1",
+        "admission.json": "4588c1a91178b7bdc7abe75b073edc3ed095de29da5e29c46f5fed0afb6f207b",
         "deployment.json": "2fbd04b04e8b68ffd5a76d811498dfe9d4a86578df4bb467591960e5020d97ea",
-        "effective.json": "72988bc6e72ab7f2d138aa43ae67ac81e5c739edecdcb9a5e965079a94819d1c",
+        "effective.json": "bb0a9077ad177e9f147c2b98d1262aabe40c057b333373d69709176bb8080971",
         "steps.json": "9c6b49f9a120aff36f853782620652dc7949586bfed2a5b78ef6971b10fc9a2f",
         "transport.json": "811696323342b0881087559dab8911efc11330963412ecdab246613209a50c32",
         "truth.json": "1681ea3554a64d329a8c11488e24f90fa8ae356fd99394a72198373a2a196c10",

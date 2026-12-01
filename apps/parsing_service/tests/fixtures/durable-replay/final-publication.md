@@ -11,7 +11,7 @@ The references at `1d42c3c8` captured a sequence of final value publications fol
 | long-contradiction | v1–2 | v3 document, v4 proof | v3 | 4 | `e8658255b088f8fa` |
 | scan | v1–5 | v6 document fields, v7–10 one row per record, v11 proof | v6 | 27 | `e7096525f854fe9d` |
 
-¹ Hash of the complete PostgreSQL row including its trailing LF, obtainable with `gzip -dc reference/snapshots.jsonl.gz | tail -n 1 | sha256sum` from the case directory.
+¹ Hash of the complete PostgreSQL row including its trailing LF, obtainable with `gzip -dc reference/snapshots.jsonl.gz | tail -n 1 | sha256sum` from the case directory at `15f70f2a`.
 
 We reconstructed the expected final row from the old rows before comparing the replay bytes. In every case the entire `values` array, selection, extraction, completion proof and accumulated coverage match the old proof row. The new `coverage.diagnostics` equals the diagnostics on every old final value publication, down to the recorded calls and issues. We used those old values in publication order (document fields, then records, each in schema order) and the combined coverage to compute the UUID from `publish_final` and both SHA-256 digests from `publish_snapshot`. With the new version number, all six reconstructed rows matched the PostgreSQL output byte for byte. All six SQL histories also matched the original bytes.
 

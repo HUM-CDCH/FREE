@@ -61,8 +61,8 @@ values = {
     "model digest": [revision, {**leaf, "type": "array", "itemType": "string"}, ["été", "雪"]],
     "reprocess pages": [document, revision, "pages"],
     "reprocess spreads": [document, revision, "spreads"],
-    "batch default": batch("CATALOG", {"unified": {"defaults": 12}}),
-    "batch override": batch("CATALOG", {"unified": {"defaults": 12, "candidates": 1}}),
+    "batch default": batch("CATALOG", {"unified": {"defaults": 13}}),
+    "batch override": batch("CATALOG", {"unified": {"defaults": 13, "candidates": 1}}),
     "batch article": batch("ARTICLE", {"article": {
         "context": "full", "context_tokens": 12288, "overlap_passages": 0,
         "grounding": "semantic", "grounding_overflow": "windows",
