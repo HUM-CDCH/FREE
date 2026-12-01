@@ -36,18 +36,19 @@ const chipStyles = {
 const grid = 'grid w-full grid-cols-[18px_minmax(0,1fr)_auto] items-start gap-x-2 rounded-md px-2 py-1.5 text-left'
 
 /** A row while the run reads: the review row's height, a placeholder or a muted candidate, never a value. */
-function ProgressRow({ row }: { row: RailRow }) {
+export function ProgressRow({ row, status, onLocate }: { row: RailRow; status?:string; onLocate?:()=>void }) {
+  const Tag=onLocate?'button':'div'
   return (
-    <div className={`${grid} animate-fadeup`}>
+    <Tag {...(onLocate?{type:'button' as const,onClick:onLocate}: {})} className={`${grid} animate-fadeup ${onLocate?'cursor-pointer hover:bg-surface-muted focus-visible:ring-2':''}`}>
       <span className="flex h-4.5 items-center"><RowGlyph row={row} /><span className="sr-only">{stateLabel(row)}</span></span>
       <span className="min-w-0">
         <span className="block truncate text-compact text-ink-faint first-letter:uppercase">{fieldWords(row.name)}</span>
         {row.kind === 'checking'
-          ? <span className="line-clamp-2 text-content font-medium text-ink-faint italic [overflow-wrap:anywhere]">{rowText(row)}</span>
+          ? <span className={`${status?'block whitespace-pre-wrap':'line-clamp-2'} text-content font-medium text-ink-faint italic [overflow-wrap:anywhere]`}>{rowText(row)}</span>
           : <span role="img" aria-label={row.kind === 'reading' ? 'Reading' : 'Queued'} className="mt-1 block h-3 w-24 rounded-sm bg-line motion-safe:animate-pulse" />}
       </span>
-      {row.kind === 'checking' ? <span className="h-5.5 text-compact font-medium text-ink-muted">checking</span> : <span />}
-    </div>
+      {row.kind === 'checking' ? <span className="h-5.5 text-compact font-medium text-ink-muted">{status??'checking'}</span> : <span />}
+    </Tag>
   )
 }
 

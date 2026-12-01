@@ -11,6 +11,8 @@ UI.
 [Extraction stages and controlled experiments](docs/extraction-experiments.md)
 covers extraction stage ownership, method settings and the study tooling.
 
+During a streamed field call, a background worker uses the pinned local support model to check closed scalar values against candidate passages from the same PDF generation. The progress event carries the provisional verdict and passage for Studio. A missing model, an ambiguous passage or an input beyond the model limit can leave a preview without a verdict. The configured grounding of the assembled record and its durable Evidence use the ordinary execution path.
+
 ## Runtime
 
 Run the complete deployment with `pnpm dev` or `pnpm production` from the FREE

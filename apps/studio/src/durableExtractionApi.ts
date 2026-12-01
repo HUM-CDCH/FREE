@@ -1,4 +1,4 @@
-import type {ArticleFields} from './ArticleFieldPreview'
+import type {ArticleFields} from './streamedRows'
 import { authenticatedFetch } from './auth/authenticatedFetch'
 import { ApiRequestError } from './api'
 import type { DurableRead, DurablePage, DurableHistory, DurableHistorySummary, SourceRange } from 'extraction/durable-types'

@@ -51,6 +51,32 @@ for(const strategy of ['ARTICLE','CATALOG'] as const)test(`early ${strategy} pre
   } finally {await fixture.close()}
 })
 
+test('a growing results row scrolls the PDF to its preview before publication',async({page})=>{
+  const source=decodeParsedDocument(JSON.parse(await readFile(new URL('../src/assets/parsed_document.v2.json',import.meta.url),'utf8')))
+  const bbox={x0:72,y0:64.102,x1:100.732,y1:74.277}
+  source.content_stream[0]!.bbox=bbox
+  source.evidence_index.anchors[0]!.producer_observations[0]!.bbox=bbox
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false,sourceDocument:source})
+  try {
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],[],'RUNNING',{empty:true})
+    await page.route('**/api/extractions/'+id+'/durable',async route=>{
+      const response=await route.fetch()
+      await route.fulfill({response,json:{...await response.json(),fieldPreview:[
+        {capture:'c',record:0,values:{title:'Unit 7'},open:[['title']]}]}})
+    })
+    await page.goto(fixture.url+'?extractionId='+id)
+    await openRailView(page,'Results')
+    const row=page.getByRole('button',{name:/Checking title Unit 7 Writing/})
+    const mark=page.getByRole('button',{name:'title (preview, not verified): Unit 7',exact:true})
+    await expect(row).toBeVisible()
+    await expect(mark).toBeVisible()
+    await page.locator('.pdf-viewer').evaluate(element=>element.scrollTo({top:element.scrollHeight,behavior:'instant'}))
+    await expect(mark).not.toBeInViewport()
+    await row.click()
+    await expect(mark).toBeInViewport()
+  } finally {await fixture.close()}
+})
+
 test('results identify an older template and a new Article admission survives reload',async({page},testInfo)=>{
   const fixture=await prepareInteractiveDocument(page,{hasKey:false})
   try {

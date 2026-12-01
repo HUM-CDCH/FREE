@@ -102,6 +102,27 @@ function Results({reader:given,selection:givenSelection,...props}:Omit<Component
   return <DurableResults {...props} reader={reader} selection={selection}/>
 }
 
+it('locates a checked preview in the ordinary list while another field is writing',async()=>{
+  const doc=decodeParsedDocument(rawDocument),anchor=doc.evidence_index.anchors[0]!.anchor_id
+  const path=['sections',0,'unusual.name']
+  const fieldPreview=[{capture:'capture',record:0,values:{sections:[{'unusual.name':'Blue skies'}],another:'Next'},
+    open:[['another']],checks:[{path,value:'Blue skies',anchor,status:'supported'}]}]
+  const state={status:'RUNNING',strategy:'ARTICLE',extractionId:'extraction',fieldPreview,
+    snapshotVersion:0,selection:{id:'s',ordinal:1},counts:{inFlight:1,saved:0}}
+  const page={snapshotVersion:0,feedbackVersion:0,total:0,values:[],coverage:{},
+    reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0}}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const onEvidence=vi.fn()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt}
+    document={doc} currentSchema={null} onEvidence={onEvidence}/>)
+  const row=await screen.findByRole('button',{name:/Blue skies.*passage supports value/})
+  expect(row.closest('[data-result-key]')).toBeTruthy()
+  expect(screen.getByText('Writing\u2026')).toBeVisible()
+  fireEvent.click(row)
+  expect(onEvidence).toHaveBeenCalledWith(anchor,undefined,{resultPath:['records',0,...path],evidenceAnchorId:anchor})
+  expect(screen.queryByRole('button',{name:'Approve'})).toBeNull()
+})
+
 it('retries the inspected failed extraction using its own control version',async()=>{
   const attempt={extractionId:'older',strategy:'ARTICLE'} as ExtractionAttempt
   const state={extractionId:'older',projectId:'project',status:'FAILED',controlVersion:4,snapshotVersion:1,

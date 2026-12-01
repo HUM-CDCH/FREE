@@ -44,3 +44,42 @@ def test_literal_newline_and_invalid_delimiter():
     assert fields.preview() == {"values": {"a": "one\ntwo"}, "open": []}
     fields.feed('"b":0}')
     assert fields.preview() == {"values": {}, "open": []}
+
+
+def test_model_checks_a_closed_field_while_the_stream_continues(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from kei_exp.workflows import preview_support as support
+    from kei_exp.kie.extract.contexts import Context
+    from kei_exp.workflows.durable_extract import FieldPreview
+
+    source = {"runId": "pinned", "generation": "generation"}
+    passage = SimpleNamespace(id="p1_s1", text="The title is Blue skies.")
+    monkeypatch.setattr(support, "source_contexts", lambda *pin: (Context((passage,)),) if pin == tuple(source.values()) else ())
+    entered, finish = Event(), Event()
+    def score(pairs):
+        assert len(pairs) == 1 and pairs[0][0] == passage.text
+        entered.set()
+        assert finish.wait(3)
+        return [0.98]
+    check = support.check_batch
+    monkeypatch.setattr(support, "check_batch", lambda pin, items: check(pin, items, score=score))
+    sent = []
+    monkeypatch.setattr("kei_exp.workflows.durable_extract.show", lambda key, view: sent.append(view))
+    checks = support.PreviewSupport(source)
+    stream = FieldPreview(0, None, support=checks)
+    try:
+        stream.feed('{"title":"Blue skies","nested":[{"text":"gro')
+        assert entered.wait(3)
+        stream.feed('wing')
+        stream.done()
+        assert sent[-1]["values"]["nested"][0]["text"] == "growing"
+        assert not sent[-1]["checks"]
+        finish.set()
+        checks.future.result(timeout=3)
+        stream.done()
+        assert sent[-1]["checks"] == [{"path": ["title"], "value": "Blue skies", "status": "supported", "anchor": "a_p1_s1"}]
+        assert ["nested", 0, "text"] in sent[-1]["open"]
+    finally:
+        finish.set()
+        checks.close()

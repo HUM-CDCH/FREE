@@ -29,6 +29,10 @@ const fieldPreviewEvent=z.object({
   values:z.record(z.string(),z.unknown()),
   open:z.array(z.array(z.union([z.string(),z.number().int().nonnegative()]))),
   record:z.number().int().nullable().optional(),
+  checks:z.array(z.object({path:z.array(z.union([z.string(),z.number().int().nonnegative()])),
+    value:z.union([z.string(),z.number()]),anchor:z.string().optional(),
+    status:z.enum(['supported','unsupported','no_candidate','unavailable'])})).optional(),
+  checkUnavailable:z.boolean().optional(), checkModel:z.string().optional(),
 })
 
 type DiscoveryRun={found:{segment:string;label:string|null;ranges?:unknown}[];windows:{capture:string;lines:{segment:string}[]}[]}

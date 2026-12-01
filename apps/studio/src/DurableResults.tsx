@@ -12,11 +12,12 @@ import Button from './ui/Button'
 import ModalDialog from './ui/ModalDialog'
 import { DurableInputs } from './DurableInputs'
 import ExtractionResultExportControl from './ExtractionResultExportControl'
-import ReviewRow from './ReviewRow'
+import ReviewRow, { ProgressRow } from './ReviewRow'
 import ProposedValueChange, { type ProposedChange } from './ProposedValueChange'
 import type { PartPick } from './ui/ReviewedValueDisplay'
 import ReviewFocus from './ReviewFocus'
-import ArticleFieldPreview from './ArticleFieldPreview'
+import { streamedRows, withStreamedRows } from './streamedRows'
+import { useStreamedMarks } from './useStreamedMarks'
 import ReviewList from './ReviewList'
 import ResultsHeader from './ResultsHeader'
 import ResultsMenu, { type MenuItem } from './ResultsMenu'
@@ -509,7 +510,23 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const blocks=useMemo(()=>JSON.parse(blocksKey) as RecordBlock[],[blocksKey])
   const displayed=useMemo(()=>page?(review?[...page.values.filter(value=>value.id!==review.value.id),review.value]:page.values):[],[page,review])
   const previewing=!pinned&&Boolean(state&&ACTIVE.has(state.status))
-  const previews=useMemo(()=>previewing&&document?provisionalMarks(document,displayed):[],[previewing,document,displayed])
+  const fields=!pinned && state?.status==='RUNNING'?state.fieldPreview:undefined
+  const streaming=useMemo(()=>streamedRows(fields??[]),[fields])
+  const streamedMarks=useStreamedMarks(document,streaming)
+  const liveRows=useMemo(()=>new Map(streaming.map(row=>[row.key,row])),[streaming])
+  const listModel=useMemo(()=>model?withStreamedRows(model,streaming):null,[model,streaming])
+  const savedMarks=useMemo(()=>previewing&&document?provisionalMarks(document,displayed):[],[previewing,document,displayed])
+  const previews=useMemo(()=>{
+    const marks=new Map([...savedMarks,...streamedMarks].map(mark=>[mark.key,mark]))
+    for(const row of streaming){
+      if(row.check?.anchor && document?.evidence_index.anchors.some(anchor=>anchor.anchor_id===row.check?.anchor)){
+        marks.set(row.key,{key:row.key,value:String(row.value),name:row.name,field:row.field,
+          link:{resultPath:row.resultPath,evidenceAnchorId:row.check.anchor}})
+      }
+    }
+    return [...marks.values()]
+  },[savedMarks,streamedMarks,streaming,document])
+  const previewLinks=useMemo(()=>new Map(previews.map(mark=>[mark.key,mark.link])),[previews])
   const [documentOrder,setDocumentOrder]=useState(false)
   // While an Extraction reads, records follow reading order (nearest startPage first); once settled — and on saved
   // cuts — they follow document order, matching one by one, independent of whether any priority values remain.
@@ -592,15 +609,21 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     selectValue(key)
     // Match a chosen scalar to its own Evidence. Unlinked parts may not borrow another part's passage.
     const value=page?.values.find(each=>each.id===valueId)??(review?.value.id===valueId&&review.version===page?.snapshotVersion?review.value:undefined)
-    const link=value&&(key===valueId?valueEvidenceLink(value):valueParts(value).find(part=>part.key===key)?.link)
+    const link=(value&&(key===valueId?valueEvidenceLink(value):valueParts(value).find(part=>part.key===key)?.link))??previewLinks.get(key)
     if(focus&&value&&link&&(!document||followKeyFor(value,page!.snapshotVersion,link)!==followKey))return
     if(link)followRef.current.showEvidence(link)
-  },[page,selectValue,focus,document,followKeyFor,followKey,review])
+  },[page,selectValue,focus,document,followKeyFor,followKey,review,previewLinks])
   // A value link's or a mark's request is taken once: for this Extraction, once its values are read and the rail is
   // open, so a link that arrives while collapsed waits. The live snapshot says whether it is still pending.
   useEffect(()=> {
     if(!request||request.extractionId!==id||!page||!railOpen||selection.snapshot().request?.seq!==request.seq)return
     selection.consume(request.seq)
+    if(liveRows.has(request.key)){
+      const target=[...(resultsContainer.current?.querySelectorAll<HTMLElement>('[data-result-key]')??[])]
+        .find(row=>row.dataset.resultKey===request.key)
+      if(target && resultsContainer.current)scrollWithinPane(resultsContainer.current,target)
+      return
+    }
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the channel's request, taken once as it arrives
     if(request.navigate)choose(request.key)
     else {
@@ -616,7 +639,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       setFocus(false)
       selectValue(request.key,true)
     }
-  },[request,id,page,railOpen,selection,choose,selectValue])
+  },[request,id,page,railOpen,selection,choose,selectValue,liveRows])
   // Once the record and review are open, reveal the linked part or value in Results.
   // An explicit Evidence click moves the pane once.
   useEffect(()=>{
@@ -843,7 +866,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       setPart(key)
       const link=key===null?valueEvidenceLink(review.value)
         :reviewParts.find(each=>each.key===key)?.link
-      if(!focus&&link)showEvidence(link)
+      const located=link??previewLinks.get(key??review.value.id)
+      if(!focus&&located)showEvidence(located)
     }}:undefined
   const cellReviewGeneration=selectedGeneration.current
   // A cell save answers after the view may have moved on: this is the handler of the render it was started from.
@@ -904,6 +928,15 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // field being typed in is given it back where the review is placed next.
   const typing=reviewHost.contains(window.document.activeElement)?window.document.activeElement as HTMLElement:null
   const renderValue=(row:RailRow,pinnedRow:boolean)=>{
+    const streamed=liveRows.get(row.key)
+    if(streamed){
+      const link=previewLinks.get(row.key)
+      const verdict=streamed.check?.status
+      const status=streamed.writing?'Writing…':verdict==='supported'?'Complete · passage supports value'
+        :verdict==='unsupported'?'Complete · passage may not support value':verdict==='no_candidate'?'Complete · no unique passage'
+        :verdict==='unavailable'||streamed.unavailable?'Complete · check unavailable':'Complete'
+      return <ProgressRow row={streamed} status={status} {...(link?{onLocate:()=>showEvidence(link)}:{})}/>
+    }
     const owner=valuesById.get(markValueId(row.key))
     const reason=row.parts?.length?null:rowReason(row)
     const change=proposedChanges?.get(row.key)??null
@@ -997,12 +1030,11 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===latestPage.feedbackVersion} review={page.finalization?.id??null} onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
       </div>,historySlot)}
       {page.coverage?.historicalProposals&&Object.keys(page.coverage.historicalProposals).length>0&&<details className="rounded-md border border-line p-3"><summary className="cursor-pointer text-secondary font-semibold">Remaining-source proposals need review</summary><pre className="whitespace-pre-wrap break-words text-compact">{JSON.stringify(page.coverage.historicalProposals,null,2)}</pre></details>}
-      {!pinned && state.status==='RUNNING' && state.fieldPreview && <ArticleFieldPreview fields={state.fieldPreview}/>}
       <RunDiagnostics page={page}/>
       {review&&(focus||!inline)&&<div data-result-key={review.value.id} style={evidenceColorVars(fieldColor(fieldOrder,review.value.node.name))} className="space-y-2 border-b border-line pb-3">{valueReview}</div>}
       {focus&&!review&&<p role="status" className="py-4 text-center text-secondary">All saved values are checked. New ones show up here as they arrive.</p>}
-      {!focus&&(article&&page.total===0&&active?(!pinned && state.fieldPreview?.length ? null : <p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">Reading the document…</p>)
-        :<ReviewList model={model} article={article} hasParts={hasParts} finding={!article&&page.total===0&&active&&!state.records} filter={filter}
+      {!focus&&(article&&page.total===0&&active&&!streaming.length?<p className="m-0 px-1 py-6 text-center text-secondary text-ink-muted">Reading the document…</p>
+        :<ReviewList model={listModel??model} article={article} hasParts={hasParts} finding={!article&&page.total===0&&active&&!state.records&&!streaming.length} filter={filter}
           selectedKey={inlineKey} linkedKeys={linkedKeys} selection={selection} isOpen={isOpen} prioritized={prioritized} order={order} documentRecords={!wantReading} moves={learning.moves} onKeep={learning.keep}
           onToggle={record=>setToggledRecords(previous=>new Map(previous).set(record.key!,!isOpen(record)))} renderRow={renderValue}>
           {inline&&valueReview&&createPortal(valueReview,reviewHost)}

@@ -64,7 +64,8 @@ def show(key, value):
 
 
 class FieldPreview:
-    def __init__(self, record, catalog_nodes):
+    def __init__(self, record, catalog_nodes, support=None):
+        self.support = support
         from .streamed_fields import StreamedFields
         self.started = monotonic()
         self.record = record
@@ -85,7 +86,8 @@ class FieldPreview:
         preview = self.fields.preview()
         if self.catalog_nodes is not None:
             preview = catalog_values(preview, self.catalog_nodes)
-        show("fields", {**preview, "record": self.record})
+        checks = self.support.update(preview) if self.support is not None else {}
+        show("fields", {**preview, **checks, "record": self.record})
 
 
 class Shown:
@@ -221,6 +223,7 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
         body = composed_order(request["body"])
         native=body.pop("kind",None)=="native"
         http_request=body.pop("httpRequest",None)
+        support = None
         if not native:
             body.pop("max_whitespace",None)
             if http_request is None:
@@ -234,7 +237,12 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             if body["stage"] in ("record", "document", "entry") and lease.state["selection"]["resolved"].get("fieldPreviewVersion") == 1:
                 selected = lease.state["selection"]
                 catalog = selected["resolved"]["options"].get("strategy") != "article"
-                shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None)
+                method = selected["resolved"]["options"].get("article") or {}
+                if catalog or (method.get("grounding") != "off" and not method.get("evidence_policy")):
+                    from .preview_support import PreviewSupport
+                    support = PreviewSupport(lease.state["source"])
+                shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None,
+                                     support=support)
             client=CapturedChat(request["provider"],http_request,on_text=shown.feed if shown else None,
                                 stage=body["stage"])
         if not lease.call("begin_call", capture):
@@ -271,6 +279,9 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             else:
                 lease.call("fail_call", capture)
                 return {"ok": False, "reason": type(error).__name__}
+        finally:
+            if support is not None:
+                support.close()
         # A transient commit failure retains the returned output in this native
         # step and retries persistence. It must never present it as already saved.
         from time import sleep
