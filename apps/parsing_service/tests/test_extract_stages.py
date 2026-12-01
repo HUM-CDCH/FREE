@@ -94,6 +94,43 @@ def test_a_truncated_or_unreadable_answer_is_a_failed_call_with_null_fields():
     assert not call.ok and "length" in (call.error or "") and issues[0].code == "call_failed"
 
 
+def test_article_recovers_only_closed_items_and_reads_the_remaining_source():
+    texts = ["first", "second", "third", "fourth"]
+    seen = []
+    def reply(system, user, schema):
+        seen.append((list(schema["properties"]), user))
+        if len(seen) == 1:
+            return Reply('{"entry_no":"kept","site":null,"year":null,"finds":["first","second","thi',
+                         10, 100, "length", 0.1)
+        return {"finds": [word for word in texts if word in user]}
+    fields, calls, issues = extract_record(passages(texts), SCHEMA, FakeChat(reply), counter=FixedCounter())
+    assert fields == {"entry_no": "kept", "site": None, "year": None, "finds": texts}
+    assert [names for names, _ in seen[1:]] == [["finds"], ["finds"]]
+    assert all("second" not in request for _, request in seen[1:])
+    assert [call.recovered for call in calls] == [True, False, False]
+    assert not issues
+
+
+def test_a_repeated_array_item_is_kept_twice_and_an_unproven_join_is_refused():
+    from kei_exp.kie.extract.length_recovery import prefix, reconcile, resume_after
+    parsed = prefix('{"nested":{"literal":"a,b","list":["x","x","cut')
+    assert parsed["fields"] == {"nested":{"literal":"a,b","list":["x","x"]}}
+    assert resume_after(["x"], passages(["x","x"])) is None
+    opened = {tuple(p) for p in parsed["partialPaths"]}
+    assert reconcile(parsed["fields"]["nested"], {"literal":"other","list":["x","x","y"]},
+                     ("nested",), opened, set()) == {"literal":"a,b","list":["x","x","y"]}
+    with pytest.raises(ValueError, match="could not be reconciled"):
+        reconcile(["x","x"], ["x","y"], ("list",), {("list",)}, set())
+    assert prefix('{"done":"yes","number":1e')["fields"] == {"done":"yes"}
+
+
+def test_unsplittable_article_stops_at_one_passage():
+    cut = FakeChat(lambda *_: Reply('{"entry_no":"cut', 10, 100, "length", 0.1))
+    fields, calls, issues = extract_record(passages(["only"]), SCHEMA, cut, counter=FixedCounter())
+    assert len(calls) == 1 and not calls[0].recovered
+    assert issues[0].code == "call_failed" and not any(fields.values())
+
+
 @pytest.mark.parametrize("reply", [None, [], "text", 123, False])
 def test_object_requests_fail_on_non_object_json_and_leave_the_article_unanswered(reply):
     from kei_exp.kie.extract.article import RootUnanswered

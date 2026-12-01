@@ -146,7 +146,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                               method=method, contexts=contexts,
                               start_page=options.start_page,
                               on_context=retained_context if getattr(chat, "runtime", None) is not None else None)
-    if extracted.calls and not any(call.ok for call in extracted.calls):
+    if extracted.calls and not any(call.ok for call in extracted.calls) and not all(call.recovered for call in extracted.calls):
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
                              f"{extracted.calls[-1].error}")
@@ -216,7 +216,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     result["conflicts"] = {"document": document_conflicts, "records": extracted.conflicts}
     result["completion"] = {
         "processing": all(call.ok or call.recovered for call in calls),
-        "source_coverage": "attempted" if all(call.ok for call in calls if call.stage == "record")
+        "source_coverage": "attempted" if all(call.ok or call.recovered for call in calls if call.stage == "record")
         and not any(issue["code"] == "source_unread" for issue in result["issues"]) else "partial",
         "grounding": "disabled" if method.grounding == "off" else (
             "complete" if not result["ungrounded"] and not disagreeing else "partial"),
@@ -236,7 +236,7 @@ def _answered(attempts: Sequence[Call]) -> bool:
     """A value context answered when its final attempt did, as `calls.complete` judges a reply: a structured request the
     server refused before the attempt that answered stays in the context's calls, never makes it a failed context. A
     context that made no attempt answered nothing."""
-    return bool(attempts) and attempts[-1].ok
+    return bool(attempts) and (attempts[-1].ok or all(call.recovered for call in attempts))
 
 
 def context_order(groups: Sequence[Context], start_page: int | None) -> list[int]:

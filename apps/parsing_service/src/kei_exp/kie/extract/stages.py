@@ -101,7 +101,7 @@ def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter:
 
 def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counter: TokenCounter,
                    record: int | None = None, structured: bool = False,
-                   bounded_document: bool = False, page: int | None = None,
+                   bounded_document: bool = False, page: int | None = None, list_offset: int = 0,
                    read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None
                    ) -> tuple[dict, list[Call], list[Issue]]:
     """The document's own root (Article) from one structured-output call over one of its value contexts. The root
@@ -114,13 +114,84 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
         return {}, [], []
     source = structured_source(passages) if structured else text_of(passages)
     system, user, reply_schema = record_request(source, schema)
+    if list_offset:
+        system += (f"\nThis source continues the requested list after {list_offset} earlier items. "
+                   "Keep numbers printed in the source. If a field asks for the item position, continue "
+                   f"at {list_offset + 1}. Return only items in the supplied source.")
     counted = counter.request_tokens(system, user, reply_schema)
     minimum_reply_tokens = max(REPLY_TOKENS, counted) if bounded_document else REPLY_TOKENS
     max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)
     answer, attempts = complete(chat, stage="record", record=record, system=system, user=user,
                                 schema=reply_schema, counter=counter, max_tokens=max_tokens,
                                 minimum_reply_tokens=minimum_reply_tokens, page=page, require_object=True)
+    if (attempts and attempts[-1].finish == "length" and isinstance(answer, dict)
+            and "openArray" in answer and isinstance(answer.get("fields"), dict)):
+        return _recover_record(passages, schema, chat, answer, attempts, record=record, counter=counter,
+                               structured=structured, bounded_document=bounded_document, page=page,
+                               read_fields=read_fields, list_offset=list_offset)
     return _value_reply(answer, attempts, nodes, read_fields=read_fields)
+
+
+def _recover_record(passages, schema, chat, prefix, attempts, **options):
+    from .contexts import assemble_document
+    from .length_recovery import missing_members, reconcile, resume_after
+
+    fields, issues = validated_reading(prefix["fields"], schema.record_nodes, options["record"])
+    invalid_paths = {tuple(json.loads(issue.detail)["path"]) for issue in issues}
+    partial_paths = {tuple(path) for path in prefix["partialPaths"]}
+    for node in schema.record_nodes:
+        if node.name in prefix["fields"]:
+            invalid_paths.update(missing_members(prefix["fields"][node.name], node, (node.name,), partial_paths))
+    invalid = {path[0] for path in invalid_paths}
+    pending = []
+    jobs = []
+    open_key = prefix["openArray"]
+    for node in schema.record_nodes:
+        key = node.name
+        if key == open_key and fields[key] and key not in invalid:
+            after = resume_after(fields[key], passages)
+            if after is not None:
+                if after < len(passages):
+                    jobs.append(([node], passages[after:], True))
+                continue
+        if key not in prefix["fields"] or (key,) in partial_paths or key in invalid:
+            pending.append(node)
+    if pending:
+        jobs.append((pending, passages, False))
+    calls = [replace(call, recovered=True) for call in attempts]
+    for nodes, source, continuation in jobs:
+        mid = len(source) // 2
+        if not mid and len(passages) <= 1 and len(nodes) == len(schema.record_nodes):
+            return fields, attempts, [*issues, Issue("call_failed", "one indivisible passage still exceeds the reply limit")]
+        halves = [source[:mid], source[mid:]] if mid else [source]
+        narrowed = schema.model_copy(update={"nodes": nodes})
+        readings = []
+        child_options = dict(options)
+        if continuation:
+            child_options["list_offset"] += len(fields[nodes[0].name])
+        for half in halves:
+            values, child_calls, child_issues = extract_record(half, narrowed, chat, **child_options)
+            calls.extend(child_calls)
+            issues.extend(child_issues)
+            if not child_calls or not (child_calls[-1].ok or all(call.recovered for call in child_calls)):
+                return fields, [*attempts, *calls[len(attempts):]], issues
+            readings.append(values)
+            if continuation or child_options["list_offset"]:
+                child_options["list_offset"] += len(values.get(nodes[0].name) or [])
+        merged, conflicts, _, _ = assemble_document(readings)
+        for conflict in conflicts:
+            issues.append(Issue("conflicting_values", json.dumps(conflict), options["record"]))
+        for node in nodes:
+            key = node.name
+            value = merged.get(key)
+            if continuation:
+                fields[key] += value or []
+            elif key in prefix["fields"]:
+                # Retain exactly the keys the reply really supplied; typed_reading fills absent keys with null.
+                fields[key] = reconcile(prefix["fields"][key], value, (key,), partial_paths, invalid_paths)
+            else:
+                fields[key] = value
+    return fields, calls, issues
 
 
 def record_request(source: str, schema: Schema):

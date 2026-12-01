@@ -1,6 +1,7 @@
 {
   "hash": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
   "invariants": [
+    "extraction-runtime.article-length-recovery",
     "extraction-runtime.article-resolution-recovery",
     "extraction-runtime.article-review-signals",
     "extraction-runtime.catalog-whitespace-recovery",

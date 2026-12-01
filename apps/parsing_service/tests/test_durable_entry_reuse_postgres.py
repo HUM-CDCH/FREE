@@ -57,7 +57,7 @@ def write_source(runs, run_id, pages):
     return load(runs / run_id)
 
 
-def seed(owner, run_id, ids=IDS, case="", *, schema=SCHEMA):
+def seed(owner, run_id, ids=IDS, case="", *, schema=SCHEMA, strategy="CATALOG", options=OPTIONS):
     """One admitted attempt, as Studio's admission leaves it (durable-repository.ts initializeDurableExtraction)."""
     ids = {name: value[:-len(case)] + case if case else value for name, value in ids.items()}
     pin = {"runId": run_id, "generation": catalogue.GENERATION, "sourceRevisionId": ids["source"]}
@@ -65,13 +65,13 @@ def seed(owner, run_id, ids=IDS, case="", *, schema=SCHEMA):
         connection.execute('''INSERT INTO extraction_runtime.head
           (id,"projectId","sourceRevisionId","sourcePin",strategy,"selectionId",intent,"attemptId",fence,
            acknowledgement,"controlVersion","pendingResume","leaseEpoch",generation,"snapshotVersion",deleted)
-          VALUES (%s,%s,%s,%s,'CATALOG',%s,'RUN',%s,1,'QUEUED',0,false,0,1,0,false)''',
-                           (ids["extraction"], ids["project"], ids["source"], Jsonb(pin), ids["selection"],
+          VALUES (%s,%s,%s,%s,%s,%s,'RUN',%s,1,'QUEUED',0,false,0,1,0,false)''',
+                           (ids["extraction"], ids["project"], ids["source"], Jsonb(pin), strategy, ids["selection"],
                             ids["attempt"]))
         connection.execute('''INSERT INTO extraction_runtime.selection
           (id,"extractionId",ordinal,"schemaRevisionId","schemaHash","schemaTree",method,resolved,digest)
           VALUES (%s,%s,1,%s,%s,%s,'{}',%s,%s)''', (ids["selection"], ids["extraction"], ids["revision"], "a" * 64,
-                                                    Jsonb(schema), Jsonb({"options": OPTIONS}), "a" * 64))
+                                                    Jsonb(schema), Jsonb({"options": options}), "a" * 64))
         connection.execute('''INSERT INTO extraction_runtime.attempt (id,"extractionId","selectionId",fence,"workflowId")
           VALUES (%s,%s,%s,1,%s)''', (ids["attempt"], ids["extraction"], ids["selection"], "kei-extract:" + ids["attempt"]))
         connection.execute('INSERT INTO extraction_runtime."feedbackHead" (id,version) VALUES (%s,0) ON CONFLICT DO NOTHING',

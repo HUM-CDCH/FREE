@@ -1,0 +1,29 @@
+[
+  {
+    "id": "extraction-runtime.article-length-recovery",
+    "invariantId": "extraction-runtime.article-length-recovery",
+    "label": "Recover truncated Article value contexts",
+    "operationClass": "data",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "function",
+        "name": "commit_output"
+      }
+    },
+    "precheck": [],
+    "execute": [
+      {
+        "description": "Keep recoverable Article prefixes for deterministic subdivision",
+        "sql": "DO $migration$\r\nDECLARE\r\n  definition text;\r\n  original text;\r\nBEGIN\r\n  original := pg_get_functiondef('extraction_runtime.commit_output(uuid,uuid,integer,uuid,text,jsonb)'::regprocedure);\r\n  definition := replace(original, 'recover := recovery IS NOT NULL OR', $policy$\r\n    IF recovery IS NULL AND h.strategy='ARTICLE' AND c.descriptor->>'stage'='record'\r\n       AND jsonb_typeof(output->'parsed'->'fields')='object'\r\n       AND jsonb_typeof(output->'parsed'->'partialPaths')='array'\r\n       AND jsonb_typeof(output->'parsed'->'openArray') IN ('string','null')\r\n       AND EXISTS (SELECT FROM extraction_runtime.input i WHERE i.id=p_capture AND i.request->'body'->>'stage'='record')\r\n       AND NOT EXISTS (SELECT FROM jsonb_array_elements(output->'calls') call\r\n         WHERE call->>'ok'='false' AND coalesce(call->>'recovered','false')<>'true'\r\n           AND (call->>'stage' IS DISTINCT FROM 'record' OR call->>'finish' IS DISTINCT FROM 'length'\r\n             OR call->>'error' IS DISTINCT FROM 'the reply was cut off (finish_reason length)'))\r\n    THEN recovery := 'article-length'; END IF;\r\n    recover := recovery IS NOT NULL OR$policy$);\r\n  IF definition=original THEN RAISE EXCEPTION 'expected commit_output policy'; END IF;\r\n  EXECUTE definition;\r\n  original := pg_get_functiondef('extraction_runtime.capture_unit(uuid,uuid,integer,uuid,text,jsonb)'::regprocedure);\r\n  definition := replace(original, $old$f.\"captureId\"=c.id AND f.recovery='whitespace'$old$,\r\n                                 $new$f.\"captureId\"=c.id AND f.recovery IN ('whitespace','article-length')$new$);\r\n  IF definition=original THEN RAISE EXCEPTION 'expected capture_unit recovery read'; END IF;\r\n  EXECUTE definition;\r\nEND $migration$;\r\n"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "Article length recovery is recognized on commit and replay",
+        "sql": "SELECT strpos(pg_get_functiondef('extraction_runtime.commit_output(uuid,uuid,integer,uuid,text,jsonb)'::regprocedure),'article-length')>0\n          AND strpos(pg_get_functiondef('extraction_runtime.capture_unit(uuid,uuid,integer,uuid,text,jsonb)'::regprocedure),'article-length')>0 AS ok"
+      }
+    ]
+  }
+]

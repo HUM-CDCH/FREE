@@ -123,6 +123,14 @@ run would lose its result.
 Root Compose runs the model servers. A configured model server is required for
 scanned OCR and Extraction; native parsing uses Docling locally.
 
+When an Article record reply exhausts its output budget, the worker retains the complete JSON fields and
+complete list items from that call. It divides the affected source passages and requests the outstanding fields.
+For a list in source order, a unique whole-passage match of the last retained item allows the list to continue
+in the following passage. Without that boundary the split readings must confirm the retained prefix in order.
+An ambiguous join or a single passage that still cannot fit is reported as a failure. The truncated response
+remains in call failure history and its recoverable prefix can be replayed on an unchanged attempt retry.
+Older failed calls that recorded no prefix must be read again.
+
 ## Article and Catalog review signals
 
 The review job is created when a completed Article or Catalog snapshot is

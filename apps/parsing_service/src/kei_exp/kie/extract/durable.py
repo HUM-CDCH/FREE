@@ -207,6 +207,8 @@ class CapturePlanner:
                 return self._fallback(capture, key, priority=priority, max_whitespace=MAX_WHITESPACE)
             # Older failures may have saved a parsed reply. Only the successful attempt owns scalar values and scores.
             attempts = [Call(**call) for call in output["calls"]]
+            if stage == "record" and capture["checkpoint"].get("recovery") == "article-length":
+                return output.get("parsed"), attempts
             return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), attempts
         if capture["input"] is None:
             counter = counter or self.counters.get(ROLE[stage]) or counter_for(chat)
@@ -273,6 +275,8 @@ class CapturePlanner:
             attempts = [Call(**call) for call in output["calls"]]
             if max_whitespace is not None and all(call.ok or call.recovered for call in attempts):
                 refused = [replace(call, recovered=True) for call in refused]
+            if capture["checkpoint"].get("recovery") == "article-length":
+                return output["parsed"], [*refused, *attempts]
             return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), [*refused, *attempts]
         if capture["input"] is None:
             request=deepcopy(parent["input"]["request"])

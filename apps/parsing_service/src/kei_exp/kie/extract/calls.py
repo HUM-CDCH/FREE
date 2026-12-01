@@ -200,6 +200,13 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
     error = None
     if reply.finish == "length":
         error = _cut_off(reply.text)
+        if stage == "record" and require_object and error == "the reply was cut off (finish_reason length)":
+            from .length_recovery import prefix
+            valid_count = (counter is None or reply.input_tokens == counted or
+                           (getattr(counter, "upper_bound", False) and type(reply.input_tokens) is int
+                            and 0 < reply.input_tokens <= counted))
+            if valid_count:
+                parsed = prefix(reply.text)
     else:
         try:
             parsed = parse_json(reply.text)
@@ -215,5 +222,5 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
                 error = f"input usage {reply.input_tokens} exceeds the reserved upper bound {counted}"
         elif reply.input_tokens != counted:
             error = f"counted {counted} input tokens but the server reported {reply.input_tokens}"
-    return parsed if error is None else None, [*refused, Call(stage, record, reply.input_tokens, reply.output_tokens, reply.seconds,
+    return parsed if error is None or reply.finish == "length" else None, [*refused, Call(stage, record, reply.input_tokens, reply.output_tokens, reply.seconds,
         reply.finish, error is None, error, counted, counter.context_tokens if counter else None, max_tokens)]

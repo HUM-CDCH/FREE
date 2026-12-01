@@ -74,3 +74,50 @@ def test_guarded_retry_keeps_sibling_checkpoint_and_stops_split(database, coordi
             worker.close_coordination()
     finally:
         pool.close()
+
+
+def test_article_length_prefix_survives_a_new_attempt(database, coordination_database, monkeypatch):
+    seed(database, "fixture", strategy="ARTICLE", options={"strategy": "article"})
+    provider = {"key": "instruct", "adapterVersion": 1, "adapter": "instruct", "model": "test",
+                "url": "http://127.0.0.1:1/v1/chat/completions", "timeout": 1, "maxTokens": 256}
+    config = {"models": {"fields": provider, "reasoning": provider}, "options": {"strategy": "article"},
+              "planner": 1, "protocols": {"calls": 1, "source": "document"}}
+    args = dict(stage="record", record=0, system="read", user="anchor", max_tokens=256,
+                schema={"type":"object","properties":{"value":{"type":"string"}}})
+    prefix = {"fields":{"value":"saved"},"openArray":None,"partialPaths":[]}
+    from kei_exp.kie.extract.llm import Reply
+    from kei_exp.kie.extract.calls import Call
+    call = Call("record", 0, 7, 256, 1, "length", False, "the reply was cut off (finish_reason length)",
+                counted_input_tokens=7, context_tokens=WordCounter.context_tokens, max_output_tokens=256)
+    pool = CoordinationPool(coordination_database)
+    try:
+        chat = worker.chat_for(provider)
+        with Lease(pool, IDS["extraction"], IDS["attempt"]) as lease:
+            lease.call("resolve_selection", config)
+            lease.state["effective"] = config
+            planner = CapturePlanner(lease, {"fields": WordCounter()})
+            with pytest.raises(NeedsCall):
+                planner.complete(chat, **args)
+            capture, = planner.pending
+        monkeypatch.setattr(worker.CapturedChat, "complete", lambda self, **request:
+                            Reply('{"value":"saved",', 7, 256, "length", 1))
+        worker.configure(coordination_database)
+        try:
+            assert inspect.unwrap(worker.invoke_capture)(IDS["extraction"], IDS["attempt"], capture)["ok"]
+        finally:
+            worker.close_coordination()
+        retry = str(uuid4())
+        with psycopg.connect(database) as db:
+            assert db.execute("SELECT intent FROM extraction_runtime.head WHERE id=%s",
+                              [IDS["extraction"]]).fetchone()[0] == "RUN"
+            db.execute('INSERT INTO extraction_runtime.attempt (id,"extractionId","selectionId",fence,"workflowId") VALUES (%s,%s,%s,2,%s)',
+                       (retry, IDS["extraction"], IDS["selection"], "test:"+retry))
+            db.execute('UPDATE extraction_runtime.head SET "attemptId"=%s,fence=2,"leaseUntil"=NULL WHERE id=%s',
+                       (retry, IDS["extraction"]))
+        with Lease(pool, IDS["extraction"], retry) as lease:
+            lease.state["effective"] = lease.call("resolve_selection", None)["configuration"]
+            planner = CapturePlanner(lease, {"fields": WordCounter()})
+            assert planner.complete(chat, **args) == (prefix, [call])
+            assert not planner.pending
+    finally:
+        pool.close()
