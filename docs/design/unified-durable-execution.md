@@ -698,28 +698,29 @@ queue.
     - **Defaults 12 (retired, Regime C).** The verifier returned a value or null,
       checked typed equality, and requested a verdict for every discovered member
       of a shared group. Agreement retained the entry's located quote.
-    - **Defaults 13 (currently admitted).** The value-only verifier checks
-      intervening source for heading changes. Within a
-      group of up to 16, `_Run._shared` labels only records with an inherited
-      candidate for the field (`### RECORD R1` through `Rm`). Intervening
-      siblings appear as `### CONTEXT RECORD`. A single target reads alone.
-      `inherited_reading_agrees` accepts typed equality and, for free text,
-      normalized spellings or a controlled qualifier grounded in the admitted
-      heading. The original candidate keeps its located evidence. The individual prompt remains byte-identical to version 12.
-      Paired Stage A inference on `nvidia/Qwen3.8-27B-NVFP4` used the same
-      104 candidates across eight persisted runs. With permissive agreement,
-      both prompts kept 35 valid candidates (eight more than exact agreement),
-      caught 40 errors, accepted zero true errors and lost 29 valid values.
-      Ignored verdicts fell from 129 to zero, completion tokens from 3,284 to
-      1,257 and cumulative call time from 137.98 to 79.88 seconds. Prompt tokens
-      increased from 147,611 to 153,068. Both arms made 26 calls. Eleven
-      shared chunks fell back to the individual prompt, and all 104 outcomes
-      stayed the same across the two prompt arms.
+    - **Defaults 13 (currently admitted, inherited verification retired).**
+      Every quoted-policy scalar deterministically located in the record's own
+      ranges or in its admitted heading or enclosing context keeps its `lexical`
+      Evidence link directly (`linked_by: "lexical"`), with zero verification
+      LLM calls. Unlocated or missing quotes remain ungrounded proposals via
+      `_reviewable_scalars`; conflicting located values still arbitrate via
+      `_settle`. `reserves.verification` (`2048`) and `processing.verification`
+      (`{"undecided": 0}`) remain in the manifest and Result v3 contract for
+      wire compatibility.
+      In prior evaluation on `nvidia/Qwen3.8-27B-NVFP4` over 104 frozen
+      inherited candidates (64 valid, 40 errors), permissive candidate-only
+      verification caught all 40 errors with 0 accepted errors while keeping 35
+      valid values (losing 29) in paired Stage A replay and 38 valid (losing 26)
+      in a 3-replica control, and kept 48 of 57 valid (1 error) on a 58-candidate
+      holdout stratum; hardcoded qualifier allowlists also exposed lexical
+      identity edge cases without resolving general semantic equivalence.
+      Defaults 13 drops the verification pass so valid inherited values are
+      never discarded silently; populated values and Evidence links remain
+      subject to Studio review.
     - **Durable planning reads in turn.** A planning round never waits on a
       model: each call replays its saved reply or is captured and raises
       `NeedsCall`. The round visits every known entry in start-page priority,
-      preserving that order when admitting captured calls. An entry waiting
-      for verification does not block another entry's extraction. Discovery
+      preserving that order when admitting captured calls. Discovery
       keeps its bounded frontier; the workflow alone limits executing calls,
       up to that many per role at once. Planning more entries can finalize
       more inputs and their correction examples before execution. A run that

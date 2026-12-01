@@ -336,22 +336,8 @@ def test_a_durable_unified_run_keeps_its_execution_record_with_its_plans():
     assert kept["execution"]["method"]=={"defaults":13}
 
 
-_DEFAULTS_12_SHARED = (
-    "Read the source independently for each marked record. A record is: {description}\n{notes}\n"
-    "FIELD names one field to read again. For each record label return that field's value for THAT RECORD, or null "
-    "if the source does not give it. Read every record on its own, and the field's meaning, not just a matching "
-    "word. "
-    "CONTEXT contains surrounding source, including other records: only an applicable shared heading or an "
-    "explicitly shared table qualification may supply a value from outside a record's own text; another record's "
-    "text never supplies it. Follow headings in source order: a later statement replaces an earlier value only "
-    "when it changes the same field for the records that follow it; preserve compatible higher-level context. A "
-    "group heading that follows a record does not apply to it. Attribute each value to the requested subject and "
-    "relationship; do not transfer properties from related entities unless the source supports that attribution. "
-    "Return only the requested JSON object. Do not infer missing values.")
-
-
 @pytest.mark.parametrize("mixed", [False, True], ids=["singleton-checkpoint", "shared-checkpoint"])
-def test_defaults_13_reuses_only_identical_catalog_checkpoints(monkeypatch, mixed):
+def test_defaults_13_reuses_identical_defaults_12_checkpoints_without_verification(monkeypatch, mixed):
     heading = "the ward at Northgate"
     lines = ["Index: " + heading, "1. First vessel."]
     if mixed:
@@ -365,64 +351,53 @@ def test_defaults_13_reuses_only_identical_catalog_checkpoints(monkeypatch, mixe
         value = "West" if "West" in record else heading
         return {"place": {"value": value, "quote": value}}
 
-    model = Model(source, entry=entry, verdict=lambda *_: "Northgate")
-
-    def answer(system, user, schema):
-        if system.startswith("Read the source independently"):
-            return dict.fromkeys(schema["properties"], "Northgate")
-        return model(system, user, schema)
+    model = Model(source, entry=entry)
 
     def dispatch(router, counter):
         return run.dispatch(None, source, request, router, counter=counter)
 
-    chat = CountingChat(answer)
+    chat = CountingChat(model)
     with monkeypatch.context() as legacy:
         legacy.setitem(unified.DEFAULTS, 12, unified.DEFAULTS[13])
         legacy.setattr(unified, "PROMPT_VERSION", 12)
         legacy.setattr(request.options, "unified", request.options.unified.model_copy(update={"defaults": 12}))
-        legacy.setattr(unified, "VERIFY_RECORDS", _DEFAULTS_12_SHARED)
-        legacy.setattr(unified._Run, "_inherited_paths_for", lambda self, member: self.scalars.keys())
-        legacy.setattr(unified, "inherited_reading_agrees",
-                       lambda a, b, node, **_: unified.exact_reading_agrees(a, b, node))
         old = finish(lease, chat, dispatch)
 
-    # Captured by running this synthetic source with the released planner at 2777de5e.
-    if mixed:
-        historical_keys = {
-            "4ed8e5491ba92b87da81b00c74d72688352dbf9631d52f14d7ef37898c8e3708",
-            "a75ef77e57d78cbbd2b43bfed9a14d13231ed69ad0bf9f0485a3590ed2390f91",
-            "e1f90d8046c6f02ce73dc72f8ae6c690ba7c727ae4d6fac1bb07207a111f2656",
-            "3d61cc8b197659f255bf66628fee8338413011add4c37fa55a5abc54b01bf5a0",
-            "823ced9b47339b25f041febee254a199248f5ea1111cac8fdfc658f0e09dfd84",
-        }
-    else:
-        historical_keys = {
-            "8df158bd8e9862d6ddcd0d4a382b2ff754a884791612a21fd7aee4f701cfcf9a",
-            "74a170cb1baf2e14843bfe078a3c38732e61dd0a5edafc6c26f08afdf33b8d89",
-            "71d10d730e1cfd3cee3726bfe6272d283dda6f1043e1834c63ca6bf649536a1d",
-        }
-    historical_keys.add("66ca72359b48ee77750fdad02a3601833c989ed2d403050e3a8e1285a13b4bc2")  # first entry
-    assert lease.units.keys() == historical_keys
-    assert {u["descriptor"]["stage"] for u in lease.units.values()} == {"discovery", "entry", "verification"}
+    # Seed one historical defaults 12 verification capture alongside the 12 execution record to verify history stays untouched.
+    hist_verif = {"stage": "verification", "record": 0, "system": "legacy defaults 12 verifier",
+                  "user": "legacy source", "schema": {"type": "object", "properties": {"R1": {"type": ["string", "null"]}}},
+                  "max_tokens": 2048}
+    lease.units["historical-verif-12"] = {
+        "id": "unit-verif-12", "attemptId": lease.attempt,
+        "descriptor": {"stage": "verification"},
+        "input": {"request": {"body": hist_verif}},
+        "checkpoint": {"output": {"parsed": {"R1": "Northgate"}, "calls": []}},
+    }
+    expected_keys = {
+        "4ed8e5491ba92b87da81b00c74d72688352dbf9631d52f14d7ef37898c8e3708",
+        "a75ef77e57d78cbbd2b43bfed9a14d13231ed69ad0bf9f0485a3590ed2390f91",
+        "e1f90d8046c6f02ce73dc72f8ae6c690ba7c727ae4d6fac1bb07207a111f2656",
+        "3d61cc8b197659f255bf66628fee8338413011add4c37fa55a5abc54b01bf5a0",
+        "66ca72359b48ee77750fdad02a3601833c989ed2d403050e3a8e1285a13b4bc2",
+        "historical-verif-12",
+    } if mixed else {
+        "8df158bd8e9862d6ddcd0d4a382b2ff754a884791612a21fd7aee4f701cfcf9a",
+        "74a170cb1baf2e14843bfe078a3c38732e61dd0a5edafc6c26f08afdf33b8d89",
+        "66ca72359b48ee77750fdad02a3601833c989ed2d403050e3a8e1285a13b4bc2",
+        "historical-verif-12",
+    }
+    assert lease.units.keys() == expected_keys
     assert all(u["input"] and u["checkpoint"] for u in lease.units.values())
-    assert old["records"][0] == {"place": None}
     old_units, old_plans = deepcopy(lease.units), deepcopy(lease.plans)
     lease.attempt = str(uuid4())
     chat.calls.clear()
     result = finish(lease, chat, dispatch)
     assert result["records"] == ([{"place": heading}, {"place": "West"}, {"place": heading}] if mixed
                                  else [{"place": heading}])
-    assert result["evidence"][0]["linked_by"] == "verification"
+    assert all(link["linked_by"] == "lexical" for link in result["evidence"])
+    assert not any(call["stage"] == "verification" for call in result["calls"])
     assert all(lease.units[key] == unit for key, unit in old_units.items())
-    new_keys = lease.units.keys() - old_units.keys()
-    assert len(new_keys) == len(chat.calls) == int(mixed)
-    if mixed:
-        old_body, = [u["input"]["request"]["body"] for u in old_units.values() if u["descriptor"]["stage"] == "verification"]
-        new_body = lease.units[new_keys.pop()]["input"]["request"]["body"]
-        assert old_body["schema"]["required"] == ["R1", "R2", "R3"]
-        assert "### RECORD R2\n2. Region West." in old_body["user"]
-        assert new_body["schema"]["required"] == ["R1", "R2"]
-        assert "2. Region West.\n### END CONTEXT RECORD" in new_body["user"]
+    assert lease.units.keys() == old_units.keys() and len(chat.calls) == 0
     executions = [k for k in lease.plans if k.startswith("unified-execution:")]
     assert len(executions) == 2 and executions[0] == "unified-execution:aa40d73e6f201410"
     for version, stage, execution in zip((12, 13), executions, (old["execution"], result["execution"]), strict=True):

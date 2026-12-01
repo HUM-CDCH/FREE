@@ -127,12 +127,13 @@ migrated method pin or another snapshot.
 
 ## Amendment (2026-12-01)
 
-Unified Catalog defaults 13 replaces 12. The shared verifier labels only records with an inherited candidate
-for the field. The independent reading can agree with a grounded qualifier variation while preserving the
-entry's original value and evidence. The individual verifier keeps its previous prompt.
+Unified Catalog defaults 13 replaces 12 and retires inherited-value LLM verification. Quoted-policy
+scalars deterministically located in the record's own text or its admitted heading or enclosing context
+keep their lexical Evidence link directly; unlocated or missing quotes stay proposals (`_reviewable_scalars`),
+and conflicting located readings still arbitrate.
 
 After all Extractions drain, `20261201T1200_unified_defaults_13` advances the Catalog method in Extraction
 and Batch Extraction settings, both selection pins and the effective configuration with its content digest.
 Selection digests and historical results, plans, corrections, captures, finalized inputs and checkpoints retain
-their original contents. Resume records a new execution plan for 13 and can reuse an identical request's
-checkpoint. A changed shared reading acquires its own capture.
+their original contents. Resume records a new execution plan for 13, reuses unchanged discovery and entry
+checkpoints, and makes zero verification calls.

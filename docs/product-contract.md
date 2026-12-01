@@ -140,8 +140,8 @@ FREE's normative product and safety contract is:
    including the effective configuration digest. Selection digests, corrections,
    finalizations, snapshots, execution plans, captures, finalized inputs and
    checkpoints retain their history. A saved execution still identifies defaults
-   11 or 12. Under 13, Resume and Retry can reuse unchanged discovery, entry
-   and single-record verifier requests. A changed shared request gets its own capture.
+   11 or 12. Under 13, Resume and Retry can reuse unchanged discovery and entry
+   checkpoints without issuing inherited-value verification calls.
 9. **Proxy parity.** Production runs behind the host-managed nginx or the
    bundled nginx container; local uses containerized nginx. All render the
    same version-controlled proxy fragment for `/free` routing, forwarded

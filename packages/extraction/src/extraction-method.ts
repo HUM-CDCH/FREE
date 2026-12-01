@@ -57,13 +57,13 @@ export const ARTICLE_KEYS = [
 /** Article's shared default: the whole source, with oversized checks read in windows. */
 export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows' }))
 
-/** Candidate-only shared readings verify inherited values with permissive agreement grounded in the admitted heading. */
+/** Quoted-policy scalars located in owned ranges or admitted heading/enclosing context keep lexical links directly, with no verification LLM calls. */
 export const UNIFIED_CATALOG_DEFAULTS_VERSION = 13 as const
 /** The unified Catalog's service defaults (`unified.py` `DEFAULTS`), pinned to it by the shared contract fixture:
  *  reply reserves per stage, overlap in source lines, heading context, window halvings, and an entry reply that may
- *  use the context its counted input leaves (its reserve the floor). Each value is read once; a value located in its
- *  record's own text is linked by rule; one inherited from a heading is accepted only when an independent reading
- *  agrees. Auto input is the served context minus the stage's reserve. Only `UNIFIED_CATALOG_DEFAULTS_VERSION` is
+ *  use the context its counted input leaves (its reserve the floor). Each value is read once; a quoted-policy scalar
+ *  located in its record's own text or admitted heading/enclosing context keeps its `lexical` link with no verification
+ *  call (`reserves.verification` stays in the manifest for Result v3 contract compatibility). Auto input is the served context minus the stage's reserve. Only `UNIFIED_CATALOG_DEFAULTS_VERSION` is
  *  admitted: the number is provenance, never a switch. */
 export const UNIFIED_CATALOG_DEFAULTS = {
   [UNIFIED_CATALOG_DEFAULTS_VERSION]: {

@@ -100,8 +100,7 @@ the source and builds the prompt and reply schema, and who interprets the answer
 | Article | `grounding` → reasoning | [`assembly.ground_records`](../src/kei_exp/kie/extract/assembly.py) → `grounding.technique` (default `semantic`), each claim first in the context its value was read from (`routing.verify_routed`) | [`grounding.verify`](../src/kei_exp/kie/extract/grounding.py): `RECORD_GROUNDING` (`semantic`, which also asks once per list item for the evidence attributing its claims), `QUOTED_GROUNDING` or `SPAN_GROUNDING`, the record's scalar fields, each claim beside the scalar fields of the list items enclosing it, and complete evidence; per-batch reply schema enumerating eligible labels; counted, 2,048 output tokens (`semantic`: more when its longest possible reply needs them), batches split to fit | `grounding.verify` accepts only offered labels (and, when quoted, exact substrings with attribution) as `Link`s; every claim is verified by the model, with exhaustive fallback stopping at support |
 | Unified Catalog | `discovery` → reasoning | `discovery.discover`, per counted source window, with bounded splitting on failed replies | `discovery.DISCOVERY`, also identifying shared table qualifications | Locate copied starts in source; unique neighbouring-line starts can be relocated; unresolved ranges remain explicit |
 | Unified Catalog | `discovery` children → reasoning | `discovery.children`, per settled window of records while discovery continues | `discovery.CHILDREN`, lines of each enclosing record | Children own whole lines, keep a parent reference, and read its remaining text as context; invalid children are dropped |
-| Unified Catalog | `entry` → fields | `unified._Run._prepare`, per counted window of record text with overlap and bounded context | `unified.ENTRY`, field notes, reply schema and `{value, quote}` candidates, with single-pass and complete-text instructions | `_Checker` validates types, located quotes and list ownership; child scalars can use their enclosing record context; disagreements and partial observations stay explicit |
-| Unified Catalog (defaults 13, prompt 13) | `verification` → reasoning | `unified._Run._verify`, per inherited field or individual batch | `VERIFY_RECORDS` assigns R labels only to inherited candidates under a shared heading and shows intervening siblings as `### CONTEXT RECORD`. A single target uses `VERIFY_RECORD`. Each label requests a value or null without showing the candidate. | Local values keep lexical links. Typed agreement, normalized free text, or a controlled qualifier grounded in the admitted heading preserves the candidate and its entry evidence. Disagreement rejects it. A malformed individual reply stays undecided and an oversized individual check leaves a final proposal. |
+| Unified Catalog (defaults 13, prompt 13) | `entry` → fields | `unified._Run.entry`, per counted window of record text with overlap and bounded context | `unified.ENTRY`, field notes, reply schema and `{value, quote}` candidates, with single-pass and complete-text instructions | `_Checker` validates types, located quotes and list ownership; quoted-policy scalars in owned ranges or admitted heading/enclosing context keep `lexical` links with zero verification calls; missing/unlocated quotes stay proposals and disagreements arbitrate |
 | Unified Catalog | `arbitration` → reasoning | `unified._Run._settle`, per disagreeing scalar | Candidates and source snippets (`ARBITRATION`) | Keep the chosen candidate or retain the disagreement |
 | Unified Catalog | `document` → fields | `unified._Run.document`, per counted window over every admitted line | `unified.DOCUMENT`: `{value, quote}` candidates for document fields | located in the window; windows assembled by `contexts.assemble_document`, list occurrences preserved and scalar conflicts kept; always `unverified` |
 
@@ -287,20 +286,6 @@ Each study's protocol was declared before its results were inspected:
 - R3, structured Article input: [rendering protocol](../experiments/extraction/rendering-protocol.md) (`experiments.extraction.register_rendering`).
 - R4, structural grouping: [grouping protocol](../experiments/extraction/grouping-protocol.md).
 - R5, fixed-upstream grounding: [grounding protocol](../experiments/extraction/grounding-protocol.md) (`experiments.extraction.grounding_study`).
-
-## Inherited-value verification replay
-
-From this directory, `.venv/bin/python -m experiments.extraction.inherited_verification_eval` runs fixed
-entry and verifier replies through Unified Catalog offline. It reports typed exact agreement and the
-candidate-only, qualifier-aware contract on the same inputs. Five synthetic multi-section catalogs include
-100 annotated local fields. Each JSONL row separates the original candidate, source and gold annotation,
-verifier decision, and final effect. The metrics count caught errors, lost valid values, surviving errors
-and unused shared labels. Synthetic gold measures these cases only.
-
-Use `--out-dir DIR` to retain the synthetic rows and summaries. For private replay, `--regime-c-jsonl PATH`
-reconciles newly accepted defaults 12 decisions by direct review, linked cross-run duplicate and record slot, and `--live-db-gz PATH --local-sample-size 100 --seed 42` samples saved lexical
-values with their entry capture for manual review. Unannotated values contribute to operational counts
-only. Keep external inputs and the resulting rows and summaries outside tracked files.
 
 ## Focused table-discovery validation
 

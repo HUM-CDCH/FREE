@@ -347,34 +347,16 @@ the support judgment is `unavailable` if there are Evidence links and
   prompts (`[...]`), `BlockText` gaps, children carving, and earliest-fragment table-row grounding. An entry's reply may use the served context its input leaves, with its reply reserve as
   the floor. Field instructions preserve complete source expressions and identifying qualifications, without
   field-specific cleanup.
-  The entry read links a locally located, quoted-policy value by rule (`lexical`). Locality includes all
-  owned ranges of the record, including cells outside a list item's identifying anchor. A missing or unlocated quote stays a proposal
-  without Evidence. Links keep record attribution context alongside value spans. A scalar located outside the
-  record's owned ranges (inherited from a heading) requires an independent reading without the candidate value,
-  using intervening source to expose superseded headings. That reading returns the field's value alone, or null,
-  and never substitutes its reading for the original candidate. Agreement preserves the value and the place
-  located for the entry's own quote (`verification`). Numbers, booleans, dates and allowed-value labels require typed equality.
-  Free text also admits normalized spelling (case, accents, punctuation and typography), and a bounded leading
-  qualifier or trailing parenthetical when the longer form occurs in the admitted heading. An intervening
-  record can expose a heading change but cannot ground the qualifier. A null or disagreeing reading rejects
-  the inherited candidate. Local scalars and list-item values keep their deterministic lexical checks.
-  Records sharing their earliest admitted heading form groups of up to 16. For each inherited field,
-  `_shared` labels only candidate records (`### RECORD R1` through `Rm`) and shows intervening siblings as
-  `### CONTEXT RECORD`, with no reply key. A chunk with a single target uses the individual `VERIFY_RECORD`,
-  which can batch several fields of the record. A child or a record whose context does not all precede it also
-  reads individually. Oversized or invalid shared requests retry with half as many targets.
-  Which records share a heading is known once discovery is complete: a durable run that reads entries earlier keeps
-  such a value as a `verification_pending` proposal until then. A value whose own check cannot fit the verification
-  budget (the source from its heading to the record is too long) stays a `verification_over_budget` proposal:
-  final, so the record is saved and processing completes, with a `verification_over_budget` issue; only a failed or
-  invalid reply (one that is not the value alone included) stays undecided, a `verification_unresolved` proposal.
-  Disagreeing accepted values go to arbitration with their source.
-  Known limits: a heading value reaches this check only when the entry model quotes the heading, although the
-  entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null. A list
-  item's value quoted from a sibling item's text is still located, and linked, by rule. The independent reading
-  names no source: when it agrees, nothing tells a value it took from another record's text from one it read at
-  the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
-  then stays an unresolved proposal.
+  The entry read links any quoted-policy value deterministically located in owned ranges (including cells
+  outside a list item's identifying anchor) or in admitted heading or enclosing context directly by rule
+  (`lexical`), with zero inherited-value verification LLM calls (`processing.verification.undecided = 0`).
+  A missing or unlocated quote stays an ungrounded proposal (`_reviewable_scalars`) without Evidence. Links
+  keep record attribution context alongside value spans. Disagreeing located values go to arbitration with
+  their source (`_settle`).
+  Known limits: because defaults 13 removes inherited-value verification, an entry value inherited from an
+  admitted heading or quoted from another part of the record's admitted context is accepted lexically without
+  a separate LLM check for superseded headings or sibling-item bleed; researchers inspect values and Evidence
+  spans in Studio review.
   There is no verification switch: Studio's Pro mode (every value judged again) is retired, unmeasured on this
   version, and a request naming `verification` is refused. Studio admits defaults 13 for every new Catalog. Execution records name prompt version 13. The
   [pipeline map](docs/extraction-experiments.md#pipeline-map) traces each method's calls.
