@@ -458,8 +458,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const target = await lockedReviewTarget(client,owner,id,valueId,input)
         const {value}=target
         const cells = tableCellReview(value)
-        const pathKey = JSON.stringify(input.path)
-        if (!cells.paths.some(path=>JSON.stringify(path)===pathKey))
+        const eligible = new Set(cells.paths.map(path=>JSON.stringify(path)))
+        const requested = new Set((input.paths ?? [input.path!]).map(path=>JSON.stringify(path)))
+        if ([...requested].some(key=>!eligible.has(key)))
           throw new DurableInvalid('Choose a populated original table cell.')
         const whole = (await client.query<Correction>(`SELECT * FROM extraction_runtime.correction
           WHERE "extractionId"=$1 AND "valueId"=$2 AND NOT (decision ? 'approvedCells')
@@ -470,10 +471,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const [prior] = await cutCorrections(client,id,input.snapshotVersion,target.feedbackVersion-1,valueId)
         const paths: ResultPath[] = prior?.cutApprovedCells ?? []
         const approvals = new Set(paths.map(path=>JSON.stringify(path)))
-        if (approvals.has(pathKey) === input.approved)
+        if ([...requested].some(key=>approvals.has(key) === input.approved))
           throw new DurableInvalid(input.approved ? 'This cell is already approved.' : 'This cell has no approval to undo.')
-        if (input.approved) approvals.add(pathKey)
-        else approvals.delete(pathKey)
+        for (const key of requested) if (input.approved) approvals.add(key); else approvals.delete(key)
         // shortcut: decisions store the approved paths so far, switch to per-path events if large tables make history expensive.
         const approvedCells = cells.paths.filter(path=>approvals.has(JSON.stringify(path)))
         const complete = cells.wholeValue && approvedCells.length === cells.paths.length

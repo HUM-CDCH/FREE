@@ -92,27 +92,28 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const canApproveWhole=!cells.wholeValue
   const canUndoWhole=!(cells.wholeValue&&state.context.value.approvedCells?.length===cells.paths.length)
   const valueUrl=durableRoot(id)+'/values/'+encodeURIComponent(value.id)
-  const saveCell=async(change?:{part:ValuePart;approved:boolean})=> {
+  const saveCell=async(change?:{parts:readonly ValuePart[];approved:boolean})=> {
     if(busy||readOnly||editing)return
     if(change)onSaveStart()
     setSavingCell(true)
     setCellError(null)
     try {
-      if(change)await durableRequest(valueUrl+'/cells',{
-        snapshotVersion,expectedRevision:reviewRevision(state.context.value),path:change.part.path,approved:change.approved,
-      })
+      // One cell goes as `path`, which a server without `paths` takes too (dev:spark against a deployed Studio).
+      if(change)await durableRequest(valueUrl+'/cells',{snapshotVersion,expectedRevision:reviewRevision(state.context.value),
+        ...(change.parts.length===1?{path:change.parts[0]!.path}:{paths:change.parts.map(part=>part.path)}),approved:change.approved})
       const page=await durableRequest<DurablePage>(valueUrl+'?snapshotVersion='+snapshotVersion)
       const savedValue=page.values[0]
       if(!savedValue)throw new Error('The saved value could not be reloaded.')
-      const approvedKey=change?.approved && savedValue.approvedCells?.some(path=>partKey(savedValue.id,path)===change.part.key)
-        ? change.part.key : undefined
+      // One by one goes on after the last cell this save approved: a row's last, or the value's for all of them.
+      const approved=new Set(savedValue.approvedCells?.map(path=>partKey(savedValue.id,path)))
+      const approvedKey=change?.approved?change.parts.map(part=>part.key).findLast(key=>approved.has(key)):undefined
       onCellsChanged(savedValue,page.feedbackVersion,approvedKey)
     } catch(error) {
       setCellError(error instanceof Error?error.message:'Unable to update this cell.')
     } finally {setSavingCell(false)}
   }
   const openCells=!busy&&!readOnly&&!editing&&Boolean(row.retained?.reviewable)
-  const pick=parts?{...parts,review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cell:ValuePart,approved:boolean)=>void saveCell({part:cell,approved})}}:undefined
+  const pick=parts?{...parts,review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved})}}:undefined
   const common={pick,onChoose,editing,canApproveWhole,canUndoWhole,node:value.node,locked:busy||readOnly,onDecide:decide,onEdit:()=>setEditing(true),
     onCancelEdit:()=>setEditing(false),onUndo:undo,onTypedEdit:(edited:unknown)=>decide('EDITED',edited)}
   useEffect(()=> {
@@ -133,10 +134,10 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       else if(action==='leave')onClose()
       else if(action==='next')onNext()
       else if(action==='previous')onPrevious()
-      else if(action==='undo'&&part?.reviewable)void saveCell({part,approved:false})
+      else if(action==='undo'&&part?.reviewable)void saveCell({parts:[part],approved:false})
       else if(action==='undo')undo()
       else if(action==='edit')setEditing(true)
-      else if(action==='approve'&&part?.reviewable)void saveCell({part,approved:true})
+      else if(action==='approve'&&part?.reviewable)void saveCell({parts:[part],approved:true})
       else if((action==='approve'||action==='reject')&&!row.retained?.fillable)decide(action==='approve'?'APPROVED':'REJECTED')
     }
     // The portal and body are disjoint DOM scopes, but share this single key policy.
