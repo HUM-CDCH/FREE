@@ -36,6 +36,7 @@ DOCUMENT = ("The document is the one object to extract: the source below is all 
             "states: an array lists every item given, in source order, each item with its own fields.")
 # The least reply allowance Article's document root is given (`extract_record`).
 REPLY_TOKENS = 4096
+DOCUMENT_REPLY_TOKENS = 2048
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,11 @@ def _value_reply(answer, attempts, nodes, *, read_fields=None):
     return fields, attempts, issues
 
 
+def document_request(source: str, schema: Schema):
+    nodes = schema.document_nodes
+    return _instruction(schema, nodes), f"### Source document\n{source}\n\nReturn the JSON object now.", json_schema(nodes)
+
+
 def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter: TokenCounter,
                      structured: bool = False) -> tuple[dict, list[Call], list[Issue]]:
     """The fields that belong to the document as a whole, from one counted call over its text."""
@@ -93,9 +99,9 @@ def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter:
     if not nodes:
         return {}, [], []
     source = structured_source(evidence.passages) if structured else text_of(evidence.passages)
-    user = f"### Source document\n{source}\n\nReturn the JSON object now."
-    answer, attempts = complete(chat, stage="document", record=None, system=_instruction(schema, nodes), user=user,
-                                schema=json_schema(nodes), counter=counter, max_tokens=2048, require_object=True)
+    system, user, output = document_request(source, schema)
+    answer, attempts = complete(chat, stage="document", record=None, system=system, user=user, schema=output,
+                                counter=counter, max_tokens=DOCUMENT_REPLY_TOKENS, require_object=True)
     return _value_reply(answer, attempts, nodes)
 
 
