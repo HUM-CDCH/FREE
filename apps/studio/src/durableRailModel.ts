@@ -314,6 +314,6 @@ export function statusLine(state:DurableState,model:RailModel,article:boolean,fi
     case 'STOPPED': return {mark:'stopped',word:'Stopped',rest:kept?'· its saved values stay':'· nothing to review'}
     case 'FAILED': return {mark:'failed',word:'Failed',rest:'',failure:'Its saved values stay; Retry continues the unfinished work.'}
     default: return finalized?{mark:'saved',word:'Reviewed',rest:''}
-      :{mark:'completed',word:'Completed',rest:article?'· Article':`· Catalog · ${read===0?'no records found':`${read} ${read===1?'record':'records'}`}`}
+      :{mark:'completed',word:'Completed',rest:article?'· one record':`· ${read===0?'no records found':`${read} ${read===1?'record':'records'} found`}`}
   }
 }

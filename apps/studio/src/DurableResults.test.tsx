@@ -28,8 +28,8 @@ it('names the producing template and the current revision without changing saved
     selection:{id:'original',ordinal:1,schemaRevisionId:old.schemaRevisionId},schemaRevisions:[old],pendingSelection:null,counts:{saved:1,inFlight:0}},page} as never)
   const onSchema=vi.fn()
   render(<Results attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} document={null} currentSchema={current} onSchema={onSchema} onEvidence={()=>{}}/>)
-  expect(await screen.findByText(/These results use template revision 9 \(Catalog\)/)).toBeVisible()
-  expect(screen.getByText(/The current template is revision 14 \(Article\)/)).toBeVisible()
+  expect(await screen.findByText(/These results use template revision 9 \(many records\)/)).toBeVisible()
+  expect(screen.getByText(/The current template is revision 14 \(one record\)/)).toBeVisible()
   expect(screen.getByText('Reference 17')).toBeVisible()
   fireEvent.click(screen.getByRole('button',{name:'Open Template'}))
   expect(onSchema).toHaveBeenCalledOnce()
@@ -454,7 +454,7 @@ it.each([
   expect(recorded.getByText(/A resumed extraction can have more than one recorded plan/)).toBeVisible()
   if(!versions.length)expect(recorded.getByText('Execution record: Not recorded')).toBeVisible()
   for(const defaults of versions) {
-    const details=openDetails(recorded.getByText(`Catalog defaults ${defaults} · generation 1`))
+    const details=openDetails(recorded.getByText(`Many-records defaults ${defaults} · generation 1`))
     expect(JSON.parse(within(details).getByText(/"execution":/).textContent!).execution).toEqual(execution(defaults))
     const snapshot=openDetails(screen.getByText(`Saved result snapshot ${versions.indexOf(defaults)+1} · values and lineage`))
     const publication=openDetails(within(snapshot).getByText('Execution recorded at publication'))
@@ -462,7 +462,7 @@ it.each([
     expect(within(publication).getByText(/"execution":/)).toHaveTextContent(`digest-${defaults}`)
     expect(within(publication).getByText(/Retained values can come from earlier executions/)).toBeVisible()
   }
-  if(!versions.includes(12))expect(recorded.queryByText('Catalog defaults 12 · generation 1')).toBeNull()
+  if(!versions.includes(12))expect(recorded.queryByText('Many-records defaults 12 · generation 1')).toBeNull()
   const without=openDetails(screen.getByText('Saved result snapshot 3 · values and lineage'))
   expect(within(without).queryByText('Execution recorded at publication')).toBeNull()
   expect(JSON.stringify(history)).toBe(unchanged)

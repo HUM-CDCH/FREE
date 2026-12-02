@@ -23,5 +23,5 @@ describe('method summaries', () => {
 it('shows the heading candidate ceiling as the service default and with saved overrides', () => {
   expect(unifiedLines({ defaults: 12 })).toContainEqual({ label: 'Heading excerpts measured', value: 'service default (32 excerpts)' })
   expect(unifiedLines({ defaults: 12, candidates: 1 })).toContainEqual({ label: 'Heading excerpts measured', value: '1 excerpt' })
-  expect(settingsHeadline({ unified: { defaults: 12 } })).toBe('Unified Catalog, defaults version 12')
+  expect(settingsHeadline({ unified: { defaults: 12 } })).toBe('Many records per document, defaults version 12')
 })

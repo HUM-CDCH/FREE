@@ -126,7 +126,7 @@ describe('Schema Revision routes', () => {
     const list = await createSchemaRevisionHandlers(store()).GET(new Request(
       `http://test/api/schema-revisions?projectContextId=${PROJECT}&extractionSchemaId=${SCHEMA}`))
     expect(schemaRevisionListResponseSchema.parse(await list.json()).revisions.map((revision) => [revision.recordScope, revision.summary]))
-      .toEqual([['records', 'Saved as Catalog, 1 record description updated, 1 added, 1 removed'], [null, 'Initial schema']])
+      .toEqual([['records', 'Saved as many records per document, 1 record description updated, 1 added, 1 removed'], [null, 'Initial schema']])
   })
 
   it('forwards a written record scope to the store: absent inherits (append) or declares none (initialization)', async () => {
@@ -184,7 +184,7 @@ describe('Schema Revision routes', () => {
 
     expect(response.status).toBe(200)
     expect(schemaRevisionListResponseSchema.parse(body).revisions).toEqual([
-      expect.objectContaining({ schemaRevisionId: REVISION_2, revisionNumber: 2, summary: 'Saved as Catalog, 1 record description updated, 1 added, 1 removed' }),
+      expect.objectContaining({ schemaRevisionId: REVISION_2, revisionNumber: 2, summary: 'Saved as many records per document, 1 record description updated, 1 added, 1 removed' }),
     ])
     expect(JSON.stringify(body)).not.toContain('schemaNodes')
     expect(fixture.listSchemaRevisions).toHaveBeenCalledWith(PROJECT, SCHEMA, 2)

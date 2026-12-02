@@ -26,11 +26,11 @@ it('leaves a matching producing revision to the status line',()=>{
 })
 it('keeps an empty historical snapshot tied to its own selection',()=>{
   render(shown({ids:[],head:'current'}))
-  expect(screen.getByText('These results use template revision 9 (Catalog).')).toBeVisible()
+  expect(screen.getByText('These results use template revision 9 (many records).')).toBeVisible()
 })
 it('names all revisions in mixed values after adopting newer inputs',()=>{
   render(shown({ids:['old','current','old'],head:'current',status:'PAUSED'}))
-  expect(screen.getByText('These results contain values from multiple template revisions: template revision 9 (Catalog), template revision 14 (Catalog).')).toBeVisible()
+  expect(screen.getByText('These results contain values from multiple template revisions: template revision 9 (many records), template revision 14 (many records).')).toBeVisible()
   expect(screen.queryByText(/Resume continues/)).not.toBeInTheDocument()
 })
 it.each(['FAILED','PAUSED'] as const)('explains what %s continues and how inputs can change',status=>{
@@ -40,14 +40,14 @@ it.each(['FAILED','PAUSED'] as const)('explains what %s continues and how inputs
 })
 it('keeps pending inputs separate from the values already produced',()=>{
   render(shown({pending:true,status:'PAUSED'}))
-  expect(screen.getByText('These results use template revision 9 (Catalog).')).toBeVisible()
-  expect(screen.getByText('Pending inputs use template revision 14 (Catalog).')).toBeVisible()
+  expect(screen.getByText('These results use template revision 9 (many records).')).toBeVisible()
+  expect(screen.getByText('Pending inputs use template revision 14 (many records).')).toBeVisible()
   expect(screen.getByText('Apply or discard the pending inputs before resuming.')).toBeVisible()
   expect(screen.queryByText(/Resume continues/)).not.toBeInTheDocument()
 })
 it.each([{readOnly:true},{controlled:false}])('provides no lifecycle instructions for a historical or uncontrolled view: %j',options=>{
   render(shown({...options,status:'FAILED'}))
-  expect(screen.getByText('These results use template revision 9 (Catalog).')).toBeVisible()
+  expect(screen.getByText('These results use template revision 9 (many records).')).toBeVisible()
   expect(screen.queryByText(/Retry continues/)).not.toBeInTheDocument()
 })
 it('does not invent a producing revision when metadata is unavailable',()=>{
@@ -59,7 +59,7 @@ it('does not recommend adopting an unknown current scope',()=>{
   const page={schemaRevisionId:'old',schemaRevisions:[old],values:[{schemaRevisionId:'old'}]} as DurablePage
   const state={status:'PAUSED',strategy:'CATALOG',selection:{schemaRevisionId:'old'},schemaRevisions:[old],pendingSelection:null} as DurableRead
   render(<ResultSchemaNotice page={page} state={state} current={{schemaRevisionId:'unknown',revisionNumber:14,recordScope:null}} controlled readOnly={false}/>)
-  expect(screen.getByText(/Choose Article or Catalog in Template/)).toBeVisible()
+  expect(screen.getByText(/Choose whether each document holds one record or many in Template/)).toBeVisible()
   expect(screen.queryByText(/Use Change inputs/)).not.toBeInTheDocument()
 })
 it('updates the comparison only when the acknowledged current revision changes',()=>{
@@ -69,6 +69,6 @@ it('updates the comparison only when the acknowledged current revision changes',
   const view=render(<ResultSchemaNotice {...props} current={old}/>)
   expect(screen.queryByText(/The current template/)).not.toBeInTheDocument()
   view.rerender(<ResultSchemaNotice {...props} current={current satisfies CurrentResultSchema}/>)
-  expect(screen.getByText('The current template is revision 14 (Catalog).')).toBeVisible()
+  expect(screen.getByText('The current template is revision 14 (many records).')).toBeVisible()
   expect(page.values[0].schemaRevisionId).toBe('old')
 })

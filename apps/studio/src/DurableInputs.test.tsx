@@ -29,7 +29,7 @@ it.each([
   const save=await screen.findByRole('button',{name:'Save pending inputs'})
   expect(screen.queryByRole('alert')).toBeNull()
   expect(save).toBeEnabled()
-  expect(screen.getByRole('radio',{name:strategy==='ARTICLE'?'Article':'Catalog'})).toBeChecked()
+  expect(screen.getByRole('radio',{name:strategy==='ARTICLE'?'One record per document':'Many records per document'})).toBeChecked()
   // A unified Extraction's editor shows the defaults version it runs under.
   if('unified' in settings&&settings.unified&&Object.keys(settings.unified).length===1)expect(screen.getByText(`Service defaults, version ${settings.unified.defaults}`)).toBeInTheDocument()
   fireEvent.click(save)
@@ -44,7 +44,7 @@ it('an Article input editor always previews the explicit settings Save sends',as
   const state={controlVersion:3,selection:{id:'selection',schemaRevisionId:'schema',method:{models:null,settings:{article: REFERENCE_ARTICLE}},resolved:{}},pendingSelection:null} as unknown as DurableRead
   render(<DurableInputs attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} state={state} acknowledged={3} currentSchema='schema' onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
   await screen.findByRole('button',{name:'Save pending inputs'})
-  const view=screen.getByRole('combobox',{name:'Article setting'})
+  const view=screen.getByRole('combobox',{name:'One-record setting'})
   const show=(title:string)=>fireEvent.change(view,{target:{value:(within(view).getAllByRole('option') as HTMLOptionElement[]).find(option=>option.textContent===title||option.textContent?.startsWith(`${title}: `))!.value}})
   show('Technical details')
   expect(screen.getByRole('heading',{name:'strategy'})).toBeInTheDocument()  // the only request option

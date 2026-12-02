@@ -51,6 +51,7 @@ import { strategyOf } from 'extraction/schema'
 import type { NavigableRoute } from './projectNavigation'
 import { browserStudioPath } from './studioUrl.js'
 import { extractionSchemaInitialName } from '../shared/schemaRevision.contract'
+import { CHOOSE_RECORD_SCOPE } from '../shared/recordScopeWords'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -864,7 +865,7 @@ export function DocumentWorkspace({
       const revision = await schema.prepareUse()
       if (!stillHere()) return
       // The saved revision's own scope decides what a run is; admission refuses any other.
-      if (revision.recordScope === null) throw new Error('Choose Article or Catalog in the template header before extraction.')
+      if (revision.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} in the template header before extraction.`)
       const strategy = strategyOf(revision.recordScope)
       const target = { sourceRepresentationId: targetSourceRepresentationId, schemaRevisionId: revision.schemaRevisionId }
       for (let round = 0; round < 2; round += 1) {
@@ -968,7 +969,7 @@ export function DocumentWorkspace({
     setProjectError(null)
     try {
       const revision = await schema.prepareUse()
-      if (revision.recordScope === null) throw new Error('Choose Article or Catalog first.')
+      if (revision.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} first.`)
       const strategy = strategyOf(revision.recordScope)
       let opened: Awaited<ReturnType<typeof openBatchExtraction>> | null = null
       for (let round = 0; round < 2 && !opened; round += 1) {
@@ -1039,7 +1040,7 @@ export function DocumentWorkspace({
             : !schemaReady
               ? 'Create a template in the chat first'
               : nextExtractionStrategy === null
-                ? 'Choose Article or Catalog in the template header'
+                ? `${CHOOSE_RECORD_SCOPE} in the template header`
                 : extraction.monitorError
                   ? 'Reconnect to check the original Extraction before starting another.'
                   : !extraction.canRun

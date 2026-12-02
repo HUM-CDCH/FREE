@@ -187,8 +187,8 @@ export function ModelsTab({
           </div>
           {draft.extractionModels.fields === 'gliformer' && (
             <p className="mt-2 text-sm text-ink-muted">
-              GLiFormer reads discovered Catalog entries as raw strings and nested record lists.
-              Article, enum mapping, booleans and numeric conversion are unsupported.
+              GLiFormer reads the entries found in a document of many records as raw strings and nested record lists.
+              Documents of one record, enum mapping, booleans and numeric conversion are unsupported.
               Predictions remain unverified; native scores are available with the result.
             </p>
           )}

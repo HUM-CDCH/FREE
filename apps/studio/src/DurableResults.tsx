@@ -234,7 +234,7 @@ function HistoryAudit({id}:{id:string}) {
         <p className="m-0 text-compact text-ink-muted">A resumed extraction can have more than one recorded plan. A plan may be saved before any values are produced.</p>
         {executions.length?executions.map(plan=> {
           const execution=plan.manifest.execution,defaults=execution.method?.defaults
-          const label=typeof defaults==='number'?`Catalog defaults ${defaults}`:'Recorded execution'
+          const label=typeof defaults==='number'?`Many-records defaults ${defaults}`:'Recorded execution'
           return <details key={plan.id}>
             <summary className="cursor-pointer text-compact">{label} · generation {plan.generation}</summary>
             <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({stage:plan.stage,digest:plan.digest,execution},null,2)}</pre>

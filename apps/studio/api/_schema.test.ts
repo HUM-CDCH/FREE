@@ -12,11 +12,11 @@ describe('schemaPrompt', () => {
   })
 
   it('says what one root record is under the Record Scope chosen before the suggestion, and nothing without one', () => {
-    expect(schemaPrompt('', 'document')).toContain('The researcher chose Article: the whole source document is ONE record.')
-    expect(schemaPrompt('', 'records')).toContain('The researcher chose Catalog: the source document holds MANY records')
-    expect(schemaPrompt('')).not.toContain('The researcher chose')
+    expect(schemaPrompt('', 'document')).toContain('The researcher said each source document holds ONE record (Studio says "one record per document"): the whole document is that record.')
+    expect(schemaPrompt('', 'records')).toContain('The researcher said each source document holds MANY records (Studio says "many records per document")')
+    expect(schemaPrompt('')).not.toContain('The researcher said each source document')
     // The researcher's own instruction still leads.
-    expect(schemaPrompt('Dates only', 'records').indexOf('Dates only')).toBeLessThan(schemaPrompt('Dates only', 'records').indexOf('chose Catalog'))
+    expect(schemaPrompt('Dates only', 'records').indexOf('Dates only')).toBeLessThan(schemaPrompt('Dates only', 'records').indexOf('holds MANY records'))
   })
 })
 

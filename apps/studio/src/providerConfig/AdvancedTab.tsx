@@ -14,6 +14,7 @@ import {
 } from './advancedSettings'
 import type { ProviderConfigDraft } from './useProviderConfigDraft'
 import { SettingsViews } from './SettingsViews'
+import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
 export type AdvancedEditor = Pick<ProviderConfigDraft,
   'customize' | 'useServiceDefaults' | 'setArticle' | 'replaceArticle' |
@@ -38,7 +39,7 @@ type Applied = Readonly<{
 }>
 
 const STRATEGIES: readonly { value: AdvancedStrategy; label: string }[] = [
-  { value: 'article', label: 'Article' }, { value: 'catalog', label: 'Catalog' },
+  { value: 'article', label: RECORD_SCOPE_WORDS.document.long }, { value: 'catalog', label: RECORD_SCOPE_WORDS.records.long },
 ]
 const textButton = 'text-[11.5px] font-semibold transition-colors'
 const describedBy = (...ids: readonly (string | false | null)[]) => ids.filter(Boolean).join(' ')
@@ -185,14 +186,14 @@ function ArticleSettingsView({ draft, saved, editor, focusIssue }:
         {explain(SECTION_TOPIC[section], title)}
       </div>
       <fieldset disabled={!custom}>{controls[key]}</fieldset>
-      {key === 'grounding' && <p className="text-[11px] text-ink-faint">Article document-level fields currently remain unverified.</p>}
+      {key === 'grounding' && <p className="text-[11px] text-ink-faint">The fields of a document read as one record currently remain unverified.</p>}
     </section>,
   })))
   const options = editor.settingsIssues.some((item) => item.path.startsWith('article.')) ? null :  // what admission, or Save of pending inputs, sends
     keiMethodOptions(extractionMethod('ARTICLE', draft.extractionModels, { article }))
   const entries = options ? requestEntries(options) : []
   return <>
-    <SettingsViews label="Article setting" titles={[...pages.map((page) => page.title), 'Effective settings', 'Technical details']}
+    <SettingsViews label="One-record setting" titles={[...pages.map((page) => page.title), 'Effective settings', 'Technical details']}
       selected={pages.find((page) => page.key === issueKey)?.title}>
       {pages.map((page) => page.content)}
       <section className="flex flex-col gap-2">
@@ -311,19 +312,19 @@ function UnifiedCatalogView({ draft, saved, editor, focusIssue }: Pick<Props, 'd
     ['overlap', number('overlap', 'source lines, 0 to 4', 'Neighboring lines shown again as context where the source is split. Each line is read as its own text once; a record continues across a split only when both sides say so.', String(defaults.overlap))],
     ['headings', toggle],
     ['candidates', number('candidates', 'excerpts, 1 to 1024', 'How many earlier excerpts each request measures against its budget, latest first. Older ones are left out without being measured; a value read behind an omitted excerpt stays a proposal.', String(32))],
-  ] as const).map(([key, control]) => ({ path: `catalog.unified.${key}`, title: `Catalog: ${UNIFIED_LABELS[key]}`, control }))
+  ] as const).map(([key, control]) => ({ path: `catalog.unified.${key}`, title: `Many records: ${UNIFIED_LABELS[key]}`, control }))
   return (
     <>
       <p className="text-[12px] text-ink">{custom ? settingsHeadline({ unified: method }) : `Service defaults, version ${method.defaults}`}</p>
-      <SettingsViews label="Catalog setting" titles={[...pages.map((page) => page.title), 'Effective settings']}
+      <SettingsViews label="Many-records setting" titles={[...pages.map((page) => page.title), 'Effective settings']}
         selected={pages.find((page) => page.path === issue?.path)?.title}>
-        {pages.map((page) => <section key={page.path} aria-label="Catalog" className="flex flex-col gap-2">
+        {pages.map((page) => <section key={page.path} aria-label={RECORD_SCOPE_WORDS.records.long} className="flex flex-col gap-2">
           <div className="flex items-baseline justify-between gap-2">
-            <h4 className="text-[12px] font-semibold text-ink">Catalog</h4>
+            <h4 className="text-[12px] font-semibold text-ink">{RECORD_SCOPE_WORDS.records.long}</h4>
             {changed && <span className="text-[10.5px] font-semibold text-accent">Changed</span>}
-            {explain(SECTION_TOPIC.unified, 'Catalog')}
+            {explain(SECTION_TOPIC.unified, RECORD_SCOPE_WORDS.records.long)}
           </div>
-          <p className="text-[11px] text-ink-faint">One method for every new single and batch Catalog Extraction.</p>
+          <p className="text-[11px] text-ink-faint">One method for every new extraction, single or batch, of documents that hold many records.</p>
           <fieldset disabled={!custom} className="flex min-w-0 flex-col gap-3">{page.control}</fieldset>
           {page.path === 'catalog.unified.candidates' && !headings &&
             <p className="text-[11px] text-ink-muted">Heading context is off, so no excerpt is measured or shown.</p>}

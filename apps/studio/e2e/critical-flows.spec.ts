@@ -157,7 +157,7 @@ test('template instruction editor retains clipboard ownership in a reopened Sour
   await expect(page.getByRole('note', { name: 'Instruction 1', exact: true })).toContainText('Extract the grave name')
   await activateWithKeyboard(
     page,
-    page.getByRole('region', { name: 'Choose Record Scope' }).getByRole('button', { name: /^Article: one record per document/ }),
+    page.getByRole('region', { name: 'One record or many?' }).getByRole('button', { name: /^One record per document/ }),
   )
   const generated = page.waitForRequest('**/api/generate_schema')
   await activateWithKeyboard(

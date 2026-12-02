@@ -627,7 +627,7 @@ test.describe('the Advanced tab', () => {
   }
   const section = (dialog: Locator, title: string) => dialog.getByRole('region', { name: title })
   const setting = async (dialog: Locator, title: string) => {
-    const selector = dialog.getByRole('combobox', { name: 'Article setting', exact: true })
+    const selector = dialog.getByRole('combobox', { name: 'One-record setting', exact: true })
     const option = selector.getByRole('option', { name: new RegExp(`: ${escapeRegExp(title)}$`) })
     await selector.selectOption(await option.getAttribute('value') ?? '')
   }
@@ -639,8 +639,8 @@ test.describe('the Advanced tab', () => {
     page.on('request', (request) => { if (pathOf(request.url()) === '/api/model_config' && request.method() === 'PUT') puts += 1 })
     const dialog = await openModelConfiguration(page)
     await openAdvanced(dialog)
-    await dialog.getByRole('radio', { name: 'Catalog' }).check()
-    await dialog.getByRole('radio', { name: 'Article' }).check()
+    await dialog.getByRole('radio', { name: 'Many records per document' }).check()
+    await dialog.getByRole('radio', { name: 'One record per document' }).check()
     await setting(dialog, 'Verification')
     await dialog.getByRole('button', { name: 'Explain Evidence' }).click()
     await expect(page.getByRole('dialog', { name: 'Verification' })).toBeVisible()
@@ -699,7 +699,7 @@ test.describe('the Advanced tab', () => {
     await openAdvanced(dialog)
     await activateWithKeyboard(page, dialog.getByRole('button', { name: 'Customize' }))
     const context = section(dialog, 'Source context')
-    await dialog.getByRole('combobox', { name: 'Article setting', exact: true }).focus()
+    await dialog.getByRole('combobox', { name: 'One-record setting', exact: true }).focus()
     await context.getByRole('radio', { name: 'Bounded source units' }).check()
     await setting(dialog, 'Previous passages')
     await context.getByRole('group', { name: 'Previous passages' }).getByRole('radio', { name: '1' }).check()

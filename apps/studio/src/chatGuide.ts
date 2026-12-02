@@ -7,6 +7,7 @@ import type { SchemaEditorSnapshot } from './currentSchemaRevision'
 import { REVISED_PILOT, guidedWorkflow } from './projectContexts/guidedWorkflow'
 import { batchStoppable } from './stopBatchExtraction'
 import type { ProjectContextActivitySummary } from './projectContexts/transport'
+import { RECORD_SCOPE_QUESTION, RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 
 /** What the researcher can do from a step: the rail chat carries each key out (RailChat.tsx). */
 export type StepAction =
@@ -585,13 +586,13 @@ function schemaStep(input: GuideInput): StepCard | null {
       title: 'Generate template',
       question: input.view === 'failed' ? 'Try generating the template again?' : `Suggest a template from ${input.sourceDocumentName}?`,
       detail: [
-        ...input.recordScope ? [['Strategy', strategyName(input.recordScope)] as const] : [],
+        ...input.recordScope ? [['Records', RECORD_SCOPE_WORDS[input.recordScope].perDocument] as const] : [],
         ['Instructions', input.instructionCount > 0 ? `${input.instructionCount} kept for generation` : 'none yet'],
       ],
       error: input.view === 'failed' ? input.generationError ?? undefined : undefined,
       options: [
         { action: 'generate', label: `Generate template${kept}`, tone: 'positive', disabled: input.asking },
-        ...input.recordScope ? [{ action: `scope:${other}`, label: `Use ${strategyName(other)} instead`, tone: 'secondary' } as const] : [],
+        ...input.recordScope ? [{ action: `scope:${other}`, label: `Switch to ${RECORD_SCOPE_WORDS[other].long.toLowerCase()}`, tone: 'secondary' } as const] : [],
         // Not like this: say how, in the step itself.
         { ...notYet, label: 'Tell me what to focus on, or ask about the document…' },
       ],
@@ -625,7 +626,7 @@ function schemaStep(input: GuideInput): StepCard | null {
       title: 'Template ready',
       question: input.templateShown ? 'Continue once the template looks right.' : 'Look at the template before going on?',
       detail: [['Template', plural(input.revision.fieldCount, 'field')],
-        ...input.recordScope ? [['Strategy', input.recordScope === 'records' ? 'Catalog' : 'Article'] as const] : []],
+        ...input.recordScope ? [['Records', RECORD_SCOPE_WORDS[input.recordScope].perDocument] as const] : []],
       options: [
         ...viewTemplate(input).map((option) => ({ ...option, tone: 'positive' as const })),
         { action: 'continue', label: 'Continue', tone: input.templateShown ? 'positive' : 'secondary' },
@@ -637,18 +638,17 @@ function schemaStep(input: GuideInput): StepCard | null {
   return null
 }
 
-const strategyName = (scope: RecordScope) => scope === 'records' ? 'Catalog' : 'Article'
-
-/** Article or Catalog: before the first template (`first`), or for a template that has none yet. */
+/** One record per document or many (Article or Catalog): before the first template (`first`), or for a template that
+ *  has none yet. */
 function scopeStep(input: GuideInput, when: 'first' | 'template'): StepCard {
   return {
     key: when === 'first' ? 'scope:first' : 'scope',
-    title: 'Choose Record Scope',
-    question: 'Is each Source Document one record, or does it hold many?',
+    title: 'One record or many?',
+    question: RECORD_SCOPE_QUESTION,
     ...when === 'template' && input.view === 'editing' ? { detail: [['Template', plural(input.revision.fieldCount, 'field')]] as const } : {},
     options: [
-      { action: 'scope:records', label: 'Catalog: many records per document', hint: 'Each entry in the document becomes its own record', tone: 'secondary' },
-      { action: 'scope:document', label: 'Article: one record per document', hint: 'The whole document becomes one object', tone: 'secondary' },
+      { action: 'scope:records', label: RECORD_SCOPE_WORDS.records.long, hint: RECORD_SCOPE_WORDS.records.hint, tone: 'secondary' },
+      { action: 'scope:document', label: RECORD_SCOPE_WORDS.document.long, hint: RECORD_SCOPE_WORDS.document.hint, tone: 'secondary' },
       ...when === 'template' ? viewTemplate(input) : [],
     ],
   }
@@ -705,7 +705,7 @@ function runStep(input: GuideInput): StepCard | null {
     question: latest ? rerunQuestion(latest.status, template) : `Run the extraction on ${input.sourceDocumentName}?`,
     detail: [
       ['Template', `${input.revision.number !== null ? `revision ${input.revision.number} · ` : ''}${plural(input.revision.fieldCount, 'field')}`],
-      ['Strategy', input.recordScope === 'records' ? 'Catalog' : 'Article'],
+      ['Records', RECORD_SCOPE_WORDS[input.recordScope === 'records' ? 'records' : 'document'].perDocument],
     ],
     notice: input.run.unavailableReason ?? undefined,
     options: look.length > 0 ? [...look, { ...run, tone: 'secondary' }, notYet] : [run, ...viewTemplate(input), notYet],

@@ -1,3 +1,4 @@
+import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 import { SchemaDefinitionBody } from './SchemaView'
 import { SchemaImport } from './SchemaImport'
 import {
@@ -348,7 +349,7 @@ function FieldEditForm({ editing, error, focus = 'name', canBeRecordIdentity = f
               onChange(next)
             }}
           />
-          <span>Identifies each record (merges repeated entries in Catalog runs)</span>
+          <span>Identifies each record (merges repeated entries when a document holds many records)</span>
         </label>
       )}
       <label htmlFor={notesId} className="text-secondary">Field notes
@@ -952,9 +953,9 @@ function SchemaPanel({
                   disabled={recordScope.disabled || editorReadOnly || snap.editingBlockedReason !== null}
                   onChange={(event) => { if (!editorReadOnly) recordScope.onChange(event.target.value as RecordScope) }}
                 >
-                  {shownScope === null && <option value="" disabled>Choose Article or Catalog</option>}
-                  <option value="document">Article · one object for the document</option>
-                  <option value="records">Catalog · a collection of records</option>
+                  {shownScope === null && <option value="" disabled>One record or many?</option>}
+                  <option value="document">{RECORD_SCOPE_WORDS.document.long}</option>
+                  <option value="records">{RECORD_SCOPE_WORDS.records.long}</option>
                 </select>
                 <span aria-hidden="true" className="text-ink-faint">▾</span>
               </span>

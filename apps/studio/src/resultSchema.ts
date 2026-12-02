@@ -1,10 +1,11 @@
 import type { DurablePage, DurableRead, ResultSchemaRevision } from 'extraction/durable-types'
 import type { RecordScope } from 'extraction/schema'
+import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 
 export type CurrentResultSchema = {
   schemaRevisionId: string; revisionNumber: number; recordScope?: RecordScope | null; extractionSchemaId?: string
 }
-export const recordScopeLabel = (scope?: RecordScope | null) => scope==='document'?'Article':scope==='records'?'Catalog':null
+export const recordScopeLabel = (scope?: RecordScope | null) => scope ? RECORD_SCOPE_WORDS[scope].short.toLowerCase() : null
 export const resultSchemaLabel = (schema: Pick<ResultSchemaRevision,'revisionNumber'|'recordScope'>) =>
   `template revision ${schema.revisionNumber}${schema.recordScope ? ` (${recordScopeLabel(schema.recordScope)})` : ''}`
 

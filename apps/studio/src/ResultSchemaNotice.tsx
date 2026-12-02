@@ -1,5 +1,6 @@
 import type { ResultSchemaRevision } from 'extraction/durable-types'
 import { recordScopeLabel,resultSchemaFacts,resultSchemaLabel,type ShownSchema } from './resultSchema'
+import { CHOOSE_RECORD_SCOPE } from '../shared/recordScopeWords'
 
 /** A saved cut's values name their producers; the head's inputs may already have changed. */
 export function ResultSchemaNotice({onSchema,...shown}:ShownSchema&{onSchema?:()=>void}) {
@@ -15,7 +16,7 @@ export function ResultSchemaNotice({onSchema,...shown}:ShownSchema&{onSchema?:()
     {pending&&<p className="m-0">Pending inputs use {resultSchemaLabel(pending)}.</p>}
     {controlled&&!readOnly&&state.pendingSelection&&<p className="m-0">Apply or discard the pending inputs before resuming.</p>}
     {continuing&&active&&current&&<p className="m-0">{state.status==='FAILED'?'Retry':'Resume'} continues this extraction with {resultSchemaLabel(active)}.{' '}
-      {!current.recordScope?'Choose Article or Catalog in Template before starting a new extraction.'
+      {!current.recordScope?`${CHOOSE_RECORD_SCOPE} in Template before starting a new extraction.`
         :sameScope?'Use Change inputs to adopt a revised template, or stop this extraction and run again.'
           :'To use the current template, stop this extraction, then Run extraction. Its saved values and decisions stay.'}</p>}
     {mismatch&&onSchema&&<button type="button" className="cursor-pointer text-accent underline" onClick={onSchema}>Open Template</button>}

@@ -43,7 +43,7 @@ export const UNIFIED_LABELS = {
 export function settingsHeadline(settings: ActiveSettings): string {
   if ('unified' in settings) {
     const custom = Object.keys(settings.unified).length > 1
-    return `Unified Catalog, defaults version ${settings.unified.defaults}${custom ? ' with custom settings' : ''}`
+    return `Many records per document, defaults version ${settings.unified.defaults}${custom ? ' with custom settings' : ''}`
   }
   const defaults = JSON.stringify(canonicalArticle(settings.article)) === JSON.stringify(canonicalArticle(REFERENCE_ARTICLE))
   return `${defaults ? 'Service defaults · ' : ''}${effectiveSummary(settings.article)}`

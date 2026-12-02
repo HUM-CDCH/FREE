@@ -29,7 +29,7 @@ function openRailView(view: 'Template' | 'Results' | 'History') {
 }
 /** Before the first template the chat asks Article or Catalog, then offers Generate template. */
 function generateFirstTemplate(scope: 'Article' | 'Catalog' = 'Article') {
-  fireEvent.click(screen.getByRole('button', { name: scope === 'Article' ? 'Article: one record per document' : 'Catalog: many records per document' }))
+  fireEvent.click(screen.getByRole('button', { name: scope === 'Article' ? 'One record per document' : 'Many records per document' }))
   fireEvent.click(screen.getByRole('button', { name: 'Generate template' }))
 }
 /** The rail view shown: its header's title. */
@@ -887,10 +887,10 @@ describe('reopened Source Document workspace', () => {
   it('without a saved record scope the chat asks for it before any Run', async () => {
     await renderReopened({ persistedExtraction: null, extractionSchema: { ...reopened.extractionSchema!, recordScope: null } })
     expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
-    expect(screen.getByRole('region', { name: 'Choose Record Scope' })).toBeVisible()
+    expect(screen.getByRole('region', { name: 'One record or many?' })).toBeVisible()
     // Results' empty state says why, instead of pointing at the chat's Run.
     openRailView('Results')
-    expect(screen.getByText('Choose Article or Catalog in the template header')).toBeVisible()
+    expect(screen.getByText('Choose whether each document holds one record or many in the template header')).toBeVisible()
     expect(screen.queryByText('The chat offers Run extraction as its next step.')).not.toBeInTheDocument()
   })
 
@@ -2624,12 +2624,12 @@ describe('reopened Source Document workspace', () => {
       const selector = screen.getByLabelText('Record scope')
       expect(selector).toHaveValue('')
       // The schema header's own choice explains the two scopes; Run points at it.
-      expect(screen.getByRole('option', { name: 'Choose Article or Catalog' })).toBeDisabled()
-      expect(screen.getByRole('option', { name: 'Article · one object for the document' })).toBeInTheDocument()
-      expect(screen.getByRole('option', { name: 'Catalog · a collection of records' })).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: 'One record or many?' })).toBeDisabled()
+      expect(screen.getByRole('option', { name: 'One record per document' })).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: 'Many records per document' })).toBeInTheDocument()
       // No Run before the scope: the chat asks for it.
       expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
-      expect(screen.getByRole('region', { name: 'Choose Record Scope' })).toBeInTheDocument()
+      expect(screen.getByRole('region', { name: 'One record or many?' })).toBeInTheDocument()
       openRailView('Results')
       // The Results view offers no run of its own (decision 03).
       expect(screen.queryByRole('button', { name: /^Run (Article |Catalog )?extraction/ })).not.toBeInTheDocument()
@@ -2651,34 +2651,34 @@ describe('reopened Source Document workspace', () => {
       await renderWith({ ...reopened.extractionSchema!, recordScope: null })
       fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
       fireEvent.change(screen.getByLabelText('What one record is'), { target: { value: 'Kept description.' } })
-      const folded = within(screen.getByRole('region', { name: 'Choose Record Scope' }))
-      for (const choice of [/^Article:/, /^Catalog:/]) {
+      const folded = within(screen.getByRole('region', { name: 'One record or many?' }))
+      for (const choice of [/^One record per document/, /^Many records per document/]) {
         expect(folded.getByRole('button', { name: choice })).toBeDisabled()
         expect(folded.getByRole('button', { name: choice })).toHaveAccessibleDescription('Save or Cancel the open edit first.')
       }
       expect(folded.getByText('Save or Cancel the open edit first.')).toBeVisible()
       fireEvent.click(railScope().getByRole('button', { name: 'Back to chat' }))
-      const choices = within(screen.getByRole('region', { name: 'Choose Record Scope' }))
-      const article = choices.getByRole('button', { name: /^Article:/ })
-      const catalog = choices.getByRole('button', { name: /^Catalog:/ })
+      const choices = within(screen.getByRole('region', { name: 'One record or many?' }))
+      const article = choices.getByRole('button', { name: /^One record per document/ })
+      const catalog = choices.getByRole('button', { name: /^Many records per document/ })
       for (const choice of [article, catalog]) {
         expect(choice).toBeDisabled()
         expect(choice).toHaveAccessibleDescription('Save or Cancel the open edit first.')
       }
       expect(choices.getByText('Save or Cancel the open edit first.')).toBeVisible()
       fireEvent.click(article)
-      fireEvent.keyDown(screen.getByRole('region', { name: 'Choose Record Scope' }), { key: '2' })
-      expect(screen.queryByTitle('Choose Record Scope · Article: one record per document')).not.toBeInTheDocument()
+      fireEvent.keyDown(screen.getByRole('region', { name: 'One record or many?' }), { key: '2' })
+      expect(screen.queryByTitle('One record or many? · One record per document')).not.toBeInTheDocument()
       expect(writes).toHaveLength(0)
 
       openRailView('Template')
       fireEvent.click(screen.getByRole('button', { name: finish }))
       fireEvent.click(railScope().getByRole('button', { name: 'Back to chat' }))
-      const enabled = within(screen.getByRole('region', { name: 'Choose Record Scope' }))
-      expect(enabled.getByRole('button', { name: /^Article:/ })).toBeEnabled()
-      expect(enabled.getByRole('button', { name: /^Catalog:/ })).toBeEnabled()
+      const enabled = within(screen.getByRole('region', { name: 'One record or many?' }))
+      expect(enabled.getByRole('button', { name: /^One record per document/ })).toBeEnabled()
+      expect(enabled.getByRole('button', { name: /^Many records per document/ })).toBeEnabled()
       expect(enabled.queryByText('Save or Cancel the open edit first.')).not.toBeInTheDocument()
-      fireEvent.click(enabled.getByRole('button', { name: /^Article:/ }))
+      fireEvent.click(enabled.getByRole('button', { name: /^One record per document/ }))
       await waitFor(() => expect(writes).toContainEqual(expect.objectContaining({ recordScope: 'document' })))
     })
 
