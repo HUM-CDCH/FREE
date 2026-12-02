@@ -1,9 +1,10 @@
 import { expect, it } from 'vitest'
 import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
-import { provisionalMarks } from './provisionalMarks'
+import { provisionalMarks as marksFor } from './provisionalMarks'
 import type { RetainedValue } from './durableRailModel'
 
+const provisionalMarks = (document: ReturnType<typeof decodeParsedDocument>, values: RetainedValue[]) => marksFor(document)(values)
 const value=(extra:Partial<RetainedValue>={}):RetainedValue=>({id:'value',recordId:'record',fieldId:'title',path:['records',0,'title'],
   node:{id:'title',name:'title',type:'string'},modelValue:'Unique title',links:[],grounding:'provisional',processing:'saved',
   correction:null,...extra} as RetainedValue)

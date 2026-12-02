@@ -163,6 +163,11 @@ def _item_path(path: tuple[str | int, ...]) -> str:
     return "".join(f"[{step}]" if isinstance(step, int) else f".{step}" for step in path).lstrip(".")
 
 
+def record_scalars(fields):
+    """The record attribution context the verifier shows alongside every claim."""
+    return {name: value for name, value in fields.items() if isinstance(value, (str, int, float, bool))}
+
+
 def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat, *, record: int,
            counter: TokenCounter, record_context: str | None = None,
            quoted: bool = False,
@@ -264,7 +269,7 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
     batches = [claim_ids[n:n + batch_size] for n in range(0, len(claim_ids), batch_size)]
     # Include record fields in every batch so grouped claims retain their attribution context.
     identity = f"### Record identity\n{record_context}\n" if record_context else ""
-    own = {key: value for key, value in fields.items() if isinstance(value, (str, int, float, bool))}
+    own = record_scalars(fields)
     record_fields = f"Record fields (lists are shown per claim): {json.dumps(own, ensure_ascii=False)}\n\n"
     calls: list[Call] = []
     issues: list[Issue] = []

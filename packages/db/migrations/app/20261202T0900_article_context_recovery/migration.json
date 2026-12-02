@@ -1,0 +1,9 @@
+{
+  "from": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "to": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "providedInvariants": [
+    "extraction-runtime.article-context-recovery"
+  ],
+  "createdAt": "2026-12-02T09:00:00.000Z",
+  "migrationHash": "sha256:8332ab309810181324db716a5cc0de3fbd51bc2abb3ccc297e2a3f3984657ba7"
+}

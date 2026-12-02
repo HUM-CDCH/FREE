@@ -57,6 +57,7 @@ class Call:
 
 
 _TRACER = trace.get_tracer("kei")
+TRUNCATED_REPLY = "the reply was cut off (finish_reason length)"
 WHITESPACE_LOOP = "the reply ran into a whitespace loop"
 # The measured recovery bound: normal calls keep their original decoding policy.
 MAX_WHITESPACE = 16
@@ -84,7 +85,7 @@ def _cut_off(text: str) -> str:
         detail = (f"{trailing} of {len(text)} characters trailing whitespace" if trailing * 2 >= len(text) else
                   f"{whitespace} of {len(text)} characters whitespace outside JSON strings")
         return f"{WHITESPACE_LOOP} ({detail}; finish_reason length)"
-    return "the reply was cut off (finish_reason length)"
+    return TRUNCATED_REPLY
 
 
 def looped(call: Call) -> bool:

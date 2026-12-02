@@ -1,6 +1,6 @@
 # 0045: An Article runs one method
 
-Date: 2026-11-29. Status: accepted, not yet implemented ([#428](https://github.com/HUM-CDCH/FREE/issues/428)).
+Date: 2026-11-29. Status: accepted, reference method implemented ([#428](https://github.com/HUM-CDCH/FREE/issues/428)).
 Amends [0015](0015-extraction-method-pinned-at-admission.md) (Article settings).
 
 ## Context

@@ -104,6 +104,19 @@ def structured_passages():
         'Concluding paragraph', 'Results', 'Final result']), labels, strict=True)]
 
 
+def test_truncated_context_halves_keep_structural_neighbours_heading_and_safe_overlap():
+    from kei_exp.kie.extract.contexts import Context, halves
+    source = structured_passages()
+    parent = Context(tuple(source[:7]))
+    left, right = halves(parent, overlap=2, structural=True)
+    assert left.primary + right.primary == parent.primary
+    assert right.heading == source[0] and right.overlap == left.primary[-1:]  # both neighbours would repeat the parent
+    assert all(p in right.primary for p in source[3:6])
+    assert not halves(Context(tuple(source[3:6])), overlap=2, structural=True)
+    small = Context(tuple(source[1:3]))
+    assert [len(child.passages) for child in halves(small, overlap=2, structural=False)] == [1, 1]
+
+
 @pytest.mark.parametrize('budget', [3, 4, 5])
 def test_table_qualifiers_and_required_heading_remain_together_even_when_oversized(budget):
     source = structured_passages()

@@ -2,15 +2,15 @@
 
 Run `pnpm test:durable-replay` from the repository root with the locked Node and Parsing Service dependencies installed. Set `PARSING_TEST_DATABASE_URL` to an existing disposable PostgreSQL 17 maintenance database named `free_test_*`, using the PostgreSQL test account on loopback port 5432. Each case gets its own fresh database, application migrations and restricted worker role. The test drops that database and role on exit.
 
-To run one case, use `pnpm --filter parsing-service test:durable-replay tests/fixtures/durable-replay/native-report`. The default command runs the six cases named in `inputs.json`. A missing capture fails the suite. All six extractions were admitted and recorded on 2026-11-29 UTC at FREE commit `aa787a1921f98fdc734d88b9af0a248913dfcb97`. The merged publication code produces 23 snapshot versions and 69 export files. The [publication comparison](final-publication.md) traces each version to the original capture. The two Catalog cases' final snapshot row and SQL history were replayed again on 2026-12-02 for unified Catalog entry version 9; the publication comparison's second note lists what changed. The corpus occupies 1,955,349 bytes, including this README, the publication comparison and the shared manifest. The existing eight-page PDF is referenced in place.
+To run one case, use `pnpm --filter parsing-service test:durable-replay tests/fixtures/durable-replay/native-report`. The default command runs the six cases named in `inputs.json`. A missing capture fails the suite. All six extractions were admitted and recorded on 2026-11-29 UTC at FREE commit `aa787a1921f98fdc734d88b9af0a248913dfcb97`. The merged publication code produces 23 snapshot versions and 69 export files. The [publication comparison](final-publication.md) traces each version to the original capture. The comparison also records the 2026-12-02 replays for unified Catalog entry version 9 and Article version 23. The corpus occupies 1,956,730 bytes, including this README, the publication comparison and the shared manifest. The existing eight-page PDF is referenced in place.
 
 | Case | Extraction and source | Fields calls | Reasoning calls | Tokenizer probes | Model seconds | Snapshot versions | Fixture bytes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| native-report | Article · eight-page native report | 1 | 1 | 8 | 5.77 | 3 | 82,488 |
-| article-small | Article · pilot survey | 1 | 1 | 8 | 14.70 | 3 | 132,293 |
-| article-long | Article · contradictory pilot survey | 1 | 1 | 8 | 15.02 | 3 | 292,411 |
+| native-report | Article · eight-page native report | 1 | 1 | 8 | 5.77 | 3 | 82,541 |
+| article-small | Article · pilot survey | 1 | 1 | 8 | 14.70 | 3 | 132,421 |
+| article-long | Article · contradictory pilot survey | 1 | 1 | 8 | 15.02 | 3 | 292,530 |
 | catalog-cross-page | Catalog · two columns and a cross-page entry | 4 | 2 | 62 | 31.20 | 5 | 333,394 |
-| long-contradiction | Article · repeated entries and contradictions | 1 | 1 | 8 | 35.07 | 3 | 476,407 |
+| long-contradiction | Article · repeated entries and contradictions | 1 | 1 | 8 | 35.07 | 3 | 477,241 |
 | scan | Catalog · three-page raster scan | 5 | 2 | 73 | 38.72 | 6 | 563,721 |
 
 Model seconds measure extraction chat requests through receipt of their reply. Tokenizer probes and conversion time are counted separately. The five native cases reuse their original representation bytes. Studio converted the raster scan through Surya in 9.91 seconds and recorded 14,239 input and 5,556 output tokens. Its extraction tape also contains 28 Tesseract crop readings used to locate values on the page.

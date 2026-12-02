@@ -27,6 +27,23 @@ for(const strategy of ['ARTICLE','CATALOG'] as const)test(`early ${strategy} pre
   source.evidence_index.anchors[0]!.producer_observations[0]!.bbox=bbox
   const fixture=await prepareInteractiveDocument(page,{hasKey:false,sourceDocument:source})
   try {
+    if(strategy==='ARTICLE') {
+      const {id}=await savedExtraction(fixture,['title','next'].map(name=>({id:name,name,type:'string'})),[],'RUNNING',{empty:true})
+      await page.route(`**/api/extractions/${id}/durable`,async route=>{
+        const response=await route.fetch()
+        await route.fulfill({response,json:{...await response.json(),fieldPreview:[{capture:'fields',record:0,values:{title:'Unit 7',next:'Unit 7'},open:[['next']]}]}})
+      })
+      await page.goto(`${fixture.url}?extractionId=${id}`)
+      await openRailView(page,'Results')
+      const mark=page.getByRole('button',{name:'title (preview, not verified): Unit 7',exact:true})
+      await expect(mark).toBeVisible()
+      await page.locator('.pdf-viewer').evaluate(view=>view.scrollTo({top:view.scrollHeight,behavior:'instant'}))
+      await expect(mark).not.toBeInViewport()
+      await page.getByRole('button',{name:'Preview source for title'}).click()
+      await expect(mark).toBeInViewport()
+      await expect(page.getByRole('button',{name:'Preview source for next'})).toHaveCount(0)
+      expect((await (await page.request.get(`/api/extractions/${id}/durable/values`)).json()).values).toEqual([])
+    }
     const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],['Unit 7'],'RUNNING',
       {provisional:true,...(strategy==='CATALOG'?{records:[['Unit 7']]}:{})})
     await page.goto(`${fixture.url}?extractionId=${id}`)

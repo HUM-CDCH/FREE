@@ -122,7 +122,8 @@ WINDOW_DEPTH = 3
 
 def verify_routed(contexts: Sequence[Context], fields: dict, schema: Schema, chat, *,
                   origins: Sequence[dict], value_contexts: Sequence[Context], record: int,
-                  verifier, skip_paths: frozenset = frozenset(), windows: bool = False, **verification):
+                  verifier, skip_paths: frozenset = frozenset(), checked_first: frozenset = frozenset(),
+                  windows: bool = False, **verification):
     """Batch claims sharing their next preferred unit; keep unresolved fallback exhaustive.
 
     A refusal is recorded separately from an attempted comparison. Missing/invalid
@@ -152,8 +153,10 @@ def verify_routed(contexts: Sequence[Context], fields: dict, schema: Schema, cha
                               ) if isinstance(parent, dict) else ""
             ranked = rank_units(contexts, value_contexts, by_path[path], value,
                                 f"{describe(schema.record_nodes, path)} {others}")
-            routes[full_path] = {"path": list(full_path), **ranked, "attempted": [], "refused": [],
-                                 "remaining": list(ranked["order"]), "supported": False}
+            # A completed NONE from the same first window and attribution has already checked this unit.
+            attempted = [0] if full_path in checked_first else []
+            routes[full_path] = {"path": list(full_path), **ranked, "attempted": attempted, "refused": [],
+                                 "remaining": [unit for unit in ranked["order"] if unit not in attempted], "supported": False}
     all_paths = {("records", record, *path) for path, _ in leaves(fields)}
     links, calls, issues = [], [], []
     units = list(contexts)

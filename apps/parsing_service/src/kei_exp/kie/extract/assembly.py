@@ -81,7 +81,8 @@ PROMPT_VERSION = 18
 # its label alone; the context attributing a list item or object is asked once for its claims and kept beside the
 # primary evidence; the model's evidence stays primary: a word a hyphen splits across passages is cited with its
 # other half as context, whichever half was chosen, and a page end without a hyphen joins nothing.
-ARTICLE_VERSION = 22
+# 23: verify the first reading's settled scalar values during later reads and split truncated multi-passage roots.
+ARTICLE_VERSION = 23
 
 
 def fingerprint(result: dict, request, model: dict) -> str:
@@ -163,7 +164,8 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
                    method: ArticleOptions, identities: Sequence[dict],
                    contexts: Sequence[Context] = (), value_contexts: Sequence[Sequence[Context]] = (),
                    origins: Sequence[Sequence[dict]] = (), resume: frozenset = frozenset(),
-                   withheld: Sequence[Passage] = (), on_batch: Callable[[Sequence[Link]], None] | None = None) -> GroundingResult:
+                   checked_first: frozenset = frozenset(), withheld: Sequence[Passage] = (),
+                   on_batch: Callable[[Sequence[Link]], None] | None = None) -> GroundingResult:
     """Keep input values fixed while evaluating support; hints never create evidence.
 
     Article supplies identities and complete source contexts; each claim is routed to the context its value was read
@@ -202,7 +204,7 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
             proofs=result.proofs, on_batch=publish if on_batch is not None else None)
         links, calls, issues, routes = verify_routed(contexts, fields, schema, chat,
             origins=origins[number], value_contexts=value_contexts[number],
-            skip_paths=frozenset(skipped_paths | resume), verifier=verifier,
+            skip_paths=frozenset(skipped_paths | resume), checked_first=checked_first, verifier=verifier,
             windows=method.grounding_overflow == "windows", **verification)
         result.links += refine(links)
         result.calls += calls

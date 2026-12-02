@@ -189,7 +189,7 @@ def test_a_bounded_article_root_with_many_items_is_grounded_where_each_value_was
     item_users = [user for user in users if "77" in user]
     assert item_users and all(len(set(re.findall(r"Page (\d)", user.split("### Evidence")[1]))) == 1
                               for user in item_users)  # each item claim is checked in the context it was read from
-    assert result["article_version"] == article.ARTICLE_VERSION == 22
+    assert result["article_version"] == article.ARTICLE_VERSION == 23
 
 
 def test_contested_unsupported_and_uncompleted_claims_stay_distinct_through_the_article_path():
@@ -336,7 +336,7 @@ def test_record_aware_requests_remain_pinned_for_the_reference_full_and_bounded_
     context uses the document-value request, which fits either budget."""
     refused, fits, bounded = ("f63fa23d8a209e86b0b01391328d2b04eabc30e31ee485a58a6bb97cc95c8a51",
                               "fa09b7360dfd844e108c5f7c05e93e0a634729582e029d67d0b2472bcda8a36f",
-                              "47bce5fae6fac9994b312eb401698ac27891becd85c458d45cda82ef26b27daa")
+                              "489cdb519ff6b5ac6a8b7abe609e0ecc31fe23520ad6a9a64006d7338413cbd7")
     captured = {
         (None, 6600): "7797badc66119f488ccb9b556aea1a85b7707425f61ec06d8757e902cf8e757d", ("full", 6600): refused,
         ("bounded", 6600): bounded, (None, 9000): fits, ("full", 9000): fits, ("bounded", 9000): bounded,

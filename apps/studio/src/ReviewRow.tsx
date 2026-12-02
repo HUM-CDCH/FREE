@@ -37,7 +37,7 @@ const grid = 'grid w-full grid-cols-[18px_minmax(0,1fr)_auto] items-start gap-x-
 
 /** A row while the run reads: the review row's height, a placeholder or a muted candidate (also the text a call has
  *  written so far), never a value. */
-function ProgressRow({ row }: { row: RailRow }) {
+function ProgressRow({ row, onPreview }: { row: RailRow; onPreview?: (() => void) | undefined }) {
   const streamed = row.kind === 'reading' && row.value !== null && row.value !== ''
   return (
     <div className={`${grid} animate-fadeup`}>
@@ -48,7 +48,8 @@ function ProgressRow({ row }: { row: RailRow }) {
           ? <span className="line-clamp-2 text-content font-medium text-ink-faint italic [overflow-wrap:anywhere]">{streamed ? reviewedValueSummary(null, row.value) : rowText(row)}</span>
           : <span role="img" aria-label={row.kind === 'reading' ? 'Reading' : 'Queued'} className="mt-1 block h-3 w-24 rounded-sm bg-line motion-safe:animate-pulse" />}
       </span>
-      {row.kind === 'checking' || row.chip ? <span className="h-5.5 text-compact font-medium text-ink-muted">{row.chip?.text ?? 'checking'}</span> : <span />}
+      {onPreview ? <Button aria-label={`Preview source for ${row.name}`} onClick={onPreview}>Preview source</Button>
+        : row.kind === 'checking' || row.chip ? <span className="h-5.5 text-compact font-medium text-ink-muted">{row.chip?.text ?? 'checking'}</span> : <span />}
     </div>
   )
 }
@@ -59,6 +60,7 @@ export type ReviewRowProps = {
   pinned: boolean
   rowRef?: Ref<HTMLButtonElement>
   onSelect: () => void
+  onPreview?: (() => void) | undefined
   /** Decisions are open here: not saved, not saving, not a read-only attempt. */
   canDecide: boolean
   saved: boolean
@@ -85,9 +87,9 @@ export type ReviewRowProps = {
 }
 
 /** One value, and when selected its expansion: one tinted surface, no card. */
-export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, canDecide, saved, editing, node,
+export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onPreview, canDecide, saved, editing, node,
   onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, closable = false, proposed = null }: ReviewRowProps) {
-  if (row.kind === 'reading' || row.kind === 'checking' || row.kind === 'queued') return <ProgressRow row={row} />
+  if (row.kind === 'reading' || row.kind === 'checking' || row.kind === 'queued') return <ProgressRow row={row} onPreview={onPreview} />
   const expansionId = `expansion-${row.key}`
   const reviewable = row.retained?.reviewable ?? false
   const fillable = row.retained?.fillable ?? false

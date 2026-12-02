@@ -295,6 +295,8 @@ entry point.
 
 ## Verification
 
+Run the release gates on Linux. On Windows, use a checkout and dependencies inside WSL 2 for the unit, safety, service and durable replay suites. The worker uses POSIX file locks, and the sealed replay compares PDF geometry produced by the Linux build.
+
 `pnpm test` is the fast unit/static aggregate. It does not require a running
 FREE stack, PostgreSQL, a browser, or a live model. Run the other checks
 deliberately according to their infrastructure and mutation boundaries:
