@@ -2870,7 +2870,7 @@ it.each([['edited',false],['approved',false],['edited',true],['approved',true]] 
   const page=skeletPage({revision:1,feedbackVersion:1,decision:{action:complete?'APPROVED':'PENDING',approvedCells,editedCells,evidence:[],included:false}})
   page.feedbackVersion=1
   page.values[0]={...page.values[0]!,modelValue:{art:null,dele:[{nr:'1',note:'Tooth'}]},reviewRevision:1,approvedCells,editedCells}
-  page.values.push(reviewValue('next','Next field') as DurablePage['values'][number])
+  page.values.push(reviewPage().values[1]!)
   page.total=2
   page.reviewCounts={required:2,approved:Number(complete),edited:0,rejected:0,toCheck:complete?1:2}
   vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},page} as never)
