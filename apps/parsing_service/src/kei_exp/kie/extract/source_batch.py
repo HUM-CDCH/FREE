@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from itertools import groupby
 
 from kei_exp.kie.extract.calls import complete
@@ -26,8 +27,7 @@ item. Page furniture is excluded between segments. Obey each field's scope: a fi
 organization or fact takes only that value even if a segment lists several. A segment that holds a title and
 prose is too broad for the title; a byline with several people is too broad for one name. Use "@17|exact text"
 for the short value inside segment 17, or "@17..22|first words|last words" for a longer partial span.
-Both boundaries must be unique, exact and include all requested characters. For a continuous string with NO
-separator between blocks, add ~ to the range address, e.g. "@17..22~". You can also give the literal value.
+Both boundaries must be unique, exact and include all requested characters. You can also give the literal value.
 Check the document's initial information for requested metadata before returning null. Use the bare @address
 only if the ENTIRE segment is the requested value. Keep numbers and normalized values in their proper types.
 In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
@@ -146,23 +146,21 @@ def source_link(path, selection, tools):
 
 def select_pointer(value, tools, row_ids):
     address, separator, bounds = value.partition("|")
-    tight = address.endswith("~")
-    match = POINTER.fullmatch(address.removesuffix("~"))
+    match = POINTER.fullmatch(address)
     if not match:
         raise ValueError("unrecognized source selection")
     first, last = int(match[1]), int(match[2] or match[1])
     if not 1 <= first <= last <= len(tools.passages) or any(i in row_ids for i in range(first, last + 1)):
         raise ValueError("selection outside the offered body")
     begin, finish = tools.passages[first - 1].id, tools.passages[last - 1].id
-    join = "tight" if tight else None
     if not separator:
-        return tools.extract(begin, finish, join=join)
+        return tools.extract(begin, finish, join="script")
     # The separator can itself be printed in an OCR table or title.
     if first == last and bounds in tools.passages[first - 1].text:
         return tools.extract(begin, finish, text=bounds)
     prefix, separate_ends, suffix = bounds.partition("|")
     if separate_ends:
-        return tools.extract(begin, finish, prefix=prefix, suffix=suffix, join=join)
+        return tools.extract(begin, finish, prefix=prefix, suffix=suffix, join="script")
     return tools.extract(begin, finish, text=prefix)
 
 
@@ -235,47 +233,108 @@ def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None):
     return root, [source_link(path, sel, tools) for path, sel in selections.items()]
 
 
-def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter, calls, links):
-    missing = [n for n in nodes if n.type in TEXT_TYPES and n.allowed_values is None
-               and n.evidence_policy != "derived" and root.get(n.name) is None]
+def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter, calls, links, issues):
+    fields = [n for n in nodes if n.type in TEXT_TYPES and n.allowed_values is None
+              and n.evidence_policy != "derived" and (root.get(n.name) is None
+              or isinstance(root[n.name], str) and len(root[n.name]) <= 512)]
+    missing = [n.name for n in fields if root.get(n.name) is None]
     if not missing:
         return
-    related = [n for n in nodes if n.type in TEXT_TYPES and n.allowed_values is None
-               and n.evidence_policy != "derived" and isinstance(root.get(n.name), str) and len(root[n.name]) <= 512]
-    known = {n.name: root[n.name] for n in related}
-    fields = [*missing, *related]
-    instruction = "\n".join((GUARDRAIL, READ, f"Document: {schema.record_description}", *notes(fields),
-        "Resolve the missing fields in their record context. Follow printed markers and footnotes when one "
-        "field belongs to a person or entity named in another. For an existing field return null unless "
-        "its current value includes other entities outside the field's scope; in that case select only "
-        "the requested part. Return a precise source selection for each correction, or null when ambiguous.",
-        "Missing: " + ", ".join(n.name for n in missing), "Current fields: " + json.dumps(known, ensure_ascii=False)))
-    output = json_schema(fields)
+    known = {n.name: root[n.name] for n in fields if n.name not in missing}
+    # Re-read the surrounding source independently of the first reader's proposed values.
+    requested = [n for n in fields if n.name in missing or n.instruction_description]
+    anchored = [link for link in links if len(link.path) == 3 and link.path[-1] in known]
+    related = [link for link in anchored if any(n.name == link.path[-1] for n in requested)] or anchored
+    pages = {link.page for link in related}
+    excluded = set(row_ids)
+    if pages:
+        excluded.update(i for i, p in enumerate(tools.passages, 1) if p.page not in pages)
+        body = "\n".join(f"@{i} [page {p.page}, {p.label}] {p.text}" for i, p in enumerate(tools.passages, 1)
+                         if i not in excluded)
+    instruction = "\n".join((json.dumps({n.name: n.instruction_description or n.type for n in requested}, ensure_ascii=False),
+        "Resolve the relationships requested by the field descriptions using the supplied document. First "
+        "identify the specific people, objects or entities meant by the descriptions, respecting their scope. "
+        "Inspect any explicit statement about shared status. Then trace the "
+        "printed linking markers from each identified subject to its requested values. Distinguish an absent "
+        "value from an ambiguous choice between supported values. For each subject report its individual "
+        "values for every affected field, including the field identifying the subject. Use @N for a whole "
+        "segment or @N|exact unique substring for part of it. Never combine several subjects in one pointer. "
+        "Group equally eligible subjects only if a source statement establishes their shared role. Cite that "
+        "statement in basis and explain its significance. For an unambiguous recovery use one subject. "
+        "Omit fields unsupported by the source.", "Missing: " + ", ".join(missing)))
+
+    def obj(**props):
+        return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+
+    value_spec = obj(field={"enum": [n.name for n in requested]}, source={"type": "string"})
+    subject = obj(name={"type": "string"}, values={"type": "array", "items": value_spec})
+    group = obj(subjects={"type": "array", "items": subject}, basis={"type": ["string", "null"]},
+                explanation={"type": "string"})
+    output = obj(groups={"type": "array", "items": group})
     budget = min(1024, counter.context_tokens - counter.request_tokens(instruction, body, output))
     if budget < 128:
         return
-    answer, attempts = complete(chat, stage="grounding", record=0, system=instruction, user=body, schema=output,
+    answer, attempts = complete(chat, stage="arbitration", record=0, system=instruction, user=body, schema=output,
                                 counter=counter, max_tokens=budget, minimum_reply_tokens=128, require_object=True)
-    calls.extend(attempts)
-    if not attempts[-1].ok or not isinstance(answer, dict):
+    calls.extend(replace(call, recovered=True) if not call.ok else call for call in attempts)
+    decisions = {}
+    try:
+        if not attempts[-1].ok or not isinstance(answer, dict) or not isinstance(answer.get("groups"), list):
+            raise ValueError
+        groups = answer["groups"]
+        for i, group in enumerate(groups):
+            if not isinstance(group["subjects"], list) or not isinstance(group["explanation"], str):
+                raise ValueError
+            for j, member in enumerate(group["subjects"]):
+                if not isinstance(member["name"], str) or not isinstance(member["values"], list):
+                    raise ValueError
+                for k, item in enumerate(member["values"]):
+                    if not isinstance(item["source"], str):
+                        raise ValueError
+                    decisions.setdefault(item["field"], []).append((i, j, k, item["source"]))
+    except (KeyError, TypeError, ValueError):
+        issues.append(Issue("text_review_incomplete", "The optional source check could not finish.", 0))
         return
-    for node in fields:
-        pointer = answer.get(node.name)
-        if not isinstance(pointer, str) or not pointer.startswith("@"):
+    for node in requested:
+        name = node.name
+        choices = decisions.get(name, [])
+        if not choices or len({i for i, j, k, pointer in choices}) != 1:
             continue
+        path = ("records", 0, name)
         try:
-            selection = select_pointer(pointer, tools, row_ids)
-            link = source_link((node.name,), selection, tools)
-        except (KeyError, ValueError):
-            continue
-        if node.name in known:
-            if selection["value"] == known[node.name] or selection["value"] not in known[node.name]:
+            candidates = [select_pointer(pointer, tools, excluded) for _, _, _, pointer in choices]
+            replacements = [source_link((name,), selected, tools) for selected in candidates]
+            values = [selected["value"] for selected in candidates]
+            if name in known and not any(value in known[name] for value in values):
                 continue
-            links[:] = [link for link in links if link.path != ("records", 0, node.name)]
-        root[node.name] = selection["value"]
-        links.append(link)
-        if isinstance(root, Reading) and isinstance(answer, CapturedAnswer):
-            root.sources[(node.name,)] = [answer.source((node.name,), root[node.name])]
+            i, j, k, _ = choices[0]
+            value = values[0]
+            if len(choices) > 1:
+                group = groups[i]
+                if (not isinstance(group.get("basis"), str) or not group["explanation"].strip()
+                        or len({j for _, j, _, _ in choices}) != len(group["subjects"]) or len(set(values)) < 2):
+                    continue
+                basis = select_pointer(group["basis"], tools, excluded)["spans"]
+                spans = sorted((s["segment"], s["start"], s["end"]) for selected in candidates for s in selected["spans"])
+                if (any(basis == c["spans"] for c in candidates)
+                        or any(a[0] == b[0] and a[2] > b[1] for a, b in zip(spans, spans[1:]))):
+                    continue
+                refs = ", ".join(f"{seg}[{start}:{end}]" for seg, start, end in spans)
+                why = ", ".join(f"{s['segment']}[{s['start']}:{s['end']}]" for s in basis)
+                issues.append(Issue("ambiguous_scalar", f"{group['explanation'].strip()} "
+                                    f"Alternatives in {refs}. Supporting statement in {why}.", 0, path))
+                value, replacements = None, []
+            elif len(groups[i]["subjects"]) != 1 or value == known.get(name):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        links[:] = [link for link in links if link.path != path]
+        links.extend(replacements)
+        root[name] = value
+        if isinstance(root, Reading):
+            root.sources.pop((name,), None)
+            if value is not None and isinstance(answer, CapturedAnswer):
+                root.sources[(name,)] = [answer.source(("groups", i, "subjects", j, "values", k, "source"), value)]
 
 
 def list_boundaries(rows, answers, shape, field):
@@ -396,7 +455,7 @@ def read_items(rows, shape, field, tools, joins, cuts, numbered):
             number = int(match[digits])
             links.append(source_link((*path, shape[1]), label, tools))
             start += match.end()
-        selected = tools.extract(first.id, last.id, start=start, end=end)
+        selected = tools.extract(first.id, last.id, start=start, end=end, join="script")
         text = selected["value"]
         items.append(({shape[0]: text, **({shape[1]: number} if shape[1] else {})} if shape[0] else text))
         links.append(source_link((*path, shape[0]) if shape[0] else path, selected, tools))
@@ -454,19 +513,22 @@ def read_source_batch(evidence, schema, chat, counters):
                 + "\n".join(render(idx,p) for idx,p in neighbours) + "\nTHIS BATCH:\n"
                 + "\n".join(render(idx,p) for idx,p in chunk))
         inputs.append(("arbitration", LIST, text, pick_schema, chunk))
+    # One bulk list needs only its marker beside scalar fields; give the root all remaining output space.
+    compact = rows and len(shapes) == 1 and all(n.type not in ("array", "object") or n.name in shapes for n in nodes)
+    root_reserve = 512 if compact else 4096
     planned = []
     for stage, system, user, output, chunk in inputs:
         counter = counters["fields" if stage == "record" else "reasoning"]
         counted = counter.request_tokens(system, user, output)
         available = counter.context_tokens - counted
-        if available < (4096 if chunk is None else 1024):
+        if available < (root_reserve if chunk is None else 1024):
             return refused()
         planned.append((stage, system, user, output, chunk, counter, available if chunk is None else 1024))
     answers, body_answer, waiting, failed = [], None, False, False
     for stage, system, user, output, chunk, counter, budget in planned:
         try:
             answer, attempts = complete(chat, stage=stage, record=0, system=system, user=user, schema=output,
-                                        counter=counter, max_tokens=budget, minimum_reply_tokens=4096 if chunk is None else 1024,
+                                        counter=counter, max_tokens=budget, minimum_reply_tokens=root_reserve if chunk is None else 1024,
                                         require_object=True,
                                         page=evidence.passages[0].page if chunk is None else chunk[0][1].page)
         except NeedsCall:
@@ -505,7 +567,7 @@ def read_source_batch(evidence, schema, chat, counters):
             check_boundaries(rows, joins, cuts, name, schema, chat, counters["reasoning"], calls)
             root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered)
             links.extend(item_links)
-        check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links)
+        check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links, issues)
         return root, links, segments, calls, issues
     except (ValueError, KeyError, TypeError, IndexError) as error:
         return refused(str(error))

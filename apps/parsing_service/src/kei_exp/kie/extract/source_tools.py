@@ -8,6 +8,7 @@ a boundary string the offset must agree with the anchor. A single fragment remai
 printed-text convention as the linker; raw slices always preserve the original text. An explicit ordered
 segments list selects just those pieces. Every skipped segment is named in excluded and remains readable.
 For an unspaced continuation, grep and extract accept join="tight": no separator is inserted between blocks.
+Extract with join="script" suppresses the inserted separator between characters of unspaced scripts.
 Tight extraction preserves even whitespace and punctuation inside the fragments. To select a short exact
 literal in one segment or cell use extract(first, text=...). An optional offset disambiguates a repetition.
 """
@@ -18,7 +19,7 @@ from itertools import islice, pairwise
 
 from kei_exp.kie.extract.contexts import FURNITURE
 from kei_exp.kie.extract.grounding import running_footer_copies
-from kei_exp.kie.extract.locate import normalise, printed
+from kei_exp.kie.extract.locate import normalise, printed, unspaced
 
 READ_SIZE = 1200
 MATCHES = 16
@@ -263,7 +264,7 @@ class SourceTools:
 
     def extract(self, first, last=None, prefix=None, suffix=None, cell=None, start=None, end=None, segments=None,
                 join=None, text=None):
-        glue = separator(join)
+        glue = separator(None if join == "script" else join)
         explicit = None
         if segments is not None:
             if not isinstance(segments, list) or not segments:
@@ -327,9 +328,13 @@ class SourceTools:
                 raise ValueError("empty, reversed or incomplete boundaries")
             spans.append(span(p.id, offset + a, offset + b))
             raw.append(text[a:b])
-        value = glue.join(raw)
-        if glue and len(raw) > 1:
-            value = printed(value)
+        if join == "script" and len(raw) > 1:
+            value = printed(raw[0] + "".join(("" if unspaced(a[-1]) and unspaced(b[0]) else "\n") + b
+                                             for a, b in pairwise(raw)))
+        else:
+            value = glue.join(raw)
+            if glue and len(raw) > 1:
+                value = printed(value)
         return {"value": value, "raw": raw, "spans": spans,
                 "excluded": [p.id for p in passages if p.id in excluded],
                 "before": self._context(selected[0], spans[0]["start"], -1, cell),

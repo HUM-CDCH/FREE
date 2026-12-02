@@ -30,6 +30,7 @@ def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_
         assert "Museum archive" in user
         return {"title": "@1|Museum | Ledger", "entries": "@rows"}
     counter = WordCounter()
+    counter.context_tokens = 2500  # The root can fit its title and list marker with under 4,096 tokens remaining.
     root, links, sources, calls, issues = read_source_batch(doc, SCHEMA, CountingChat(reply),
                                                            {"fields": counter, "reasoning": counter})
     assert not issues and len(calls) == 3 and root["title"] == "Museum | Ledger"
@@ -96,7 +97,11 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
             assert data["passages"] == {"3.2": "West previously held 20 items.", "4.1": "West now holds 25 items."}
             return {key: claim["proposed"].startswith("West") for key, claim in data["claims"].items()}
         assert "Answer each field question independently" in system
-        assert "West" in data["claims"]["0"]["item"][0]
+        if len(data["claims"]) > 3:
+            from kei_exp.kie.extract.llm import Reply
+            return Reply('{"0":', 10, 4, "length", 0)
+        if data["claims"]["0"]["field"][0] == "groups":
+            assert "West" in data["claims"]["0"]["item"][0]
         assert data["passages"]["3"] == "3.1 Disclaimer.\n3.2 West previously held 20 items."
         assert data["passages"]["4"] == "4.1 West now holds 25 items.\n4.2 Notes follow."
         assert all("value" not in claim and "proposed" not in claim for claim in data["claims"].values())
@@ -119,7 +124,10 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
             {"segment": doc.passages[2].id, "start": len("Disclaimer. "), "end": len(doc.passages[2].text)},
             {"segment": doc.passages[3].id, "start": 0, "end": len("West now holds 25 items.")}]
     assert ("groups", 1, "delta") not in by_path and ("conclusion",) not in by_path
-    assert len(fields.calls) == 1 and len(reason.calls) == 2
+    assert len(fields.calls) == 1 and len(reason.calls) == 4
+    failed = [c for c in result["calls"] if not c["ok"]]
+    assert len(failed) == 1 and failed[0]["recovered"] and failed[0]["stage"] == "arbitration"
+    assert result["completion"]["processing"]
 
 
 def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_value():
@@ -146,3 +154,31 @@ def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_val
         assert result["records"] == [{"period": "Q1", "delta": None}]
         assert [link["path"] for link in result["evidence"]] == [["records", 0, "period"]]
         assert "derived_unavailable" in [issue["code"] for issue in result["issues"]]
+
+
+def test_shared_single_role_requires_distinct_candidates_and_a_source_for_the_tie():
+    schema = Schema.model_validate({"recordDescription": "A workshop register", "schemaNodes": [
+        {"id": "c", "name": "chair", "type": "string", "description": "Name of the sole chair."},
+        {"id": "o", "name": "office", "type": "string", "description": "The office of that chair."},
+        {"id": "t", "name": "title", "type": "string", "description": "The title."}]})
+    doc = evidence([*passages(["Register", "Kai and Lin", "Kai and Lin share the chair equally.", "Kai: East", "Lin: West"]),
+                    *passages(["Appendix"], page=2)])
+
+    def reply(system, user, output):
+        if "Missing: " not in system:
+            return {"chair": "@2", "office": None, "title": "@1"}
+        assert "Appendix" not in user
+        return {"groups": [{"subjects": [
+            {"name": name, "values": [{"field": "chair", "source": "@2|" + name},
+                                      {"field": "office", "source": office},
+                                      {"field": "title", "source": title}]}
+            for name, office, title in [("Kai", "@4|East", "@1"), ("Lin", "@5|West", "@6")]],
+            "basis": "@3", "explanation": "The register appoints two equal chairs."}]}
+
+    counter = WordCounter()
+    root, links, _, _, issues = read_source_batch(doc, schema, CountingChat(reply),
+                                                  {"fields": counter, "reasoning": counter})
+    assert root == {"chair": None, "office": None, "title": "Register"}
+    assert [link.path for link in links] == [("records", 0, "title")]
+    assert {(i.code, i.path[-1]) for i in issues} == {("ambiguous_scalar", "chair"), ("ambiguous_scalar", "office")}
+    assert all("p1_s2[" in i.detail for i in issues)
