@@ -47,12 +47,14 @@ const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
 const ACTIVE:ReadonlySet<string>=new Set(['QUEUED','RUNNING','PAUSING','STOPPING'])
 
-function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,foreign=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellSaved,onCellReload,drafts,order,notice,onKeep}:{
+function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,foreign=false,firstSource=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellSaved,onCellReload,drafts,order,notice,onKeep}:{
   id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onClose:()=>void;
   /** Shared list and one-by-one order. */
   order?:{priority:boolean;onToggle:()=>void};notice?:ReviewMove|null;onKeep?:(reason:string)=>void;
   /** The results shown now hold another version of this value; the open review stays on its own. */
   newer?:boolean;
+  /** The live scalar has its first source in a newer snapshot of the same reading. */
+  firstSource?:boolean;
   /** Other results than this review's are shown (History): it is read-only (`readOnly`), keeps its draft and can be closed. */
   foreign?:boolean;
   focus:boolean;onNext:()=>void;onPrevious:()=>void;onGo:(key:string)=>void;
@@ -83,6 +85,10 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   // transition, since a save in flight ignores it. Not while the whole value is being edited: that save replaces the
   // whole field, so it keeps the revision its text was typed against and the server refuses it (the compare panel).
   useEffect(()=>{if(state.status==='active'&&!editing&&reviewRevision(value)>reviewRevision(state.context.value))send({type:'rebase',value})},[value,state,send,editing])
+  // Open the snapshot that owns the source. An editor or a pending decision keeps its original snapshot.
+  useEffect(()=>{
+    if(firstSource&&!editing&&state.matches('viewing'))onGo(value.id)
+  },[firstSource,editing,state,onGo,value.id])
   const savePending=savingCell||state.matches('saving')||state.matches('undoing')||state.matches('saved')
   useEffect(()=>{if(!savePending)onSaveEnd()},[savePending,onSaveEnd])
   // A new assessment changes the reason shown in an open detail without replacing its decision or draft.
@@ -879,6 +885,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // The open review stays in its row while newer results arrive (moving it would lose an open edit); only a value the
   // results shown do not hold opens above the list.
   const shownVersion=review?page.values.find(value=>value.id===review.value.id):undefined
+  const firstSource=Boolean(review&&shownVersion&&livePage&&review.opened==='latest'&&page.snapshotVersion>review.version
+    &&review.value.node.type!=='object'&&review.value.node.type!=='array'&&!review.value.disagreement?.length
+    &&reviewRevision(review.value)===reviewRevision(shownVersion)&&sameValue(review.value,shownVersion)
+    &&!valueEvidenceLink(review.value)&&valueEvidenceLink(shownVersion))
   const inline=Boolean(shownVersion)
   // Picking a part of the open value shows its Evidence once, as choose does a value's; one by one, the follow does.
   const pick:PartPick|undefined=review&&reviewParts.length?{valueId:review.value.id,selected:chosenPart?.key??null,
@@ -958,7 +968,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     .filter(row=>row.kind==='to-check'&&(blocked.has(row.key)||confirmed.has(row.key))).map(row=>row.key)).size
   const valuesLeft=Math.max(0,counts.toCheck-savingOpenOwners)
   const valueReview=review&&<ValueReview part={chosenPart} pick={pick} onCellReload={reloadCells} onCellSaved={onCellSaved} drafts={drafts} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
-    recordLabel={recordOf(review.value.id)} newer={Boolean(shownVersion)&&page.snapshotVersion>=review.version&&!sameValue(review.value,shownVersion!)} foreign={review.foreign} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} valuesLeft={valuesLeft} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
+    recordLabel={recordOf(review.value.id)} firstSource={firstSource} newer={Boolean(shownVersion)&&page.snapshotVersion>=review.version&&!sameValue(review.value,shownVersion!)} foreign={review.foreign} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} valuesLeft={valuesLeft} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
     sameSnapshot={sameSnapshot} order={order} notice={focus&&sameSnapshot?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
     menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical||review.foreign||Boolean(syncMessage)}/>
   const linkedKeys=new Set(passageKeys.flatMap(key=>[key,markValueId(key)]))
