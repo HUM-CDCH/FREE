@@ -181,6 +181,10 @@ def test_text_is_found_without_its_brackets_only_when_asked(text, value, place):
     ("Ler(kar)sk\u00e5r fra (A) 7", "Lerkarsk\u00e5r fra A 7"),        # or inside a word
     ('Den (s\u00e5kaldte) "lange" h\u00f8j', "s\u00e5kaldte lange h\u00f8j"),    # quotation marks
     ("Photos (roll 1); 8-9", "roll 1: 8-9"),                 # other punctuation
+    ("Plates [12][34]", "1234"),                             # brackets between two identifiers
+    ("Photos (roll 1): 8.5", "roll 1: 8"),                   # a number cut at the edge of the match
+    ("Photos (roll 1): 1/2", "roll 1: 1"), ("Photos (ca.) 8.5 m", "5 m"), ("Depth (DNN) -5 m", "5 m"),
+    ("Range [1,2)", "Range (1,2]"), ("Range [1,2)", "Range 1,2"), ("Range ]0.5; 2[", "Range 0.5; 2"),  # an interval
 ])
 def test_ignoring_brackets_loosens_nothing_else(text, value):
     assert locate(one(text), value, unbracketed=True) == []
@@ -207,6 +211,9 @@ def test_a_url_broken_after_a_slash_is_found_joined_only_when_asked(text, value,
     ("Speed in km/ h, see p. 1/ 2.5", "km/h"), ("Ratio 1/ 2.5 of it", "1/2.5"),      # a slash outside a URL
     ("https://example.org/10.1000/j.abc. 2009.08", "https://example.org/10.1000/j.abc.2009.08"),  # a break after a dot
     ("https://example.org/ 10.1000/j.abc.2009", "https://example.org/10.1000/j.abc.2008"),        # another digit
+    ("https://example.org/ 03/05/2020 Next", "https://example.org/03/05/2020"),      # then a date
+    ("https://example.org/ 10.1000/j.abc.2 end", "https://example.org/10.1000/j.abc"),  # a shorter URL than printed
+    ("see https://example.org/files/a.pdf end", "https://example.org/ files/a.pdf"),    # a space the value adds
 ])
 def test_joining_a_broken_url_loosens_nothing_else(text, value):
     assert locate(one(text), value, unbroken=True) == []

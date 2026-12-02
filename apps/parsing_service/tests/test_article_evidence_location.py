@@ -168,6 +168,10 @@ CITATION = "Hale, R. Joints 24, 15 - 26. https://example.org/ 10.1000/j.abc.2009
     (f"{CITATION} {CITATION}", "https://example.org/10.1000/j.abc.2009.08.006", False, None),  # two places: neither
     ("Site: https://example.org/ accessed 3 May.", "https://example.org/accessed", False, None),  # a URL, then a word
     ("Site: https://example.org/ 2020. Then", "https://example.org/2020", False, None),            # then a year
+    ("Site: https://example.org/ 03/05/2020 Then", "https://example.org/03/05/2020", False, None),  # then a date
+    ("Site: https://example.org/ 10.1000/j.abc.2 x", "https://example.org/10.1000/j.abc", False, None),  # shorter
+    ("Site: https://example.org/ files/A1.pdf x", "https://example.org/files/a1.pdf", False, None),  # another case
+    ("Site: https://example.org/files/a.pdf x", "https://example.org/ files/a.pdf", False, None),  # a space added
 ])
 def test_a_url_broken_after_a_slash_is_the_joined_values_printing(text, value, verbatim, raw):
     """Article version 23."""

@@ -1400,6 +1400,9 @@ def test_a_document_value_printed_but_for_brackets_is_kept_unverified():
 
 @pytest.mark.parametrize(("value", "quote"), [
     ("roll 1: 2, 4, roll 2: 5-6", "Photographs (roll 1): 2-4, roll 2: 5-6"),
+    ("roll 1: 8", "Photographs (roll 1): 8.5"),          # brackets apart, the value still cuts a number
+    ("1234", "Plates [12][34]"),                          # nor do brackets join two identifiers
+    ("Range (1,2]", "Range [1,2)"),                       # nor may an interval change its ends
     ("roll 1: 2-4, roll 2: 5-7", "Photographs (roll 1): 2-4, roll 2: 5-6"),
     (PARAGRAPH.replace("had been", "has been"), PARAGRAPH),
 ])

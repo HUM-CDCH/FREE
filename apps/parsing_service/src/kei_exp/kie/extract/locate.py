@@ -207,20 +207,29 @@ def _spans(block: BlockText, raw_start: int, raw_end: int) -> list[Span]:
 
 
 BRACKETS = "()[]{}"
+_BOUND = r"\s*[+\-\u2212]?\d+(?:[.,]\d+)?\s*"
+# Two numbers between brackets of which one is square: which ends belong to the interval (`[1,2)`, `(0.5; 2]`, `]1,2[`).
+_INTERVAL = re.compile(r"(?:[\[\]]%s[,;]%s[)\]\[]|\(%s[,;]%s[\]\[])" % ((_BOUND,) * 4))
+_NUMERIC = r"\d+(?:[.,%s]\d+)*" % JOINERS
+_LEADING, _TRAILING = re.compile(_NUMERIC), re.compile(_NUMERIC + "$")
 
 
 def _unbracketed(view: _Normal) -> _Normal:
     """`view` without its brackets and the space one leaves doubled. A bracket inside a word or number stays: one with
-    a word character on both sides, also past one `.` or `,` (`12(3)`, `1.(5)`, `Ler(kar)`)."""
+    a word character on both sides, also past further brackets and one `.` or `,` (`12(3)`, `1.(5)`, `Ler(kar)`,
+    `[12][34]`); so do the two ends of a numeric interval."""
     def side(index: int, step: int) -> str:
         index += step
+        while 0 <= index < len(view.text) and view.text[index] in BRACKETS:
+            index += step
         if 0 <= index < len(view.text) and view.text[index] in ".,":
             index += step
         return view.text[index] if 0 <= index < len(view.text) else " "
+    ends = {end for match in _INTERVAL.finditer(view.text) for end in (match.start(), match.end() - 1)}
     text: list[str] = []
     ranges: list[tuple[int, int]] = []
     for index, char in enumerate(view.text):
-        if char in BRACKETS and not (_word(side(index, -1)) and _word(side(index, 1))):
+        if char in BRACKETS and index not in ends and not (_word(side(index, -1)) and _word(side(index, 1))):
             continue
         if char == " " and (not text or text[-1] == " "):
             continue
@@ -232,13 +241,22 @@ def _unbracketed(view: _Normal) -> _Normal:
     return _Normal("".join(text), tuple(ranges))
 
 
+def _whole_edges(text: str, start: int, end: int) -> bool:
+    """A match that starts or ends in a number takes that number whole, as `_whole_number` reads it: `roll 1: 8` is not
+    printed in `roll 1: 8.5`, nor `5 m` in `-5 m`."""
+    lead, trail = _LEADING.match(text, start, end), _TRAILING.search(text, start, end)
+    return ((lead is None or _whole_number(text, start, lead.end(), False)) and
+            (trail is None or _whole_number(text, trail.start(), end, trail.start() > start)))
+
+
 CLOSING = ".,;:)]}>\"'"  # punctuation that may end a token without being part of a URL's path
 
 
 def _unbroken(view: _Normal) -> _Normal:
     """`view` without the space after a slash inside a URL, where a line broke it: the token so far holds `://`, and
-    what follows up to the next space continues a URL: it holds a slash or a dot besides closing punctuation and
-    starts no URL of its own (`doi.org/ 10.1000/j.x.2009.`, never `example.org/ 2020.` or `example.org/ accessed`).
+    what follows up to the next space continues a URL: it holds a letter and a slash or a dot besides closing
+    punctuation, and starts no URL of its own (`doi.org/ 10.1000/j.x.2009.`, never `example.org/ 2020.`,
+    `example.org/ 03/05/2020` or `example.org/ accessed`).
     shortcut: text extraction prints a line break as a space, so a URL that ends in a slash before such a token is
     joined too; require a break once the parse records one."""
     text: list[str] = []
@@ -248,7 +266,8 @@ def _unbroken(view: _Normal) -> _Normal:
         if char == " ":
             end = view.text.find(" ", index + 1)
             rest = view.text[index + 1:end if end != -1 else len(view.text)].rstrip(CLOSING)
-            if url and text[-1] == "/" and ("/" in rest or "." in rest) and "://" not in rest:
+            if url and text[-1] == "/" and ("/" in rest or "." in rest) and "://" not in rest and any(
+                    each.isalpha() for each in rest):
                 continue
             url = False
         text.append(char)
@@ -263,12 +282,14 @@ def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = Non
     range of the block text, and `numeric` requires the occurrence to be a whole printed number. Several occurrences
     are alternatives, never one value. `unbracketed` compares both sides without their brackets (`roll 1: 8-9` occurs
     in `(roll 1): 8-9`); every other character still has to match, so no sign, separator, range or digit is loosened.
-    `unbroken` compares both sides with a URL broken after a slash joined (`_unbroken`)."""
+    A number at either edge of such a match is whole (`_whole_edges`). `unbroken` joins a URL the block breaks after a
+    slash (`_unbroken`), never one in `quote`, and the occurrence then ends its token but for closing punctuation: a
+    longer URL is not the shorter one."""
     needle, view = normalise(quote), normalise(block.text)
     if unbracketed:
         needle, view = _unbracketed(needle), _unbracketed(view)
     if unbroken:
-        needle, view = _unbroken(needle), _unbroken(view)
+        view = _unbroken(view)
     needle = needle.text
     if not needle:
         return []
@@ -281,6 +302,10 @@ def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = Non
         if (start > 0 and view.ranges[start - 1] == view.ranges[start]) or \
                 (end < len(view.text) and view.ranges[end] == view.ranges[end - 1]):
             continue  # part of what one source character expands to (`½` reads `1⁄2`) is not that character
+        stop = view.text.find(" ", end)
+        if unbracketed and not _whole_edges(view.text, start, end) or \
+                unbroken and view.text[end:stop if stop != -1 else len(view.text)].strip(CLOSING):
+            continue
         raw_start, raw_end = view.ranges[start][0], view.ranges[end - 1][1]
         if GAP in block.text[raw_start:raw_end]:
             continue
