@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { partKey, type ValuePart } from '../durableRailModel'
-import { PART_STATE_WORD, partState, type PartState, type PartsReview } from '../partReview'
+import { PART_STATE_WORD, editable, partState, type PartState, type PartsReview } from '../partReview'
 import { shownValue } from '../reviewVocabulary'
 import Button from './Button'
 import { ApprovedGlyph, DoubtGlyph, EditedGlyph, UndoGlyph } from './icons'
@@ -9,7 +9,7 @@ import ReviewedValueEditor from './ReviewedValueEditor'
 
 /** Picking a part of the shown value: each scalar is a button naming its part (`partKey` of `valueId` and its path).
  *  With `review`, each part also shows its state and the picked one can be approved or edited on its own; picking it
- *  again edits it, or chooses the whole value when it cannot be edited. */
+ *  again opens its editor, or unpicks it (the whole value is chosen) when it cannot be edited. */
 export type PartPick = { valueId: string; selected: string | null; parts: ReadonlyMap<string, ValuePart>; onPick: (key: string | null) => void; review?: PartsReview }
 type Path = readonly (string | number)[]
 
@@ -71,8 +71,8 @@ function CellDecision({ pick, part, node, formId }: { pick: PartPick; part: Valu
   return <div role="group" aria-label={`Decision for ${part.name}`} className={`flex min-w-0 items-center gap-2 ${formId ? 'justify-end' : 'flex-1'}`}>
     {/* The bar names its cell by row and column, as a table does. */}
     {!formId && <span className={`${said} max-w-[40%] shrink-0 font-mono text-ink-muted`} title={part.name}>#{Number(part.path.at(-2)) + 1} › {part.path.at(-1)}</span>}
-    {/* A cell approved meanwhile (another view) is undone before its retained draft can be saved. */}
-    {review.open && edit?.active && (!part.approved || part.edited) ? <>
+    {/* A cell approved meanwhile (another view) is undone before its retained draft can be saved (`editable`). */}
+    {edit?.active && editable(part) ? <>
       {!formId && <CellEditor pick={pick} part={part} node={node} formId={form} />}
       <span className={segments}>
         <button type="submit" form={form} title="Enter" className={segment}><ApprovedGlyph />Save{review.advance && <> and next <Kbd>↵</Kbd></>}</button>
@@ -127,7 +127,7 @@ function Display({ node, value, path = [], pick, formId }: {
     const key = partKey(pick.valueId, path), part = pick.parts.get(key), selected = pick.selected === key, linked = Boolean(part?.link)
     const state = stateOf(pick, part)
     // The picked cell reads as a field: picking it again edits it (an approved one is undone first).
-    const edit = pick.review?.open && part?.reviewable && (!part.approved || part.edited) ? pick.review.edit : undefined
+    const edit = pick.review?.open && part && editable(part) ? pick.review.edit : undefined
     const shown = shownValue(value)
     const glyph = <>{state === 'approved' && <ApprovedGlyph />}{state === 'edited' && <EditedGlyph />}{state === 'to-check' && <DoubtGlyph />}</>
     // The editor is the cell itself, made a field: the same box, glyph and wrapping.
@@ -227,7 +227,8 @@ function PartsSummary({ pick }: { pick: PartPick }) {
 }
 
 /** Display the saved value using its producing schema; absent cells stay visible. With `pick`, `path` is the value's
- *  result path and every scalar in it picks its part; picking the chosen one again chooses the whole value. */
+ *  result path and every scalar in it picks its part; picking the chosen one again opens its editor when it has one,
+ *  else chooses the whole value. */
 export default function ReviewedValueDisplay(props: {
   node: SchemaNode | null; value: unknown; path?: Path; pick?: PartPick
 }) {

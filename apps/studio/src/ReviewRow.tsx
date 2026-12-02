@@ -76,13 +76,15 @@ export type ReviewRowProps = {
   canUndoWhole?: boolean
   /** A decision is saving or the review is a saved one: the row and its edit wait, picking a part never does. */
   locked?: boolean
+  /** A locked row that can still be closed: its review belongs to results that are not the ones shown. */
+  closable?: boolean
   /** The change the chat proposes to this value, shown in place of the value until saved or discarded (ADR 0035). */
   proposed?: ProposedChange | null
 }
 
 /** One value, and when selected its expansion: one tinted surface, no card. */
 export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, canDecide, saved, editing, node,
-  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, proposed = null }: ReviewRowProps) {
+  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, closable = false, proposed = null }: ReviewRowProps) {
   if (row.kind === 'reading' || row.kind === 'checking' || row.kind === 'queued') return <ProgressRow row={row} />
   const expansionId = `expansion-${row.key}`
   const reviewable = row.retained?.reviewable ?? false
@@ -101,7 +103,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
   )
   return (
     <div className={`rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
-      <button ref={rowRef} type="button" disabled={locked} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
+      <button ref={rowRef} type="button" disabled={locked && !closable} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
         aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${!selected && earlySample ? ', From the rest of the document' : ''}${row.place ? `, ${row.place}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
         className={`${grid} min-h-7.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-accent animate-fadeup`}>
         <span className="flex h-4.5 items-center"><RowGlyph row={row} /><span className="sr-only">{stateLabel(row)}</span></span>

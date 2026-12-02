@@ -19,6 +19,9 @@ export const partState = (part: ValuePart, wholeApproved = false, document: Pars
   return partFlag(part, document) ? 'to-check' : 'unread'
 }
 
+/** A cell that can be edited on its own: an edited one again, one only approved (another view may have) once undone. */
+export const editable = (part: ValuePart) => Boolean(part.reviewable && (!part.approved || part.edited))
+
 export type PartsReview = {
   document?: ParsedDocument | null
   open: boolean
@@ -26,6 +29,6 @@ export type PartsReview = {
   advance?: boolean
   /** One cell, a row's or every open cell: one correction either way. */
   onApproval: (parts: readonly ValuePart[], approved: boolean) => void
-  /** The picked cell's own edit: `active` while its editor is open; `save` decides the cell with the researcher's value. */
+  /** The picked cell's own edit: `active` while its editor is shown; `save` decides the cell with the researcher's value. */
   edit?: { active: boolean; draft?: unknown; typed?: (text: string) => void; start: () => void; cancel: () => void; save: (part: ValuePart, value: unknown) => void }
 }
