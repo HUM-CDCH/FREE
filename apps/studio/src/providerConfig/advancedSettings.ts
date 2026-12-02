@@ -134,7 +134,7 @@ export type SettingChange = Readonly<{ label: string; from: string; to: string }
 export function settingsDelta(before: ArticleSettings | undefined, after: ArticleSettings): readonly SettingChange[] {
   const base = before ?? REFERENCE_ARTICLE
   return [
-    ...(before ? [] : [{ label: 'Article settings', from: 'Service defaults', to: 'Customized' }]),
+    ...(before ? [] : [{ label: 'One-record settings', from: 'Service defaults', to: 'Customized' }]),
     ...ARTICLE_SECTIONS.flatMap(({ keys }) => keys)
       .filter((key) => describeArticleValue(base, key) !== describeArticleValue(after, key))
       .map((key) => ({ label: CONTROL_LABELS[key], from: describeArticleValue(base, key), to: describeArticleValue(after, key) })),

@@ -51,6 +51,7 @@ import { strategyOf } from 'extraction/schema'
 import type { NavigableRoute } from './projectNavigation'
 import { browserStudioPath } from './studioUrl.js'
 import { extractionSchemaInitialName } from '../shared/schemaRevision.contract'
+import { CHOOSE_RECORD_SCOPE } from '../shared/recordScopeWords'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -492,11 +493,9 @@ export function DocumentWorkspace({
           return
         }
 
-        // Open at a readable paper width. PDF.js scales the canvas and the evidence layers together.
-        const availableWidth = containerRef.current?.clientWidth ?? 0
-        const naturalWidth = firstPage?.getViewport({ scale: 96 / 72 }).width
-        pdfViewer.currentScaleValue = naturalWidth && availableWidth > 32
-          ? String(Math.min(1, Math.min(724, availableWidth - 32) / naturalWidth))
+        // Open fitted to the pane width. PDF.js scales the canvas and the evidence layers together.
+        pdfViewer.currentScaleValue = firstPage && (containerRef.current?.clientWidth ?? 0) > 32
+          ? 'page-width'
           : String(pdfViewer.currentScale)
         setZoomPercent(Math.round(pdfViewer.currentScale * 100))
         setLoadState({ status: 'ready', pageCount: pdf.numPages })
@@ -866,7 +865,7 @@ export function DocumentWorkspace({
       const revision = await schema.prepareUse()
       if (!stillHere()) return
       // The saved revision's own scope decides what a run is; admission refuses any other.
-      if (revision.recordScope === null) throw new Error('Choose Article or Catalog in the template header before extraction.')
+      if (revision.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} in the template header before extraction.`)
       const strategy = strategyOf(revision.recordScope)
       const target = { sourceRepresentationId: targetSourceRepresentationId, schemaRevisionId: revision.schemaRevisionId }
       for (let round = 0; round < 2; round += 1) {
@@ -970,7 +969,7 @@ export function DocumentWorkspace({
     setProjectError(null)
     try {
       const revision = await schema.prepareUse()
-      if (revision.recordScope === null) throw new Error('Choose Article or Catalog first.')
+      if (revision.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} first.`)
       const strategy = strategyOf(revision.recordScope)
       let opened: Awaited<ReturnType<typeof openBatchExtraction>> | null = null
       for (let round = 0; round < 2 && !opened; round += 1) {
@@ -1041,7 +1040,7 @@ export function DocumentWorkspace({
             : !schemaReady
               ? 'Create a template in the chat first'
               : nextExtractionStrategy === null
-                ? 'Choose Article or Catalog in the template header'
+                ? `${CHOOSE_RECORD_SCOPE} in the template header`
                 : extraction.monitorError
                   ? 'Reconnect to check the original Extraction before starting another.'
                   : !extraction.canRun
@@ -1153,6 +1152,7 @@ export function DocumentWorkspace({
   // pdf.js lands a page at the pane's top edge, under the floating toolbar: step back by the pane's scroll padding.
   const goToPage = (page: number) => {
     if (!pdfViewer) return
+    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
     pdfViewer.currentPageNumber = page
     const container = containerRef.current
     if (container) container.scrollTop -= parseFloat(getComputedStyle(container).scrollPaddingTop) || 0
@@ -1213,6 +1213,7 @@ export function DocumentWorkspace({
               </button>
               {loadState.status === 'ready' ? (
                 <PagePager page={currentPage} pageCount={loadState.pageCount}
+                  // eslint-disable-next-line react-hooks/immutability -- goToPage sets a pdf.js command setter from an event, never during render
                   onNavigate={goToPage} />
               ) : (
                 <p role="status" aria-live="polite" className={`min-w-0 truncate text-compact font-medium ${loadState.status === 'error' ? 'text-danger' : 'text-ink-muted'}`}>
@@ -1240,6 +1241,7 @@ export function DocumentWorkspace({
                     aria-label="Reset zoom to 100%"
                     title="Reset zoom to 100%"
                     onClick={() => {
+                      // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
                       if (pdfViewer) pdfViewer.currentScale = 1
                     }}
                     className="min-w-11 cursor-pointer rounded-l-[7px] pl-2 pr-1 text-center text-secondary font-medium tabular-nums outline-none transition-colors hover:bg-surface-muted hover:text-ink"
@@ -1250,6 +1252,7 @@ export function DocumentWorkspace({
                     <DisclosureGlyph open />
                     <select aria-label="Zoom presets" title="Zoom presets" value="" className="absolute inset-0 w-full cursor-pointer opacity-0"
                       onChange={(event) => {
+                        // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
                         if (pdfViewer) pdfViewer.currentScale = Number(event.target.value) / 100
                       }}>
                       <option value="" disabled>Zoom level</option>
@@ -1273,6 +1276,7 @@ export function DocumentWorkspace({
                 <button type="button" aria-label="Fit page width" title="Fit page width"
                   className="tool-button size-8"
                   onClick={() => {
+                    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
                     if (pdfViewer) pdfViewer.currentScaleValue = 'page-width'
                   }}><FitWidthGlyph /></button>
               )}
@@ -1289,6 +1293,7 @@ export function DocumentWorkspace({
             <div className="relative flex min-h-0 flex-1">
               {loadState.status === 'ready' && pagesOpen && <PageNavigation
                 id={pageNavigationId} pageCount={loadState.pageCount} currentPage={currentPage}
+                // eslint-disable-next-line react-hooks/immutability -- goToPage sets a pdf.js command setter from an event, never during render
                 onNavigate={goToPage}
                 onClose={() => { setPagesOpen(false); pagesToggleRef.current?.focus() }}
                 thumbnails={thumbnails} />}

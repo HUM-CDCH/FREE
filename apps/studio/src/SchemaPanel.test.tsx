@@ -1388,7 +1388,7 @@ describe('template header (redesign §5)', () => {
     renderPanel({}, { recordScope: { value: 'document', onChange } })
     const scope = screen.getByLabelText('Record scope')
     expect(scope).toHaveValue('document')
-    expect(screen.getByRole('option', { name: 'Catalog · a collection of records' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Many records per document' })).toBeInTheDocument()
     fireEvent.change(scope, { target: { value: 'records' } })
     expect(onChange).toHaveBeenCalledWith('records')
   })
@@ -1398,20 +1398,20 @@ describe('template header (redesign §5)', () => {
     const setup = renderPanel({
       getRevision: async () => ({ ...schemaHistory[1], recordScope: 'document', recordDescription: 'One historical record.', schemaNodes: historicalNodes }),
     }, { recordScope: { value: 'records', onChange } })
-    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Catalog · a collection of records')
+    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Many records per document')
     chooseSchemaAction('History')
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
     expect(await screen.findByText('historical_place')).toBeInTheDocument()
 
     const scope = screen.getByLabelText('Record scope')
-    expect(scope).toHaveDisplayValue('Article · one object for the document')
+    expect(scope).toHaveDisplayValue('One record per document')
     expect(scope).toBeDisabled()
     fireEvent.change(scope, { target: { value: 'records' } })
     expect(onChange).not.toHaveBeenCalled()
     expect(setup.edits).toHaveLength(0)
 
     fireEvent.click(screen.getByRole('button', { name: 'Close preview' }))
-    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Catalog · a collection of records')
+    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Many records per document')
     expect(screen.getByLabelText('Record scope')).toBeEnabled()
   })
 
@@ -1420,14 +1420,14 @@ describe('template header (redesign §5)', () => {
     chooseSchemaAction('History')
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
     expect(await screen.findByText('historical_place')).toBeInTheDocument()
-    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Choose Article or Catalog')
+    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('One record or many?')
     expect(screen.getByLabelText('Record scope')).toBeDisabled()
   })
 
   it('asks for Article or Catalog while none is saved, and shows Boundaries only when given', () => {
     const { rerender } = renderPanel({}, { recordScope: { value: null, onChange: vi.fn() } })
     expect(screen.getByLabelText('Record scope')).toHaveValue('')
-    expect(screen.getByRole('option', { name: 'Choose Article or Catalog' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'One record or many?' })).toBeInTheDocument()
     expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
     rerender({}, { recordScope: { value: 'records', onChange: vi.fn() } })
     expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()

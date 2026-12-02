@@ -20,7 +20,12 @@ export type RunProgress = {
   reading: ReadonlySet<number>
   fields: readonly string[]
   startPage: number | null
+  /** The replies being generated for the records being read, shown in their placeholders. */
+  preview?: readonly FieldPreview[]
 }
+
+/** A model call's reply so far: its fields, and the paths still being written. Display only. */
+export type FieldPreview = {capture:string;record?:number|null;values:Record<string,unknown>;open:(string|number)[][]}
 
 /** One scalar part of an object or list value (a nested field, a table cell, a list entry) at its full result path, with
  *  the model link located to exactly that path. `key` names it among the marks: its value's id and its path. */
@@ -223,11 +228,15 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
   }
 }
 
-/** A field of a record still being read: a placeholder, never a value. */
-const placeholder = (ordinal: number, name: string): RailRow => ({
-  key: `reading:${ordinal}:${name}`, resultPath: ['records', ordinal, name], name, value: null, extracted: null, kind: 'reading',
-  link: null, chip: null, evidence: null, doubt: null, changed: false, page: null,
-})
+/** A field of a record still being read: a placeholder, or what its call has written so far; never a saved value. */
+const placeholder = (ordinal: number, name: string, streamed: readonly FieldPreview[] = []): RailRow => {
+  const call = streamed.find(each => Object.hasOwn(each.values, name))
+  return {
+    key: `reading:${ordinal}:${name}`, resultPath: ['records', ordinal, name], name, value: call?.values[name] ?? null, extracted: null, kind: 'reading',
+    link: null, chip: call?.open.some(path => path[0] === name) ? {text: 'writing', style: 'neutral'} : null,
+    evidence: null, doubt: null, changed: false, page: null,
+  }
+}
 
 export function durableRailModel(page: DurablePage, document: ParsedDocument | null, progress: RunProgress | null = null,
   fieldOrder: readonly string[] = []): RailModel {
@@ -272,8 +281,9 @@ export function durableRailModel(page: DurablePage, document: ParsedDocument | n
   const read = new Set([...groups.values()].map(record => record.index))
   const waiting = [...planned.values()].filter(record => !read.has(record.ordinal)).map((record): RailRecord => {
     const reading = progress!.reading.has(record.ordinal)
+    const streamed = progress!.preview?.filter(each => each.record === record.ordinal)
     return {key: `planned:${record.ordinal}`, index: record.ordinal, label: `Record ${record.ordinal + 1}`, page: record.page,
-      state: reading ? 'reading' : 'queued', toCheck: 0, rows: reading ? progress!.fields.map(name => placeholder(record.ordinal, name)) : []}
+      state: reading ? 'reading' : 'queued', toCheck: 0, rows: reading ? progress!.fields.map(name => placeholder(record.ordinal, name, streamed)) : []}
   })
   const start = progress?.startPage ?? null
   const distance = (record: RailRecord) => start === null || record.page === null ? 0 : Math.abs(record.page - start)
@@ -314,6 +324,6 @@ export function statusLine(state:DurableState,model:RailModel,article:boolean,fi
     case 'STOPPED': return {mark:'stopped',word:'Stopped',rest:kept?'· its saved values stay':'· nothing to review'}
     case 'FAILED': return {mark:'failed',word:'Failed',rest:'',failure:'Its saved values stay; Retry continues the unfinished work.'}
     default: return finalized?{mark:'saved',word:'Reviewed',rest:''}
-      :{mark:'completed',word:'Completed',rest:article?'· Article':`· Catalog · ${read===0?'no records found':`${read} ${read===1?'record':'records'}`}`}
+      :{mark:'completed',word:'Completed',rest:article?'· one record':`· ${read===0?'no records found':`${read} ${read===1?'record':'records'} found`}`}
   }
 }

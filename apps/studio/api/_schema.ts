@@ -7,9 +7,9 @@ import type { ChatHistory } from '../shared/schemaChat.contract.js'
  *  chosen (a schema suggested before the choice, or a batch suggestion). */
 export function recordScopeGuidance(recordScope: RecordScope | null | undefined): string {
   if (recordScope === 'document')
-    return 'The researcher chose Article: the whole source document is ONE record. "_description" defines the document as that one record; what repeats inside it (entries, people, events) belongs in arrays within the record.\n\n'
+    return 'The researcher said each source document holds ONE record (Studio says "one record per document"): the whole document is that record. "_description" defines the document as that one record; what repeats inside it (entries, people, events) belongs in arrays within the record.\n\n'
   if (recordScope === 'records')
-    return 'The researcher chose Catalog: the source document holds MANY records of the same kind (entries, items, rows), each extracted on its own. "_description" defines ONE such record and how to tell where each begins; the fields describe one record, never a list of all the records.\n\n'
+    return 'The researcher said each source document holds MANY records (Studio says "many records per document") of the same kind (entries, items, rows), each extracted on its own. "_description" defines ONE such record and how to tell where each begins; the fields describe one record, never a list of all the records.\n\n'
   return ''
 }
 

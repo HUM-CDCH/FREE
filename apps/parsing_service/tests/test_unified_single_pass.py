@@ -1,7 +1,8 @@
 """The entry call reads values for a Catalog record. Code links a located value as Evidence (`lexical`).
 
-A typed reading with an unmatched value or quote stays as an ungrounded proposal. The durable tests drive the
-real planner and `retained.publish_final` with the in-memory lease.
+A typed reading with an unmatched value or quote stays a proposal: ungrounded, or linked to its located quote alone
+where that quote does not print its value. The durable tests drive the real planner and `retained.publish_final` with
+the in-memory lease.
 """
 import json
 import re
@@ -118,14 +119,15 @@ def test_a_repaired_quote_does_not_rewrite_the_model_value():
     source = evidence(f"1. Adorf. {catalog.PARAGRAPH}")
     result, _ = extract(source, Model(source, entry=noted(candidate(near, near))), schema=NOTES)
     assert result["records"][0]["notes"] == near
-    assert not result["evidence"]
+    (link,) = result["evidence"]  # the repaired quote, as the source prints it: the model's value is not in it
+    assert (link["raw"], link["support"], link["verbatim"]) == (catalog.PARAGRAPH, "supporting", False)
     (proposal,) = result["proposed"]
     assert (proposal["value"], proposal["quote"], proposal["reason"]) == (
         near, catalog.PARAGRAPH, "value_not_in_quote")
     assert [issue["code"] for issue in result["issues"]] == ["quote_repaired"]
 
 
-def test_a_value_from_another_record_stays_ungrounded():
+def test_a_value_from_another_record_links_only_its_own_quote():
     source = evidence("1. Adorf. Material: Holz.\n2. Bdorf. Material: Stein.")
     result, _ = extract(source, Model(source, entry=lambda record, user, schema: {
         **fields(record, user, schema), "material": candidate("Stein", "Material: Holz") if "Adorf" in record
@@ -133,20 +135,28 @@ def test_a_value_from_another_record_stays_ungrounded():
     assert [record["material"] for record in result["records"]] == ["Stein", "Stein"]
     assert [(row["path"], row["reason"]) for row in result["proposed"]] == [
         (["records", 0, "material"], "value_not_in_quote")]
-    assert [link["path"] for link in result["evidence"] if link["path"][2] == "material"] == [
-        ["records", 1, "material"]]
+    assert [(link["path"][1], link["raw"], link["verbatim"]) for link in result["evidence"]
+            if link["path"][2] == "material"] == [(0, "Material: Holz", False), (1, "Stein", True)]
 
 
-def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values():
+@pytest.mark.parametrize("count", [2, 3])
+def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values(count):
+    """Printed in its quote (2) or not (3), such a value is a proposal by its policy and takes no Evidence."""
     schema = {"recordDescription": "One entry.", "schemaNodes": [
         {"id": "f", "name": "finds", "type": "array", "children": [
             {"id": "fn", "name": "name", "type": "string"},
             {"id": "fc", "name": "count", "type": "integer", "evidencePolicy": "unverified"}]}]}
     source = evidence("1. Hill. Find: bead (2) Find: cup (1)")
-    result, _ = extract(source, schema=schema)
-    assert result["records"][0]["finds"] == [{"name": "bead", "count": 2}, {"name": "cup", "count": 1}]
+
+    def entry(record, user, reply):
+        answer = fields(record, user, reply)
+        answer["finds"][0]["count"] = candidate(count, "(2)")
+        return answer
+    result, _ = extract(source, Model(source, entry=entry), schema=schema)
+    assert result["records"][0]["finds"] == [{"name": "bead", "count": count}, {"name": "cup", "count": 1}]
     assert {tuple(link["path"][2:]) for link in result["evidence"]} == {("finds", 0, "name"), ("finds", 1, "name")}
-    assert {each["reason"] for each in result["proposed"]} == {"evidence_policy_unverified"}
+    assert sorted((tuple(each["path"][2:]), each["reason"]) for each in result["proposed"]) == [
+        (("finds", 0, "count"), "evidence_policy_unverified"), (("finds", 1, "count"), "evidence_policy_unverified")]
 
 
 def test_disagreeing_located_readings_still_go_to_one_arbitration_that_names_them_located():

@@ -1,3 +1,4 @@
+import { CHOOSE_RECORD_SCOPE, RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { recordScopeOf, strategyOf } from 'extraction/schema'
 import {
@@ -36,7 +37,7 @@ type ExtractionSchemas = Awaited<ReturnType<typeof listExtractionSchemas>>
 
 /** The template select's value while fields are being suggested for the selection. */
 const SUGGEST = '__suggest_common_fields__'
-const STRATEGY_HELP = 'Article: one object for the whole document. Catalog: a collection of records.'
+const STRATEGY_HELP = `${RECORD_SCOPE_WORDS.document.long}: ${RECORD_SCOPE_WORDS.document.hint.toLowerCase()}. ${RECORD_SCOPE_WORDS.records.long}: ${RECORD_SCOPE_WORDS.records.hint.toLowerCase()}.`
 const control =
   'rounded-md border border-line bg-surface px-3 py-2 text-xs text-ink outline-none focus-visible:border-accent'
 
@@ -573,7 +574,7 @@ function StrategySelect({ strategy, disabled, blockedReason, onChange }: {
   const unchosen = !disabled && strategy === null
   return (
     <label className="text-[11px] font-semibold text-ink-muted" title={STRATEGY_HELP}>
-      Extraction Strategy
+      Records per document
       <select
         className={`${control} mt-1 block w-full font-normal`}
         aria-label="Batch extraction strategy"
@@ -583,8 +584,8 @@ function StrategySelect({ strategy, disabled, blockedReason, onChange }: {
         onChange={(event) => onChange?.(event.target.value as ExtractionStrategy)}
       >
         {strategy === null && <option value="" disabled>Choose…</option>}
-        <option value="ARTICLE">Article</option>
-        <option value="CATALOG">Catalog</option>
+        <option value="ARTICLE">{RECORD_SCOPE_WORDS.document.long}</option>
+        <option value="CATALOG">{RECORD_SCOPE_WORDS.records.long}</option>
       </select>
       {(blockedReason || unchosen) && (
         <span id="batch-extraction-strategy-help" className="mt-1 block font-normal">{blockedReason ?? STRATEGY_HELP}</span>
@@ -664,7 +665,7 @@ function PreparedTemplate({
           : collectionGate
             ? `Approve the template in the chat to run more than ${PILOT_BATCH_SELECTION_LIMIT} Source Documents.`
             : strategy === null
-              ? 'Choose Article or Catalog.'
+              ? `${CHOOSE_RECORD_SCOPE}.`
               // Run waits for the editor's save; a failed or conflicting one blocks it until the editor recovers.
               : saveStatus === 'error' || saveStatus === 'conflict'
                 ? 'The template has unsaved changes: resolve them above first.'
@@ -679,7 +680,7 @@ function PreparedTemplate({
     try {
       const admitted = await schema.prepareUse()
       // The saved revision's own scope decides what runs; admission refuses any other.
-      if (admitted.recordScope === null) throw new Error('Choose Article or Catalog before running.')
+      if (admitted.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} before running.`)
       const runStrategy = strategyOf(admitted.recordScope)
       const opened = await openBatchExtraction({
         projectContextId,

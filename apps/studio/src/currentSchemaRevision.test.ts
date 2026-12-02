@@ -321,7 +321,7 @@ describe('record scope', () => {
     expect(setup.events).not.toContain('edit')
     setup.controller.setRecordScope('records')
     expect(setup.controller.snapshot()).toMatchObject({ recordScope: 'records', extractableSchemaRevisionId: null })
-    expect(setup.messages).toEqual(['✎ Strategy changed to Catalog'])
+    expect(setup.messages).toEqual(['✎ Changed to many records per document'])
     await setup.controller.flush()
     expect(setup.appends).toEqual([{ expected: 1, definition: definition('site'), recordScope: 'records' }])
     expect(setup.controller.snapshot()).toMatchObject({ recordScope: 'records', extractableSchemaRevisionId: 'rev-2' })

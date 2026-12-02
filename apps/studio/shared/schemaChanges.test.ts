@@ -25,9 +25,9 @@ describe('summarizeSchemaRevision', () => {
 
   it('names an explicit Article or Catalog choice, and never reports an inherited scope as a change', () => {
     const tree = { recordDescription: 'One record.', schemaNodes: [{ id: 'a', name: 'site', type: 'string' as const }] }
-    expect(summarizeSchemaRevision({ ...tree, recordScope: null }, { ...tree, recordScope: 'records' })).toBe('Saved as Catalog')
+    expect(summarizeSchemaRevision({ ...tree, recordScope: null }, { ...tree, recordScope: 'records' })).toBe('Saved as many records per document')
     expect(summarizeSchemaRevision({ ...tree, recordScope: 'records' }, { ...tree, recordScope: 'document',
-      recordDescription: 'One article.' })).toBe('Saved as Article, 1 record description updated')
+      recordDescription: 'One article.' })).toBe('Saved as one record per document, 1 record description updated')
     expect(summarizeSchemaRevision({ ...tree, recordScope: 'records' }, { ...tree, recordScope: 'records' })).toBe('No structural changes')
   })
 

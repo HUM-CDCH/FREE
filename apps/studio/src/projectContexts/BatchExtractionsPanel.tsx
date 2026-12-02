@@ -25,6 +25,7 @@ import {
   BatchExtractionMembers,
 } from './BatchExtractionScreens'
 import BatchReviewGrid from './BatchReviewGrid'
+import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
 type Screen = 'history' | 'prepare' | 'members' | 'grid'
 
@@ -56,7 +57,8 @@ function methodChanged(error: unknown): error is BatchRequestError {
   return error instanceof BatchRequestError && error.code !== null && METHOD_REFUSALS.has(error.code)
 }
 
-const STRATEGY_NAME: Readonly<Record<ExtractionStrategy, string>> = { ARTICLE: 'Article', CATALOG: 'Catalog' }
+const STRATEGY_NAME: Readonly<Record<ExtractionStrategy, string>> = {
+  ARTICLE: RECORD_SCOPE_WORDS.document.long.toLowerCase(), CATALOG: RECORD_SCOPE_WORDS.records.long.toLowerCase() }
 
 function stamp(value: string): string {
   return new Date(value).toLocaleString(undefined, {
@@ -307,8 +309,8 @@ export default function BatchExtractionsPanel({
       : currentPinnedBatchSchema &&
           currentPinnedBatchSchema.recordScope !== recordScopeOf(openBatch.strategy)
         ? `Template Revision ${openBatch.schemaRevisionNumber} ${currentPinnedBatchSchema.recordScope === null
-          ? 'declares neither Article nor Catalog'
-          : `is saved as ${STRATEGY_NAME[strategyOf(currentPinnedBatchSchema.recordScope)]}`}, so this Batch Extraction cannot run again as ${STRATEGY_NAME[openBatch.strategy]}. Start a New Batch Extraction with the template and choose Article or Catalog there.`
+          ? 'does not say whether each document holds one record or many'
+          : `is saved as ${STRATEGY_NAME[strategyOf(currentPinnedBatchSchema.recordScope)]}`}, so this Batch Extraction cannot run again as ${STRATEGY_NAME[openBatch.strategy]}. Start a New Batch Extraction with the template and choose one record or many per document there.`
         : null
   // Read the pinned Schema Revision to check its record scope before Run again.
   useEffect(() => {

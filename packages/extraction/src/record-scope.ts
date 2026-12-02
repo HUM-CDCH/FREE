@@ -8,7 +8,8 @@ import { ExtractionError } from './errors.js'
 import { recordScopeOf, strategyOf, type RecordScope } from './schema.js'
 import type { ExtractionStrategy } from './types.js'
 
-const STRATEGY_LABEL: Record<ExtractionStrategy, string> = { ARTICLE: 'Article', CATALOG: 'Catalog' }
+/** The scope as the researcher reads it (Studio's words: by how many records each document holds). */
+const STRATEGY_LABEL: Record<ExtractionStrategy, string> = { ARTICLE: 'one record per document', CATALOG: 'many records per document' }
 
 /**
  * Refuses an Extraction Strategy the pinned Schema Revision's record scope does not name, before anything is started:
@@ -23,12 +24,12 @@ export function refuseRecordScope(
   if (recordScope === null)
     throw new ExtractionError(
       'record_scope_required',
-      `${subject} does not declare whether it extracts one Article or a Catalog of records. Choose Article or Catalog for the schema and save it before extracting.`,
+      `${subject} does not say whether each document holds one record or many. Choose one record or many per document for the template and save it before extracting.`,
     )
   if (recordScope !== recordScopeOf(strategy))
     throw new ExtractionError(
       'record_scope_mismatch',
-      `${subject} is saved as ${STRATEGY_LABEL[strategyOf(recordScope)]} (${recordScope} scope); it cannot run as ${STRATEGY_LABEL[strategy]}.`,
+      `${subject} is saved as ${STRATEGY_LABEL[strategyOf(recordScope)]}; it cannot run as ${STRATEGY_LABEL[strategy]}.`,
     )
 }
 

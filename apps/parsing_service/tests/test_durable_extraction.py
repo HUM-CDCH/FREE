@@ -261,8 +261,12 @@ def test_catalog_publishes_an_unmatched_reading_for_review():
     finish(lease, chat, lambda router, counter: run.dispatch(None, source, request, router, counter=counter))
 
     saved, = final_snapshot(lease)["values"]
-    assert (saved["modelValue"], saved["processing"], saved["grounding"], saved["evidence"]) == (
-        value, "saved", "ungrounded", [])
+    assert (saved["modelValue"], saved["processing"], saved["grounding"]) == (value, "saved", "grounded")
+    (link,) = saved["evidence"]  # its quote, where the model read it: the researcher is shown that place to check
+    assert (link["producer"]["raw"], link["producer"]["support"], link["producer"]["verbatim"]) == (
+        quote, "supporting", False)
+    running, final = linked_while_running(lease)  # shown while the run goes on, as an accepted value's is
+    assert running == final == {saved["id"]: saved["evidence"]}
 
 
 def linked_while_running(lease):

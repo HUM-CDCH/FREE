@@ -1169,7 +1169,7 @@ describe('BatchExtractionsPanel', () => {
   })
 
   it('waits for an Article or Catalog choice on a template that saved none, and saves it before the run', async () => {
-    const help = 'Article: one object for the whole document. Catalog: a collection of records.'
+    const help = 'One record per document: the whole document is described once, as a single record. Many records per document: each entry in the document (a row, an item, a person) becomes its own record.'
     const writes: Array<Record<string, unknown>> = []
     const posted: Array<Record<string, unknown>> = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1307,7 +1307,7 @@ describe('BatchExtractionsPanel', () => {
     await screen.findByLabelText('Extraction Template fields')
     await waitFor(() => expect(screen.getByLabelText('Batch extraction strategy')).toBeEnabled())
     fireEvent.change(screen.getByLabelText('Batch extraction strategy'), { target: { value: 'CATALOG' } })
-    expect(await screen.findByText('Saved advanced settings: Unified Catalog, defaults version 12')).toBeInTheDocument()
+    expect(await screen.findByText('Saved advanced settings: Many records per document, defaults version 12')).toBeInTheDocument()
     fireEvent.click(screen.getByText('Failed.pdf').closest('label')!.querySelector('input')!)
     fireEvent.click(await enabledRun('Run 1 Source Document'))
     await waitFor(() => expect(posted).toHaveLength(1))
@@ -2005,7 +2005,7 @@ describe('BatchExtractionsPanel', () => {
   it('explains a pinned Template Revision failure and retries its Run again scope check', async () => {
     let revisionReads = 0
     const failure = 'The pinned Template Revision could not be read.'
-    const refusal = 'Template Revision 1 is saved as Catalog, so this Batch Extraction cannot run again as Article. Start a New Batch Extraction with the template and choose Article or Catalog there.'
+    const refusal = 'Template Revision 1 is saved as many records per document, so this Batch Extraction cannot run again as one record per document. Start a New Batch Extraction with the template and choose one record or many per document there.'
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [batch] })
@@ -2033,10 +2033,10 @@ describe('BatchExtractionsPanel', () => {
   })
 
   it.each([
-    ['its revision declares neither Article nor Catalog', chosenRevision(null), null,
-      'Template Revision 1 declares neither Article nor Catalog, so this Batch Extraction cannot run again as Article. Start a New Batch Extraction with the template and choose Article or Catalog there.'],
+    ['its revision does not say whether each document holds one record or many', chosenRevision(null), null,
+      'Template Revision 1 does not say whether each document holds one record or many, so this Batch Extraction cannot run again as one record per document. Start a New Batch Extraction with the template and choose one record or many per document there.'],
     ['its revision is saved as the other strategy', chosenRevision('records'), null,
-      'Template Revision 1 is saved as Catalog, so this Batch Extraction cannot run again as Article. Start a New Batch Extraction with the template and choose Article or Catalog there.'],
+      'Template Revision 1 is saved as many records per document, so this Batch Extraction cannot run again as one record per document. Start a New Batch Extraction with the template and choose one record or many per document there.'],
     ['a later save replaced its revision', chosenRevision(), appendedRevisionId,
       'Template Revision 1 is no longer the current revision of Places, so this Batch Extraction cannot run again. Start a New Batch Extraction with the template instead.'],
   ])('does not offer Run again when %s, and says to start a new Batch Extraction', async (_case, revision, current, message) => {
@@ -2240,7 +2240,7 @@ describe('BatchExtractionsPanel', () => {
       expect(within(screen.getByLabelText('Extraction Template')).getByRole('option', { name: 'Suggested fields · Template Revision 1' })).toBeInTheDocument()
       // Revision 1 declares no scope: the researcher chooses, which appends revision 2 with it.
       expect(screen.getByRole('button', { name: 'Run 2 Source Documents' })).toBeDisabled()
-      expect(screen.getByText('Choose Article or Catalog.')).toBeVisible()
+      expect(screen.getByText('Choose whether each document holds one record or many.')).toBeVisible()
       fireEvent.change(screen.getByLabelText('Batch extraction strategy'), { target: { value: 'ARTICLE' } })
       await waitFor(() => expect(server.appends).toEqual([expect.objectContaining({ expectedRevisionNumber: 1, recordScope: 'document' })]))
 

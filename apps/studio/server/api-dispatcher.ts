@@ -17,6 +17,7 @@ const PARAMETERIZED: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/api\/extractions\/[^/]+\/durable(?:\/[^/]+){0,2}$/, 'durable_extractions'],
   [/^\/api\/extractions\/[^/]+\/durable\/values\/[^/]+\/cells$/, 'durable_extractions'],
   [/^\/api\/project-contexts\/[^/]+\/feedback$/, 'durable_extractions'],
+  [/^\/api\/source-document-search$/, 'source_document_search'],
   [SOURCE_DOCUMENT_ROUTE, 'source_documents'],
   [SOURCE_DOCUMENT_REOPEN_ROUTE, 'document_reopen'],
   [/^\/api\/project-contexts\/[^/]+\/source-documents\/[^/]+\/history(?:\/value)?$/, 'durable_extractions'],

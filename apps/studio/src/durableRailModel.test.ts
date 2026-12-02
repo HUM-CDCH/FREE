@@ -324,6 +324,15 @@ it('lists the records discovery found as queued or reading until their values ar
   expect(model.counts).toMatchObject({toCheck:1,required:1,notReviewable:0})
 })
 
+it('shows what a record\'s call has written so far in its placeholders, never as saved values',()=> {
+  const model=durableRailModel({values:[]} as unknown as DurablePage,null,{records:[{ordinal:0,page:1},{ordinal:1,page:2}],
+    reading:new Set([0,1]),fields:['flag','note'],startPage:null,
+    preview:[{capture:'a',record:1,values:{flag:'yes',note:'Fir'},open:[['note']]}]})
+  expect(model.records[0]!.rows.map(row=>[row.kind,row.value,row.chip])).toEqual([['reading',null,null],['reading',null,null]])
+  expect(model.records[1]!.rows.map(row=>[row.kind,row.value,row.chip?.text])).toEqual([['reading','yes',undefined],['reading','Fir','writing']])
+  expect(model.counts).toMatchObject({toCheck:0,required:0})
+})
+
 it('keeps disagreements to check with their readings, and shows a chosen reading as approved',()=> {
   const saved=value({modelValue:null,disagreement:[{path:[],alternatives:[{value:false,segments:['p3_s0']},{value:true,segments:['p3_s0']}]}]})
   const row=durableRailRow(saved,null)

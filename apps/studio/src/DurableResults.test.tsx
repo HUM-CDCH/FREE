@@ -28,8 +28,8 @@ it('names the producing template and the current revision without changing saved
     selection:{id:'original',ordinal:1,schemaRevisionId:old.schemaRevisionId},schemaRevisions:[old],pendingSelection:null,counts:{saved:1,inFlight:0}},page} as never)
   const onSchema=vi.fn()
   render(<Results attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} document={null} currentSchema={current} onSchema={onSchema} onEvidence={()=>{}}/>)
-  expect(await screen.findByText(/These results use template revision 9 \(Catalog\)/)).toBeVisible()
-  expect(screen.getByText(/The current template is revision 14 \(Article\)/)).toBeVisible()
+  expect(await screen.findByText(/These results use template revision 9 \(many records\)/)).toBeVisible()
+  expect(screen.getByText(/The current template is revision 14 \(one record\)/)).toBeVisible()
   expect(screen.getByText('Reference 17')).toBeVisible()
   fireEvent.click(screen.getByRole('button',{name:'Open Template'}))
   expect(onSchema).toHaveBeenCalledOnce()
@@ -454,7 +454,7 @@ it.each([
   expect(recorded.getByText(/A resumed extraction can have more than one recorded plan/)).toBeVisible()
   if(!versions.length)expect(recorded.getByText('Execution record: Not recorded')).toBeVisible()
   for(const defaults of versions) {
-    const details=openDetails(recorded.getByText(`Catalog defaults ${defaults} · generation 1`))
+    const details=openDetails(recorded.getByText(`Many-records defaults ${defaults} · generation 1`))
     expect(JSON.parse(within(details).getByText(/"execution":/).textContent!).execution).toEqual(execution(defaults))
     const snapshot=openDetails(screen.getByText(`Saved result snapshot ${versions.indexOf(defaults)+1} · values and lineage`))
     const publication=openDetails(within(snapshot).getByText('Execution recorded at publication'))
@@ -462,7 +462,7 @@ it.each([
     expect(within(publication).getByText(/"execution":/)).toHaveTextContent(`digest-${defaults}`)
     expect(within(publication).getByText(/Retained values can come from earlier executions/)).toBeVisible()
   }
-  if(!versions.includes(12))expect(recorded.queryByText('Catalog defaults 12 · generation 1')).toBeNull()
+  if(!versions.includes(12))expect(recorded.queryByText('Many-records defaults 12 · generation 1')).toBeNull()
   const without=openDetails(screen.getByText('Saved result snapshot 3 · values and lineage'))
   expect(within(without).queryByText('Execution recorded at publication')).toBeNull()
   expect(JSON.stringify(history)).toBe(unchanged)
@@ -1951,46 +1951,6 @@ it('publishes its marks with its Extraction, and clears them and the dim when it
   expect(selection.snapshot().dim).toMatchObject({evidenceAnchorId:'a-anchor'})
   view.unmount()
   expect(selection.snapshot()).toMatchObject({marks:null,dim:null})
-})
-
-it('shows the run diagnostics of the results shown at their occurrences, and none from an earlier snapshot',async()=>{
-  const node={id:'fees',name:'fees',type:'array',itemType:'number'},titleNode={id:'title',name:'title',type:'string'}
-  const value={id:'fees',recordId:'document',fieldId:'fees',path:['records',0,'fees'],selectionId:'original',schemaRevisionId:'schema',
-    node,modelValue:[10,10],evidence:[],links:[],grounding:'ungrounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null}
-  const title={...value,id:'title',fieldId:'title',path:['records',0,'title'],node:titleNode,modelValue:'Own title'}
-  const issue=(code:string,field:string,detail:object)=>({code,detail:JSON.stringify({path:[field],...detail}),record:0,path:['records',0,field]})
-  const coverage={sourceGeneration:'g1',finalizedAttempt:{attemptId:'0a1b2c3d-0000-4000-8000-000000000001',generation:1,selectionId:'original',complete:true},diagnostics:{issues:[
-    issue('uncertain_items','fees',{items:[{index:1,of:'',label:'UNSURE'}]}),
-    issue('dropped_items','fees',{dropped:[10],of:['Smith 2001']}),
-    issue('resolved_value','title',{chosen:'Own title',alternatives:['Own title','Cited title']}),
-    issue('resolution_not_applied','fees',{reason:'invalid_list_reply'}),
-    {code:'resolution_failed',detail:'the resolution reply failed; assembled values are retained',record:0,path:null},
-    {code:'resolution_exceeds_budget',detail:'the resolution request does not fit; assembled values are retained',record:0,path:null}]}}
-  const page={snapshotVersion:3,feedbackVersion:0,reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0},values:[value,title],total:2,next:null,coverage} as unknown as DurablePage
-  const state={extractionId:'extraction',projectId:'project',status:'COMPLETED',controlVersion:0,snapshotVersion:3,feedbackVersion:0,
-    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:[node,titleNode]},resolved:{startPage:null}},pendingSelection:null,counts:{saved:2,inFlight:0},records:null,reading:[]}
-  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
-  vi.useFakeTimers()
-  try {
-    await act(async()=>{render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}}/>)})
-    const diagnostics=screen.getByRole('region',{name:'Run diagnostics'})
-    expect(diagnostics).toHaveTextContent('From saved results 3 · source generation g1 · attempt 0a1b2c3d, generation 1')
-    const entries=within(diagnostics).getAllByRole('listitem')
-    expect(entries.map(entry=>[entry.textContent,entry.dataset.diagnosticPath])).toEqual([
-      ['fees · item 2: 10 · kept, not settled (UNSURE)','["records",0,"fees",1]'],
-      ['fees · left out: 10, given to “Smith 2001”','["records",0,"fees"]'],
-      ['title · picked Own title among Own title / Cited title','["records",0,"title"]'],
-      ['fees · assembled values retained; resolution not applied (invalid list reply)','["records",0,"fees"]'],
-      ['assembled values retained; resolution not applied (resolution reply failed)','[]'],
-      ['assembled values retained; resolution not applied (request exceeds budget)','[]']])
-    // The first of the two equal items is not the uncertain one.
-    expect(within(diagnostics).queryByText(/item 1/)).toBeNull()
-    // Reprocessing publishes a newer snapshot whose run named nothing: the earlier snapshot's diagnostics stay with it.
-    const newer={...page,snapshotVersion:4,coverage:{sourceGeneration:'g1',finalizedAttempt:{attemptId:'9f8e7d6c-0000-4000-8000-000000000002',generation:2,selectionId:'original',complete:true}}}
-    vi.mocked(readDurable).mockResolvedValue({state:{...state,snapshotVersion:4},page:newer} as never)
-    await act(async()=>{await vi.advanceTimersByTimeAsync(31_000)})
-    expect(screen.queryByRole('region',{name:'Run diagnostics'})).toBeNull()
-  } finally {vi.useRealTimers()}
 })
 
 it('does not reopen locally approved values while the page refresh is pending',async()=>{

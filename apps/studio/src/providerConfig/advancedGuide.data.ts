@@ -37,10 +37,10 @@ export const EVIDENCE_SOURCES: readonly Readonly<{
     revision: 'Frozen historical runtimes, templates and canonical parses (R1 and R3 protocol v11; R4 protocol v12)',
     evidence: 'Exact replay of completed fresh-generation cells',
     limits: 'Each comparison changes one choice from its control arm; one repetition per arm; bracketed ranges are descriptive document-bootstrap intervals; development corpus, not a prediction for today’s runtime; semantic adjudication outstanding' },
-  { id: 'r1catalog', title: 'Completed R1 Catalog cells', date: '2026-09-28',
+  { id: 'r1catalog', title: 'Completed R1 cells on documents of many records', date: '2026-09-28',
     corpus: 'One unannotated document', revision: 'Frozen historical R1 runtime',
     evidence: 'Exact replay of completed fresh-generation cells',
-    limits: 'Operational observations, not Catalog accuracy or exhaustive recall; human adjudication unavailable' },
+    limits: 'Operational observations, not the accuracy or exhaustive recall on documents of many records; human adjudication unavailable' },
   { id: 'pilot', title: 'Grounding pilot', date: '2026-09-28',
     corpus: 'One selected development document (Zelechowska, no table cells); six cells of the registered 90-cell R5 matrix',
     revision: 'Registered R5 grounding settings with the original span labels (version 1); upstream records fixed',
@@ -97,7 +97,7 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
       { source: 'overflow', finding: 'Short span labels do not make every source unit fit: single-claim span requests still exceeded a 10,240-token input allowance, so splitting claim batches cannot solve them.' },
     ],
     gaps: [{ kind: 'Not measured', text: 'Two previous passages.' }],
-    technical: 'context=full|bounded; context_tokens (bounded only, at least 8,192); overlap_passages 0–2. Explicit Article runs record method_version.',
+    technical: 'context=full|bounded; context_tokens (bounded only, at least 8,192); overlap_passages 0–2. Runs on documents of one record, set explicitly, record method_version.',
   },
   {
     id: 'grouping', title: 'Grouping',
@@ -202,9 +202,9 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
   },
 
   {
-    id: 'catalog', title: 'Catalog',
-    purpose: 'One group of controls applies to every single and batch Catalog Extraction.',
-    stage: 'Catalog discovery and per-entry extraction.',
+    id: 'catalog', title: 'Many records per document',
+    purpose: 'One group of controls applies to every extraction, single or batch, of documents that hold many records.',
+    stage: 'Finding the records in a document, then extracting each entry.',
     example: {
       caption: 'Entry 7: a bronze pin under the heading River sites.',
       options: [
@@ -216,12 +216,12 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
           outcome: 'More requests read the same admitted source. Text is split rather than clipped.' },
       ],
     },
-    combinations: 'In Catalog, input and reply budgets change how the source is split into requests, never how much of it is read; with overlap 0 a record continues across a split only when both sides say so; each value is read once: a value code locates in its own entry is linked by rule, unverified, and one without a locatable quote stays for review; a value inherited from a shared heading is accepted only when an independent reading agrees.',
-    takeaway: "Catalog reads each value once. Values without locatable quotes stay for review.",
-    evidence: [{ source: 'r1catalog', finding: 'An earlier study compared the retired recipe and generic Catalog methods. Those counts do not measure the current unified Catalog.' }],
+    combinations: 'For many records per document, input and reply budgets change how the source is split into requests, never how much of it is read; with overlap 0 a record continues across a split only when both sides say so; each value is read once: a value code locates in its own entry is linked by rule, unverified, and one without a locatable quote stays for review; a value inherited from a shared heading is accepted only when an independent reading agrees.',
+    takeaway: "With many records per document, each value is read once. Values without locatable quotes stay for review.",
+    evidence: [{ source: 'r1catalog', finding: 'An earlier study compared the retired recipe and generic methods for many records. Those counts do not measure the current method for many records.' }],
     gaps: [
-      { kind: 'Not measured', text: 'Current Catalog accuracy and exhaustive recall on independent documents.' },
-      { kind: 'Not measured', text: 'The unified Catalog on independent document families; its default reserves and overlap are engineering choices, not measured settings.' },
+      { kind: 'Not measured', text: 'Current accuracy and exhaustive recall on independent documents of many records.' },
+      { kind: 'Not measured', text: 'The current method for many records on independent document families; its default reserves and overlap are engineering choices, not measured settings.' },
     ],
     technical: 'unified.{defaults,input_tokens,output_tokens,overlap,candidates,headings}, result version 3 with its execution and discovery records (unified).',
   },
@@ -231,4 +231,4 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
 export const FLOW_TEXT =
   'Canonical Source Context feeds Context and grouping. Context and grouping feeds Record values and Evidence verification. Record values feeds Evidence verification. Template policies feed Evidence verification. Evidence verification feeds Extraction Result and review.'
 export const FLOW_NOTE =
-  'Rendering affects model input; verification is routed to the unit each value was read from and stops at first support. The diagram is conceptual: filename and document fields and Catalog have their own paths and are not Article stages.'
+  'Rendering affects model input; verification is routed to the unit each value was read from and stops at first support. The diagram is conceptual: filename and document fields, and documents of many records, have their own paths and are not stages of reading a document as one record.'

@@ -333,7 +333,8 @@ def document_complete(result):
 
 def _reviewable_scalars(fields, nodes, proposals, record):
     """Unified fills an empty field in its Catalog record with one uncontested, schema-valid scalar value across proposals.
-    Each proposal and its spans stay in `proposed`. Only accepted links enter `evidence`.
+    Each proposal and its spans stay in `proposed`. Accepted links enter `evidence`, and with them the located quote
+    of a kept record-field proposal with the reason `value_not_in_quote`, never verbatim (`unified._links`).
     Durable publication applies the same idempotent projection to the records in `publish_final`.
     Lists keep their occurrence identities and competing proposals stay in diagnostics."""
     choices = {}

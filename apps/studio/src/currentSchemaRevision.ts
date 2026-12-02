@@ -23,6 +23,7 @@ import { sameSchemaDefinition } from './schemaDefinitionEquality'
 import { SchemaRevisionConflictError } from './schemaRevisions'
 import type { SchemaModelContext } from './api'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
+import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 
 // ────────────────────────────────────────────────────────────────────────────
 // Persistence port
@@ -821,7 +822,7 @@ export function createSchemaEditorController(
       historicalPreview = null
       persistence.setRecordScope(recordScope)
       publish()
-      options.onCommitMessage?.(`✎ Strategy changed to ${recordScope === 'document' ? 'Article' : 'Catalog'}`)
+      options.onCommitMessage?.(`✎ Changed to ${RECORD_SCOPE_WORDS[recordScope].long.toLowerCase()}`)
     },
 
     async previewHistoricalRevision(schemaRevisionId) {

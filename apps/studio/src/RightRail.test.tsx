@@ -247,7 +247,7 @@ describe('RightRail Results', () => {
     const context = screen.getByRole('navigation', { name: 'Template and results' })
     fireEvent.click(within(context).getByRole('button', { name: 'Open results: paused · test.pdf' }))
     expect(onViewChange).toHaveBeenLastCalledWith('results')
-    fireEvent.click(within(context).getByRole('button', { name: 'Open template: 2 fields · Article' }))
+    fireEvent.click(within(context).getByRole('button', { name: 'Open template: 2 fields · one record' }))
     expect(onViewChange).toHaveBeenLastCalledWith('schema')
     cleanup()
     renderRail({ view: 'schema', onViewChange })

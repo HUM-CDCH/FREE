@@ -121,8 +121,11 @@ export.
 
 A unified Catalog's `records` include one uncontested, schema-valid scalar value across proposals
 when no accepted value occupies that field. Durable publication retains that
-same scalar as ungrounded. The `proposed` diagnostics keep each proposal’s quote
-and reason, and `evidence` contains only accepted links. Competing proposals
+same scalar, ungrounded unless it is a record field's proposal with the reason
+`value_not_in_quote`: its located quote is then its Evidence, supporting and
+never verbatim (entry version 9). The
+`proposed` diagnostics keep each proposal’s quote and reason, and `evidence`
+contains accepted links and those quotes. Competing proposals
 never choose a winner, and this projection never reconstructs list identities.
 
 NuExtract entry calls also stream at the captured transport, including a new
@@ -153,3 +156,16 @@ The composer-1 exact-input protocol remains unchanged: already finalized
 requests and checkpointed answers are never recomposed. This narrows which
 guidance belongs to the discovery task, without changing workflow steps or the
 DBOS application version.
+
+## Whitespace-loop stream guard amendment (2026-12-02)
+
+A first schema-constrained instruction-model record or entry call that streams
+on field preview transport version 1 is closed once 256 consecutive JSON
+whitespace characters appear outside strings, including on a new physical Retry
+of an already finalized request. The call is saved as the failed `length` call
+the whitespace recovery already admits, so its one bounded retry follows at
+once instead of after the loop fills the served context. No usage is invented
+and no partial value is kept. Earlier selections without field preview keep
+their buffered transport and wait for the provider's length limit as before; a
+buffered or completed reply is never cut. Bounded retries and prompt-only
+fallbacks are not guarded.

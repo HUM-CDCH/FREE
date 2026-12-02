@@ -47,7 +47,7 @@ const PILL_FIT = 'min-w-0 max-w-full'
  *  a pointer, on hover and on keyboard focus in the row (`:focus-visible`: a field or note clicked keeps focus, and
  *  would otherwise keep the actions over its note until a click elsewhere); at rest a tap there reaches the row, never an
  *  unseen action. On touch screens, focusing the row itself reveals its actions for the next tap. While a pill has keyboard focus the overlay steps aside as well. A note running under it fades out at its left edge. */
-const ACTIONS = 'pointer-events-none absolute right-0 top-px flex w-max min-w-[140px] items-center justify-end gap-1 rounded-[3px] bg-surface pl-1 before:absolute before:inset-y-0 before:right-full before:w-6 before:bg-linear-to-l before:from-surface before:to-transparent @max-[240px]:before:hidden opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 any-pointer-coarse:group-focus:pointer-events-auto any-pointer-coarse:group-focus:opacity-100 group-focus-visible:pointer-events-auto group-focus-visible:opacity-100 group-has-[:focus-visible:not([data-row-pill])]:pointer-events-auto group-has-[:focus-visible:not([data-row-pill])]:opacity-100 group-has-[[data-row-pill]:focus-visible]:pointer-events-none group-has-[[data-row-pill]:focus-visible]:opacity-0'
+const ACTIONS = 'pointer-events-none absolute right-0 top-px flex w-max min-w-[140px] items-center justify-end gap-1 rounded-[3px] bg-surface pl-1 before:pointer-events-none before:absolute before:inset-y-0 before:right-full before:w-6 before:bg-linear-to-l before:from-surface before:to-transparent @max-[240px]:before:hidden opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 any-pointer-coarse:group-focus:pointer-events-auto any-pointer-coarse:group-focus:opacity-100 group-focus-visible:pointer-events-auto group-focus-visible:opacity-100 group-has-[:focus-visible:not([data-row-pill])]:pointer-events-auto group-has-[:focus-visible:not([data-row-pill])]:opacity-100 group-has-[[data-row-pill]:focus-visible]:pointer-events-none group-has-[[data-row-pill]:focus-visible]:opacity-0'
 /** On a row line under 240px (the 264px rail, where a 140px overlay would cover the name and reach the disclosure) the
  *  actions are no overlay: they take their own line in the pills' flow, below the pills, shown (and hit) on hover and
  *  keyboard focus like the overlay. The line keeps its place at rest: collapsing it would move every row below whenever a
@@ -255,12 +255,12 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
           )}
           {node.recordIdentity && (
             isDiff ? (
-              <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries in Catalog runs)">
+              <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries when a document holds many records)">
                 Record ID
               </Pill>
             ) : (
               <button type="button" data-row-pill className={PILL_BUTTON}
-                title="Identifies each record (merges repeated entries in Catalog runs) — click to edit"
+                title="Identifies each record (merges repeated entries when a document holds many records) — click to edit"
                 disabled={editDisabled || readOnly} onClick={onEdit}>
                 <Pill tone="accent" size="compact">Record ID</Pill>
               </button>

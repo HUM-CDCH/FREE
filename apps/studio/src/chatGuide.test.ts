@@ -29,13 +29,13 @@ const actions = (input: Partial<GuideInput>) => nextStep({ ...base, ...input })?
 describe('nextStep', () => {
   it('asks Article or Catalog before the first template, then offers Generate template for it, counting the kept instructions', () => {
     const scope = nextStep({ ...base, view: 'empty', recordScope: null })
-    expect(scope).toMatchObject({ key: 'scope:first', title: 'Choose Record Scope' })
+    expect(scope).toMatchObject({ key: 'scope:first', title: 'One record or many?' })
     expect(scope?.options.map(({ action }) => action)).toEqual(['scope:records', 'scope:document'])
     const step = nextStep({ ...base, view: 'empty', recordScope: 'records', instructionCount: 2 })
     expect(step?.options[0]).toMatchObject({ action: 'generate', label: 'Generate template (2 instructions)', tone: 'positive' })
-    expect(step?.detail?.[0]).toEqual(['Strategy', 'Catalog'])
+    expect(step?.detail?.[0]).toEqual(['Records', 'Many per document'])
     expect(step?.options.map(({ action, label }) => [action, label])).toEqual([
-      ['generate', 'Generate template (2 instructions)'], ['scope:document', 'Use Article instead'], ['dismiss', 'Tell me what to focus on, or ask about the document…']])
+      ['generate', 'Generate template (2 instructions)'], ['scope:document', 'Switch to one record per document'], ['dismiss', 'Tell me what to focus on, or ask about the document…']])
     // A host with no Article/Catalog choice goes straight to generating.
     expect(nextStep({ ...base, view: 'empty', recordScope: undefined })?.options[0]?.action).toBe('generate')
   })
@@ -78,7 +78,7 @@ describe('nextStep', () => {
     const step = nextStep({ ...base, templateReady: true, recordScope: null })
     expect(step).toMatchObject({ title: 'Template ready', question: 'Look at the template before going on?', detail: [['Template', '6 fields']] })
     expect(step?.options.map(({ action, tone }) => [action, tone])).toEqual([['review-schema', 'positive'], ['continue', 'secondary'], ['dismiss', 'dismiss']])
-    expect(nextStep({ ...base, templateReady: true })?.detail).toEqual([['Template', '6 fields'], ['Strategy', 'Catalog']])
+    expect(nextStep({ ...base, templateReady: true })?.detail).toEqual([['Template', '6 fields'], ['Records', 'Many per document']])
     // A finished run on the same template waits too: the generation is looked at first.
     expect(nextStep({ ...base, templateReady: true, latest: latest('COMPLETED') })?.title).toBe('Template ready')
   })

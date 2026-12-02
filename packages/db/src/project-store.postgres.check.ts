@@ -127,6 +127,12 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
     await survivorStore.findSourceDocumentByContent(project.projectContextId, ingestion.contentSha256),
     null,
   )
+  const { searchDocumentNames } = await import('./document-search.js')
+  const search = await searchDocumentNames(accountA.id, '.PDF', 9, 20)
+  assert.equal(search.total, 1)
+  assert.equal(search.documents[0]?.sourceDocumentId, ingested.sourceDocumentId)
+  assert.deepEqual(await searchDocumentNames(accountB.id, '.PDF', 0, 20), { total: 0, documents: [] })
+  assert.equal((await searchDocumentNames(accountA.id, '%', 0, 20)).total, 0)
   // The Source Ingestion listing resolves failed attempts' content in one read, within one owned project only.
   assert.deepEqual(
     [...(await store.findSourceDocumentIdsByContent(project.projectContextId, [ingestion.contentSha256, 'f'.repeat(64)]))],
