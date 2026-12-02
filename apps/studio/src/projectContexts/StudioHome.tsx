@@ -4,6 +4,7 @@ import { searchSourceDocuments, type ProjectContext } from './transport'
 import { documentSearchPageSize as PAGE_SIZE } from '../../shared/projectContext.contract'
 import { Button, EmptyState, Overline, PhaseProgress } from '../ui'
 import type { PhaseProgressTone } from '../ui'
+import { PinGlyph } from '../ui/icons'
 import type { ProjectContextActivityEvent } from './transport'
 import PlusIcon from '../PlusIcon'
 import { CreateProjectModal } from './CreateProjectModal'
@@ -230,7 +231,7 @@ export function StudioHome({
   onNavigate: (route: NavigableRoute) => void
   onOpenSourceDocument: (projectContextId: string, sourceDocumentId: string, name: string) => void
 }) {
-  const { projects, recentActivity, listState, retryList, createProject } =
+  const { projects, recentActivity, listState, retryList, createProject, pinned, togglePin } =
     useProjectContexts()
   const [creating, setCreating] = useState(false)
   const [query, setQuery] = useState('')
@@ -243,6 +244,17 @@ export function StudioHome({
   const pageStart = Math.min(page, lastProjectPage) * PAGE_SIZE
   const open = (projectContextId: string) =>
     onNavigate({ kind: 'project', projectContextId, tab: 'sources' })
+  // Toggling a pin moves its row, or takes it to another page, and a button that moves or unmounts loses focus:
+  // give it back to that project's pin button, or to the one that took its place on this page.
+  const list = useRef<HTMLUListElement>(null)
+  const toggled = useRef<{ projectContextId: string; index: number } | null>(null)
+  useEffect(() => {
+    const target = toggled.current
+    toggled.current = null
+    if (!target || document.activeElement !== document.body) return
+    const pins = [...(list.current?.querySelectorAll<HTMLElement>('[data-pin]') ?? [])]
+    ;(pins.find((pin) => pin.dataset.pin === target.projectContextId) ?? pins[target.index])?.focus()
+  })
 
   const createModal = creating && (
     <CreateProjectModal
@@ -305,7 +317,7 @@ export function StudioHome({
               {[0, 1, 2].map((slot) => (
                 <li
                   key={slot}
-                  className={`grid items-center gap-6 py-4 motion-safe:animate-pulse ${projectColumns}`}
+                  className={`grid items-center gap-6 py-4 pr-8 motion-safe:animate-pulse ${projectColumns}`}
                 >
                   <span className="flex items-center gap-3.5">
                     <span className="size-9 shrink-0 rounded-card bg-surface-muted" />
@@ -350,22 +362,22 @@ export function StudioHome({
               <>
               <div
                 aria-hidden="true"
-                className={`grid items-center gap-6 border-b border-line pb-2 ${projectColumns}`}
+                className={`grid items-center gap-6 border-b border-line pb-2 pr-8 ${projectColumns}`}
               >
                 <Overline>Project</Overline>
                 <Overline className="hidden @2xl:block">Progress</Overline>
                 <Overline className="hidden @2xl:block">Updated</Overline>
               </div>
-              <ul className="divide-y divide-line">
-                {projects.slice(pageStart, pageStart + PAGE_SIZE).map((project) => (
-                  <li key={project.projectContextId}>
+              <ul ref={list} className="divide-y divide-line">
+                {projects.slice(pageStart, pageStart + PAGE_SIZE).map((project, index) => (
+                  <li key={project.projectContextId} className="group/row relative">
                     {/* `-mx-2 px-2` keeps the hover fill wider than the row while
                         the row itself stays flush with its column headings. */}
                     <button
                       type="button"
                       aria-labelledby={`project-${project.projectContextId}-name`}
                       aria-describedby={`project-${project.projectContextId}-count`}
-                      className={`-mx-2 grid w-[calc(100%+1rem)] cursor-pointer items-center gap-3 rounded-xs px-2 py-4 text-left outline-none hover:bg-line/20 @2xl:gap-6 ${projectColumns}`}
+                      className={`-mx-2 grid w-[calc(100%+1rem)] cursor-pointer items-center gap-3 rounded-xs py-4 pl-2 pr-10 text-left outline-none hover:bg-line/20 @2xl:gap-6 ${projectColumns}`}
                       onClick={() => open(project.projectContextId)}
                     >
                       <span className="flex min-w-0 items-center gap-3.5">
@@ -398,6 +410,26 @@ export function StudioHome({
                           {activityDay(project.summary.lastActivityAt)}
                         </time>
                       </span>
+                    </button>
+                    {/* A sibling, not inside the row (a button cannot hold another); the row's right padding keeps it clear. */}
+                    <button
+                      type="button"
+                      className={`absolute right-0 top-4 flex size-7 cursor-pointer items-center justify-center rounded-sm outline-none transition-colors hover:bg-surface-muted hover:text-ink focus-visible:bg-surface-muted @2xl:top-1/2 @2xl:-translate-y-1/2 ${
+                        pinned.has(project.projectContextId)
+                          ? 'text-ink-muted'
+                          : 'text-ink-faint [@media(hover:hover)]:opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100'
+                      }`}
+                      aria-label={`Pin ${project.name}`}
+                      aria-pressed={pinned.has(project.projectContextId)}
+                      title={pinned.has(project.projectContextId) ? 'Unpin project' : 'Pin project'}
+                      data-pin={project.projectContextId}
+                      onClick={(event) => {
+                        // Only from the keyboard (a click with no pointer detail): after a pointer, focusing the moved row would scroll to it.
+                        if (event.detail === 0) toggled.current = { projectContextId: project.projectContextId, index }
+                        togglePin(project.projectContextId)
+                      }}
+                    >
+                      <PinGlyph filled={pinned.has(project.projectContextId)} />
                     </button>
                   </li>
                 ))}

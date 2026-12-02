@@ -54,7 +54,14 @@ export const SpinnerGlyph = ({ className = 'text-ink' }: { className?: string })
 export const EvidenceGlyph = ({ className = 'text-ev' }: { className?: string }) => <Glyph className={`size-3 ${className}`}><path d="M4 2.5h5l3 3v8H4z" /></Glyph>
 export const DoubtGlyph = () => <Glyph className="text-ev"><path d="M2.5 13h11" /><path d="M2.5 9.5h3M7 9.5h3M11.5 9.5h2" /></Glyph>
 export const InfoGlyph = () => <Glyph><circle cx="8" cy="8" r="6" /><path d="M8 7.2v4M8 5v.01" /></Glyph>
-export const MoreGlyph = () => <svg aria-hidden="true" className="size-4" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.3" /><circle cx="8" cy="8" r="1.3" /><circle cx="12.5" cy="8" r="1.3" /></svg>
+/** A pushpin; filled when the project is pinned. */
+export const PinGlyph = ({ filled = false, className = '' }: { filled?: boolean; className?: string }) => (
+  <Glyph className={className} strokeWidth={1.4}>
+    <path d="M6 2.5h4l-.5 4 2 2v1h-7v-1l2-2z" fill={filled ? 'currentColor' : 'none'} />
+    <path d="M8 9.5v4" />
+  </Glyph>
+)
+export const MoreGlyph =() => <svg aria-hidden="true" className="size-4" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.3" /><circle cx="8" cy="8" r="1.3" /><circle cx="12.5" cy="8" r="1.3" /></svg>
 export const OneByOneGlyph = () => <Glyph><rect x="2.5" y="3.5" width="11" height="9" rx="1.5" /><path d="M7 6.5l2.5 1.5L7 9.5z" fill="currentColor" /></Glyph>
 /** Two page thumbnails beside the page they lead to. */
 export const ThumbnailsGlyph = () => <Glyph strokeWidth={1.4}><rect x="1.5" y="2" width="4.5" height="5" rx="1" /><rect x="1.5" y="9" width="4.5" height="5" rx="1" /><rect x="8.5" y="2" width="6" height="12" rx="1.2" /></Glyph>

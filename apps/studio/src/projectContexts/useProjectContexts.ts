@@ -31,7 +31,11 @@ export type ProjectContextRouteState = {
 export type WriteResult = Promise<ProjectContextFailure | null>
 
 export type ProjectContextsValue = {
+  /** Pinned first, then in the listing's own order. */
   projects: ProjectContext[]
+  /** Pinned Project Context IDs, kept in this browser. */
+  pinned: ReadonlySet<string>
+  togglePin: (projectContextId: string) => void
   /** Latest persisted events across the researcher's Project Contexts. */
   recentActivity: ProjectContextActivityEvent[]
   listState:

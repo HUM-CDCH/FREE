@@ -302,7 +302,9 @@ function projectListResponse(
 
 afterEach(() => {
   cleanup()
+  localStorage.clear()
   document.querySelector('base')?.remove()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   history.replaceState(null, '', '/')
 })
@@ -709,6 +711,62 @@ describe('Studio home', () => {
     expect(
       await home().findByRole('button', { name: project.name }),
     ).toHaveTextContent('1 Source Document · 2 changed since extraction')
+  })
+
+  it('lists a pinned Project Context first, on the home page and in the rail, after a reload too', async () => {
+    const fetch = lifecycleFetch({ projects: [project, secondProject] })
+    const homeOrder = () =>
+      home().getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)
+    const firstRailRow = () =>
+      rail().getAllByRole('button', { name: /Source Documents in / })[0]
+    renderRoutes(fetch)
+    await home().findByRole('button', { name: secondProject.name })
+    expect(homeOrder()).toEqual([project.name, secondProject.name])
+
+    fireEvent.click(home().getByRole('button', { name: `Pin ${secondProject.name}` }))
+
+    expect(homeOrder()).toEqual([secondProject.name, project.name])
+    expect(firstRailRow()).toHaveAccessibleName(railRow(secondProject.name))
+    expect(
+      home().getByRole('button', { name: `Pin ${secondProject.name}` }),
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    cleanup()
+    renderRoutes(fetch)
+    await home().findByRole('button', { name: secondProject.name })
+    expect(homeOrder()).toEqual([secondProject.name, project.name])
+
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${secondProject.name}` }))
+    fireEvent.click(screen.getByRole('button', { name: 'Unpin project' }))
+    expect(homeOrder()).toEqual([project.name, secondProject.name])
+    expect(screen.getByRole('button', { name: `Actions for ${secondProject.name}` })).toHaveFocus()
+  })
+
+  it('keeps a pin another tab stored when pinning here', async () => {
+    renderRoutes(lifecycleFetch({ projects: [project, secondProject] }))
+    const pin = () => home().getByRole('button', { name: `Pin ${secondProject.name}` })
+    await home().findByRole('button', { name: secondProject.name })
+    localStorage.setItem('free.pinnedProjects.v1', JSON.stringify(['pinned-in-another-tab']))
+
+    fireEvent.click(pin())
+    expect(JSON.parse(localStorage.getItem('free.pinnedProjects.v1')!)).toEqual([
+      'pinned-in-another-tab',
+      secondProject.projectContextId,
+    ])
+  })
+
+  it('keeps pins for the page when the browser refuses to store them', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota')
+    })
+    renderRoutes(lifecycleFetch({ projects: [project, secondProject] }))
+    await home().findByRole('button', { name: secondProject.name })
+    for (const each of [project, secondProject]) {
+      fireEvent.click(home().getByRole('button', { name: `Pin ${each.name}` }))
+    }
+    for (const each of [project, secondProject]) {
+      expect(home().getByRole('button', { name: `Pin ${each.name}` })).toHaveAttribute('aria-pressed', 'true')
+    }
   })
 })
 
@@ -1170,8 +1228,8 @@ describe('Project Context navigation', () => {
     )
     expect(screen.queryByLabelText('Open a PDF (dev)')).not.toBeInTheDocument()
     // Exactly seven: the row's disclosure, add-sources and actions controls,
-    // the menu's open/delete actions, and the Source Document's open/delete actions.
-    expect(rail().getAllByRole('button')).toHaveLength(6)
+    // the menu's open/pin/delete actions, and the Source Document's open action.
+    expect(rail().getAllByRole('button')).toHaveLength(7)
     // The list, the branch, and the uploads the server is still ingesting.
     expect(fetch).toHaveBeenCalledTimes(3)
 
