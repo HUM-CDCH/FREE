@@ -25,10 +25,12 @@ Check the document's initial information for requested metadata before returning
 including a title, use its @address. Keep numbers and normalized values in their proper schema types.
 In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
 before the next heading. Use source selections wherever they faithfully reproduce lengthy text."""
+BODY_PROMPT = "\n".join((DOCUMENT, GUARDRAIL, READ))
 LIST = """Decide whether ALL labelled rows in this batch belong to one homogeneous source list for the specified
 document and schema. Read each row in full. Return its array field ONLY if the entire printed entry is the
 requested string and the rows can be expanded into complete items without losing other requested information.
-The sole optional integer may be a printed item label (number=prefix); if it is not printed, choose absent.
+Use number=prefix only if the chosen field has an integer member and its printed label supplies that integer.
+Otherwise choose absent and keep the printed entry as a string, including any label.
 Never infer a number from the row addresses. Use null for the array if the mapping is uncertain, it requires
 other fields, or the text also supplies other document-level fields. By choosing the array you attest that every
 resulting item's text belongs to this field and its source intervals support it.
@@ -74,13 +76,14 @@ def repeated_rows(evidence, tools):
     return max(candidates, key=len, default=[])
 
 
-def choice_schema(names):
+def choice_schema(shapes):
     def edit(anchor):
         props = {"row": {"type": "integer"}, anchor: {"type": "string"}}
         return {"type": "array", "items": {"type": "object", "properties": props, "required": list(props),
                                          "additionalProperties": False}}
 
-    props = {"array": {"enum": [*names, None]}, "number": {"enum": ["absent", "prefix"]},
+    modes = ["absent", "prefix"] if any(number for _, number in shapes.values()) else ["absent"]
+    props = {"array": {"enum": [*shapes, None]}, "number": {"enum": modes},
              "joins": edit("through"), "cuts": edit("before")}
     return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
@@ -290,7 +293,7 @@ def read_source_batch(evidence, schema, chat, counters):
 
     body = "\n".join(render(i, p) for i, p in enumerate(evidence.passages, 1) if i not in row_ids)
     request_schema = json_schema(nodes)
-    instruction = "\n".join((DOCUMENT, GUARDRAIL, READ, f"Record: {schema.record_description}", *notes(nodes)))
+    instruction = "\n".join((BODY_PROMPT, f"Record: {schema.record_description}", *notes(nodes)))
     if rows:
         first, last = rows[0], rows[-1]
         body += (f"\nSeparately read list, @{first[0]} through @{last[0]}. "
