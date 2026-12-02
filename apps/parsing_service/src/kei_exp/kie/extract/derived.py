@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.durable import NeedsCall
@@ -20,7 +21,8 @@ Do not use a source pointer in place of a derived answer. Use the requested unit
 CHECK = """Answer each field question independently using only its numbered source blocks. Identify the precise
 subject or population the question asks about and the one each premise actually describes. An item label is
 a proposed identity to check. Findings for another subject cannot establish the answer. Return null if any
-required information is missing or contradictory. For a number reconstruct the calculation from the relevant
+required information is missing or contradictory. Silence about a subject does not establish a negative answer.
+Keep basis to one short sentence or a labelled calculation. For a number reconstruct the calculation from the relevant
 rows, periods and units. Distinguish a level, a difference, a rate and a projection. Give the operands with
 their labels and formula in basis before writing your own numeric result. For a synthesis give the supported
 subject and reasoning in basis, then your own answer to the entire question. Cite the smallest set of numbered
@@ -157,10 +159,10 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
         user = json.dumps({"document": schema.record_description, "fields": notes(schema.record_nodes),
                            "claims": claims, "passages": premises}, ensure_ascii=False)
         reply = {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
-        reserve = max(128, 12 * len(group)) if compare else max(512, 256 * len(group))
-        if counter.request_tokens(system, user, reply) + reserve > counter.context_tokens:
-            if len(group) == 1:
-                return
+        reserve = (max(128, 12 * len(group)) if compare else
+                   max(512, sum(192 + len(str(proposals[path][0]).encode("utf-8")) for path in group)))
+        available = counter.context_tokens - counter.request_tokens(system, user, reply)
+        def split():
             middle = len(group) // 2
             pending = False
             for half in (group[:middle], group[middle:]):
@@ -170,11 +172,23 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
                     pending = True
             if pending:
                 raise NeedsCall()
+
+        if reserve > available and len(group) > 1:
+            return split()
+        if available < (128 if compare else 256):
             return
-        checked, attempts = complete(chat, stage="grounding", record=0, system=system, user=user, schema=reply,
-                                     counter=counter, max_tokens=reserve, require_object=True)
+        checked, attempts = complete(chat, stage="arbitration", record=0, system=system, user=user, schema=reply,
+                                     counter=counter, max_tokens=min(reserve, available), require_object=True, source_only=True)
+        if not attempts[-1].ok:
+            # Article arbitration can fail without halting other fields. Preserve the refusal when abstaining.
+            calls.extend(replace(call, recovered=True) if not call.ok else call for call in attempts)
+            if attempts[-1].finish == "length" and len(group) > 1:
+                return split()
+            issues.extend(Issue("derived_verification_failed", "the independent verification call failed",
+                                0, ("records", 0, *path)) for path in group)
+            return
         calls.extend(attempts)
-        if not attempts[-1].ok or not isinstance(checked, dict):
+        if not isinstance(checked, dict):
             return
         for n, path in enumerate(group):
             verdict = checked.get(str(n))

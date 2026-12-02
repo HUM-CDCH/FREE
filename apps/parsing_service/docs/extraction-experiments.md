@@ -192,7 +192,7 @@ to `schemaNodes`, then choose **Save**. Preserve IDs when editing existing field
 For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
 A child inherits the policy of its object or array and may override it. The batch reader asks for a typed
 answer and the IDs of all source blocks needed to establish it. An independent reader answers the same
-field from those complete blocks without seeing the proposed value. It identifies the subject, reconstructs
+field from those complete blocks without seeing the proposed value or saved correction examples. It identifies the subject, reconstructs
 the operands and calculation for a number, and selects the numbered lines or sentences that establish the
 answer. A whole block is available when the full text is required. Numeric, boolean, date and allowed-label
 answers must agree. For differently worded free text, a further comparison checks the proposed assertions,
