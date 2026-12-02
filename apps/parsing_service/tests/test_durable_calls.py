@@ -35,8 +35,11 @@ def test_explicit_article_settings_are_frozen_and_restored_without_serializer_co
                 self.saved={"configuration":deepcopy(value)}
             return deepcopy(self.saved)
     lease=Lease()
+    if context == "bounded":
+        lease.state["selection"]["resolved"]["options"]["article"]["reading"] = "source_batch"
     request,router=worker.effective(lease)
     captured=deepcopy(lease.saved)
+    assert request.options.article.reading == ("source_batch" if context == "bounded" else None)
     assert request.options.article.context==context
     assert captured["configuration"]["options"]["article"]==request.options.article.model_dump()
     assert captured["configuration"]["options"]["start_page"]==2

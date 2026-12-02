@@ -84,7 +84,8 @@ FREE's normative product and safety contract is:
    Extraction Method Settings: per Extraction Strategy, how future Extractions
    run (the Model Configuration page's Advanced tab). Unset settings keep the
    service defaults. Article records the shared Studio and Parsing Service
-   default explicitly: the whole source, large checks in windows. Null Article
+   default explicitly: the whole source, source selections in batches on supported instruction models,
+   and large checks in windows. Previously admitted Article methods retain their original reader. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
    defaults 12, with no verification switch (Pro mode is retired). Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The

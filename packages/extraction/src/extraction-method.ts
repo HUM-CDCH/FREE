@@ -45,6 +45,7 @@ export const articleSettingsSchema = z.object({
   rendering: optionalFactor('structured'),
   grouping: optionalFactor('structural'),
   grounding_overflow: optionalFactor('windows'),
+  reading: optionalFactor('source_batch'),
 }).strict()
 export type ArticleSettings = z.output<typeof articleSettingsSchema>
 
@@ -54,8 +55,10 @@ export const ARTICLE_KEYS = [
   'evidence_policy', 'rendering', 'grouping', 'grounding_overflow',
 ] as const satisfies readonly (keyof ArticleSettings)[]
 
-/** Article's shared default: the whole source, with oversized checks read in windows. */
-export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows' }))
+/** Reading is pinned at admission. Older selections without it keep their literal reader on resume. */
+export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading'] as const
+/** Article's shared default: batched source selections on instruction models, with oversized checks read in windows. */
+export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows', reading: 'source_batch' }))
 
 export const UNIFIED_CATALOG_DEFAULTS_VERSION = 12 as const
 /** The unified Catalog's service defaults (`unified.py` `DEFAULTS`), pinned to it by the shared contract fixture:
@@ -143,7 +146,7 @@ export function validateArticleOptions(input: unknown):
  *  returns to the reference value (design §2). Only for settings without issues. */
 export function canonicalArticle(article: ArticleSettings): ArticleSettings {
   const canonical: Record<string, unknown> = {}
-  for (const key of ARTICLE_KEYS) {
+  for (const key of ARTICLE_PIN_KEYS) {
     const value = key === 'context_tokens' && article.context === 'full' ? ARTICLE_REFERENCE_CONTEXT_TOKENS : article[key]
     if (value !== null && value !== undefined) canonical[key] = Array.isArray(value) ? [...value] : value
   }
@@ -187,7 +190,7 @@ export function settingsFit(strategy: ExtractionStrategy, settings: object): boo
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
   return strategy === 'ARTICLE'
-    ? { article: canonical.article ?? REFERENCE_ARTICLE }
+    ? { article: canonical.article ? { ...canonical.article, reading: 'source_batch' } : REFERENCE_ARTICLE }
     : { unified: canonicalUnified(canonical.catalog?.unified) }
 }
 

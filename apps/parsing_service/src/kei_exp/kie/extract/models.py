@@ -149,6 +149,13 @@ class Router:
         return {"fields": self.fields, "reasoning": self.reasoning}
 
 
+def supports_source_batch(client: object) -> bool:
+    """Instruction clients can choose labelled source ranges; template and native readers use literal fields."""
+    from kei_exp.kie.extract.claude_code import ClaudeCodeChat
+    from kei_exp.kie.extract.codex import CodexChat
+    return isinstance(client, (OpenAIChat, CodexChat, ClaudeCodeChat))
+
+
 def as_router(chat: Chat | Router) -> Router:
     """One chat for every stage, or the router as it is."""
     return chat if isinstance(chat, Router) else Router(fields=chat, reasoning=chat)

@@ -18,18 +18,14 @@ class ArticleOptions(BaseModel):
     rendering: Literal["structured"] | None = None
     grouping: Literal["structural"] | None = None
     grounding_overflow: Literal["windows"] | None = None
+    reading: Literal["source_batch"] | None = None
 
     @model_serializer(mode="wrap")
     def serialized(self, handler):
         result = handler(self)
-        if self.evidence_policy is None:
-            result.pop("evidence_policy")
-        if self.rendering is None:
-            result.pop("rendering")
-        if self.grouping is None:
-            result.pop("grouping")
-        if self.grounding_overflow is None:
-            result.pop("grounding_overflow")
+        for key in ("evidence_policy", "rendering", "grouping", "grounding_overflow", "reading"):
+            if result.get(key) is None:
+                result.pop(key, None)
         return result
 
     @model_validator(mode="after")
@@ -46,7 +42,7 @@ class ArticleOptions(BaseModel):
 
 
 # Article uses the same explicit defaults in Studio and the Parsing Service.
-REFERENCE = ArticleOptions(grounding_overflow="windows")
+REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_batch")
 
 
 class LimitedCounter:

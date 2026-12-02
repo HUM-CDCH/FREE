@@ -157,6 +157,10 @@ def effective(lease):
     for role, key in routes(request.options).items():
         model = resolve(key)
         client = model.chat()
+        if role == "fields" and request.options.article is not None and request.options.article.reading:
+            from kei_exp.kie.extract.models import supports_source_batch
+            if not supports_source_batch(client):
+                request.options.article = request.options.article.model_copy(update={"reading": None})
         # Deployment endpoints only; no researcher keys/headers reach storage.
         from urllib.parse import urlsplit
         url = urlsplit(model.url)
