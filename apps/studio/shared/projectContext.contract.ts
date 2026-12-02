@@ -12,6 +12,17 @@ export const canonicalUuidSchema = z
   .string()
   .regex(CANONICAL_UUID, 'Must be a canonical lowercase UUID.')
 
+export const documentSearchPageSize = 20
+export const documentSearchResponseSchema = z.object({
+  total: z.number().int().nonnegative(),
+  documents: z.array(z.object({
+    projectContextId: canonicalUuidSchema,
+    projectName: z.string(),
+    sourceDocumentId: canonicalUuidSchema,
+    name: z.string(),
+  })).max(documentSearchPageSize),
+})
+
 const timestamp = z.iso
   .datetime({ offset: true })
   .refine((value) => value.endsWith('Z'))

@@ -1,6 +1,7 @@
-import { useEffect, useState, type MouseEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { NavigableRoute } from '../projectNavigation'
-import type { ProjectContext } from './transport'
+import { searchSourceDocuments, type ProjectContext } from './transport'
+import { documentSearchPageSize as PAGE_SIZE } from '../../shared/projectContext.contract'
 import { Button, EmptyState, Overline, PhaseProgress } from '../ui'
 import type { PhaseProgressTone } from '../ui'
 import type { ProjectContextActivityEvent } from './transport'
@@ -87,8 +88,6 @@ function FolderIcon() {
  * the window, so a viewport breakpoint promotes to three columns while the pane
  * is still too narrow for them and collapses the name track to nothing.
  */
-const PAGE_SIZE = 20
-
 const projectColumns =
   'grid-cols-1 @2xl:grid-cols-[minmax(0,1fr)_15rem_6.5rem]'
 
@@ -135,6 +134,90 @@ function FirstRun({ onCreate }: { onCreate: () => void }) {
   )
 }
 
+function Pages({ page, total, onPage }: { page: number; total: number; onPage: (page: number) => void }) {
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const shownPage = Math.min(page, pageCount - 1)
+  const pageStart = shownPage * PAGE_SIZE
+  return pageCount > 1 && (
+    <nav aria-label="Pages" className="mt-4 flex items-center justify-end gap-3 text-[11px] text-ink-faint">
+      <span>
+        {pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, total)} of {total}
+      </span>
+      <Button variant="secondary" size="sm" disabled={shownPage === 0} onClick={() => onPage(shownPage - 1)}>
+        Previous
+      </Button>
+      <Button variant="secondary" size="sm" disabled={shownPage >= pageCount - 1} onClick={() => onPage(shownPage + 1)}>
+        Next
+      </Button>
+    </nav>
+  )
+}
+
+function DocumentResults({ needle, projects, onOpenSourceDocument, scrollToTop }: {
+  needle: string
+  projects: ProjectContext[]
+  onOpenSourceDocument: (projectContextId: string, sourceDocumentId: string, name: string) => void
+  scrollToTop: () => void
+}) {
+  const [page, setPage] = useState(0)
+  const [attempt, retry] = useState(0)
+  const [response, setResponse] = useState<{
+    page: number
+    attempt: number
+    result: Awaited<ReturnType<typeof searchSourceDocuments>> | null
+  }>()
+  useEffect(() => {
+    const controller = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await searchSourceDocuments(needle, page, controller.signal)
+        if (!controller.signal.aborted) setResponse({ page, attempt, result })
+      } catch {
+        if (!controller.signal.aborted) setResponse({ page, attempt, result: null })
+      }
+    }, 200)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [needle, page, attempt, projects])
+  const result = response?.page === page && response.attempt === attempt
+    ? response.result : undefined
+  const total = result?.total ?? 0
+  const goTo = (next: number) => {
+    setPage(next)
+    scrollToTop()
+  }
+  return (
+    <section aria-label="Source Document search results">
+      <p role="status" className="border-b border-line pb-2 text-[11px] text-ink-faint">
+        {result === undefined ? 'Searching…' : result === null ? (
+          <>Could not search Source Documents. <Button variant="secondary" size="sm" onClick={() => retry(attempt + 1)}>Try again</Button></>
+        ) : `${total} ${total === 1 ? 'Source Document' : 'Source Documents'}`}
+      </p>
+      <ul className="divide-y divide-line">
+        {result?.documents.map((document) => (
+          <li key={document.sourceDocumentId}>
+            <button
+              type="button"
+              className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer flex-col gap-1 rounded-xs px-2 py-3 text-left outline-none hover:bg-line/20 focus-visible:bg-line/20"
+              onClick={() =>
+                onOpenSourceDocument(document.projectContextId, document.sourceDocumentId, document.name)
+              }
+            >
+              <span className="text-secondary font-semibold text-ink [overflow-wrap:anywhere]">
+                {document.name}
+              </span>
+              <span className="text-[11px] text-ink-faint [overflow-wrap:anywhere]">{document.projectName}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <Pages page={page} total={total} onPage={goTo} />
+    </section>
+  )
+}
+
 /**
  * The landing page for an unrouted Studio: every Project Context as a card on
  * the paper canvas, or the first-run walkthrough when none exist yet. Opening
@@ -147,57 +230,17 @@ export function StudioHome({
   onNavigate: (route: NavigableRoute) => void
   onOpenSourceDocument: (projectContextId: string, sourceDocumentId: string, name: string) => void
 }) {
-  const { projects, recentActivity, listState, retryList, createProject, branches, loadBranch } =
+  const { projects, recentActivity, listState, retryList, createProject } =
     useProjectContexts()
   const [creating, setCreating] = useState(false)
   const [query, setQuery] = useState('')
-  const needle = query.trim().toLowerCase()
-  const searching = needle !== ''
-
-  // shortcut: reads every project's Source Documents through the rail's branch cache; add a server-side search
-  // endpoint when projects number in the hundreds.
-  useEffect(() => {
-    if (searching) for (const project of projects) loadBranch(project.projectContextId)
-  }, [searching, projects, loadBranch])
-
-  const matches = searching
-    ? projects.flatMap((project) => {
-        const branch = branches[project.projectContextId]
-        return branch?.status === 'ready'
-          ? branch.detail.sourceDocuments
-              .filter((document) => document.name.toLowerCase().includes(needle))
-              .map((document) => ({ project, document }))
-          : []
-      })
-    : []
+  const needle = query.trim()
+  const searching = Boolean(needle)
   const [page, setPage] = useState(0)
-  const total = searching ? matches.length : projects.length
-  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
-  // Clamped, not reset in an effect: a shrinking list (new query, deletion) lands on its last page.
-  const shownPage = Math.min(page, pageCount - 1)
-  const pageStart = shownPage * PAGE_SIZE
-  const onPage = <T,>(items: T[]) => items.slice(pageStart, pageStart + PAGE_SIZE)
-  const goTo = (next: number, event: MouseEvent<HTMLElement>) => {
-    setPage(next)
-    event.currentTarget.closest('.overflow-y-auto')?.scrollTo({ top: 0 })
-  }
-  const pager = pageCount > 1 && (
-    <nav aria-label="Pages" className="mt-4 flex items-center justify-end gap-3 text-[11px] text-ink-faint">
-      <span>
-        {pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, total)} of {total}
-      </span>
-      <Button variant="secondary" size="sm" disabled={shownPage === 0} onClick={(event) => goTo(shownPage - 1, event)}>
-        Previous
-      </Button>
-      <Button variant="secondary" size="sm" disabled={shownPage >= pageCount - 1} onClick={(event) => goTo(shownPage + 1, event)}>
-        Next
-      </Button>
-    </nav>
-  )
-  const unread = projects.filter((project) => branches[project.projectContextId]?.status !== 'ready')
-  const pending = unread.filter((project) => branches[project.projectContextId]?.status !== 'error').length
-  const failed = unread.length - pending
-
+  const viewport = useRef<HTMLDivElement>(null)
+  const scrollToTop = () => viewport.current?.scrollTo({ top: 0 })
+  const lastProjectPage = Math.max(0, Math.ceil(projects.length / PAGE_SIZE) - 1)
+  const pageStart = Math.min(page, lastProjectPage) * PAGE_SIZE
   const open = (projectContextId: string) =>
     onNavigate({ kind: 'project', projectContextId, tab: 'sources' })
 
@@ -224,7 +267,7 @@ export function StudioHome({
     )
 
   return (
-    <div className="scrollbar-subtle h-full overflow-y-auto p-4 pt-16 sm:p-12">
+    <div ref={viewport} className="scrollbar-subtle h-full overflow-y-auto p-4 pt-16 sm:p-12">
       <div className="@container mx-auto w-full max-w-[1120px]">
         <div className="mb-8 flex flex-wrap items-end justify-between gap-4 sm:mb-10">
           <div className="flex flex-col gap-2">
@@ -302,32 +345,7 @@ export function StudioHome({
                 />
               </div>
               {searching ? (
-                <section aria-label="Source Document search results">
-                  <p role="status" className="border-b border-line pb-2 text-[11px] text-ink-faint">
-                    {matches.length} {matches.length === 1 ? 'Source Document' : 'Source Documents'}
-                    {pending > 0 && ` · searching ${pending} more ${pending === 1 ? 'project' : 'projects'}…`}
-                    {failed > 0 && ` · ${failed} ${failed === 1 ? 'project' : 'projects'} could not be read`}
-                  </p>
-                  <ul className="divide-y divide-line">
-                    {onPage(matches).map(({ project, document }) => (
-                      <li key={document.sourceDocumentId}>
-                        <button
-                          type="button"
-                          className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer flex-col gap-1 rounded-xs px-2 py-3 text-left outline-none hover:bg-line/20 focus-visible:bg-line/20"
-                          onClick={() =>
-                            onOpenSourceDocument(project.projectContextId, document.sourceDocumentId, document.name)
-                          }
-                        >
-                          <span className="text-secondary font-semibold text-ink [overflow-wrap:anywhere]">
-                            {document.name}
-                          </span>
-                          <span className="text-[11px] text-ink-faint [overflow-wrap:anywhere]">{project.name}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                  {pager}
-                </section>
+                <DocumentResults key={needle} needle={needle} projects={projects} onOpenSourceDocument={onOpenSourceDocument} scrollToTop={scrollToTop} />
               ) : (
               <>
               <div
@@ -339,7 +357,7 @@ export function StudioHome({
                 <Overline className="hidden @2xl:block">Updated</Overline>
               </div>
               <ul className="divide-y divide-line">
-                {onPage(projects).map((project) => (
+                {projects.slice(pageStart, pageStart + PAGE_SIZE).map((project) => (
                   <li key={project.projectContextId}>
                     {/* `-mx-2 px-2` keeps the hover fill wider than the row while
                         the row itself stays flush with its column headings. */}
@@ -384,7 +402,7 @@ export function StudioHome({
                   </li>
                 ))}
               </ul>
-              {pager}
+              <Pages page={page} total={projects.length} onPage={(next) => { setPage(next); scrollToTop() }} />
               </>
               )}
             </div>
