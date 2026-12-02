@@ -1,5 +1,5 @@
 {
-  "source": "advanced-extraction-configuration contract-cases.json (4e2a5820): the nineteen Article method examples, copied verbatim, plus `grounding_overflow` in all-optional-factors and an unknown-value case; `canonical` is ArticleOptions.model_dump(mode='json') for accepted cases",
+  "source": "advanced-extraction-configuration contract-cases.json (4e2a5820): the nineteen Article method examples, copied verbatim, plus `grounding_overflow` in all-optional-factors and an unknown-value case; `canonical` is ArticleOptions.model_dump(mode='json') for accepted cases; new source-batch reading and unknown-reading cases",
   "cases": [
     {
       "id": "reference",
@@ -192,6 +192,27 @@
         "span_grounding_version": 1
       },
       "accepted": false
+    },
+    {
+      "id": "new-source-batch",
+      "input": {
+        "reading": "source_batch"
+      },
+      "accepted": true,
+      "canonical": {
+        "context": "full",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding": "semantic",
+        "reading": "source_batch"
+      }
+    },
+    {
+      "id": "unknown-reading",
+      "input": {
+        "reading": "unknown"
+      },
+      "accepted": false
     }
   ],
   "inventory": {
@@ -227,10 +248,14 @@
       "grounding_overflow": [
         null,
         "windows"
+      ],
+      "reading": [
+        null,
+        "source_batch"
       ]
     },
-    "accepted": 154,
-    "rejected": 230,
-    "verdicts": "110011000000000011001100110011001100110011001100100010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000111111110000000011111111111111111111111111111111101010100000000011111111000000001111111111111111111111111111111110101010000000001111111100000000111111111111111111111111111111111010101000000000"
+    "accepted": 308,
+    "rejected": 460,
+    "verdicts": "111100001111000000000000000000001111000011110000111100001111000011110000111100001111000011110000110000001100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000111111111111111100000000000000001111111111111111111111111111111111111111111111111111111111111111110011001100110000000000000000001111111111111111000000000000000011111111111111111111111111111111111111111111111111111111111111111100110011001100000000000000000011111111111111110000000000000000111111111111111111111111111111111111111111111111111111111111111111001100110011000000000000000000"
   }
 }

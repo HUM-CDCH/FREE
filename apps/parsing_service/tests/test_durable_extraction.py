@@ -419,6 +419,11 @@ def test_capture_freezes_guidance_before_provider_and_pause_refuses_new_units():
     system = captured["request"]["body"]["system"]
     assert "Researcher note." in system and "corrected without Evidence" in system
     assert "Generated group note." not in system and "Generated child note." not in system
+    with pytest.raises(NeedsCall):
+        CapturePlanner(lease, {"reasoning": Counter()}).complete(chat, **{**args, "stage": "arbitration"}, source_only=True)
+    independent = next(u["input"]["request"] for u in lease.units.values() if u["descriptor"]["stage"] == "arbitration")
+    assert independent["examples"] == [] and independent["omissions"] == [{"id": "revision", "reason": "stage"}]
+    assert independent["body"]["system"] == args["system"]
     lease.candidates=[]
     with pytest.raises(NeedsCall):
         CapturePlanner(lease,{"fields":Counter()}).complete(chat,**args)

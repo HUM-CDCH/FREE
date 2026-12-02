@@ -67,6 +67,10 @@ def test_repeated_unspaced_text_keeps_every_occurrence_and_the_reader_resumes_at
                                                 {"segment": right.id, "start": 0, "end": 2}]
     assert selected["raw"] == ["北京", "学术"] and selected["value"] == "北京学术"
     assert selected["excluded"] == [heading.id]
+    from kei_exp.kie.extract.source_batch import select_pointer
+    assert select_pointer("@1..3", tools, set())["value"] == "北京学术"
+    latin = SourceTools(evidence(passages(["Annual", "Report"])))
+    assert select_pointer("@1..2", latin, set())["value"] == "Annual Report"
 
     [long_text] = passages(["ß" + "x" * 32766 + "e\u0301ﬃX"])
     [across_chunk] = SourceTools(evidence([long_text])).call({"op": "grep", "text": "ÉffiX"})["matches"]

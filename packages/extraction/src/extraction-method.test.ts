@@ -55,6 +55,8 @@ test('Article admissions always record and send explicit settings', () => {
   assert.deepEqual(canonical, { article: canonicalArticle(explicit) })
   assert.deepEqual(extractionSettingsIssues(canonical), [])
   assert.deepEqual(Object.keys(canonical.article!), ['context', 'context_tokens', 'overlap_passages', 'grounding'])
+  assert.deepEqual(activeSettings({ article: explicit }, 'ARTICLE'), { article: { ...canonical.article, reading: 'source_batch' } })
+  assert.deepEqual(keiMethodOptions(extractionMethod('ARTICLE', null, { article: explicit })).article, canonical.article)
   assert.deepEqual(accountMethod({ extractionModels: {}, extractionSettings: {} }, 'ARTICLE'), method)
   assert.deepEqual(activeSettings(extractionSettingsSchema.parse({ article: REFERENCE_ARTICLE }), 'ARTICLE'), { article: REFERENCE_ARTICLE })
 })

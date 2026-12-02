@@ -84,7 +84,11 @@ FREE's normative product and safety contract is:
    Extraction Method Settings: per Extraction Strategy, how future Extractions
    run (the Model Configuration page's Advanced tab). Unset settings keep the
    service defaults. Article records the shared Studio and Parsing Service
-   default explicitly: the whole source, large checks in windows. Null Article
+   default explicitly: the whole source, source selections in batches on supported instruction models,
+   and large checks in windows. With the new default, a record field explicitly marked
+   `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
+   only after a separate check against its cited premises. Unavailable premises leave the value
+   absent. Previously admitted Article methods retain their original reader. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
    defaults 12, with no verification switch (Pro mode is retired). Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The
@@ -251,8 +255,9 @@ once it has drained, unless a later Pause, Stop, input edit, Apply changes or
 Discard changes cancels it.
 
 A researcher's active edits can guide the Project's later admitted calls other
-than record-boundary discovery, wherever their field keeps its meaning, with
-optional Evidence from the correction's own source. An incompatible correction
+than record-boundary discovery and the independent verification of derived Article
+answers, wherever their field keeps its meaning, with optional Evidence from the
+correction's own source. An incompatible correction
 stays saved but never enters the consuming target's context, and FREE
 classifies no guidance conflicts automatically. Each Batch Extraction member
 is its own Extraction, with its own result snapshots and finalized reviews;

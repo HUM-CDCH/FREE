@@ -9,12 +9,19 @@ import { ApiError, json, noStore, noStoreError, parseJsonRequest, persistenceUna
 import { requestDurableReconciliation } from '../server/durable-extraction-workflow.js'
 import { studioDbos } from '../server/dbos.js'
 
-async function fieldPreviews(id:string, attempt:string) {
+async function fieldPreviews(id:string, attempt:string, keepRoot:boolean) {
   try {
-    const calls=await pool.query(`SELECT id FROM extraction_runtime.capture WHERE "extractionId"=$1
-      AND "reservationAttemptId"=$2 AND "inFlight" AND descriptor->>'stage' IN ('record','document','entry') ORDER BY id`,[id,attempt])
+    const calls=await pool.query<{id:string;stage:string;inFlight:boolean;succeeded:boolean|null}>(`SELECT c.id,
+      c.descriptor->>'stage' AS stage, c."inFlight",
+      CASE WHEN $3 AND NOT c."inFlight" THEN k.output #>> '{calls,-1,ok}' = 'true' ELSE false END AS succeeded
+      FROM extraction_runtime.capture c LEFT JOIN extraction_runtime.checkpoint k ON k.id=c.id
+      WHERE c."extractionId"=$1 AND c."reservationAttemptId"=$2 AND c.descriptor->>'stage' IN ('record','document','entry')
+      AND (c."inFlight" OR ($3 AND c.descriptor->>'stage'='record')) ORDER BY c.id`,[id,attempt,keepRoot])
+    // A replacement or split root invalidates the first preview, even if its replacement fails.
+    const singleRoot=keepRoot && calls.rows.filter(call=>call.stage==='record').length===1
+    const visible=calls.rows.filter(call=>call.inFlight || (singleRoot && call.succeeded))
     const events=studioDbos().kei
-    const previews=await Promise.all(calls.rows.map(async ({id:capture})=>{
+    const previews=await Promise.all(visible.map(async ({id:capture})=>{
       const event=await events.getEvent<unknown>(`kei-call:${attempt}:${capture}`,'fields',0).catch(()=>null)
       const result=fieldPreviewEvent.safeParse(event)
       return result.success?[{capture,...result.data}]:[]
@@ -116,8 +123,10 @@ export function createResearcherApiHandlers(store: ResearcherProjectStore) {
         if(!action) {
           const state=await repository.read(id)
           if(state.status!=='RUNNING') return json(state,{headers:noStore})
+          const keepRoot=state.strategy==='ARTICLE' && state.snapshotVersion===0 &&
+            state.selection?.resolved?.options?.article?.reading==='source_batch'
           const [fields,discovery]=await Promise.all([
-            state.attempt && state.counts?.inFlight ? fieldPreviews(id,state.attempt.id) : [],
+            state.attempt && (state.counts?.inFlight || keepRoot) ? fieldPreviews(id,state.attempt.id,keepRoot) : [],
             state.strategy==='CATALOG'&&!state.recordsFinal ? discoveryProgress(state.attempt) : undefined,
           ])
           return json({...state,...(fields.length?{fieldPreview:fields}:{}),discovery},{headers:noStore})

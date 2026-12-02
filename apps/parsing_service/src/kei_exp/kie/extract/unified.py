@@ -35,7 +35,6 @@ import hashlib
 import json
 import threading
 import time
-import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
@@ -58,7 +57,7 @@ from kei_exp.kie.extract.catalog_result import evidence_link, place, spans_json
 from kei_exp.kie.extract.contexts import assemble_document, printed_once_in
 from kei_exp.kie.extract.discovery import Window, occurrences, plan, ranges_json, split, text_of
 from kei_exp.kie.extract.durable import NeedsCall
-from kei_exp.kie.extract.locate import BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range
+from kei_exp.kie.extract.locate import BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range, unspaced
 from kei_exp.kie.extract.llm import bounded
 from kei_exp.kie.extract.models import ROLE, Router
 from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes
@@ -555,19 +554,13 @@ def _candidate(node: Node) -> dict:
     return _leaf(node)
 
 
-def _unspaced(char: str) -> bool:
-    """A character of a script written without spaces between words, where no word boundary can be required."""
-    return unicodedata.name(char, "").startswith(("CJK", "HIRAGANA", "KATAKANA", "THAI", "LAO", "KHMER", "MYANMAR",
-                                                  "TIBETAN", "IDEOGRAPHIC"))
-
-
 def located(view: BlockText, text: str, *, within: tuple[int, int] | None = None,
             numeric: bool = False) -> list[list[Span]]:
     """`locate`, which requires word boundaries; text that starts or ends in a script written without spaces also
     where it occurs unbounded."""
     found = locate(view, text, within=within, numeric=numeric)
     edge = text.strip()
-    if found or numeric or not edge or not (_unspaced(edge[0]) or _unspaced(edge[-1])):
+    if found or numeric or not edge or not (unspaced(edge[0]) or unspaced(edge[-1])):
         return found
     return [_spans(view, start, end) for start, end in occurrences(view.text, edge)
             if within is None or within[0] <= start and end <= within[1]]

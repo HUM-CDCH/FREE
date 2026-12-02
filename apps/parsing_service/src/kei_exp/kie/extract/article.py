@@ -21,16 +21,17 @@ from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, partition,
                                           sharing, value_disagreements)
 from kei_exp.kie.extract.durable import Boundary, NeedsCall
+from kei_exp.kie.extract.derived import derived_fields, without_derived
 from kei_exp.kie.extract.grounding import record_scalars
 from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, LimitedCounter
-from kei_exp.kie.extract.models import Router
+from kei_exp.kie.extract.models import Router, supports_source_batch
 from kei_exp.kie.extract.rendering import RENDERING_VERSION, structured_source
 from kei_exp.kie.extract.resolution import resolve
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, value_origins
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
 from kei_exp.kie.extract.schema import Schema, conform
-from kei_exp.kie.extract.stages import (REPLY_TOKENS, Issue, extract_record,
+from kei_exp.kie.extract.stages import (DOCUMENT_REPLY_TOKENS, REPLY_TOKENS, Issue, document_request, extract_record,
                                         record_request, leaves, validated_reading)
 from kei_exp.kie.extract.tokens import BudgetUnavailable, TokenCounter, counters_for
 from kei_exp.kie.passages import Evidence, Passage, text_of
@@ -114,8 +115,45 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     for role in ("fields", "reasoning"):
         if type(counter[role].context_tokens) is not int or counter[role].context_tokens <= 0:
             raise BudgetUnavailable(f"Article requires the {role} endpoint's context size")
+    from kei_exp.kie.extract.retained import saved_record
+    from kei_exp.kie.extract.value_mark import place_links
+
+    first = None
+    latest = None
+    primary = []
+    durable = getattr(chat, "runtime", None) is not None
+
+    def retain(root, disagreements, segments, links=(), ranges=(), *, partial=False):
+        if durable:
+            placed = [link_json(link) for link in links]
+            if partial:
+                for link in placed:
+                    link["partialRecord"] = True
+            if placed:
+                place_links(placed, evidence.passages, None if run_dir is None else run_dir / "input.pdf")
+            saved_record(chat, root, "document", links=placed, primary=ranges, disagreements=disagreements,
+                         item_segments=segments)
+
+    batch_root = None
+    batch_links, batch_calls, batch_issues = [], [], []
+    batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
+    generated = derived_fields(schema.record_nodes) if supports_source_batch(method) else {}
+    if batch and schema.document_nodes:
+        # Document-sourced fields still read literal text and may need the bounded context plan.
+        fields = counter["fields"]
+        size = fields.request_tokens(*document_request(text_of(evidence.passages), schema))
+        batch = size + DOCUMENT_REPLY_TOKENS <= fields.context_tokens
+    if batch:
+        from kei_exp.kie.extract.source_batch import read_source_batch
+        batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(evidence, schema, chat, counter)
+        if batch_root is not None:
+            # Literal array items in the body retain their full reading context. Bulk items have narrower sources.
+            batch_segments = _item_segments(batch_root, contexts, {}) | batch_segments
+            if durable:
+                retain(batch_root, [], batch_segments, batch_links, _primary_ranges(evidence.passages))
+
     fallback = None
-    if method.context == "full":
+    if batch_root is None and method.context == "full":
         source = (structured_source(evidence.passages) if method.rendering == "structured"
                   else text_of(evidence.passages))
         counted = counter["fields"].request_tokens(*record_request(source, schema))
@@ -136,31 +174,16 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         counter=counter["fields"], structured=method.rendering == "structured")
     if fallback is not None:
         issues.append(fallback)
-    from kei_exp.kie.extract.retained import saved_record
-    from kei_exp.kie.extract.value_mark import place_links
-
-    first = None
-    latest = None
-    primary = []
-    durable = getattr(chat, "runtime", None) is not None
-
-    def retain(root, disagreements, segments, links=(), ranges=(), *, partial=False):
-        if durable:
-            placed = [link_json(link) for link in links]
-            if partial:
-                for link in placed:
-                    link["partialRecord"] = True
-            if placed:
-                place_links(placed, evidence.passages, None if run_dir is None else run_dir / "input.pdf")
-            saved_record(chat, root, "document", links=placed, primary=ranges, disagreements=disagreements,
-                         item_segments=segments)
+    issues += batch_issues
+    if generated and batch_root is None:
+        issues.append(Issue("derived_unavailable", "the literal fallback could not verify derived premises", 0))
 
     def retained_context(*args):
         index, total, answered, failed, group, fields, root, disagreements, ok, context_calls, item_segments = args
         nonlocal first, latest
         if not ok:
             return
-        ranges = [{"segment": p.id, "start": 0, "end": len(p.text)} for p in group.primary]
+        ranges = _primary_ranges(group.primary)
         if total == 1 or method.grounding != "semantic":
             retain(root, disagreements, item_segments, ranges=ranges)
             return
@@ -182,21 +205,25 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         # The claim AND its attribution context must still be what the model verified.
         return early.links if first is not None and record_scalars(root) == first[0] else []
 
-    try:
-        extracted = document_root(evidence.passages, schema, chat, counters=counter,
-            method=method, contexts=contexts, start_page=options.start_page,
-            on_context=retained_context if durable or method.grounding == "semantic" else None)
-    except (NeedsCall, Boundary):
-        if latest is not None:
-            early = GroundingResult()
-            try:
-                early = first_support()
-            except NeedsCall:
-                pass  # The next reading and this check can now run together.
-            finally:
-                # A pause can refuse the next call after a previous read already committed.
-                retain(*latest, matching(latest[0], early), primary, partial=True)
-        raise
+    if batch_root is not None:
+        extracted = Records([_document_identity(evidence.passages)], [(list(evidence.passages), batch_root)],
+            [], [], [], [contexts], [value_origins([batch_root], batch_root)], item_segments=batch_segments)
+    else:
+        try:
+            extracted = document_root(evidence.passages, schema, chat, counters=counter,
+                method=method, contexts=contexts, start_page=options.start_page, without_generated=generated,
+                on_context=retained_context if durable or method.grounding == "semantic" else None)
+        except (NeedsCall, Boundary):
+            if latest is not None:
+                early = GroundingResult()
+                try:
+                    early = first_support()
+                except NeedsCall:
+                    pass  # The next reading and this check can now run together.
+                finally:
+                    # A pause can refuse the next call after a previous read already committed.
+                    retain(*latest, matching(latest[0], early), primary, partial=True)
+            raise
     try:
         early = first_support()
     except (NeedsCall, Boundary):
@@ -207,11 +234,17 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
                              f"{extracted.calls[-1].error}")
+    if (batch_root is None and not generated and extracted.calls
+            and all(c.ok or c.recovered for c in extracted.calls)):
+        # Every literal context answered, replacing the whole rejected source-batch read.
+        batch_calls = [replace(c, recovered=True) if not c.ok else c for c in batch_calls]
+    calls += batch_calls
     calls += extracted.calls
     issues += extracted.issues
     calls += early.calls
     root = extracted.slices[0][1]
-    grounded = list(matching(root, early))
+    accepted = [*batch_links, *matching(root, early)]
+    grounded = list(accepted)
     reused = frozenset(link.path for link in grounded)
     checked_first = frozenset()
     if first is not None and record_scalars(root) == first[0]:
@@ -228,12 +261,12 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
             resume=reused, checked_first=checked_first, on_batch=grounded.extend)
     except NeedsCall:
-        if grounded:
+        if len(grounded) > len(batch_links):
             retain(root, extracted.disagreements, extracted.item_segments, grounded)
         raise
-    if grounded:
+    if len(grounded) > len(batch_links):
         retain(root, extracted.disagreements, extracted.item_segments, grounded)
-    links = [*matching(root, early), *support.links]
+    links = [*accepted, *support.links]
     calls += support.calls
     issues += support.issues
     result = artifact(evidence, request, chat, started=started, clock=clock,
@@ -251,12 +284,15 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     result["article_version"] = ARTICLE_VERSION
     # Every claim once, apart from the issues each routed check raised (a claim refused in five contexts is one claim).
     all_paths = {("records", number, *path) for number, (_, fields) in enumerate(extracted.slices) for path, _ in leaves(fields)}
+    all_paths.update(link.path for link in batch_links)  # independently supported derived booleans are claims too
     disagreeing = {("records", 0, *entry["names"]) for entry in extracted.disagreements}
     result["grounding"] = grounding_accounting(
         all_paths,
         {link.path for link in links}, support.issues, excluded={tuple(item["path"]): item["policy"] for item in support.skipped},
         disabled=method.grounding == "off", disagreeing=disagreeing)
     result["method_version"] = 1
+    if batch_root is not None:
+        result["source_batch_version"] = 1
     result["contexts"] = [context.dumped() for context in value_contexts]
     result["value_contexts"] = [[context.dumped() for context in group] for group in extracted.value_contexts]
     result["quoted_support"] = support.proofs
@@ -305,10 +341,18 @@ def context_order(groups: Sequence[Context], start_page: int | None) -> list[int
     return sorted(range(len(groups)), key=distance)
 
 
+def _primary_ranges(passages):
+    return [{"segment": p.id, "start": 0, "end": len(p.text)} for p in passages if p.text]
+
+
+def _document_identity(passages):
+    return {"identity": {}, "label": DOCUMENT_LABEL, "passages": [p.id for p in passages]}
+
+
 def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counters: dict,
                   method: ArticleOptions = REFERENCE,
                   contexts: list[Context] | None = None, start_page: int | None = None,
-                  on_context: Callable[..., None] | None = None) -> Records:
+                  on_context: Callable[..., None] | None = None, without_generated=None) -> Records:
     """The document's one root, from each of its value contexts, assembled; grounding belongs to the shared path.
 
     The whole document is the object: no identity is inventoried or bound, and every record field is asked of every
@@ -323,7 +367,7 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     contexts answered so far is reported with its scalar conflicts and the number of those contexts whose call failed:
     the partial view's reading of the document before the last context answers."""
     structured = method.rendering == "structured"
-    item = {"identity": {}, "label": DOCUMENT_LABEL, "passages": [p.id for p in passages]}
+    item = _document_identity(passages)
     issues: list[Issue] = []
     calls = []
     groups = contexts if contexts is not None else (
@@ -335,13 +379,17 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     calls_by_key = {}
     total = len(groups)
 
+    def literal_fields(answer, nodes):
+        fields, issues = _typed_reading(answer, nodes)
+        return without_derived(fields, without_generated), issues
+
     def read(key, group):
         nonlocal total
         page = None if start_page is None else min((passage.page for passage in group.passages),
                                                    key=lambda page: abs(page - start_page), default=None)
         fields, attempts, problems = extract_record(group.passages, schema, chat, record=0,
             counter=counters["fields"], structured=structured,
-            bounded_document=method.context == "bounded", page=page, read_fields=_typed_reading)
+            bounded_document=method.context == "bounded", page=page, read_fields=literal_fields if without_generated else _typed_reading)
         calls_by_key[key] = attempts
         failures = [call for call in attempts if not call.ok and not call.recovered]
         if failures and not _answered(attempts) and all(

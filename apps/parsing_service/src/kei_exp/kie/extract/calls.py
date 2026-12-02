@@ -96,7 +96,7 @@ def looped(call: Call) -> bool:
 def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str, user: str, schema: dict,
              max_tokens: int | None = None, counter: TokenCounter | None = None,
              minimum_reply_tokens: int | None = None, unit: str | None = None,
-             page: int | None = None, require_object: bool = False) -> tuple[Any, list[Call]]:
+             page: int | None = None, require_object: bool = False, source_only: bool = False) -> tuple[Any, list[Call]]:
     """One call, read as JSON. A truncated or unreadable reply yields a failed call and a null answer.
     With `require_object`, an object schema also requires a JSON object. Attempts are returned in order.
     The last owns the reply, and a refused earlier attempt is recorded as a failed call too.
@@ -109,7 +109,7 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
     if runtime is not None:
         return runtime.complete(chat, stage=stage, record=record, system=system, user=user,
                                 schema=schema, max_tokens=max_tokens, counter=counter,
-                                minimum_reply_tokens=minimum_reply_tokens, unit=unit, page=page)
+                                minimum_reply_tokens=minimum_reply_tokens, unit=unit, page=page, source_only=source_only)
     # Errors can quote source text or a provider's credentials. Capture only their type, including exceptions the
     # OTel context manager would otherwise record automatically; raw model replies have their own capture below.
     with _TRACER.start_as_current_span(stage, attributes={"openinference.span.kind": "LLM",

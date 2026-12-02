@@ -141,6 +141,7 @@ class CapturePlanner:
         """
         from dataclasses import replace
         from kei_exp.kie.extract.retained import record_identity
+        self.historical_source_masked = False
         snapshot = self.historical.get("snapshot")
         if not snapshot:
             return evidence
@@ -163,12 +164,13 @@ class CapturePlanner:
                     raise ValueError("historical primary coverage no longer resolves")
                 chars[start:end]=[" "]*(end-start)
             text="".join(chars)
+            self.historical_source_masked |= text != passage.text
             if text.strip():
                 passages.append(replace(passage,text=text))
         return replace(evidence,passages=tuple(passages))
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
-                 minimum_reply_tokens=None, unit=None, page=None):
+                 minimum_reply_tokens=None, unit=None, page=None, source_only=False):
         # The call's place in its model server's queue (vLLM priority, lower first), never part of its identity: its
         # `page`'s distance from the page the researcher read at start, in steps of 8 pages up to 3. A call that
         # reads no one page (discovery, the document's root) goes first; a run without a start page (a batch member)
@@ -180,8 +182,11 @@ class CapturePlanner:
         # A named unit (the unified Catalog's entry from version 3) stands for
         # the record number, which a changed discovery may move.
         scope = digest({"source": user, "stage": stage, "record": record if unit is None else unit})
-        base = digest({"scope": scope, "system": system, "schema": schema, "model": chat.model,
-                       "max_tokens": max_tokens, "bounded": getattr(chat, "max_whitespace", None)})
+        identity = {"scope": scope, "system": system, "schema": schema, "model": chat.model,
+                    "max_tokens": max_tokens, "bounded": getattr(chat, "max_whitespace", None)}
+        if source_only:
+            identity["sourceOnly"] = True
+        base = digest(identity)
         with self._lock:
             ordinal = self._ordinals.get(base, 0)
             self._ordinals[base] = ordinal + 1
@@ -218,10 +223,8 @@ class CapturePlanner:
             context = counter.context_tokens
             if type(context) is not int or count + minimum > context:
                 raise ValueError("required source and reply budget exceed the served context")
-            # Discovery locates record boundaries, not schema field values. A
-            # field correction can derail this different task into an empty
-            # response; retain its exclusion in the exact captured input.
-            if stage == "discovery":
+            # Boundary discovery and independent Article verification use only the source supplied to them.
+            if stage == "discovery" or source_only:
                 examples = []
                 omissions = [{"id": revision["id"], "reason": "stage"} for revision in capture["candidates"]]
             else:

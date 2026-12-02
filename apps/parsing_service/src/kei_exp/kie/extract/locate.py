@@ -99,6 +99,12 @@ def normalise(text: str) -> _Normal:
     return _Normal("".join(joined_text), tuple(joined_ranges))
 
 
+def unspaced(char: str) -> bool:
+    """A character of a script written without spaces between words, where no word boundary can be required."""
+    return unicodedata.name(char, "").startswith(("CJK", "HIRAGANA", "KATAKANA", "THAI", "LAO", "KHMER", "MYANMAR",
+                                                  "TIBETAN", "IDEOGRAPHIC"))
+
+
 def _word(char: str) -> bool:
     """A letter or digit, or a combining mark, which belongs to the word it follows (`café` written with U+0301)."""
     return char.isalnum() or unicodedata.category(char).startswith("M")

@@ -167,6 +167,7 @@ records its method version, options and completion dimensions.
 
 | Option | Effect | Requires |
 | --- | --- | --- |
+| `reading=source_batch` | Read the document body and eligible repeated lists in separate calls. Validate selections against the pinned source and retain their links. An inapplicable or refused batch uses the literal reader. An accepted run records `source_batch_version=1`. | Full context, semantic grounding, plain rendering and instruction models in both roles. New admissions pin the reader. Older settings omit it. |
 | `context=full\|bounded` | The complete source, or whole canonical passages partitioned under `context_tokens` (default 12,288, at least 8,192), output reserves included. A refused bounded call never falls back to the complete source. | |
 | `overlap_passages=0..2` | Preceding passages as context that never changes primary ownership. Tables are indivisible; an oversized passage is refused, never clipped. | `context=bounded` |
 | `grouping=structural` | Keep a heading with its first body block and tables with adjacent captions and footnotes, across page furniture; carry the latest heading into continuation units. An oversized group is refused intact; no heading hierarchy or cross-page table is inferred. | `context=bounded` |
@@ -174,6 +175,39 @@ records its method version, options and completion dimensions.
 | `grounding=semantic\|quoted\|spans\|off` | Source-label verification; exact source-substring checks with model-attested attribution; span IDs chosen from offered canonical ranges, with quotes rebuilt from the source; or no links. A valid substring and the model's attribution are not independent proof of semantic correctness. | |
 | `grounding_overflow=windows` | A claim whose check over a whole context exceeds the reasoning budget (`grounding_exceeds_budget`) is checked next in that context's two halves of passages, halved again when refused, at most three times (`routing.WINDOW_DEPTH`), stopping at support: each claim checks at most 14 windows of a refused context (2 + 4 + 8), and claims at the same window in the same round share its pass. A single passage or an eighth that still does not fit keeps the refusal. Without it the refusal stands, as before. Records `grounding_overflow_version`. | grounding |
 | `evidence_policy=schema` | Apply the schema's `evidencePolicy` metadata (below). | `quoted` or `spans` grounding |
+
+### Calculations and summaries in Article
+
+In an editable Article template, open **Template actions → Edit as code**. Add a record field like the following
+to `schemaNodes`, then choose **Save**. Preserve IDs when editing existing fields.
+
+```json
+{
+  "id": "inventory-change", "name": "inventory_change", "type": "integer",
+  "description": "Change in inventory between 2023 and 2024, in units (2024 minus 2023).",
+  "evidencePolicy": "derived"
+}
+```
+
+For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
+A child inherits the policy of its object or array and may override it. The batch reader asks for a typed
+answer and the IDs of all source blocks needed to establish it. An independent reader answers the same
+field from those complete blocks without seeing the proposed value or saved correction examples. It identifies the subject, reconstructs
+the operands and calculation for a number, and selects the numbered lines or sentences that establish the
+answer. A whole block is available when the full text is required. Numeric, boolean, date and allowed-label
+answers must agree. For differently worded free text, a further comparison checks the proposed assertions,
+subject and scope against just the selected excerpts. Accepted answers retain a primary passage and every
+cited range, including its part of the primary passage, as context spans. They have `verbatim: false`.
+Missing premises, a rejected answer or a check that cannot fit leaves the scalar null. Unsupported entries
+in arrays of scalars are omitted as required by their item type.
+
+This path requires an Article record field, plain full-source semantic reading (`source_batch_version=1`)
+and instruction models in both roles. Derived templates include the complete admitted text so premises on
+different pages can support one answer. A source-order problem, withheld nonblank text, previously completed source masked by adoption, or a request that
+does not fit the served context sends ordinary values to the literal reader. Derived leaves then remain
+null with `derived_unavailable`. The same applies if a new full/semantic Article request names derived
+fields and one of its adapters cannot verify them. Earlier selections use the method they recorded. The calculation
+does not change verification of fields declared `valueSource: document`. Those remain document-level metadata.
 
 With `evidence_policy=schema`, each schema node's `evidencePolicy` decides
 whether its values are verified: `quoted`, `derived` or `unverified`. A node

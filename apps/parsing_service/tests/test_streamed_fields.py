@@ -44,3 +44,33 @@ def test_literal_newline_and_invalid_delimiter():
     assert fields.preview() == {"values": {"a": "one\ntwo"}, "open": []}
     fields.feed('"b":0}')
     assert fields.preview() == {"values": {}, "open": []}
+
+def test_source_selections_are_previewed_only_when_closed_on_the_pinned_text():
+    from kei_exp.kie.extract.source_batch import source_preview
+    from tests.test_article_source_batch import SCHEMA
+    from tests.test_extract_stages import evidence, passages
+
+    fields = StreamedFields()
+    loads = []
+    def source():
+        loads.append(True)
+        return evidence(passages(["Printed title", "Other title"]))
+    project = source_preview(SCHEMA.record_nodes, source)
+    fields.feed('{"title":"@1')
+    assert project(fields.preview())["values"] == {"title": None}
+    assert not loads
+    fields.feed('","entries":"@r')
+    assert project(fields.preview())["values"] == {"title": "Printed title", "entries": None}
+    fields.feed('ows"}')
+    assert project(fields.preview())["values"] == {"title": "Printed title", "entries": None}
+    assert len(loads) == 1
+
+    # A null entry in the wire array must not shift the path of a still-streaming source selector.
+    from kei_exp.kie.extract.schema import Node
+    inferred = Node(id="i", name="inferred", type="integer", evidencePolicy="derived")
+    project = source_preview([*SCHEMA.record_nodes, inferred], source)
+    fields = StreamedFields()
+    fields.feed('{"entries":[null,{"description":"@1')
+    assert project(fields.preview())["values"] == {"entries": [None, {"description": None}]}
+    fields.feed('"}]}')
+    assert project(fields.preview())["values"] == {"entries": [None, {"description": "Printed title"}]}

@@ -13,11 +13,13 @@ vi.mock('./api',()=>({readExtractionModels:vi.fn()}))
 vi.mock('./durableExtractionApi',()=>({durableRequest:vi.fn(),durableRoot:(id:string)=>`/api/extractions/${id}/durable`}))
 afterEach(()=>{cleanup();vi.resetAllMocks()})
 
+const boundedArticle = { context: 'bounded', context_tokens: 8192, overlap_passages: 0, grounding: 'semantic', grounding_overflow: 'windows' }
+
 it.each([
   {strategy:'ARTICLE',settings:{article: REFERENCE_ARTICLE}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12}}},
-  {strategy:'ARTICLE',settings:{article:{...REFERENCE_ARTICLE,context:'bounded',context_tokens:8192}}},
-  {strategy:'ARTICLE',settings:{article:{...REFERENCE_ARTICLE,context:'bounded',grounding:'spans',}}},
+  {strategy:'ARTICLE',settings:{article:boundedArticle}},
+  {strategy:'ARTICLE',settings:{article:{...boundedArticle,grounding:'spans'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,input_tokens:8192,output_tokens:1024,overlap:0,headings:false}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,candidates:8}}},
 ])('can save unchanged $strategy inputs with pinned settings $settings',async({strategy,settings})=>{
@@ -55,7 +57,7 @@ it('an Article input editor always previews the explicit settings Save sends',as
   expect(within(screen.getByRole('combobox',{name:'Request option'})).getByRole('option',{name:'article.context'})).toBeInTheDocument()
 })
 
-const article={...REFERENCE_ARTICLE,context:'bounded',context_tokens:8192}
+const article=boundedArticle
 const inputs=(id:string,context_tokens:number)=>({id,schemaRevisionId:'schema',method:{models:null,settings:{article:{...article,context_tokens}}},resolved:{}})
 const active=inputs('active',8192)
 const read=(controlVersion:number,pendingSelection:unknown,selection:unknown=active)=>({controlVersion,selection,pendingSelection}) as unknown as DurableRead

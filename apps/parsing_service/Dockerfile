@@ -46,8 +46,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY src/ ./src/
 COPY README.md ./
+# A source-only rebuild can use the cached build backend even when the package index is unavailable.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --offline --frozen --no-dev || uv sync --frozen --no-dev
 
 COPY --from=codex /codex /usr/local/bin/codex
 COPY --from=claude /claude /usr/local/bin/claude

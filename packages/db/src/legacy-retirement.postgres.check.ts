@@ -5,6 +5,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { Client } from 'pg'
+import { migrationDirectories } from './migration-snapshots.js'
 import { CATALOG_TREE, migrate, provisionDatabase, seedExtraction, seedResearchPins } from './postgres-fixture.js'
 
 test('retirement adapts Article pins, deletes what no current method reads, and replays once', async t => {
@@ -164,9 +165,7 @@ test('retirement adapts Article pins, deletes what no current method reads, and 
     [suggestionId, pins.projectContextId, randomBytes(32).toString('hex'), JSON.stringify(coverage)])
 
   assert.deepEqual((await migrate(target.url)).applied,
-    ['20261116T0040_retire_legacy_contracts', '20261116T0847_unified_catalog', '20261121T1855_unified_defaults_12',
-      '20261123T1500_retained_article_options', '20261128T1807_review_assessment', '20261128T1822_review_attempt_bound', '20261128T2041_article_review_signals',
-      '20261128T2121_review_support_check'])
+    migrationDirectories(resolve(packageRoot, 'migrations/app')).filter(name => name >= '20261116T0040_retire_legacy_contracts'))
 
   const count = async (sql: string, ids: string[]) => (await client.query(sql, [ids])).rows[0].n
   assert.equal(await count('SELECT count(*)::int AS n FROM public.extraction WHERE id = ANY($1)', retired), 0)

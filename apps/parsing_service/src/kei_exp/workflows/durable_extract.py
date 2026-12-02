@@ -64,11 +64,12 @@ def show(key, value):
 
 
 class FieldPreview:
-    def __init__(self, record, catalog_nodes):
+    def __init__(self, record, catalog_nodes, project=None):
         from .streamed_fields import StreamedFields
         self.started = monotonic()
         self.record = record
         self.catalog_nodes = catalog_nodes
+        self.project = project
         self.fields = StreamedFields()
         self.at = 0.0
 
@@ -85,6 +86,8 @@ class FieldPreview:
         preview = self.fields.preview()
         if self.catalog_nodes is not None:
             preview = catalog_values(preview, self.catalog_nodes)
+        if self.project is not None:
+            preview = self.project(preview)
         show("fields", {**preview, "record": self.record})
 
 
@@ -152,11 +155,16 @@ def effective(lease):
         request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]),options=options)
         return request, Router(**{role: chat_for(provider) for role,provider in pinned["models"].items()})
     options = selected["resolved"]["options"]
+    if options.get("strategy") == "article" and "article" not in options:
+        # Studio now pins every new reader. An older unresolved selection predates the batch default.
+        options = {**options, "article": {"grounding_overflow": "windows"}}
     request = ExtractRequest.model_validate({"schema": selected["schemaTree"], "options": options})
     models = {}
     for role, key in routes(request.options).items():
         model = resolve(key)
         client = model.chat()
+        from kei_exp.kie.extract.models import admitted_article
+        request.options.article = admitted_article(request.options.article, request.schema_.record_nodes, client)
         # Deployment endpoints only; no researcher keys/headers reach storage.
         from urllib.parse import urlsplit
         url = urlsplit(model.url)
@@ -234,7 +242,18 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             if body["stage"] in ("record", "document", "entry") and lease.state["selection"]["resolved"].get("fieldPreviewVersion") == 1:
                 selected = lease.state["selection"]
                 catalog = selected["resolved"]["options"].get("strategy") != "article"
-                shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None)
+                project = None
+                if body["stage"] == "record" and selected["resolved"]["options"].get("article", {}).get("reading") == "source_batch":
+                    from kei_exp.kie.extract.schema import Schema
+                    from kei_exp.kie.extract.source_batch import BODY_PROMPT, source_preview
+                    nodes = Schema.model_validate(selected["schemaTree"]).record_nodes
+                    if body["system"].startswith(BODY_PROMPT + "\n"):
+                        project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1])
+                    else:
+                        from kei_exp.kie.extract.derived import derived_fields, without_derived
+                        if generated := derived_fields(nodes):
+                            project = lambda preview: {**preview, "values": without_derived(preview["values"], generated, keep_positions=True)}
+                shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None, project)
             client=CapturedChat(request["provider"],http_request,on_text=shown.feed if shown else None,
                                 stage=body["stage"])
         if not lease.call("begin_call", capture):
@@ -296,6 +315,17 @@ def call_workflow(extraction: str, attempt: str, capture: str, priority: int) ->
     return invoke_capture(extraction, attempt, capture, priority)
 
 
+def planned_source(lease, planner):
+    source = lease.state["source"]
+    directory = runs.directory_of(source["runId"])
+    if directory is None:
+        raise ValueError("pinned source is unavailable")
+    evidence = load(directory)
+    if evidence.generation != source["generation"]:
+        raise ValueError("pinned source generation is unavailable")
+    return directory, planner.filter_evidence(evidence)
+
+
 @DBOS.step(name="planExtractionCallsV1")
 def plan_next(extraction: str, attempt: str) -> dict:
     with Lease(coordinator(), extraction, attempt) as lease:
@@ -306,16 +336,7 @@ def plan_next(extraction: str, attempt: str) -> dict:
         router = Router(router.fields, router.reasoning, planner)
         if isinstance(router.fields,GLiFormerFields):
             router.fields.runtime=planner
-        source = lease.state["source"]
-        directory = runs.directory_of(source["runId"])
-        if directory is None:
-            raise ValueError("pinned source is unavailable")
-        # Only committed durable outputs are reusable checkpoints.
-        # Each new-protocol pipeline derives its work from exact call outputs.
-        evidence = load(directory)
-        if evidence.generation != source["generation"]:
-            raise ValueError("pinned source generation is unavailable")
-        evidence = planner.filter_evidence(evidence)
+        directory, evidence = planned_source(lease, planner)
         if not evidence.passages:
             return {"historicalOnly":True}
         try:

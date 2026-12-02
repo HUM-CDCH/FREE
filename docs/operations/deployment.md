@@ -85,6 +85,9 @@ that copy offline. Each Docling release used by the worker keeps its own copy,
 so budget another 0.8 GB per release for those models, even if the weights are
 unchanged. Selecting additional layout models increases both caches.
 
+When rebuilding the Parsing Service after a source change, the package installation
+first uses the cached build backend. A cache miss retries with normal index access.
+
 Obtain a PEM certificate (a full chain) and its matching PEM private key from
 the institution or VPN that owns the private hostname. FREE does not request a
 public ACME certificate, run an internal CA, generate a self-signed

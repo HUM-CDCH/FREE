@@ -59,6 +59,39 @@ def test_bounded_pipeline_reaches_late_evidence_and_never_claims_measured_recall
     assert all(c["counted_input_tokens"] + c["max_output_tokens"] <= 8192 for c in result["calls"])
 
 
+@pytest.mark.parametrize("selection", ["@1", "@999", "truncated"])
+def test_source_batch_selection_and_refusal_run_through_article(selection):
+    from kei_exp.kie.extract.llm import NuExtractChat, OpenAIChat
+    from kei_exp.kie.extract.models import supports_source_batch
+
+    class ScriptedInstruct(CountingChat, OpenAIChat):
+        pass
+
+    request = run.ExtractRequest(schema={"recordDescription": "One document", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "verbatim-string"}]}, options={"strategy": "article"})
+    source = evidence(passages(["Printed title"]))
+    def read(system, user, schema):
+        from kei_exp.kie.extract.llm import Reply
+        if "@1 [page" in user and selection == "truncated":
+            return Reply('{"title":', 10, 4, "length", 0)
+        return {"title": selection if "@1 [page" in user else "Printed title"}
+    fields = ScriptedInstruct(read)
+    reason = ScriptedInstruct(lambda system, user, schema: {claim: "E1" for claim in schema["properties"]})
+    assert not supports_source_batch(request.options.article, fields, NuExtractChat())
+    result = run.dispatch(None, source, request, Router(fields, reason),
+        counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert result["records"] == [{"title": "Printed title"}]
+    assert [link["segment"] for link in result["evidence"]] == ["p1_s0"]
+    assert result["grounding"]["supported"] == 1
+    if selection == "@1":
+        assert result["source_batch_version"] == 1 and len(fields.calls) == 1 and not reason.calls
+    else:
+        assert "source_batch_version" not in result and len(fields.calls) == 2 and len(reason.calls) == 1
+        assert "source_batch_fallback" in [issue["code"] for issue in result["issues"]]
+        if selection == "truncated":
+            assert result["calls"][0]["recovered"] and result["completion"]["processing"]
+
+
 @pytest.mark.parametrize("quote,attribution,accepted", [("Hill 1827", True, True),
                                                       ("invented sentence", True, False),
                                                       ("Hill 1827", False, False)])
@@ -85,10 +118,10 @@ def test_contract_cases_and_their_dumps_match_the_shared_fixture():
         assert article_options.accepted(case["input"]) is case["accepted"], case["id"]
         if case["accepted"]:
             assert ArticleOptions.model_validate(case["input"]).model_dump(mode="json") == case["canonical"], case["id"]
-    assert len(shared["cases"]) == 20
+    assert len(shared["cases"]) == 22
 
 
 def test_categorical_inventory_verdicts_match_the_shared_fixture():
     inventory = fixture("article-options")["inventory"]
     assert article_options.verdicts(inventory) == inventory["verdicts"]
-    assert (inventory["accepted"], inventory["rejected"]) == (154, 230)
+    assert (inventory["accepted"], inventory["rejected"]) == (308, 460)

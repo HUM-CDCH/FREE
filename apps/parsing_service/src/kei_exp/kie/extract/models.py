@@ -149,6 +149,25 @@ class Router:
         return {"fields": self.fields, "reasoning": self.reasoning}
 
 
+def supports_source_batch(method, *clients: object) -> bool:
+    """Instruction clients can choose labelled source ranges; template and native readers use literal fields."""
+    from kei_exp.kie.extract.claude_code import ClaudeCodeChat
+    from kei_exp.kie.extract.codex import CodexChat
+    return (method.reading == "source_batch" and method.context == "full" and method.grounding == "semantic"
+            and method.rendering is None and method.grouping is None and method.evidence_policy is None
+            and all(isinstance(client, (OpenAIChat, CodexChat, ClaudeCodeChat)) for client in clients))
+
+
+def admitted_article(method, nodes, *clients):
+    """Keep the new method's abstention rule when a route cannot verify requested derived fields."""
+    if method is None or method.reading is None or supports_source_batch(method, *clients):
+        return method
+    from kei_exp.kie.extract.derived import derived_fields
+    if supports_source_batch(method) and derived_fields(nodes):
+        return method
+    return method.model_copy(update={"reading": None})
+
+
 def as_router(chat: Chat | Router) -> Router:
     """One chat for every stage, or the router as it is."""
     return chat if isinstance(chat, Router) else Router(fields=chat, reasoning=chat)

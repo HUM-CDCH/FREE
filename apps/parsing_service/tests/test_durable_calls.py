@@ -13,9 +13,9 @@ from kei_exp.kie.extract import models
 from kei_exp.workflows import durable_extract as worker
 
 
-@pytest.mark.parametrize("context", ["full", "bounded"])
+@pytest.mark.parametrize("context,reading", [("full", True), ("full", False), ("bounded", True), ("full", None)])
 @pytest.mark.parametrize("adapter", ["instruct", "codex-cli", "claude-code"])
-def test_explicit_article_settings_are_frozen_and_restored_without_serializer_conflicts(monkeypatch,context,adapter):
+def test_explicit_article_settings_are_frozen_and_restored_without_serializer_conflicts(monkeypatch,context,reading,adapter):
     from kei_exp.kie.extract.models import ExtractModel
     key = "codex:gpt-6.1-sol" if adapter == "codex-cli" else "instruct"
     repo = {"codex-cli": "gpt-6.1-sol", "claude-code": "claude-test-1"}.get(adapter, "fixture/model")
@@ -35,8 +35,13 @@ def test_explicit_article_settings_are_frozen_and_restored_without_serializer_co
                 self.saved={"configuration":deepcopy(value)}
             return deepcopy(self.saved)
     lease=Lease()
+    if reading is None:
+        del lease.state["selection"]["resolved"]["options"]["article"]
+    elif reading:
+        lease.state["selection"]["resolved"]["options"]["article"]["reading"] = "source_batch"
     request,router=worker.effective(lease)
     captured=deepcopy(lease.saved)
+    assert request.options.article.reading == ("source_batch" if reading and context == "full" else None)
     assert request.options.article.context==context
     assert captured["configuration"]["options"]["article"]==request.options.article.model_dump()
     assert captured["configuration"]["options"]["start_page"]==2

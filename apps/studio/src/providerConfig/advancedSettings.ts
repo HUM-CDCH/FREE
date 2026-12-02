@@ -1,5 +1,5 @@
 import {
-  ARTICLE_KEYS, articleSettingsIssues, METHOD_MESSAGES, REFERENCE_ARTICLE, type ArticleSettings,
+  ARTICLE_KEYS, articleSettingsIssues, sourceBatchReading, METHOD_MESSAGES, REFERENCE_ARTICLE, type ArticleSettings,
   type CatalogSettings, UNIFIED_PREFERENCE_KEYS,
 } from 'extraction/extraction-method'
 
@@ -7,7 +7,7 @@ import {
  *  rules themselves are the contract's (`articleSettingsIssues`); nothing here partitions tokens or checks evidence. */
 
 export type AdvancedStrategy = 'article' | 'catalog'
-export type ArticleKey = keyof ArticleSettings
+export type ArticleKey = (typeof ARTICLE_KEYS)[number]
 export type ArticleSection = 'context' | 'input' | 'evidence'
 export type NumberPath =
   | 'article.context_tokens'
@@ -63,9 +63,11 @@ export const NUMBER_MESSAGES: Readonly<Record<NumberPath, string>> = {
 }
 
 /** Rebuilds an Article draft in `ArticleOptions` order without unset factors, so equal drafts serialize alike. */
-export function orderedArticle(article: Readonly<Partial<Record<ArticleKey, unknown>>>): ArticleSettings {
-  return Object.fromEntries(ARTICLE_KEYS.flatMap((key) =>
+export function orderedArticle(article: Readonly<Partial<Record<keyof ArticleSettings, unknown>>>): ArticleSettings {
+  const settings = Object.fromEntries(ARTICLE_KEYS.flatMap((key) =>
     article[key] === undefined || article[key] === null ? [] : [[key, article[key]]])) as ArticleSettings
+  const reading = sourceBatchReading(settings)
+  return reading ? { ...settings, reading } : settings
 }
 
 /** Why choosing `value` would break a rule at this very control, or null. A parent choice that breaks a child stays
