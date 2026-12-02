@@ -243,14 +243,6 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
     known = {n.name: root[n.name] for n in fields if n.name not in missing}
     # Re-read the surrounding source independently of the first reader's proposed values.
     requested = [n for n in fields if n.name in missing or n.instruction_description]
-    anchored = [link for link in links if len(link.path) == 3 and link.path[-1] in known]
-    related = [link for link in anchored if any(n.name == link.path[-1] for n in requested)] or anchored
-    pages = {link.page for link in related}
-    excluded = set(row_ids)
-    if pages:
-        excluded.update(i for i, p in enumerate(tools.passages, 1) if p.page not in pages)
-        body = "\n".join(f"@{i} [page {p.page}, {p.label}] {p.text}" for i, p in enumerate(tools.passages, 1)
-                         if i not in excluded)
     instruction = "\n".join((json.dumps({n.name: n.instruction_description or n.type for n in requested}, ensure_ascii=False),
         "Resolve the relationships requested by the field descriptions using the supplied document. First "
         "identify the specific people, objects or entities meant by the descriptions, respecting their scope. "
@@ -302,10 +294,10 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
             continue
         path = ("records", 0, name)
         try:
-            candidates = [select_pointer(pointer, tools, excluded) for _, _, _, pointer in choices]
+            candidates = [select_pointer(pointer, tools, row_ids) for _, _, _, pointer in choices]
             replacements = [source_link((name,), selected, tools) for selected in candidates]
             values = [selected["value"] for selected in candidates]
-            if name in known and not any(value in known[name] for value in values):
+            if name in known and not all(value in known[name] for value in values):
                 continue
             i, j, k, _ = choices[0]
             value = values[0]
@@ -314,7 +306,7 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
                 if (not isinstance(group.get("basis"), str) or not group["explanation"].strip()
                         or len({j for _, j, _, _ in choices}) != len(group["subjects"]) or len(set(values)) < 2):
                     continue
-                basis = select_pointer(group["basis"], tools, excluded)["spans"]
+                basis = select_pointer(group["basis"], tools, row_ids)["spans"]
                 spans = sorted((s["segment"], s["start"], s["end"]) for selected in candidates for s in selected["spans"])
                 if (any(basis == c["spans"] for c in candidates)
                         or any(a[0] == b[0] and a[2] > b[1] for a, b in zip(spans, spans[1:]))):

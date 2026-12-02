@@ -255,8 +255,9 @@ once it has drained, unless a later Pause, Stop, input edit, Apply changes or
 Discard changes cancels it.
 
 A researcher's active edits can guide the Project's later admitted calls other
-than record-boundary discovery, wherever their field keeps its meaning, with
-optional Evidence from the correction's own source. An incompatible correction
+than record-boundary discovery and the independent verification of derived Article
+answers, wherever their field keeps its meaning, with optional Evidence from the
+correction's own source. An incompatible correction
 stays saved but never enters the consuming target's context, and FREE
 classifies no guidance conflicts automatically. Each Batch Extraction member
 is its own Extraction, with its own result snapshots and finalized reviews;

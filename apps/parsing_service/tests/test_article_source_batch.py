@@ -160,25 +160,28 @@ def test_shared_single_role_requires_distinct_candidates_and_a_source_for_the_ti
     schema = Schema.model_validate({"recordDescription": "A workshop register", "schemaNodes": [
         {"id": "c", "name": "chair", "type": "string", "description": "Name of the sole chair."},
         {"id": "o", "name": "office", "type": "string", "description": "The office of that chair."},
+        {"id": "v", "name": "venue", "type": "string", "description": "Workshop venue."},
         {"id": "t", "name": "title", "type": "string", "description": "The title."}]})
-    doc = evidence([*passages(["Register", "Kai and Lin", "Kai and Lin share the chair equally.", "Kai: East", "Lin: West"]),
-                    *passages(["Appendix"], page=2)])
+    doc = evidence([*passages(["Register", "Kai and Lin", "Kai: East", "Lin: West"]),
+                    *passages(["Kai and Lin share the chair equally.", "Appendix", "Venue: Museum"], page=2)])
 
     def reply(system, user, output):
         if "Missing: " not in system:
-            return {"chair": "@2", "office": None, "title": "@1"}
-        assert "Appendix" not in user
+            return {"chair": "@2", "office": None, "venue": None, "title": "@1"}
+        assert "@7 [page 2, Text] Venue: Museum" in user
         return {"groups": [{"subjects": [
             {"name": name, "values": [{"field": "chair", "source": "@2|" + name},
                                       {"field": "office", "source": office},
                                       {"field": "title", "source": title}]}
-            for name, office, title in [("Kai", "@4|East", "@1"), ("Lin", "@5|West", "@6")]],
-            "basis": "@3", "explanation": "The register appoints two equal chairs."}]}
+            for name, office, title in [("Kai", "@3|East", "@1"), ("Lin", "@4|West", "@6")]],
+            "basis": "@5", "explanation": "The register appoints two equal chairs."},
+            {"subjects": [{"name": "Workshop", "values": [{"field": "venue", "source": "@7|Museum"}]}],
+             "basis": None, "explanation": "The venue is printed in the appendix."}]}
 
     counter = WordCounter()
     root, links, _, _, issues = read_source_batch(doc, schema, CountingChat(reply),
                                                   {"fields": counter, "reasoning": counter})
-    assert root == {"chair": None, "office": None, "title": "Register"}
-    assert [link.path for link in links] == [("records", 0, "title")]
+    assert root == {"chair": None, "office": None, "venue": "Museum", "title": "Register"}
+    assert {(link.path[-1], link.page) for link in links} == {("title", 1), ("venue", 2)}
     assert {(i.code, i.path[-1]) for i in issues} == {("ambiguous_scalar", "chair"), ("ambiguous_scalar", "office")}
-    assert all("p1_s2[" in i.detail for i in issues)
+    assert all("p2_s0[" in i.detail for i in issues)
