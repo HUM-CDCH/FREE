@@ -174,7 +174,6 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         counter=counter["fields"], structured=method.rendering == "structured")
     if fallback is not None:
         issues.append(fallback)
-    calls += batch_calls
     issues += batch_issues
     if generated and batch_root is None:
         issues.append(Issue("derived_unavailable", "the literal fallback could not verify derived premises", 0))
@@ -235,6 +234,11 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
                              f"{extracted.calls[-1].error}")
+    if (batch_root is None and not generated and extracted.calls
+            and all(c.ok or c.recovered for c in extracted.calls)):
+        # Every literal context answered, replacing the whole rejected source-batch read.
+        batch_calls = [replace(c, recovered=True) if not c.ok else c for c in batch_calls]
+    calls += batch_calls
     calls += extracted.calls
     issues += extracted.issues
     calls += early.calls

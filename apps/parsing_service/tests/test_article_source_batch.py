@@ -75,36 +75,46 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
             {"id": "a", "name": "area", "type": "string", "evidencePolicy": "quoted"},
             {"id": "d", "name": "delta", "type": "integer", "description": "change in inventory"}]},
         {"id": "v", "name": "rates", "type": "array", "itemType": "number", "evidencePolicy": "derived"},
-        {"id": "c", "name": "conclusion", "type": "string", "evidencePolicy": "derived"}]}
+        {"id": "c", "name": "conclusion", "type": "string", "evidencePolicy": "derived"},
+        {"id": "s", "name": "summary", "type": "string", "evidencePolicy": "derived"}]}
     doc = evidence(passages(["Annual inventory", "West", "Disclaimer. West previously held 20 items.", "West now holds 25 items. Notes follow.",
                              "East", "East reports incompatible figures for the same date."]))
     fields = Instruct(lambda system, user, spec: {
         "title": "@1", "groups": [" ", {"area": "@2", "delta": {"value": 5, "sources": [3, 4]}},
                                   {"area": "@5", "delta": {"value": 8, "sources": [5, 6]}}],
         "rates": [{"value": 1.0, "sources": []}, {"value": 25, "sources": [3, 4]}],
-        "conclusion": {"value": "Unsupported speculation", "sources": [99]}})
+        "conclusion": {"value": "East gained five items", "sources": [3, 4]},
+        "summary": {"value": "West gained five items", "sources": [3, 4]}})
     def verify(system, user, output):
-        assert "Recompute arithmetic" in system
         data = json.loads(user)
+        if "Compare two independently written answers" in system:
+            assert data["passages"] == {"3.2": "West previously held 20 items.", "4.1": "West now holds 25 items."}
+            return {key: claim["proposed"].startswith("West") for key, claim in data["claims"].items()}
+        assert "Answer each field question independently" in system
         assert "West" in data["claims"]["0"]["item"][0]
         assert data["passages"]["3"] == "3.1 Disclaimer.\n3.2 West previously held 20 items."
         assert data["passages"]["4"] == "4.1 West now holds 25 items.\n4.2 Notes follow."
-        return {key: ["3.2", "4.1"] if claim["sources"] == [3, 4] else None
+        assert all("value" not in claim and "proposed" not in claim for claim in data["claims"].values())
+        read = {"groups": 5, "rates": 25, "conclusion": "The West inventory increased by 5.",
+                "summary": "The West inventory increased by 5."}
+        return {key: {"basis": "West moved from 20 to 25", "value": read[claim["field"][0]], "sources": ["3.2", "4.1"]}
+                if claim["sources"] == [3, 4] else {"basis": "values conflict", "value": 99, "sources": ["5", "6"]}
                 for key, claim in data["claims"].items()}
     reason = Instruct(verify)
     result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
                           Router(fields, reason), counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"] == [{"title": "Annual inventory", "groups": [{"area": "West", "delta": 5},
-        {"area": "East", "delta": None}], "rates": [25], "conclusion": None}]
+        {"area": "East", "delta": None}], "rates": [25], "conclusion": None, "summary": "West gained five items"}]
     by_path = {tuple(link["path"][2:]): link for link in result["evidence"]}
     assert by_path[("title",)]["verbatim"]
-    for path in [("groups", 0, "delta"), ("rates", 0)]:
+    for path in [("groups", 0, "delta"), ("rates", 0), ("summary",)]:
         link = by_path[path]
         assert link["segment"] == doc.passages[2].id and not link["verbatim"] and "location" not in link
         assert link["context"] == [
             {"segment": doc.passages[2].id, "start": len("Disclaimer. "), "end": len(doc.passages[2].text)},
             {"segment": doc.passages[3].id, "start": 0, "end": len("West now holds 25 items.")}]
-    assert ("groups", 1, "delta") not in by_path and len(fields.calls) == len(reason.calls) == 1
+    assert ("groups", 1, "delta") not in by_path and ("conclusion",) not in by_path
+    assert len(fields.calls) == 1 and len(reason.calls) == 2
 
 
 def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_value():

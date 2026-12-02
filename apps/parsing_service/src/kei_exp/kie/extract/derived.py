@@ -7,7 +7,7 @@ import re
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import _enclosing
-from kei_exp.kie.extract.schema import evidence_policy, notes, typed
+from kei_exp.kie.extract.schema import evidence_policy, json_schema, notes, typed
 from kei_exp.kie.extract.source_tools import span
 from kei_exp.kie.extract.stages import Issue, Link
 from kei_exp.kie.extract.token_lineage import Reading
@@ -17,13 +17,20 @@ GENERATE = """For a derived field, answer the question in its description: calcu
 typed value from the source. Return {"value": <answer>, "sources": [<integer segment IDs>]} or null if the
 document does not establish an answer. Cite all necessary premises, including both operands of a calculation.
 Do not use a source pointer in place of a derived answer. Use the requested units, precision and scope."""
-CHECK = """Check each proposed derived answer independently against its cited source passages. Recompute arithmetic
-and check units, dates and attribution to the specific item. Treat the item labels as proposed identifiers and use
-only the cited source blocks as evidence for attribution and each substantive assertion.
-Return null if the answer is wrong, a premise is missing, or the cited blocks contradict the claim.
-Otherwise name the smallest set of numbered lines or sentences in the cited blocks that jointly establish the
-whole answer. Include table rows and headings needed to interpret numbers. Return their string IDs, e.g.
+CHECK = """Answer each field question independently using only its numbered source blocks. Identify the precise
+subject or population the question asks about and the one each premise actually describes. An item label is
+a proposed identity to check. Findings for another subject cannot establish the answer. Return null if any
+required information is missing or contradictory. For a number reconstruct the calculation from the relevant
+rows, periods and units. Distinguish a level, a difference, a rate and a projection. Give the operands with
+their labels and formula in basis before writing your own numeric result. For a synthesis give the supported
+subject and reasoning in basis, then your own answer to the entire question. Cite the smallest set of numbered
+lines or sentences that establishes the result, including needed headings. Return their string IDs, e.g.
 ["3.1","3.4","5.2"]. Give a whole block ID, e.g. "3", only when the complete block is required."""
+COMPARE = """Compare two independently written answers to the question using only the supplied excerpts.
+Does the proposed answer address the requested subject, population, dates, and scope and agree with the
+independent answer in substance? Every substantive assertion of the proposed answer must follow from its
+own cited excerpts. Related statements about someone else, unsupported additions, or different conclusions
+require false. Wording and concise paraphrases may differ. Return one boolean per question."""
 
 
 def derived_fields(nodes):
@@ -120,49 +127,77 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
                 lines.append(f"{label} {text}")
             blocks[i] = "\n".join(lines)
             addresses[i] = available
-    accepted = {}
+    accepted, paraphrases = {}, {}
 
-    def check(group):
+    def check(group, *, compare=False):
         if not group:
             return
-        claims = {}
-        premises = {}
+        claims, premises, properties = {}, {}, {}
         for n, path in enumerate(group):
+            key = str(n)
             value, ids, node = proposals[path]
-            claims[str(n)] = {"field": list(path), "question": node.instruction_description or node.name,
-                "value": value, "sources": ids, "item": _enclosing(item_fields, path)}
-            premises.update({i: blocks[i] for i in ids})
+            claim = {"field": list(path), "question": node.instruction_description or node.name,
+                     "item": _enclosing(item_fields, path)}
+            if compare:
+                reference, fragments = paraphrases[path]
+                claim.update(proposed=value, independent=reference, sources=list(fragments))
+                for label, fragment in fragments.items():
+                    p = tools.passages[tools.positions[fragment["segment"]]]
+                    premises[label] = p.text[fragment["start"]:fragment["end"]]
+                properties[key] = {"type": "boolean"}
+            else:
+                claim["sources"] = ids
+                premises.update({i: blocks[i] for i in ids})
+                result = json_schema([node])["properties"][node.name]
+                properties[key] = {"type": ["object", "null"], "additionalProperties": False,
+                    "required": ["basis", "value", "sources"], "properties": {"basis": {"type": "string"},
+                    "value": result, "sources": {"type": "array", "items": {"type": "string"}}}}
+            claims[key] = claim
+        system = COMPARE if compare else CHECK
         user = json.dumps({"document": schema.record_description, "fields": notes(schema.record_nodes),
                            "claims": claims, "passages": premises}, ensure_ascii=False)
-        reply = {"type": "object", "properties": {k: {"type": ["array", "null"], "items": {"type": "string"}} for k in claims},
-                 "required": list(claims), "additionalProperties": False}
-        reserve = max(256, 64 * len(group))
-        if counter.request_tokens(CHECK, user, reply) + reserve > counter.context_tokens:
+        reply = {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+        reserve = max(128, 12 * len(group)) if compare else max(512, 256 * len(group))
+        if counter.request_tokens(system, user, reply) + reserve > counter.context_tokens:
             if len(group) == 1:
                 return
             middle = len(group) // 2
             pending = False
             for half in (group[:middle], group[middle:]):
                 try:
-                    check(half)
+                    check(half, compare=compare)
                 except NeedsCall:
                     pending = True
             if pending:
                 raise NeedsCall()
             return
-        checked, attempts = complete(chat, stage="grounding", record=0, system=CHECK, user=user, schema=reply,
+        checked, attempts = complete(chat, stage="grounding", record=0, system=system, user=user, schema=reply,
                                      counter=counter, max_tokens=reserve, require_object=True)
         calls.extend(attempts)
-        if attempts[-1].ok and isinstance(checked, dict):
-            for n, path in enumerate(group):
-                cited = checked.get(str(n))
-                allowed = {k: v for i in proposals[path][1] for k, v in addresses[i].items()}
-                if isinstance(cited, list) and cited and all(isinstance(k, str) and k in allowed for k in cited):
-                    selected = dict.fromkeys(cited)
-                    accepted[path] = tuple(allowed[k] for k in selected
-                                           if "." not in k or k.split(".", 1)[0] not in selected)
+        if not attempts[-1].ok or not isinstance(checked, dict):
+            return
+        for n, path in enumerate(group):
+            verdict = checked.get(str(n))
+            if compare:
+                if verdict is True:
+                    accepted[path] = tuple(paraphrases[path][1].values())
+                continue
+            value, ids, node = proposals[path]
+            if (not isinstance(verdict, dict) or not isinstance(verdict.get("basis"), str)
+                    or not verdict["basis"].strip() or not typed(verdict.get("value"), node)):
+                continue
+            cited, reference = verdict.get("sources"), verdict["value"]
+            allowed = {k: v for i in ids for k, v in addresses[i].items()}
+            if not isinstance(cited, list) or not cited or not all(isinstance(k, str) and k in allowed for k in cited):
+                continue
+            fragments = {k: allowed[k] for k in cited if "." not in k or k.split(".", 1)[0] not in cited}
+            if value == reference:
+                accepted[path] = tuple(fragments.values())
+            elif node.type in ("string", "verbatim-string") and node.allowed_values is None:
+                paraphrases[path] = reference, fragments
 
     check(list(proposals))
+    check(list(paraphrases), compare=True)
     links, origins = [], {}
     def publish(path, dest, node, _reply):
         if path not in accepted:

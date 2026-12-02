@@ -191,11 +191,13 @@ to `schemaNodes`, then choose **Save**. Preserve IDs when editing existing field
 
 For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
 A child inherits the policy of its object or array and may override it. The batch reader asks for a typed
-answer and the IDs of all source blocks needed to establish it. A second call checks arithmetic and item
-attribution against those complete blocks and selects the numbered lines or sentences that establish the
-answer. It can select a whole block when the full text is required. Accepted answers retain a primary passage
-and every cited range, including its part of the primary passage, as context spans. They have
-`verbatim: false`, and their evidence describes the premises for the inference.
+answer and the IDs of all source blocks needed to establish it. An independent reader answers the same
+field from those complete blocks without seeing the proposed value. It identifies the subject, reconstructs
+the operands and calculation for a number, and selects the numbered lines or sentences that establish the
+answer. A whole block is available when the full text is required. Numeric, boolean, date and allowed-label
+answers must agree. For differently worded free text, a further comparison checks the proposed assertions,
+subject and scope against just the selected excerpts. Accepted answers retain a primary passage and every
+cited range, including its part of the primary passage, as context spans. They have `verbatim: false`.
 Missing premises, a rejected answer or a check that cannot fit leaves the scalar null. Unsupported entries
 in arrays of scalars are omitted as required by their item type.
 
