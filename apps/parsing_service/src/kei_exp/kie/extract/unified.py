@@ -18,8 +18,9 @@ quoted passage of the entry, never by a fabricated literal span. Heading context
 values; explicitly derived fields may retain supporting heading passages as proposals. A value code locates in its
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
 heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
-Typed readings with unmatched values or quotes remain proposals for review without Evidence. A field's evidence
-policy can also leave its reading as a proposal.
+Typed readings with unmatched values or quotes remain proposals for review. One whose located quote does not print its
+value keeps that quote as its Evidence, supporting and never verbatim: where the model read it, accepted by nothing
+(`_links`). The others have no Evidence. A field's evidence policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -94,7 +95,10 @@ RECORD_VERSION = 1  # the execution record's layout
 # for in that row first, so a value printed in every row ("Tand, human") is its own row's cell.
 # 7: the entry prompt shows the full reply schema instead of a separate unwrapped value structure.
 # 8 (defaults 7): shown heading literals may supply scalars; derived and incomplete context stays proposed.
-ENTRY_VERSION = 8
+# 9: a proposal its record keeps whose located quote does not print its value (`value_not_in_quote`) links that quote
+# as supporting Evidence, never verbatim, the quote's other places as its alternatives. It stays a proposal: nothing
+# compares the value with the quote (`_links`). Before, the researcher was shown no source for it.
+ENTRY_VERSION = 9
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source
@@ -435,8 +439,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             if not work.failed and not work.undecided:
                 # A finished entry's accepted values are settled: their links are the final artifact's, so the
                 # researcher sees them on the source while the other entries are still read.
-                links = [_link(each, number, passages, entry["ranges"])
-                         for each in work.found if each.kind == "accepted"]
+                links = _links(work, number, passages, entry["ranges"])
                 place_links(links, evidence.passages, pdf)  # as `run.dispatch` places the artifact's
                 saved_record(chat, work.record, entry["ranges"], record=number, primary=entry["ranges"], links=links)
                 if place is not None:
@@ -791,7 +794,8 @@ class _Checker:
         elif passage:
             found.support, found.spans, found.alternatives = "supporting", quoted[0], quoted[1:]
         else:
-            found.kind, found.reason, found.spans = "proposed", "value_not_in_quote", quoted[0]
+            found.kind, found.reason, found.spans, found.alternatives = (
+                "proposed", "value_not_in_quote", quoted[0], quoted[1:])
             return found
         found.kind, found.reason = "candidate", None
         return found
@@ -1586,6 +1590,31 @@ def _link(found: _Found, number: int, passages: dict, ranges: Sequence[dict] = (
             "item": item, **({"context": [dict(each) for each in item or ranges]} if ranges else {})}
 
 
+def _links(work: _Work, number: int, passages: dict, ranges: Sequence[dict]) -> list[dict]:
+    """A record's Evidence: each accepted value's link, and the located quote of each proposal the record keeps whose
+    value that quote does not print (`value_not_in_quote`), as a supporting passage, so never verbatim. Such a link
+    accepts nothing and compares nothing: it shows where the model read the value, for the researcher to check. A
+    proposal the record does not keep (a contested scalar, an item no value of which was located) links nothing."""
+    kept, settled, links = _kept_in_items(work.found), {each.path for each in work.found if each.kind == "accepted"}, []
+    for each in work.found:
+        if each.kind == "accepted":
+            links.append(_link(each, number, passages, ranges))
+        elif each.kind == "proposed" and each.reason == "value_not_in_quote" and each.spans \
+                and each.path not in settled \
+                and (kept(each) if each.item is not None else _holds(work.record, each)):
+            settled.add(each.path)  # equal proposals of several windows are one published value: one quote links it
+            links.append({**_link(each, number, passages, ranges), "support": "supporting"})
+    return links
+
+
+def _holds(record: dict, found: _Found) -> bool:
+    """Whether the record's value at a scalar proposal's path is that proposal's, as `_reviewable_scalars` fills it."""
+    value = record
+    for step in found.path:
+        value = value.get(step) if isinstance(value, dict) else None
+    return value is not None and type(value) is type(found.value) and value == found.value
+
+
 def _review(found: _Found, number: int | None, texts: dict[str, str]) -> dict:
     return {"path": ["records", number, *found.path] if number is not None else list(found.path),
             "value": found.value, "quote": found.quote, "support": found.support, "spans": spans_json(found.spans),
@@ -1678,8 +1707,8 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "execution": execution, "execution_sha256": digest(execution),
         "discovery": found, "discovery_sha256": digest(found),
         "records": records,
-        "evidence": [_link(each, number, passages, found["entries"][number]["ranges"]) for number, entry
-                     in enumerate(entries) for each in entry.found if each.kind == "accepted"],
+        "evidence": [link for number, entry in enumerate(entries)
+                     for link in _links(entry, number, passages, found["entries"][number]["ranges"])],
         "proposed": [_review(each, number, texts) for number, entry in enumerate(entries) for each in entry.found
                      if each.kind == "proposed"],
         "rejected": [_review(each, number, texts) for number, entry in enumerate(entries) for each in entry.found

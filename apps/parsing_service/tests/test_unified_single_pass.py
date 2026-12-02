@@ -118,14 +118,15 @@ def test_a_repaired_quote_does_not_rewrite_the_model_value():
     source = evidence(f"1. Adorf. {catalog.PARAGRAPH}")
     result, _ = extract(source, Model(source, entry=noted(candidate(near, near))), schema=NOTES)
     assert result["records"][0]["notes"] == near
-    assert not result["evidence"]
+    (link,) = result["evidence"]  # the repaired quote, as the source prints it: the model's value is not in it
+    assert (link["raw"], link["support"], link["verbatim"]) == (catalog.PARAGRAPH, "supporting", False)
     (proposal,) = result["proposed"]
     assert (proposal["value"], proposal["quote"], proposal["reason"]) == (
         near, catalog.PARAGRAPH, "value_not_in_quote")
     assert [issue["code"] for issue in result["issues"]] == ["quote_repaired"]
 
 
-def test_a_value_from_another_record_stays_ungrounded():
+def test_a_value_from_another_record_links_only_its_own_quote():
     source = evidence("1. Adorf. Material: Holz.\n2. Bdorf. Material: Stein.")
     result, _ = extract(source, Model(source, entry=lambda record, user, schema: {
         **fields(record, user, schema), "material": candidate("Stein", "Material: Holz") if "Adorf" in record
@@ -133,8 +134,8 @@ def test_a_value_from_another_record_stays_ungrounded():
     assert [record["material"] for record in result["records"]] == ["Stein", "Stein"]
     assert [(row["path"], row["reason"]) for row in result["proposed"]] == [
         (["records", 0, "material"], "value_not_in_quote")]
-    assert [link["path"] for link in result["evidence"] if link["path"][2] == "material"] == [
-        ["records", 1, "material"]]
+    assert [(link["path"][1], link["raw"], link["verbatim"]) for link in result["evidence"]
+            if link["path"][2] == "material"] == [(0, "Material: Holz", False), (1, "Stein", True)]
 
 
 def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values():
