@@ -21,9 +21,12 @@ READ = """Each source segment has a local integer address. For a string that is 
 write "@17" in place of its text. For the entire continuous value from segment 17 through 22 write "@17..22".
 You are also choosing evidence: use a selection only when the passage supports that particular field and list
 item. Page furniture is excluded between segments. Obey each field's scope: a field asking for one person,
-organization or fact takes only that value even if a segment lists several. Write the exact partial string.
-Check the document's initial information for requested metadata before returning null. For an entire segment,
-including a title, use its @address. Keep numbers and normalized values in their proper schema types.
+organization or fact takes only that value even if a segment lists several. A segment that holds a title and
+prose is too broad for the title; a byline with several people is too broad for one name. Use "@17|exact text"
+for the short value inside segment 17, or "@17..22|first words|last words" for a longer partial span.
+Both boundaries must be unique, exact and include all requested characters. You can also give the literal value.
+Check the document's initial information for requested metadata before returning null. Use the bare @address
+only if the ENTIRE segment is the requested value. Keep numbers and normalized values in their proper types.
 In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
 before the next heading. Use source selections wherever they faithfully reproduce lengthy text."""
 BODY_PROMPT = "\n".join((DOCUMENT, GUARDRAIL, READ))
@@ -116,13 +119,20 @@ def source_link(path, selection, tools):
 
 
 def select_pointer(value, tools, row_ids):
-    match = POINTER.fullmatch(value)
+    address, separator, bounds = value.partition("|")
+    match = POINTER.fullmatch(address)
     if not match:
         raise ValueError("unrecognized source selection")
     first, last = int(match[1]), int(match[2] or match[1])
     if not 1 <= first <= last <= len(tools.passages) or any(i in row_ids for i in range(first, last + 1)):
         raise ValueError("selection outside the offered body")
-    return tools.extract(tools.passages[first-1].id, tools.passages[last-1].id)
+    begin, finish = tools.passages[first - 1].id, tools.passages[last - 1].id
+    if not separator:
+        return tools.extract(begin, finish)
+    prefix, separate_ends, suffix = bounds.partition("|")
+    if separate_ends:
+        return tools.extract(begin, finish, prefix=prefix, suffix=suffix)
+    return tools.extract(begin, finish, text=prefix)
 
 
 def expand_selections(value, spec, select, has_rows, path=()):
@@ -192,6 +202,37 @@ def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None):
     if issues or any(scalars.get(path) != sel["value"] for path, sel in selections.items()):
         raise ValueError("batch reply did not conform to the extraction schema")
     return root, [source_link(path, sel, tools) for path, sel in selections.items()]
+
+
+def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter, calls, links):
+    missing = [n for n in nodes if n.type in TEXT_TYPES and n.allowed_values is None
+               and n.evidence_policy != "derived" and root.get(n.name) is None]
+    if not missing:
+        return
+    instruction = "\n".join((GUARDRAIL, READ, f"Document: {schema.record_description}", *notes(missing),
+        "Find the requested missing fields in the supplied text. For each, return a source selection "
+        "of precisely the requested value, or null if the source does not identify it."))
+    output = json_schema(missing)
+    budget = min(1024, counter.context_tokens - counter.request_tokens(instruction, body, output))
+    if budget < 128:
+        return
+    answer, attempts = complete(chat, stage="grounding", record=0, system=instruction, user=body, schema=output,
+                                counter=counter, max_tokens=budget, minimum_reply_tokens=128, require_object=True)
+    calls.extend(attempts)
+    if not attempts[-1].ok or not isinstance(answer, dict):
+        return
+    for node in missing:
+        pointer = answer.get(node.name)
+        if not isinstance(pointer, str) or not pointer.startswith("@"):
+            continue
+        try:
+            selection = select_pointer(pointer, tools, row_ids)
+        except (KeyError, ValueError):
+            continue
+        root[node.name] = selection["value"]
+        links.append(source_link((node.name,), selection, tools))
+        if isinstance(root, Reading) and isinstance(answer, CapturedAnswer):
+            root.sources[(node.name,)] = [answer.source((node.name,), root[node.name])]
 
 
 def list_boundaries(rows, answers, shape, field):
@@ -324,6 +365,8 @@ def read_source_batch(evidence, schema, chat, counters):
     nodes = schema.record_nodes
     tools = SourceTools(evidence)
     generated = derived.derived_fields(nodes)
+    if generated and getattr(getattr(chat, "runtime", None), "historical_source_masked", False):
+        return refused("previously completed source was masked; a document-wide inference needs a full reread")
     # A calculation or synthesis may need premises in any part of the list.
     shapes = {} if generated else list_shapes(nodes)
     rows = repeated_rows(evidence, tools) if shapes else []
@@ -408,6 +451,7 @@ def read_source_batch(evidence, schema, chat, counters):
             check_boundaries(rows, joins, cuts, name, schema, chat, counters["reasoning"], calls)
             root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered)
             links.extend(item_links)
+        check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links)
         return root, links, segments, calls, issues
     except (ValueError, KeyError, TypeError, IndexError) as error:
         return refused(str(error))
