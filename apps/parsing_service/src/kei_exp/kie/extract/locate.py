@@ -206,15 +206,44 @@ def _spans(block: BlockText, raw_start: int, raw_end: int) -> list[Span]:
     return spans
 
 
+BRACKETS = "()[]{}"
+
+
+def _unbracketed(view: _Normal) -> _Normal:
+    """`view` without its brackets and the space one leaves doubled. A bracket inside a word or number stays: one with
+    a word character on both sides, also past one `.` or `,` (`12(3)`, `1.(5)`, `Ler(kar)`)."""
+    def side(index: int, step: int) -> str:
+        index += step
+        if 0 <= index < len(view.text) and view.text[index] in ".,":
+            index += step
+        return view.text[index] if 0 <= index < len(view.text) else " "
+    text: list[str] = []
+    ranges: list[tuple[int, int]] = []
+    for index, char in enumerate(view.text):
+        if char in BRACKETS and not (_word(side(index, -1)) and _word(side(index, 1))):
+            continue
+        if char == " " and (not text or text[-1] == " "):
+            continue
+        text.append(char)
+        ranges.append(view.ranges[index])
+    while text and text[-1] == " ":
+        text.pop()
+        ranges.pop()
+    return _Normal("".join(text), tuple(ranges))
+
+
 def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = None,
-           numeric: bool = False) -> list[list[Span]]:
+           numeric: bool = False, unbracketed: bool = False) -> list[list[Span]]:
     """Every bounded occurrence of `quote` in the block, each as raw spans; `within` restricts the search to a raw
     range of the block text, and `numeric` requires the occurrence to be a whole printed number. Several occurrences
-    are alternatives, never one value."""
-    needle = normalise(quote).text
+    are alternatives, never one value. `unbracketed` compares both sides without their brackets (`roll 1: 8-9` occurs
+    in `(roll 1): 8-9`); every other character still has to match, so no sign, separator, range or digit is loosened."""
+    needle, view = normalise(quote), normalise(block.text)
+    if unbracketed:
+        needle, view = _unbracketed(needle), _unbracketed(view)
+    needle = needle.text
     if not needle:
         return []
-    view = normalise(block.text)
     # A view space is a grouping space only where it stands for one source character that is (`1\t234` is two numbers).
     spaced = "".join("\t" if char == " " and (end - start != 1 or block.text[start] not in GROUPING) else char
                      for char, (start, end) in zip(view.text, view.ranges)) if numeric else None

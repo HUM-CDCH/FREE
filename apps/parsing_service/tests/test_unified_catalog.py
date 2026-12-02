@@ -1368,8 +1368,38 @@ def test_a_repaired_quote_can_ground_the_unchanged_model_value():
         ["records", 0, "notes"]]
 
 
+def test_a_text_value_printed_but_for_brackets_is_linked_as_not_exact():
+    """Entry version 9: the model's text stays the value, and its place in the quote is supporting Evidence."""
+    value, quote = "roll 1: 2-4, roll 2: 5-6", "Photographs (roll 1): 2-4, roll 2: 5-6"
+    source = evidence(f"1. Adorf. {quote}")
+    result, _ = extract(source, Model(source, entry=noted(candidate(value, quote))), schema=NOTES)
+    assert result["records"][0]["notes"] == value and not result["proposed"]
+    (link,) = result["evidence"]
+    assert (link["raw"], link["support"], link["verbatim"]) == ("roll 1): 2-4, roll 2: 5-6", "supporting", False)
+
+
+def test_a_date_printed_but_for_brackets_stays_a_proposal():
+    """Only a text field's brackets are ignored: a date, like a number, needs its literal printing."""
+    dated = {"recordDescription": "One entry.", "schemaNodes": [{"id": "d", "name": "dated", "type": "date"}]}
+    source = evidence("1. Adorf. Dated (May) 1850.")
+    result, _ = extract(source, Model(source, entry=lambda record, user, schema: {
+        "dated": candidate("May 1850", "Dated (May) 1850")}), schema=dated)
+    assert not result["evidence"]
+    assert [(row["path"], row["reason"]) for row in result["proposed"]] == [
+        (["records", 0, "dated"], "value_not_in_quote")]
+
+
+def test_a_document_value_printed_but_for_brackets_is_kept_unverified():
+    source = evidence("Title: Excavation (final) report.\n1. Adorf.")
+    model = Model(source, document=lambda text: {
+        "title": candidate("Excavation final report", "Title: Excavation (final) report")})
+    result, _ = extract(source, model)
+    assert [(row["path"], row["reason"]) for row in result["document"]["candidates"]] == [
+        (["title"], "value_not_in_quote")]
+
+
 @pytest.mark.parametrize(("value", "quote"), [
-    ("roll 1: 2-4, roll 2: 5-6", "Photographs (roll 1): 2-4, roll 2: 5-6"),
+    ("roll 1: 2, 4, roll 2: 5-6", "Photographs (roll 1): 2-4, roll 2: 5-6"),
     ("roll 1: 2-4, roll 2: 5-7", "Photographs (roll 1): 2-4, roll 2: 5-6"),
     (PARAGRAPH.replace("had been", "has been"), PARAGRAPH),
 ])

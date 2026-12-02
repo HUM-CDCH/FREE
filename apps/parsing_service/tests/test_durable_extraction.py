@@ -252,7 +252,7 @@ def test_catalog_publishes_an_unmatched_reading_for_review():
     tree = {"recordDescription": "One entry", "schemaNodes": [
         {"id": "references", "name": "references", "type": "string"}]}
     quote = "Photographs (roll 1): 2-4, roll 2: 5-6"
-    value = "roll 1: 2-4, roll 2: 5-6"
+    value = "roll 1: 2-4, roll 2: 5-7"  # a digit the quote does not print; brackets alone would be linked
     source = unified_evidence(f"1. Hill. {quote}")
     request = unified_request(tree)
     chat = CountingChat(Model(source, entry=lambda *_: {"references": {"value": value, "quote": quote}}))

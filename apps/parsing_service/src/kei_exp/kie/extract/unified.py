@@ -18,7 +18,8 @@ quoted passage of the entry, never by a fabricated literal span. Heading context
 values; explicitly derived fields may retain supporting heading passages as proposals. A value code locates in its
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
 heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
-Typed readings with unmatched values or quotes remain proposals for review without Evidence. A field's evidence
+Typed readings with unmatched values or quotes remain proposals for review without Evidence. A text value its quote
+prints but for brackets is linked to that place as supporting, never as a literal printing. A field's evidence
 policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
@@ -94,7 +95,11 @@ RECORD_VERSION = 1  # the execution record's layout
 # for in that row first, so a value printed in every row ("Tand, human") is its own row's cell.
 # 7: the entry prompt shows the full reply schema instead of a separate unwrapped value structure.
 # 8 (defaults 7): shown heading literals may supply scalars; derived and incomplete context stays proposed.
-ENTRY_VERSION = 8
+# 9: an entry's text value that its one located quote prints but for brackets (`roll 1: 8-9` in `(roll 1): 8-9`) is
+# linked to that place as supporting, so not verbatim; any other difference stays `value_not_in_quote`, as does every
+# date, number and document field (`locate`'s `unbracketed`). Seen once, in an excavation report (2 December 2026).
+# Version 4's repair of a value was retired under version 8 (29 November 2026): only a quote is repaired.
+ENTRY_VERSION = 9
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source
@@ -790,6 +795,10 @@ class _Checker:
             found.support, found.spans, found.alternatives = "literal", literal[0], literal[1:]
         elif passage:
             found.support, found.spans, found.alternatives = "supporting", quoted[0], quoted[1:]
+        elif free and len(unique_quoted) == 1 and len(places := locate(
+                self.view, typed, within=raw_range(self.view, unique_quoted[0]), unbracketed=True)) == 1:
+            # Printed in its quote but for brackets: that place supports the model's text, which is not rewritten.
+            found.support, found.spans = "supporting", places[0]
         else:
             found.kind, found.reason, found.spans = "proposed", "value_not_in_quote", quoted[0]
             return found

@@ -54,6 +54,12 @@ A value's **printing** is one place where its text, or for a number one spelling
   `value_not_in_quote` or takes the quote as supporting for a derived field or one with allowed values. Where the
   quote also prints the value whole, that printing is taken, and a keyed field whose value follows its key only in
   such a form reports `key_context_missing`.
+  Amended 2026-12-02 (unified Catalog entry version 9): an entry's text value that its one located quote prints but
+  for brackets (`roll 1: 8-9` in `Photos (roll 1): 8-9`) is no longer `value_not_in_quote`. The place is linked as
+  supporting Evidence, so `verbatim` is false, and the value keeps the model's text. `locate` ignores only `()[]{}`,
+  and none inside a word or number (`12(3)`, `1.(5)`); every other character must match, so no sign, separator,
+  range or digit is loosened. Dates, numbers, document fields and heading context match as before. One excavation
+  report showed the case; 182 saved Catalog artifacts of five documents held none among 13 `value_not_in_quote` pairs.
 - **Anchored to the candidate.** The chosen candidate remains primary. A unique complete continued printing sets
   `verbatim` to true. A single-passage location retains the existing `verbatim` decision. The repetition diagnostic
   was retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). Table locations require a cell

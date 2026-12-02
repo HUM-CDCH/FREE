@@ -158,6 +158,33 @@ def test_a_match_never_takes_part_of_what_one_source_character_expands_to():
     assert found(2, "Mbl. \u00bd") == [] and found(1, "Mbl. \u00bc") == []
     assert found("flacher", "mit \ufb02acher Schale") == ["\ufb02acher"]  # a whole expansion is matched
 
+
+@pytest.mark.parametrize(("text", "value", "place"), [
+    ("Photos (roll 1): 8-9, roll 2: 1-2", "roll 1: 8-9, roll 2: 1-2", "roll 1): 8-9, roll 2: 1-2"),
+    ("Photos roll 1: 8-9", "(roll 1): 8-9", "roll 1: 8-9"),
+    ("Photos ( roll 1 ) : 8-9", "roll 1 : 8-9", "roll 1 ) : 8-9"),
+])
+def test_text_is_found_without_its_brackets_only_when_asked(text, value, place):
+    assert locate(one(text), value) == []
+    (spans,) = locate(one(text), value, unbracketed=True)
+    assert "".join(text[span.start:span.end] for span in spans) == place
+
+
+@pytest.mark.parametrize(("text", "value"), [
+    ("Photos (roll 1): 8-9, 11", "roll 1: 8, 9, 11"),        # a list is not a range
+    ("Dybde (ca.): 1-5 m", "ca.: 1,5 m"),                    # nor a range a decimal
+    ("Niveau (DNN): -5 m", "DNN: 5 m"),                      # a sign
+    ("V\u00e6gt (g): 1,5", "g: 1.5"),                             # a decimal separator
+    ("Areal (m2): 1'234", "m2: 1234"),                       # a grouping apostrophe
+    ("Nr. 12(3) fra A", "Nr. 123 fra A"),                    # a bracket inside a number
+    ("Forhold (ca.) 1.(5) m", "ca. 1.5 m"),
+    ("Ler(kar)sk\u00e5r fra (A) 7", "Lerkarsk\u00e5r fra A 7"),        # or inside a word
+    ('Den (s\u00e5kaldte) "lange" h\u00f8j', "s\u00e5kaldte lange h\u00f8j"),    # quotation marks
+    ("Photos (roll 1); 8-9", "roll 1: 8-9"),                 # other punctuation
+])
+def test_ignoring_brackets_loosens_nothing_else(text, value):
+    assert locate(one(text), value, unbracketed=True) == []
+
 # --- nearly verbatim text ---------------------------------------------------------------------------------------------
 
 NOTE = ("The lighthouse keeper logged a calm night with light rain from the west, two cargo ships passing well offshore "
