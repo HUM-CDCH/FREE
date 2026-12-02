@@ -948,6 +948,30 @@ const reviewPage=(snapshotVersion=1,feedbackVersion=0)=>({extractionId:'extracti
 const pausedState={extractionId:'extraction',projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
   selection:{id:'selection',ordinal:1},pendingSelection:null,counts:{saved:3,inFlight:0}}
 
+it('shows newly linked Evidence on an already open approved Article title',async()=>{
+  const document=decodeParsedDocument(rawDocument),anchor=document.evidence_index.anchors[0]!.anchor_id
+  const value={...reviewValue('title','Unit 7'),grounding:'provisional',
+    correction:{revision:1,decision:{action:'APPROVED',included:true,evidence:[]}}}
+  const link={resultPath:value.path,evidenceAnchorId:anchor,verbatim:true}
+  const read=(snapshotVersion:number)=>({state:{...pausedState,status:'RUNNING',snapshotVersion,feedbackVersion:1,counts:{saved:1,inFlight:1}},
+    page:{...reviewPage(snapshotVersion,1),status:'RUNNING',total:1,reviewCounts:{required:1,toCheck:0,approved:1,edited:0,rejected:0},
+      values:[{...value,links:snapshotVersion===1?[]:[link]}]}}) as never
+  const reader=createDurableReader(article),selection=createSelectionChannel()
+  vi.mocked(readDurable).mockResolvedValue(read(1))
+  render(<Results reader={reader} selection={selection} attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt}
+    document={document} currentSchema={null} onEvidence={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:/Approved title Unit 7 unverified/}))
+  expect(screen.getByRole('region',{name:'Review title'})).toBeVisible()
+  vi.mocked(readDurable).mockResolvedValue(read(2))
+  await act(()=>reader.refresh())
+  expect(within(screen.getByRole('region',{name:'Review title'})).getByRole('button',{name:/Approved title Unit 7 p\.1/})).toHaveAttribute('aria-expanded','true')
+  expect(selection.snapshot().marks?.savedLinks).toEqual([{key:'title',link}])
+  vi.mocked(durableRequest).mockResolvedValueOnce({corrections:[]}).mockImplementationOnce(()=>new Promise(()=>{}))
+  fireEvent.click(screen.getByRole('button',{name:'Undo'}))
+  await waitFor(()=>expect(durableRequest).toHaveBeenCalledWith('/api/extractions/extraction/durable/values/title',
+    expect.objectContaining({snapshotVersion:2,expectedRevision:1,action:'PENDING'})))
+})
+
 it('names the unavailable support check when the other checks assessed the value', async () => {
   const page = reviewPage()
   const saved = page.values[0]!
