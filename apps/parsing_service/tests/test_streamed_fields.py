@@ -64,3 +64,13 @@ def test_source_selections_are_previewed_only_when_closed_on_the_pinned_text():
     fields.feed('ows"}')
     assert project(fields.preview())["values"] == {"title": "Printed title", "entries": None}
     assert len(loads) == 1
+
+    # A null entry in the wire array must not shift the path of a still-streaming source selector.
+    from kei_exp.kie.extract.schema import Node
+    inferred = Node(id="i", name="inferred", type="integer", evidencePolicy="derived")
+    project = source_preview([*SCHEMA.record_nodes, inferred], source)
+    fields = StreamedFields()
+    fields.feed('{"entries":[null,{"description":"@1')
+    assert project(fields.preview())["values"] == {"entries": [None, {"description": None}]}
+    fields.feed('"}]}')
+    assert project(fields.preview())["values"] == {"entries": [None, {"description": "Printed title"}]}

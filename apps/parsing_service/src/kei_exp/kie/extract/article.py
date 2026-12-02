@@ -137,7 +137,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     batch_root = None
     batch_links, batch_calls, batch_issues = [], [], []
     batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
-    generated = derived_fields(schema.record_nodes) if batch else {}
+    generated = derived_fields(schema.record_nodes) if supports_source_batch(method) else {}
     if batch and schema.document_nodes:
         # Document-sourced fields still read literal text and may need the bounded context plan.
         fields = counter["fields"]

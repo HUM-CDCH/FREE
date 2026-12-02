@@ -163,10 +163,8 @@ def effective(lease):
     for role, key in routes(request.options).items():
         model = resolve(key)
         client = model.chat()
-        if request.options.article is not None and request.options.article.reading:
-            from kei_exp.kie.extract.models import supports_source_batch
-            if not supports_source_batch(request.options.article, client):
-                request.options.article = request.options.article.model_copy(update={"reading": None})
+        from kei_exp.kie.extract.models import admitted_article
+        request.options.article = admitted_article(request.options.article, request.schema_.record_nodes, client)
         # Deployment endpoints only; no researcher keys/headers reach storage.
         from urllib.parse import urlsplit
         url = urlsplit(model.url)
@@ -254,7 +252,7 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                     else:
                         from kei_exp.kie.extract.derived import derived_fields, without_derived
                         if generated := derived_fields(nodes):
-                            project = lambda preview: {**preview, "values": without_derived(preview["values"], generated)}
+                            project = lambda preview: {**preview, "values": without_derived(preview["values"], generated, keep_positions=True)}
                 shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None, project)
             client=CapturedChat(request["provider"],http_request,on_text=shown.feed if shown else None,
                                 stage=body["stage"])

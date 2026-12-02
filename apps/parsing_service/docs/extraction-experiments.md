@@ -191,7 +191,11 @@ to `schemaNodes`, then choose **Save**. Preserve IDs when editing existing field
 
 For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
 A child inherits the policy of its object or array and may override it. The batch reader asks for a typed
-answer and the IDs of all source blocks needed to establish it. A second call checks arithmetic and item attribution against those complete blocks and selects the numbered lines or sentences that establish the answer. It can select a whole block when the full text is required. Accepted answers retain a primary passage and every cited range, including its part of the primary passage, as context spans. They have `verbatim: false`, and their evidence describes the premises for the inference.
+answer and the IDs of all source blocks needed to establish it. A second call checks arithmetic and item
+attribution against those complete blocks and selects the numbered lines or sentences that establish the
+answer. It can select a whole block when the full text is required. Accepted answers retain a primary passage
+and every cited range, including its part of the primary passage, as context spans. They have
+`verbatim: false`, and their evidence describes the premises for the inference.
 Missing premises, a rejected answer or a check that cannot fit leaves the scalar null. Unsupported entries
 in arrays of scalars are omitted as required by their item type.
 
@@ -199,8 +203,9 @@ This path requires an Article record field, plain full-source semantic reading (
 and instruction models in both roles. Derived templates include the complete admitted text so premises on
 different pages can support one answer. A source-order problem, withheld nonblank text, previously completed source masked by adoption, or a request that
 does not fit the served context sends ordinary values to the literal reader. Derived leaves then remain
-null with `derived_unavailable`. Earlier selections use the method they recorded. The calculation does
-not change verification of fields declared `valueSource: document`. Those remain document-level metadata.
+null with `derived_unavailable`. The same applies if a new full/semantic Article request names derived
+fields and one of its adapters cannot verify them. Earlier selections use the method they recorded. The calculation
+does not change verification of fields declared `valueSource: document`. Those remain document-level metadata.
 
 With `evidence_policy=schema`, each schema node's `evidencePolicy` decides
 whether its values are verified: `quoted`, `derived` or `unverified`. A node

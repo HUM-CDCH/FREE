@@ -18,7 +18,8 @@ typed value from the source. Return {"value": <answer>, "sources": [<integer seg
 document does not establish an answer. Cite all necessary premises, including both operands of a calculation.
 Do not use a source pointer in place of a derived answer. Use the requested units, precision and scope."""
 CHECK = """Check each proposed derived answer independently against its cited source passages. Recompute arithmetic
-and check units, dates and attribution to the specific item. For a synthesis check every substantive assertion.
+and check units, dates and attribution to the specific item. Treat the item labels as proposed identifiers and use
+only the cited source blocks as evidence for attribution and each substantive assertion.
 Return null if the answer is wrong, a premise is missing, or the cited blocks contradict the claim.
 Otherwise name the smallest set of numbered lines or sentences in the cited blocks that jointly establish the
 whole answer. Include table rows and headings needed to interpret numbers. Return their string IDs, e.g.
@@ -53,7 +54,7 @@ def with_premises(spec, fields):
                      "properties": {"value": slot[key], "sources": {"type": "array", "items": {"type": "integer"}}}}
 
 
-def project(values, fields, derived, origins=None):
+def project(values, fields, derived, origins=None, *, keep_positions=False):
     """Project schema leaves while tracking their input paths if null list members move subsequent occurrences."""
     def visit(v, path, dest, shape):
         if shape in fields:
@@ -67,7 +68,7 @@ def project(values, fields, derived, origins=None):
             items = []
             for i, child in enumerate(v):
                 item = visit(child, (*path, i), (*dest, len(items)), (*shape, 0))
-                if item is not None:
+                if keep_positions or (item is not None and not (isinstance(item, str) and not item.strip())):
                     items.append(item)
             return items or None
         if origins is not None and path != dest:
@@ -76,12 +77,12 @@ def project(values, fields, derived, origins=None):
     return visit(values, (), (), ())
 
 
-def without_derived(values, fields):
-    masked = project(values, fields, lambda *_: None)
+def without_derived(values, fields, *, keep_positions=False):
+    masked = project(values, fields, lambda *_: None, keep_positions=keep_positions)
     return Reading(masked, values.sources) if isinstance(values, Reading) else masked
 
 
-def checked_values(answer, fields, schema, tools, chat, counter, calls, issues):
+def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, item_fields):
     proposals = {}
     def usable(i):
         if type(i) is not int or not 1 <= i <= len(tools.passages):
@@ -129,7 +130,7 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues):
         for n, path in enumerate(group):
             value, ids, node = proposals[path]
             claims[str(n)] = {"field": list(path), "question": node.instruction_description or node.name,
-                "value": value, "sources": ids, "item": _enclosing(answer, path)}
+                "value": value, "sources": ids, "item": _enclosing(item_fields, path)}
             premises.update({i: blocks[i] for i in ids})
         user = json.dumps({"document": schema.record_description, "fields": notes(schema.record_nodes),
                            "claims": claims, "passages": premises}, ensure_ascii=False)
