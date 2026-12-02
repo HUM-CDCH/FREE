@@ -111,6 +111,8 @@ never Evidence: it is no link, and nothing selects, reviews or exports it.
 (Until 12 November 2026 a record showed as one mark on the block it starts
 in; until 26 November 2026 as an ink outline.)
 
+While Article is streaming an object, a completed top-level string field can already open a preview of its unique exact printing. The open field keeps growing without a preview. This navigation uses the pinned source and creates no reviewable value.
+
 During a live Article or Catalog run, a saved provisional string value may also
 highlight its unique, exact occurrence in the pinned source as a dashed preview.
 Repeated text, partial words and missing text do not create previews. They are

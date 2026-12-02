@@ -220,17 +220,18 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
   const read = part ? (part.edited ? part.readLink ?? null : part.link) : value.links[0] ?? null
   const inexact = read && reviewLinkDoubt(read, part ? (part.edited ? part.extracted : part.value) : linkedModelValue(value, read), document)
   const reason = value.processing !== 'saved' ? null : disagreement ? 'Different readings in the source'
-    : composite ? null : !read ? 'Source not found' : inexact ? 'Not an exact match' : null
+    : composite ? null : !read ? (value.grounding === 'provisional' ? null : 'Source not found') : inexact ? 'Not an exact match' : null
   return {
     key: value.id, resultPath: value.path, name: value.node.name,
     value: reviewedValue(value), extracted: value.modelValue,
     kind, link,
     // A missing value has no Evidence to check, during the run or after it.
-    chip: {text: disagreement ? 'different readings' : value.processing === 'absent' && !filled ? 'missing' : value.grounding === 'provisional' && !link ? 'checking' : !link ? 'no source'
+    chip: {text: disagreement ? 'different readings' : value.processing === 'absent' && !filled ? 'missing' : value.grounding === 'provisional' && !link ? 'unverified' : !link ? 'no source'
       : `${page === null ? 'linked' : `p.${page}`}${doubt ? ' · not exact' : ''}`,
       style: doubt ? 'doubtful' : origin === 'rule' ? 'rule' : link ? 'link' : 'neutral'},
     evidence: disagreement ? {label:'Different readings',detail:'Pick one, or edit.'} : filled && !link
       ? {label:'Filled in by you', detail:'No source linked.'}
+      : !link && value.processing === 'saved' && value.grounding === 'provisional' ? {label:'Source unverified', detail:'This reading has no verified source yet.'}
       : !link ? {label: value.processing === 'absent' ? 'No value' : value.processing === 'saved' ? 'Source not found' : 'Not read yet',
       detail: value.processing === 'saved' ? 'Please check it in the document.'
         : value.processing === 'absent' ? 'Nothing found in the document.' : 'Can be checked once it is read.'} : null,

@@ -47,7 +47,7 @@ def test_article_reads_the_complete_source_as_one_document_root_without_an_ident
     assert result["records"] == [{"entry_no": "31", "site": "Hill", "year": 1827, "finds": ["spear", "spear"],
                                   "title": "Sites", "filename": "bauer.pdf"}]
     assert "inventory" not in result
-    assert not result["issues"] and result["article_version"] == 22
+    assert not result["issues"] and result["article_version"] == 23
     assert [call["stage"] for call in result["calls"]] == ["document", "record", "grounding"]
     assert all(call["counted_input_tokens"] + call["max_output_tokens"] <= call["context_tokens"]
                for call in result["calls"])
@@ -262,6 +262,16 @@ def test_a_document_too_long_for_one_root_call_is_read_in_bounded_parts_and_reso
     assert (result["records"][0]["site"], result["records"][0]["year"]) == ("Hill", None)
     # This script returns NONE for the list instead of labelling its items: keep it and report the rejected reply.
     assert [issue["code"] for issue in result["issues"]] == ["context_fallback", "resolved_value", "resolution_not_applied"]
+
+
+def test_truncated_root_is_replaced_by_complete_passage_readings_in_source_order():
+    result = run.dispatch(None, finds_source(8, 4), finds_request(),
+                          Lister(cut=lambda user: "Part 0." in user and "Part 1." in user), counter=counters())
+    assert result["records"][0]["finds"] == FINDS[:8]
+    calls = [call for call in result["calls"] if call["stage"] == "record"]
+    assert [call["recovered"] for call in calls] == [True, True, False, False, False]
+    assert [len(group["primary"]) for group in result["value_contexts"][0]] == [1, 1, 2]
+    assert result["completion"]["processing"] and result["completion"]["source_coverage"] == "attempted"
 
 
 def test_an_article_no_context_answered_fails_instead_of_publishing_an_all_null_root():

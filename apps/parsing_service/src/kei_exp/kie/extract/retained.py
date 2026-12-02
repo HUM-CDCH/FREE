@@ -173,7 +173,9 @@ def _remap_adopted_links(links, record, node_name, subtrees):
 
 
 def _adopted_evidence(old, node, record, links, fresh, matched):
-    historical = _adapt_evidence(old["node"], node, old.get("evidence", []), record)
+    # A check of a partial Article root must see the adopted record attribution again.
+    previous = [entry for entry in old.get("evidence", []) if not entry["producer"].get("partialRecord")]
+    historical = _adapt_evidence(old["node"], node, previous, record)
     added = _remap_adopted_links(links, record, node["name"], fresh)
     if old["grounding"] == "provisional" and matched:
         covered = {tuple(entry["producer"]["path"]) for entry in historical}

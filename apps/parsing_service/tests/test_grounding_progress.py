@@ -419,3 +419,44 @@ def test_a_round_retains_one_union_of_its_links_and_a_pause_leaves_the_last_snap
     assert linked()[-1] == sorted(f"field{i}" for i in range(12))
     snapshots = [set(each) for each in linked() if each]
     assert all(before <= after for before, after in zip(snapshots, snapshots[1:]))  # never fewer than before
+
+
+@pytest.mark.parametrize("new_attribution", [False, True])
+def test_article_publishes_verified_title_while_next_read_is_pending(monkeypatch, new_attribution):
+    from kei_exp.kie.extract import article as article_method
+
+    schema = {"recordDescription": "One work", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "string"}, {"id": "a", "name": "author", "type": "string"}]}
+    request = run.ExtractRequest.model_validate({"schema": schema, "options": {
+        "strategy": "article", "article": {"context": "bounded", "context_tokens": 8192}}})
+    source = evidence(passages(["Printed title", "Appendix"]))
+    monkeypatch.setattr(article_method, "source_contexts", lambda *_: [Context((p,)) for p in source.passages])
+    def reply(system, user, schema):
+        if "### Claims" in user:
+            return {key: ("NONE" if '"author": "Other"' in user else "E1") for key in schema["properties"]}
+        return {"title": "Printed title" if "Printed title" in user else None,
+                "author": "Other" if new_attribution and "Appendix" in user else None}
+
+    chat = CountingChat(reply)
+    lease = MemoryLease(schema)
+    def extract(router, counter):
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+    plan = planned(lease, chat, extract)
+    def pending():
+        planner, execute = plan()
+        with pytest.raises(NeedsCall):
+            execute()
+        return {role: capture for capture, role in planner.roles.items()}
+
+    answered(lease, chat, pending()["fields"])
+    next_calls = pending()
+    assert set(next_calls) == {"fields", "reasoning"}
+    answered(lease, chat, next_calls["reasoning"])
+    assert pending() == {"fields": next_calls["fields"]}
+    row = next(v for v in list(lease.publications.values())[-1]["values"] if v["fieldId"] == "t")
+    assert row["modelValue"] == "Printed title" and row["evidence"][0]["anchorId"] == "a_" + source.passages[0].id
+    answered(lease, chat, next_calls["fields"])
+    _, result = finished(lease, chat, plan)
+    assert [link["segment"] for link in result["evidence"]] == ([] if new_attribution else [source.passages[0].id])
+    if not new_attribution:
+        assert sum(call["stage"] == "grounding" for call in result["calls"]) == 1

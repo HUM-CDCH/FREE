@@ -186,6 +186,10 @@ and eligible record leaves, skipped paths and policies);
 when it is empty). `derived` describes eligibility; it does not verify a
 calculation. Without this option the metadata prunes nothing.
 
+When an Article record reply reaches its output limit, the reader bisects its source context at a passage boundary and reads each half again. Completed sibling calls remain reusable. An indivisible passage that still exhausts the reply budget stays incomplete. Only successful reads contribute values and primary source coverage.
+
+For semantic checks over multiple contexts, the first source context's validated top-level scalar fields can be checked while later reads run. A saved link can be used in the settled result when the verifier's scalar attribution context is unchanged. Otherwise the settled record goes through the normal check. During streaming, Studio can also navigate to a unique printing of a closed text field as a read-only preview.
+
 Across value contexts, `contexts.assemble_document` keeps every array item in
 reading order. An item equal to one an earlier context returned is joined only
 when the two contexts share source that prints it exactly once

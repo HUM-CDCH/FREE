@@ -522,7 +522,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const blocks=useMemo(()=>JSON.parse(blocksKey) as RecordBlock[],[blocksKey])
   const displayed=useMemo(()=>page?(review?[...page.values.filter(value=>value.id!==review.value.id),review.value]:page.values):[],[page,review])
   const previewing=!pinned&&Boolean(state&&ACTIVE.has(state.status))
-  const previews=useMemo(()=>previewing&&document?provisionalMarks(document,displayed):[],[previewing,document,displayed])
+  const matchPreviews=useMemo(()=>previewing&&document?provisionalMarks(document):null,[previewing,document])
+  const previews=useMemo(()=>matchPreviews?.(displayed,article?extracted?.records.flatMap(record=>record.rows):undefined)??[],[matchPreviews,displayed,article,extracted])
   const [documentOrder,setDocumentOrder]=useState(false)
   // While an Extraction reads, records follow reading order (nearest startPage first); once settled — and on saved
   // cuts — they follow document order, matching one by one, independent of whether any priority values remain.
@@ -600,13 +601,16 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     const value=page?.values.find(each=>each.id===valueId)??(review?.value.id===valueId&&review.version===page?.snapshotVersion?review.value:undefined)
     const link=value&&(key===valueId?valueEvidenceLink(value):valueParts(value).find(part=>part.key===key)?.link)
     if(focus&&value&&link&&(!document||followKeyFor(value,page!.snapshotVersion,link)!==followKey))return
-    if(link)followRef.current.showEvidence(link)
-  },[page,selectValue,focus,document,followKeyFor,followKey,review])
+    const target=link??(article?previews.find(preview=>preview.key===key)?.link:null)
+    if(target)followRef.current.showEvidence(target)
+  },[page,selectValue,focus,document,followKeyFor,followKey,review,article,previews])
   // A value link's or a mark's request is taken once: for this Extraction, once its values are read and the rail is
   // open, so a link that arrives while collapsed waits. The live snapshot says whether it is still pending.
   useEffect(()=> {
     if(!request||request.extractionId!==id||!page||!railOpen||selection.snapshot().request?.seq!==request.seq)return
     selection.consume(request.seq)
+    // Streamed rows have no saved value to open, even if a click arrives after the preview has disappeared.
+    if(request.key.startsWith('reading:'))return
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the channel's request, taken once as it arrives
     if(request.navigate)choose(request.key)
     else {
@@ -976,11 +980,12 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     const owner=valuesById.get(markValueId(row.key))
     const reason=row.parts?.length?null:rowReason(row)
     const change=proposedChanges?.get(row.key)??null
+    const preview=row.kind==='reading'?previews.find(each=>each.key===row.key):null
     return <div style={evidenceColorVars(fieldColor(fieldOrder,owner?.node.name??row.name))}>
       {inline&&row.key===inlineKey?<>
         {change&&<div className="px-2 pt-1.5"><ProposedValueChange node={owner?.node??null} change={change}/></div>}
         <div className="contents" ref={slot=>{if(slot&&reviewHost.parentNode!==slot){slot.append(reviewHost);typing?.focus({preventScroll:true})}}}/>
-      </>:<ReviewRow row={{...row,reason}} selected={false} pinned={pinnedRow} onSelect={()=>choose(row.key)} proposed={change}
+      </>:<ReviewRow row={{...row,reason}} selected={false} pinned={pinnedRow} onSelect={()=>choose(row.key)} onPreview={preview?()=>showEvidence(preview.link):undefined} proposed={change}
         canDecide={false} saved={readOnly} editing={false} node={owner?.node??null} onDecide={()=>{}} onEdit={()=>{}} onCancelEdit={()=>{}} onUndo={()=>{}}/>}
     </div>
   }

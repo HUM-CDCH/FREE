@@ -81,7 +81,8 @@ PROMPT_VERSION = 18
 # its label alone; the context attributing a list item or object is asked once for its claims and kept beside the
 # primary evidence; the model's evidence stays primary: a word a hyphen splits across passages is cited with its
 # other half as context, whichever half was chosen, and a page end without a hyphen joins nothing.
-ARTICLE_VERSION = 22
+# 23: verify the first reading's settled scalar values during later reads and split truncated multi-passage roots.
+ARTICLE_VERSION = 23
 
 
 def fingerprint(result: dict, request, model: dict) -> str:

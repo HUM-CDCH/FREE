@@ -299,6 +299,25 @@ it.each(['ARTICLE','CATALOG'] as const)('shows provisional %s values on the docu
   } finally {vi.useRealTimers()}
 })
 
+it('navigates from a closed Article field while the same call is writing another field',async()=>{
+  const document=decodeParsedDocument(rawDocument)
+  const state={extractionId:'extraction',projectId:'project',status:'RUNNING',controlVersion:0,snapshotVersion:0,feedbackVersion:0,
+    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:['title','next'].map(name=>({name,id:name,type:'string'}))}},
+    counts:{saved:0,inFlight:1},records:null,reading:[],fieldPreview:[{values:{title:'Unit 7',next:'Unit 7'},open:[['next']]}]}
+  const page={snapshotVersion:0,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const selection=createSelectionChannel(),show=vi.fn()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={document} currentSchema={null} onEvidence={show} selection={selection}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Preview source for title'}))
+  const anchor=document.evidence_index.anchors[0]!.anchor_id
+  expect(show).toHaveBeenCalledWith(anchor,undefined,{evidenceAnchorId:anchor,resultPath:['records',0,'title']})
+  expect(screen.queryByRole('button',{name:'Preview source for next'})).toBeNull()
+  const mark=selection.snapshot().marks!.savedLinks[0]!
+  act(()=>{selection.select(mark.key,false,'extraction')})
+  expect(durableRequest).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button',{name:'Approve'})).toBeNull()
+})
+
 it('keeps the closed records on the source while their values are still being read',async()=>{
   const empty={snapshotVersion:0,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}} as unknown as DurablePage
   const state={extractionId:'extraction',projectId:'project',status:'RUNNING',controlVersion:0,snapshotVersion:0,feedbackVersion:0,
