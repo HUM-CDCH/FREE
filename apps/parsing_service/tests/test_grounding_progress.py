@@ -448,7 +448,19 @@ def test_article_publishes_verified_title_while_next_read_is_pending(monkeypatch
             execute()
         return {role: capture for capture, role in planner.roles.items()}
 
-    answered(lease, chat, pending()["fields"])
+    first = pending()["fields"]
+    lease.intent = "PAUSE"
+    answered(lease, chat, first)
+    planner, execute = plan()
+    with pytest.raises(Boundary):
+        execute()
+    assert not planner.pending and len(lease.units) == 1
+    snapshot = list(lease.publications.values())[-1]
+    title = next(value for value in snapshot["values"] if value["fieldId"] == "t")
+    assert title["modelValue"] == "Printed title" and not title["evidence"]
+    assert {span["segment"] for scope in snapshot["coverage"]["completedScopes"].values()
+            for span in scope["primary"]} == {source.passages[0].id}
+    lease.intent = "RUN"
     next_calls = pending()
     assert set(next_calls) == {"fields", "reasoning"}
     answered(lease, chat, next_calls["reasoning"])

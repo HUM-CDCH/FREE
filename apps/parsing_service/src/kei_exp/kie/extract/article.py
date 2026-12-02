@@ -20,7 +20,7 @@ from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, arti
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, partition,
                                           sharing, value_disagreements)
-from kei_exp.kie.extract.durable import NeedsCall
+from kei_exp.kie.extract.durable import Boundary, NeedsCall
 from kei_exp.kie.extract.grounding import record_scalars
 from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, LimitedCounter
@@ -186,17 +186,20 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         extracted = document_root(evidence.passages, schema, chat, counters=counter,
             method=method, contexts=contexts, start_page=options.start_page,
             on_context=retained_context if durable or method.grounding == "semantic" else None)
-    except NeedsCall:
+    except (NeedsCall, Boundary):
         if latest is not None:
+            early = GroundingResult()
             try:
                 early = first_support()
             except NeedsCall:
-                early = GroundingResult()
-            retain(*latest, matching(latest[0], early), primary, partial=True)
+                pass  # The next reading and this check can now run together.
+            finally:
+                # A pause can refuse the next call after a previous read already committed.
+                retain(*latest, matching(latest[0], early), primary, partial=True)
         raise
     try:
         early = first_support()
-    except NeedsCall:
+    except (NeedsCall, Boundary):
         if latest is not None:
             retain(*latest, ranges=primary)
         raise
