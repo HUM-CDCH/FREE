@@ -39,7 +39,8 @@ export type TextSpan = Readonly<{ segment: string; start: number; end: number }>
 
 /** Version 3 evidence: a separate verification request accepted the value (`verification`), or with a single pass only
  *  code located it (`lexical`); `literal` spans print the value itself, `supporting` spans are the passage that
- *  supports a yes/no, a label or a derived value. `itemSpans` locate the list item the value belongs to. */
+ *  supports a yes/no, a label or a derived value, or the quote a model cited for a proposed value it does not print.
+ *  `itemSpans` locate the list item the value belongs to. */
 export type VerifiedGrounding = Readonly<{
   linkedBy: 'verification' | 'lexical'
   support: 'literal' | 'supporting'

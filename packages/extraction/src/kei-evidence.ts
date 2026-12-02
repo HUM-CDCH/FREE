@@ -48,7 +48,9 @@ export const evidenceSchema = linkSchema.extend({
 }, { path: ['location'], message: 'location must contain ordered, non-overlapping ranges including the link’s segment' })
 /** Version 3 evidence (`kie/extract/unified.py` `_link`): a located value, its literal span or the passage that
  *  supports a yes/no, a label or a derived value, and the occurrence of the list item it belongs to. `verification`:
- *  an independent reading accepted the inherited value; `lexical`: code alone located it in its record's text. */
+ *  an independent reading accepted the inherited value; `lexical`: code alone located it in its record's text. A
+ *  kept proposal whose located quote does not print its value links that quote the same way, `lexical` and
+ *  `supporting`: code located the quote, and accepted nothing. */
 export const unifiedEvidenceSchema = linkSchema.extend({
   linked_by: z.enum(['verification', 'lexical']),
   support: z.enum(['literal', 'supporting']),

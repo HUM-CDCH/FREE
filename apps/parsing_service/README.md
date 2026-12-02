@@ -349,9 +349,9 @@ the support judgment is `unavailable` if there are Evidence links and
   field-specific cleanup.
   Each value is read once, and a value located in its record's own text is linked by rule (`lexical`): locality uses
   the record's owned ranges, not a list item's identifying anchor cell. A missing or unlocated quote stays a proposal
-  without Evidence. A value its located quote does not print stays a proposal too, with that quote linked as
-  where the model read it: supporting, never verbatim, and compared with nothing. Links keep record attribution
-  context alongside value spans. A scalar located outside the
+  without Evidence. A value its located quote does not print stays a proposal too; where the record keeps it,
+  that quote is linked as where the model read it: supporting, never verbatim, and the linker compares the value
+  with nothing. Links keep record attribution context alongside value spans. A scalar located outside the
   record's owned ranges (inherited from a heading) requires an independent reading without the candidate value,
   using intervening source to expose superseded headings. That reading returns the field's value alone, or null,
   with no quote: only a candidate it equals receives Evidence (`verification`), at the place code located for the

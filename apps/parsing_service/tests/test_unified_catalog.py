@@ -1413,8 +1413,9 @@ def test_an_unmatched_value_is_kept_in_its_located_item():
 
 def test_only_a_proposal_its_record_keeps_links_its_quote():
     """The quote of a `value_not_in_quote` proposal is Evidence only where the record publishes that proposal: not
-    beside an accepted value, not for a scalar its record left empty between competing proposals, not in an item no
-    value of which was located, and not for a proposal of another reason. Equal proposals are one link."""
+    beside an accepted value of the same text, not for a scalar its record left empty between competing proposals,
+    not in an item no value of which was located, and not for a proposal of another reason. Equal proposals are one
+    link, and a number is its record's whether a window wrote it `2` or `2.0`."""
     from kei_exp.kie.blocks import Span
     passages = {"p1_s0": passage("p1_s0", "1. Adorf. Material: Holz.")}
     spans = [Span(segment_id="p1_s0", start=10, end=24)]
@@ -1422,16 +1423,16 @@ def test_only_a_proposal_its_record_keeps_links_its_quote():
     def found(path, value, kind="proposed", reason="value_not_in_quote", **more):
         return unified._Found(path, value, "Material: Holz", 0, spans=spans, kind=kind, reason=reason, **more)
     work = unified._Work(
-        found=[found(("site",), "Adorf", "accepted", None, support="literal"), found(("site",), "Bdorf"),
+        found=[found(("site",), "Adorf", "accepted", None, support="literal"), found(("site",), "Adorf"),
                found(("material",), "Stein"), found(("material",), "Stein"), found(("label",), "9"),
-               found(("title",), "Holz", reason="no_quote"),
+               found(("title",), "Holz", reason="no_quote"), found(("gilded",), 2.0),
                found(("finds", 0, "name"), "Bone", item=(("finds",), 0, 0))],
-        record={"site": "Adorf", "material": "Stein", "label": None, "title": "Holz", "finds": []})
+        record={"site": "Adorf", "material": "Stein", "label": None, "title": "Holz", "gilded": 2, "finds": []})
 
     links = unified._links(work, 0, passages, ())
 
     assert [(link["path"][2:], link["support"], link["verbatim"]) for link in links] == [
-        (["site"], "literal", True), (["material"], "supporting", False)]
+        (["site"], "literal", True), (["material"], "supporting", False), (["gilded"], "supporting", False)]
 
 
 def test_an_unmatched_document_value_is_kept_unverified():

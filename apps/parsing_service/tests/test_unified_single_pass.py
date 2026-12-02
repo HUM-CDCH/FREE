@@ -1,7 +1,8 @@
 """The entry call reads values for a Catalog record. Code links a located value as Evidence (`lexical`).
 
-A typed reading with an unmatched value or quote stays as an ungrounded proposal. The durable tests drive the
-real planner and `retained.publish_final` with the in-memory lease.
+A typed reading with an unmatched value or quote stays a proposal: ungrounded, or linked to its located quote alone
+where that quote does not print its value. The durable tests drive the real planner and `retained.publish_final` with
+the in-memory lease.
 """
 import json
 import re
@@ -138,14 +139,21 @@ def test_a_value_from_another_record_links_only_its_own_quote():
             if link["path"][2] == "material"] == [(0, "Material: Holz", False), (1, "Stein", True)]
 
 
-def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values():
+@pytest.mark.parametrize("count", [2, 3])
+def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values(count):
+    """Printed in its quote (2) or not (3), such a value is a proposal by its policy and takes no Evidence."""
     schema = {"recordDescription": "One entry.", "schemaNodes": [
         {"id": "f", "name": "finds", "type": "array", "children": [
             {"id": "fn", "name": "name", "type": "string"},
             {"id": "fc", "name": "count", "type": "integer", "evidencePolicy": "unverified"}]}]}
     source = evidence("1. Hill. Find: bead (2) Find: cup (1)")
-    result, _ = extract(source, schema=schema)
-    assert result["records"][0]["finds"] == [{"name": "bead", "count": 2}, {"name": "cup", "count": 1}]
+
+    def entry(record, user, reply):
+        answer = fields(record, user, reply)
+        answer["finds"][0]["count"] = candidate(count, "(2)")
+        return answer
+    result, _ = extract(source, Model(source, entry=entry), schema=schema)
+    assert result["records"][0]["finds"] == [{"name": "bead", "count": count}, {"name": "cup", "count": 1}]
     assert {tuple(link["path"][2:]) for link in result["evidence"]} == {("finds", 0, "name"), ("finds", 1, "name")}
     assert {each["reason"] for each in result["proposed"]} == {"evidence_policy_unverified"}
 

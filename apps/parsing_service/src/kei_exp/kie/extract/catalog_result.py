@@ -33,7 +33,8 @@ def _raw(spans: list[Span], texts: dict) -> str:
 
 
 def evidence_link(path: tuple, spans: list[Span], alternatives: list[list[Span]], texts: dict) -> dict:
-    """The artifact's `evidence` entry for an accepted value at `path`; `texts` maps segment IDs to passages."""
+    """The artifact's `evidence` entry for a value at `path`, accepted or, in the unified Catalog, a kept proposal's
+    cited quote; `texts` maps segment IDs to passages."""
     first = texts[spans[0].segment_id]
     cells = [cell for cell in first.table.cells if cell.bbox_pt is not None
              and all(span.segment_id == first.id and cell.start <= span.start < span.end <= cell.end

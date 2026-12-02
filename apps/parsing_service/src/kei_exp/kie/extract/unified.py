@@ -19,8 +19,9 @@ values; explicitly derived fields may retain supporting heading passages as prop
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
 heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
 Typed readings with unmatched values or quotes remain proposals for review. One whose located quote does not print its
-value keeps that quote as its Evidence, supporting and never verbatim: where the model read it, accepted by nothing
-(`_links`). The others have no Evidence. A field's evidence policy can also leave its reading as a proposal.
+value keeps that quote as its Evidence where its record keeps the proposal, supporting and never verbatim: where the
+model read it, accepted by nothing (`_links`). The others have no Evidence. A field's evidence policy can also leave
+its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -794,8 +795,9 @@ class _Checker:
         elif passage:
             found.support, found.spans, found.alternatives = "supporting", quoted[0], quoted[1:]
         else:
-            found.kind, found.reason, found.spans, found.alternatives = (
-                "proposed", "value_not_in_quote", quoted[0], quoted[1:])
+            # A field whose policy takes no Evidence is a proposal for that reason, printed in its quote or not.
+            reason = "value_not_in_quote" if policy == "quoted" else f"evidence_policy_{policy}"
+            found.kind, found.reason, found.spans, found.alternatives = "proposed", reason, quoted[0], quoted[1:]
             return found
         found.kind, found.reason = "candidate", None
         return found
@@ -1580,7 +1582,8 @@ def _merged(found: list[_Found], view: BlockText, edges: dict[int, list[Unit]], 
 
 def _link(found: _Found, number: int, passages: dict, ranges: Sequence[dict] = ()) -> dict:
     """An accepted value's Evidence, `linked_by` who accepted it: `verification`, the independent reading of an
-    inherited value; `lexical`, code alone, which located the model's quote and the value in it. Its context is its
+    inherited value; `lexical`, code alone, which located the model's quote and the value in it. `_links` builds a
+    kept proposal's quote with it too, as `lexical` and supporting: code located that quote only. Its context is its
     record's identity, from source ownership, not another extracted field: a list item's own located occurrence, else
     `ranges`, its entry's own."""
     shared = evidence_link(("records", number, *found.path), found.spans, found.alternatives, passages)
@@ -1593,8 +1596,9 @@ def _link(found: _Found, number: int, passages: dict, ranges: Sequence[dict] = (
 def _links(work: _Work, number: int, passages: dict, ranges: Sequence[dict]) -> list[dict]:
     """A record's Evidence: each accepted value's link, and the located quote of each proposal the record keeps whose
     value that quote does not print (`value_not_in_quote`), as a supporting passage, so never verbatim. Such a link
-    accepts nothing and compares nothing: it shows where the model read the value, for the researcher to check. A
-    proposal the record does not keep (a contested scalar, an item no value of which was located) links nothing."""
+    accepts nothing, and the linker compares the value with nothing: it shows where the model read the value, for the
+    researcher to check. A proposal the record does not keep (a contested scalar, an item no value of which was
+    located) links nothing, nor does one of a field whose policy takes no Evidence."""
     kept, settled, links = _kept_in_items(work.found), {each.path for each in work.found if each.kind == "accepted"}, []
     for each in work.found:
         if each.kind == "accepted":
@@ -1608,11 +1612,12 @@ def _links(work: _Work, number: int, passages: dict, ranges: Sequence[dict]) -> 
 
 
 def _holds(record: dict, found: _Found) -> bool:
-    """Whether the record's value at a scalar proposal's path is that proposal's, as `_reviewable_scalars` fills it."""
+    """Whether the record's value at a scalar proposal's path is that proposal's, by the equality
+    `_reviewable_scalars` fills it with (`2` and `2.0` are one number)."""
     value = record
     for step in found.path:
         value = value.get(step) if isinstance(value, dict) else None
-    return value is not None and type(value) is type(found.value) and value == found.value
+    return value is not None and value == found.value
 
 
 def _review(found: _Found, number: int | None, texts: dict[str, str]) -> dict:
