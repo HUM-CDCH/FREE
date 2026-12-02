@@ -17,8 +17,8 @@ from pathlib import Path
 
 from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, artifact, document_values, ground_records,
                                           grounding_accounting, link_json)
-from kei_exp.kie.extract.calls import Call, looped
-from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, partition,
+from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
+from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, partition,
                                           sharing, value_disagreements)
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import record_scalars
@@ -335,18 +335,16 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
             bounded_document=method.context == "bounded", page=page, read_fields=_typed_reading)
         calls_by_key[key] = attempts
         failures = [call for call in attempts if not call.ok and not call.recovered]
-        if (len(group.primary) > 1 and failures and not _answered(attempts)
-                and all(call.stage == "record" and call.finish == "length" and not looped(call) for call in failures)):
-            middle = len(group.primary) // 2
-            left = replace(group, primary=group.primary[:middle])
-            right = replace(group, primary=group.primary[middle:], overlap=())
-            total += 1
-            halves = (left, right)
-            answered = [read((*key, side), halves[side]) for side in context_order(halves, start_page)]
-            complete = all(answered)
-            if complete:
-                calls_by_key[key] = [*attempts[:-1], replace(attempts[-1], recovered=True)]
-            return complete
+        if failures and not _answered(attempts) and all(
+                call.stage == "record" and call.finish == "length" and call.error == TRUNCATED_REPLY for call in failures):
+            children = halves(group, method.overlap_passages, method.grouping == "structural")
+            if children:
+                total += 1
+                answered = [read((*key, side), children[side]) for side in context_order(children, start_page)]
+                complete = all(answered)
+                if complete:
+                    calls_by_key[key] = [replace(call, recovered=True) if call in failures else call for call in attempts]
+                return complete
         readings[key] = group, fields, attempts, problems
         if on_context is not None:
             done = [readings[place] for place in sorted(readings)]

@@ -18,7 +18,7 @@ export default class M extends Migration<Start, End> {
       operationClass: 'data' as const,
       target: { id: 'postgres' as const, details: { schema: 'extraction_runtime', objectType: 'function' as const, name: 'commit_output' } },
       precheck: [],
-      execute: [{ description: 'Allow the Article planner to split a truncated record call', sql: readFileSync(new URL('./recovery.sql', import.meta.url), 'utf8') }],
+      execute: [{ description: 'Allow the Article planner to split a truncated record call', sql: readFileSync(new URL('./recovery.sql', import.meta.url), 'utf8').replaceAll('\r\n', '\n') }],
       postcheck: [{
         description: 'The pinned Article record stage admits bounded context recovery',
         sql: `SELECT strpos(pg_get_functiondef('extraction_runtime.commit_output(uuid,uuid,integer,uuid,text,jsonb)'::regprocedure),

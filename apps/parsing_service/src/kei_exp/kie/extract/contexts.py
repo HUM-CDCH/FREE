@@ -56,6 +56,27 @@ def _structural_ends(passages: Sequence[Passage]) -> list[int]:
     return sorted(ends)
 
 
+def halves(group: Context, overlap: int, structural: bool) -> tuple[Context, ...]:
+    """Two smaller reads of a truncated context, with the same structural boundaries and optional orientation."""
+    primary = group.primary
+    ends = _structural_ends(primary)[:-1] if structural else range(1, len(primary))
+    if not ends:
+        return ()
+    middle = min(ends, key=lambda end: abs(2 * end - len(primary)))
+    left = Context(primary[:middle], group.overlap, group.heading)
+    heading = None
+    if structural and primary[middle].label not in HEADINGS:
+        heading = next((p for p in reversed(left.primary) if p.label in HEADINGS), group.heading)
+    before = (*group.overlap, *left.primary)
+    extra = before[-overlap:] if overlap else ()
+    right = Context(primary[middle:], extra, heading)
+    # A two-passage parent with overlap cannot be retried as the identical input.
+    while extra and len(right.passages) >= len(group.passages):
+        extra = extra[1:]
+        right = Context(primary[middle:], extra, heading)
+    return left, right
+
+
 def partition(passages: Sequence[Passage], fits: Callable[[Sequence[Passage]], bool], *, overlap: int = 0,
               structural: bool = False
               ) -> list[Context]:

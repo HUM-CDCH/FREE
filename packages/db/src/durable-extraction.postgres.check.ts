@@ -179,8 +179,9 @@ test('protocol expansion preserves existing public rows and exposes only fenced 
     {article:true,unified:false,stage:'arbitration',finish:'length',intent:'STOP',recoverable:true},
     {article:true,unified:false,stage:'arbitration',finish:'length',intent:'RUN',recoverable:false,mixed:true},
     {article:true,unified:false,stage:'arbitration',finish:'length',intent:'RUN',recoverable:false,bodyMismatch:true},
-    {article:true,unified:false,stage:'record',finish:'length',intent:'RUN',recoverable:true},
-    {article:true,unified:false,stage:'record',finish:'length',intent:'RUN',recoverable:false,mixed:true},
+    {article:true,unified:false,stage:'record',finish:'length',intent:'RUN',recoverable:true,error:'the reply was cut off (finish_reason length)'},
+    {article:true,unified:false,stage:'record',finish:'length',intent:'RUN',recoverable:false,error:'counted input mismatch'},
+    {article:true,unified:false,stage:'record',finish:'length',intent:'RUN',recoverable:false,mixed:true,error:'the reply was cut off (finish_reason length)'},
     {article:true,unified:false,stage:'record',finish:'stop',intent:'RUN',recoverable:false},
     {article:true,unified:false,stage:'grounding',finish:'length',intent:'RUN',recoverable:false},
     {article:false,unified:false,stage:'arbitration',finish:'length',intent:'RUN',recoverable:false},
@@ -241,6 +242,7 @@ test('protocol expansion preserves existing public rows and exposes only fenced 
     assert.equal(await invoke('begin_call',[id,active,lease.epoch,captureId]),true)
     await owner.query('UPDATE extraction_runtime.head SET intent=$2 WHERE id=$1',[id,policy.intent])
     const output={parsed:null,recoverable:true,calls:[{ok:false,stage:policy.stage,finish:policy.finish,
+      ...(policy.error?{error:policy.error}:{}),
       ...(policy.whitespace?{error:'the reply ran into a whitespace loop (128 of 136 characters trailing whitespace; finish_reason length)'}:{})},
       ...(policy.mixed?[{ok:false,stage:'discovery',finish:'stop'}]:[])]}
     const committed=await invoke('commit_output',[id,active,lease.epoch,captureId,frozen.digest,output])

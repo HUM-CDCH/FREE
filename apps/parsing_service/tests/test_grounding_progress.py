@@ -455,6 +455,12 @@ def test_article_publishes_verified_title_while_next_read_is_pending(monkeypatch
     assert pending() == {"fields": next_calls["fields"]}
     row = next(v for v in list(lease.publications.values())[-1]["values"] if v["fieldId"] == "t")
     assert row["modelValue"] == "Printed title" and row["evidence"][0]["anchorId"] == "a_" + source.passages[0].id
+    if new_attribution:
+        from kei_exp.kie.extract.retained import publish_values
+        snapshot = list(lease.publications.values())[-1]
+        adopted = publish_values(lease, {"title": "Printed title", "author": "Other"}, "document", complete=True,
+                                 historical={"snapshot": {**snapshot, "id": "previous"}})
+        assert not next(v["evidence"] for v in adopted["values"] if v["fieldId"] == "t")
     answered(lease, chat, next_calls["fields"])
     _, result = finished(lease, chat, plan)
     assert [link["segment"] for link in result["evidence"]] == ([] if new_attribution else [source.passages[0].id])

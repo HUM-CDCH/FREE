@@ -12,7 +12,7 @@ BEGIN
       AND NOT EXISTS (SELECT FROM jsonb_array_elements(output->'calls') call
         WHERE call->>'ok'='false' AND coalesce(call->>'recovered','false')<>'true'
           AND (call->>'stage' IS DISTINCT FROM 'record' OR call->>'finish' IS DISTINCT FROM 'length'
-            OR coalesce(call->>'error','') LIKE 'the reply ran into a whitespace loop%')))
+            OR call->>'error' IS DISTINCT FROM 'the reply was cut off (finish_reason length)')))
       OR recovery IS NOT NULL OR$policy$);
   IF definition=original THEN RAISE EXCEPTION 'expected commit_output recovery policy'; END IF;
   EXECUTE definition;
