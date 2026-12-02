@@ -156,22 +156,35 @@ def test_a_quoted_link_is_located_from_its_value_never_its_quote(text, quote, ex
     assert not issues and (links[0].location and links[0].location["raw"]) == expected
 
 
-CITATION = "Hale, R. Joints 24, 15 - 26. https://example.org/ 10.1000/j.abc.2009.08.006."
+CITATION = "Hale, R. Joints 24, 15 - 26. https://doi.org/ 10.1000/j.abc.2009.08.006."
 
 
 @pytest.mark.parametrize("text,value,verbatim,raw", [
-    # A line break inside a URL reaches the text as a space after a slash: the joined value is that printing.
+    # A line break inside a DOI link reaches the text as a space after the resolver: the joined value is that printing.
     (CITATION, CITATION.replace("org/ 10", "org/10"), True, CITATION),
-    (CITATION, "https://example.org/10.1000/j.abc.2009.08.006", True, CITATION[29:-1]),
+    (CITATION, "https://doi.org/10.1000/j.abc.2009.08.006", True, CITATION[29:-1]),
+    (CITATION.replace("doi.org", "example.org"), "https://example.org/10.1000/j.abc.2009.08.006", False, None),
     (CITATION, CITATION, True, CITATION),                                        # as before: the value keeps the space
     (CITATION, CITATION.replace("org/ 10", "org/10").replace("006", "007"), False, None),
-    (f"{CITATION} {CITATION}", "https://example.org/10.1000/j.abc.2009.08.006", False, None),  # two places: neither
+    (f"{CITATION} {CITATION}", "https://doi.org/10.1000/j.abc.2009.08.006", False, None),  # two places: neither
+    ("Site: https://doi.org/ 10.1000/j.abc.2 x", "https://doi.org/10.1000/j.abc", False, None),  # a shorter DOI
+    ("Site: https://doi.org/ 10.1000/A1.pdf x", "https://doi.org/10.1000/a1.pdf", False, None),  # another case
+    ("Site: https://doi.org/10.1000/a.pdf x", "https://doi.org/ 10.1000/a.pdf", False, None),  # a space added
     ("Site: https://example.org/ accessed 3 May.", "https://example.org/accessed", False, None),  # a URL, then a word
     ("Site: https://example.org/ 2020. Then", "https://example.org/2020", False, None),            # then a year
     ("Site: https://example.org/ 03/05/2020 Then", "https://example.org/03/05/2020", False, None),  # then a date
     ("Site: https://example.org/ 10.1000/j.abc.2 x", "https://example.org/10.1000/j.abc", False, None),  # shorter
     ("Site: https://example.org/ files/A1.pdf x", "https://example.org/files/a1.pdf", False, None),  # another case
     ("Site: https://example.org/files/a.pdf x", "https://example.org/ files/a.pdf", False, None),  # a space added
+    ("https://e.org/ A.pdf and https://e.org/ a.pdf", "https://e.org/a.pdf and https://e.org/a.pdf", False, None),
+    ("https://doi.org/ 10.1000/A.pdf and https://doi.org/ 10.1000/a.pdf",
+     "https://doi.org/10.1000/a.pdf and https://doi.org/10.1000/a.pdf", False, None),  # each URL in its own case
+    ("\u22125 \u00b0C at https://example.org/ data/a.csv", "5 \u00b0C at https://example.org/data/a.csv", False, None),
+    ("\u22125 \u00b0C at https://doi.org/ 10.1000/a.csv", "5 \u00b0C at https://doi.org/10.1000/a.csv", False, None),
+    ("<https://doi.org/ 10.1000/a(b)>", "https://doi.org/10.1000/a(b", False, None),    # a bracket the URL opened
+    ("git+https://example.org/ files/A.pdf", "https://example.org/files/A.pdf", False, None),  # half a scheme
+    ("git+https://doi.org/ 10.1000/A.pdf", "https://doi.org/10.1000/A.pdf", False, None),
+    ("Site and date: https://example.org/ 03/May/2020", "https://example.org/03/May/2020", False, None),
 ])
 def test_a_url_broken_after_a_slash_is_the_joined_values_printing(text, value, verbatim, raw):
     """Article version 23."""

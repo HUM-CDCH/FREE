@@ -350,9 +350,9 @@ the support judgment is `unavailable` if there are Evidence links and
   Each value is read once, and a value located in its record's own text is linked by rule (`lexical`): locality uses
   the record's owned ranges, not a list item's identifying anchor cell. A missing or unlocated quote stays a proposal
   without Evidence. So does a value of a field that needs its literal printing when neither its quote, its table
-  row nor the text enclosing the quote prints it (`value_not_in_quote`); a yes/no, an allowed value or a derived
-  field keeps its quote as supporting Evidence. A text value the quote prints but for brackets is linked to that
-  place as supporting, not verbatim. Links keep record attribution context alongside value spans. A scalar located outside the
+  row nor the text enclosing the quote prints it (`value_not_in_quote`); a yes/no or an allowed value keeps its quote as
+  supporting Evidence, and a derived field's proposal keeps its supporting quote. A text value the quote prints but
+  for the two brackets of a parenthetical is linked to that place as supporting, not verbatim. Links keep record attribution context alongside value spans. A scalar located outside the
   record's owned ranges (inherited from a heading) requires an independent reading without the candidate value,
   using intervening source to expose superseded headings. That reading returns the field's value alone, or null,
   with no quote: only a candidate it equals receives Evidence (`verification`), at the place code located for the

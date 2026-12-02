@@ -1403,6 +1403,11 @@ def test_a_document_value_printed_but_for_brackets_is_kept_unverified():
     ("roll 1: 8", "Photographs (roll 1): 8.5"),          # brackets apart, the value still cuts a number
     ("1234", "Plates [12][34]"),                          # nor do brackets join two identifiers
     ("Range (1,2]", "Range [1,2)"),                       # nor may an interval change its ends
+    ("URL: https://example.org/case.pdf", "Reference (URL): https://example.org/Case.pdf"),
+    ("https://example.org/scan/A.pdf", "https://example.org/(scan)/A.pdf"),
+    ("Range (1/2,1]", "Range [1/2,1)"), ("Plates 12.34", "Plates [12].[34]"),
+    ("ISO date: 2020-05", "Recorded (ISO date): 2020-05-03"), ("5 mm", "Tolerance \u00b15 (mm)"),
+    ("Formula 2+(3\u00d74)", "Formula (2+3)\u00d74"),
     ("roll 1: 2-4, roll 2: 5-7", "Photographs (roll 1): 2-4, roll 2: 5-6"),
     (PARAGRAPH.replace("had been", "has been"), PARAGRAPH),
 ])

@@ -397,8 +397,8 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
                                                          for each in joined) if whole not in context)
                 verbatim, location = contains(candidate.text, value), _location(candidate, value)
                 if not verbatim and location is None and isinstance(value, str) and "://" in value and (
-                        joined := _location(candidate, value, unbroken=True)) and _same_urls(value, joined["raw"]):
-                    # A URL the source breaks after a slash prints its value whole (ADR 0029, Article version 23).
+                        joined := _location(candidate, value, unbroken=True)):
+                    # A DOI link a line broke after its resolver's address prints its value whole (ADR 0029).
                     verbatim, location = True, joined
                 links.append(_link(path, candidate, verbatim, "model", location, context))
                 if quoted and proofs is not None:
@@ -433,13 +433,6 @@ def _word_break(passages: Sequence[Passage], passage: Passage) -> list[Passage]:
     at = content.index(passage)
     return ([each for each in content[at - 1:at] if splits(each, passage)]
             + [each for each in content[at + 1:at + 2] if splits(passage, each)])
-
-
-def _same_urls(value: str, raw: str) -> bool:
-    """Whether each URL of `value` is in `raw` in its own case, once a break after a slash is closed: `locate` folds
-    case, and a URL's path does not."""
-    joined = re.sub(r"/\s+", "/", raw)
-    return all(token in joined for token in value.split() if "://" in token)
 
 
 def _link(path: tuple[str | int, ...], candidate: _Candidate | SourceSpan, verbatim: bool, linked_by: str,
@@ -498,7 +491,7 @@ def _location(candidate: _Candidate | SourceSpan, value: Any, *, unbroken: bool 
     and its one printing must have no other reading (`1,000`); a string is found as `locate` finds it, a string of
     digits only as a whole number (`18` never in `18.5`). The whole passage is searched, within the candidate's range,
     so the text around that range still bounds a token. A whole table is never located: its text holds the caption,
-    which its box leaves out. `unbroken` finds a string as `locate` does with a URL broken after a slash joined."""
+    which its box leaves out. `unbroken` finds a string as `locate` does with a DOI link a line broke joined."""
     passage, text = candidate.passage, candidate.passage.text
     if candidate.cell is None and (passage.label == "Table" or passage.table is not None):
         return None

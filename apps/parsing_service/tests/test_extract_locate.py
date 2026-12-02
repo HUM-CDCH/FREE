@@ -161,8 +161,10 @@ def test_a_match_never_takes_part_of_what_one_source_character_expands_to():
 
 @pytest.mark.parametrize(("text", "value", "place"), [
     ("Photos (roll 1): 8-9, roll 2: 1-2", "roll 1: 8-9, roll 2: 1-2", "roll 1): 8-9, roll 2: 1-2"),
-    ("Photos roll 1: 8-9", "(roll 1): 8-9", "roll 1: 8-9"),
-    ("Photos ( roll 1 ) : 8-9", "roll 1 : 8-9", "roll 1 ) : 8-9"),
+    ("Tolerance \u00b15 (mm) max", "Tolerance \u00b15 mm", "Tolerance \u00b15 (mm"),
+    ("Dose [mg/kg]: 5.", "mg/kg: 5", "mg/kg]: 5"),
+    ("Reference (URL): https://example.org/Case.pdf", "URL: https://example.org/Case.pdf",
+     "URL): https://example.org/Case.pdf"),
 ])
 def test_text_is_found_without_its_brackets_only_when_asked(text, value, place):
     assert locate(one(text), value) == []
@@ -181,21 +183,31 @@ def test_text_is_found_without_its_brackets_only_when_asked(text, value, place):
     ("Ler(kar)sk\u00e5r fra (A) 7", "Lerkarsk\u00e5r fra A 7"),        # or inside a word
     ('Den (s\u00e5kaldte) "lange" h\u00f8j', "s\u00e5kaldte lange h\u00f8j"),    # quotation marks
     ("Photos (roll 1); 8-9", "roll 1: 8-9"),                 # other punctuation
+    ("Photos roll 1: 8-9", "(roll 1): 8-9"),                 # brackets the value adds
+    ("Photos ( roll 1 ) : 8-9", "roll 1 : 8-9"),             # brackets that enclose no parenthetical
+    ("Range (a,b)", "Range [a,b]"), ("Name (see [3]): x", "see 3: x"), ("Photos (roll 1)a: 8", "roll 1a: 8"),
     ("Plates [12][34]", "1234"),                             # brackets between two identifiers
     ("Photos (roll 1): 8.5", "roll 1: 8"),                   # a number cut at the edge of the match
     ("Photos (roll 1): 1/2", "roll 1: 1"), ("Photos (ca.) 8.5 m", "5 m"), ("Depth (DNN) -5 m", "5 m"),
     ("Range [1,2)", "Range (1,2]"), ("Range [1,2)", "Range 1,2"), ("Range ]0.5; 2[", "Range 0.5; 2"),  # an interval
+    ("Reference (URL): https://example.org/Case.pdf", "URL: https://example.org/case.pdf"),  # a URL's own case
+    ("https://example.org/(scan)/A.pdf", "https://example.org/scan/A.pdf"),          # brackets inside a URL
+    ("Range [1/2,1)", "Range (1/2,1]"),                      # an interval with a fraction
+    ("Plates [12].[34]", "Plates 12.34"),                    # two identifiers, not a decimal
+    ("Recorded (ISO date): 2020-05-03", "ISO date: 2020-05"),  # a date cut short
+    ("Tolerance \u00b15 (mm)", "5 mm"),                          # a sign left out
+    ("Formula (2+3)\u00d74", "Formula 2+(3\u00d74)"),                # grouping that changes the result
 ])
 def test_ignoring_brackets_loosens_nothing_else(text, value):
     assert locate(one(text), value, unbracketed=True) == []
 
 
 @pytest.mark.parametrize(("text", "value", "place"), [
-    ("see https://example.org/ 10.1000/j.abc.2009. Next", "https://example.org/10.1000/j.abc.2009",
-     "https://example.org/ 10.1000/j.abc.2009"),
-    ("https://example.org/a/ b/ c.html end", "https://example.org/a/b/c.html", "https://example.org/a/ b/ c.html"),
-    ("https://example.org/\n10.1000/j.abc end", "https://example.org/10.1000/j.abc",
-     "https://example.org/\n10.1000/j.abc"),
+    ("see https://doi.org/ 10.1000/j.abc.2009. Next", "https://doi.org/10.1000/j.abc.2009",
+     "https://doi.org/ 10.1000/j.abc.2009"),
+    ("(http://dx.doi.org/ 10.1000/182).", "http://dx.doi.org/10.1000/182", "http://dx.doi.org/ 10.1000/182"),
+    ("<https://doi.org/ 10.1000/a(b)>", "https://doi.org/10.1000/a(b)", "https://doi.org/ 10.1000/a(b)"),
+    ("https://doi.org/\n10.1000/j.abc end", "https://doi.org/10.1000/j.abc", "https://doi.org/\n10.1000/j.abc"),
 ])
 def test_a_url_broken_after_a_slash_is_found_joined_only_when_asked(text, value, place):
     assert locate(one(text), value) == []
@@ -204,6 +216,13 @@ def test_a_url_broken_after_a_slash_is_found_joined_only_when_asked(text, value,
 
 
 @pytest.mark.parametrize(("text", "value"), [
+    ("see https://example.org/ 10.1000/j.abc.2009. Next", "https://example.org/10.1000/j.abc.2009"),  # no DOI resolver
+    ("https://example.org/a/ b/c.html end", "https://example.org/a/b/c.html"),
+    ("https://doi.org/10.1000/ j.abc end", "https://doi.org/10.1000/j.abc"),         # a break inside the DOI
+    ("https://doi.org/ 10.1000/j.abc.2009", "https://doi.org/10.1000/j.abc.2008"),   # another digit
+    ("https://doi.org/ 10.1000/j.abc.2 end", "https://doi.org/10.1000/j.abc"),       # a shorter DOI than printed
+    ("see https://doi.org/10.1000/a.pdf end", "https://doi.org/ 10.1000/a.pdf"),     # a space the value adds
+    ("https://doi.org/ 10.1000/A.pdf x", "https://doi.org/10.1000/a.pdf"),           # another case
     ("Site: https://example.org/ accessed in May", "https://example.org/accessed"),  # a URL, then a word
     ("Site: https://example.org/ 2020. Next", "https://example.org/2020"),           # then a year
     ("https://example.org/ (accessed 3.5.2020)", "https://example.org/(accessed"),   # then a bracket
@@ -214,6 +233,15 @@ def test_a_url_broken_after_a_slash_is_found_joined_only_when_asked(text, value,
     ("https://example.org/ 03/05/2020 Next", "https://example.org/03/05/2020"),      # then a date
     ("https://example.org/ 10.1000/j.abc.2 end", "https://example.org/10.1000/j.abc"),  # a shorter URL than printed
     ("see https://example.org/files/a.pdf end", "https://example.org/ files/a.pdf"),    # a space the value adds
+    ("https://doi.org/ 10.1000/A.pdf and https://doi.org/ 10.1000/a.pdf",
+     "https://doi.org/10.1000/a.pdf and https://doi.org/10.1000/a.pdf"),             # each URL in its own case
+    ("\u22125 \u00b0C at https://example.org/ data/a.csv", "5 \u00b0C at https://example.org/data/a.csv"),  # a sign
+    ("\u22125 \u00b0C at https://doi.org/ 10.1000/a.csv", "5 \u00b0C at https://doi.org/10.1000/a.csv"),
+    ("<https://doi.org/ 10.1000/a(b)>", "https://doi.org/10.1000/a(b"),              # a bracket the URL opened
+    ("git+https://example.org/ files/A.pdf", "https://example.org/files/A.pdf"),     # half a scheme
+    ("git+https://doi.org/ 10.1000/A.pdf", "https://doi.org/10.1000/A.pdf"),
+    ("Site and date: https://example.org/ 03/May/2020", "https://example.org/03/May/2020"),  # then a date in words
+    ("Site and date: https://doi.org/ 03/May/2020", "https://doi.org/03/May/2020"),
 ])
 def test_joining_a_broken_url_loosens_nothing_else(text, value):
     assert locate(one(text), value, unbroken=True) == []

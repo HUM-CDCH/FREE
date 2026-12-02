@@ -19,8 +19,8 @@ values; explicitly derived fields may retain supporting heading passages as prop
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
 heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
 Typed readings with unmatched values or quotes remain proposals for review without Evidence. A text value its quote
-prints but for brackets is linked to that place as supporting, never as a literal printing. A field's evidence
-policy can also leave its reading as a proposal.
+prints but for the brackets of a parenthetical is linked to that place as supporting, never as a literal printing. A
+field's evidence policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -95,9 +95,10 @@ RECORD_VERSION = 1  # the execution record's layout
 # for in that row first, so a value printed in every row ("Tand, human") is its own row's cell.
 # 7: the entry prompt shows the full reply schema instead of a separate unwrapped value structure.
 # 8 (defaults 7): shown heading literals may supply scalars; derived and incomplete context stays proposed.
-# 9: an entry's text value that its one located quote prints but for brackets (`roll 1: 8-9` in `(roll 1): 8-9`) is
-# linked to that place as supporting, so not verbatim; any other difference stays `value_not_in_quote`, as does every
-# date, number and document field (`locate`'s `unbracketed`). Seen once, in an excavation report (2 December 2026).
+# 9: an entry's text value that its one located quote prints but for the two brackets of a parenthetical (`roll 1: 8-9`
+# in `(roll 1): 8-9`) is linked to that place as supporting, so not verbatim; any other difference stays
+# `value_not_in_quote`, as does every date, number and document field (`locate`'s `unbracketed`). Seen once, in an
+# excavation report (2 December 2026).
 # Version 4's repair of a value was retired under version 8 (29 November 2026): only a quote is repaired.
 ENTRY_VERSION = 9
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
