@@ -37,7 +37,7 @@ def test_a_call_records_its_model_tokens_and_refused_attempt_and_no_content_by_d
     assert span.name == "record"
     assert dict(span.attributes) == {"openinference.span.kind": "LLM", "llm.model_name": "fake/extractor",
                                      "llm.token_count.prompt": 12, "llm.token_count.completion": 4,
-                                     "free.record": 3}
+                                     "free.record": 3, "free.finish": "stop"}
     assert [(event.name, dict(event.attributes)) for event in span.events] == [
         ("refused attempt", {"attempt": 1})]
     assert span.status.status_code is StatusCode.UNSET
@@ -48,6 +48,8 @@ def test_capture_adds_the_prompt_the_raw_reply_and_the_parsed_answer(spans, monk
     call(FakeChat(lambda *_: FALLBACK))
     [span] = spans.get_finished_spans()
     assert json.loads(span.attributes["input.value"]) == {"system": "SYSTEM PROMPT", "user": "SOURCE TEXT"}
+    assert json.loads(span.attributes["llm.invocation_parameters"]) == {"response_schema": {"type": "object"},
+                                                                        "max_tokens": None}
     assert span.attributes["llm.output_messages.0.message.content"] == '{"title": "Ur"}'
     assert json.loads(span.attributes["output.value"]) == {"title": "Ur"}
 
