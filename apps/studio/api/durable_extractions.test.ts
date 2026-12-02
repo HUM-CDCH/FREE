@@ -1,6 +1,7 @@
-import type { ResearcherProjectStore } from 'db'
+import { pool, type ResearcherProjectStore } from 'db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDurableRepository, DurableNotFound } from 'extraction/durable'
+import * as dbos from '../server/dbos.js'
 import { createResearcherApiHandlers, discoveryProgress } from './durable_extractions'
 
 vi.mock('extraction/durable', async importOriginal => ({
@@ -8,7 +9,7 @@ vi.mock('extraction/durable', async importOriginal => ({
   createDurableRepository: vi.fn(),
 }))
 vi.mock('../server/durable-extraction-workflow.js', () => ({requestDurableReconciliation:vi.fn()}))
-afterEach(()=>vi.clearAllMocks())
+afterEach(()=>{vi.clearAllMocks();vi.restoreAllMocks()})
 const id='00000000-0000-4000-8000-000000000001'
 const request=()=>new Request(`https://localhost/api/extractions/${id}/durable`)
 const store={researcherAccountId:'owner'} as ResearcherProjectStore
@@ -26,6 +27,43 @@ describe('durable extraction reads require an owned runtime head',()=> {
     expect(response.status).toBe(503)
     expect(await response.json()).not.toHaveProperty('protocol')
   })
+})
+
+it('keeps the successful Article root preview until the first snapshot and drops failed or superseded reads',async()=>{
+  const state={status:'RUNNING',strategy:'ARTICLE',snapshotVersion:0,counts:{inFlight:1},attempt:{id:'attempt'},
+    selection:{resolved:{options:{article:{reading:'source_batch'}}}}}
+  vi.mocked(createDurableRepository).mockReturnValue({read:vi.fn().mockResolvedValue(state)} as never)
+  const root={id:'root',stage:'record',inFlight:true,succeeded:false}
+  let captures=[root]
+  const query=vi.spyOn(pool,'query').mockImplementation(async()=>({rows:captures}) as never)
+  const projected={values:{title:'Museum register',entries:null,total:null},open:[],record:0}
+  const getEvent=vi.fn().mockResolvedValue(projected)
+  vi.spyOn(dbos,'studioDbos').mockReturnValue({kei:{getEvent}} as never)
+  const api=createResearcherApiHandlers(store)
+  const preview=async()=>(await (await api.GET(request())).json()).fieldPreview
+  const expected=[{capture:'root',...projected}]
+  expect(await preview()).toEqual(expected)
+  expect(query).toHaveBeenLastCalledWith(expect.any(String),[id,'attempt',true])
+  state.counts.inFlight=0
+  root.inFlight=false
+  root.succeeded=true
+  expect(await preview()).toEqual(expected)
+  expect(getEvent).toHaveBeenLastCalledWith('kei-call:attempt:root','fields',0)
+  root.succeeded=false
+  expect(await preview()).toBeUndefined()
+  root.succeeded=true
+  captures=[root,{id:'retry',stage:'record',inFlight:true,succeeded:false}]
+  expect(await preview()).toEqual([{capture:'retry',...projected}])
+  captures[1]!.inFlight=false
+  expect(await preview()).toBeUndefined()
+  captures=[root]
+  query.mockClear()
+  state.snapshotVersion=1
+  expect(await preview()).toBeUndefined()
+  state.snapshotVersion=0
+  state.status='PAUSED'
+  expect(await preview()).toBeUndefined()
+  expect(query).not.toHaveBeenCalled()
 })
 
 it('scopes the cell decision path to the owning review repository',async()=> {
