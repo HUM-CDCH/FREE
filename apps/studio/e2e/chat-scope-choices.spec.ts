@@ -17,7 +17,7 @@ for (const finish of ['Save', 'Cancel'] as const) {
       await expect(folded.getByText('Save or Cancel the open edit first.')).toBeVisible()
       await workspaceRail(page).getByRole('button', { name: 'Back to chat' }).click()
       const card = page.getByRole('region', { name: 'One record or many?', exact: true })
-      for (const name of [/^Article:/, /^Catalog:/]) {
+      for (const name of [/^One record per document/, /^Many records per document/]) {
         const choice = card.getByRole('button', { name })
         await expect(choice).toBeDisabled()
         await expect(choice).toHaveAccessibleDescription('Save or Cancel the open edit first.')

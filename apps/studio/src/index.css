@@ -174,11 +174,15 @@
   .model-configuration > header > button { padding-bottom: 0.5rem; }
   .model-configuration > footer,
   .model-configuration .configuration-view { padding-block: 0.5rem; }
-  .model-configuration .settings-views { gap: 0.5rem; }
-  .model-configuration .advanced-settings { gap: 0.25rem; }
   .models-overview .model-step-description,
   .models-overview .model-field-hint { display: none; }
   .models-overview .model-step-summary { -webkit-line-clamp: 1; }
+}
+
+/* Below `sm` the Advanced tab's choices wrap onto more rows, so it is as tight there as on a short viewport. */
+@media (max-height: 500px), (max-width: 639px) {
+  .model-configuration .advanced-settings { gap: 0.25rem; padding-block: 0.5rem; }
+  .model-configuration .settings-views { gap: 0.5rem; }
 }
 
 /* The document's available width follows both draggable rails. */
