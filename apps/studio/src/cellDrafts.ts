@@ -11,7 +11,7 @@ export function createCellDrafts() {
   return {
     has: (scope: string, key: string) => typed.has(at(scope, key)),
     get: (scope: string, key: string) => typed.get(at(scope, key))?.value,
-    /** Returns this text's token: the save that submits it drops it by that, so text typed since stays. */
+    token: (scope: string, key: string) => typed.get(at(scope, key))?.token,
     set(scope: string, key: string, value: unknown) { typed.set(at(scope, key), { value, token: ++tokens }); return tokens },
     drop(scope: string, key: string, token?: number) { if (token === undefined || typed.get(at(scope, key))?.token === token) typed.delete(at(scope, key)) },
   }

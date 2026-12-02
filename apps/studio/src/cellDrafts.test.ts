@@ -12,7 +12,8 @@ it('keeps a draft by Extraction, result snapshot and cell', () => {
 
 it('lets a save drop only the text it submitted', () => {
   const drafts = createCellDrafts(), here = draftScope('extraction', 1)
-  const submitted = drafts.set(here, 'cell', 'Molar')
+  drafts.set(here, 'cell', 'Molar')
+  const submitted = drafts.token(here, 'cell')
   drafts.set(here, 'cell', 'Upper molar')
   drafts.drop(here, 'cell', submitted)
   expect(drafts.get(here, 'cell')).toBe('Upper molar')

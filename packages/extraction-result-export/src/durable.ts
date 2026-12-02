@@ -307,9 +307,7 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
           ? JSON.stringify(correctionEvidence) : null,
       }];
       if (value.processing === "saved" && decision?.action !== "EDITED" && decision?.action !== "REJECTED") {
-        // An edited cell's Evidence is the extracted value's: the edit links none of its own. Beside a Value
-        // Disagreement the approved cells stay unlisted, as before; an edited cell is listed, since it changes the value.
-        for (const { path: cellPath, edit } of [...(value.disagreement ? [] : value.approvedCells ?? []).map(path => ({ path, edit: undefined })),
+        for (const { path: cellPath, edit } of [...(value.approvedCells ?? []).map(path => ({ path, edit: undefined })),
           ...(value.editedCells ?? []).map(edit => ({ path: edit.path, edit }))]) {
           if (cellPath.length <= value.path.length || !value.path.every((step, index) => cellPath[index] === step)) continue;
           const relative = cellPath.slice(value.path.length);

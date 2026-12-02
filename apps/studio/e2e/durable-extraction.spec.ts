@@ -462,7 +462,7 @@ test('one-by-one review preserves drafts, source status and priority order acros
   } finally { await fixture.close() }
 })
 
-test('one ranked table cell approval survives reload and an independent owner session', async ({ page, browser }) => {
+test('one ranked table cell approval survives reload and an independent owner session', async ({ page, browser }, testInfo) => {
   const fixture = await prepareInteractiveDocument(page, { hasKey: false })
   const secondContext = await browser.newContext()
   try {
@@ -558,6 +558,14 @@ test('one ranked table cell approval survives reload and an independent owner se
       snapshotVersion: 1, feedbackVersion: 2, reviewCounts: { approved: 0, toCheck: 1 },
       values: [{ approvedCells: [], modelValue: rows }],
     })
+    // The first reviewer has a draft open when the second session saves this cell.
+    await page.bringToFront()
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(cell(page)).not.toHaveAccessibleName(/, approved$/)
+    await cell(page).click()
+    await decision(page).getByRole('button', { name: 'Edit', exact: true }).click()
+    const draft = decision(page).getByRole('spinbutton', { name: 'Reviewed value' })
+    await draft.fill('29')
     // The same cell edited instead: its own decision, the other cells still to check; its undo restores the reading.
     await decision(second).getByRole('button', { name: 'Edit', exact: true }).click()
     await decision(second).getByRole('spinbutton', { name: 'Reviewed value' }).fill('24')
@@ -568,6 +576,13 @@ test('one ranked table cell approval survives reload and an independent owner se
       snapshotVersion: 1, feedbackVersion: 3, reviewCounts: { approved: 0, toCheck: 1 },
       values: [{ approvedCells: [], editedCells: [{ path, value: 24 }], modelValue: rows }],
     })
+    await page.bringToFront()
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(decision(page).getByText('Saved value: 24')).toBeVisible()
+    await expect(draft).toHaveValue('29')
+    await decision(page).screenshot({ path: testInfo.outputPath('cell-remote-save-local-draft.png') })
+    await decision(page).getByRole('button', { name: 'Cancel' }).click()
+    await expect(table(page).getByRole('button', { name: `${name}: 24, edited` })).toBeVisible()
     await expect(decision(second)).toContainText('Original: 22')
     await decision(second).getByRole('button', { name: 'Undo edit', exact: true }).click()
     await expect(cell(second)).toBeVisible()
@@ -1557,3 +1572,126 @@ test('run diagnostics of the saved completion snapshot are served and survive re
     await page.screenshot({path:testInfo.outputPath('after-reload.png')})
   } finally {await fixture.close()}
 })
+
+test('ordinary cell saves have bounded browser traffic at 100 and 5000 rows', async ({ page }, testInfo) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  const results: { rows: number; requestBytes: number; responseBytes: number; fullReads: string[] }[] = []
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    for (const size of [100, 5000]) {
+      const rows = Array.from({ length: size }, (_, index) => ({ reading: index + 10 }))
+      const { id } = await savedExtraction(fixture, [{
+        id: 'samples', name: 'samples', type: 'array', children: [{ id: 'reading', name: 'reading', type: 'integer' }],
+      }], [rows], 'COMPLETED')
+      const values = '/api/extractions/' + id + '/durable/values'
+      const cellUrl = values + '/samples/cells'
+      // Leave only the first cell to review, so a response containing prior decisions grows with the fixture.
+      const seeded = await page.request.post(cellUrl, {
+        headers: { Origin: E2E_ORIGIN },
+        data: { snapshotVersion: 1, expectedRevision: 0, approved: true,
+          paths: rows.slice(1).map((_, index) => ['records', 0, 'samples', index + 1, 'reading']) },
+      })
+      expect(seeded.ok(), await seeded.text()).toBe(true)
+      await page.goto(fixture.url + '?extractionId=' + id)
+      await openRailView(page, 'Results')
+      await page.getByRole('region', { name: 'Check first' }).getByRole('button', { name: /samples › #1 › reading/ }).click()
+      const decision = page.getByRole('group', { name: 'Decision for samples › #1 › reading', exact: true })
+      await decision.getByRole('button', { name: 'Edit', exact: true }).click()
+      await decision.getByRole('spinbutton', { name: 'Reviewed value' }).fill('99')
+
+      const fullReads: string[] = []
+      const record = (request: import('@playwright/test').Request) => {
+        if (request.method() === 'GET' && new URL(request.url()).pathname.startsWith(values)) fullReads.push(request.url())
+      }
+      page.on('request', record)
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === cellUrl && response.request().method() === 'POST'),
+        decision.getByRole('button', { name: 'Save', exact: true }).click(),
+      ])
+      expect(saved.ok()).toBe(true)
+      await expect(page.getByRole('button', { name: 'Mark as reviewed', exact: true })).toBeEnabled()
+      await page.waitForLoadState('networkidle')
+      page.off('request', record)
+      results.push({ rows: size, requestBytes: saved.request().postDataBuffer()!.length,
+        responseBytes: (await saved.body()).length, fullReads })
+    }
+    console.info('Single-cell browser traffic:', JSON.stringify(results))
+    await testInfo.attach('single-cell-traffic', { body: JSON.stringify(results), contentType: 'application/json' })
+    expect(results.map(result => result.fullReads)).toEqual([[], []])
+    expect(results[0]!.requestBytes).toBe(results[1]!.requestBytes)
+    expect(Math.abs(results[0]!.responseBytes - results[1]!.responseBytes)).toBeLessThan(32)
+    expect(errors).toEqual([])
+  } finally { await fixture.close() }
+})
+
+for (const concurrent of ['same cell', 'adjacent cell', 'other value'] as const) {
+  test(`concurrent browser decisions preserve both saves (${concurrent})`, async ({ page }) => {
+    const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+    const other = await page.context().newPage()
+    try {
+      const rows = [{ reading: 10 }, { reading: 20 }]
+      const { id } = await savedExtraction(fixture, [
+        { id: 'samples', name: 'samples', type: 'array', children: [{ id: 'reading', name: 'reading', type: 'integer' }] },
+        { id: 'note', name: 'note', type: 'string' },
+      ], [rows, 'A note'], 'COMPLETED')
+      const url = fixture.url + '?extractionId=' + id
+      const root = '/api/extractions/' + id + '/durable/values'
+      const firstPath = ['records', 0, 'samples', 0, 'reading']
+      const secondPath = ['records', 0, 'samples', 1, 'reading']
+      const decision = page.getByRole('group', { name: 'Decision for samples › #1 › reading', exact: true })
+      await Promise.all([page.goto(url), other.goto(url)])
+      await Promise.all([openRailView(page, 'Results'), openRailView(other, 'Results')])
+      await page.getByRole('region', { name: 'Check first' }).getByRole('button', { name: /samples › #1 › reading/ }).click()
+      await decision.getByRole('button', { name: 'Edit', exact: true }).click()
+      const editor = decision.getByRole('spinbutton', { name: 'Reviewed value' })
+      await editor.fill('99')
+
+      // Hold this tab's request after the user saves, so the other tab commits first.
+      const sent = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      await page.route('**' + root + '/samples/cells', async route => {
+        sent.resolve()
+        await release.promise
+        await route.continue()
+      }, { times: 1 })
+      const saved = page.waitForResponse(response => response.url().endsWith(root + '/samples/cells'))
+      await decision.getByRole('button', { name: 'Save', exact: true }).click()
+      await sent.promise
+      try {
+        const checkFirst = other.getByRole('region', { name: 'Check first' })
+        if (concurrent === 'other value') {
+          await checkFirst.getByRole('button', { name: /^To check note /i }).click()
+          await other.getByRole('group', { name: 'Decision for note', exact: true }).getByRole('button', { name: 'Approve', exact: true }).click()
+        } else {
+          const number = concurrent === 'same cell' ? '1' : '2'
+          await checkFirst.getByRole('button', { name: new RegExp('samples › #' + number + ' › reading') }).click()
+          const target = other.getByRole('group', { name: 'Decision for samples › #' + number + ' › reading', exact: true })
+          await target.getByRole('button', { name: 'Edit', exact: true }).click()
+          await target.getByRole('spinbutton', { name: 'Reviewed value' }).fill('88')
+          await target.getByRole('button', { name: 'Save', exact: true }).click()
+        }
+        await expect.poll(async () => (await (await other.request.get(root)).json()).feedbackVersion).toBe(1)
+      } finally { release.resolve() }
+      if (concurrent === 'other value') {
+        expect((await saved).status()).toBe(200)
+        await expect(page.getByRole('img', { name: /^1 approved,/ })).toBeVisible()
+      } else {
+        expect((await saved).status()).toBe(409)
+        await page.getByRole('button', { name: 'Reload saved cells', exact: true }).click()
+        await expect(editor).toHaveValue('99')
+        await decision.getByRole('button', { name: 'Save', exact: true }).click()
+      }
+      await expect.poll(async () => (await (await page.request.get(root)).json()).feedbackVersion).toBe(2)
+      const cut = await (await page.request.get(root)).json()
+      expect(cut.values.find((value: DurableValue) => value.id === 'samples').editedCells).toEqual(
+        expect.arrayContaining([{ path: firstPath, value: 99 }, ...(concurrent === 'adjacent cell' ? [{ path: secondPath, value: 88 }] : [])]),
+      )
+      if (concurrent === 'other value') expect(cut.reviewCounts.approved).toBe(1)
+      if (concurrent === 'same cell') {
+        const before = await (await page.request.get(root + '/samples?snapshotVersion=1&feedbackVersion=1')).json()
+        expect(before.values[0].editedCells).toEqual([{ path: firstPath, value: 88 }])
+      }
+    } finally { await other.close(); await fixture.close() }
+  })
+}

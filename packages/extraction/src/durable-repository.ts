@@ -463,8 +463,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const {value}=target
         const cells = tableCellReview(value)
         const eligible = new Set(cells.paths.map(path=>JSON.stringify(path)))
-        const requested = new Set((input.paths ?? [input.path!]).map(path=>JSON.stringify(path)))
-        if ([...requested].some(key=>!eligible.has(key)))
+        const changedPaths = new Map((input.paths ?? [input.path!]).map(path=>[JSON.stringify(path),path]))
+        const requested = [...changedPaths.keys()]
+        if (requested.some(key=>!eligible.has(key)))
           throw new DurableInvalid('Choose a populated original table cell.')
         const whole = (await client.query<Correction>(`SELECT * FROM extraction_runtime.correction
           WHERE "extractionId"=$1 AND "valueId"=$2 AND NOT (decision ? 'approvedCells')
@@ -485,8 +486,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           if (input.value === read) throw new DurableInvalid('Enter a value that differs from the extracted one, or approve the cell.')
           edits.set(key,input.value)
         } else {
-          if (input.approved && [...requested].some(key=>edits.has(key))) throw new DurableInvalid('Undo this cell\'s edit before approving it.')
-          if ([...requested].some(key=>(approvals.has(key) || edits.has(key)) === input.approved))
+          if (input.approved && requested.some(key=>edits.has(key))) throw new DurableInvalid('Undo this cell\'s edit before approving it.')
+          if (requested.some(key=>(approvals.has(key) || edits.has(key)) === input.approved))
             throw new DurableInvalid(input.approved ? 'This cell is already approved.' : 'This cell has no approval to undo.')
           for (const key of requested) if (input.approved) approvals.add(key); else { approvals.delete(key); edits.delete(key) }
         }
@@ -494,13 +495,23 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const approvedCells = cells.paths.filter(path=>approvals.has(JSON.stringify(path)))
         const editedCells: CellEdit[] = cells.paths.flatMap(path=>{const key=JSON.stringify(path);return edits.has(key)?[{path,value:edits.get(key)!}]:[]})
         const complete = cells.wholeValue && approvedCells.length + editedCells.length === cells.paths.length
-        return publishCorrection(client,target,{
-          ...(wholeDecision?.action === 'APPROVED' ? wholeDecision : {
-            action: complete ? 'APPROVED' : 'PENDING', evidence: [], included: false,
-          }),
+        const action = wholeDecision?.action === 'APPROVED' || complete ? 'APPROVED' as const : 'PENDING' as const
+        const receipt = await publishCorrection(client,target,{
+          ...(wholeDecision?.action === 'APPROVED' ? wholeDecision : {action, evidence: [], included: false}),
           approvedCells, ...(editedCells.length ? {editedCells} : {}),
           expectedRevision: input.expectedRevision, snapshotVersion: input.snapshotVersion,
         },undefined)
+        // Every newly published correction changes this snapshot's decision digest, including a re-edit.
+        const {rows:[review]} = await client.query<{id:string;snapshotVersion:number;feedbackVersion:number;createdAt:Date}>(`SELECT id,"snapshotVersion","feedbackVersion","createdAt" FROM extraction_runtime.finalization
+          WHERE "extractionId"=$1 AND "snapshotVersion"=$2 AND "feedbackVersion"<$3 ORDER BY "feedbackVersion" DESC LIMIT 1`,
+          [id,input.snapshotVersion,receipt.feedbackVersion])
+        const changes = [...changedPaths.values()].map(path=>input.value !== undefined
+          ? {path,state:'edited' as const,value:input.value}
+          : {path,state:input.approved ? 'approved' as const : 'pending' as const})
+        return {...receipt,extractionId:id,valueId,snapshotVersion:input.snapshotVersion,
+          baseRevision:input.expectedRevision,baseFeedbackVersion:target.feedbackVersion-1,
+          cells:changes,action,tableCounts:{eligible:cells.paths.length,approved:approvedCells.length,edited:editedCells.length},
+          review:review ? {...review,changed:true} : null}
       })
     },
     history(id: string) { return runtimeTransaction(source,async (client)=> {
@@ -744,4 +755,5 @@ export async function collectDeletedDurableGraphs(statuses:(ids:readonly string[
 }
 
 /** The successful write acknowledgement; its id names the correction, not the value. */
+export type DurableCellReceipt = Awaited<ReturnType<ReturnType<typeof createDurableRepository>['saveCellApproval']>>
 export type DurableCorrectionReceipt = Awaited<ReturnType<ReturnType<typeof createDurableRepository>['saveCorrection']>>

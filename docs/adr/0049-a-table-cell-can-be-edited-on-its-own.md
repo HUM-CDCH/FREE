@@ -18,6 +18,10 @@ cell-by-cell review of all of them.
 - **It is stored with the cell approvals.** The cell decision of a value keeps `editedCells` (path and value) beside
   `approvedCells`, in the same revisioned correction. It belongs to its result snapshot and Decision Version and is
   cleared by a whole-value edit, rejection or reset, exactly as an approval is.
+- **The save returns the changed cells.** The same transaction that publishes the correction returns the requested
+  paths and their resulting decisions, the value and Project revisions before and after the write, and the table
+  counts. Studio can apply that receipt to the matching result snapshot at both base revisions. A missing decision
+  requires a fresh read before exporting or finalizing that result.
 - **The reviewed value carries it.** Wherever the reviewed value is read (Results, the whole-value editor's draft,
   exports), the edited cell holds the researcher's value; every other cell is the model's, at its own path, with
   its Evidence link. It stands beside the readings chosen at a Value Disagreement of the same value, whichever was

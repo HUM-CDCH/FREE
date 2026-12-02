@@ -56,9 +56,13 @@ const cancelEdit = (pick: PartPick, part: ValuePart) => {
  *  field: approving says that, and undoing an edit restores it. */
 function CellEditor({ pick, part, node, ...field }: { pick: PartPick; part: ValuePart; node: SchemaNode | null; formId: string; lead?: ReactNode; fieldClass?: string }) {
   const read = part.edited ? part.extracted : part.value
-  return <ReviewedValueEditor {...field} node={node} initial={pick.review!.edit!.draft ?? part.value}
-    check={value => value === read ? `Same as the extracted value. ${part.edited ? 'Undo the edit' : 'Approve the cell'} instead.` : null}
-    onDraft={pick.review!.edit!.typed} onSave={value => pick.review!.edit!.save(part, value)} onCancel={() => cancelEdit(pick, part)} />
+  const edit = pick.review!.edit!
+  return <div className="min-w-0 flex-1">
+    <ReviewedValueEditor key={JSON.stringify([part.key, part.value])} {...field} node={node} initial={edit.draft ?? part.value}
+      check={value => value === read ? `Same as the extracted value. ${part.edited ? 'Undo the edit' : 'Approve the cell'} instead.` : null}
+      onDraft={edit.typed} onSave={value => edit.save(part, value)} onCancel={() => cancelEdit(pick, part)} />
+    <p className="m-0 break-words text-compact text-ink-muted">Saved value: {shownValue(part.value)}</p>
+  </div>
 }
 
 /** The picked cell's own decision, where the cell is and in room that is already there, so picking a cell moves

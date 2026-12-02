@@ -71,17 +71,21 @@ const pageFinalizationId = (page: DurablePage) => page.finalization?.id ?? page.
 /** The Extraction's state and, with `pages`, every value of its latest results. A poll reads the values again only
  *  once new results, decisions, assessments, or finalizations are saved (`previous` is the last read), or when
  *  `forcePage` is true. A failed values read keeps `previous` and says why (`pageError`), so the state read before it is not lost. */
-export async function readDurable(id:string,signal?:AbortSignal,previous:DurablePage|null=null,pages=true,onState?:(state:DurableState)=>void,forcePage=false):Promise<{state:DurableState;page:DurablePage|null;pageError?:unknown}> {
+export async function readDurable(id:string,signal?:AbortSignal,previous:DurablePage|null=null,pages=true,onState?:(state:DurableState)=>DurablePage|null|void,forcePage=false):Promise<{state:DurableState;page:DurablePage|null;pageError?:unknown}> {
   const state=await durableRequest<DurableState|null>(durableRoot(id),undefined,signal)
   // A body that names no status and versions is no state: reading it again cannot help.
   if(typeof state?.status!=='string'||![state.controlVersion,state.snapshotVersion,state.feedbackVersion].every(Number.isInteger))
     throw new Error('The saved results could not be read.')
-  onState?.(state)
+  // A local save may have advanced the page while this poll was reading the head.
+  const current=onState?.(state)
+  if(current!==undefined)previous=current
+  if(previous?.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion>state.feedbackVersion)
+    return {state,page:previous}
   const sameFinalization=!previous||state.latestFinalization===undefined||pageFinalizationId(previous)===(state.latestFinalization?.id??null)
   if(!pages||(!forcePage&&previous&&previous.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion===state.feedbackVersion
     &&(previous.assessmentVersion??0)===(state.assessmentVersion??0)&&sameFinalization))
     return {state,page:previous}
-  // ponytail: the whole cut is read again on each change; read only the changed values if catalogues outgrow this.
+  // A changed head without a locally applied delta requires a complete cut.
   try {return {state,page:await readValues(id,{snapshotVersion:state.snapshotVersion,
     ...(state.assessmentVersion===undefined?{}:{assessmentVersion:state.assessmentVersion})},signal)}}
   catch(pageError) {if(signal?.aborted)throw pageError;return {state,page:previous,pageError}}

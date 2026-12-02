@@ -1,13 +1,40 @@
-import type { DurablePage } from 'extraction/durable-types'
+import type { DurablePage, DurableCellReceipt } from 'extraction/durable-types'
 import { reviewRevision } from './durableReviewMachine'
 import type { RailRow } from './reviewVocabulary'
 
 type Value = DurablePage['values'][number]
 /** A result snapshot; with `feedbackVersion`, one of its decision cuts: saved whole, view only. */
 export type Cut = { snapshotVersion: number; feedbackVersion?: number }
-/** A save the shown read has yet to hold. A cell save carries the value as re-read after it (`value`), which stands in
- *  the page until then; a whole-value save carries its decision (`kind`). `version` is the result it was saved on. */
-export type Receipt = { valueId: string; version: number; revision: number; feedbackVersion: number; value?: Value; kind?: RailRow['kind'] }
+/** A confirmed write whose Decision Version a live page must observe. */
+export type Receipt = { valueId: string; version: number; revision: number; feedbackVersion: number; kind?: RailRow['kind'] }
+
+export function applyCellReceipt(page: DurablePage, receipt: DurableCellReceipt): DurablePage | null {
+  if (page.extractionId !== receipt.extractionId || page.snapshotVersion !== receipt.snapshotVersion
+    || page.feedbackVersion !== receipt.baseFeedbackVersion || receipt.feedbackVersion !== page.feedbackVersion + 1
+    || receipt.revision !== receipt.baseRevision + 1) return null
+  const value = page.values.find(item => item.id === receipt.valueId)
+  if (!value || reviewRevision(value) !== receipt.baseRevision) return null
+  const changed = new Set(receipt.cells.map(cell => JSON.stringify(cell.path)))
+  const approvedCells = (value.approvedCells ?? []).filter(path => !changed.has(JSON.stringify(path)))
+  const editedCells = (value.editedCells ?? []).filter(edit => !changed.has(JSON.stringify(edit.path)))
+  for (const cell of receipt.cells) {
+    if (cell.state === 'approved') approvedCells.push(cell.path)
+    if (cell.state === 'edited') editedCells.push({ path: cell.path, value: cell.value })
+  }
+  const previous = value.correction?.decision
+  const decision = { ...(previous?.action === 'APPROVED' ? previous : { evidence: [], included: false }),
+    action: receipt.action, snapshotVersion: receipt.snapshotVersion, expectedRevision: receipt.baseRevision,
+    approvedCells, editedCells }
+  const correction = { id: receipt.id, valueId: value.id, revision: receipt.revision,
+    feedbackVersion: receipt.feedbackVersion, included: receipt.included, decision }
+  const updated = { ...value, correction, historicalCorrection: null, correctionCompatibility: 'compatible' as const,
+    reviewRevision: receipt.revision, approvedCells, editedCells }
+  const newlyApproved = Number(receipt.action === 'APPROVED') - Number(previous?.action === 'APPROVED')
+  const counts = page.reviewCounts
+  return { ...page, values: page.values.map(item => item.id === value.id ? updated : item),
+    feedbackVersion: receipt.feedbackVersion, finalization: null, review: receipt.review,
+    reviewCounts: { ...counts, approved: counts.approved + newlyApproved, toCheck: counts.toCheck - newlyApproved } }
+}
 /** What Results shows: one owner for the opened cut, the saves not read yet and the open review. */
 export type ResultsState = {
   /** The cut opened explicitly, with its read (null until a linked cut is read); null follows the latest read. */
@@ -27,7 +54,7 @@ export type ResultsEvent =
   | { type: 'review-closed' }
   /** An assessment that arrived for the open value: kept when later reads omit it or the results move on. */
   | { type: 'review-checked'; check: Value['check'] }
-  | { type: 'saved'; receipt: Receipt }
+  | { type: 'saved'; receipt: Receipt; cell?: DurableCellReceipt }
 
 export const initialResults = (cut: Cut | null): ResultsState => ({ cut: cut && { ...cut, page: null }, receipts: new Map(), review: null })
 
@@ -43,22 +70,18 @@ export function resultsReducer(state: ResultsState, event: ResultsEvent): Result
     case 'latest-shown': return { ...state, cut: null, review: state.review?.opened === 'decision' ? null : state.review }
     case 'review-opened': {
       const opened = !state.cut ? 'latest' : state.cut.feedbackVersion === undefined ? 'cut' : 'decision'
-      const next = { value: event.value, version: event.version, feedbackVersion: event.feedbackVersion }, open = state.review
-      // The value already open on this result stays, with what a cell save re-read for it and the page has yet to show.
-      const kept = open && open.value.id === next.value.id && open.version === next.version
-        && (open.feedbackVersion === next.feedbackVersion || opened !== 'decision' && open.feedbackVersion > next.feedbackVersion)
-      return { ...state, review: kept ? { ...open, opened } : { ...next, opened } }
+      const next = { value: event.value, version: event.version, feedbackVersion: event.feedbackVersion }
+      return { ...state, review: { ...next, opened } }
     }
     case 'review-closed': return state.review ? { ...state, review: null } : state
     case 'review-checked': return state.review ? { ...state, review: { ...state.review, value: { ...state.review.value, check: event.check } } } : state
     case 'saved': {
-      const { receipt } = event, review = state.review
-      // Two saves of one value can answer out of order: the later revision is the one to wait for.
+      const { receipt, cell } = event
       if ((state.receipts.get(receipt.valueId)?.revision ?? -1) > receipt.revision) return state
+      const cut = state.cut
+      const patched = cell && cut?.page && cut.feedbackVersion === undefined && applyCellReceipt(cut.page, cell)
       return { ...state, receipts: new Map(state.receipts).set(receipt.valueId, receipt),
-        // The review of that value on that result takes the re-read value; one opened on a decision cut shows its cut.
-        review: receipt.value && review?.value.id === receipt.valueId && review.version === receipt.version && review.opened !== 'decision'
-          ? { ...review, value: receipt.value, feedbackVersion: receipt.feedbackVersion } : review }
+        cut: patched && cut ? { ...cut, page: patched } : cut }
     }
   }
 }
@@ -68,17 +91,13 @@ export function resultsReducer(state: ResultsState, event: ResultsEvent): Result
 const observes = (read: DurablePage, receipt: Receipt) => read.feedbackVersion >= receipt.feedbackVersion
   && !read.values.some(value => value.id === receipt.valueId && reviewRevision(value) < receipt.revision)
 
-/** Everything shown, derived from the state and the reader's latest read. `read` is always one server response: values,
- *  Decision Version and counts together. Export and Mark as reviewed use it, and only once `settled`. */
+/** The page is one complete decision cut, from a read or a compatible committed delta. */
 export function resultsView(state: ResultsState, latestPage: DurablePage | null) {
   const read = state.cut ? state.cut.page : latestPage
   const historical = Boolean(read) && state.cut?.feedbackVersion !== undefined
   // A decision cut is saved whole and never changes: no save is pending on it.
   const pending = read && !historical ? [...state.receipts.values()].filter(receipt => !observes(read, receipt)) : []
-  // For display only: a cell save's re-read value stands in for the older revision read, never for a newer one.
-  const ahead = pending.filter(receipt => receipt.value && receipt.version === read!.snapshotVersion)
-  const page = read && ahead.length ? { ...read, values: read.values.map(value =>
-    ahead.find(receipt => receipt.valueId === value.id && reviewRevision(value) < receipt.revision)?.value ?? value) } : read
+  const page = read
   const older = (receipt: Receipt) => !page!.values.some(value => value.id === receipt.valueId && reviewRevision(value) >= receipt.revision)
   /** Values whose saved revision the page does not show yet: opening one would start from an older revision. */
   const blocked: ReadonlySet<string> = new Set(pending.filter(older).map(receipt => receipt.valueId))
@@ -87,10 +106,11 @@ export function resultsView(state: ResultsState, latestPage: DurablePage | null)
     && older(receipt) && page!.values.some(value => value.id === receipt.valueId) ? [[receipt.valueId, receipt.kind] as const] : []))
   const open = state.review
   const shown = open && page?.snapshotVersion === open.version ? page.values.find(value => value.id === open.value.id) : undefined
-  const review = open && {
+  const current = shown && open && reviewRevision(shown) >= reviewRevision(open.value) ? shown : open?.value
+  const review = open && current && {
     ...open,
     // A newer revision read for the open value (another view saved it) replaces the review's copy.
-    value: shown && reviewRevision(shown) > reviewRevision(open.value) ? shown : open.value,
+    value: current.check || !open.value.check ? current : { ...current, check: open.value.check },
     /** The review's result is not the one shown: it stays open with its draft, and saves nothing. A review opened on
      *  the latest results stays at home while they move on. */
     foreign: Boolean(read) && read!.snapshotVersion !== open.version && !(open.opened === 'latest' && !state.cut),

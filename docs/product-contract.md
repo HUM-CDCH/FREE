@@ -272,7 +272,7 @@ JSON property names relative to that field. For example, `["a.b"]` addresses the
 literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
 addresses the entire field value. `part` is a dotted display label. An internal
 path that cannot be resolved against the producing schema fails the JSON export.
-Typed columns and JSON fields stay typed. Individually approved table cells appear on the XLSX `Evidence` sheet alongside their parent field rows (unless the whole parent field is edited or rejected). Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
+Typed columns and JSON fields stay typed. Individually approved and edited table cells appear on the XLSX `Evidence` sheet alongside their parent field rows, including fields with a Value Disagreement (unless the whole parent field is edited or rejected). A manually edited cell retains its extracted anchors in the extracted-evidence column. Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
 
 ## Pipeline reference
 

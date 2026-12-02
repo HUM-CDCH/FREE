@@ -136,7 +136,9 @@ test('cell decisions persist at their named cut and aggregate only after each po
   ]}
   const path = ['records',0,'table'], valueId = 'table'
   const value = {id:valueId,recordId:'record',fieldId:'table',path,selectionId,schemaRevisionId,node,
-    modelValue:[{count:0,seen:false},{count:1,seen:null}],evidence:[],grounding:'ungrounded',processing:'saved',lineage:[]}
+    modelValue:[{count:0,seen:false},{count:1,seen:null}],evidence:[{anchorId:'a_p1_s1',occurrenceIds:[],
+      producer:{path:[...path,0,'seen'],segment:'p1_s1',page:1,bbox_pt:null,verbatim:true,linked_by:'lexical'}}],
+    grounding:'ungrounded',processing:'saved',lineage:[]}
   for (const version of [1,2]) {
     await admin.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage)
       VALUES ($1,$2,$3,$4,$5,$6,'{}')`, [randomUUID(),id,version,selectionId,'a'.repeat(64),JSON.stringify([value])])
@@ -153,6 +155,8 @@ test('cell decisions persist at their named cut and aggregate only after each po
   await assert.rejects(owner.saveCorrection(id,valueId,{snapshotVersion:1,expectedRevision:0,action:'APPROVED',approvedCells:[firstPath]},async()=>{}))
   const first = await owner.saveCellApproval(id,valueId,approval)
   const partial = await secondView.page(id,{snapshotVersion:1})
+  assert.deepEqual(first,{id:first.id,extractionId:id,valueId,snapshotVersion:1,baseRevision:0,revision:1,baseFeedbackVersion:0,
+    feedbackVersion:1,included:false,cells:[{path:firstPath,state:'approved'}],action:'PENDING',tableCounts:{eligible:3,approved:1,edited:0},review:null})
   assert.deepEqual(partial.values[0]?.approvedCells,[firstPath])
   assert.equal(partial.reviewCounts.toCheck,1)
   assert.equal((await secondView.page(id,{snapshotVersion:1,feedbackVersion:0})).values[0]?.approvedCells,undefined)
@@ -183,6 +187,8 @@ test('cell decisions persist at their named cut and aggregate only after each po
   const live = await secondView.page(id,{snapshotVersion:1})
   assert.deepEqual(live.values[0]?.approvedCells,[secondPath,thirdPath])
   assert.equal(live.reviewCounts.toCheck,1)
+  assert.deepEqual(undone.review,live.review)
+  assert.deepEqual(undone.cells,[{path:firstPath,state:'pending'}])
   assert.ok((await secondView.page(id,completedCut)).finalization)
   assert.deepEqual((await secondView.page(id,completedCut)).values[0]?.approvedCells,[firstPath,secondPath,thirdPath])
 
@@ -211,6 +217,11 @@ test('cell decisions persist at their named cut and aggregate only after each po
   assert.deepEqual(editedCut.values[0]?.approvedCells,[secondPath,thirdPath])
   assert.deepEqual(reviewedValue(editedCut.values[0]!),[{count:7,seen:false},{count:1,seen:null}])
   assert.equal(editedCut.reviewCounts.approved,1)
+  assert.deepEqual(editedCell.cells,[{path:firstPath,state:'edited',value:7}])
+  assert.deepEqual(editedCell.tableCounts,{eligible:3,approved:2,edited:1})
+  assert.equal(editedCell.action,'APPROVED')
+  assert.deepEqual(editedCut.values[0]!.links,partial.values[0]!.links)
+  assert.deepEqual(editedCut.values[0]!.links[0]?.resultPath,secondPath)
   assert.equal((await secondView.page(id)).values[0]?.editedCells,undefined)
   await assert.rejects(owner.saveCellApproval(id,valueId,{...approval,expectedRevision:editedCell.revision}),/edit before approving/)
   const reEdited = await owner.saveCellApproval(id,valueId,{...cellEdit,expectedRevision:editedCell.revision,value:8})
@@ -237,6 +248,38 @@ test('cell decisions persist at their named cut and aggregate only after each po
   const afterFinalize = await secondView.read(id)
   assert.ok(afterFinalize.latestFinalization?.id)
   assert.equal(afterFinalize.latestFinalization?.feedbackVersion,edited.feedbackVersion)
+
+  await t.test('a single edit stays bounded with 99 and 4999 other approvals, even across a concurrent decision on another value',async t=> {
+    const bytes=(body:unknown)=>Buffer.byteLength(JSON.stringify(body))
+    const sizes:{request:number;response:number}[]=[]
+    for(const [index,rows] of [100,5000].entries()) {
+      const snapshotVersion=index+3, tableId='payload-'+index, otherId='neighbor-'+index
+      const modelValue=Array.from({length:rows},(_,i)=>({count:i,seen:null}))
+      const table={...value,id:tableId,evidence:[],modelValue},otherTable={...table,id:otherId,modelValue:modelValue.slice(0,1)}
+      await admin.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage)
+        VALUES ($1,$2,$3,$4,$5,$6,'{}')`,[randomUUID(),id,snapshotVersion,selectionId,'b'.repeat(64),JSON.stringify([table,otherTable])])
+      await admin.query('UPDATE extraction_runtime.head SET "snapshotVersion"=$2 WHERE id=$1',[id,snapshotVersion])
+      const paths=modelValue.slice(1).map((_,i)=>[...path,i+1,'count'])
+      const prepared=await owner.saveCellApproval(id,tableId,{snapshotVersion,expectedRevision:0,paths,approved:true})
+      const change={snapshotVersion,expectedRevision:prepared.revision,path:firstPath,value:7}
+      const [saved,neighbor]=await Promise.all([owner.saveCellApproval(id,tableId,change),
+        secondView.saveCellApproval(id,otherId,{snapshotVersion,expectedRevision:0,path:firstPath,approved:true})])
+      const [earlier,later]=[saved,neighbor].sort((a,b)=>a.feedbackVersion-b.feedbackVersion)
+      assert.equal(earlier!.baseFeedbackVersion,prepared.feedbackVersion)
+      assert.equal(later!.baseFeedbackVersion,earlier!.feedbackVersion)
+      assert.equal(later!.feedbackVersion,earlier!.feedbackVersion+1)
+      assert.deepEqual(saved.cells,[{path:firstPath,state:'edited',value:7}])
+      assert.deepEqual(saved.tableCounts,{eligible:rows,approved:rows-1,edited:1})
+      const valueRead=await owner.page(id,{snapshotVersion,feedbackVersion:saved.feedbackVersion,valueId:tableId})
+      assert.equal(valueRead.values[0]!.approvedCells!.length,rows-1)
+      assert.deepEqual(valueRead.values[0]!.editedCells,[{path:firstPath,value:7}])
+      const size={request:bytes(change),response:bytes(saved)}
+      t.diagnostic(`${rows} rows: request ${size.request} B, receipt ${size.response} B, former single-value reload ${bytes(valueRead)} B`)
+      sizes.push(size)
+    }
+    assert.equal(sizes[0]!.request,sizes[1]!.request)
+    assert.ok(sizes[1]!.response<600 && Math.abs(sizes[1]!.response-sizes[0]!.response)<16)
+  })
 })
 
 test('feedback reports the guidance the runtime captures after a schema change and a cell approval', async t => {

@@ -100,6 +100,27 @@ it('edits the picked cell with its own typed editor, and undoes the edit', () =>
   expect(partState(edited)).toBe('edited')
 })
 
+it('updates the saved cell in an open editor and preserves the exact text of a local draft', () => {
+  let draft: string | undefined
+  const editing = (saved: number) => {
+    const cell = { ...inexact, value: saved }
+    const pick: PartPick = {
+      valueId: 'v1', selected: cell.key, onPick: vi.fn(), parts: new Map([[cell.key, cell]]),
+      review: { open: true, onApproval: vi.fn(), edit: { active: true, start: vi.fn(), cancel: vi.fn(), save: vi.fn(),
+        draft, typed: text => { draft = text } } },
+    }
+    return <ReviewedValueDisplay node={node} value={[{ baseline: 52, week12: saved }]} path={['sizes']} pick={pick} />
+  }
+  const view = render(editing(41))
+  view.rerender(editing(42))
+  const input = () => screen.getByRole('spinbutton', { name: 'Reviewed value' }) as HTMLInputElement
+  expect(input().value).toBe('42')
+  fireEvent.change(input(), { target: { value: '053' } })
+  view.rerender(editing(43))
+  expect(input().value).toBe('053')
+  screen.getByText('Saved value: 43')
+})
+
 it('shows only the picked cell\'s row of a long table until all rows are asked for', () => {
   const rows = Array.from({ length: 7 }, (_, index) => ({ baseline: index, week12: index + 10 }))
   const parts = rows.map((row, index) => part(index, 'baseline', row.baseline, null))
