@@ -25,7 +25,7 @@ export type RunProgress = {
 /** One scalar part of an object or list value (a nested field, a table cell, a list entry) at its full result path, with
  *  the model link located to exactly that path. `key` names it among the marks: its value's id and its path. A cell the
  *  researcher decided is `approved`: as read, or (`edited`) with their own value in place of the `extracted` one. */
-export type ValuePart = { key: string; path: readonly (string | number)[]; name: string; value: unknown; link: EvidenceLink | null; reviewable?: boolean; approved?: boolean; edited?: boolean; extracted?: unknown }
+export type ValuePart = { key: string; path: readonly (string | number)[]; name: string; value: unknown; link: EvidenceLink | null; reviewable?: boolean; approved?: boolean; edited?: boolean; extracted?: unknown; readLink?: EvidenceLink | null }
 
 export const partKey = (valueId: string, path: readonly (string | number)[]) => `${valueId}#${JSON.stringify(path)}`
 /** The keys of the cells the researcher decided, approved or edited. */
@@ -102,7 +102,7 @@ export function valueParts(value: RetainedValue): ValuePart[] {
     parts.push({key: partKey(value.id, path), path, name: name.join(' › '), value: at,
       link: kept && same(at, read) ? links.get(place)?.[0] ?? null : null,
       reviewable: cells.has(place), approved: cells.has(place) && (approvals.has(place) || edits.has(place)),
-      ...(cells.has(place) && edits.has(place) ? {edited: true, extracted: read} : {})})
+      ...(cells.has(place) && edits.has(place) ? {edited: true, extracted: read, readLink: links.get(place)?.[0] ?? null} : {})})
   }
   const walk = (node: SchemaNode, at: unknown, read: unknown, path: (string | number)[], name: string[], kept: boolean) => {
     const field = (from: unknown, child: string) => from && typeof from === 'object' ? (from as Record<string, unknown>)[child] : null
@@ -208,8 +208,9 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
   const composite = !part && (value.node.type === 'object' || value.node.type === 'array')
   // The reason is the extracted value's, read from the model's own link whatever was decided since: an edit shows its
   // correction Evidence and a rejection no doubt, and neither may move the value in the review order.
-  const read = part ? part.link : value.links[0] ?? null
-  const inexact = read && reviewLinkDoubt(read, part ? part.value : linkedModelValue(value, read), document)
+  // An edited cell shows no Evidence, yet its reason stays the extracted cell's, read from the model's own link.
+  const read = part ? (part.edited ? part.readLink ?? null : part.link) : value.links[0] ?? null
+  const inexact = read && reviewLinkDoubt(read, part ? (part.edited ? part.extracted : part.value) : linkedModelValue(value, read), document)
   const reason = value.processing !== 'saved' ? null : disagreement ? 'Different readings in the source'
     : composite ? null : !read ? 'Source not found' : inexact ? 'Not an exact match' : null
   return {

@@ -162,7 +162,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
           {editing ? (
             <fieldset disabled={locked} className="m-0 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-0 p-0">
               <div className="inline-flex h-7.5 shrink-0 overflow-hidden rounded-md border border-line bg-surface">
-                <button type="submit" form={editorId} title="Enter" className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">
+                <button type="submit" form={editorId} title={node?.type === 'array' || node?.type === 'object' ? undefined : 'Enter'} className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">
                   <ApprovedGlyph />{fillable ? 'Save value' : 'Save edit'}</button>
                 <button type="button" title="Esc" onClick={onCancelEdit} className="inline-flex cursor-pointer items-center border-l border-line px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">Cancel</button>
               </div>

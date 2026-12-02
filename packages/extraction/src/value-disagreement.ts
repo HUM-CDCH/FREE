@@ -19,12 +19,14 @@ export function originPages(segments: readonly string[]): string | null {
 }
 
 /** The value a researcher's decision gives its field: an edit, or the readings chosen at a Value Disagreement;
- *  otherwise `model`, by default the model's own value with the cells the researcher edited one by one. */
+ *  otherwise `model`, by default the model's own value. The cells the researcher edited one by one stand in the chosen
+ *  readings and in the model's value alike; a whole-value edit is the value. */
 export function reviewedValue(value: {readonly modelValue: unknown; readonly path?: readonly (string | number)[]; readonly editedCells?: readonly CellEdit[];
   readonly correction?: {readonly decision: {readonly action: string; readonly value?: unknown; readonly choices?: unknown}} | null},
   model: unknown = withCellEdits(value.modelValue, value.path ?? [], value.editedCells)): unknown {
   const decision = value.correction?.decision
-  return decision?.action === 'EDITED' || decision?.choices ? decision.value : model
+  if (decision?.action === 'EDITED') return decision.value
+  return decision?.choices ? withCellEdits(decision.value, value.path ?? [], value.editedCells) : model
 }
 
 /** A value the model found nothing for (`absent`) that the researcher filled in: its edit is the value. A missing value

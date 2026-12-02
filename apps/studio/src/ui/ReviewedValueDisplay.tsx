@@ -56,7 +56,7 @@ const cancelEdit = (pick: PartPick, part: ValuePart) => {
  *  field: approving says that, and undoing an edit restores it. */
 function CellEditor({ pick, part, node, ...field }: { pick: PartPick; part: ValuePart; node: SchemaNode | null; formId: string; lead?: ReactNode; fieldClass?: string }) {
   const read = part.edited ? part.extracted : part.value
-  return <ReviewedValueEditor {...field} node={node} initial={part.value}
+  return <ReviewedValueEditor {...field} node={node} initial={pick.review!.edit!.draft ?? part.value}
     check={value => value === read ? `Same as the extracted value. ${part.edited ? 'Undo the edit' : 'Approve the cell'} instead.` : null}
     onSave={value => pick.review!.edit!.save(part, value)} onCancel={() => cancelEdit(pick, part)} />
 }

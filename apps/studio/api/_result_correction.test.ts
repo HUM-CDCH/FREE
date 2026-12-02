@@ -83,6 +83,13 @@ describe('correctionProposalOf: the model reports facts, Studio routes them (ADR
   const table = valueTable([year3, name3, sex1])
   const route = (items: Record<string, unknown>[], message = 'fix it') => correctionProposalOf(reply(items), RESULT_READ, table, message)
 
+  it('names the newest revision of a value whose cell decision another snapshot holds', async () => {
+    const decided = { ...year3, reviewRevision: 1 } as CorrectableValue
+    const proposal = await correctionProposalOf(reply([{ about: 'year of record 3', value: 'v1', field: 'year', desired: 1854, from: 'message' }]),
+      RESULT_READ, valueTable([decided, name3, sex1]))
+    expect(proposal.corrections).toEqual([expect.objectContaining({ valueId: 'val-year-3', expectedRevision: 1 })])
+  })
+
   it('changes a listed value to one the message gives, with the revision it was read at', async () => {
     await expect(correctionProposalOf(reply([
       { about: 'year of record 3', value: 'v1', field: 'year', desired: 1854, from: 'message' },

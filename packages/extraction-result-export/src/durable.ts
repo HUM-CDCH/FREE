@@ -285,8 +285,12 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
       const extractedAnchors = value.links?.map(link => link.evidenceAnchorId).join(", ") || null;
       const decision = value.correction?.decision;
       const correctionEvidence = decision?.evidence ?? [];
+      // A passage that printed a cell the researcher edited supports the extracted value only, never the reviewed one.
+      const editedPaths = value.editedCells?.map(edit => edit.path) ?? [];
       const anchors = decision?.action === "EDITED"
-        ? correctionEvidence.map(evidence => evidence.anchorId).join(", ") || null : extractedAnchors;
+        ? correctionEvidence.map(evidence => evidence.anchorId).join(", ") || null
+        : value.links?.filter(link => !editedPaths.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))
+          .map(link => link.evidenceAnchorId).join(", ") || null;
       const rows: Record<string, CellValue>[] = [{
         Record: record,
         Field: field,
@@ -301,9 +305,10 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
         "Correction evidence occurrences": correctionEvidence.length
           ? JSON.stringify(correctionEvidence) : null,
       }];
-      if (value.processing === "saved" && !value.disagreement && decision?.action !== "EDITED" && decision?.action !== "REJECTED") {
-        // An edited cell's Evidence is the extracted value's: the edit links none of its own.
-        for (const { path: cellPath, edit } of [...(value.approvedCells ?? []).map(path => ({ path, edit: undefined })),
+      if (value.processing === "saved" && decision?.action !== "EDITED" && decision?.action !== "REJECTED") {
+        // An edited cell's Evidence is the extracted value's: the edit links none of its own. Beside a Value
+        // Disagreement the approved cells stay unlisted, as before; an edited cell is listed, since it changes the value.
+        for (const { path: cellPath, edit } of [...(value.disagreement ? [] : value.approvedCells ?? []).map(path => ({ path, edit: undefined })),
           ...(value.editedCells ?? []).map(edit => ({ path: edit.path, edit }))]) {
           if (cellPath.length <= value.path.length || !value.path.every((step, index) => cellPath[index] === step)) continue;
           const relative = cellPath.slice(value.path.length);

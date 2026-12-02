@@ -182,7 +182,8 @@ export function routeFacts(
     const label = value ? valueLabel(value) : null
     if (value && corrections.some((correction) => correction.valueId === value.id)) { dropped.push(`A second change to ${label}.`); continue }
     const current = value ? currentValue(value) : null
-    const expectedRevision = value ? (value.correction ?? value.historicalCorrection)?.revision ?? 0 : 0
+    // The value's newest revision, which a cell decision of another snapshot can hold while no correction shows here.
+    const expectedRevision = value ? value.reviewRevision ?? (value.correction ?? value.historicalCorrection)?.revision ?? 0 : 0
     if (value && fact.remove === true) {
       if (missing(value)) {
         if (current !== null) dropped.push(`${label}: to remove a value you filled in, use Undo in Results.`)

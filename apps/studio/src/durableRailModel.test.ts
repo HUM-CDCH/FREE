@@ -408,6 +408,12 @@ it('shows a cell edit as that cell decided with the researcher\'s value, every o
   expect(durableRailModel({values:[saved]} as unknown as DurablePage,null).records[0]!.rows[0]!.parts!.map(row=>[row.kind,row.value,row.extracted]))
     .toEqual([['to-check','x1','x1'],['edited','Cup','Bowl'],['approved','x1','x1'],['to-check','Bowl','Bowl']])
   expect([...decidedCells(saved)]).toEqual([partKey('v1',[...path,1,'nr']),partKey('v1',[...path,0,'note'])])
+  // What Check first learns from the edit is the extracted cell's reason: its inexact link, not a missing one.
+  const inexact=value({...saved,links:[{...link(0,'note'),verbatim:false} as RetainedValue['links'][number]]})
+  const edited=valueParts(inexact).find(part=>part.edited)!
+  expect([edited.link,durableRailRow(inexact,null,edited).reason]).toEqual([null,'Not an exact match'])
+  const unlinked=value({...saved,links:[]})
+  expect(durableRailRow(unlinked,null,valueParts(unlinked).find(part=>part.edited)).reason).toBe('Source not found')
 })
 
 it('links an edited value\'s parts only where the model read the same item at the same path',()=> {

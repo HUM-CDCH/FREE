@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useEffect, useState, type ComponentProps } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { DurableResults } from './DurableResults'
 import { createDurableReader } from './durableReader'
 import { createSelectionChannel } from './selectionChannel'
-import { durableRequest, readDurable, readDurableHistory } from './durableExtractionApi'
+import { durableRequest, readDurable, readDurableHistory, readValues } from './durableExtractionApi'
 import { downloadDurableExport } from './durableExport'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 
@@ -152,4 +152,26 @@ it('offers no export while nothing is saved yet', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'More result actions' }))
   expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeDisabled()
   expect(screen.getByRole('menuitem', { name: 'Export…' })).toHaveAttribute('title', 'Nothing saved to export yet')
+})
+
+it('exports the snapshot at the saved Decision Version while a cell save is ahead of the results read', async () => {
+  vi.mocked(downloadDurableExport).mockResolvedValue(undefined)
+  renderResults([finds])
+  const path = ['records', 0, 'finds', 0, 'name']
+  const saved = { snapshotVersion: 1, feedbackVersion: 1, status: 'PAUSED', finalization: null,
+    reviewCounts: { required: 1, toCheck: 0, approved: 1, edited: 0, rejected: 0 },
+    values: [{ ...finds, approvedCells: [path], reviewRevision: 1 }], total: 1, next: null, coverage: {} }
+  vi.mocked(durableRequest).mockImplementation((async (_url: string, body?: unknown) => body !== undefined
+    ? { id: 'cell', revision: 1, feedbackVersion: 1, included: false } : saved) as never)
+  vi.mocked(readValues).mockResolvedValue(saved as never)
+  fireEvent.click(await screen.findByRole('button', { name: /^To check finds › #1 › name/i }))
+  fireEvent.click(within(screen.getByRole('group', { name: 'Decision for finds › #1 › name' })).getByRole('button', { name: 'Approve' }))
+  await screen.findByRole('button', { name: 'finds › #1 › name: Nadel, approved' })
+  await openOptions()
+  fireEvent.click(screen.getByRole('button', { name: 'Excel workbook' }))
+  await waitFor(() => expect(downloadDurableExport).toHaveBeenCalledOnce())
+  // The results read are still at Decision Version 0: the file names the version the cell save made, with its counts.
+  expect(vi.mocked(downloadDurableExport).mock.calls[0]![0].page).toMatchObject({ feedbackVersion: 1,
+    reviewCounts: { approved: 1, toCheck: 0 }, values: [{ approvedCells: [path] }] })
+  expect(readValues).toHaveBeenCalledWith('extraction', { snapshotVersion: 1 }, expect.any(AbortSignal))
 })

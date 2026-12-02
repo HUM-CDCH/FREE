@@ -661,6 +661,26 @@ test('a Value Disagreement decision binds to its readings: choices apply until t
   assert.equal(values.get('title-value')!.correction,null)
   assert.deepEqual(values.get('title-value')!.historicalCorrection.decision.choices,[{path:[],value:'A'}])
   assert.deepEqual((await repository.page(id,{})).reviewCounts,{required:2,approved:0,edited:0,rejected:0,toCheck:2})
+  // A chosen reading and a cell edit in one value, saved in either order: both stand in the reviewed value.
+  const findNode={id:'find',name:'find',type:'object' as const,children:[{id:'y',name:'year',type:'integer' as const},
+    {id:'items',name:'items',type:'array' as const,children:[{id:'count',name:'count',type:'integer' as const}]}]}
+  const find=(record:number)=>({...saved,id:`find-${record}`,recordId:`record-${record}`,fieldId:'find',path:['records',record,'find'],node:findNode,
+    modelValue:{year:null,items:[{count:1}]},disagreement:[{path:['y'],alternatives:readings([1850,1851])}]})
+  await publish(4,[find(0),find(1)])
+  const choose={action:'APPROVED',choices:[{path:['y'],value:1851}]}
+  const countCell=(record:number)=>['records',record,'find','items',0,'count']
+  const editCount=(record:number,expectedRevision:number)=>
+    repository.saveCellApproval(id,`find-${record}`,{snapshotVersion:4,expectedRevision,path:countCell(record),value:2})
+  const chosenFirst=await decide('find-0',4,0,choose)
+  await editCount(0,chosenFirst.revision)
+  const editedFirst=await editCount(1,0)
+  await decide('find-1',4,editedFirst.revision,choose)
+  values=await byId()
+  for(const record of [0,1]) {
+    const value=values.get(`find-${record}`)!
+    assert.deepEqual(value.editedCells,[{path:countCell(record),value:2}])
+    assert.deepEqual(reviewedValue(value),{year:1851,items:[{count:2}]})
+  }
 })
 
 test('the review page reads the run diagnostics of the completion snapshot shown, and a reprocessed attempt never inherits them',async t=> {

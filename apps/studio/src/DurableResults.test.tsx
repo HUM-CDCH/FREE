@@ -11,6 +11,7 @@ import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { DurableResults } from './DurableResults'
 import { ownsMark } from './durableRailModel'
 import { durableRequest, readDurable, readDurableHistory, readDurableHistorySummary, readValues } from './durableExtractionApi'
+import { reviewDraft } from './durableReviewMachine'
 import { createDurableReader, type DurableReader } from './durableReader'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import { ApiRequestError } from './api'
@@ -2838,4 +2839,75 @@ it('shows the changes the chat proposes on their values, opening their record, u
   view.rerender(shown(null))
   expect(screen.queryByText('rejected')).toBeNull()
   expect(screen.getByText('Second title')).not.toHaveClass('text-danger')
+})
+
+it('E edits an unreviewed cell of a value approved as a whole, as its Edit button says',async()=>{
+  const page=skeletPage({revision:1,decision:{action:'APPROVED',included:false,evidence:[]}},[skeletArt,{...skeletNote,verbatim:true}])
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page} as never)
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Review one by one'}))
+  const card=within(screen.getByRole('region',{name:'Review skelet'}))
+  const cell=card.getByRole('button',{name:new RegExp('^'+noteCell+': Tooth')})
+  if(cell.getAttribute('aria-pressed')!=='true')fireEvent.click(cell)
+  fireEvent.keyDown(card.getByRole('heading',{name:'Tooth'}),{key:'e'})
+  expect(await card.findByRole('textbox',{name:'Reviewed value'})).toHaveValue('Tooth')
+})
+
+it('a whole edit after a cell decision starts as guidance, as any whole edit does',()=>{
+  const cells={revision:2,decision:{action:'PENDING',included:false,evidence:[],approvedCells:[],editedCells:[{path:cellPath('note'),value:'Molar'}]}}
+  const value={...skeletPage(cells).values[0],editedCells:cells.decision.editedCells}
+  expect(reviewDraft(value as never).included).toBe(true)
+  // A whole decision saved as not included keeps that choice.
+  expect(reviewDraft({...value,correction:{revision:3,decision:{action:'EDITED',value:{art:'Human',dele:[]},included:false,evidence:[]}}} as never).included).toBe(false)
+})
+
+it('does not advertise Enter to save a whole group or table, whose editor breaks the line',async()=>{
+  await openSkelet()
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet'})).getByRole('button',{name:'Edit'}))
+  expect(screen.getByRole('button',{name:'Save edit'})).not.toHaveAttribute('title')
+})
+
+it('keeps the value typed for a cell when its save is refused, through the reload of the saved cells',async()=>{
+  const {page}=await openSkelet()
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>{
+    if(body!==undefined)throw new Error('Another view saved a newer correction.')
+    return {...page,feedbackVersion:1,values:[{...page.values[0],reviewRevision:1}]}
+  }) as never)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  expect(await screen.findByText('Another view saved a newer correction.')).toBeVisible()
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+  fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
+  await waitFor(()=>expect(screen.queryByText('Another view saved a newer correction.')).toBeNull())
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+})
+
+it('gives the saved cell the keyboard focus its editor held, in the list',async()=>{
+  const {page}=await openSkelet()
+  const path=['records',0,'skelet','dele',0,'note']
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined
+    ? {id:'correction',revision:1,feedbackVersion:1,included:false}
+    : {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[],editedCells:[{path,value:'Molar'}],reviewRevision:1}]}) as never)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  const input=screen.getByRole('textbox',{name:'Reviewed value'})
+  input.focus()
+  fireEvent.change(input,{target:{value:'Molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await waitFor(()=>expect(screen.getByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'})).toHaveFocus())
+})
+
+it('names the passage of an edited cell as what was extracted there, never as the reviewed table',async()=>{
+  const page=skeletPage(null),path=cellPath('note')
+  const value={...page.values[0],editedCells:[{path,value:'Molar'}]}
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page:{...page,values:[value]}} as never)
+  const selection=createSelectionChannel()
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={()=>{}}/>)
+  await waitFor(()=>expect(selection.snapshot().marks?.savedLinks?.length).toBeGreaterThan(0))
+  const marks=selection.snapshot().marks!
+  const mark=marks.savedLinks!.find(saved=>JSON.stringify(saved.link.resultPath)===JSON.stringify(path))!
+  expect(mark.key).toBe(value.id+'#'+JSON.stringify(path))
+  expect(marks.describe.get(mark.key)).toMatchObject({name:'skelet › dele › #1 › note (extracted)',value:'Tooth',word:null})
 })

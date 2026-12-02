@@ -44,12 +44,15 @@ export type CellEdit = { readonly path: readonly (string | number)[]; readonly v
 export const cellNode = (node: SchemaNode, relative: readonly (string | number)[]): SchemaNode | undefined =>
   relative.reduce<SchemaNode | undefined>((at, step) => typeof step === 'number' ? at : at?.children?.find(child => child.name === step), node)
 
-const edited = new WeakMap<readonly CellEdit[], unknown>()
+const edited = new WeakMap<readonly CellEdit[], WeakMap<object, unknown>>()
 /** `model` with each edited cell's value in place of the one read there; `root` is the value's own result path. */
 export function withCellEdits(model: unknown, root: readonly (string | number)[], edits: readonly CellEdit[] | undefined): unknown {
-  if (!edits?.length) return model
-  // Review reads a value once per cell: one copy per saved list of edits.
-  if (edited.has(edits)) return edited.get(edits)
+  if (!edits?.length || model === null || typeof model !== 'object') return model
+  // Review reads a value once per cell: one copy per saved list of edits and value they are read over (the model's,
+  // or the readings chosen at a Value Disagreement).
+  let copies = edited.get(edits)
+  if (!copies) edited.set(edits, copies = new WeakMap())
+  if (copies.has(model)) return copies.get(model)
   const copy = structuredClone(model)
   for (const edit of edits) {
     const steps = edit.path.slice(root.length)
@@ -57,6 +60,6 @@ export function withCellEdits(model: unknown, root: readonly (string | number)[]
     for (const step of steps.slice(0, -1)) at = at !== null && typeof at === 'object' ? (at as Record<string | number, unknown>)[step] : undefined
     if (at !== null && typeof at === 'object') (at as Record<string | number, unknown>)[steps.at(-1)!] = edit.value
   }
-  edited.set(edits, copy)
+  copies.set(model, copy)
   return copy
 }

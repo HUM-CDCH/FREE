@@ -277,6 +277,16 @@ test("the Evidence sheet includes individually approved table cells alongside th
   );
   assert.match(String(editedRows[0]["Reviewed value"]), /"count":40/);
   assert.deepEqual((exportedValue(cellEdited) as typeof modelValue)[1].observations[0], { sample_id: "S1", count: 40 });
+  // The parent's reviewed Evidence no longer names the passage that printed 42; its extracted anchors still do.
+  assert.equal(editedRows[0]["Evidence anchors"], "a_p2_s9_r1_c0");
+  assert.equal(editedRows[0]["Extracted evidence anchors"], "a_p2_s9_r1_c0, a_p2_s9_r1_c1");
+
+  // Beside a chosen reading of the same value, the edited cell keeps its row and the chosen value carries the edit.
+  const chosen = { ...cellEdited, disagreement: [{ path: ["sample"], alternatives: [{ value: "A", segments: ["p2_s9"] }, { value: "B", segments: ["p2_s9"] }] }],
+    correction: { decision: { action: "APPROVED" as const, choices: [{ path: ["sample"], value: "A" }], value: modelValue } } };
+  const chosenRows = buildDurableEvidenceTable([chosen]).rows;
+  assert.deepEqual([chosenRows[1]?.Field, chosenRows[1]?.Decision, chosenRows[1]?.["Reviewed value"]], ["items.1.observations.0.count", "Edited", 40]);
+  assert.deepEqual((exportedValue(chosen) as typeof modelValue)[1].observations[0], { sample_id: "S1", count: 40 });
 
   const editedParent = { ...pending, correction: { decision: { action: "EDITED" as const, value: [] } } };
   assert.equal(buildDurableEvidenceTable([editedParent]).rows.length, 1);

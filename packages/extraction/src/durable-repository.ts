@@ -573,10 +573,11 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         JOIN public."schemaRevision" r ON r.id=(m.value->>'schemaRevisionId')::uuid
         WHERE h.id=ANY($1)`,[ids,valueId])).rows.map(row=>[row.extractionId,row] as const))
       const feedback=(await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1',[projectId])).rows[0]?.version ?? 0
+      // Whole-value decisions only (ADR 0049): a table its cells completed, one of them edited, is not this reading approved.
       const corrections=new Map((await client.query(`SELECT DISTINCT ON (c."extractionId") c.* FROM extraction_runtime.correction c
         JOIN extraction_runtime.head h ON h.id=c."extractionId"
         WHERE c."extractionId"=ANY($1) AND c."valueId"=$2 AND c."feedbackVersion"<=$3
-        AND (NOT (c.decision ? 'approvedCells') OR c."snapshotVersion"=h."snapshotVersion")
+        AND NOT (c.decision ? 'approvedCells')
         ORDER BY c."extractionId",c.revision DESC`,[ids,valueId,feedback])).rows
         .map(row=>[row.extractionId as string,row] as const))
       return {truncated,

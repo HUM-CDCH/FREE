@@ -43,7 +43,7 @@ const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
 const ACTIVE:ReadonlySet<string>=new Set(['QUEUED','RUNNING','PAUSING','STOPPING'])
 
-function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellsChanged,order,notice,onKeep}:{
+function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellsChanged,cellDraft,onCellDraft,order,notice,onKeep}:{
   id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onClose:()=>void;
   /** Shared list and one-by-one order. */
   order?:{priority:boolean;onToggle:()=>void};notice?:ReviewMove|null;onKeep?:(reason:string)=>void;
@@ -58,6 +58,9 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   /** The open value's chosen part, whose Evidence the row shows, and its parts to pick from. */
   part?:ValuePart;pick?:PartPick;
   onCellsChanged:(value:Value,feedbackVersion:number,approvedKey?:string)=>void;
+  /** The value typed for a cell whose save has not succeeded yet: kept through a refused save and the reload of the
+   *  saved cells, which opens this review anew. */
+  cellDraft:{key:string;value:unknown}|null;onCellDraft:(draft:{key:string;value:unknown}|null)=>void;
   /** Opens this value's history across the document's Extractions. */
 }) {
   const [state,send]=useMachine(durableReviewMachine,{input:{extractionId:id,value,snapshotVersion}})
@@ -65,7 +68,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const [savingCell,setSavingCell]=useState(false)
   const [cellError,setCellError]=useState<string|null>(null)
   // The cell whose own editor is open: it closes when another part is chosen.
-  const [editingCell,setEditingCell]=useState<string|null>(null)
+  const [editingCell,setEditingCell]=useState<string|null>(cellDraft?.key??null)
   const cellEditing=editingCell!==null&&editingCell===parts?.selected
   const headingRef=useRef<HTMLHeadingElement>(null)
   useEffect(()=>{if(focus&&!editing&&!cellEditing&&!menuOpen&&!detailsOpen&&!exportOpen)headingRef.current?.focus({preventScroll:true})},[focus,editing,cellEditing,menuOpen,detailsOpen,exportOpen,part?.key])
@@ -101,7 +104,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     if(change)onSaveStart()
     setSavingCell(true)
     setCellError(null)
-    setEditingCell(null)
+    if(change?.value!==undefined)onCellDraft({key:change.parts[0]!.key,value:change.value})
     try {
       // One cell goes as `path`, which a server without `paths` takes too (dev:spark against a deployed Studio).
       if(change)await durableRequest(valueUrl+'/cells',{snapshotVersion,expectedRevision:reviewRevision(state.context.value),
@@ -110,6 +113,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       const page=await durableRequest<DurablePage>(valueUrl+'?snapshotVersion='+snapshotVersion)
       const savedValue=page.values[0]
       if(!savedValue)throw new Error('The saved value could not be reloaded.')
+      if(change){setEditingCell(null);onCellDraft(null)}
       // One by one goes on after the last cell this save decided: a row's last, or the value's for all of them.
       const decided=decidedCells(savedValue)
       const approvedKey=change&&change.approved!==false?change.parts.map(part=>part.key).findLast(key=>decided.has(key)):undefined
@@ -119,8 +123,8 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     } finally {setSavingCell(false)}
   }
   const openCells=!busy&&!readOnly&&!editing&&Boolean(row.retained?.reviewable)
-  const pick=parts?{...parts,onPick:(key:string|null)=>{setEditingCell(null);parts.onPick(key)},review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved}),
-    edit:{active:cellEditing,start:()=>setEditingCell(parts.selected),cancel:()=>setEditingCell(null),save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
+  const pick=parts?{...parts,onPick:(key:string|null)=>{setEditingCell(null);onCellDraft(null);parts.onPick(key)},review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved}),
+    edit:{active:cellEditing,draft:cellDraft?.key===parts.selected?cellDraft.value:undefined,start:()=>setEditingCell(parts.selected),cancel:()=>{setEditingCell(null);onCellDraft(null)},save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
   const common={pick,onChoose,editing,canApproveWhole,canUndoWhole,node:value.node,locked:busy||readOnly,onDecide:decide,onEdit:()=>setEditing(true),
     onCancelEdit:()=>setEditing(false),onUndo:undo,onTypedEdit:(edited:unknown)=>decide('EDITED',edited)}
   useEffect(()=> {
@@ -131,10 +135,10 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       const action=keyAction(event,{readable:true,saving:busy,editing:(editing||cellEditing)&&!exportOpen,dialog:exportOpen,drawer:detailsOpen,menu:menuOpen,
         oneByOne:focus,approvable:part?.reviewable?!part.approved:canApproveWhole&&!row.disagreement&&!row.retained?.fillable,
         canUndo:part?.reviewable?Boolean(part.approved):canUndoWhole&&row.kind!=='to-check'&&row.kind!=='missing',
-        current:row.kind==='to-check'||(event.key.toLowerCase()==='a'&&part?.reviewable&&!part.approved)?'open':'decided'})
+        current:row.kind==='to-check'||(['a','e'].includes(event.key.toLowerCase())&&part?.reviewable&&!part.approved)?'open':'decided'})
       if(!action)return
       event.preventDefault();event.stopPropagation()
-      if(action==='cancel-edit'){setEditing(false);setEditingCell(null)}
+      if(action==='cancel-edit'){setEditing(false);setEditingCell(null);onCellDraft(null)}
       else if(action==='close-dialog')onCloseOverlay('dialog')
       else if(action==='close-drawer')onCloseOverlay('drawer')
       else if(action==='close-menu')onCloseOverlay('menu')
@@ -396,6 +400,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     {status:'pending';format:ExportFormat}|{status:'started'}|{status:'failed';message:string}|null
   >(null)
   const [exportOpen,setExportOpen]=useState(false)
+  const [cellDraft,setCellDraft]=useState<{key:string;value:unknown}|null>(null)
   const exportRequest=useRef<AbortController|null>(null)
   const menuButton=useRef<HTMLButtonElement>(null)
   useEffect(()=>()=>{exportRequest.current?.abort()},[])
@@ -652,7 +657,11 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     const savedLinks=[...displayed.flatMap(value=> {
       // A composite value's link to one of its parts is that part's mark, named by it; a link no part names, or one to a
       // part an edit changed (so it has no link), stays the value's.
-      const parts=new Map(valueParts(value).filter(part=>part.link).map(part=>[JSON.stringify(part.path),part]))
+      const all=valueParts(value)
+      const parts=new Map(all.filter(part=>part.link).map(part=>[JSON.stringify(part.path),part]))
+      // A cell the researcher edited keeps the passage that printed what was extracted there, named as that: it is
+      // never Evidence for the edited value, nor a mark of the reviewed table.
+      const editedParts=new Map(all.filter(part=>part.edited).map(part=>[JSON.stringify(part.path),part]))
       // The correction's Evidence is its own mark, named as its value: it lights with any part chosen (`ownsMark`).
       const parent=describe.get(value.id),own=value.correction?.decision.evidence??[]
       if(parent&&own.length)describe.set(`${value.id}#correction`,parent)
@@ -666,7 +675,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         const part=parts.get(JSON.stringify(link.resultPath))
         if(part&&parent)describe.set(part.key,{...parent,name:part.name,value:shownValue(part.value),
           word:part.edited?'Edited':part.approved?'Approved':null,style:durableRailRow(value,document,part).chip?.style??'neutral'})
-        return sourceEvidenceLinks(link,anchors).map(each=>({key:part?.key??value.id,link:each}))
+        const edited=part?undefined:editedParts.get(JSON.stringify(link.resultPath))
+        if(edited&&parent)describe.set(edited.key,{...parent,name:`${edited.name} (extracted)`,value:shownValue(edited.extracted),word:null,
+          style:durableRailRow(value,document,{...edited,value:edited.extracted,link:edited.readLink??null,edited:false}).chip?.style??'neutral'})
+        return sourceEvidenceLinks(link,anchors).map(each=>({key:(part??edited)?.key??value.id,link:each}))
       }),
       ...own.map((evidence:{anchorId:string;occurrenceIds:string[]})=>({key:`${value.id}#correction`,link:{resultPath:value.path,evidenceAnchorId:evidence.anchorId},occurrenceIds:evidence.occurrenceIds})),
     ]})]
@@ -819,7 +831,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     try {
       const module=await import('./durableExport')
       const sourceName=sourceDocumentName??document?.document.source.original_filename??`extraction-${id}`
-      await module.downloadDurableExport({state,page},format,choices,sourceName,controller.signal)
+      // A cell save's re-read value stands in the page shown ahead of its Decision Version and counts: the file is
+      // built from the snapshot as saved, read whole at the decisions that save made.
+      const saved=page!==read?await readValues(id,{snapshotVersion:page.snapshotVersion},controller.signal):page
+      await module.downloadDurableExport({state,page:saved},format,choices,sourceName,controller.signal)
       if(!controller.signal.aborted)setExportState({status:'started'})
     } catch(error) {
       if(!controller.signal.aborted)setExportState({status:'failed',message:error instanceof TypeError
@@ -876,6 +891,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     }
     // The review the save was made in shows it, also when another of its cells was chosen meanwhile.
     setReview(previous=>previous?.value.id===value.id&&previous.version===version&&previous.cutGeneration===cutGeneration?{...previous,value,feedbackVersion}:previous)
+    // A save made from the list removes what held the keyboard focus (the cell's editor, its Approve): the saved cell
+    // takes it, as a cancelled edit gives it back.
+    if(!focus&&approvedKey&&window.document.activeElement===window.document.body)pendingReveal.current=approvedKey
     if(selectedGeneration.current!==cellReviewGeneration||!focus||!approvedKey)return
     const approved=decidedCells(value)
     // As a saved decision does: the sequence this approval makes, by what the review learns from it.
@@ -895,7 +913,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const savingOpenOwners=new Set([...model.document,...model.records.flatMap(record=>record.rows)]
     .filter(row=>row.kind==='to-check'&&(blocked.has(row.key)||confirmed.has(row.key))).map(row=>row.key)).size
   const valuesLeft=Math.max(0,counts.toCheck-savingOpenOwners)
-  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
+  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} onCellsChanged={onCellsChanged} cellDraft={cellDraft} onCellDraft={setCellDraft} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
     recordLabel={recordOf(review.value.id)} newer={Boolean(shownVersion)&&!sameValue(review.value,shownVersion!)} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} valuesLeft={valuesLeft} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
     sameSnapshot={sameSnapshot} order={order} notice={focus&&sameSnapshot?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
     menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical}/>

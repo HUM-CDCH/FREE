@@ -12,7 +12,8 @@ export type ReviewAcknowledgement=DurableCorrectionReceipt & {extractionId:strin
 export function reviewDraft(value:Value):Draft {
   const decision=value.correction?.decision
   return {value:reviewedValue(value),...(decision?.choices?{choices:decision.choices}:{}),
-    included:decision?.included??true,evidence:decision?.evidence??[]}
+    // A cell decision is never guidance; the whole edit that follows it starts as any whole edit does.
+    included:decision?.approvedCells===undefined?decision?.included??true:true,evidence:decision?.evidence??[]}
 }
 /** Polling changes the view; it never replaces a researcher's open draft. */
 export const durableReviewMachine=setup({

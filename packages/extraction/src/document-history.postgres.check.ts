@@ -124,7 +124,9 @@ test('value history follows one value by identity across the document\'s Extract
   // Readings differ at the whole value: the model gives none, the researcher chooses one.
   const disputed = { ...value(without.selectionId, null as never, title, 'v-disputed'), disagreement: [{ path: [], alternatives: [
     { value: 'Harbour', segments: ['p1_s0'] }, { value: 'Quay', segments: ['p2_s0'] }] }] }
-  await read(without, [value(without.selectionId, 'Other', title, 'v-other'), disputed])
+  const table = { ...value(without.selectionId, [{ count: 1 }] as never, { id: 'table', name: 'table', type: 'array', children: [{ id: 'count', name: 'count', type: 'integer' }] }, 'v-table'),
+    fieldId: 'table', path: ['records', 0, 'table'] }
+  await read(without, [value(without.selectionId, 'Other', title, 'v-other'), disputed, table])
   // The same bare identity on another Source Representation is not the same value.
   await read(elsewhere, [value(elsewhere.selectionId, 'Elsewhere title')])
   await admin.query('UPDATE public.extraction SET "sourceRepresentationRevisionId"=$2 WHERE id=$1', [elsewhere.id, await reprocess()])
@@ -150,6 +152,13 @@ test('value history follows one value by identity across the document\'s Extract
   const chosen = await owner.valueHistory(history.projectContextId, d1.sourceDocumentId, without.id, 'v-disputed')
   assert.deepEqual([chosen.readings.map(each => each.extractionId), chosen.unmatched], [[without.id], 3])
   assert.deepEqual([chosen.readings[0]!.decision, chosen.readings[0]!.disagreement], [{ action: 'APPROVED', value: 'Quay' }, disputed.disagreement])
+  // A table its one cell completes, by an edit: review counts it approved with the edit; history shows whole-value
+  // decisions only, so it never calls the extracted reading approved.
+  await owner.saveCellApproval(without.id, 'v-table', { expectedRevision: 0, snapshotVersion: 1, path: ['records', 0, 'table', 0, 'count'], value: 2 })
+  const completed = (await owner.page(without.id, { valueId: 'v-table' })).values[0]!
+  assert.deepEqual([completed.correction!.decision.action, completed.editedCells], ['APPROVED', [{ path: ['records', 0, 'table', 0, 'count'], value: 2 }]])
+  const cellEdited = await owner.valueHistory(history.projectContextId, d1.sourceDocumentId, without.id, 'v-table')
+  assert.deepEqual([cellEdited.readings[0]!.modelValue, cellEdited.readings[0]!.decision], [[{ count: 1 }], null])
   // An anchor on the other Source Representation sees only its own.
   const there = await owner.valueHistory(history.projectContextId, d1.sourceDocumentId, elsewhere.id, 'v-title')
   assert.deepEqual([there.readings.map(each => each.modelValue), there.untraceableRevisions, there.unmatched], [['Elsewhere title'], 1, 0])

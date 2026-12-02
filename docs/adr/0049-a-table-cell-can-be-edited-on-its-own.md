@@ -20,7 +20,9 @@ cell-by-cell review of all of them.
   cleared by a whole-value edit, rejection or reset, exactly as an approval is.
 - **The reviewed value carries it.** Wherever the reviewed value is read (Results, the whole-value editor's draft,
   exports), the edited cell holds the researcher's value; every other cell is the model's, at its own path, with
-  its Evidence link. The edited cell links no Evidence of its own.
+  its Evidence link. It stands beside the readings chosen at a Value Disagreement of the same value, whichever was
+  saved first. The edited cell links no Evidence of its own: the passage that printed the extracted cell stays on
+  the source as that cell's mark, named *(extracted)*, and an export lists it among the extracted anchors only.
 - **It decides its cell.** An edited cell counts as decided: a table whose cells are all approved or edited is
   approved as a whole. Undo restores the extracted cell and reopens it.
 - **Where it shows.** The picked cell's decision offers *Edit* beside *Approve* (`E` in one by one), with the
@@ -32,8 +34,10 @@ cell-by-cell review of all of them.
 ## Consequences
 
 - A cell edit is not guidance for later Extractions: like a cell approval it is never an included correction. To
-  guide the model, edit the whole value.
+  guide the model, edit the whole value: that edit starts as guidance, whatever the cell decisions before it.
+- What *Check first* learns from an edited cell is the extracted cell's reason (its own link), not a missing source.
 - A cell the model left empty cannot be filled in this way; only populated original cells are reviewable.
 - A finalized review's digest names the cell edits of its cut. A cut without cell edits digests as before.
-- The value history across Extractions shows the model's reading and whole-value decisions only, as it does for
-  cell approvals.
+- The value history across Extractions shows the model's reading and whole-value decisions only: a table its cells
+  completed reads there as it was extracted, with no decision. A whole-value approval saved before a cell edit still
+  reads *Approved* beside the extracted value there.

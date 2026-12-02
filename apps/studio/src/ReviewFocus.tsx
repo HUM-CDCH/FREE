@@ -156,7 +156,7 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
         {editing && (
           <div className="grid grid-cols-2 gap-2">
             <Button type="submit" form={editorId} variant="outline-positive" size="md" className={`h-11 ${canApproveWhole && !current.disagreement ? 'col-span-2' : ''}`}>
-              <ApprovedGlyph className="text-current" />Save and next <Kbd>↵</Kbd>
+              <ApprovedGlyph className="text-current" />Save and next {node?.type !== 'array' && node?.type !== 'object' && <Kbd>↵</Kbd>}
             </Button>
             <Button size="md" className={`h-11 ${canApproveWhole && !current.disagreement ? 'col-span-2' : ''}`} onClick={onCancelEdit}>Cancel <Kbd>Esc</Kbd></Button>
           </div>

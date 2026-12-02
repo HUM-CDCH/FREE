@@ -54,6 +54,19 @@ test('the reviewed value carries each edited cell in place of the one read, and 
   assert.equal(cellNode(table,[1,'missing']),undefined)
 })
 
+test('a cell edit stays in the reviewed value when a reading beside it is chosen', () => {
+  const path = ['records',0,'find'], modelValue = {year:null,items:[{count:1}]}
+  const editedCells = [{path:[...path,'items',0,'count'],value:2}]
+  const chosen = {decision:{action:'APPROVED',choices:[{path:['y'],value:1851}],value:{year:1851,items:[{count:1}]}}}
+  assert.deepEqual(reviewedValue({modelValue,path,editedCells,correction:chosen}),{year:1851,items:[{count:2}]})
+  assert.deepEqual(chosen.decision.value,{year:1851,items:[{count:1}]})
+  // The same edits read over the model alone (the extracted value shown beside a decision) are not the chosen value's.
+  assert.deepEqual(reviewedValue({modelValue,path,editedCells}),{year:null,items:[{count:2}]})
+  assert.deepEqual(reviewedValue({modelValue,path,editedCells,correction:chosen}),{year:1851,items:[{count:2}]})
+  // Asked for the reviewed value only where a decision changed it, the chosen readings still carry the edit.
+  assert.deepEqual(reviewedValue({modelValue,path,editedCells,correction:chosen},null),{year:1851,items:[{count:2}]})
+})
+
 test('retained model Evidence preserves leaf attribution and rejects a different value or anchor',()=> {
   const producer={path:['records',0,'work','title'],segment:'p1_s1',page:1,bbox_pt:null,verbatim:true,
     linked_by:'verification',support:'literal',item:null,spans:[{segment:'p1_s1',start:7,end:11}],alternatives:[],
