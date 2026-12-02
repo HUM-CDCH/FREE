@@ -478,3 +478,23 @@ def test_article_publishes_verified_title_while_next_read_is_pending(monkeypatch
     assert [link["segment"] for link in result["evidence"]] == ([] if new_attribution else [source.passages[0].id])
     if not new_attribution:
         assert sum(call["stage"] == "grounding" for call in result["calls"]) == 1
+
+def test_an_unsupported_early_scalar_checks_the_other_context_only(monkeypatch):
+    from kei_exp.kie.extract import article as article_method
+
+    schema, fields = article(1)
+    source = evidence(passages(["Original work", "Appendix"]))
+    monkeypatch.setattr(article_method, "source_contexts", lambda *_: [Context((p,)) for p in source.passages])
+    checks = []
+
+    def answer(system, user, reply):
+        if "### Claims" in user:
+            checks.append(user.split("### Evidence")[1])
+            return {"C1": "NONE"}
+        return fields
+
+    result = run.dispatch(None, source, run.ExtractRequest(schema=schema, options={
+        "strategy": "article", "article": {"context": "bounded", "context_tokens": 8192}}), CountingChat(answer),
+        counter={"fields": Counter(), "reasoning": Counter()})
+    assert len(checks) == 2 and "Original work" in checks[0] and "Appendix" in checks[1]
+    assert result["grounding"]["unsupported"] == 1

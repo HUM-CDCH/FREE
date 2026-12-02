@@ -213,6 +213,12 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     root = extracted.slices[0][1]
     grounded = list(matching(root, early))
     reused = frozenset(link.path for link in grounded)
+    checked_first = frozenset()
+    if first is not None and record_scalars(root) == first[0]:
+        incomplete = {issue.path for issue in early.issues}
+        checked_first = frozenset(tuple(route["path"]) for route in early.routes
+            if not route["supported"] and route["attempted"] == [0] and not route["refused"]
+            and tuple(route["path"]) not in incomplete)
     value_contexts = extracted.value_contexts[0]
     if len(value_contexts) > 1:
         retain(root, extracted.disagreements, extracted.item_segments, grounded, primary)
@@ -220,7 +226,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         support = ground_records(extracted.slices, schema, chat,
             counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=value_contexts,
             value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
-            resume=reused, on_batch=grounded.extend)
+            resume=reused, checked_first=checked_first, on_batch=grounded.extend)
     except NeedsCall:
         if grounded:
             retain(root, extracted.disagreements, extracted.item_segments, grounded)
