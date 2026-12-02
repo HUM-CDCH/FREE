@@ -155,10 +155,14 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     if(!focus||readOnly||!root)return
     const keys=(event:KeyboardEvent)=> {
       if(event.defaultPrevented||root.closest('[hidden]')||event.target instanceof HTMLElement&&event.target.closest('input,textarea,select,[contenteditable="true"]'))return
+      const key=event.key.toLowerCase()
+      const open=part?.reviewable&&(key==='a'||key==='e')
+        ? openCells&&(key==='e'?editable(part):!part.approved)
+        : row.kind==='to-check'
       const action=keyAction(event,{readable:true,saving:busy,editing:(editing||cellEditing)&&!exportOpen,dialog:exportOpen,drawer:detailsOpen,menu:menuOpen,
         oneByOne:focus,approvable:part?.reviewable?!part.approved:canApproveWhole&&!row.disagreement&&!row.retained?.fillable,
         canUndo:part?.reviewable?Boolean(part.approved):canUndoWhole&&row.kind!=='to-check'&&row.kind!=='missing',
-        current:row.kind==='to-check'||(['a','e'].includes(event.key.toLowerCase())&&part?.reviewable&&!part.approved)?'open':'decided'})
+        current:open?'open':'decided'})
       if(!action)return
       event.preventDefault();event.stopPropagation()
       if(action==='cancel-edit'){setEditing(false);if(cellEditing)cancelCell()}
@@ -170,8 +174,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       else if(action==='previous')onPrevious()
       else if(action==='undo'&&part?.reviewable)void saveCell({parts:[part],approved:false})
       else if(action==='undo')undo()
-      // On a cell still to check, E edits that cell; the whole value's Edit stays a button.
-      else if(action==='edit'&&part?.reviewable&&!part.approved)setEditingCell(part.key)
+      else if(action==='edit'&&part?.reviewable)setEditingCell(part.key)
       else if(action==='edit')setEditing(true)
       else if(action==='approve'&&part?.reviewable)void saveCell({parts:[part],approved:true})
       else if((action==='approve'||action==='reject')&&!row.retained?.fillable)decide(action==='approve'?'APPROVED':'REJECTED')
