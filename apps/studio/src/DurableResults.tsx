@@ -7,7 +7,7 @@ import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { decodeParsedDocument, type ParsedDocument } from 'extraction/parsed-document'
 import { durableRequest, durableRoot, readDurableHistory, readDurableHistorySummary, readValues, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
 import { ApiRequestError } from './api'
-import { transientReadError, useDurableReading, type DurableReader } from './durableReader'
+import { transientReadError, useDurableReading, type DurableReader, type UnconfirmedCellChange } from './durableReader'
 import { durableReviewMachine, reviewRevision, type ReviewAcknowledgement } from './durableReviewMachine'
 import Button from './ui/Button'
 import ModalDialog from './ui/ModalDialog'
@@ -42,7 +42,6 @@ import { editable } from './partReview'
 
 type Value=DurablePage['values'][number]
 type CellChange={parts:readonly ValuePart[];approved?:boolean;value?:unknown}
-type UnconfirmedCellChange={valueId:string;expectedRevision:number;change:CellChange}
 const inputClass='w-full rounded-md border border-line bg-surface px-3 py-2 text-secondary text-ink focus-visible:outline-accent'
 const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
@@ -118,8 +117,9 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   // `approved` approves or undoes the cells; `value` is one cell's edit.
   const reloadCells=async(attempt?:UnconfirmedCellChange)=> {
     setSavingCell(true)
-    try {await onCellReload(attempt);setCellError(null)}
-    catch(error){setCellError(error instanceof Error?error.message:'Unable to reload saved cells.')}
+    setCellError(null)
+    try {await onCellReload(attempt)}
+    catch { /* The Results reader owns the retry even if this editor closes. */ }
     finally{setSavingCell(false)}
   }
   const saveCell=async(change:CellChange)=> {
@@ -140,7 +140,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     } catch(error) {
       // A broken connection (including a truncated JSON response) can follow a committed write.
       if(error instanceof TypeError||error instanceof SyntaxError||error instanceof ApiRequestError&&error.status>=500)
-        await reloadCells({valueId:value.id,expectedRevision:reviewRevision(value),change})
+        await reloadCells({valueId:value.id,expectedRevision:reviewRevision(value),keys:change.parts.map(part=>part.key),approved:change.approved,value:change.value})
       else setCellError(error instanceof Error?error.message:'Unable to update this cell.')
     } finally {setSavingCell(false)}
   }
@@ -914,7 +914,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   }
   const reloadCells=async(attempt?:UnconfirmedCellChange)=> {
     const version=page.snapshotVersion
-    const token=reader.beginCellRead(version,attempt?'Checking the outcome of the cell save…':'Checking saved cells…')
+    attempt??=reader.snapshot().cellReads?.get(version)?.attempt
+    const token=reader.beginCellRead(version,attempt?'Checking the outcome of the cell save…':'Checking saved cells…',attempt)
     try {
       let next:DurablePage|null=null
       if(!pinned){
@@ -929,10 +930,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       if(attempt&&selectedGeneration.current===cellReviewGeneration){
         const saved=next.values.find(value=>value.id===attempt.valueId)
         const parts=saved?valueParts(saved):[]
-        const matches=saved&&reviewRevision(saved)>attempt.expectedRevision&&attempt.change.parts.every(({key})=>{
+        const matches=saved&&reviewRevision(saved)>attempt.expectedRevision&&attempt.keys.every(key=>{
           const cell=parts.find(part=>part.key===key)
-          return cell&&(attempt.change.value!==undefined?cell.edited&&cell.value===attempt.change.value:
-            attempt.change.approved?cell.approved&&!cell.edited:!cell.approved&&!cell.edited)
+          return cell&&(attempt.value!==undefined?cell.edited&&cell.value===attempt.value:
+            attempt.approved?cell.approved&&!cell.edited:!cell.approved&&!cell.edited)
         })
         setNotice(matches?'The saved cells match your change. Your draft is kept.':'The saved cells differ from the attempted change. Your draft is kept.')
       }

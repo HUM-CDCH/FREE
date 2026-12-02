@@ -6,6 +6,8 @@ import { ApiRequestError } from './api'
 import { readDurable, type DurableState } from './durableExtractionApi'
 import { EXTRACTION_UNAVAILABLE, MONITOR_DISCONNECTED } from './useExtraction'
 
+/** Only the submitted paths and operation are needed to check an interrupted write. */
+export type UnconfirmedCellChange = { valueId: string; expectedRevision: number; keys: readonly string[]; approved?: boolean; value?: unknown }
 /** What one Extraction's reader last accepted. */
 export type DurableReading = {
   /** The head state; null until the first read. */
@@ -14,7 +16,7 @@ export type DurableReading = {
   latestPage: DurablePage | null
   /** A confirmed local decision can outlive a Results mount before its recovery read finishes. */
   cellFeedbackFloor?: number
-  cellReads?: ReadonlyMap<number, { token: number; message: string }>
+  cellReads?: ReadonlyMap<number, { token: number; message: string; attempt?: UnconfirmedCellChange }>
   /** Why the latest values could not be read; `latestPage` stays the one before. */
   pageError: string | null
   /** `reconnecting` reads on with backoff; `failed` reads again only through `refresh()`. */
@@ -183,15 +185,16 @@ export function createDurableReader(seed: ExtractionAttempt) {
         trigger()
       })
     },
-    beginCellRead(snapshotVersion: number, message: string) {
+    beginCellRead(snapshotVersion: number, message: string, attempt?: UnconfirmedCellChange) {
       const token = ++cellReadToken
-      publish({ cellReads: new Map(reading.cellReads).set(snapshotVersion, { token, message }) })
+      publish({ cellReads: new Map(reading.cellReads).set(snapshotVersion, { token, message, attempt }) })
       return token
     },
     finishCellRead(snapshotVersion: number, token: number, error?: string) {
-      if (reading.cellReads?.get(snapshotVersion)?.token !== token) return
+      const pending = reading.cellReads?.get(snapshotVersion)
+      if (pending?.token !== token) return
       const cellReads = new Map(reading.cellReads)
-      if (error) cellReads.set(snapshotVersion, { token, message: error })
+      if (error) cellReads.set(snapshotVersion, { ...pending, message: error })
       else cellReads.delete(snapshotVersion)
       publish({ cellReads })
     },

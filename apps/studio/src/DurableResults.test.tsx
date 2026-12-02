@@ -2958,17 +2958,23 @@ const editNote=(text:string)=> {
   fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:text}})
 }
 
-it('checks a lost write response against the saved page and keeps the draft without repeating the write',async()=>{
+it.each([false,true])('checks a lost write response without repeating it, including after a failed recovery read: %s',async failFirst=>{
   const {page}=await openSkelet()
   vi.mocked(durableRequest).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  if(failFirst)vi.mocked(readDurable).mockRejectedValueOnce(new TypeError('Failed to fetch'))
   vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},page:{...page,feedbackVersion:1,
     values:[{...page.values[0],editedCells:[{path:cellPath('note'),value:'Molar'}],reviewRevision:1}]}} as never)
   editNote('Molar')
   fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  if(failFirst){
+    await screen.findByText(/Saved cells could not be synchronized/)
+    fireEvent.click(screen.getByRole('button',{name:'Reload saved result'}))
+  }
+  expect(await screen.findByText(/The saved cells match your change/)).toBeVisible()
   expect(await screen.findByText('Saved value: Molar')).toBeVisible()
   expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
   expect(durableRequest).toHaveBeenCalledOnce()
-  expect(readDurable).toHaveBeenCalledTimes(2)
+  expect(readDurable).toHaveBeenCalledTimes(failFirst?3:2)
 })
 
 it('preserves new text entered after switching review mode while a cell save was in flight',async()=>{
