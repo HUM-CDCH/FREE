@@ -154,7 +154,7 @@ it('offers no export while nothing is saved yet', async () => {
   expect(screen.getByRole('menuitem', { name: 'Export…' })).toHaveAttribute('title', 'Nothing saved to export yet')
 })
 
-it('exports the snapshot at the saved Decision Version while a cell save is ahead of the results read', async () => {
+it('exports nothing while a cell save is ahead of the results read, then the page the refresh read', async () => {
   vi.mocked(downloadDurableExport).mockResolvedValue(undefined)
   renderResults([finds])
   const path = ['records', 0, 'finds', 0, 'name']
@@ -163,18 +163,21 @@ it('exports the snapshot at the saved Decision Version while a cell save is ahea
     values: [{ ...finds, approvedCells: [path], reviewRevision: 1 }], total: 1, next: null, coverage: {} }
   vi.mocked(durableRequest).mockImplementation((async (_url: string, body?: unknown) => body !== undefined
     ? { id: 'cell', revision: 1, feedbackVersion: 1, included: false } : saved) as never)
-  // Another view has undone the cell since: the head is at Decision Version 2.
-  const undone = { ...saved, feedbackVersion: 2, reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
-    values: [{ ...finds, approvedCells: [], reviewRevision: 2 }] }
-  vi.mocked(readValues).mockImplementation((async (_id: string, query: Record<string, unknown>) => query.feedbackVersion === 1 ? saved : undone) as never)
   fireEvent.click(await screen.findByRole('button', { name: /^To check finds › #1 › name/i }))
+  const first = await (vi.mocked(readDurable).mock.results[0]!.value as Promise<{ state: Record<string, unknown> }>)
+  let land!: (read: unknown) => void
+  vi.mocked(readDurable).mockReturnValueOnce(new Promise(resolve => { land = resolve }) as never)
   fireEvent.click(within(screen.getByRole('group', { name: 'Decision for finds › #1 › name' })).getByRole('button', { name: 'Approve' }))
   await screen.findByRole('button', { name: 'finds › #1 › name: Nadel, approved' })
+  // The cell shows approved beside the Decision Version and counts of the earlier read: no file is made of that page.
+  fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+  expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+  await act(async () => land({ state: { ...first.state, feedbackVersion: 1 }, page: saved }))
   await openOptions()
   fireEvent.click(screen.getByRole('button', { name: 'Excel workbook' }))
   await waitFor(() => expect(downloadDurableExport).toHaveBeenCalledOnce())
-  // The results read are still at Decision Version 0: the file names the version the cell save made, with its counts.
   expect(vi.mocked(downloadDurableExport).mock.calls[0]![0].page).toMatchObject({ feedbackVersion: 1,
     reviewCounts: { approved: 1, toCheck: 0 }, values: [{ approvedCells: [path] }] })
-  expect(readValues).toHaveBeenCalledWith('extraction', { snapshotVersion: 1, feedbackVersion: 1 }, expect.any(AbortSignal))
+  expect(readValues).not.toHaveBeenCalled()
 })

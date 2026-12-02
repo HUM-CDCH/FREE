@@ -1566,7 +1566,8 @@ it('shows approval only for the saved cell at its named snapshot',async()=>{
   const path=['records',0,'skelet','dele',0,'note']
   vi.mocked(durableRequest).mockImplementation((async(url:string,body?:unknown)=>{
     if(body!==undefined)return {id:'correction',revision:1,feedbackVersion:1,included:false}
-    expect(url.endsWith('/values/v1?snapshotVersion=1')).toBe(true)
+    // The value as this save left it: its own Decision Version, whatever another view saved since.
+    expect(url.endsWith('/values/v1?snapshotVersion=1&feedbackVersion=1')).toBe(true)
     return {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1}]}
   }) as never)
   fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
@@ -2954,4 +2955,59 @@ it('does not reopen a refused cell draft on another snapshot of the results',asy
   act(()=>{selection.select(tooth,false,'extraction')})
   await waitFor(()=>expect(screen.getByRole('button',{name:/^skelet › dele › #1 › note: Tooth/})).toHaveAttribute('aria-pressed','true'))
   expect(screen.queryByRole('textbox',{name:'Reviewed value'})).toBeNull()
+})
+
+it('does not offer Mark as reviewed while a saved cell is ahead of the results read',async()=>{
+  const path=cellPath('note'),base=skeletPage({revision:1,decision:{action:'APPROVED',included:false,evidence:[]}})
+  const value={...base.values[0],approvedCells:[],editedCells:[{path,value:'Molar'}],reviewRevision:1}
+  const page={...base,values:[value],reviewCounts:{required:1,toCheck:0,approved:1,edited:0,rejected:0}}
+  vi.mocked(readDurable).mockResolvedValueOnce({state:pausedState,page} as never).mockReturnValue(new Promise(()=>{}))
+  const selection=createSelectionChannel()
+  selection.select('v1',true,'extraction')
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={()=>{}}/>)
+  await screen.findByRole('region',{name:'Review skelet'})
+  expect(screen.getByRole('button',{name:'Mark as reviewed'})).toBeVisible()
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined
+    ? {id:'correction',revision:2,feedbackVersion:1,included:false}
+    : {...page,feedbackVersion:1,values:[{...value,editedCells:[{path,value:'Incisor'}],reviewRevision:2}]}) as never)
+  const cell=screen.getByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'})
+  fireEvent.click(cell)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Incisor'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await screen.findByRole('button',{name:'skelet › dele › #1 › note: Incisor, edited'})
+  // The new value shows beside the Decision Version of the earlier read: that page is not marked reviewed.
+  expect(screen.queryByRole('button',{name:'Mark as reviewed'})).toBeNull()
+})
+
+it('keeps what was typed for a cell through the undo of an approval another view made',async()=>{
+  const {page}=await openSkelet()
+  const path=cellPath('note')
+  let approved=true
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>{
+    if(body!==undefined&&(body as {value?:unknown}).value!==undefined)throw new Error('Another view saved a newer correction.')
+    if(body!==undefined){approved=false;return {id:'correction',revision:2,feedbackVersion:2,included:false}}
+    return {...page,feedbackVersion:approved?1:2,values:[{...page.values[0],approvedCells:approved?[path]:[],reviewRevision:approved?1:2}]}
+  }) as never)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Upper molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await screen.findByText('Another view saved a newer correction.')
+  fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
+  // The cell is approved by the other view: its approval is undone first, and the draft is still there after.
+  fireEvent.click(await screen.findByRole('button',{name:'Undo approval'}))
+  await waitFor(()=>expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Upper molar'))
+})
+
+it('keeps what is typed for a cell when its review is closed and opened again',async()=>{
+  const {marks,selection}=await openSkelet()
+  const tooth=marks().savedLinks!.find(saved=>saved.link===skeletNote)!.key
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Mol'}})
+  fireEvent.click(within(screen.getByRole('region',{name:'Review skelet'})).getAllByRole('button',{expanded:true})[0]!)
+  await waitFor(()=>expect(screen.queryByRole('region',{name:'Review skelet'})).toBeNull())
+  act(()=>{selection.select(tooth,false,'extraction')})
+  await waitFor(()=>expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Mol'))
 })
