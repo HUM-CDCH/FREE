@@ -424,8 +424,8 @@ export function StudioHome({
                       title={pinned.has(project.projectContextId) ? 'Unpin project' : 'Pin project'}
                       data-pin={project.projectContextId}
                       onClick={(event) => {
-                        // Only when the button holds focus: a pointer may leave it on the page, and focusing the moved row would scroll to it.
-                        if (event.currentTarget === document.activeElement) toggled.current = { projectContextId: project.projectContextId, index }
+                        // Only from the keyboard (a click with no pointer detail): after a pointer, focusing the moved row would scroll to it.
+                        if (event.detail === 0) toggled.current = { projectContextId: project.projectContextId, index }
                         togglePin(project.projectContextId)
                       }}
                     >
