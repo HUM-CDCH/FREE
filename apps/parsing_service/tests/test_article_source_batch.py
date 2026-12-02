@@ -47,3 +47,68 @@ def test_unoffered_address_refuses_the_whole_projection():
     root, links, _, _, issues = read_source_batch(doc, SCHEMA,
         CountingChat(lambda *_: {"title": "@17", "entries": None}), {"fields": counter, "reasoning": counter})
     assert root is None and not links and issues[0].code == "source_batch_fallback"
+
+def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurrences():
+    import json
+    from kei_exp.kie.extract import run
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.models import Router
+
+    class Instruct(CountingChat, OpenAIChat):
+        pass
+
+    schema = {"recordDescription": "Operational report", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "string"},
+        {"id": "g", "name": "groups", "type": "array", "evidencePolicy": "derived", "children": [
+            {"id": "a", "name": "area", "type": "string", "evidencePolicy": "quoted"},
+            {"id": "d", "name": "delta", "type": "integer", "description": "change in inventory"}]},
+        {"id": "v", "name": "rates", "type": "array", "itemType": "number", "evidencePolicy": "derived"},
+        {"id": "c", "name": "conclusion", "type": "string", "evidencePolicy": "derived"}]}
+    doc = evidence(passages(["Annual inventory", "West", "Disclaimer. West previously held 20 items.", "West now holds 25 items. Notes follow.",
+                             "East", "East reports incompatible figures for the same date."]))
+    fields = Instruct(lambda system, user, spec: {
+        "title": "@1", "groups": [{"area": "@2", "delta": {"value": 5, "sources": ["@3|West previously held 20 items.", "@4|West now holds 25 items."]}},
+                                  {"area": "@5", "delta": {"value": 8, "sources": [5, 6]}}],
+        "rates": [{"value": 1.0, "sources": []}, {"value": 25, "sources": ["@3|West previously held 20 items.", "@4|West now holds 25 items."]}],
+        "conclusion": {"value": "Unsupported speculation", "sources": [99]}})
+    def verify(system, user, output):
+        assert "Recompute arithmetic" in system
+        data = json.loads(user)
+        assert data["passages"]["P1"] == "West previously held 20 items."
+        assert data["passages"]["P2"] == "West now holds 25 items."
+        return {key: claim["sources"] == ["P1", "P2"] for key, claim in data["claims"].items()}
+    reason = Instruct(verify)
+    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
+                          Router(fields, reason), counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert result["records"] == [{"title": "Annual inventory", "groups": [{"area": "West", "delta": 5},
+        {"area": "East", "delta": None}], "rates": [25], "conclusion": None}]
+    by_path = {tuple(link["path"][2:]): link for link in result["evidence"]}
+    assert by_path[("title",)]["verbatim"]
+    for path in [("groups", 0, "delta"), ("rates", 0)]:
+        link = by_path[path]
+        assert link["segment"] == doc.passages[2].id and not link["verbatim"] and "location" not in link
+        assert link["context"] == [
+            {"segment": doc.passages[2].id, "start": len("Disclaimer. "), "end": len(doc.passages[2].text)},
+            {"segment": doc.passages[3].id, "start": 0, "end": len("West now holds 25 items.")}]
+    assert ("groups", 1, "delta") not in by_path and len(fields.calls) == len(reason.calls) == 1
+
+
+def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_value():
+    from kei_exp.kie.extract import run
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.models import Router
+
+    class Instruct(CountingChat, OpenAIChat):
+        pass
+
+    schema = {"recordDescription": "Account", "schemaNodes": [
+        {"id": "p", "name": "period", "type": "string"},
+        {"id": "d", "name": "delta", "type": "integer", "evidencePolicy": "derived"}]}
+    doc = replace(evidence(passages(["Q1"])), withheld=tuple(passages(["Missing source text"], 2)))
+    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
+        Router(Instruct(lambda *_: {"period": "Q1", "delta": 19}),
+               Instruct(lambda system, user, spec: {k: "E1" for k in spec["properties"]})),
+        counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert result["records"] == [{"period": "Q1", "delta": None}]
+    assert [link["path"] for link in result["evidence"]] == [["records", 0, "period"]]
+    assert "derived_unavailable" in [issue["code"] for issue in result["issues"]]

@@ -85,7 +85,10 @@ FREE's normative product and safety contract is:
    run (the Model Configuration page's Advanced tab). Unset settings keep the
    service defaults. Article records the shared Studio and Parsing Service
    default explicitly: the whole source, source selections in batches on supported instruction models,
-   and large checks in windows. Previously admitted Article methods retain their original reader. Null Article
+   and large checks in windows. With the new default, a record field explicitly marked
+   `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
+   only after a separate check against its cited premises. Unavailable premises leave the value
+   absent. Previously admitted Article methods retain their original reader. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
    defaults 12, with no verification switch (Pro mode is retired). Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The

@@ -248,9 +248,13 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                 if body["stage"] == "record" and selected["resolved"]["options"].get("article", {}).get("reading") == "source_batch":
                     from kei_exp.kie.extract.schema import Schema
                     from kei_exp.kie.extract.source_batch import BODY_PROMPT, source_preview
+                    nodes = Schema.model_validate(selected["schemaTree"]).record_nodes
                     if body["system"].startswith(BODY_PROMPT + "\n"):
-                        nodes = Schema.model_validate(selected["schemaTree"]).record_nodes
                         project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1])
+                    else:
+                        from kei_exp.kie.extract.derived import derived_fields, without_derived
+                        if generated := derived_fields(nodes):
+                            project = lambda preview: {**preview, "values": without_derived(preview["values"], generated)}
                 shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None, project)
             client=CapturedChat(request["provider"],http_request,on_text=shown.feed if shown else None,
                                 stage=body["stage"])

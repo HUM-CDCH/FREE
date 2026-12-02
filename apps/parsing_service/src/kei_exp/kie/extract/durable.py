@@ -141,6 +141,7 @@ class CapturePlanner:
         """
         from dataclasses import replace
         from kei_exp.kie.extract.retained import record_identity
+        self.historical_source_masked = False
         snapshot = self.historical.get("snapshot")
         if not snapshot:
             return evidence
@@ -163,6 +164,7 @@ class CapturePlanner:
                     raise ValueError("historical primary coverage no longer resolves")
                 chars[start:end]=[" "]*(end-start)
             text="".join(chars)
+            self.historical_source_masked |= text != passage.text
             if text.strip():
                 passages.append(replace(passage,text=text))
         return replace(evidence,passages=tuple(passages))

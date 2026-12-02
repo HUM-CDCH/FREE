@@ -6,15 +6,18 @@ import json
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import _enclosing
-from kei_exp.kie.extract.schema import notes, typed
+from kei_exp.kie.extract.schema import evidence_policy, notes, typed
 from kei_exp.kie.extract.stages import Issue, Link
 from kei_exp.kie.extract.token_lineage import Reading
 
 
 GENERATE = """For a derived field, answer the question in its description: calculate or synthesize the requested
-typed value from the source. Return {"value": <answer>, "sources": [<integer segment IDs>]} or null if the
-document does not establish an answer. Cite all necessary premises, including both operands of a calculation.
-Do not use a source pointer in place of a derived answer. Use the requested units, precision and scope."""
+typed value from the source. Return {"value": <answer>, "sources": [<source selections>]} or null when
+the document does not establish an answer. For each premise cite the shortest complete sentence, paragraph
+or table row that establishes it: "@17|exact quote" or "@17..22|first words|last words". Give an integer ID
+only when the whole block is a premise. A whole page containing the right sentence is too broad. For numeric
+questions locate the requested row, periods, units and every operand, then calculate the requested quantity.
+Include labels and the relevant column heading in your cited premises. Write the answer itself in its required type."""
 CHECK = """Check each proposed derived answer independently against its cited source passages. Recompute arithmetic
 and check units, dates and attribution to the specific item. For a synthesis check every substantive assertion.
 Return true only when the cited passages are jointly sufficient, consistent, and entail the entire proposed answer
@@ -23,17 +26,16 @@ to the given field question. A contradiction, missing premise, or mere topical s
 
 def derived_fields(nodes):
     fields = {}
-    def visit(node, path, inherited):
-        policy = node.evidence_policy or inherited
+    def visit(node, path):
         if node.type == "array":
             path = (*path, 0)
         if node.children:
             for child in node.children:
-                visit(child, (*path, child.name), policy)
-        elif policy == "derived":
+                visit(child, (*path, child.name))
+        elif evidence_policy(nodes, path) == "derived":
             fields[path] = node.model_copy(update={"type": node.item_type}) if node.type == "array" else node
     for node in nodes:
-        visit(node, (node.name,), None)
+        visit(node, (node.name,))
     return fields
 
 
@@ -47,7 +49,7 @@ def with_premises(spec, fields):
         else:
             slot, key = parent["properties"], path[-1]
         slot[key] = {"type": ["object", "null"], "additionalProperties": False, "required": ["value", "sources"],
-                     "properties": {"value": slot[key], "sources": {"type": "array", "items": {"type": "integer"}}}}
+                     "properties": {"value": slot[key], "sources": {"type": "array", "items": {"type": ["integer", "string"]}}}}
 
 
 def project(values, fields, derived, origins=None):
@@ -78,17 +80,40 @@ def without_derived(values, fields):
     return Reading(masked, values.sources) if isinstance(values, Reading) else masked
 
 
-def checked_values(answer, fields, schema, tools, chat, counter, calls, issues):
-    proposals = {}
+def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, read_pointer):
+    proposals, passages, labels = {}, {}, {}
+
+    def premise(address):
+        if type(address) is int:
+            if not 1 <= address <= len(tools.passages):
+                raise ValueError("unoffered source address")
+            p = tools.passages[address - 1]
+            if not p.text.strip() or p.id in tools.furniture:
+                raise ValueError("empty or page furniture")
+            spans, raw = [{"segment": p.id, "start": 0, "end": len(p.text)}], [p.text]
+        elif isinstance(address, str):
+            selected = read_pointer(address)
+            spans, raw = selected["spans"], selected["raw"]
+        else:
+            raise ValueError("expected a source selection")
+        identity = tuple((span["segment"], span["start"], span["end"]) for span in spans)
+        label = labels.setdefault(identity, f"P{len(labels)+1}")
+        passages[label] = (spans, "\n".join(raw))
+        return label
+
     def propose(path, _dest, node, reply):
         if reply is None:
             return None
         if isinstance(reply, dict) and typed(reply.get("value"), node):
-            ids = reply.get("sources")
-            if isinstance(ids, list) and ids and all(type(i) is int and 1 <= i <= len(tools.passages)
-                    and tools.passages[i-1].id not in tools.furniture and tools.passages[i-1].text.strip() for i in ids):
-                proposals[path] = (reply["value"], list(dict.fromkeys(ids)), node)
-                return reply["value"]
+            sources = reply.get("sources")
+            if isinstance(sources, list) and sources:
+                try:
+                    ids = list(dict.fromkeys(premise(address) for address in sources))
+                except (KeyError, TypeError, ValueError):
+                    pass
+                else:
+                    proposals[path] = (reply["value"], ids, node)
+                    return reply["value"]
         issues.append(Issue("derived_without_premises", "a typed answer needs valid cited source passages", 0,
                             ("records", 0, *path)))
         return None
@@ -105,7 +130,7 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues):
             value, ids, node = proposals[path]
             claims[str(n)] = {"field": list(path), "question": node.instruction_description or node.name,
                 "value": value, "sources": ids, "item": _enclosing(answer, path)}
-            premises.update({i: tools.passages[i-1].text for i in ids})
+            premises.update({label: passages[label][1] for label in ids})
         user = json.dumps({"document": schema.record_description, "fields": notes(schema.record_nodes),
                            "claims": claims, "passages": premises}, ensure_ascii=False)
         reply = {"type": "object", "properties": {k: {"type": "boolean"} for k in claims},
@@ -139,10 +164,12 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues):
                                     0, ("records", 0, *path)))
             return None
         value, ids, _ = proposals[path]
-        primary, *others = (tools.passages[i-1] for i in ids)
-        context = tuple({"segment": p.id, "start": 0, "end": len(p.text)} for p in others)
+        context = tuple(span for label in ids for span in passages[label][0])
+        primary = tools.passages[tools.positions[context[0]["segment"]]]
         links.append(Link(("records", 0, *dest), primary.id, primary.page, primary.bbox_pt, False, "model",
                           precision=primary.precision, context=context))
-        return "@" + value if isinstance(value, str) and value.startswith("@") and node.allowed_values is None else value
+        if node.type in ("string", "verbatim-string") and node.allowed_values is None and value.startswith("@"):
+            return "@" + value
+        return value
 
     return project(answer, fields, publish, origins), links, origins

@@ -438,7 +438,8 @@ def read_source_batch(evidence, schema, chat, counters):
         answer, generated_links, origins, issues = body_answer, [], {}, []
         if generated:
             answer, generated_links, origins = derived.checked_values(
-                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues)
+                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues,
+                lambda pointer: select_pointer(pointer, tools, row_ids))
         root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins)
         links.extend(generated_links)
         segments = {}

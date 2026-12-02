@@ -280,6 +280,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     result["article_version"] = ARTICLE_VERSION
     # Every claim once, apart from the issues each routed check raised (a claim refused in five contexts is one claim).
     all_paths = {("records", number, *path) for number, (_, fields) in enumerate(extracted.slices) for path, _ in leaves(fields)}
+    all_paths.update(link.path for link in batch_links)  # independently supported derived booleans are claims too
     disagreeing = {("records", 0, *entry["names"]) for entry in extracted.disagreements}
     result["grounding"] = grounding_accounting(
         all_paths,
