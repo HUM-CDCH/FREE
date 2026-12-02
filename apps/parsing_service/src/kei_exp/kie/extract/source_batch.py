@@ -1,6 +1,7 @@
 """Read Article values as a batch of selections on a pinned source. A refused projection uses the literal reader."""
 from __future__ import annotations
 
+import json
 import re
 from itertools import groupby
 
@@ -90,19 +91,22 @@ def repeated_rows(evidence, tools):
             continue
         section = list(group)
         labels = [p.label.lower() for _, p in section]
-        if labels.count("list-item") < 12:
+        if "list-item" not in labels:
             continue
         first = labels.index("list-item")
         # Text at the end of a section may be the final item or a last-page continuation.
         if all(label in {"list-item", "text"} for label in labels[first:]):
             candidates.append(section[first:])
-    rows = max(candidates, key=len, default=[])
+    eligible = (part for part in candidates if sum(p.label.lower() == "list-item" for _, p in part) >= 12)
+    rows = max(eligible, key=len, default=[])
     if not rows or not NUMBER.match(rows[0][1].text):
         return rows
     numbered = numbered_rows(visible, rows[0][0])
     if rows[0][0] not in numbered:
         return []  # No proven beginning: read the entire source with the ordinary pointer protocol.
-    return sorted((numbered | dict(rows)).items())
+    # Each earlier numbered run brings its Text continuations too, right up to its following heading.
+    combined = {i: p for part in candidates if part[0][0] in numbered for i, p in part}
+    return sorted(combined.items()) if numbered.keys() <= combined.keys() else []
 
 
 def choice_schema(shapes):
@@ -184,7 +188,7 @@ def source_preview(nodes, load_evidence):
         def select(pointer, path):
             return None if path in writing else printed(pointer)
         try:
-            raw = derived.without_derived(preview["values"], generated) if generated else preview["values"]
+            raw = derived.without_derived(preview["values"], generated, keep_positions=True) if generated else preview["values"]
             values = expand_selections(raw, spec, select, True)
             # The compact list marker can arrive a character at a time in a field that ultimately holds an array.
             for name in values:
@@ -219,10 +223,17 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
                and n.evidence_policy != "derived" and root.get(n.name) is None]
     if not missing:
         return
-    instruction = "\n".join((GUARDRAIL, READ, f"Document: {schema.record_description}", *notes(missing),
-        "Find the requested missing fields in the supplied text. For each, return a source selection "
-        "of precisely the requested value, or null if the source does not identify it."))
-    output = json_schema(missing)
+    related = [n for n in nodes if n.type in TEXT_TYPES and n.allowed_values is None
+               and n.evidence_policy != "derived" and isinstance(root.get(n.name), str) and len(root[n.name]) <= 512]
+    known = {n.name: root[n.name] for n in related}
+    fields = [*missing, *related]
+    instruction = "\n".join((GUARDRAIL, READ, f"Document: {schema.record_description}", *notes(fields),
+        "Resolve the missing fields in their record context. Follow printed markers and footnotes when one "
+        "field belongs to a person or entity named in another. For an existing field return null unless "
+        "its current value includes other entities outside the field's scope; in that case select only "
+        "the requested part. Return a precise source selection for each correction, or null when ambiguous.",
+        "Missing: " + ", ".join(n.name for n in missing), "Current fields: " + json.dumps(known, ensure_ascii=False)))
+    output = json_schema(fields)
     budget = min(1024, counter.context_tokens - counter.request_tokens(instruction, body, output))
     if budget < 128:
         return
@@ -231,7 +242,7 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
     calls.extend(attempts)
     if not attempts[-1].ok or not isinstance(answer, dict):
         return
-    for node in missing:
+    for node in fields:
         pointer = answer.get(node.name)
         if not isinstance(pointer, str) or not pointer.startswith("@"):
             continue
@@ -239,6 +250,10 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
             selection = select_pointer(pointer, tools, row_ids)
         except (KeyError, ValueError):
             continue
+        if node.name in known:
+            if selection["value"] == known[node.name] or selection["value"] not in known[node.name]:
+                continue
+            links[:] = [link for link in links if link.path != ("records", 0, node.name)]
         root[node.name] = selection["value"]
         links.append(source_link((node.name,), selection, tools))
         if isinstance(root, Reading) and isinstance(answer, CapturedAnswer):
@@ -310,8 +325,11 @@ def check_boundaries(rows, joins, cuts, field, schema, chat, counter, calls):
     user = "\n".join([schema.record_description, f"List: {field}", *notes(schema.record_nodes), *cases])
     props = {k: {"enum": ["new", "continuation", "uncertain"]} for k in keys}
     output = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    reserve = max(128, 12 * len(keys))
+    if counter.request_tokens(system, user, output) + reserve > counter.context_tokens:
+        raise ValueError("the list boundary check exceeds the served context")
     answer, attempts = complete(chat, stage="grounding", record=0, system=system, user=user, schema=output,
-                                counter=counter, max_tokens=1024, minimum_reply_tokens=128, require_object=True)
+                                counter=counter, max_tokens=reserve, minimum_reply_tokens=reserve, require_object=True)
     calls.extend(attempts)
     if not attempts[-1].ok or not isinstance(answer, dict) or set(answer) != set(keys):
         raise ValueError("list boundaries were not checked")
@@ -331,6 +349,7 @@ def read_items(rows, shape, field, tools, joins, cuts, numbered):
     if labelled and any(cuts.values()):
         # Splitting a numbered series inside an item needs a missing printed label. A complete sequence has none.
         raise ValueError("unresolved internal division in a consecutively numbered list")
+    row_ids = {i for i, _ in rows}
     items, links, sources = [], [], {}
     starts = [(i, at) for i, p in rows for at in ([0] if i not in joins else []) + sorted(cuts.get(i, []))]
     previous = {b[0]: a for a, b in zip(rows, rows[1:])}
@@ -340,6 +359,8 @@ def read_items(rows, shape, field, tools, joins, cuts, numbered):
         if end == 0:
             j, p = previous[j]
             end = len(p.text)
+        if any(k not in row_ids and tools.passages[k - 1].id not in tools.furniture for k in range(i + 1, j)):
+            raise ValueError("continued item crosses a passage outside the proposed list")
         first, last = tools.passages[i-1], tools.passages[j-1]
         while start < len(first.text) and first.text[start].isspace():
             start += 1
@@ -447,8 +468,12 @@ def read_source_batch(evidence, schema, chat, counters):
     try:
         answer, generated_links, origins, issues = body_answer, [], {}, []
         if generated:
+            # Show the verifier the actual printed item labels, preserving the original row indices.
+            visible = derived.without_derived(body_answer, generated, keep_positions=True)
+            item_fields = expand_selections(visible, json_schema(nodes),
+                lambda pointer, _path: select_pointer(pointer, tools, row_ids)["value"], False)
             answer, generated_links, origins = derived.checked_values(
-                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues)
+                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues, item_fields)
         root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins)
         links.extend(generated_links)
         segments = {}

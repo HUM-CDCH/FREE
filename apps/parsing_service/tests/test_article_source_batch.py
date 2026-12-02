@@ -41,6 +41,18 @@ def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_
     assert sources["records", 0, "entries", 2] == {raw[3].id, raw[4].id}
 
 
+def test_numbered_list_includes_shorter_runs_and_their_unlabelled_continuations():
+    from kei_exp.kie.extract.source_batch import repeated_rows
+    from kei_exp.kie.extract.source_tools import SourceTools
+
+    parts = [("SectionHeader", "Procedure"), ("List-item", "1. Assemble"), ("List-item", "2. Inspect"),
+             ("SectionHeader", "Inventory"), ("List-item", "1. Woven"), ("Text", "basket."),
+             ("SectionHeader", "Inventory continued"), *[("List-item", f"{i}. Vessel") for i in range(2, 15)]]
+    raw = passages([text for _, text in parts])
+    doc = evidence([replace(p, label=label) for p, (label, _) in zip(raw, parts)])
+    assert [i for i, _ in repeated_rows(doc, SourceTools(doc))] == [5, 6, *range(8, len(raw) + 1)]
+
+
 def test_unoffered_address_refuses_the_whole_projection():
     doc = evidence(passages(["Printed ledger"]))
     counter = WordCounter()
@@ -67,13 +79,14 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
     doc = evidence(passages(["Annual inventory", "West", "Disclaimer. West previously held 20 items.", "West now holds 25 items. Notes follow.",
                              "East", "East reports incompatible figures for the same date."]))
     fields = Instruct(lambda system, user, spec: {
-        "title": "@1", "groups": [{"area": "@2", "delta": {"value": 5, "sources": [3, 4]}},
+        "title": "@1", "groups": [" ", {"area": "@2", "delta": {"value": 5, "sources": [3, 4]}},
                                   {"area": "@5", "delta": {"value": 8, "sources": [5, 6]}}],
         "rates": [{"value": 1.0, "sources": []}, {"value": 25, "sources": [3, 4]}],
         "conclusion": {"value": "Unsupported speculation", "sources": [99]}})
     def verify(system, user, output):
         assert "Recompute arithmetic" in system
         data = json.loads(user)
+        assert "West" in data["claims"]["0"]["item"][0]
         assert data["passages"]["3"] == "3.1 Disclaimer.\n3.2 West previously held 20 items."
         assert data["passages"]["4"] == "4.1 West now holds 25 items.\n4.2 Notes follow."
         return {key: ["3.2", "4.1"] if claim["sources"] == [3, 4] else None
@@ -105,11 +118,16 @@ def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_val
     schema = {"recordDescription": "Account", "schemaNodes": [
         {"id": "p", "name": "period", "type": "string"},
         {"id": "d", "name": "delta", "type": "integer", "evidencePolicy": "derived"}]}
-    doc = replace(evidence(passages(["Q1"])), withheld=tuple(passages(["Missing source text"], 2)))
-    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
-        Router(Instruct(lambda *_: {"period": "Q1", "delta": 19}),
-               Instruct(lambda system, user, spec: {k: "E1" for k in spec["properties"]})),
-        counter={role: WordCounter() for role in ("fields", "reasoning")})
-    assert result["records"] == [{"period": "Q1", "delta": None}]
-    assert [link["path"] for link in result["evidence"]] == [["records", 0, "period"]]
-    assert "derived_unavailable" in [issue["code"] for issue in result["issues"]]
+    from kei_exp.kie.extract.models import admitted_article
+    source = evidence(passages(["Q1"]))
+    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    for adapter, doc in [(Instruct, replace(source, withheld=tuple(passages(["Missing source text"], 2)))),
+                         (CountingChat, source)]:
+        fields = adapter(lambda *_: {"period": "Q1", "delta": 19})
+        reason = Instruct(lambda system, user, spec: {k: "E1" for k in spec["properties"]})
+        assert admitted_article(request.options.article, request.schema_.record_nodes, fields, reason).reading == "source_batch"
+        result = run.dispatch(None, doc, request, Router(fields, reason),
+            counter={role: WordCounter() for role in ("fields", "reasoning")})
+        assert result["records"] == [{"period": "Q1", "delta": None}]
+        assert [link["path"] for link in result["evidence"]] == [["records", 0, "period"]]
+        assert "derived_unavailable" in [issue["code"] for issue in result["issues"]]
