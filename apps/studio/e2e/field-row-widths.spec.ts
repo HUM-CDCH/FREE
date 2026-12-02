@@ -6,7 +6,7 @@ import { DEVELOPMENT_ENTRA_TENANT_ID } from '../server/entraIdentityProvider.js'
 import { loginResearcher } from './auth.js'
 import { openRailView } from './rail.js'
 
-// §6 field rows at the rail's minimum (264px) and default (344px) widths, measured in a real browser: every row's name,
+// §6 field rows at the rail's minimum (264px) and default (368px at the test viewport) widths, measured in a real browser: every row's name,
 // pills and three 28px actions sit inside the schema list, nothing scrolls sideways, Tab reaches the actions, a pointer on
 // a pill reaches the pill, and at rest the hidden actions take no hits. Also the panel's other narrow-rail surfaces: the
 // record description's rows, the history preview banner and the Undo toast.
@@ -312,14 +312,14 @@ async function checkKeyboard(page: Page, width: number) {
     `${width}px: focused Delete`)
 }
 
-test('field rows fit the rail at 344px and 264px @deterministic', async ({ page }, testInfo) => {
+test('field rows fit the rail at 368px and 264px @deterministic', async ({ page }, testInfo) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  await checkRows(page, 344)
-  await checkKeyboard(page, 344)
-  await page.screenshot({ path: testInfo.outputPath('field-rows-344px.png') })
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await checkRows(page, 368)
+  await checkKeyboard(page, 368)
+  await page.screenshot({ path: testInfo.outputPath('field-rows-368px.png') })
   await resizeRail(page, 264)
   await checkRows(page, 264)
   await checkKeyboard(page, 264)
@@ -376,12 +376,12 @@ test('a field note fits beside its type or wraps under its name, and expands in 
   }
 })
 
-test('a pointer on a pill\'s right edge reaches the pill, never the actions, at 344px and 264px @deterministic', async ({ page }) => {
+test('a pointer on a pill\'s right edge reaches the pill, never the actions, at 368px and 264px @deterministic', async ({ page }) => {
   test.setTimeout(120_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  await clickPillEdges(page, 344)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await clickPillEdges(page, 368)
   await resizeRail(page, 264)
   await clickPillEdges(page, 264)
 })
@@ -393,7 +393,7 @@ test('a nested row\'s pills sit below the actions overlay, and a click at a pill
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
+  await resizeRail(page, 344)
   const pills = [
     { title: /^Type: /, focused: () => page.getByPlaceholder('field_name') },
     { title: /^Allowed values/, focused: () => page.getByLabel('Add allowed value') },
@@ -452,31 +452,31 @@ test('a nested row\'s pills sit below the actions overlay, and a click at a pill
   expect(long).toEqual({ textOverflow: 'clip', whiteSpace: 'normal', clipped: false, inside: true, wrapped: true })
 })
 
-test('at rest the hidden row actions take no hits, at 344px and 264px @deterministic', async ({ page }) => {
+test('at rest the hidden row actions take no hits, at 368px and 264px @deterministic', async ({ page }) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  await checkRestingHits(page, 344)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await checkRestingHits(page, 368)
   await resizeRail(page, 264)
   await checkRestingHits(page, 264)
 })
 
 test.describe('on a touch screen', () => {
   test.use({ hasTouch: true })
-  test('a tap at rest where Delete sits focuses the row and deletes nothing, at 344px and 264px @deterministic', async ({ page }) => {
+  test('a tap at rest where Delete sits focuses the row and deletes nothing, at 368px and 264px @deterministic', async ({ page }) => {
     test.setTimeout(90_000)
     test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
     await openSchema(page)
-    await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-    for (const width of [344, 264]) {
-      if (width !== 344) await resizeRail(page, width)
+    await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+    for (const width of [368, 264]) {
+      if (width !== 368) await resizeRail(page, width)
       const row = page.getByRole('listitem', { name: 'sex', exact: true })
       await row.scrollIntoViewIfNeeded()
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
       const remove = actionsOf(row, 'sex')[2]!
       await expect.poll(() => opacity(remove.locator('..')), `${width}px: actions hidden at rest`).toBe('0')
-      // Where Delete sits: in the overlay (344px), or on the actions' own line below the pills (264px).
+      // Where Delete sits: in the overlay (368px), or on the actions' own line below the pills (264px).
       const box = (await remove.boundingBox())!
       await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
       // The tap lands on the row, which takes focus and so reveals its actions for a second tap; nothing is deleted.
@@ -542,7 +542,7 @@ test('the record description re-measures its rows when the rail is resized or th
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
   await page.getByRole('button', { name: 'Edit description' }).click()
   const description = page.getByLabel('What one record is')
   const fit = () => description.evaluate((element: HTMLTextAreaElement) =>
@@ -556,7 +556,7 @@ test('the record description re-measures its rows when the rail is resized or th
   const narrow = await fit()
   expect(narrow.rows).toBeLessThanOrEqual(6)
   expect(narrow.hidden, 'narrowed: no text hidden').toBe(false)
-  await resizeRail(page, 344)
+  await resizeRail(page, 368)
   await expect.poll(async () => (await fit()).rows, 'widened: back to its rows').toBe(wide)
   await expect(page.getByRole('combobox', { name: 'Record scope' })).toBeDisabled()
   await rail(page).getByRole('button', { name: 'Back to chat' }).click()
@@ -703,13 +703,13 @@ test('batch preparation blocks Strategy and Run while an edit is unfinished @det
   await expect(run).toBeEnabled()
 })
 
-test('the Undo toast sits clear of the composer and the footer at 344px and 264px @deterministic', async ({ page }) => {
+test('the Undo toast sits clear of the composer and the footer at 368px and 264px @deterministic', async ({ page }) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  for (const width of [344, 264]) {
-    if (width !== 344) await resizeRail(page, width)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  for (const width of [368, 264]) {
+    if (width !== 368) await resizeRail(page, width)
     const row = page.getByRole('listitem', { name: 'sex', exact: true })
     await row.hover()
     await row.getByRole('button', { name: 'Delete sex', exact: true }).click()
