@@ -304,6 +304,7 @@ afterEach(() => {
   cleanup()
   localStorage.clear()
   document.querySelector('base')?.remove()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   history.replaceState(null, '', '/')
 })
@@ -738,6 +739,7 @@ describe('Studio home', () => {
     fireEvent.click(screen.getByRole('button', { name: `Actions for ${secondProject.name}` }))
     fireEvent.click(screen.getByRole('button', { name: 'Unpin project' }))
     expect(homeOrder()).toEqual([project.name, secondProject.name])
+    expect(screen.getByRole('button', { name: `Actions for ${secondProject.name}` })).toHaveFocus()
   })
 
   it('keeps a pin another tab stored when pinning here', async () => {
@@ -751,6 +753,20 @@ describe('Studio home', () => {
       'pinned-in-another-tab',
       secondProject.projectContextId,
     ])
+  })
+
+  it('keeps pins for the page when the browser refuses to store them', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota')
+    })
+    renderRoutes(lifecycleFetch({ projects: [project, secondProject] }))
+    await home().findByRole('button', { name: secondProject.name })
+    for (const each of [project, secondProject]) {
+      fireEvent.click(home().getByRole('button', { name: `Pin ${each.name}` }))
+    }
+    for (const each of [project, secondProject]) {
+      expect(home().getByRole('button', { name: `Pin ${each.name}` })).toHaveAttribute('aria-pressed', 'true')
+    }
   })
 })
 

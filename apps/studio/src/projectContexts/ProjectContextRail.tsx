@@ -353,6 +353,7 @@ export function ProjectContextRail({
                     aria-label={`${
                       isExpanded ? 'Collapse' : 'Expand'
                     } Source Documents in ${project.name}`}
+                    aria-description={pinned.has(projectContextId) ? 'Pinned project' : undefined}
                     onClick={() => toggle(projectContextId)}
                   >
                     <DisclosureGlyph open={isExpanded} />
@@ -399,9 +400,9 @@ export function ProjectContextRail({
                         className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none"
                         type="button"
                         onClick={(event) => {
-                          event.currentTarget
-                            .closest('details')
-                            ?.removeAttribute('open')
+                          const menu = event.currentTarget.closest('details')
+                          menu?.removeAttribute('open')
+                          menu?.querySelector('summary')?.focus()
                           togglePin(projectContextId)
                         }}
                       >

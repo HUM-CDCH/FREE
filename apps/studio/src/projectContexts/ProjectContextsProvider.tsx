@@ -74,13 +74,14 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   >({})
   const [projects, setProjects] = useState<ProjectContext[]>([])
   const [pinned, setPinned] = useState(storedPins)
+  const pinsUnsaved = useRef(false)
   const togglePin = (projectContextId: string) => {
     // Another tab may have pinned since this one read: change only this project in what is stored now.
-    const next = new Set(storedPins(pinned))
+    const next = new Set(pinsUnsaved.current ? pinned : storedPins(pinned))
     if (pinned.has(projectContextId)) next.delete(projectContextId)
     else next.add(projectContextId)
     setPinned(next)
-    try { localStorage.setItem(PINNED_KEY, JSON.stringify([...next])) } catch { /* kept for this page only */ }
+    try { localStorage.setItem(PINNED_KEY, JSON.stringify([...next])) } catch { pinsUnsaved.current = true /* kept for this page only */ }
   }
   const orderedProjects = useMemo(
     () => projects.toSorted((a, b) => Number(pinned.has(b.projectContextId)) - Number(pinned.has(a.projectContextId))),

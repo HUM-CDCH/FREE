@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { StudioHome } from './StudioHome'
 import { provisionalSummary } from './transport'
 
@@ -19,6 +19,7 @@ vi.mock('./useProjectContexts', () => ({
   useProjectContexts: () => ({ ...listing, recentActivity: [], listState: { status: 'ready' }, branches: {}, loadBranch, togglePin }),
 }))
 const fetchSearch = vi.fn()
+afterEach(cleanup)
 vi.mock('../auth/authenticatedFetch.ts', () => ({
   authenticatedFetch: (...args: unknown[]) => fetchSearch(...args),
 }))
@@ -39,7 +40,6 @@ it('searches once across 60 cold projects and opens the returned document', asyn
 })
 
 it('moves focus to the row that takes the place of one pinned away to the first page', () => {
-  cleanup()
   Element.prototype.scrollTo = vi.fn() // jsdom has none
   const { rerender } = render(<StudioHome onNavigate={vi.fn()} onOpenSourceDocument={vi.fn()} />)
   fireEvent.click(screen.getByRole('button', { name: 'Next' }))
