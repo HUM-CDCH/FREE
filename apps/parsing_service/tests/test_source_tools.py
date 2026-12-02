@@ -108,7 +108,7 @@ def test_agent_uses_the_offsets_returned_by_grep_to_select_only_the_printed_valu
             return {"op": "grep", "text": "B-17"}
         if turns[-1]["action"]["op"] == "extract":
             assert turns[-1]["result"]["first"] == "B-17"
-            return {"op": "accept"}
+            return {"op": "accept", "text": "B-17"}
         [match] = turns[-1]["result"]["matches"]
         [span] = match["spans"]
         return {"op": "extract", "first": span["segment"], "start": span["start"], "end": span["end"]}

@@ -55,9 +55,10 @@ def find(evidence: Evidence, question: str, chat: Chat) -> dict:
         except ModelOutputError:
             return {"status": "incomplete", "reason": "invalid action JSON", "steps": steps}
         step["action"] = action
-        if action == {"op": "unresolved"}:
+        op = action.get("op") if isinstance(action, dict) else None
+        if op == "unresolved":
             return {"status": "unresolved", "steps": steps}
-        if action == {"op": "accept"} and selected is not None:
+        if op == "accept" and selected is not None:
             return {"status": "selected", **selected, "steps": steps}
         if observations and observations[-1]["action"] == action:
             if len(observations) > 1 and observations[-2]["action"] == action:
@@ -65,8 +66,8 @@ def find(evidence: Evidence, question: str, chat: Chat) -> dict:
             observations.append({"action": action, "result": "This action gave the same result. Accept a correct "
                                  "selection, select the exact short text, or read a different segment."})
             continue
-        result = tools.call(action)
-        if isinstance(action, dict) and action.get("op") == "extract":
+        result = {"error": "Select source text before accepting it."} if op == "accept" else tools.call(action)
+        if op == "extract":
             selected = None if "error" in result else result
             if selected is not None:
                 value = selected["value"]
