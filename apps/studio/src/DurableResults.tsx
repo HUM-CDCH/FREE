@@ -154,22 +154,25 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     for(const scope of scopes)scope.addEventListener('keydown',keys)
     return()=>{for(const scope of scopes)scope.removeEventListener('keydown',keys)}
   })
-  return <section aria-label={`Review ${fieldWords(value.node.name)}`} className="space-y-2">
-    <div>
-      {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} valuesLeft={valuesLeft} sameSnapshot={sameSnapshot} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
-        recordLabel={recordLabel}
-        headingRef={headingRef} onNext={onNext} onPrevious={onPrevious} onGo={onGo}/>
-        :<ReviewRow {...common} row={row} selected pinned={false} onSelect={onClose} canDecide={!busy&&!readOnly&&Boolean(row.retained?.reviewable||row.retained?.fillable)}
-          saved={readOnly}/>}
-      {editing&&!readOnly&&document&&<details className="mx-3 mb-2 text-secondary">
-        <summary className="cursor-pointer text-compact text-ink-muted">Link Evidence for your edit (optional)</summary>
+  // Linking Evidence to an edit is offered where the edit already has a line (beside Save and Cancel in the list, under
+  // the card one by one) and opens only when asked: starting an edit moves nothing.
+  const linkEvidence=(className:string)=>editing&&!readOnly&&document?<details className={className}>
+        <summary className="cursor-pointer truncate text-compact text-ink-muted">Link Evidence (optional)</summary>
         <label className="mt-1 block">Link correction Evidence from this source
           <select disabled={busy} className={`${inputClass} mt-1`} value={state.context.draft.evidence[0]?JSON.stringify([state.context.draft.evidence[0].anchorId,state.context.draft.evidence[0].occurrenceIds[0]]):''} onChange={event=> {
             const selected=event.target.value?JSON.parse(event.target.value) as [string,string]:null
             send({type:'edit',draft:{...state.context.draft,evidence:selected?[{anchorId:selected[0],occurrenceIds:[selected[1]]}]:[]}})
           }}><option value="">No correction Evidence linked</option>{document.evidence_index.anchors.flatMap(anchor=>anchor.producer_observations.map(occurrence=><option key={`${anchor.anchor_id}:${occurrence.occurrence_id}`} value={JSON.stringify([anchor.anchor_id,occurrence.occurrence_id])}>Page {occurrence.page_number} · {anchor.anchor_id} · {occurrence.occurrence_id}</option>))}</select>
         </label>
-      </details>}
+      </details>:null
+  return <section aria-label={`Review ${fieldWords(value.node.name)}`} className="space-y-2">
+    <div>
+      {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} valuesLeft={valuesLeft} sameSnapshot={sameSnapshot} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
+        recordLabel={recordLabel}
+        headingRef={headingRef} onNext={onNext} onPrevious={onPrevious} onGo={onGo}/>
+        :<ReviewRow {...common} row={row} selected pinned={false} onSelect={onClose} editAside={linkEvidence('min-w-0 flex-1 text-secondary open:flex-none open:basis-full')} canDecide={!busy&&!readOnly&&Boolean(row.retained?.reviewable||row.retained?.fillable)}
+          saved={readOnly}/>}
+      {focus&&linkEvidence('mx-3 mb-2 text-secondary')}
     </div>
     {newer&&<p role="status" className="mx-3 text-compact text-stale-ink">A newer version of this value was saved. Close this one and open the value again to review it.</p>}
     {value.historicalCorrection&&<p className="mx-3 text-compact"><a className={linkClass} href={savedCorrectionHref(projectId,sourceDocumentId,value.historicalCorrection)}>Open the earlier correction</a></p>}

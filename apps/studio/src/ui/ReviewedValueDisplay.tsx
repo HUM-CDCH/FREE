@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { partKey, type ValuePart } from '../durableRailModel'
 import { PART_STATE_WORD, partState, type PartState, type PartsReview } from '../partReview'
@@ -33,74 +33,113 @@ const fitsRail = (columns: readonly SchemaNode[], rows: readonly unknown[]) => c
   (widest, row) => { const cell = fieldOf(row, column.name); return Math.max(widest, cell !== null && typeof cell === 'object' ? Infinity : shownValue(cell).length) },
   column.name.length), 0) <= 40
 
-/** The picked cell's own decision, shown where the cell is so it is never a scroll away: `inline`, beside the cell
- *  itself; under a table row, in a box of the table's width, which also holds the cell's editor. */
-function CellDecision({ pick, part, node, inline = false }: { pick: PartPick; part: ValuePart; node: SchemaNode | null; inline?: boolean }) {
+// The long tables asked to show all their rows, by value and place. Every saved decision remounts the review: without
+// this the table would fold back to one row under the reviewer's hand.
+// shortcut: remembered until the page is left; keep it in the review's own state if closing a value must forget it.
+const unfolded = new Set<string>()
+
+const Kbd = ({ children }: { children: string }) =>
+  <kbd aria-hidden="true" className="rounded border border-current/30 px-1 font-mono text-compact font-normal opacity-80">{children}</kbd>
+
+// Small joined buttons, as the whole value's decision in the rail: they fit a label's line and a table's bar.
+const segments = 'inline-flex h-6 shrink-0 overflow-hidden rounded-md border border-line bg-surface'
+const segment = 'inline-flex cursor-pointer items-center gap-1 px-2 text-compact font-semibold whitespace-nowrap text-ink hover:bg-surface-muted [&:not(:first-child)]:border-l [&:not(:first-child)]:border-line'
+const said = 'min-w-0 truncate text-compact'
+
+/** Closes the picked cell's editor: the keyboard is back on the cell (one by one keeps it on the card's heading). */
+const cancelEdit = (pick: PartPick, part: ValuePart) => {
+  pick.review!.edit!.cancel()
+  if (!pick.review!.advance) setTimeout(() => [...document.querySelectorAll<HTMLElement>('[data-result-part-key]')].find(cell => cell.dataset.resultPartKey === part.key)?.focus())
+}
+
+/** The picked cell's field; its decision draws Save and Cancel (`formId`). The value the model read is refused at the
+ *  field: approving says that, and undoing an edit restores it. */
+function CellEditor({ pick, part, node, ...field }: { pick: PartPick; part: ValuePart; node: SchemaNode | null; formId: string; lead?: ReactNode; fieldClass?: string }) {
+  const read = part.edited ? part.extracted : part.value
+  return <ReviewedValueEditor {...field} node={node} initial={part.value}
+    check={value => value === read ? `Same as the extracted value. ${part.edited ? 'Undo the edit' : 'Approve the cell'} instead.` : null}
+    onSave={value => pick.review!.edit!.save(part, value)} onCancel={() => cancelEdit(pick, part)} />
+}
+
+/** The picked cell's own decision, where the cell is and in room that is already there, so picking a cell moves
+ *  nothing: on the cell's label line in a card (`formId`: the cell itself is then the editor's field), or in the bar
+ *  under a compact table, which also holds the field. Save and Cancel take the decision's place. */
+function CellDecision({ pick, part, node, formId }: { pick: PartPick; part: ValuePart; node: SchemaNode | null; formId?: string }) {
+  const ownId = useId(), form = formId ?? ownId
   const review = pick.review, state = stateOf(pick, part), edit = review?.edit
   if (!review || !state) return null
-  const key = (letter: string) => <kbd aria-hidden="true" className="rounded border border-current/30 px-1 font-mono text-compact font-normal opacity-80">{letter}</kbd>
-  return <div role="group" aria-label={`Decision for ${part.name}`} className={inline ? 'flex flex-wrap items-center gap-1.5'
-    : 'mt-1 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface p-1.5'}>
-    {review.open && edit?.active ? <div className="w-full">
-      <ReviewedValueEditor node={node} initial={part.value} saveLabel={review.advance ? 'Save and next' : 'Save'}
-        onSave={value => edit.save(part, value)} onCancel={edit.cancel} />
-    </div> : state === 'approved' || state === 'edited' ? <>
-      <span className="text-secondary font-semibold text-ink">{PART_STATE_WORD[state]}</span>
-      {state === 'edited' && <span className="text-compact text-ink-muted [overflow-wrap:anywhere]">Original: <s>{shownValue(part.extracted)}</s></span>}
-      {review.open && <Button variant="ghost" onClick={() => review.onApproval([part], false)}><UndoGlyph />{state === 'edited' ? 'Undo edit' : 'Undo approval'}</Button>}
+  return <div role="group" aria-label={`Decision for ${part.name}`} className={`flex min-w-0 items-center gap-2 ${formId ? 'justify-end' : 'flex-1'}`}>
+    {/* The bar names its cell by row and column, as a table does. */}
+    {!formId && <span className={`${said} max-w-[40%] shrink-0 font-mono text-ink-muted`} title={part.name}>#{Number(part.path.at(-2)) + 1} › {part.path.at(-1)}</span>}
+    {review.open && edit?.active ? <>
+      {!formId && <CellEditor pick={pick} part={part} node={node} formId={form} />}
+      <span className={segments}>
+        <button type="submit" form={form} title="Enter" className={segment}><ApprovedGlyph />Save{review.advance && <> and next <Kbd>↵</Kbd></>}</button>
+        <button type="button" title="Esc" className={segment} onClick={() => cancelEdit(pick, part)}>Cancel</button>
+      </span>
+    </> : state === 'approved' || state === 'edited' ? <>
+      <span className={`${said} shrink-0 font-semibold text-ink`}>{PART_STATE_WORD[state]}</span>
+      {state === 'edited' && <span className={`${said} text-ink-muted`} title={shownValue(part.extracted)}>Original: <s>{shownValue(part.extracted)}</s></span>}
+      {review.open && <span className={segments}>
+        <button type="button" className={segment} onClick={() => review.onApproval([part], false)}><UndoGlyph />{state === 'edited' ? 'Undo edit' : 'Undo approval'}</button>
+      </span>}
     </> : review.open ? <>
-      {state === 'unrecorded' && <span className="text-compact text-ink-muted">{PART_STATE_WORD[state]}</span>}
-      <Button variant="outline-positive" title="Approves only this cell" onClick={() => review.onApproval([part], true)}>
-        <ApprovedGlyph className="text-current" />
-        {review.advance ? <>Approve and next {key('A')}</> : 'Approve'}
-      </Button>
-      {edit && <Button onClick={edit.start}><EditedGlyph className="text-current" />Edit {review.advance && key('E')}</Button>}
-      {!inline && <span className="text-compact text-ink-muted">Only this cell</span>}
-    </> : <span className="text-secondary text-ink-muted">{PART_STATE_WORD[state]}</span>}
+      {state === 'unrecorded' && <span className={`${said} text-ink-muted`} title={PART_STATE_WORD[state]}>{PART_STATE_WORD[state]}</span>}
+      <span className={segments}>
+        <button type="button" title="Approves only this cell" className={segment} onClick={() => review.onApproval([part], true)}><ApprovedGlyph />Approve{review.advance && <> and next <Kbd>A</Kbd></>}</button>
+        {edit && <button type="button" className={segment} onClick={edit.start}><EditedGlyph />Edit{review.advance && <> <Kbd>E</Kbd></>}</button>}
+      </span>
+    </> : <span className={`${said} text-ink-muted`}>{PART_STATE_WORD[state]}</span>}
   </div>
 }
 
 function Fields({ columns, item, path, pick }: { columns: readonly SchemaNode[]; item: unknown; path: Path; pick?: PartPick }) {
+  const formId = useId()
   return <dl className="m-0 space-y-2 text-content text-ink">
-    {columns.map(child => <div key={child.id}>
-      <dt className="truncate font-mono text-compact text-ink-muted" title={child.name}>{child.name}</dt>
-      <dd className="m-0"><Display node={child} value={fieldOf(item, child.name)} path={[...path, child.name]} pick={pick} /></dd>
-    </div>)}
+    {columns.map(child => {
+      const key = pick ? partKey(pick.valueId, [...path, child.name]) : null, part = key ? pick!.parts.get(key) : undefined
+      // The picked cell's decision stands at the end of its label's line, no taller than the line and reaching into the
+      // gap above it: picking a cell moves nothing. `contents` lets it share the label's row from inside the `dd`.
+      return <div key={child.id} className="grid grid-cols-[minmax(0,1fr)_fit-content(85%)] gap-x-2">
+        <dt className="truncate font-mono text-compact text-ink-muted" title={child.name}>{child.name}</dt>
+        <dd className="contents">
+          {part && pick!.selected === key && <div className="flex h-0 min-w-0 items-end self-end"><CellDecision pick={pick!} part={part} node={child} formId={formId} /></div>}
+          <div className="col-span-2 col-start-1 min-w-0"><Display node={child} value={fieldOf(item, child.name)} path={[...path, child.name]} pick={pick} formId={formId} /></div>
+        </dd>
+      </div>
+    })}
   </dl>
 }
 
-function Display({ node, value, path = [], pick, inTable = false }: {
-  node: SchemaNode | null; value: unknown; path?: Path; pick?: PartPick; inTable?: boolean
+function Display({ node, value, path = [], pick, formId }: {
+  node: SchemaNode | null; value: unknown; path?: Path; pick?: PartPick
+  /** A card's cell: picked again, it is its own editor's field, and its decision (on the label's line) saves it. */
+  formId?: string
 }) {
   // A long table with a cell picked shows that cell's row, and stays on it when the cell is unpicked: only "Show all
   // rows" opens the rest.
-  const [allRows, setAllRows] = useState(false)
+  const place = pick ? partKey(pick.valueId, path) : null
+  const [allRows, setAllRows] = useState(() => place !== null && unfolded.has(place))
   const [shownRow, setShownRow] = useState<number | null>(null)
   if (value === null || value === undefined || !node || typeof value !== 'object') {
     if (!pick) return <span className="break-words">{shownValue(value)}</span>
     const key = partKey(pick.valueId, path), part = pick.parts.get(key), selected = pick.selected === key, linked = Boolean(part?.link)
     const state = stateOf(pick, part)
-    // The picked cell reads as a field: picking it again edits it there (an approved one is undone first).
+    // The picked cell reads as a field: picking it again edits it (an approved one is undone first).
     const edit = pick.review?.open && part?.reviewable && (!part.approved || part.edited) ? pick.review.edit : undefined
     const shown = shownValue(value)
-    const cell = selected && edit?.active && !inTable ? <div className="min-w-0 basis-full">
-      <ReviewedValueEditor node={node} initial={value} saveLabel={pick.review!.advance ? 'Save and next' : 'Save'}
-        onSave={edited => edit.save(part!, edited)} onCancel={edit.cancel} />
-    </div> : <button type="button" aria-pressed={selected} data-result-part-key={key}
+    const glyph = <>{state === 'approved' && <ApprovedGlyph />}{state === 'edited' && <EditedGlyph />}{state === 'to-check' && <DoubtGlyph />}</>
+    // The editor is the cell itself, made a field: the same box, glyph and wrapping.
+    if (selected && edit?.active && formId) return <CellEditor pick={pick} part={part!} node={node} formId={formId} lead={glyph} fieldClass="rounded-sm px-1" />
+    return <button type="button" aria-pressed={selected} data-result-part-key={key}
       aria-label={part ? `${part.name}: ${shown}${state && state !== 'unread' ? `, ${PART_STATE_WORD[state].toLowerCase()}` : ''}` : undefined}
-      title={linked ? undefined : 'Source not found'}
+      title={linked ? selected && edit ? 'Click to edit' : undefined : 'Source not found'}
       onClick={() => selected && edit ? edit.start() : pick.onPick(selected ? null : key)}
-      className={`flex ${inTable ? 'w-full' : `min-w-0 flex-1 ${shown.length > 24 ? 'basis-full' : 'basis-40'}`} ${selected && edit ? 'cursor-text' : 'cursor-pointer'} items-start gap-1 rounded-sm px-1 text-left break-words outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+      className={`flex w-full ${selected && edit ? 'cursor-text' : 'cursor-pointer'} items-start gap-1 rounded-sm px-1 text-left break-words outline-none focus-visible:ring-2 focus-visible:ring-accent ${
         state ? stateClass[state] : ''} ${selected ? 'bg-ev-soft ring-2 ring-accent' : linked ? 'hover:bg-ev-ghost' : state && state !== 'unread' ? '' : 'text-ink-muted hover:bg-surface-muted'}`}>
-      {state === 'approved' && <ApprovedGlyph />}{state === 'edited' && <EditedGlyph />}{state === 'to-check' && <DoubtGlyph />}
+      {glyph}
       <span className="min-w-0">{shown}</span>
     </button>
-    // A table cell's decision goes under its row, where it has the table's width; elsewhere it sits beside the cell.
-    if (inTable) return cell
-    return <div className="flex flex-wrap items-start gap-1.5">
-      {cell}
-      {selected && part && !edit?.active && <CellDecision pick={pick} part={part} node={node} inline />}
-    </div>
   }
   if (node.type === 'object' && !Array.isArray(value)) return <Fields columns={node.children} item={value} path={path} pick={pick} />
   if (node.type === 'array' && Array.isArray(value)) {
@@ -112,7 +151,7 @@ function Display({ node, value, path = [], pick, inTable = false }: {
       const at = here?.[path.length], row = typeof at === 'number' ? at : shownRow
       if (row !== shownRow) setShownRow(row)
       const only = !allRows && value.length > LONG_TABLE ? row : null
-      const rest = only !== null && <Button variant="ghost" className="self-start" onClick={() => setAllRows(true)}>Show all {value.length} rows</Button>
+      const rest = only !== null && <Button variant="ghost" className="self-start" onClick={() => { if (place) unfolded.add(place); setAllRows(true) }}>Show all {value.length} rows</Button>
       // Long text or nested lists do not fit the narrow rail as columns: each row becomes a card of its fields.
       if (!fitsRail(columns, value)) return <ol aria-label={node.name} className="m-0 flex list-none flex-col gap-2 p-0">
         {value.map((item, index) => {
@@ -130,21 +169,28 @@ function Display({ node, value, path = [], pick, inTable = false }: {
         {rest && <li>{rest}</li>}
       </ol>
       const picked = pick?.review && here?.length === path.length + 2 ? pick.parts.get(pick.selected!) : undefined
-      return <div className="max-w-full overflow-x-auto">
-        <table aria-label={node.name} className="w-full border-collapse text-left text-secondary text-ink">
-          <thead><tr>{pick && <td className="border border-line bg-surface-muted" />}{columns.map(child => <th key={child.id} scope="col"
-            className={`${header} ${on(here?.[path.length + 1] === child.name)}`}>{child.name}</th>)}</tr></thead>
-          <tbody>{value.map((item, index) => (only === null || index === only) && <Fragment key={index}>
-            <tr>
+      const decided = picked && stateOf(pick!, picked) ? picked : undefined
+      return <div className="flex flex-col gap-1">
+        <div className="max-w-full overflow-x-auto">
+          <table aria-label={node.name} className="w-full border-collapse text-left text-secondary text-ink">
+            <thead><tr>{pick && <td className="border border-line bg-surface-muted" />}{columns.map(child => <th key={child.id} scope="col"
+              className={`${header} ${on(here?.[path.length + 1] === child.name)}`}>{child.name}</th>)}</tr></thead>
+            <tbody>{value.map((item, index) => (only === null || index === only) && <tr key={index}>
               {pick && <th scope="row" className={`${header} text-right text-ink-muted tabular-nums ${on(here?.[path.length] === index)}`}>{index + 1}</th>}
               {columns.map(child => <td key={child.id} className={`border border-line align-top ${pick ? 'p-0.5' : 'px-2 py-1'}`}>
-                <Display node={child} value={fieldOf(item, child.name)} path={[...path, index, child.name]} pick={pick} inTable />
+                <Display node={child} value={fieldOf(item, child.name)} path={[...path, index, child.name]} pick={pick} />
               </td>)}
-            </tr>
-            {picked && here?.[path.length] === index && <tr><td colSpan={columns.length + 1} className="border border-line p-0.5">
-              <CellDecision pick={pick!} part={picked} node={columns.find(child => child.name === here?.[path.length + 1]) ?? null} /></td></tr>}
-          </Fragment>)}</tbody>
-        </table>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        {/* A table whose cells are reviewed keeps a bar under it for the picked cell's decision and editor: there from
+            the start, as tall empty as full, so picking a cell moves nothing. */}
+        {pick?.review && [...pick.parts.values()].some(part => part.reviewable && within(path, part.path)) && (
+          <div className="flex min-h-9 items-center rounded-md border border-line bg-surface px-1.5 py-0.5">
+            {decided ? <CellDecision pick={pick} part={decided} node={columns.find(child => child.name === here?.[path.length + 1]) ?? null} />
+              : <span className={`${said} text-ink-muted`}>{pick.review.open ? 'Pick a cell to approve or edit it.' : 'Pick a cell to see its decision.'}</span>}
+          </div>
+        )}
         {rest}
       </div>
     }
@@ -165,11 +211,15 @@ function PartsSummary({ pick }: { pick: PartPick }) {
   const open = approvable(pick, [])
   if (counts.length === 0 && open.length === 0) return null
   const all = open.length === parts.filter(part => part.reviewable).length
-  return <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-    {counts.map(({ state, count }) => <span key={state} className="inline-flex items-center gap-1 text-compact text-ink-muted">
-      <span aria-hidden="true" className={`size-2.5 rounded-sm ${stateClass[state]}`} />{count} {PART_STATE_WORD[state].toLowerCase()}
-    </span>)}
-    {open.length > 0 && <Button variant="outline-positive" className="ml-auto" onClick={() => pick.review!.onApproval(open, true)}>
+  // Two lines from the start, the counts and then the approval of what is left: the counts grow as cells are decided,
+  // and on one shared line they would push that button down under the reviewer's hand.
+  return <div className="flex flex-col gap-1">
+    <div className="flex min-h-[1lh] flex-wrap items-center gap-x-3 text-compact text-ink-muted">
+      {counts.map(({ state, count }) => <span key={state} className="inline-flex items-center gap-1">
+        <span aria-hidden="true" className={`size-2.5 rounded-sm ${stateClass[state]}`} />{count} {PART_STATE_WORD[state].toLowerCase()}
+      </span>)}
+    </div>
+    {open.length > 0 && <Button variant="outline-positive" className="self-end" onClick={() => pick.review!.onApproval(open, true)}>
       <ApprovedGlyph className="text-current" />Approve {all ? 'all' : 'remaining'} {open.length} {open.length === 1 ? 'cell' : 'cells'}
     </Button>}
   </div>

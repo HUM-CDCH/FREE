@@ -117,9 +117,13 @@ function GridCell({ value, open, editing, locked, onOpen, onClose, onDecide, onE
     return <div className="max-w-[16rem] px-3 py-2 text-ink-faint" aria-label={`${value.node.name}: ${stateLabel(row)}`}>{shown}</div>
   if (editing)
     return (
-      <div className="w-[16rem] px-2 py-1.5">
-        <fieldset disabled={locked} className="m-0 min-w-0 border-0 p-0">
+      // The field is the cell made editable, in the cell's own box. The shown value, unseen, keeps the column as wide as
+      // it was; `w-0 min-w-full` fills that width and adds nothing to it.
+      <div className="max-w-[16rem] px-3 py-2">
+        <div aria-hidden="true" className="invisible h-0 overflow-hidden">{shown}</div>
+        <fieldset disabled={locked} className="m-0 w-0 min-w-full border-0 p-0">
           <ReviewedValueEditor node={value.node} initial={row.value} saveLabel={fill ? 'Save value' : 'Save edit'}
+            lead={<span className="flex h-[1lh] shrink-0 items-center"><CellGlyph kind={row.kind} /></span>} fieldClass="-mx-1.5 -my-0.5 rounded px-1.5 py-0.5"
             onSave={(edited) => onDecide('EDITED', edited)} onTypedSave={(edited) => onDecide('EDITED', edited)} onCancel={onClose} />
         </fieldset>
       </div>
@@ -133,7 +137,7 @@ function GridCell({ value, open, editing, locked, onOpen, onClose, onDecide, onE
         {shown}
       </button>
       {open && fill && !locked && (
-        <div className="mt-1.5 flex flex-wrap gap-1" role="group" aria-label={`Fill in ${value.node.name}`}>
+        <div className="mt-1.5 flex w-0 min-w-full flex-wrap gap-1" role="group" aria-label={`Fill in ${value.node.name}`}>
           {filledIn(value) ? <>
             <span className="self-center text-[10.5px] font-semibold text-ink">Filled in</span>
             <Button size="sm" variant="pill" onClick={onEdit}>Edit</Button>
@@ -142,7 +146,7 @@ function GridCell({ value, open, editing, locked, onOpen, onClose, onDecide, onE
         </div>
       )}
       {open && canDecide && (
-        <div className="mt-1.5 flex flex-wrap gap-1" role="group" aria-label={`Decision for ${value.node.name}`}>
+        <div className="mt-1.5 flex w-0 min-w-full flex-wrap gap-1" role="group" aria-label={`Decision for ${value.node.name}`}>
           {row.kind === 'to-check' ? <>
             {!row.disagreement && <Button size="sm" variant="pill" onClick={() => onDecide('APPROVED')}>Approve</Button>}
             <Button size="sm" variant="pill" onClick={onEdit}>Edit</Button>

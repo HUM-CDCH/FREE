@@ -53,7 +53,7 @@ it('offers approval and undo for the selected cell only', () => {
   expect(screen.queryByText(/accepted, not read/i)).toBeNull()
 })
 
-it('approves every open cell, or one row, in one decision, and shows the picked cell decision under its row', () => {
+it('approves every open cell, or one row, in one decision, and shows the picked cell decision in the bar under its table', () => {
   const onApproval = vi.fn()
   const pick = (selected: string | null, approved: string[]): PartPick => ({
     valueId: 'v1', selected, onPick: vi.fn(), review: { open: true, onApproval },
@@ -62,13 +62,15 @@ it('approves every open cell, or one row, in one decision, and shows the picked 
   const view = render(<ReviewedValueDisplay node={node} value={value} path={['sizes']} pick={pick(unlinked.key, [])} />)
   fireEvent.click(screen.getByRole('button', { name: 'Approve all 3 cells' }))
   expect(onApproval).toHaveBeenLastCalledWith([exact, inexact, unlinked].map(each => expect.objectContaining({ path: each.path })), true)
-  // The picked cell's decision is the row right under the cell's own row.
+  // The picked cell's decision is in the bar right under the table, which is there before any cell is picked.
   const decision = screen.getByRole('group', { name: 'Decision for sizes › #2 › baseline' })
-  expect(decision.closest('tr')?.previousElementSibling).toBe(screen.getByRole('rowheader', { name: '2' }).closest('tr'))
+  expect(decision.parentElement?.previousElementSibling?.contains(screen.getByRole('table'))).toBe(true)
+  expect(decision.textContent).toContain('#2 › baseline')
   view.rerender(<ReviewedValueDisplay node={node} value={value} path={['sizes']} pick={pick(null, [exact.key])} />)
   fireEvent.click(screen.getByRole('button', { name: 'Approve remaining 2 cells' }))
   expect(onApproval).toHaveBeenLastCalledWith([inexact, unlinked].map(each => expect.objectContaining({ path: each.path })), true)
   expect(screen.queryByRole('group')).toBeNull()
+  expect(screen.getByText('Pick a cell to approve or edit it.').parentElement?.previousElementSibling?.contains(screen.getByRole('table'))).toBe(true)
 })
 
 it('edits the picked cell with its own typed editor, and undoes the edit', () => {
@@ -113,13 +115,17 @@ it('shows only the picked cell\'s row of a long table until all rows are asked f
   expect(screen.getAllByRole('rowheader').map(each => each.textContent)).toEqual(['6'])
   fireEvent.click(screen.getByRole('button', { name: 'Show all 7 rows' }))
   expect(screen.getAllByRole('rowheader')).toHaveLength(7)
-  // A table opened with no cell picked shows whole.
+  // A saved decision remounts the review: the table asked to show all its rows still does, with a cell picked.
   view.unmount()
-  render(<ReviewedValueDisplay node={node} value={rows} path={['sizes']} pick={pick(null)} />)
+  render(<ReviewedValueDisplay node={node} value={rows} path={['sizes']} pick={pick(parts[5]!.key)} />)
+  expect(screen.getAllByRole('rowheader')).toHaveLength(7)
+  // A table opened with no cell picked shows whole.
+  cleanup()
+  render(<ReviewedValueDisplay node={node} value={rows} path={['other']} pick={pick(null)} />)
   expect(screen.getAllByRole('rowheader')).toHaveLength(7)
 })
 
-it('lays out long text as row cards, each with its own row approval and the picked cell decision under the cell', () => {
+it('lays out long text as row cards, each with its own row approval and the picked cell decision on the cell\'s label line', () => {
   const sections = { id: 's', name: 'sections', type: 'array', children: [
     { id: 'h', name: 'heading', type: 'string' }, { id: 'c', name: 'content', type: 'string' },
   ] } as unknown as SchemaNode
@@ -148,17 +154,17 @@ it('edits the picked cell in place when it is picked again, and only unpicks one
     parts: new Map([cell, content].map(each => [each.key, each])), review: { open: true, onApproval: vi.fn(), edit: { ...edit, active } } })
   const view = render(<ReviewedValueDisplay node={sections} value={rows} path={['sections']} pick={pick(false)} />)
   const cell = screen.getByRole('button', { name: 'sections › #1 › heading: Methods, to check' })
-  // Approve and Edit sit beside the cell, in its own line of the card.
-  expect(screen.getByRole('group', { name: 'Decision for sections › #1 › heading' }).parentElement).toBe(cell.parentElement)
+  // Approve and Edit stand on the line of the cell's label, in the cell's own definition.
+  expect(screen.getByRole('group', { name: 'Decision for sections › #1 › heading' }).closest('dd')).toBe(cell.closest('dd'))
   fireEvent.click(cell)
   expect(edit.start).toHaveBeenCalledOnce()
   expect(onPick).not.toHaveBeenCalled()
   view.rerender(<ReviewedValueDisplay node={sections} value={rows} path={['sections']} pick={pick(true)} />)
-  // The editor takes the cell's place; its decision waits.
+  // The editor takes the cell's place; Save and Cancel take the decision's.
   const input = screen.getByRole('textbox', { name: 'Reviewed value' })
   expect((input as HTMLInputElement).value).toBe('Methods')
   expect(screen.queryByRole('button', { name: /sections › #1 › heading/ })).toBeNull()
-  expect(screen.queryByRole('group', { name: 'Decision for sections › #1 › heading' })).toBeNull()
+  expect(within(screen.getByRole('group', { name: 'Decision for sections › #1 › heading' })).getAllByRole('button').map(button => button.textContent)).toEqual(['Save', 'Cancel'])
   fireEvent.change(input, { target: { value: 'Method' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   expect(edit.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: heading.path }), 'Method')

@@ -1,5 +1,5 @@
 import DisagreementChoice from './DisagreementChoice'
-import type { Ref } from 'react'
+import type { ReactNode, Ref } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { type ReviewAction, fieldWords, itemCount, rowText, stateLabel, reviewedValueSummary, supportNote, type RailRow } from './reviewVocabulary'
 import { assessmentNotes } from './reviewQueue'
@@ -68,6 +68,8 @@ export type ReviewRowProps = {
   onCancelEdit: () => void
   onUndo: () => void
   onTypedEdit?: (value: unknown) => void
+  /** Offered beside Save and Cancel while the value is edited, on their line. */
+  editAside?: ReactNode
   /** The open value's parts, each pickable to show only its Evidence. */
   pick?: PartPick
   canApproveWhole?: boolean
@@ -80,7 +82,7 @@ export type ReviewRowProps = {
 
 /** One value, and when selected its expansion: one tinted surface, no card. */
 export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, canDecide, saved, editing, node,
-  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, pick, canApproveWhole = true, canUndoWhole = true, locked = false, proposed = null }: ReviewRowProps) {
+  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, proposed = null }: ReviewRowProps) {
   if (row.kind === 'reading' || row.kind === 'checking' || row.kind === 'queued') return <ProgressRow row={row} />
   const expansionId = `expansion-${row.key}`
   const reviewable = row.retained?.reviewable ?? false
@@ -91,6 +93,12 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
   const support = supportNote(row)
   const earlySample = row.kind === 'to-check' && !row.reason && Boolean(row.early)
   const composite = row.value !== null && typeof row.value === 'object'
+  const editorId = `editor-${row.key}`
+  const chip = row.chip && (
+    <span className={`inline-flex h-5.5 items-center gap-1 rounded border px-1.5 text-compact whitespace-nowrap ${chipStyles[style]}`}>
+      {row.link && <EvidenceGlyph />}{row.chip.text}
+    </span>
+  )
   return (
     <div className={`rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
       <button ref={rowRef} type="button" disabled={locked} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
@@ -107,7 +115,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
             {itemCount(row.value) && <span className="shrink-0">· {itemCount(row.value)}</span>}
           </span>
           {/* A list or group shows its contents here; opened, they are laid out in full below instead. */}
-          {proposed ? <ProposedValueChange node={node} change={proposed} /> : !(selected && composite && !editing) && (
+          {proposed ? <ProposedValueChange node={node} change={proposed} /> : !(editing || selected && composite) && (
             <span className={`text-content font-medium text-ink [overflow-wrap:anywhere] ${selected ? 'block' : 'line-clamp-2'}`}>{composite ? reviewedValueSummary(node, row.value) : rowText(row)}</span>
           )}
           {!selected && row.kind === 'to-check' && row.reason && <span className="flex items-start gap-1 text-compact text-stale-ink"><DoubtGlyph /><span>{row.reason}</span></span>}
@@ -115,14 +123,22 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
           {pinned && <span className="block text-compact text-ink-muted italic">outside the current filter</span>}
           {row.changed && <span className="block text-compact text-stale-ink">Changed since you checked it, please check again</span>}
         </span>
-        {row.chip && (
-          <span className={`inline-flex h-5.5 items-center gap-1 rounded border px-1.5 text-compact whitespace-nowrap ${chipStyles[style]}`}>
-            {row.link && <EvidenceGlyph />}{row.chip.text}
-          </span>
-        )}
+        {chip}
       </button>
       {selected && (
         <div id={expansionId} className="flex flex-col gap-2 pr-2 pb-2.5 pl-8.5">
+          {/* The field stands where the value was shown, in its type and as wide (the unseen chip keeps its column), so
+              opening it moves nothing: the margins take back the row's padding, taller beside a chip, and the gap
+              under the field. Save and Cancel take the decision's place below. */}
+          {editing && (
+            <div className={`-mb-0.5 flex gap-x-2 ${chip ? '-mt-2.5' : '-mt-1.5'}`}>
+              <fieldset disabled={locked} className="m-0 min-w-0 flex-1 border-0 p-0">
+                <ReviewedValueEditor formId={editorId} node={node} initial={row.value} onCancel={onCancelEdit} onTypedSave={onTypedEdit}
+                  fieldClass="-mx-1.5 -my-0.5 rounded-md px-1.5 py-0.5 text-content font-medium" onSave={(value) => onDecide('EDITED', value)} />
+              </fieldset>
+              {chip && <span aria-hidden="true" className="invisible h-0 shrink-0 overflow-hidden">{chip}</span>}
+            </div>
+          )}
           {!editing && row.value !== null && typeof row.value === 'object' && <ReviewedValueDisplay node={node} value={row.value} path={row.resultPath} pick={pick} />}
           {row.kind === 'edited' && !fillable && <p className="m-0 text-secondary text-ink-muted [overflow-wrap:anywhere]">Original: <s>{rowText({value: row.extracted, disagreement: row.disagreement})}</s></p>}
           {linked && row.doubt && <p className="m-0 flex items-start gap-1.5 text-secondary text-ink"><DoubtGlyph /><span>{row.doubt}</span></p>}
@@ -144,10 +160,13 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, can
           {row.retained?.attribution && <p className="m-0 text-compact text-ink-muted">{row.retained.attribution}</p>}
           {!editing && canDecide && row.kind === 'to-check' && row.disagreement && onChoose && <DisagreementChoice parts={row.disagreement} onChoose={onChoose}/>}
           {editing ? (
-            <fieldset disabled={locked} className="m-0 min-w-0 border-0 p-0">
-              <ReviewedValueEditor node={node} initial={row.value} onCancel={onCancelEdit}
-                onTypedSave={onTypedEdit}
-                saveLabel={fillable ? 'Save value' : 'Save edit'} onSave={(value) => onDecide('EDITED', value)} />
+            <fieldset disabled={locked} className="m-0 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-0 p-0">
+              <div className="inline-flex h-7.5 shrink-0 overflow-hidden rounded-md border border-line bg-surface">
+                <button type="submit" form={editorId} title="Enter" className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">
+                  <ApprovedGlyph />{fillable ? 'Save value' : 'Save edit'}</button>
+                <button type="button" title="Esc" onClick={onCancelEdit} className="inline-flex cursor-pointer items-center border-l border-line px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">Cancel</button>
+              </div>
+              {editAside}
             </fieldset>
           ) : row.kind === 'missing' && fillable && canDecide ? (
             <div className="flex flex-wrap items-center gap-2">

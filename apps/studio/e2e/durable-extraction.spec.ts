@@ -665,6 +665,10 @@ test('a long-text Article sections table reads as row cards, approves a cell in 
     await expect(decision).toBeInViewport()
     await decision.getByRole('button', { name: 'Approve', exact: true }).click()
     await expect(last.getByRole('button', { name: 'sections › #6 › heading: Section 6, approved', exact: true })).toBeVisible()
+    // A list this long shows only the picked cell's row until all rows are asked for.
+    await expect(cards.getByRole('listitem', { name: /^sections #/ })).toHaveCount(1)
+    await page.getByRole('button', { name: 'Show all 6 rows', exact: true }).click()
+    await expect(cards.getByRole('listitem', { name: /^sections #/ })).toHaveCount(6)
     await page.getByRole('button', { name: 'Approve remaining 11 cells', exact: true }).click()
     await expect(cards.getByRole('button', { name: /, approved$/ })).toHaveCount(12)
     expect(writes).toEqual([expect.objectContaining({ path: ['records', 0, 'sections', 5, 'heading'] }),
@@ -929,7 +933,7 @@ test('an off-page ungrounded value keeps its source, optional Evidence and targe
     const anchor=source.evidence_index.anchors.find((each:{producer_observations:unknown[]})=>each.producer_observations.length)
     const occurrence=anchor.producer_observations[0].occurrence_id
     await review.getByRole('button',{name:'Edit',exact:true}).click()
-    await review.getByText('Link Evidence for your edit (optional)').click()
+    await review.getByText('Link Evidence (optional)').click()
     await review.getByRole('combobox',{name:'Link correction Evidence from this source'}).selectOption(JSON.stringify([anchor.anchor_id,occurrence]))
     await review.getByRole('textbox',{name:'Reviewed value'}).fill('Corrected title 505')
     await review.getByRole('button',{name:'Save edit',exact:true}).click()
@@ -1197,7 +1201,7 @@ test('shared correction Evidence reveals linked Results fields from Markdown UTF
     for(const name of ['title','site']) {
       await page.getByRole('button',{name:new RegExp(`To check ${name} `)}).click()
       await page.getByRole('button',{name:'Edit',exact:true}).click()
-      await page.getByText('Link Evidence for your edit (optional)').click()
+      await page.getByText('Link Evidence (optional)').click()
       await page.getByRole('combobox',{name:'Link correction Evidence from this source'}).selectOption(JSON.stringify([anchor.anchor_id,anchor.producer_observations[0].occurrence_id]))
       await page.getByRole('textbox',{name:'Reviewed value'}).fill(`Corrected ${name}`)
       await page.getByRole('button',{name:'Save edit',exact:true}).click()

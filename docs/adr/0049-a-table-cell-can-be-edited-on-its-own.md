@@ -25,7 +25,7 @@ cell-by-cell review of all of them.
   approved as a whole. Undo restores the extracted cell and reopens it.
 - **Where it shows.** The picked cell's decision offers *Edit* beside *Approve* (`E` in one by one), with the
   typed editor of that cell's field. The picked cell reads as a field: picking it again opens that editor in its
-  place (under the row in a compact table); a cell that cannot be edited is unpicked instead, as before. Saved, the
+  place (in the bar under a compact table); a cell that cannot be edited is unpicked instead, as before. Saved, the
   cell reads *Edited* with *Original:* and *Undo edit*. The Evidence
   sheet of an export adds a row per edited cell, as it does per approved cell.
 
