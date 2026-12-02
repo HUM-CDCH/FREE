@@ -51,6 +51,11 @@ def test_numbered_list_includes_shorter_runs_and_their_unlabelled_continuations(
     raw = passages([text for _, text in parts])
     doc = evidence([replace(p, label=label) for p, (label, _) in zip(raw, parts)])
     assert [i for i, _ in repeated_rows(doc, SourceTools(doc))] == [5, 6, *range(8, len(raw) + 1)]
+    # The same continuation after a real heading is outside the proposed run, so read the whole source.
+    raw[5], raw[6] = replace(raw[5], label="SectionHeader"), replace(raw[6], label="Text")
+    gap = evidence([replace(p, label=label) if i not in (5, 6) else p
+                    for i, (p, (label, _)) in enumerate(zip(raw, parts))])
+    assert repeated_rows(gap, SourceTools(gap)) == []
 
 
 def test_unoffered_address_refuses_the_whole_projection():

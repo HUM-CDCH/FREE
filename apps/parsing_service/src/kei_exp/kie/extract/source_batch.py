@@ -9,6 +9,7 @@ from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.contexts import HEADINGS
 from kei_exp.kie.extract import derived
 from kei_exp.kie.extract.durable import NeedsCall
+from kei_exp.kie.extract.locate import _bounded, _whole_number
 from kei_exp.kie.extract.schema import json_schema, notes
 from kei_exp.kie.extract.source_tools import SourceTools, boundary
 from kei_exp.kie.extract.stages import DOCUMENT, GUARDRAIL, Issue, Link, validated_reading
@@ -25,7 +26,8 @@ item. Page furniture is excluded between segments. Obey each field's scope: a fi
 organization or fact takes only that value even if a segment lists several. A segment that holds a title and
 prose is too broad for the title; a byline with several people is too broad for one name. Use "@17|exact text"
 for the short value inside segment 17, or "@17..22|first words|last words" for a longer partial span.
-Both boundaries must be unique, exact and include all requested characters. You can also give the literal value.
+Both boundaries must be unique, exact and include all requested characters. For a continuous string with NO
+separator between blocks, add ~ to the range address, e.g. "@17..22~". You can also give the literal value.
 Check the document's initial information for requested metadata before returning null. Use the bare @address
 only if the ENTIRE segment is the requested value. Keep numbers and normalized values in their proper types.
 In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
@@ -106,6 +108,10 @@ def repeated_rows(evidence, tools):
         return []  # No proven beginning: read the entire source with the ordinary pointer protocol.
     # Each earlier numbered run brings its Text continuations too, right up to its following heading.
     combined = {i: p for part in candidates if part[0][0] in numbered for i, p in part}
+    # An unoffered body passage between anchors may be part of the preceding item.
+    first, last = min(numbered), max(numbered)
+    if any(i not in combined and p.label not in HEADINGS for i, p in visible if first < i < last):
+        return []
     return sorted(combined.items()) if numbered.keys() <= combined.keys() else []
 
 
@@ -122,8 +128,17 @@ def choice_schema(shapes):
 
 
 def source_link(path, selection, tools):
-    first = selection["spans"][0]
-    p = tools.passages[tools.positions[first["segment"]]]
+    spans = selection["spans"]
+    first = spans[0]
+    passages = [tools.passages[tools.positions[s["segment"]]] for s in spans]
+    p = passages[0]
+    if any(part.table or part.label == "Table" for part in passages):
+        raise ValueError("table evidence needs the cell-aware verifier")
+    if len(spans) > 1 and any(part.precision != "segment" for part in passages):
+        raise ValueError("a continued printing needs segment precision throughout")
+    if selection["value"].isdigit() and (len(spans) != 1 or not _bounded(p.text, first["start"], first["end"])
+            or not _whole_number(p.text, first["start"], first["end"], False)):
+        raise ValueError("a numeric selection must cover the entire printed number")
     location = {"spans": selection["spans"], "raw": "\n".join(selection["raw"])}
     return Link(("records", 0, *path), p.id, p.page, p.bbox_pt, True, "model", precision=p.precision,
                 location=location if p.precision == "segment" else None)
@@ -131,21 +146,23 @@ def source_link(path, selection, tools):
 
 def select_pointer(value, tools, row_ids):
     address, separator, bounds = value.partition("|")
-    match = POINTER.fullmatch(address)
+    tight = address.endswith("~")
+    match = POINTER.fullmatch(address.removesuffix("~"))
     if not match:
         raise ValueError("unrecognized source selection")
     first, last = int(match[1]), int(match[2] or match[1])
     if not 1 <= first <= last <= len(tools.passages) or any(i in row_ids for i in range(first, last + 1)):
         raise ValueError("selection outside the offered body")
     begin, finish = tools.passages[first - 1].id, tools.passages[last - 1].id
+    join = "tight" if tight else None
     if not separator:
-        return tools.extract(begin, finish)
+        return tools.extract(begin, finish, join=join)
     # The separator can itself be printed in an OCR table or title.
     if first == last and bounds in tools.passages[first - 1].text:
         return tools.extract(begin, finish, text=bounds)
     prefix, separate_ends, suffix = bounds.partition("|")
     if separate_ends:
-        return tools.extract(begin, finish, prefix=prefix, suffix=suffix)
+        return tools.extract(begin, finish, prefix=prefix, suffix=suffix, join=join)
     return tools.extract(begin, finish, text=prefix)
 
 
@@ -248,6 +265,7 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
             continue
         try:
             selection = select_pointer(pointer, tools, row_ids)
+            link = source_link((node.name,), selection, tools)
         except (KeyError, ValueError):
             continue
         if node.name in known:
@@ -255,7 +273,7 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
                 continue
             links[:] = [link for link in links if link.path != ("records", 0, node.name)]
         root[node.name] = selection["value"]
-        links.append(source_link((node.name,), selection, tools))
+        links.append(link)
         if isinstance(root, Reading) and isinstance(answer, CapturedAnswer):
             root.sources[(node.name,)] = [answer.source((node.name,), root[node.name])]
 
@@ -328,7 +346,7 @@ def check_boundaries(rows, joins, cuts, field, schema, chat, counter, calls):
     reserve = max(128, 12 * len(keys))
     if counter.request_tokens(system, user, output) + reserve > counter.context_tokens:
         raise ValueError("the list boundary check exceeds the served context")
-    answer, attempts = complete(chat, stage="grounding", record=0, system=system, user=user, schema=output,
+    answer, attempts = complete(chat, stage="arbitration", record=0, system=system, user=user, schema=output,
                                 counter=counter, max_tokens=reserve, minimum_reply_tokens=reserve, require_object=True)
     calls.extend(attempts)
     if not attempts[-1].ok or not isinstance(answer, dict) or set(answer) != set(keys):
@@ -345,7 +363,8 @@ def check_boundaries(rows, joins, cuts, field, schema, chat, counter, calls):
 
 def read_items(rows, shape, field, tools, joins, cuts, numbered):
     labelled = numbered_rows(rows, rows[0][0])
-    joins.difference_update(labelled)
+    if joins.intersection(labelled):
+        raise ValueError("the proposed grouping disagrees with printed row numbers")
     if labelled and any(cuts.values()):
         # Splitting a numbered series inside an item needs a missing printed label. A complete sequence has none.
         raise ValueError("unresolved internal division in a consecutively numbered list")
@@ -431,10 +450,10 @@ def read_source_batch(evidence, schema, chat, counters):
         neighbours = [*rows[max(0,start-1):start], *rows[start+len(chunk):start+len(chunk)+1]]
         spec = ", ".join(f"{name} -> {shape}" for name, shape in shapes.items())
         text = (f"Document: {schema.record_description}\nArray mappings (text field, optional number): {spec}\n"
-                + "\n".join(notes(nodes)) + f"\nHeading: {heading}\nContext only:\n"
+                + "\n".join(notes(nodes, include_undescribed=True)) + f"\nHeading: {heading}\nContext only:\n"
                 + "\n".join(render(idx,p) for idx,p in neighbours) + "\nTHIS BATCH:\n"
                 + "\n".join(render(idx,p) for idx,p in chunk))
-        inputs.append(("grounding", LIST, text, pick_schema, chunk))
+        inputs.append(("arbitration", LIST, text, pick_schema, chunk))
     planned = []
     for stage, system, user, output, chunk in inputs:
         counter = counters["fields" if stage == "record" else "reasoning"]
@@ -478,8 +497,8 @@ def read_source_batch(evidence, schema, chat, counters):
         links.extend(generated_links)
         segments = {}
         if rows:
-            selected = [k for k in shapes if body_answer.get(k) == ROWS]
-            if len(selected) != 1:
+            selected = [n.name for n in nodes if n.type == "array" and body_answer.get(n.name) == ROWS]
+            if len(selected) != 1 or selected[0] not in shapes:
                 return refused("document did not assign the separately read list")
             name = selected[0]
             joins, cuts, numbered = list_boundaries(rows, answers, shapes[name], name)

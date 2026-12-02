@@ -179,7 +179,7 @@ def _field_schema(node: Node) -> dict:
     return {**json_schema(node.children or []), "type": ["object", "null"]}
 
 
-def notes(nodes: Sequence[Node], prefix: str = "") -> list[str]:
+def notes(nodes: Sequence[Node], prefix: str = "", *, include_undescribed: bool = False) -> list[str]:
     """Field descriptions and permitted labels, including nested fields.
 
     Constrained decoding does not put the reply schema in the model's prompt: enum choices must be shown.
@@ -190,9 +190,9 @@ def notes(nodes: Sequence[Node], prefix: str = "") -> list[str]:
         description = node.instruction_description or ""
         if node.allowed_values is not None:
             description += f" Allowed labels: {', '.join(repr(value) for value in node.allowed_values)}; null if unsupported."
-        if description:
-            lines.append(f"- {path}: {description.strip()}")
-        lines.extend(notes(node.children or [], f"{path}."))
+        if description or include_undescribed:
+            lines.append(f"- {path}: {description.strip() or node.type}")
+        lines.extend(notes(node.children or [], f"{path}.", include_undescribed=include_undescribed))
     return lines
 
 
