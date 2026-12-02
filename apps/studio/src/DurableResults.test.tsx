@@ -4,16 +4,18 @@ import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { StrictMode, useEffect, useState, type ComponentProps } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { DurablePage } from 'extraction/durable-types'
+import type { DurableCellReceipt, DurablePage } from 'extraction/durable-types'
 import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { DurableResults } from './DurableResults'
 import { ownsMark } from './durableRailModel'
 import { durableRequest, readDurable, readDurableHistory, readDurableHistorySummary, readValues } from './durableExtractionApi'
+import { reviewDraft } from './durableReviewMachine'
 import { createDurableReader, type DurableReader } from './durableReader'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import { ApiRequestError } from './api'
+import { createCellDrafts, draftScope, type CellDrafts } from './cellDrafts'
 
 vi.mock('./durableExtractionApi',()=>({durableRequest:vi.fn(),readDurable:vi.fn(),readDurableHistory:vi.fn(),readDurableHistorySummary:vi.fn(),readValues:vi.fn(),durableRoot:(id:string)=>`/api/extractions/${id}/durable`}))
 afterEach(()=>{cleanup();vi.resetAllMocks()})
@@ -95,11 +97,12 @@ const historySlot=()=>document.body.appendChild(document.createElement('div'))
 const openDetails=(summary:HTMLElement)=>{const details=summary.closest('details')!;details.open=true;fireEvent(details,new Event('toggle'));return details}
 /** Results with the workspace's reader of its attempt (the real reader over the mocked reads) and its selection
  *  channel, kept across renders; `reader` and `selection` pass ones the test drives. */
-function Results({reader:given,selection:givenSelection,...props}:Omit<ComponentProps<typeof DurableResults>,'reader'|'selection'>&{reader?:DurableReader;selection?:SelectionChannel}) {
+function Results({reader:given,selection:givenSelection,drafts:givenDrafts,...props}:Omit<ComponentProps<typeof DurableResults>,'reader'|'selection'|'drafts'>&{reader?:DurableReader;selection?:SelectionChannel;drafts?:CellDrafts}) {
   const [reader]=useState(()=>given??createDurableReader(props.attempt!))
   const [selection]=useState(()=>givenSelection??createSelectionChannel())
+  const [drafts]=useState(()=>givenDrafts??createCellDrafts())
   useEffect(()=>()=>reader.dispose(),[reader])
-  return <DurableResults {...props} reader={reader} selection={selection}/>
+  return <DurableResults {...props} reader={reader} selection={selection} drafts={drafts}/>
 }
 
 it('follows the latest saved results while the run reads its records, and keeps an open edit',async()=>{
@@ -772,7 +775,7 @@ it('keeps an open draft during snapshot changes and starts a new editor for an e
   vi.mocked(readDurable).mockResolvedValue({state:{extractionId:'extraction',projectId:'project',status:'PAUSED',controlVersion:1,
     snapshotVersion:2,selection:{id:'numeric',ordinal:2},pendingSelection:null,counts:{saved:2,inFlight:0}},page:newPage} as never)
   vi.mocked(readDurableHistorySummary).mockResolvedValue({selections:[],finalizations:[],snapshots:[{id:'one',version:1,valueCount:1},{id:'two',version:2,valueCount:1}]} as never)
-  vi.mocked(durableRequest).mockImplementation(async(url,body)=>body?{revision:1}:url.includes('feedback')?[]:newPage)
+  vi.mocked(durableRequest).mockImplementation(async(url,body)=>body?{revision:1,feedbackVersion:0}:url.includes('feedback')?[]:newPage)
   vi.mocked(readValues).mockImplementation(async(_id,query)=>query.snapshotVersion===1?oldPage:newPage)
   const view=render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE',} as ExtractionAttempt}
     document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
@@ -996,7 +999,7 @@ it.each(['ARTICLE', 'CATALOG'] as const)('reviews ungrounded true and false valu
     reviewCounts: {required: 2, toCheck: 2, approved: 0, edited: 0, rejected: 0}}
   const state = {...pausedState, status: 'COMPLETED'}
   vi.mocked(readDurable).mockImplementation(async () => ({state, page}) as never)
-  vi.mocked(durableRequest).mockResolvedValue({revision: 1})
+  vi.mocked(durableRequest).mockImplementation(async () => ({revision: 1, feedbackVersion: page.feedbackVersion}))
   render(<Results attempt={{extractionId: 'extraction', strategy} as ExtractionAttempt} document={null}
     currentSchema={null} onEvidence={() => {}} />)
   expect(await screen.findByRole('button', {name: /To check leather material false/})).toBeVisible()
@@ -1036,7 +1039,7 @@ it('offers to save the review and open the next document once the last value is 
   const title = {...reviewValue('title', 'First title'), correctionCompatibility: 'compatible'} as unknown as DurablePage['values'][number]
   let page: DurablePage = {...reviewPage(), values: [title], total: 1, reviewCounts: {required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0}}
   vi.mocked(readDurable).mockImplementation(async () => ({state: {...pausedState, status: 'COMPLETED'}, page}) as never)
-  vi.mocked(durableRequest).mockResolvedValue({revision: 1})
+  vi.mocked(durableRequest).mockImplementation(async () => ({revision: 1, feedbackVersion: page.feedbackVersion}))
   const open = vi.fn()
   render(<Results attempt={{extractionId: 'extraction', strategy: 'ARTICLE'} as ExtractionAttempt} document={null}
     currentSchema={null} onEvidence={() => {}} nextReview={{name: 'b.pdf', open}} />)
@@ -1485,20 +1488,20 @@ const skeletPage=(correction:unknown=null,links:unknown[]=[skeletArt,skeletNote]
     {id:'dele',name:'dele',type:'array',children:[{id:'nr',name:'nr',type:'string'},{id:'note',name:'note',type:'string'}]}]}
   const value={id:'v1',recordId:'document',fieldId:'skelet',path:['records',0,'skelet'],selectionId:'original',schemaRevisionId:'schema',node,
     modelValue:{art:'Human',dele:[{nr:'1',note:'Tooth'}]},evidence:[],links,grounding:'grounded',processing:'saved',lineage:[],correction,historicalCorrection:null}
-  return {snapshotVersion,feedbackVersion:0,reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},values:[value],total:1,next:null,coverage:{}} as unknown as DurablePage
+  return {extractionId:'extraction',snapshotVersion,feedbackVersion:0,reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},values:[value],total:1,next:null,coverage:{}} as unknown as DurablePage
 }
-const openSkelet=async(correction:unknown=null,links:unknown[]=[skeletArt,skeletNote],readOnly=false)=> {
+const openSkelet=async(correction:unknown=null,links:unknown[]=[skeletArt,skeletNote],readOnly=false,drafts?:CellDrafts)=> {
   const page=skeletPage(correction,links)
   vi.mocked(readDurable).mockResolvedValue({state:{projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
     selection:{id:'original',ordinal:1},pendingSelection:null,counts:{saved:1,inFlight:0}},page} as never)
   const onEvidence=vi.fn(),selection=createSelectionChannel()
   selection.select('v1',true,'extraction')
-  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={onEvidence} readOnly={readOnly}/>)
+  const view=render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={onEvidence} readOnly={readOnly} drafts={drafts}/>)
   await screen.findByRole('region',{name:'Review skelet'})
-  return {onEvidence,marks:()=>selection.snapshot().marks!,selection,page}
+  return {onEvidence,marks:()=>selection.snapshot().marks!,selection,page,view}
 }
 
-it('picks a part of a composite value: its mark, its Evidence, and back to the whole value',async()=>{
+it('picks a part of a composite value: its mark, its Evidence, and its own editor when picked again',async()=>{
   const {onEvidence,marks,selection}=await openSkelet()
   expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s0',undefined,skeletArt)
   // Each linked part is its own mark; the open value outlines them all.
@@ -1510,10 +1513,15 @@ it('picks a part of a composite value: its mark, its Evidence, and back to the w
   expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s2_r1_c1',undefined,skeletNote)
   expect(note()).toHaveAttribute('aria-pressed','true')
   expect(marks().selected).toBe(tooth)
-  // A part with no link shows none; picking the chosen part again chooses the whole value.
+  // A part with no link shows none; picking the chosen cell again edits it, and it stays the chosen one.
   expect(screen.getByRole('button',{name:'skelet › dele › #1 › nr: 1, to check'})).toHaveAttribute('title','Source not found')
   fireEvent.click(note())
-  expect(marks().selected).toBe('v1')
+  const editor=screen.getByRole('textbox',{name:'Reviewed value'})
+  expect(editor).toHaveValue('Tooth')
+  expect(marks().selected).toBe(tooth)
+  fireEvent.keyDown(editor,{key:'Escape'})
+  expect(screen.queryByRole('textbox',{name:'Reviewed value'})).toBeNull()
+  expect(note()).toHaveAttribute('aria-pressed','true')
   // A part's mark selects its value and that part.
   act(()=>{selection.select(tooth,false,'extraction')})
   await waitFor(()=>expect(note()).toHaveAttribute('aria-pressed','true'))
@@ -1558,34 +1566,45 @@ it('reveals each linked cell in a long Sections value when its Evidence is click
 it('shows approval only for the saved cell at its named snapshot',async()=>{
   const {page}=await openSkelet()
   const path=['records',0,'skelet','dele',0,'note']
-  vi.mocked(durableRequest).mockImplementation((async(url:string,body?:unknown)=>{
-    if(body!==undefined)return {id:'correction',revision:1,feedbackVersion:1,included:false}
-    expect(url.endsWith('/values/v1?snapshotVersion=1')).toBe(true)
-    return {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1}]}
-  }) as never)
+  cellSaves(page)
   fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
   fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Approve'}))
   expect(await screen.findByRole('button',{name:'skelet › dele › #1 › note: Tooth, approved'})).toHaveAttribute('aria-pressed','true')
   expect(screen.getByRole('button',{name:'skelet › dele › #1 › nr: 1, to check'})).toBeEnabled()
   expect(vi.mocked(durableRequest)).toHaveBeenCalledWith('/api/extractions/extraction/durable/values/v1/cells',
     {snapshotVersion:1,expectedRevision:0,path,approved:true})
-  expect(screen.queryByText(/accepted, not read/i)).toBeNull()
+  expect(durableRequest).toHaveBeenCalledOnce()
+  expect(readDurable).toHaveBeenCalledOnce()
+  expect(readValues).not.toHaveBeenCalled()
+})
+
+it('edits one cell from its own decision: the save names the cell and its value, and the other cells stay to check',async()=>{
+  const {page}=await openSkelet()
+  const path=['records',0,'skelet','dele',0,'note']
+  cellSaves(page)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  const decision=()=>within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'}))
+  fireEvent.click(decision().getByRole('button',{name:'Edit'}))
+  fireEvent.change(decision().getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Molar'}})
+  fireEvent.click(decision().getByRole('button',{name:'Save'}))
+  expect(await screen.findByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'})).toHaveAttribute('aria-pressed','true')
+  expect(vi.mocked(durableRequest)).toHaveBeenCalledWith('/api/extractions/extraction/durable/values/v1/cells',
+    {snapshotVersion:1,expectedRevision:0,path,value:'Molar'})
+  expect(decision().getByRole('button',{name:'Undo edit'})).toBeEnabled()
+  expect(screen.getByRole('button',{name:'skelet › dele › #1 › nr: 1, to check'})).toBeEnabled()
 })
 
 it('one-by-one advances to the next unread cell only once the current approval is saved',async()=>{
   const {page}=await openSkelet(null,[skeletArt,{...skeletNote,verbatim:false}])
-  let acknowledge!: (value: unknown)=>void
-  const writing=new Promise(resolve=>{acknowledge=resolve})
-  const path=['records',0,'skelet','dele',0,'nr']
-  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined ? writing
-    : {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1}]}) as never)
+  const writing=Promise.withResolvers<void>()
+  cellSaves(page,writing.promise)
   fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
   const selectedCell=()=>screen.getByRole('button',{name:'skelet › dele › #1 › nr: 1, to check'})
   expect(selectedCell()).toHaveAttribute('aria-pressed','true')
   fireEvent.keyDown(selectedCell(),{key:'a'})
   await screen.findByText('Saving your decision…')
   expect(selectedCell()).toHaveAttribute('aria-pressed','true')
-  acknowledge({id:'cell',revision:1,feedbackVersion:1,included:false})
+  writing.resolve()
   await waitFor(()=>expect(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth, to check'})).toHaveAttribute('aria-pressed','true'))
 })
 
@@ -1624,15 +1643,28 @@ it.each([false, true])('uses the selected cell’s approval for its explanation 
   }
 })
 
-/** Each cell save of `page`'s value answers with its receipt once `gate` opens; a read of the value after it holds
- *  every cell saved so far. Returns the saves requested. */
+function cellReceipt(cells: DurableCellReceipt['cells'], overrides: Partial<DurableCellReceipt> = {}): DurableCellReceipt {
+  return {id:'00000000-0000-4000-8000-000000000001',extractionId:'extraction',valueId:'v1',snapshotVersion:1,baseFeedbackVersion:0,feedbackVersion:1,
+    baseRevision:0,revision:1,included:false,review:null,action:'PENDING',cells,
+    tableCounts:{eligible:2,approved:cells.filter(cell=>cell.state==='approved').length,edited:cells.filter(cell=>cell.state==='edited').length},...overrides}
+}
+
 const cellSaves=(page:DurablePage,gate?:Promise<unknown>)=> {
-  const saves:{path?:unknown[];paths?:unknown[][]}[]=[]
-  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:{path?:unknown[];paths?:unknown[][]})=> {
-    if(!body)return {...page,feedbackVersion:saves.length,values:[{...page.values[0],approvedCells:saves.flatMap(save=>save.paths??[save.path]),reviewRevision:saves.length}]}
+  type CellWrite = {path?: (string|number)[]; paths?: (string|number)[][]; value?: string; approved?: boolean; expectedRevision:number}
+  const saves:CellWrite[]=[]
+  vi.mocked(durableRequest).mockImplementation((async(url:string,body:CellWrite)=> {
+    if(!url.endsWith('/cells') || !body) throw new Error('Unexpected follow-up read: '+url)
     saves.push(body)
+    const cells = (body.paths ?? [body.path!]).map(path=>body.value===undefined
+      ? {path,state:body.approved?'approved' as const:'pending' as const}
+      : {path,state:'edited' as const,value:body.value})
+    const version=page.feedbackVersion+saves.length
+    const receipt=cellReceipt(cells,{valueId:page.values[0]!.id,snapshotVersion:page.snapshotVersion,baseRevision:body.expectedRevision,
+      revision:body.expectedRevision+1,baseFeedbackVersion:version-1,feedbackVersion:version,
+      tableCounts:{eligible:2,approved:saves.filter(write=>write.approved).reduce((n,write)=>n+(write.paths?.length??1),0),
+        edited:saves.filter(write=>write.value!==undefined).length}})
     await gate
-    return {id:'cell',revision:saves.length,feedbackVersion:saves.length,included:false}
+    return receipt
   }) as never)
   return saves
 }
@@ -1686,9 +1718,7 @@ it('labels top-level values and nested parts consistently across the header and 
   const page={...base,values:[...base.values,extra],total:2,reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0}} as unknown as DurablePage
   vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,status:'COMPLETED'},page} as never)
   const path=['records',0,'skelet','dele',0,'nr']
-  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined
-    ? {id:'cell',revision:1,feedbackVersion:1,included:false}
-    : {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1},extra]}) as never)
+  cellSaves(page)
   render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}}/>)
   expect(await screen.findByText('of 2 values checked')).toBeVisible()
   fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
@@ -1706,7 +1736,7 @@ it('labels top-level values and nested parts consistently across the header and 
   expect(screen.getByText('of 2 values checked')).toBeVisible()
 
   // Whole-value approvals leave unapproved cells clearly labelled as cells left.
-  const approvedAllPage={...page,reviewCounts:{required:2,toCheck:0,approved:2,edited:0,rejected:0},
+  const approvedAllPage={...page,feedbackVersion:2,reviewCounts:{required:2,toCheck:0,approved:2,edited:0,rejected:0},
     values:[{...page.values[0],approvedCells:[path],correction:{revision:2,feedbackVersion:2,decision:{action:'APPROVED'}}},{...extra,correction:{revision:1,feedbackVersion:2,decision:{action:'APPROVED'}}}]} as unknown as DurablePage
   vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,status:'COMPLETED',feedbackVersion:2},page:approvedAllPage} as never)
   fireEvent.focus(window)
@@ -1721,7 +1751,7 @@ it.each([['the list',false],['one-by-one review',true]] as const)('keeps the sav
   vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,snapshotVersion:2},page:live} as never)
   vi.mocked(readDurableHistorySummary).mockResolvedValue({selections:[],snapshots:[],
     finalizations:[{id:'final',snapshotVersion:1,feedbackVersion:0}]} as never)
-  // The saved review's read is pending; a read after it is of the snapshot's live decisions.
+  // The saved review's read is pending; it is the only read of a cut: a saved review is not read again for the save.
   vi.mocked(readValues).mockReturnValueOnce(historicalRead.promise).mockResolvedValue({...live,feedbackVersion:1})
   const saves=cellSaves(live,gate.promise)
   render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
@@ -1736,8 +1766,8 @@ it.each([['the list',false],['one-by-one review',true]] as const)('keeps the sav
   await act(async()=>historicalRead.resolve(historical as DurablePage))
   await screen.findByText(/Showing saved results 1 · reviewed/)
   await act(async()=>gate.resolve())
-  await waitFor(()=>expect(readValues).toHaveBeenCalledTimes(2))
   await act(async()=>{})
+  expect(readValues).toHaveBeenCalledOnce()
   expect(screen.getByText(/Showing saved results 1 · reviewed/)).toBeVisible()
   expect(screen.queryByRole('heading',{name:'Second title'})).toBeNull()
 })
@@ -1935,7 +1965,7 @@ it.each(['on','off'] as const)('takes a pending value link %s its page once unde
   const release=reader.wantPages()
   await waitFor(()=>expect(reader.snapshot().latestPage).not.toBeNull())
   selection.select(where==='on'?'b':'z',true,'extraction')
-  render(<StrictMode><DurableResults reader={reader} attempt={article} document={null} currentSchema={null} onEvidence={onEvidence} selection={selection}/></StrictMode>)
+  render(<StrictMode><DurableResults reader={reader} drafts={createCellDrafts()} attempt={article} document={null} currentSchema={null} onEvidence={onEvidence} selection={selection}/></StrictMode>)
   expect(await screen.findByRole('region',{name:where==='on'?'Review b':'Review z'})).toBeVisible()
   if(where==='on')expect(onEvidence).toHaveBeenCalledExactlyOnceWith('b-anchor',undefined,expect.objectContaining({precision:'segment'}))
   else expect(durableRequest).toHaveBeenCalledOnce()
@@ -2292,7 +2322,8 @@ it('advances to a remaining priority value when a table cell approval settles a 
     values:[linked('a',0,false,approvedA),linked('b',1,false,approvedB),tableValue(approvedCell),linked('d',3,false,false),linked('e',4,true,false),reading]}) as DurablePage
   vi.mocked(readDurable).mockImplementation((async()=>({state:pausedState,page:currentPage()})) as never)
   vi.mocked(durableRequest).mockImplementation((async(url:string,body?:unknown)=>{
-    if(url.endsWith('/cells')){approvedCell=true;return {id:'cell',revision:1,feedbackVersion:3,included:false}}
+    if(url.endsWith('/cells')){approvedCell=true;return cellReceipt([{path:['records',2,'items',0,'nr'],state:'approved'}],
+      {valueId:'t',action:'APPROVED',tableCounts:{eligible:1,approved:1,edited:0},baseFeedbackVersion:2,feedbackVersion:3})}
     if(!body)return {...currentPage(),values:[tableValue(approvedCell)]}
     const id=url.split('/').pop()!
     if(id==='a')approvedA=true
@@ -2422,14 +2453,15 @@ it('advances into a remaining priority value when polling observes a table cell 
     values:[linked('a',0,false,approvedA),linked('b',1,false,approvedB),tableValue(approvedCell),linked('d',3,false,false),linked('e',4,true,false),reading]}) as DurablePage
   const attempt={extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt
   const reader=createDurableReader(attempt)
-  const reloadCell=Promise.withResolvers<DurablePage>()
+  const ackCell=Promise.withResolvers<void>()
   vi.mocked(readDurable).mockImplementation((async()=>({
     state:{...pausedState,feedbackVersion:Number(approvedA)+Number(approvedB)+Number(approvedCell)},
     page:currentPage(),
   })) as never)
   vi.mocked(durableRequest).mockImplementation((async(url:string,body?:unknown)=>{
-    if(url.endsWith('/cells')){approvedCell=true;return {id:'cell',revision:1,feedbackVersion:3,included:false}}
-    if(!body)return reloadCell.promise
+    if(url.endsWith('/cells')){approvedCell=true;await ackCell.promise;return cellReceipt([{path:['records',2,'items',0,'nr'],state:'approved'}],
+      {valueId:'t',action:'APPROVED',tableCounts:{eligible:1,approved:1,edited:0},baseFeedbackVersion:2,feedbackVersion:3})}
+    if(!body)throw new Error('Unexpected read: '+url)
     const id=url.split('/').pop()!
     if(id==='a')approvedA=true
     if(id==='b')approvedB=true
@@ -2448,7 +2480,7 @@ it('advances into a remaining priority value when polling observes a table cell 
   await act(async()=>{await reader.refresh()})
   expect(screen.queryByText(/You approved/)).toBeNull()
 
-  await act(async()=>{reloadCell.resolve({...currentPage(),values:[tableValue(true)]})})
+  await act(async()=>{ackCell.resolve()})
   expect(await screen.findByRole('heading',{name:'Article title or Cited title'})).toBeVisible()
   await waitFor(()=>expect(screen.getByText(/You approved/).closest('[role="status"]')).toHaveTextContent(/You approved 3 marked “Not an exact match”/))
 })
@@ -2815,4 +2847,251 @@ it('shows the changes the chat proposes on their values, opening their record, u
   view.rerender(shown(null))
   expect(screen.queryByText('rejected')).toBeNull()
   expect(screen.getByText('Second title')).not.toHaveClass('text-danger')
+})
+
+it('E edits an unreviewed cell of a value approved as a whole, as its Edit button says',async()=>{
+  const page=skeletPage({revision:1,decision:{action:'APPROVED',included:false,evidence:[]}},[skeletArt,{...skeletNote,verbatim:true}])
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page} as never)
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Review one by one'}))
+  const card=within(screen.getByRole('region',{name:'Review skelet'}))
+  const cell=card.getByRole('button',{name:new RegExp('^'+noteCell+': Tooth')})
+  if(cell.getAttribute('aria-pressed')!=='true')fireEvent.click(cell)
+  fireEvent.keyDown(card.getByRole('heading',{name:'Tooth'}),{key:'e'})
+  expect(await card.findByRole('textbox',{name:'Reviewed value'})).toHaveValue('Tooth')
+})
+
+it('a whole edit after a cell decision starts as guidance, as any whole edit does',()=>{
+  const cells={revision:2,decision:{action:'PENDING',included:false,evidence:[],approvedCells:[],editedCells:[{path:cellPath('note'),value:'Molar'}]}}
+  const value={...skeletPage(cells).values[0],editedCells:cells.decision.editedCells}
+  expect(reviewDraft(value as never).included).toBe(true)
+  // A whole decision saved as not included keeps that choice.
+  expect(reviewDraft({...value,correction:{revision:3,decision:{action:'EDITED',value:{art:'Human',dele:[]},included:false,evidence:[]}}} as never).included).toBe(false)
+})
+
+it('does not advertise Enter to save a whole group or table, whose editor breaks the line',async()=>{
+  await openSkelet()
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet'})).getByRole('button',{name:'Edit'}))
+  expect(screen.getByRole('button',{name:'Save edit'})).not.toHaveAttribute('title')
+})
+
+it('keeps the value typed for a cell when its save is refused, through the reload of the saved cells',async()=>{
+  const {page}=await openSkelet()
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},
+    page:{...page,feedbackVersion:1,values:[{...page.values[0],reviewRevision:1}]}} as never)
+  vi.mocked(durableRequest).mockRejectedValueOnce(new ApiRequestError('Another view saved a newer correction.',409,'conflict'))
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  expect(await screen.findByText('Another view saved a newer correction.')).toBeVisible()
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+  // What is typed after the refusal is what the reload keeps.
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Upper molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
+  await waitFor(()=>expect(screen.queryByText('Another view saved a newer correction.')).toBeNull())
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Upper molar')
+})
+
+it('gives the saved cell the keyboard focus its editor held, in the list',async()=>{
+  const {page}=await openSkelet()
+  cellSaves(page)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  const input=screen.getByRole('textbox',{name:'Reviewed value'})
+  input.focus()
+  fireEvent.change(input,{target:{value:'Molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await waitFor(()=>expect(screen.getByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'})).toHaveFocus())
+})
+
+it('names the passage of an edited cell as what was extracted there, never as the reviewed table',async()=>{
+  const page=skeletPage(null),path=cellPath('note')
+  const value={...page.values[0],editedCells:[{path,value:'Molar'}]}
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page:{...page,values:[value]}} as never)
+  const selection=createSelectionChannel()
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={()=>{}}/>)
+  await waitFor(()=>expect(selection.snapshot().marks?.savedLinks?.length).toBeGreaterThan(0))
+  const marks=selection.snapshot().marks!
+  const mark=marks.savedLinks!.find(saved=>JSON.stringify(saved.link.resultPath)===JSON.stringify(path))!
+  expect(mark.key).toBe(value.id+'#'+JSON.stringify(path))
+  expect(marks.describe.get(mark.key)).toMatchObject({name:'skelet › dele › #1 › note (extracted)',value:'Tooth',word:null})
+})
+
+it('gives the cell the keyboard focus its Undo held, in the list',async()=>{
+  const path=cellPath('note')
+  const page=skeletPage(null),edited={...page.values[0],approvedCells:[],editedCells:[{path,value:'Molar'}],reviewRevision:1}
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page:{...page,values:[edited]}} as never)
+  const selection=createSelectionChannel()
+  selection.select('v1',true,'extraction')
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={()=>{}}/>)
+  await screen.findByRole('region',{name:'Review skelet'})
+  vi.mocked(durableRequest).mockResolvedValue(cellReceipt([{path,state:'pending'}],{baseRevision:1,revision:2}))
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'}))
+  const undo=within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Undo edit'})
+  undo.focus()
+  fireEvent.click(undo)
+  await waitFor(()=>expect(screen.getByRole('button',{name:/^skelet › dele › #1 › note: Tooth/})).toHaveFocus())
+})
+
+it('keeps what was typed for a cell through the undo of an approval another view made',async()=>{
+  const {page}=await openSkelet()
+  const path=cellPath('note')
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},
+    page:{...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1}]}} as never)
+  vi.mocked(durableRequest).mockRejectedValueOnce(new ApiRequestError('Another view saved a newer correction.',409,'conflict'))
+    .mockResolvedValue(cellReceipt([{path,state:'pending'}],{baseRevision:1,revision:2,baseFeedbackVersion:1,feedbackVersion:2}))
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Upper molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await screen.findByText('Another view saved a newer correction.')
+  fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
+  // The cell is approved by the other view: its approval is undone first, and the draft is still there after.
+  fireEvent.click(await screen.findByRole('button',{name:'Undo approval'}))
+  await waitFor(()=>expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Upper molar'))
+})
+
+const editNote=(text:string)=> {
+  fireEvent.click(screen.getByRole('button',{name:`${noteCell}: Tooth`}))
+  fireEvent.click(within(screen.getByRole('group',{name:`Decision for ${noteCell}`})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:text}})
+}
+
+it.each([false,true])('checks a lost write response without repeating it, including after a failed recovery read: %s',async failFirst=>{
+  const {page}=await openSkelet()
+  vi.mocked(durableRequest).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  if(failFirst)vi.mocked(readDurable).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},page:{...page,feedbackVersion:1,
+    values:[{...page.values[0],editedCells:[{path:cellPath('note'),value:'Molar'}],reviewRevision:1}]}} as never)
+  editNote('Molar')
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  if(failFirst){
+    await screen.findByText(/Saved cells could not be synchronized/)
+    fireEvent.click(screen.getByRole('button',{name:'Reload saved result'}))
+  }
+  expect(await screen.findByText(/The saved cells match your change/)).toBeVisible()
+  expect(await screen.findByText('Saved value: Molar')).toBeVisible()
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+  expect(durableRequest).toHaveBeenCalledOnce()
+  expect(readDurable).toHaveBeenCalledTimes(failFirst?3:2)
+})
+
+it('preserves new text entered after switching review mode while a cell save was in flight',async()=>{
+  const {page}=await openSkelet(), gate=Promise.withResolvers<void>()
+  const saves=cellSaves(page,gate.promise)
+  editNote('Molar')
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
+  const editing=screen.queryByRole('textbox',{name:'Reviewed value'})
+  if(!editing) fireEvent.click(within(screen.getByRole('group',{name:`Decision for ${noteCell}`})).getByRole('button',{name:/^Edit/}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Upper molar'}})
+  await act(async()=>gate.resolve())
+  expect(await screen.findByText('Saved value: Molar')).toBeVisible()
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Upper molar')
+  expect(saves).toHaveLength(1)
+})
+
+it('leaves the text kept for a cell alone when Escape is pressed while its editor is not shown',async()=>{
+  const drafts=createCellDrafts(),{page,marks}=await openSkelet(null,undefined,false,drafts)
+  const note=marks().savedLinks!.find(saved=>saved.link===skeletNote)!.key,path=cellPath('note')
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},
+    page:{...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1}]}} as never)
+  vi.mocked(durableRequest).mockRejectedValueOnce(new ApiRequestError('Another view saved a newer correction.',409,'conflict'))
+  fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
+  editNote('Upper molar')
+  fireEvent.click(screen.getByRole('button',{name:'Save and next'}))
+  await screen.findByText('Another view saved a newer correction.')
+  fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
+  // The other view approved the cell: its editor is hidden behind Undo approval, so Escape has no edit to cancel.
+  fireEvent.keyDown(await screen.findByRole('button',{name:'Undo approval'}),{key:'Escape'})
+  expect(drafts.get(draftScope('extraction',1),note)).toBe('Upper molar')
+})
+
+it('keeps what is typed for a cell when Results is mounted anew with the same drafts',async()=>{
+  // Document History opens another review cut of the Extraction and comes back: the rail mounts Results anew each time.
+  const drafts=createCellDrafts(),first=await openSkelet(null,undefined,false,drafts)
+  editNote('Mol')
+  first.view.unmount()
+  await openSkelet(null,undefined,false,drafts)
+  fireEvent.click(screen.getByRole('button',{name:`${noteCell}: Tooth`}))
+  fireEvent.click(within(screen.getByRole('group',{name:`Decision for ${noteCell}`})).getByRole('button',{name:'Edit'}))
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Mol')
+})
+
+it('closes the cell editor in History and restores its draft only for the original snapshot',async()=>{
+  const live=skeletPage(null,undefined,2),drafts=createCellDrafts(),selection=createSelectionChannel()
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,snapshotVersion:2},page:live} as never)
+  vi.mocked(readDurableHistorySummary).mockResolvedValue({selections:[],finalizations:[],snapshots:[{id:'one',version:1,valueCount:1},{id:'two',version:2,valueCount:1}]} as never)
+  vi.mocked(readValues).mockResolvedValue(skeletPage())
+  const saves=cellSaves(live)
+  render(<Results drafts={drafts} selection={selection} attempt={article} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
+  fireEvent.click(await screen.findByRole('button',{name:/^To check skelet (?!›)/}))
+  editNote('Molar')
+  const note=selection.snapshot().marks!.savedLinks!.find(saved=>saved.link===skeletNote)!.key
+  fireEvent.click(await screen.findByRole('button',{name:'Open results 1'}))
+  await screen.findByText(/Showing saved results 1/)
+  expect(screen.queryByRole('textbox',{name:'Reviewed value'})).toBeNull()
+  expect(saves).toHaveLength(0)
+  expect(drafts.get(draftScope('extraction',2),note)).toBe('Molar')
+  fireEvent.click(screen.getByRole('button',{name:'Show the latest results'}))
+  fireEvent.click(await screen.findByRole('button',{name:/^To check skelet (?!›)/}))
+  fireEvent.click(screen.getByRole('button',{name:`${noteCell}: Tooth`}))
+  fireEvent.click(within(screen.getByRole('group',{name:`Decision for ${noteCell}`})).getByRole('button',{name:'Edit'}))
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await waitFor(()=>expect(saves).toEqual([expect.objectContaining({snapshotVersion:2,path:cellPath('note'),value:'Molar'})]))
+})
+
+it('keeps a whole-value edit on the revision it was typed against when another view saves the value meanwhile',async()=>{
+  const page=reviewPage()
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page} as never)
+  vi.mocked(durableRequest).mockRejectedValue(new Error('Another view saved a newer correction.'))
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:/^To check a First title/}))
+  fireEvent.click(screen.getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Mine'}})
+  const theirs={...page.values[0]!,correction:{revision:1,decision:{action:'EDITED',value:'Theirs',included:true,evidence:[]}}}
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},page:{...page,feedbackVersion:1,values:[theirs,...page.values.slice(1)]}} as never)
+  fireEvent.focus(window)
+  await waitFor(()=>expect(readDurable).toHaveBeenCalledTimes(2))
+  await act(async()=>{})
+  // The save replaces the whole field: it is refused, as before, rather than silently replacing the other view's value.
+  fireEvent.click(screen.getByRole('button',{name:'Save edit'}))
+  await waitFor(()=>expect(durableRequest).toHaveBeenCalledWith('/api/extractions/extraction/durable/values/a',expect.objectContaining({expectedRevision:0,value:'Mine'})))
+  expect(await screen.findByText('Another view saved a newer correction.')).toBeVisible()
+})
+
+it('reads an opened result again after a read that failed, so Export does not wait for good',async()=>{
+  const page=reviewPage(1)
+  const approved={...page.values[0]!,correction:{revision:1,decision:{action:'APPROVED',value:'First title',included:false,evidence:[]}}}
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,snapshotVersion:2},page:reviewPage(2)} as never)
+  vi.mocked(readDurableHistorySummary).mockResolvedValue({selections:[],finalizations:[],snapshots:[{id:'one',version:1,valueCount:3}]} as never)
+  vi.mocked(readValues).mockResolvedValueOnce(page).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    .mockResolvedValue({...page,feedbackVersion:1,values:[approved,...page.values.slice(1)]} as DurablePage)
+  vi.mocked(durableRequest).mockResolvedValue({id:'correction-a',revision:1,feedbackVersion:1,included:false})
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Open results 1'}))
+  await screen.findByText(/Showing saved results 1/)
+  fireEvent.click(screen.getByRole('button',{name:/^To check a First title/}))
+  fireEvent.click(screen.getByRole('button',{name:'Approve'}))
+  await waitFor(()=>expect(readValues).toHaveBeenCalledTimes(2))
+  fireEvent.click(screen.getByRole('button',{name:'More result actions'}))
+  expect(screen.getByRole('menuitem',{name:'Export…'})).toBeDisabled()
+  await waitFor(()=>expect(screen.getByRole('menuitem',{name:'Export…'})).toBeEnabled(),{timeout:4000})
+  expect(readValues).toHaveBeenCalledTimes(3)
+})
+
+it('shows in the open review what another view saved for its value, and goes on from that revision',async()=>{
+  const {page}=await openSkelet()
+  const path=cellPath('note')
+  fireEvent.click(screen.getByRole('button',{name:`${noteCell}: Tooth`}))
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},
+    page:{...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[path],reviewRevision:1}]}} as never)
+  fireEvent.focus(window)
+  // The cell stays picked and shows the other view's approval; its undo is saved against the revision read.
+  expect(await screen.findByRole('button',{name:`${noteCell}: Tooth, approved`})).toHaveAttribute('aria-pressed','true')
+  vi.mocked(durableRequest).mockResolvedValue(cellReceipt([{path,state:'pending'}],{baseRevision:1,revision:2,baseFeedbackVersion:1,feedbackVersion:2}))
+  fireEvent.click(screen.getByRole('button',{name:'Undo approval'}))
+  await waitFor(()=>expect(durableRequest).toHaveBeenCalledWith(expect.stringMatching(/\/cells$/),{snapshotVersion:1,expectedRevision:1,path,approved:false}))
 })

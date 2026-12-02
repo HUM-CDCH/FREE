@@ -79,6 +79,7 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
   const upNext = forwardItems(queue, key, blocked).slice(0, 3)
   const name = fieldWords(part?.name ?? current.name)
   const trail = article ? name : `${recordLabel} › ${name}`
+  const editorId = `editor-${current.key}`
   const count = (text: string) => <span className="font-normal tabular-nums text-ink-muted">{text}</span>
   return (
     <div className="flex flex-col gap-3.5 bg-surface px-4 pt-3.5 pb-4.5">
@@ -125,9 +126,9 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
         </p>
         {editing ? (
           <fieldset disabled={locked} className="m-0 min-w-0 border-0 p-0">
-            <ReviewedValueEditor node={node} initial={current.value} tall onCancel={onCancelEdit}
-              onTypedSave={onTypedEdit}
-              saveLabel="Save and next" onSave={(value) => onDecide('EDITED', value)} />
+            {/* The field stands where the value was shown, in its type. */}
+            <ReviewedValueEditor formId={editorId} node={node} initial={current.value} onCancel={onCancelEdit} onTypedSave={onTypedEdit}
+              fieldClass="-mx-2 -my-1 rounded-md px-2 py-1 text-display font-bold" onSave={(value) => onDecide('EDITED', value)} />
           </fieldset>
         ) : (
           <>
@@ -147,8 +148,17 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
             {canApproveWhole && !current.disagreement && <Button variant="outline-positive" size="md" className="col-span-2 h-11" onClick={() => onDecide('APPROVED')}>
               <ApprovedGlyph className="text-current" />{pick?.parts.size ? 'Approve value' : 'Approve'} and next {!part?.reviewable && <Kbd>A</Kbd>}
             </Button>}
-            <Button size="md" className="h-11 @max-[264px]:col-span-1" onClick={onEdit}><EditedGlyph className="text-current" />Edit <Kbd>E</Kbd></Button>
+            <Button size="md" className="h-11 @max-[264px]:col-span-1" onClick={onEdit}><EditedGlyph className="text-current" />Edit {!(part?.reviewable && !part.approved) && <Kbd>E</Kbd>}</Button>
             <Button variant="outline-danger" size="md" className="h-11" onClick={() => onDecide('REJECTED')}><RejectedGlyph className="text-current" />Reject <Kbd>R</Kbd></Button>
+          </div>
+        )}
+        {/* Save and Cancel take the decision's rows, so the card keeps its height while the value is edited. */}
+        {editing && (
+          <div className="grid grid-cols-2 gap-2">
+            <Button type="submit" form={editorId} variant="outline-positive" size="md" className={`h-11 ${canApproveWhole && !current.disagreement ? 'col-span-2' : ''}`}>
+              <ApprovedGlyph className="text-current" />Save and next {node?.type !== 'array' && node?.type !== 'object' && <Kbd>↵</Kbd>}
+            </Button>
+            <Button size="md" className={`h-11 ${canApproveWhole && !current.disagreement ? 'col-span-2' : ''}`} onClick={onCancelEdit}>Cancel <Kbd>Esc</Kbd></Button>
           </div>
         )}
         {ownerDecided && (

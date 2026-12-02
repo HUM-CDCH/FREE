@@ -105,11 +105,15 @@ export const durableValueSchema = z.object({
 })
 export type DurableValue = z.infer<typeof durableValueSchema>
 export type ResultPath = z.infer<typeof resultPathSchema>
-/** One cell (`path`) or several (`paths`, e.g. a row or every cell) approved or undone in one correction. */
+/** One cell (`path`) or several (`paths`, e.g. a row or every cell) approved or undone in one correction; or, with
+ *  `value`, the one cell at `path` edited to the researcher's own value. An undo clears a cell's approval or its edit. */
 export const durableCellApprovalSchema = z.object({
   snapshotVersion: z.number().int().positive(), expectedRevision: z.number().int().nonnegative(),
-  path: resultPathSchema.min(1).optional(), paths: z.array(resultPathSchema.min(1)).min(1).optional(), approved: z.boolean(),
+  path: resultPathSchema.min(1).optional(), paths: z.array(resultPathSchema.min(1)).min(1).optional(), approved: z.boolean().optional(),
+  value: z.union([z.string().refine(text => text.trim() !== '', 'Enter a value.'), z.number(), z.boolean()]).optional(),
 }).strict().refine(input => (input.path === undefined) !== (input.paths === undefined), 'Name one path or several paths.')
+  .refine(input => (input.approved === undefined) !== (input.value === undefined) && (input.value === undefined || input.path !== undefined),
+    'Approve or undo cells, or edit one cell.')
 
 export const durableCorrectionSchema = z.object({
   expectedRevision: z.number().int().nonnegative(), snapshotVersion: z.number().int().positive(),

@@ -454,6 +454,7 @@ it('rereads values after finalization at the same versions and keeps finalized s
   await reader.refresh()
   expect(reader.snapshot().state?.latestFinalization?.id).toBe('final-1')
 
+  reader.dispose()
   // Focus/poll finalization from another session also reloads values.
   const other = start(seed('COMPLETED'))
   other.reader.wantPages()
@@ -483,4 +484,29 @@ it('gives a key a new controller when it comes back after none', async () => {
   expect(made).toHaveLength(2)
   expect(result.current).toBe(made[1])
   expect(made[1]!.dispose).not.toHaveBeenCalled()
+})
+
+it('a cell save during a head poll survives its late response and the next poll downloads no values', async () => {
+  const delayed = held(), path = ['rows', 0, 'amount']
+  const first = { ...page(), values: [{ id: 'table', reviewRevision: 0 }],
+    reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 } }
+  let phase = 'initial'
+  const server = serve(url => url !== root ? Response.json(first) : phase === 'polling' ? delayed.answer()
+    : Response.json(state('PAUSED', phase === 'initial' ? 1 : 2, 1, phase === 'initial' ? 0 : 1)))
+  const { reader } = start(seed('PAUSED'))
+  reader.wantPages()
+  await flush()
+  phase = 'polling'
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  reader.acceptCell({ id: crypto.randomUUID(), extractionId: id, valueId: 'table', snapshotVersion: 1, baseRevision: 0,
+    revision: 1, baseFeedbackVersion: 0, feedbackVersion: 1, included: false, cells: [{ path, state: 'edited', value: 9 }],
+    action: 'APPROVED', tableCounts: { approved: 0, edited: 1, eligible: 1 }, review: null })
+  delayed.answers[0]!(Response.json(state('PAUSED', 2, 1, 0)))
+  await flush()
+  expect(reader.snapshot().latestPage).toMatchObject({ feedbackVersion: 1, values: [{ editedCells: [{ path, value: 9 }] }] })
+  phase = 'saved'
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  expect(server.requests.filter(url => url.includes('/values'))).toHaveLength(1)
 })

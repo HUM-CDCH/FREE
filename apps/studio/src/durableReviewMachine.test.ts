@@ -83,4 +83,24 @@ describe('retained value review',()=> {
     expect(requests).toEqual([{expectedRevision:0,snapshotVersion:7,action:'EDITED',value:true,included:true,evidence:[]},{expectedRevision:1,snapshotVersion:7,action:'EDITED',value:true,included:true,evidence:[]}])
     actor.stop()
   })
+
+  it('goes on from a newer revision read for its value: taken at rest, compared with a kept draft, ignored while saving',async()=> {
+    const value={id:'value',modelValue:'read',correction:null,historicalCorrection:null} as DurablePage['values'][number]
+    const newer={...value,correction:{revision:3,decision:{action:'EDITED',value:'other view',included:true,evidence:[]}}} as DurablePage['values'][number]
+    let answer=()=>{}
+    vi.stubGlobal('fetch',vi.fn(()=>new Promise<Response>(resolve=>{answer=()=>resolve(Response.json({error:{message:'Another view saved a newer correction.'}},{status:409}))})))
+    const actor=createActor(durableReviewMachine,{input:{extractionId:'extraction',value,snapshotVersion:7}}).start()
+    actor.send({type:'rebase',value:newer})
+    expect(actor.getSnapshot().context).toMatchObject({value:newer,draft:{value:'other view'},comparing:false})
+    actor.send({type:'edit',draft:{value:'mine',included:true,evidence:[]}})
+    actor.send({type:'save',action:'EDITED'})
+    const newest={...newer,correction:{...newer.correction,revision:4}} as DurablePage['values'][number]
+    actor.send({type:'rebase',value:newest})
+    expect(actor.getSnapshot().context.value).toBe(newer)
+    answer()
+    await waitFor(actor,s=>s.matches('editing')&&s.context.error!==null)
+    actor.send({type:'rebase',value:newest})
+    expect(actor.getSnapshot().context).toMatchObject({value:newest,draft:{value:'mine'},comparing:true})
+    actor.stop()
+  })
 })

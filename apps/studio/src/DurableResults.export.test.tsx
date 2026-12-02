@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useEffect, useState, type ComponentProps } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { DurableResults } from './DurableResults'
 import { createDurableReader } from './durableReader'
 import { createSelectionChannel } from './selectionChannel'
-import { durableRequest, readDurable, readDurableHistory } from './durableExtractionApi'
+import { createCellDrafts } from './cellDrafts'
+import { durableRequest, readDurable, readDurableHistory, readValues } from './durableExtractionApi'
 import { downloadDurableExport } from './durableExport'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 
@@ -18,20 +19,21 @@ vi.mock('./durableExport', () => ({ downloadDurableExport: vi.fn() }))
 afterEach(() => { cleanup(); vi.resetAllMocks() })
 
 /** Results with the workspace's reader of its attempt (the real reader over the mocked reads) and its channel. */
-function Results(props: Omit<ComponentProps<typeof DurableResults>, 'reader' | 'selection'>) {
+function Results(props: Omit<ComponentProps<typeof DurableResults>, 'reader' | 'selection' | 'drafts'>) {
   const [reader] = useState(() => createDurableReader(props.attempt!))
   const [selection] = useState(createSelectionChannel)
+  const [drafts] = useState(createCellDrafts)
   useEffect(() => () => reader.dispose(), [reader])
-  return <DurableResults {...props} reader={reader} selection={selection} />
+  return <DurableResults {...props} reader={reader} selection={selection} drafts={drafts} />
 }
 
 const title = { id: 'title', recordId: 'record', fieldId: 'title', path: ['records', 0, 'title'], selectionId: 'selection', schemaRevisionId: 'schema',
   node: { id: 'title', name: 'title', type: 'string' }, modelValue: 'Grave 8', evidence: [], links: [], grounding: 'ungrounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null }
 const finds = { ...title, id: 'finds', fieldId: 'finds', path: ['records', 0, 'finds'], node: { id: 'finds', name: 'finds', type: 'array', children: [{ id: 'name', name: 'name', type: 'string' }] }, modelValue: [{ name: 'Nadel' }] }
 
-function renderResults(values: unknown[] = [title, finds]) {
-  const page = { snapshotVersion: 1, feedbackVersion: 0, status: 'PAUSED', finalization: null,
-    reviewCounts: { required: values.length, toCheck: values.length, approved: 0, edited: 0, rejected: 0 },
+function renderResults(values: unknown[] = [title, finds], toCheck = values.length) {
+  const page = { extractionId: 'extraction', snapshotVersion: 1, feedbackVersion: 0, status: 'PAUSED', finalization: null,
+    reviewCounts: { required: values.length, toCheck, approved: values.length - toCheck, edited: 0, rejected: 0 },
     values, total: values.length, next: null, coverage: {} }
   const state = { extractionId: 'extraction', projectId: 'project', status: 'PAUSED', strategy: 'CATALOG',
     controlVersion: 1, snapshotVersion: 1, feedbackVersion: 0,
@@ -152,4 +154,84 @@ it('offers no export while nothing is saved yet', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'More result actions' }))
   expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeDisabled()
   expect(screen.getByRole('menuitem', { name: 'Export…' })).toHaveAttribute('title', 'Nothing saved to export yet')
+})
+
+const findPath = ['records', 0, 'finds', 0, 'name']
+const findApproved = { id: 'cell', extractionId: 'extraction', valueId: 'finds', snapshotVersion: 1,
+  baseRevision: 0, revision: 1, baseFeedbackVersion: 0, feedbackVersion: 1, included: false, review: null,
+  cells: [{ path: findPath, state: 'approved' }], action: 'APPROVED', tableCounts: { eligible: 1, approved: 1, edited: 0 } }
+
+async function approveFind() {
+  fireEvent.click(await screen.findByRole('button', { name: /^To check finds › #1 › name/i }))
+  fireEvent.click(within(screen.getByRole('group', { name: 'Decision for finds › #1 › name' })).getByRole('button', { name: 'Approve' }))
+}
+
+it('exports the approved cell with its decision version and counts directly from the acknowledgement', async () => {
+  renderResults([finds])
+  vi.mocked(durableRequest).mockResolvedValue(findApproved)
+  await approveFind()
+  await screen.findByRole('button', { name: 'finds › #1 › name: Nadel, approved' })
+  await openOptions()
+  fireEvent.click(screen.getByRole('button', { name: 'Excel workbook' }))
+  await waitFor(() => expect(downloadDurableExport).toHaveBeenCalledOnce())
+  expect(vi.mocked(downloadDurableExport).mock.calls[0]![0].page).toMatchObject({ feedbackVersion: 1,
+    reviewCounts: { approved: 1, toCheck: 0 }, values: [{ approvedCells: [findPath] }] })
+  expect(readDurable).toHaveBeenCalledOnce()
+  expect(durableRequest).toHaveBeenCalledOnce()
+  expect(readValues).not.toHaveBeenCalled()
+})
+
+it.each([false, true])('recovers a missing decision about another value before exporting or finalizing (first sync fails: %s)', async failFirst => {
+  renderResults([title, finds])
+  const first = await (vi.mocked(readDurable).mock.results[0]!.value as Promise<{ state: Record<string, unknown>; page: Record<string, unknown> }>)
+  const saved = { ...first.page, feedbackVersion: 2, reviewCounts: { required: 2, approved: 2, edited: 0, rejected: 0, toCheck: 0 },
+    values: [{ ...title, correction: { id: 'theirs', revision: 1, decision: { action: 'APPROVED', included: false, evidence: [] } } },
+      { ...finds, approvedCells: [findPath], reviewRevision: 1, correction: { id: 'cell', revision: 1, decision: { action: 'APPROVED', approvedCells: [findPath], included: false, evidence: [] } } }] }
+  vi.mocked(durableRequest).mockResolvedValue({ ...findApproved, baseFeedbackVersion: 1, feedbackVersion: 2 })
+  const sync = Promise.withResolvers<never>()
+  vi.mocked(readDurable).mockReturnValueOnce(sync.promise)
+  await approveFind()
+  await waitFor(() => expect(readDurable).toHaveBeenCalledTimes(2))
+  fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+  expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Mark as reviewed' })).toBeNull()
+  const read = { state: { ...first.state, feedbackVersion: 2 }, page: saved } as never
+  if (failFirst) {
+    await act(async () => sync.reject(new TypeError('Failed to fetch')))
+    expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeDisabled()
+    vi.mocked(readDurable).mockResolvedValue(read)
+    fireEvent.click(screen.getByRole('button', { name: 'Reload saved result' }))
+    await waitFor(() => expect(readDurable).toHaveBeenCalledTimes(3))
+  } else {
+    await act(async () => sync.resolve(read))
+  }
+  await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeEnabled())
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Export…' }))
+  fireEvent.click(screen.getByRole('button', { name: 'CSV file' }))
+  await waitFor(() => expect(downloadDurableExport).toHaveBeenCalledOnce())
+  expect(vi.mocked(downloadDurableExport).mock.calls[0]![0].page).toMatchObject(saved)
+  expect(durableRequest).toHaveBeenCalledOnce()
+})
+
+it('waits for the results read after a whole-value decision too, for Export and Mark as reviewed', async () => {
+  const approved = { ...title, correction: { revision: 1, decision: { action: 'APPROVED', value: 'Grave 8', included: false, evidence: [] } } }
+  // Everything is checked: the read offers both actions.
+  renderResults([approved], 0)
+  fireEvent.click(within(await screen.findByRole('region', { name: 'Record 1, all checked' })).getByRole('button', { expanded: false }))
+  fireEvent.click(screen.getByRole('button', { name: /^Approved title/ }))
+  expect(screen.getByRole('button', { name: 'Mark as reviewed' })).toBeVisible()
+  const first = await (vi.mocked(readDurable).mock.results[0]!.value as Promise<{ state: Record<string, unknown>; page: Record<string, unknown> }>)
+  vi.mocked(durableRequest).mockImplementation((async (url: string, body?: unknown) => body !== undefined
+    ? { id: 'undo', revision: 2, feedbackVersion: 1, included: false } : url.endsWith('/history') ? { corrections: [] } : []) as never)
+  let land!: (read: unknown) => void
+  vi.mocked(readDurable).mockReturnValueOnce(new Promise(resolve => { land = resolve }) as never)
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+  // The undo is saved and not in the read shown: its counts still say everything is checked.
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark as reviewed' })).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+  expect(screen.getByRole('menuitem', { name: 'Export…' })).toHaveAttribute('title', 'Saving your decision…')
+  await act(async () => land({ state: { ...first.state, feedbackVersion: 1 }, page: { ...first.page, feedbackVersion: 1, values: [{ ...title, reviewRevision: 2 }],
+    reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 } } }))
+  expect(screen.getByRole('menuitem', { name: 'Export…' })).toBeEnabled()
+  expect(screen.queryByRole('button', { name: 'Mark as reviewed' })).toBeNull()
 })

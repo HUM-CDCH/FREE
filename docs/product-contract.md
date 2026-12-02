@@ -45,7 +45,10 @@ FREE's normative product and safety contract is:
    individual table-cell approval belongs to its result snapshot and Decision
    Version. The researcher can reopen it in another browser. Other cells keep
    their own review state. One decision version can approve or undo several
-   named cells, each still an individual approval. A whole-table decision alone cannot establish
+   named cells, each still an individual approval. A researcher can instead edit one
+   cell to their own value: the edit is that cell's decision, bound like an
+   approval; the reviewed value and its exports carry it, and undoing it restores
+   the extracted cell. A whole-table decision alone cannot establish
    individual cell approvals. A concurrent write reports a conflict. Review is finalized only by an explicit action on one named
    result snapshot and decision version, never by saving a correction, and
    finalizing never freezes the Extraction. When an Article's source is read
@@ -269,7 +272,7 @@ JSON property names relative to that field. For example, `["a.b"]` addresses the
 literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
 addresses the entire field value. `part` is a dotted display label. An internal
 path that cannot be resolved against the producing schema fails the JSON export.
-Typed columns and JSON fields stay typed. Individually approved table cells appear on the XLSX `Evidence` sheet alongside their parent field rows (unless the whole parent field is edited or rejected). Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
+Typed columns and JSON fields stay typed. Individually approved and edited table cells appear on the XLSX `Evidence` sheet alongside their parent field rows, including fields with a Value Disagreement (unless the whole parent field is edited or rejected). A manually edited cell retains its extracted anchors in the extracted-evidence column. Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
 
 ## Pipeline reference
 

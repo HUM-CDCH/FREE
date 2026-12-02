@@ -12,6 +12,7 @@ import { nodesToTemplate } from 'extraction/schema'
 import { countTemplateFields } from '../shared/template'
 import type { PinnedExtractionSource, DurableReviewProgress } from './durableExtractionApi'
 import { DurableResults } from './DurableResults'
+import { createCellDrafts } from './cellDrafts'
 import { durableRailModel, reviewState, statusLine } from './durableRailModel'
 import RailChat, { type NextReview, type RailChatProps } from './RailChat'
 import RegenerateDialog from './RegenerateDialog'
@@ -227,6 +228,8 @@ function RightRail({
   // Results draws its status line and ⓘ ⋯ in the header's free width, where they stand in for the view's title.
   const [chatActionsSlot, setChatActionsSlot] = useState<HTMLDivElement | null>(null)
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
+  // Text typed for a cell outlives Results, which is mounted anew for each review cut (its key below).
+  const [cellDrafts] = useState(createCellDrafts)
   const scopeWord = recordScope?.value ? RECORD_SCOPE_WORDS[recordScope.value].short.toLowerCase() : null
   const schemaDetail = schemaSnap.view === 'generating' ? 'Generating…'
     : schemaReady ? [`${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`, scopeWord].filter(Boolean).join(' · ')
@@ -412,6 +415,7 @@ function RightRail({
           reader={inspection.reader}
           connectionShown={inspection.reader === latestReader}
           initialCut={inspection.cut}
+          drafts={cellDrafts}
           document={parsedDocument}
           documentRevisionId={sourceRepresentationId}
           currentSchema={currentSchemaRevision}

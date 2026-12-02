@@ -28,10 +28,14 @@ export type RunProgress = {
 export type FieldPreview = {capture:string;record?:number|null;values:Record<string,unknown>;open:(string|number)[][]}
 
 /** One scalar part of an object or list value (a nested field, a table cell, a list entry) at its full result path, with
- *  the model link located to exactly that path. `key` names it among the marks: its value's id and its path. */
-export type ValuePart = { key: string; path: readonly (string | number)[]; name: string; value: unknown; link: EvidenceLink | null; reviewable?: boolean; approved?: boolean }
+ *  the model link located to exactly that path. `key` names it among the marks: its value's id and its path. A cell the
+ *  researcher decided is `approved`: as read, or (`edited`) with their own value in place of the `extracted` one. */
+export type ValuePart = { key: string; path: readonly (string | number)[]; name: string; value: unknown; link: EvidenceLink | null; reviewable?: boolean; approved?: boolean; edited?: boolean; extracted?: unknown; readLink?: EvidenceLink | null }
 
 export const partKey = (valueId: string, path: readonly (string | number)[]) => `${valueId}#${JSON.stringify(path)}`
+/** The keys of the cells the researcher decided, approved or edited. */
+export const decidedCells = (value: RetainedValue) =>
+  new Set([...value.approvedCells ?? [], ...value.editedCells?.map(edit => edit.path) ?? []].map(path => partKey(value.id, path)))
 /** The value a mark key names, itself or through one of its parts (value ids are digests, never with `#`). */
 export const markValueId = (key: string) => key.split('#', 1)[0]!
 /** Whether the mark keyed `key` is the selection `selected`'s: the value itself, or one of its parts. The value's
@@ -88,6 +92,10 @@ export function valueParts(value: RetainedValue): ValuePart[] {
   const eligible = action === 'EDITED' || action === 'REJECTED' ? [] : tableCellReview(value).paths
   const cells = new Set(eligible.map(path=>JSON.stringify(path)))
   const approvals = new Set(value.approvedCells?.map(path=>JSON.stringify(path)))
+  const edits = new Set(value.editedCells?.map(edit=>JSON.stringify(edit.path)))
+  // A cell edit names its cell, and a chosen reading its place: every other cell stays at the model's own index, with
+  // its link.
+  const byCell = action !== 'EDITED'
   // Two readings are the same whatever their keys' order; an unedited value's parts are the model's own.
   // shortcut: an edited list's moved, resized or repeated items and a row with one edited cell lose their links; upgrade
   // when an edit carries each item's model index.
@@ -99,7 +107,8 @@ export function valueParts(value: RetainedValue): ValuePart[] {
     const place = JSON.stringify(path)
     parts.push({key: partKey(value.id, path), path, name: name.join(' › '), value: at,
       link: kept && same(at, read) ? links.get(place)?.[0] ?? null : null,
-      reviewable: cells.has(place), approved: cells.has(place) && approvals.has(place)})
+      reviewable: cells.has(place), approved: cells.has(place) && (approvals.has(place) || edits.has(place)),
+      ...(cells.has(place) && edits.has(place) ? {edited: true, extracted: read, readLink: links.get(place)?.[0] ?? null} : {})})
   }
   const walk = (node: SchemaNode, at: unknown, read: unknown, path: (string | number)[], name: string[], kept: boolean) => {
     const field = (from: unknown, child: string) => from && typeof from === 'object' ? (from as Record<string, unknown>)[child] : null
@@ -108,7 +117,7 @@ export function valueParts(value: RetainedValue): ValuePart[] {
       const items = Array.isArray(at) ? at : [], reads = Array.isArray(read) ? read : [], unchanged = same(items, read)
       items.forEach((item, index) => {
         const model = reads[index], once = (list: unknown[]) => list.filter(each => same(each, item)).length === 1
-        const keep = kept && (unchanged || items.length === reads.length && same(item, model) && once(items) && once(reads))
+        const keep = kept && (byCell || unchanged || items.length === reads.length && same(item, model) && once(items) && once(reads))
         if (!node.children) part([...path, index], [...name, `#${index + 1}`], item, model, keep)
         else for (const child of node.children) walk(child, field(item, child.name), field(model, child.name), [...path, index, child.name], [...name, `#${index + 1}`, child.name], keep)
       })
@@ -160,7 +169,9 @@ export type ReviewEvidenceLink = EvidenceLink & {readonly occurrenceIds?: readon
 /** The whole value's Evidence: an edit uses only its own correction Evidence. */
 export function valueEvidenceLink(value: RetainedValue): ReviewEvidenceLink | null {
   const decision = value.correction?.decision
-  if (decision?.action !== 'EDITED') return value.links[0] ?? null
+  // A passage that printed a cell the researcher edited is not the reviewed value's Evidence.
+  const edited = new Set(value.editedCells?.map(edit => JSON.stringify(edit.path)))
+  if (decision?.action !== 'EDITED') return value.links.find(link => !edited.has(JSON.stringify(link.resultPath))) ?? null
   const evidence = decision.evidence?.[0]
   return evidence ? {resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds} : null
 }
@@ -205,8 +216,9 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
   const composite = !part && (value.node.type === 'object' || value.node.type === 'array')
   // The reason is the extracted value's, read from the model's own link whatever was decided since: an edit shows its
   // correction Evidence and a rejection no doubt, and neither may move the value in the review order.
-  const read = part ? part.link : value.links[0] ?? null
-  const inexact = read && reviewLinkDoubt(read, part ? part.value : linkedModelValue(value, read), document)
+  // An edited cell shows no Evidence, yet its reason stays the extracted cell's, read from the model's own link.
+  const read = part ? (part.edited ? part.readLink ?? null : part.link) : value.links[0] ?? null
+  const inexact = read && reviewLinkDoubt(read, part ? (part.edited ? part.extracted : part.value) : linkedModelValue(value, read), document)
   const reason = value.processing !== 'saved' ? null : disagreement ? 'Different readings in the source'
     : composite ? null : !read ? 'Source not found' : inexact ? 'Not an exact match' : null
   return {
@@ -249,8 +261,8 @@ export function durableRailModel(page: DurablePage, document: ParsedDocument | n
       const parts = valueParts(value).filter((part) => part.value != null && part.value !== '')
       row.parts = parts.map((part) => ({
         ...durableRailRow(value, document, part),
-        key: part.key, name: part.name, resultPath: [...part.path], value: part.value, extracted: part.value,
-        kind: part.reviewable ? (part.approved ? 'approved' : 'to-check') : row.kind,
+        key: part.key, name: part.name, resultPath: [...part.path], value: part.value, extracted: part.edited ? part.extracted : part.value,
+        kind: part.reviewable ? (part.edited ? 'edited' : part.approved ? 'approved' : 'to-check') : row.kind,
         ...(part.reviewable ? { cell: true as const } : {}),
       }))
     } else if ((row.kind === 'edited' || row.kind === 'rejected') && !row.disagreement && (value.node.type === 'object' || value.node.type === 'array')) {

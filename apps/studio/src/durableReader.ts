@@ -1,16 +1,22 @@
+import { applyCellReceipt } from './resultsState'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { DurablePage } from 'extraction/durable-types'
+import type { DurablePage, DurableCellReceipt } from 'extraction/durable-types'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { ApiRequestError } from './api'
 import { readDurable, type DurableState } from './durableExtractionApi'
 import { EXTRACTION_UNAVAILABLE, MONITOR_DISCONNECTED } from './useExtraction'
 
+/** Only the submitted paths and operation are needed to check an interrupted write. */
+export type UnconfirmedCellChange = { valueId: string; expectedRevision: number; keys: readonly string[]; approved?: boolean; value?: unknown }
 /** What one Extraction's reader last accepted. */
 export type DurableReading = {
   /** The head state; null until the first read. */
   state: DurableState | null
   /** Every value of the latest results, read only while a page consumer wants them. */
   latestPage: DurablePage | null
+  /** A confirmed local decision can outlive a Results mount before its recovery read finishes. */
+  cellFeedbackFloor?: number
+  cellReads?: ReadonlyMap<number, { token: number; message: string; attempt?: UnconfirmedCellChange }>
   /** Why the latest values could not be read; `latestPage` stays the one before. */
   pageError: string | null
   /** `reconnecting` reads on with backoff; `failed` reads again only through `refresh()`. */
@@ -51,7 +57,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
   let inFlight: AbortController | null = null, again = false, forced = false, forcePage = false, suspended = false
   /** The newest receipt's controlVersion: an observation below it was read before that command answered. */
   let firstFieldRead: number | undefined
-  let floor = -1
+  let floor = -1, cellReadToken = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   /** `refresh()` calls the next read answers. */
   let waiting: (() => void)[] = []
@@ -64,7 +70,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
   const live = () => ACTIVE.has(reading.state?.status ?? seed.executionStatus) || Boolean(reading.state?.pendingResume)
   /** Read soon: the run, or the server's awaited assessment of its current snapshot, can change by itself. */
   const quick = () => live() || Boolean(reading.state?.assessmentAwaited)
-  const behind = () => !reading.latestPage || reading.state !== null &&
+  const behind = () => !reading.latestPage || reading.latestPage.feedbackVersion < (reading.cellFeedbackFloor ?? 0) || reading.state !== null &&
     (reading.latestPage.snapshotVersion !== reading.state.snapshotVersion || reading.latestPage.feedbackVersion !== reading.state.feedbackVersion
       || (reading.latestPage.assessmentVersion ?? 0) !== (reading.state.assessmentVersion ?? 0)
       || (reading.state.latestFinalization !== undefined
@@ -98,7 +104,8 @@ export function createDurableReader(seed: ExtractionAttempt) {
     if (state.controlVersion < floor || previous && older(state, previous)) return publish({ connection: 'connected', error: null })
     publish({
       state: previous && JSON.stringify(previous) === JSON.stringify(state) ? previous : state,
-      latestPage: page,
+      latestPage: reading.latestPage && page?.snapshotVersion === reading.latestPage.snapshotVersion
+        && page.feedbackVersion < reading.latestPage.feedbackVersion ? reading.latestPage : page,
       pageError: pageError === undefined ? null : pageError instanceof Error ? pageError.message : 'Unable to update saved results.',
       connection: 'connected', error: null,
     })
@@ -109,7 +116,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
     inFlight = controller; waiting = []; forced = false; forcePage = false; reads += 1
     let delay: number | null = null, resumes = false
     try {
-      const next = await readDurable(id, controller.signal, reading.latestPage, consumers > 0, acceptState, reloadPage)
+      const next = await readDurable(id, controller.signal, reading.latestPage, consumers > 0, state => { acceptState(state); return reading.latestPage }, reloadPage)
       if (disposed) return
       failures = 0
       accept(next)
@@ -177,6 +184,34 @@ export function createDurableReader(seed: ExtractionAttempt) {
         listen()
         trigger()
       })
+    },
+    beginCellRead(snapshotVersion: number, message: string, attempt?: UnconfirmedCellChange) {
+      const token = ++cellReadToken
+      publish({ cellReads: new Map(reading.cellReads).set(snapshotVersion, { token, message, attempt }) })
+      return token
+    },
+    finishCellRead(snapshotVersion: number, token: number, error?: string) {
+      const pending = reading.cellReads?.get(snapshotVersion)
+      if (pending?.token !== token) return
+      const cellReads = new Map(reading.cellReads)
+      if (error) cellReads.set(snapshotVersion, { ...pending, message: error })
+      else cellReads.delete(snapshotVersion)
+      publish({ cellReads })
+    },
+    acceptCell(receipt: DurableCellReceipt) {
+      if (disposed || receipt.extractionId !== id || !reading.latestPage) return null
+      const page = applyCellReceipt(reading.latestPage, receipt)
+      if (!page) {
+        if (receipt.feedbackVersion > (reading.cellFeedbackFloor ?? 0)) publish({ cellFeedbackFloor: receipt.feedbackVersion })
+        return null
+      }
+      const state = reading.state
+      publish({ latestPage: page, pageError: null, cellFeedbackFloor: Math.max(reading.cellFeedbackFloor ?? 0, receipt.feedbackVersion),
+        ...(state && state.feedbackVersion === receipt.baseFeedbackVersion
+          ? { state: { ...state, feedbackVersion: receipt.feedbackVersion,
+              ...(state.snapshotVersion === receipt.snapshotVersion ? { latestFinalization: receipt.review
+                ? { id: receipt.review.id, feedbackVersion: receipt.review.feedbackVersion } : null } : {}) } } : {}) })
+      return page
     },
     acceptReceipt(receipt: ControlReceipt) {
       if (disposed) return

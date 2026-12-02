@@ -2,7 +2,7 @@ import { passesFilter, rowText, supportNote } from './reviewVocabulary'
 import { expect, it } from 'vitest'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import type { DurablePage, EvidenceLink } from 'extraction/durable-types'
-import { durableRailModel, durableRailRow, markValueId, ownsMark, partKey, reviewPriority, valueParts, type RetainedValue } from './durableRailModel'
+import { decidedCells, durableRailModel, durableRailRow, valueEvidenceLink, markValueId, ownsMark, partKey, reviewPriority, valueParts, type RetainedValue } from './durableRailModel'
 import { assessmentNotes, checkReason, hasPriority, oneByOneQueue, rowReason } from './reviewQueue'
 import { partState } from './partReview'
 
@@ -401,6 +401,35 @@ it('shows a single-pass list leaf code located as rule-linked, and an uncited le
   const [nr,note]=valueParts(saved)
   expect(durableRailRow(saved,null,nr).chip).toEqual({text:'linked',style:'rule'})
   expect(durableRailRow(saved,null,note).chip?.text).toBe('no source')
+})
+
+it('shows a cell edit as that cell decided with the researcher\'s value, every other cell keeping its link',()=> {
+  const node={id:'finds',name:'finds',type:'array' as const,children:[{id:'nr',name:'nr',type:'string' as const},{id:'note',name:'note',type:'string' as const}]}
+  const link=(...path:(string|number)[])=>({evidenceAnchorId:'a_p1_s1',resultPath:['records',0,'finds',...path],precision:'cell'}) as unknown as RetainedValue['links'][number]
+  const path=['records',0,'finds']
+  const saved=value({id:'v1',fieldId:'finds',path,node,modelValue:[{nr:'x1',note:'Bowl'},{nr:'x1',note:'Bowl'}],
+    links:[link(0,'nr'),link(0,'note'),link(1,'nr'),link(1,'note')],
+    approvedCells:[[...path,1,'nr']],editedCells:[{path:[...path,0,'note'],value:'Cup'}]} as Partial<RetainedValue>)
+  // Equal rows stay apart: the edit names its cell by its path.
+  expect(valueParts(saved).map(part=>[part.name,part.value,part.link!==null,part.approved,part.edited??false,part.extracted])).toEqual([
+    ['finds › #1 › nr','x1',true,false,false,undefined],['finds › #1 › note','Cup',false,true,true,'Bowl'],
+    ['finds › #2 › nr','x1',true,true,false,undefined],['finds › #2 › note','Bowl',true,false,false,undefined]])
+  expect(durableRailModel({values:[saved]} as unknown as DurablePage,null).records[0]!.rows[0]!.parts!.map(row=>[row.kind,row.value,row.extracted]))
+    .toEqual([['to-check','x1','x1'],['edited','Cup','Bowl'],['approved','x1','x1'],['to-check','Bowl','Bowl']])
+  expect([...decidedCells(saved)]).toEqual([partKey('v1',[...path,1,'nr']),partKey('v1',[...path,0,'note'])])
+  // What Check first learns from the edit is the extracted cell's reason: its inexact link, not a missing one.
+  const inexact=value({...saved,links:[{...link(0,'note'),verbatim:false} as RetainedValue['links'][number]]})
+  const edited=valueParts(inexact).find(part=>part.edited)!
+  expect([edited.link,durableRailRow(inexact,null,edited).reason]).toEqual([null,'Not an exact match'])
+  // A reading chosen beside the edit leaves every unchanged cell its link too.
+  const chosen=value({...saved,correction:{revision:2,decision:{action:'APPROVED',included:false,evidence:[],choices:[{path:['x'],value:1}],
+    value:[{nr:'x1',note:'Bowl'},{nr:'x1',note:'Bowl'}]}}} as Partial<RetainedValue>)
+  expect(valueParts(chosen).map(part=>part.link!==null)).toEqual([true,false,true,true])
+  // The value's own Evidence is never the passage of a cell the researcher edited.
+  const only=value({...saved,links:[link(0,'note')]})
+  expect([valueEvidenceLink(only),valueEvidenceLink(saved)?.resultPath]).toEqual([null,[...path,0,'nr']])
+  const unlinked=value({...saved,links:[]})
+  expect(durableRailRow(unlinked,null,valueParts(unlinked).find(part=>part.edited)).reason).toBe('Source not found')
 })
 
 it('links an edited value\'s parts only where the model read the same item at the same path',()=> {
