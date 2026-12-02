@@ -13,7 +13,7 @@ from kei_exp.kie.extract import models
 from kei_exp.workflows import durable_extract as worker
 
 
-@pytest.mark.parametrize("context,reading", [("full", True), ("full", False), ("bounded", True)])
+@pytest.mark.parametrize("context,reading", [("full", True), ("full", False), ("bounded", True), ("full", None)])
 @pytest.mark.parametrize("adapter", ["instruct", "codex-cli", "claude-code"])
 def test_explicit_article_settings_are_frozen_and_restored_without_serializer_conflicts(monkeypatch,context,reading,adapter):
     from kei_exp.kie.extract.models import ExtractModel
@@ -35,7 +35,9 @@ def test_explicit_article_settings_are_frozen_and_restored_without_serializer_co
                 self.saved={"configuration":deepcopy(value)}
             return deepcopy(self.saved)
     lease=Lease()
-    if reading:
+    if reading is None:
+        del lease.state["selection"]["resolved"]["options"]["article"]
+    elif reading:
         lease.state["selection"]["resolved"]["options"]["article"]["reading"] = "source_batch"
     request,router=worker.effective(lease)
     captured=deepcopy(lease.saved)

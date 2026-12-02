@@ -155,6 +155,9 @@ def effective(lease):
         request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]),options=options)
         return request, Router(**{role: chat_for(provider) for role,provider in pinned["models"].items()})
     options = selected["resolved"]["options"]
+    if options.get("strategy") == "article" and "article" not in options:
+        # Studio now pins every new reader. An older unresolved selection predates the batch default.
+        options = {**options, "article": {"grounding_overflow": "windows"}}
     request = ExtractRequest.model_validate({"schema": selected["schemaTree"], "options": options})
     models = {}
     for role, key in routes(request.options).items():

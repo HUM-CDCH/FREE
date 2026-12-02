@@ -325,7 +325,12 @@ the support judgment is `unavailable` if there are Evidence links and
   Article whose root no value context answered (`article_root_unanswered: ...`)
   rather than retain an all-null root.
 - Article extracts the document as one object, which may contain arrays; `options.article` holds its settings.
-  Article version 22 grounds in one call the claims that fit its input and reply budgets. A claim answers with its
+  New full-source semantic methods on instruction models pin `reading: "source_batch"`. The body and eligible
+  repeated-list passages can be read in parallel. The reader materializes accepted selections from canonical text and
+  keeps their evidence. A closed selection can display its text during streaming. After batch acceptance, selected
+  links are saved while other values pass through semantic verification. A rejected selection retries the literal
+  document reader. Earlier pinned methods continue using their original reader.
+  Article version 23 grounds in one call the remaining claims that fit its input and reply budgets. A claim answers with its
   primary evidence; the context attributing a list item or nested object is asked once for that item's claims and
   retained on each of them, and a claim of the record itself carries none. The model's evidence stays primary: a word
   a hyphen splits at a page or column end is cited with its other half as context, whichever half was chosen, and a

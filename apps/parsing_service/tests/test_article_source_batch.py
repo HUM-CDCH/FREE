@@ -16,18 +16,23 @@ SCHEMA = Schema.model_validate({"recordDescription": "A museum ledger", "schemaN
 def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_block():
     raw = passages(["Museum ledger", "Inventory", "Copper jug. Tin cup.", "Inscribed clay", "tablet. Glass bead.",
                     *[f"Stamped object {i}." for i in range(10)]])
-    doc = evidence([replace(p, label="List-item" if i >= 2 else "SectionHeader") for i, p in enumerate(raw)])
+    doc = evidence([replace(p, label=("Text" if i == 4 else "List-item") if i >= 2 else "SectionHeader")
+                    for i, p in enumerate(raw)])
     doc = replace(doc, withheld=(replace(raw[-1], index=99, id="p1_s99", text="", label="Picture"),))
     def reply(system, user, schema):
+        if "Opening alone:" in user:
+            assert "Opening alone: tablet." in user
+            return {"5": "continuation"}
         if "THIS BATCH:" in user:
             assert "Copper jug. Tin cup." in user and "Inscribed clay" in user
-            return {"array": "entries", "number": "absent", "joins": [{"row": 5, "through": "tablet."}], "cuts": [{"row": 3, "before": "Tin cup."}]}
+            return {"array": "entries", "number": "absent", "joins": [], "cuts": [
+                {"row": 3, "before": "Tin cup."}, {"row": 5, "before": "Glass bead."}]}
         assert "Museum ledger" in user
         return {"title": "@1", "entries": "@rows"}
     counter = WordCounter()
     root, links, sources, calls, issues = read_source_batch(doc, SCHEMA, CountingChat(reply),
                                                            {"fields": counter, "reasoning": counter})
-    assert not issues and len(calls) == 2
+    assert not issues and len(calls) == 3
     assert [row["description"] for row in root["entries"][:4]] == [
         "Copper jug.", "Tin cup.", "Inscribed clay tablet.", "Glass bead."]
     assert all(row["number"] is None for row in root["entries"])

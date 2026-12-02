@@ -144,8 +144,11 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     if batch:
         from kei_exp.kie.extract.source_batch import read_source_batch
         batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(evidence, schema, chat, counter)
-        if batch_root is not None and durable:
-            retain(batch_root, [], batch_segments, batch_links, _primary_ranges(evidence.passages))
+        if batch_root is not None:
+            # Literal array items in the body retain their full reading context. Bulk items have narrower sources.
+            batch_segments = _item_segments(batch_root, contexts, {}) | batch_segments
+            if durable:
+                retain(batch_root, [], batch_segments, batch_links, _primary_ranges(evidence.passages))
 
     fallback = None
     if batch_root is None and method.context == "full":

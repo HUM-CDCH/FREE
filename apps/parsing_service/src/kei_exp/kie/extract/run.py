@@ -195,7 +195,10 @@ def main(argv: list[str] | None = None) -> int:
     chosen = {role: key for role in ("fields", "reasoning") if (key := getattr(args, role))}
     request = ExtractRequest.model_validate({"schema": json.loads(args.schema.read_text(encoding="utf-8")),
                                              "options": {"strategy": args.strategy, "models": chosen or None}})
-    json.dump(extract(args.run_dir, request, chats_for(request.options)), sys.stdout, ensure_ascii=False, indent=2)
+    chat = chats_for(request.options)
+    if request.options.article is not None and not extraction_models.supports_source_batch(chat.fields, request.options.article):
+        request.options.article = request.options.article.model_copy(update={"reading": None})
+    json.dump(extract(args.run_dir, request, chat), sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0
 

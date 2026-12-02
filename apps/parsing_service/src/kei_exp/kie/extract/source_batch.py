@@ -5,6 +5,7 @@ import re
 from itertools import groupby
 
 from kei_exp.kie.extract.calls import complete
+from kei_exp.kie.extract.contexts import HEADINGS
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.schema import json_schema, notes
 from kei_exp.kie.extract.source_tools import SourceTools, boundary
@@ -18,9 +19,10 @@ TEXT_TYPES = {"string", "verbatim-string"}
 READ = """Each source segment has a local integer address. For a string that is precisely a whole segment,
 write "@17" in place of its text. For the entire continuous value from segment 17 through 22 write "@17..22".
 You are also choosing evidence: use a selection only when the passage supports that particular field and list
-item. Page furniture is excluded between segments. Never round a partial value out to a segment: write the
-literal string instead. For a whole-segment value, including the document title, ALWAYS use its @address so the UI can link it immediately.
-Keep numbers and normalized values in their proper schema types.
+item. Page furniture is excluded between segments. Obey each field's scope: a field asking for one person,
+organization or fact takes only that value even if a segment lists several. Write the exact partial string.
+Check the document's initial information for requested metadata before returning null. For an entire segment,
+including a title, use its @address. Keep numbers and normalized values in their proper schema types.
 In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
 before the next heading. Use source selections wherever they faithfully reproduce lengthy text."""
 LIST = """Decide whether ALL labelled rows in this batch belong to one homogeneous source list for the specified
@@ -56,10 +58,20 @@ def list_shapes(nodes):
 def repeated_rows(evidence, tools):
     # A layout label proposes a list. Only the two readings can assign it to an array or interpret item boundaries.
     visible = ((i, p) for i, p in enumerate(evidence.passages, 1) if p.id not in tools.furniture)
-    groups = (list(group) for is_list, group in groupby(visible, lambda pair: pair[1].label.lower() == "list-item")
-              if is_list)
-    longest = max(groups, key=len, default=[])
-    return longest if len(longest) >= 12 else []
+    candidates = []
+    for heading, group in groupby(visible, lambda pair: pair[1].label in HEADINGS):
+        if heading:
+            continue
+        section = list(group)
+        labels = [p.label.lower() for _, p in section]
+        if labels.count("list-item") < 12:
+            continue
+        first = labels.index("list-item")
+        end = len(labels) - labels[::-1].index("list-item")
+        # Include every intervening passage, even a continuation labelled Text. The root sees both outer margins.
+        if all(label in {"list-item", "text"} for label in labels[first:end]):
+            candidates.append(section[first:end])
+    return max(candidates, key=len, default=[])
 
 
 def choice_schema(names):
@@ -130,6 +142,10 @@ def source_preview(nodes, load_evidence):
             return None if path in writing else printed(pointer)
         try:
             values = expand_selections(preview["values"], spec, select, True)
+            # The compact list marker can arrive a character at a time in a field that ultimately holds an array.
+            for name in values:
+                if isinstance(values[name], str) and "items" in spec["properties"][name]:
+                    values[name] = None
         except (KeyError, TypeError, RecursionError):
             values = {}
         return {**preview, "values": values}
@@ -152,7 +168,7 @@ def materialize(answer, nodes, tools, row_ids):
     return root, [source_link(path, sel, tools) for path, sel in selections.items()]
 
 
-def read_items(rows, answers, shape, field, tools):
+def list_boundaries(rows, answers, shape, field):
     joins, cuts = set(), {}
     number_modes = set()
     for chunk, answer in answers:
@@ -187,6 +203,42 @@ def read_items(rows, answers, shape, field, tools):
             cuts.setdefault(i, set()).add(at)
     if len(number_modes) != 1 or rows[0][0] in joins:
         raise ValueError("inconsistent list numbering or initial continuation")
+    return joins, cuts, number_modes == {"prefix"}
+
+
+def check_split_openings(rows, joins, cuts, field, schema, chat, counter, calls):
+    """A split exposes the opening fragment on its own. Verify whether it can really stand as an item."""
+    passages = dict(rows)
+    previous = {b[0]: a[0] for a, b in zip(rows, rows[1:])}
+    candidates = sorted(i for i in cuts if i in previous and i not in joins)
+    if not candidates:
+        return
+    cases = []
+    for i in candidates:
+        at = min(cuts[i])
+        before, current = passages[previous[i]], passages[i]
+        cases.append(f"Case {i}\nPrevious row: {before.text}\nOpening alone: {current.text[:at]}\n"
+                     f"Following independent item: {current.text[at:]}")
+    system = ("For each case, decide if the opening alone is a complete item of the requested list or a "
+              "continuation of the previous row. Read their contents together. Label it 'continuation' if "
+              "it supplies the ending, locator or other detail of the preceding item. Use 'uncertain' if ambiguous.")
+    user = "\n".join([schema.record_description, f"List: {field}", *notes(schema.record_nodes), *cases])
+    props = {str(i): {"enum": ["complete", "continuation", "uncertain"]} for i in candidates}
+    output = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    answer, attempts = complete(chat, stage="grounding", record=0, system=system, user=user, schema=output,
+                                counter=counter, max_tokens=1024, minimum_reply_tokens=128, require_object=True)
+    calls.extend(attempts)
+    if not attempts[-1].ok or not isinstance(answer, dict) or set(answer) != set(props):
+        raise ValueError("split openings were not checked")
+    for i in candidates:
+        verdict = answer[str(i)]
+        if verdict == "continuation":
+            joins.add(i)
+        elif verdict != "complete":
+            raise ValueError("uncertain opening in a split row")
+
+
+def read_items(rows, shape, field, tools, joins, cuts, numbered):
     items, links, sources = [], [], {}
     starts = [(i, at) for i, p in rows for at in ([0] if i not in joins else []) + sorted(cuts.get(i, []))]
     previous = {b[0]: a for a, b in zip(rows, rows[1:])}
@@ -203,7 +255,7 @@ def read_items(rows, answers, shape, field, tools):
             end -= 1
         path = (field, n)
         number = None
-        if "prefix" in number_modes:
+        if numbered:
             match = NUMBER.match(first.text[start:])
             if not match:
                 raise ValueError("missing printed list label")
@@ -245,7 +297,8 @@ def read_source_batch(evidence, schema, chat, counters):
                  f"First entry begins {first[1].text[:180]!r}; last begins {last[1].text[:180]!r}.")
         instruction += ("\nOne separately read list may supply an entire requested array. Put the string \"@rows\" "
                         "in exactly that array field only if its values are the printed entries in that list. All other "
-                        "values must come from the supplied source. If unsure, return the ordinary array or null.")
+                        "values must come from the supplied source. If the same array also has items outside that list, "
+                        "or you are unsure, return the ordinary array or null.")
         for name in shapes:
             original = request_schema["properties"][name]
             request_schema["properties"][name] = {"anyOf": [original, {"const": ROWS, "type": "string"}]}
@@ -254,7 +307,7 @@ def read_source_batch(evidence, schema, chat, counters):
     for start in range(0, len(rows), 24):
         chunk = rows[start:start+24]
         i = chunk[0][0]
-        heading = next((p.text for p in reversed(evidence.passages[:i-1]) if p.label in ("SectionHeader","Title")), "")
+        heading = next((p.text for p in reversed(evidence.passages[:i-1]) if p.label in HEADINGS), "")
         neighbours = [*rows[max(0,start-1):start], *rows[start+len(chunk):start+len(chunk)+1]]
         spec = ", ".join(f"{name} -> {shape}" for name, shape in shapes.items())
         text = (f"Document: {schema.record_description}\nArray mappings (text field, optional number): {spec}\n"
@@ -300,7 +353,9 @@ def read_source_batch(evidence, schema, chat, counters):
             if len(selected) != 1:
                 return refused("document did not assign the separately read list")
             name = selected[0]
-            root[name], item_links, segments = read_items(rows, answers, shapes[name], name, tools)
+            joins, cuts, numbered = list_boundaries(rows, answers, shapes[name], name)
+            check_split_openings(rows, joins, cuts, name, schema, chat, counters["reasoning"], calls)
+            root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered)
             links.extend(item_links)
         return root, links, segments, calls, []
     except (ValueError, KeyError, TypeError, IndexError) as error:

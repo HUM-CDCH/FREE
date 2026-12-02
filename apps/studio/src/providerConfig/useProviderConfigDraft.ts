@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import {
+  canonicalArticle,
   extractionSettingsIssues,
   extractionSettingsSchema,
   REFERENCE_ARTICLE,
@@ -46,8 +47,8 @@ type DraftInputs = {
  *  is stored as the reference value (design §2), so a ceiling left behind by a bounded draft changes nothing. */
 function comparable(config: ModelConfig): ModelConfig {
   const article = config.extractionSettings.article
-  if (!article || article.context !== 'full' || article.context_tokens === REFERENCE_ARTICLE.context_tokens) return config
-  return { ...config, extractionSettings: { ...config.extractionSettings, article: { ...article, context_tokens: REFERENCE_ARTICLE.context_tokens } } }
+  if (!article) return config
+  return { ...config, extractionSettings: { ...config.extractionSettings, article: canonicalArticle(orderedArticle(article)) } }
 }
 
 export function useProviderConfigDraft({ accountId, providers, scheduleProbe, cancelProbe, disposeProbe }: DraftInputs) {

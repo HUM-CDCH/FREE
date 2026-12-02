@@ -1,5 +1,5 @@
 import {
-  ARTICLE_KEYS, ARTICLE_PIN_KEYS, articleSettingsIssues, METHOD_MESSAGES, REFERENCE_ARTICLE, type ArticleSettings,
+  ARTICLE_KEYS, articleSettingsIssues, sourceBatchReading, METHOD_MESSAGES, REFERENCE_ARTICLE, type ArticleSettings,
   type CatalogSettings, UNIFIED_PREFERENCE_KEYS,
 } from 'extraction/extraction-method'
 
@@ -64,8 +64,10 @@ export const NUMBER_MESSAGES: Readonly<Record<NumberPath, string>> = {
 
 /** Rebuilds an Article draft in `ArticleOptions` order without unset factors, so equal drafts serialize alike. */
 export function orderedArticle(article: Readonly<Partial<Record<keyof ArticleSettings, unknown>>>): ArticleSettings {
-  return Object.fromEntries(ARTICLE_PIN_KEYS.flatMap((key) =>
+  const settings = Object.fromEntries(ARTICLE_KEYS.flatMap((key) =>
     article[key] === undefined || article[key] === null ? [] : [[key, article[key]]])) as ArticleSettings
+  const reading = sourceBatchReading(settings)
+  return reading ? { ...settings, reading } : settings
 }
 
 /** Why choosing `value` would break a rule at this very control, or null. A parent choice that breaks a child stays

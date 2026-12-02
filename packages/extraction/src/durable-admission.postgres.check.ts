@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { Client } from 'pg'
 import { migrate, provisionDatabase } from '../../db/src/postgres-fixture.js'
 import { withHeldSourceDocumentLock } from 'db/postgres-test-helpers'
-import { accountMethod, REFERENCE_ARTICLE } from './extraction-method.js'
+import { accountMethod, articleSettingsSchema, REFERENCE_ARTICLE } from './extraction-method.js'
 import type { ExtractionExecution } from './dependencies.js'
 import type { RunSingleInput, ScheduleBatchInput } from './types.js'
 
@@ -67,7 +67,7 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.deepEqual(await counts(), { extractions: 1, batches: 0, heads: 1, dispatches: 1, queued: 1 })
   assert.equal((await persistence.scheduleExtraction(single))?.disposition, 'replayed')
   assert.equal((await counts()).queued, 1)
-  const changedArticle={...REFERENCE_ARTICLE,rendering:'structured' as const}
+  const changedArticle=articleSettingsSchema.parse({grounding_overflow:'windows',rendering:'structured'})
   const changedMethod={models:null,settings:{article:changedArticle}}
   const beforeRefusals=await counts()
   await assert.rejects(persistence.scheduleExtraction({...single,method:changedMethod}),{code:'extraction_id_conflict'})
