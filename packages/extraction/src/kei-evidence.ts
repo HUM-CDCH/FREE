@@ -49,8 +49,8 @@ export const evidenceSchema = linkSchema.extend({
 /** Version 3 evidence (`kie/extract/unified.py` `_link`): a located value, its literal span or the passage that
  *  supports a yes/no, a label or a derived value, and the occurrence of the list item it belongs to. `verification`:
  *  an independent reading accepted the inherited value; `lexical`: code alone located it in its record's text. A
- *  kept proposal whose located quote does not print its value links that quote the same way, `lexical` and
- *  `supporting`: code located the quote, and accepted nothing. */
+ *  kept record-field proposal whose located quote does not print its value (`value_not_in_quote`) links that quote
+ *  the same way, `lexical` and `supporting`: code located the quote, and accepted nothing. */
 export const unifiedEvidenceSchema = linkSchema.extend({
   linked_by: z.enum(['verification', 'lexical']),
   support: z.enum(['literal', 'supporting']),
@@ -70,7 +70,7 @@ const valueBoxes = (link: { value_boxes_pt?: [number, number, number, number][] 
 const contextSpans = (link: { context?: z.infer<typeof span>[] }) =>
   link.context ? { contextSpans: link.context } : {}
 
-/** A version 3 link as the Extraction keeps it: a located value with its spans (`VerifiedGrounding`). */
+/** A version 3 link as the Extraction keeps it: its spans and how they were linked (`VerifiedGrounding`). */
 export function unifiedEvidenceLink(link: z.infer<typeof unifiedEvidenceSchema>, evidenceAnchorId: string) {
   return {
     resultPath: link.path, evidenceAnchorId, precision: link.precision, verbatim: link.verbatim,

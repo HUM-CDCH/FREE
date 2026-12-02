@@ -155,7 +155,8 @@ def test_a_field_whose_policy_asks_no_quote_keeps_its_list_values(count):
     result, _ = extract(source, Model(source, entry=entry), schema=schema)
     assert result["records"][0]["finds"] == [{"name": "bead", "count": count}, {"name": "cup", "count": 1}]
     assert {tuple(link["path"][2:]) for link in result["evidence"]} == {("finds", 0, "name"), ("finds", 1, "name")}
-    assert {each["reason"] for each in result["proposed"]} == {"evidence_policy_unverified"}
+    assert sorted((tuple(each["path"][2:]), each["reason"]) for each in result["proposed"]) == [
+        (("finds", 0, "count"), "evidence_policy_unverified"), (("finds", 1, "count"), "evidence_policy_unverified")]
 
 
 def test_disagreeing_located_readings_still_go_to_one_arbitration_that_names_them_located():

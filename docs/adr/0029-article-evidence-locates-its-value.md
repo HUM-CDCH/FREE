@@ -59,7 +59,7 @@ A value's **printing** is one place where its text, or for a number one spelling
   was retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). Table locations require a cell
   because the whole table's box excludes the caption in its text.
 - **Beside grounding, not in it.** `plainEvidenceLink` projects it to `EvidenceLink.location` (`textSpans`, `raw`),
-  never into `grounding`: grounding records how a value was accepted, which a version 1 link does not, and `location`
+  never into `grounding`: grounding records how Evidence was linked by code or a verifier, which a version 1 link does not, and `location`
   would only refine how its anchor's box is drawn. Evidence is still located by its anchor's identity, as
   [0005](0005-parsed-document-v2-canonical-content-stream.md) requires. Deploy the multi-range reader before
   the writer because a single-span reader rejects the new locations. The reader accepts optional locations.

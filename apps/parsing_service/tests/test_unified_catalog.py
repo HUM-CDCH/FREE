@@ -1225,7 +1225,12 @@ def test_the_row_rule_applies_only_to_a_quote_found_in_one_place():
     assert len(result["records"]) == 1 and result["records"][0]["material"] == "Holz"
     assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
     (material,) = [link for link in result["evidence"] if link["path"][2] == "material"]
-    assert (material["raw"], material["verbatim"], len(material["alternatives"])) == ("Typ A", False, 1)
+    first = table.text.index("Typ A")
+    second = table.text.index("Typ A", first + 1)
+    assert (material["raw"], material["verbatim"]) == ("Typ A", False)
+    assert [(span["start"], span["end"]) for span in material["spans"]] == [(first, first + 5)]
+    assert [[(span["start"], span["end"]) for span in spans] for spans in material["alternatives"]] == [
+        [(second, second + 5)]]
 
 
 def test_a_cell_larger_than_any_window_keeps_its_cell_after_the_cut():

@@ -121,8 +121,9 @@ export.
 
 A unified Catalog's `records` include one uncontested, schema-valid scalar value across proposals
 when no accepted value occupies that field. Durable publication retains that
-same scalar, ungrounded unless its located quote does not print it: that quote
-is then its Evidence, supporting and never verbatim (entry version 9). The
+same scalar, ungrounded unless it is a record field's proposal with the reason
+`value_not_in_quote`: its located quote is then its Evidence, supporting and
+never verbatim (entry version 9). The
 `proposed` diagnostics keep each proposal’s quote and reason, and `evidence`
 contains accepted links and those quotes. Competing proposals
 never choose a winner, and this projection never reconstructs list identities.

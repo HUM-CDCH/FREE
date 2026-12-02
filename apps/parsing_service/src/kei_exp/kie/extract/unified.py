@@ -18,10 +18,10 @@ quoted passage of the entry, never by a fabricated literal span. Heading context
 values; explicitly derived fields may retain supporting heading passages as proposals. A value code locates in its
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
 heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
-Typed readings with unmatched values or quotes remain proposals for review. One whose located quote does not print its
-value keeps that quote as its Evidence where its record keeps the proposal, supporting and never verbatim: where the
-model read it, accepted by nothing (`_links`). The others have no Evidence. A field's evidence policy can also leave
-its reading as a proposal.
+Typed readings with unmatched values or quotes remain proposals for review. A record field's whose located quote does
+not print its value (`value_not_in_quote`) keeps that quote as its Evidence where its record keeps the proposal,
+supporting and never verbatim: where the model read it, accepted by nothing (`_links`). The others have no Evidence.
+A field's evidence policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -1596,9 +1596,10 @@ def _link(found: _Found, number: int, passages: dict, ranges: Sequence[dict] = (
 def _links(work: _Work, number: int, passages: dict, ranges: Sequence[dict]) -> list[dict]:
     """A record's Evidence: each accepted value's link, and the located quote of each proposal the record keeps whose
     value that quote does not print (`value_not_in_quote`), as a supporting passage, so never verbatim. Such a link
-    accepts nothing, and the linker compares the value with nothing: it shows where the model read the value, for the
+    accepts nothing, and the value is not compared with the quote: it shows where the model read the value, for the
     researcher to check. A proposal the record does not keep (a contested scalar, an item no value of which was
-    located) links nothing, nor does one of a field whose policy takes no Evidence."""
+    located) links nothing, nor does one of a field whose policy takes no Evidence. An item two windows read alike
+    keeps its first window's readings (`_merged`): a quote only a later window cited is not linked."""
     kept, settled, links = _kept_in_items(work.found), {each.path for each in work.found if each.kind == "accepted"}, []
     for each in work.found:
         if each.kind == "accepted":
