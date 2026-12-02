@@ -1151,6 +1151,7 @@ export function DocumentWorkspace({
   // pdf.js lands a page at the pane's top edge, under the floating toolbar: step back by the pane's scroll padding.
   const goToPage = (page: number) => {
     if (!pdfViewer) return
+    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
     pdfViewer.currentPageNumber = page
     const container = containerRef.current
     if (container) container.scrollTop -= parseFloat(getComputedStyle(container).scrollPaddingTop) || 0
@@ -1211,6 +1212,7 @@ export function DocumentWorkspace({
               </button>
               {loadState.status === 'ready' ? (
                 <PagePager page={currentPage} pageCount={loadState.pageCount}
+                  // eslint-disable-next-line react-hooks/immutability -- goToPage sets a pdf.js command setter from an event, never during render
                   onNavigate={goToPage} />
               ) : (
                 <p role="status" aria-live="polite" className={`min-w-0 truncate text-compact font-medium ${loadState.status === 'error' ? 'text-danger' : 'text-ink-muted'}`}>
@@ -1238,6 +1240,7 @@ export function DocumentWorkspace({
                     aria-label="Reset zoom to 100%"
                     title="Reset zoom to 100%"
                     onClick={() => {
+                      // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
                       if (pdfViewer) pdfViewer.currentScale = 1
                     }}
                     className="min-w-11 cursor-pointer rounded-l-[7px] pl-2 pr-1 text-center text-secondary font-medium tabular-nums outline-none transition-colors hover:bg-surface-muted hover:text-ink"
@@ -1248,6 +1251,7 @@ export function DocumentWorkspace({
                     <DisclosureGlyph open />
                     <select aria-label="Zoom presets" title="Zoom presets" value="" className="absolute inset-0 w-full cursor-pointer opacity-0"
                       onChange={(event) => {
+                        // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
                         if (pdfViewer) pdfViewer.currentScale = Number(event.target.value) / 100
                       }}>
                       <option value="" disabled>Zoom level</option>
@@ -1271,6 +1275,7 @@ export function DocumentWorkspace({
                 <button type="button" aria-label="Fit page width" title="Fit page width"
                   className="tool-button size-8"
                   onClick={() => {
+                    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
                     if (pdfViewer) pdfViewer.currentScaleValue = 'page-width'
                   }}><FitWidthGlyph /></button>
               )}
@@ -1287,6 +1292,7 @@ export function DocumentWorkspace({
             <div className="relative flex min-h-0 flex-1">
               {loadState.status === 'ready' && pagesOpen && <PageNavigation
                 id={pageNavigationId} pageCount={loadState.pageCount} currentPage={currentPage}
+                // eslint-disable-next-line react-hooks/immutability -- goToPage sets a pdf.js command setter from an event, never during render
                 onNavigate={goToPage}
                 onClose={() => { setPagesOpen(false); pagesToggleRef.current?.focus() }}
                 thumbnails={thumbnails} />}
