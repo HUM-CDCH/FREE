@@ -2,26 +2,27 @@
 from __future__ import annotations
 
 import json
+import re
 
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import _enclosing
 from kei_exp.kie.extract.schema import evidence_policy, notes, typed
+from kei_exp.kie.extract.source_tools import span
 from kei_exp.kie.extract.stages import Issue, Link
 from kei_exp.kie.extract.token_lineage import Reading
 
 
 GENERATE = """For a derived field, answer the question in its description: calculate or synthesize the requested
-typed value from the source. Return {"value": <answer>, "sources": [<source selections>]} or null when
-the document does not establish an answer. For each premise cite the shortest complete sentence, paragraph
-or table row that establishes it: "@17|exact quote" or "@17..22|first words|last words". Give an integer ID
-only when the whole block is a premise. A whole page containing the right sentence is too broad. For numeric
-questions locate the requested row, periods, units and every operand, then calculate the requested quantity.
-Include labels and the relevant column heading in your cited premises. Write the answer itself in its required type."""
+typed value from the source. Return {"value": <answer>, "sources": [<integer segment IDs>]} or null if the
+document does not establish an answer. Cite all necessary premises, including both operands of a calculation.
+Do not use a source pointer in place of a derived answer. Use the requested units, precision and scope."""
 CHECK = """Check each proposed derived answer independently against its cited source passages. Recompute arithmetic
 and check units, dates and attribution to the specific item. For a synthesis check every substantive assertion.
-Return true only when the cited passages are jointly sufficient, consistent, and entail the entire proposed answer
-to the given field question. A contradiction, missing premise, or mere topical similarity must return false."""
+Return null if the answer is wrong, a premise is missing, or the cited blocks contradict the claim.
+Otherwise name the smallest set of numbered lines or sentences in the cited blocks that jointly establish the
+whole answer. Include table rows and headings needed to interpret numbers. Return their string IDs, e.g.
+["3.1","3.4","5.2"]. Give a whole block ID, e.g. "3", only when the complete block is required."""
 
 
 def derived_fields(nodes):
@@ -49,7 +50,7 @@ def with_premises(spec, fields):
         else:
             slot, key = parent["properties"], path[-1]
         slot[key] = {"type": ["object", "null"], "additionalProperties": False, "required": ["value", "sources"],
-                     "properties": {"value": slot[key], "sources": {"type": "array", "items": {"type": ["integer", "string"]}}}}
+                     "properties": {"value": slot[key], "sources": {"type": "array", "items": {"type": "integer"}}}}
 
 
 def project(values, fields, derived, origins=None):
@@ -80,46 +81,45 @@ def without_derived(values, fields):
     return Reading(masked, values.sources) if isinstance(values, Reading) else masked
 
 
-def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, read_pointer):
-    proposals, passages, labels = {}, {}, {}
-
-    def premise(address):
-        if type(address) is int:
-            if not 1 <= address <= len(tools.passages):
-                raise ValueError("unoffered source address")
-            p = tools.passages[address - 1]
-            if not p.text.strip() or p.id in tools.furniture:
-                raise ValueError("empty or page furniture")
-            spans, raw = [{"segment": p.id, "start": 0, "end": len(p.text)}], [p.text]
-        elif isinstance(address, str):
-            selected = read_pointer(address)
-            spans, raw = selected["spans"], selected["raw"]
-        else:
-            raise ValueError("expected a source selection")
-        identity = tuple((span["segment"], span["start"], span["end"]) for span in spans)
-        label = labels.setdefault(identity, f"P{len(labels)+1}")
-        passages[label] = (spans, "\n".join(raw))
-        return label
+def checked_values(answer, fields, schema, tools, chat, counter, calls, issues):
+    proposals = {}
+    def usable(i):
+        if type(i) is not int or not 1 <= i <= len(tools.passages):
+            return False
+        p = tools.passages[i-1]
+        return p.status == "ok" and p.id not in tools.furniture and p.text.strip()
 
     def propose(path, _dest, node, reply):
         if reply is None:
             return None
         if isinstance(reply, dict) and typed(reply.get("value"), node):
-            sources = reply.get("sources")
-            if isinstance(sources, list) and sources:
-                try:
-                    ids = list(dict.fromkeys(premise(address) for address in sources))
-                except (KeyError, TypeError, ValueError):
-                    pass
-                else:
-                    proposals[path] = (reply["value"], ids, node)
-                    return reply["value"]
+            ids = reply.get("sources")
+            if isinstance(ids, list) and ids and all(usable(i) for i in ids):
+                proposals[path] = (reply["value"], list(dict.fromkeys(ids)), node)
+                return reply["value"]
         issues.append(Issue("derived_without_premises", "a typed answer needs valid cited source passages", 0,
                             ("records", 0, *path)))
         return None
 
     project(answer, fields, propose)
-    accepted = set()
+    # Only the verifier needs fragment IDs. The generating model sees the complete, unchanged document.
+    blocks, addresses = {}, {}
+    for _, ids, _ in proposals.values():
+        for i in ids:
+            if i in blocks:
+                continue
+            p = tools.passages[i-1]
+            whole = str(i)
+            available = {whole: span(p.id, 0, len(p.text))}
+            lines = []
+            for match in re.finditer(r"\S.*?(?:(?<=[.!?])(?=\s)|(?<=[。！？])|$)", p.text, re.MULTILINE):
+                label = f"{i}.{len(lines)+1}"
+                text = match.group().rstrip()
+                available[label] = span(p.id, match.start(), match.start()+len(text))
+                lines.append(f"{label} {text}")
+            blocks[i] = "\n".join(lines)
+            addresses[i] = available
+    accepted = {}
 
     def check(group):
         if not group:
@@ -130,12 +130,12 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
             value, ids, node = proposals[path]
             claims[str(n)] = {"field": list(path), "question": node.instruction_description or node.name,
                 "value": value, "sources": ids, "item": _enclosing(answer, path)}
-            premises.update({label: passages[label][1] for label in ids})
+            premises.update({i: blocks[i] for i in ids})
         user = json.dumps({"document": schema.record_description, "fields": notes(schema.record_nodes),
                            "claims": claims, "passages": premises}, ensure_ascii=False)
-        reply = {"type": "object", "properties": {k: {"type": "boolean"} for k in claims},
+        reply = {"type": "object", "properties": {k: {"type": ["array", "null"], "items": {"type": "string"}} for k in claims},
                  "required": list(claims), "additionalProperties": False}
-        reserve = max(128, 12 * len(group))
+        reserve = max(256, 64 * len(group))
         if counter.request_tokens(CHECK, user, reply) + reserve > counter.context_tokens:
             if len(group) == 1:
                 return
@@ -153,7 +153,13 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
                                      counter=counter, max_tokens=reserve, require_object=True)
         calls.extend(attempts)
         if attempts[-1].ok and isinstance(checked, dict):
-            accepted.update(path for n, path in enumerate(group) if checked.get(str(n)) is True)
+            for n, path in enumerate(group):
+                cited = checked.get(str(n))
+                allowed = {k: v for i in proposals[path][1] for k, v in addresses[i].items()}
+                if isinstance(cited, list) and cited and all(isinstance(k, str) and k in allowed for k in cited):
+                    selected = dict.fromkeys(cited)
+                    accepted[path] = tuple(allowed[k] for k in selected
+                                           if "." not in k or k.split(".", 1)[0] not in selected)
 
     check(list(proposals))
     links, origins = [], {}
@@ -163,8 +169,8 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
                 issues.append(Issue("derived_unsupported", "the cited premises did not establish the proposed answer",
                                     0, ("records", 0, *path)))
             return None
-        value, ids, _ = proposals[path]
-        context = tuple(span for label in ids for span in passages[label][0])
+        value, _, _ = proposals[path]
+        context = accepted[path]
         primary = tools.passages[tools.positions[context[0]["segment"]]]
         links.append(Link(("records", 0, *dest), primary.id, primary.page, primary.bbox_pt, False, "model",
                           precision=primary.precision, context=context))

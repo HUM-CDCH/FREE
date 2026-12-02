@@ -61,17 +61,24 @@ def list_shapes(nodes):
     return shapes
 
 
-def numbered_rows(rows):
+def numbered_rows(rows, target):
     # A complete consecutive printed sequence gives stronger start boundaries than layout labels alone.
     numbered = {}
     for i, p in rows:
         match = NUMBER.match(p.text) if p.label.lower() == "list-item" else None
         if match:
             number = int(next(digits for digits in match.groups() if digits is not None))
-            if number != len(numbered) + 1:
+            if number == 1:
+                if target in numbered:
+                    break
+                numbered = {}
+            if number == len(numbered) + 1:
+                numbered[i] = p
+            elif target in numbered:
                 return {}
-            numbered[i] = p
-    return numbered if len(numbered) >= 12 else {}
+            else:
+                numbered = {}
+    return numbered if target in numbered and len(numbered) >= 12 else {}
 
 
 def repeated_rows(evidence, tools):
@@ -92,7 +99,7 @@ def repeated_rows(evidence, tools):
     rows = max(candidates, key=len, default=[])
     if not rows or not NUMBER.match(rows[0][1].text):
         return rows
-    numbered = numbered_rows(visible)
+    numbered = numbered_rows(visible, rows[0][0])
     if rows[0][0] not in numbered:
         return []  # No proven beginning: read the entire source with the ordinary pointer protocol.
     return sorted((numbered | dict(rows)).items())
@@ -129,6 +136,9 @@ def select_pointer(value, tools, row_ids):
     begin, finish = tools.passages[first - 1].id, tools.passages[last - 1].id
     if not separator:
         return tools.extract(begin, finish)
+    # The separator can itself be printed in an OCR table or title.
+    if first == last and bounds in tools.passages[first - 1].text:
+        return tools.extract(begin, finish, text=bounds)
     prefix, separate_ends, suffix = bounds.partition("|")
     if separate_ends:
         return tools.extract(begin, finish, prefix=prefix, suffix=suffix)
@@ -316,7 +326,7 @@ def check_boundaries(rows, joins, cuts, field, schema, chat, counter, calls):
 
 
 def read_items(rows, shape, field, tools, joins, cuts, numbered):
-    labelled = numbered_rows(rows)
+    labelled = numbered_rows(rows, rows[0][0])
     joins.difference_update(labelled)
     if labelled and any(cuts.values()):
         # Splitting a numbered series inside an item needs a missing printed label. A complete sequence has none.
@@ -438,8 +448,7 @@ def read_source_batch(evidence, schema, chat, counters):
         answer, generated_links, origins, issues = body_answer, [], {}, []
         if generated:
             answer, generated_links, origins = derived.checked_values(
-                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues,
-                lambda pointer: select_pointer(pointer, tools, row_ids))
+                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues)
         root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins)
         links.extend(generated_links)
         segments = {}

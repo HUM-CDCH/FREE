@@ -14,7 +14,7 @@ SCHEMA = Schema.model_validate({"recordDescription": "A museum ledger", "schemaN
 
 
 def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_block():
-    raw = passages(["Museum ledger", "Inventory", "Copper jug. Tin cup.", "Inscribed clay", "tablet. Glass bead.",
+    raw = passages(["Museum archive. Museum | Ledger. Ledger desk.", "Inventory", "Copper jug. Tin cup.", "Inscribed clay", "tablet. Glass bead.",
                     *[f"Stamped object {i}." for i in range(10)]])
     doc = evidence([replace(p, label=("Text" if i == 4 else "List-item") if i >= 2 else "SectionHeader")
                     for i, p in enumerate(raw)])
@@ -27,12 +27,12 @@ def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_
             assert "Copper jug. Tin cup." in user and "Inscribed clay" in user
             return {"array": "entries", "number": "absent", "joins": [], "cuts": [
                 {"row": 3, "before": "Tin cup."}, {"row": 5, "before": "Glass bead."}]}
-        assert "Museum ledger" in user
-        return {"title": "@1", "entries": "@rows"}
+        assert "Museum archive" in user
+        return {"title": "@1|Museum | Ledger", "entries": "@rows"}
     counter = WordCounter()
     root, links, sources, calls, issues = read_source_batch(doc, SCHEMA, CountingChat(reply),
                                                            {"fields": counter, "reasoning": counter})
-    assert not issues and len(calls) == 3
+    assert not issues and len(calls) == 3 and root["title"] == "Museum | Ledger"
     assert [row["description"] for row in root["entries"][:4]] == [
         "Copper jug.", "Tin cup.", "Inscribed clay tablet.", "Glass bead."]
     assert all(row["number"] is None for row in root["entries"])
@@ -67,16 +67,17 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
     doc = evidence(passages(["Annual inventory", "West", "Disclaimer. West previously held 20 items.", "West now holds 25 items. Notes follow.",
                              "East", "East reports incompatible figures for the same date."]))
     fields = Instruct(lambda system, user, spec: {
-        "title": "@1", "groups": [{"area": "@2", "delta": {"value": 5, "sources": ["@3|West previously held 20 items.", "@4|West now holds 25 items."]}},
+        "title": "@1", "groups": [{"area": "@2", "delta": {"value": 5, "sources": [3, 4]}},
                                   {"area": "@5", "delta": {"value": 8, "sources": [5, 6]}}],
-        "rates": [{"value": 1.0, "sources": []}, {"value": 25, "sources": ["@3|West previously held 20 items.", "@4|West now holds 25 items."]}],
+        "rates": [{"value": 1.0, "sources": []}, {"value": 25, "sources": [3, 4]}],
         "conclusion": {"value": "Unsupported speculation", "sources": [99]}})
     def verify(system, user, output):
         assert "Recompute arithmetic" in system
         data = json.loads(user)
-        assert data["passages"]["P1"] == "West previously held 20 items."
-        assert data["passages"]["P2"] == "West now holds 25 items."
-        return {key: claim["sources"] == ["P1", "P2"] for key, claim in data["claims"].items()}
+        assert data["passages"]["3"] == "3.1 Disclaimer.\n3.2 West previously held 20 items."
+        assert data["passages"]["4"] == "4.1 West now holds 25 items.\n4.2 Notes follow."
+        return {key: ["3.2", "4.1"] if claim["sources"] == [3, 4] else None
+                for key, claim in data["claims"].items()}
     reason = Instruct(verify)
     result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
                           Router(fields, reason), counter={role: WordCounter() for role in ("fields", "reasoning")})
