@@ -548,7 +548,7 @@ test('the record description re-measures its rows when the rail is resized or th
   const fit = () => description.evaluate((element: HTMLTextAreaElement) =>
     ({ rows: element.rows, hidden: element.scrollHeight > element.clientHeight + 1 }))
   // Filled wide; no keystroke after this.
-  await description.fill('One excavation report and what it found, as the report itself describes the site, its layers and its finds.')
+  await description.fill('One excavation report and what it found, as the report itself describes the site, its layers and its finds. Include the date and depth of every find.')
   const wide = (await fit()).rows
   expect(wide).toBeGreaterThanOrEqual(2)
   await resizeRail(page, 264)
