@@ -30,7 +30,7 @@ from kei_exp.kie.extract.resolution import resolve
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, value_origins
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
 from kei_exp.kie.extract.schema import Schema, conform
-from kei_exp.kie.extract.stages import (REPLY_TOKENS, Issue, extract_record,
+from kei_exp.kie.extract.stages import (DOCUMENT_REPLY_TOKENS, REPLY_TOKENS, Issue, document_request, extract_record,
                                         record_request, leaves, validated_reading)
 from kei_exp.kie.extract.tokens import BudgetUnavailable, TokenCounter, counters_for
 from kei_exp.kie.passages import Evidence, Passage, text_of
@@ -135,15 +135,17 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
 
     batch_root = None
     batch_links, batch_calls, batch_issues = [], [], []
-    if (method.reading == "source_batch" and method.context == "full" and method.grounding == "semantic"
-            and method.rendering is None and supports_source_batch(chat.fields)):
+    batch = bool(schema.record_nodes) and supports_source_batch(chat.fields, method)
+    if batch and schema.document_nodes:
+        # Document-sourced fields still read literal text and may need the bounded context plan.
+        fields = counter["fields"]
+        size = fields.request_tokens(*document_request(text_of(evidence.passages), schema))
+        batch = size + DOCUMENT_REPLY_TOKENS <= fields.context_tokens
+    if batch:
         from kei_exp.kie.extract.source_batch import read_source_batch
-        # The reader publishes only after accepting the batch, so fallback never inherits rejected fields or links.
-        batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(
-            evidence, schema, chat, counter,
-            on_partial=lambda fields, links, segments: retain(fields, [], segments, links, partial=True))
-        if batch_root is not None:
-            retain(batch_root, [], batch_segments, batch_links)
+        batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(evidence, schema, chat, counter)
+        if batch_root is not None and durable:
+            retain(batch_root, [], batch_segments, batch_links, _primary_ranges(evidence.passages))
 
     fallback = None
     if batch_root is None and method.context == "full":
@@ -175,7 +177,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         nonlocal first, latest
         if not ok:
             return
-        ranges = [{"segment": p.id, "start": 0, "end": len(p.text)} for p in group.primary]
+        ranges = _primary_ranges(group.primary)
         if total == 1 or method.grounding != "semantic":
             retain(root, disagreements, item_segments, ranges=ranges)
             return
@@ -248,10 +250,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
             resume=reused, checked_first=checked_first, on_batch=grounded.extend)
     except NeedsCall:
-        if grounded:
+        if len(grounded) > len(batch_links):
             retain(root, extracted.disagreements, extracted.item_segments, grounded)
         raise
-    if grounded:
+    if len(grounded) > len(batch_links):
         retain(root, extracted.disagreements, extracted.item_segments, grounded)
     links = [*accepted, *support.links]
     calls += support.calls
@@ -325,6 +327,10 @@ def context_order(groups: Sequence[Context], start_page: int | None) -> list[int
         return (0.0 if start_page is None else min((abs(page - start_page) for page in pages), default=float("inf")),
                 index)
     return sorted(range(len(groups)), key=distance)
+
+
+def _primary_ranges(passages):
+    return [{"segment": p.id, "start": 0, "end": len(p.text)} for p in passages if p.text]
 
 
 def _document_identity(passages):

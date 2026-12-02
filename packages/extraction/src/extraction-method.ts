@@ -189,9 +189,10 @@ export function settingsFit(strategy: ExtractionStrategy, settings: object): boo
 
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
-  return strategy === 'ARTICLE'
-    ? { article: canonical.article ? { ...canonical.article, reading: 'source_batch' } : REFERENCE_ARTICLE }
-    : { unified: canonicalUnified(canonical.catalog?.unified) }
+  if (strategy === 'CATALOG') return { unified: canonicalUnified(canonical.catalog?.unified) }
+  const article = canonical.article ?? REFERENCE_ARTICLE
+  const batch = article.context === 'full' && article.grounding === 'semantic' && !article.rendering && !article.grouping && !article.evidence_policy
+  return { article: canonicalArticle({ ...article, reading: batch ? 'source_batch' : undefined }) }
 }
 
 /** What a start view shows and submits, and what admission compares and pins: the Extraction Model Choice and the

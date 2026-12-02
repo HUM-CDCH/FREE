@@ -59,6 +59,30 @@ def test_bounded_pipeline_reaches_late_evidence_and_never_claims_measured_recall
     assert all(c["counted_input_tokens"] + c["max_output_tokens"] <= 8192 for c in result["calls"])
 
 
+@pytest.mark.parametrize("selection", ["@1", "@999"])
+def test_source_batch_selection_and_refusal_run_through_article(selection):
+    from kei_exp.kie.extract.llm import OpenAIChat
+
+    class ScriptedInstruct(CountingChat, OpenAIChat):
+        pass
+
+    request = run.ExtractRequest(schema={"recordDescription": "One document", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "verbatim-string"}]}, options={"strategy": "article"})
+    source = evidence(passages(["Printed title"]))
+    fields = ScriptedInstruct(lambda system, user, schema: {"title": selection if "@1 [page" in user else "Printed title"})
+    reason = CountingChat(lambda system, user, schema: {claim: "E1" for claim in schema["properties"]})
+    result = run.dispatch(None, source, request, Router(fields, reason),
+        counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert result["records"] == [{"title": "Printed title"}]
+    assert [link["segment"] for link in result["evidence"]] == ["p1_s0"]
+    assert result["grounding"]["supported"] == 1
+    if selection == "@1":
+        assert result["source_batch_version"] == 1 and len(fields.calls) == 1 and not reason.calls
+    else:
+        assert "source_batch_version" not in result and len(fields.calls) == 2 and len(reason.calls) == 1
+        assert "source_batch_fallback" in [issue["code"] for issue in result["issues"]]
+
+
 @pytest.mark.parametrize("quote,attribution,accepted", [("Hill 1827", True, True),
                                                       ("invented sentence", True, False),
                                                       ("Hill 1827", False, False)])

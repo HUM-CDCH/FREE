@@ -7,7 +7,7 @@ from itertools import groupby
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.schema import json_schema, notes
-from kei_exp.kie.extract.source_tools import SourceTools
+from kei_exp.kie.extract.source_tools import SourceTools, boundary
 from kei_exp.kie.extract.stages import DOCUMENT, GUARDRAIL, Issue, Link, validated_reading
 from kei_exp.kie.extract.token_lineage import CapturedAnswer, Reading, scalar_leaves
 
@@ -19,8 +19,9 @@ READ = """Each source segment has a local integer address. For a string that is 
 write "@17" in place of its text. For the entire continuous value from segment 17 through 22 write "@17..22".
 You are also choosing evidence: use a selection only when the passage supports that particular field and list
 item. Page furniture is excluded between segments. Never round a partial value out to a segment: write the
-literal string instead. Keep numbers, normalized values and short partial strings in their proper schema types.
-Escape a literal starting with @ by doubling its first @. A section's content excludes its heading and ends
+literal string instead. For a whole-segment value, including the document title, ALWAYS use its @address so the UI can link it immediately.
+Keep numbers and normalized values in their proper schema types.
+In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
 before the next heading. Use source selections wherever they faithfully reproduce lengthy text."""
 LIST = """Decide whether ALL labelled rows in this batch belong to one homogeneous source list for the specified
 document and schema. Read each row in full. Return its array field ONLY if the entire printed entry is the
@@ -29,10 +30,11 @@ The sole optional integer may be a printed item label (number=prefix); if it is 
 Never infer a number from the row addresses. Use null for the array if the mapping is uncertain, it requires
 other fields, or the text also supplies other document-level fields. By choosing the array you attest that every
 resulting item's text belongs to this field and its source intervals support it.
-Normally each row starts one independent item. In joins list every row ID whose beginning CONTINUES the preceding
-item. Compare the ending of the preceding row and the beginning of the next one, including at a page break.
-In cuts give every additional start WITHIN a row as {row,before}, copying a short unique exact prefix of
-the new item. Do not split at a sentence, a DOI or an author mentioned inside an entry. Return edits only for
+Normally each row starts one independent item. For a row opening that continues the preceding item, give a join
+{row,through}: copy the short unique exact ending of the continuation within this row, including punctuation.
+Identify where the previous item actually ENDS. The rest of the row, if any, starts a new item. This is common
+at page and column breaks. In cuts give other starts WITHIN a row as {row,before}, copying a short unique
+exact prefix of the new item. Do not split at a sentence, a DOI or an author mentioned inside an entry. Return edits only for
 rows in THIS BATCH. Neighbouring rows marked as context help you judge joins and are not edits themselves."""
 
 
@@ -61,10 +63,13 @@ def repeated_rows(evidence, tools):
 
 
 def choice_schema(names):
-    cut = {"type": "object", "properties": {"row": {"type": "integer"}, "before": {"type": "string"}},
-           "required": ["row", "before"], "additionalProperties": False}
+    def edit(anchor):
+        props = {"row": {"type": "integer"}, anchor: {"type": "string"}}
+        return {"type": "array", "items": {"type": "object", "properties": props, "required": list(props),
+                                         "additionalProperties": False}}
+
     props = {"array": {"enum": [*names, None]}, "number": {"enum": ["absent", "prefix"]},
-             "joins": {"type": "array", "items": {"type": "integer"}}, "cuts": {"type": "array", "items": cut}}
+             "joins": edit("through"), "cuts": edit("before")}
     return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
 
@@ -76,33 +81,73 @@ def source_link(path, selection, tools):
                 location=location if p.precision == "segment" else None)
 
 
+def select_pointer(value, tools, row_ids):
+    match = POINTER.fullmatch(value)
+    if not match:
+        raise ValueError("unrecognized source selection")
+    first, last = int(match[1]), int(match[2] or match[1])
+    if not 1 <= first <= last <= len(tools.passages) or any(i in row_ids for i in range(first, last + 1)):
+        raise ValueError("selection outside the offered body")
+    return tools.extract(tools.passages[first-1].id, tools.passages[last-1].id)
+
+
+def expand_selections(value, spec, select, has_rows, path=()):
+    if value == ROWS and len(path) == 1 and has_rows and "items" in spec:
+        return None
+    if isinstance(value, dict):
+        return {k: expand_selections(v, spec["properties"][k], select, has_rows, (*path, k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_selections(v, spec["items"], select, has_rows, (*path, i)) for i, v in enumerate(value)]
+    if not isinstance(value, str) or not value.startswith("@") or spec.get("x-free-type") not in TEXT_TYPES:
+        return value
+    return value[1:] if value.startswith("@@") else select(value, path)
+
+
+def source_preview(nodes, load_evidence):
+    """Expand closed selections on the same admitted passages as the final reader for Studio's existing text preview."""
+    from functools import cache
+
+    @cache
+    def source():
+        evidence = load_evidence()
+        tools = SourceTools(evidence)
+        rows = repeated_rows(evidence, tools) if list_shapes(nodes) else []
+        return tools, {i for i, _ in rows}
+
+    @cache
+    def printed(pointer):
+        try:
+            return select_pointer(pointer, *source())["value"]
+        except Exception:
+            # Preview is display-only, including when its pinned source is unavailable.
+            return None
+
+    spec = json_schema(nodes)
+
+    def project(preview):
+        writing = {tuple(path) for path in preview["open"]}
+        def select(pointer, path):
+            return None if path in writing else printed(pointer)
+        try:
+            values = expand_selections(preview["values"], spec, select, True)
+        except (KeyError, TypeError, RecursionError):
+            values = {}
+        return {**preview, "values": values}
+
+    return project
+
+
 def materialize(answer, nodes, tools, row_ids):
     selections = {}
-    def expand(v, path):
-        if isinstance(v, dict):
-            return {k: expand(value, (*path, k)) for k, value in v.items()}
-        if isinstance(v, list):
-            return [expand(value, (*path, i)) for i, value in enumerate(v)]
-        if not isinstance(v, str) or not v.startswith("@"):
-            return v
-        if v.startswith("@@"):
-            return v[1:]
-        if v == ROWS and len(path) == 1 and row_ids:
-            return None
-        match = POINTER.fullmatch(v)
-        if not match:
-            raise ValueError("unrecognized source selection")
-        first, last = int(match[1]), int(match[2] or match[1])
-        if not 1 <= first <= last <= len(tools.passages) or any(i in row_ids for i in range(first, last + 1)):
-            raise ValueError("selection outside the offered body")
-        selected = tools.extract(tools.passages[first-1].id, tools.passages[last-1].id)
-        selections[path] = selected
+    def select(pointer, path):
+        selections[path] = selected = select_pointer(pointer, tools, row_ids)
         return selected["value"]
-    expanded = expand(answer, ())
+    expanded = expand_selections(answer, json_schema(nodes), select, bool(row_ids))
     if isinstance(answer, CapturedAnswer):
         expanded = Reading(expanded, {path: [answer.source(path, value)] for path, value in scalar_leaves(expanded)})
     root, issues = validated_reading(expanded, nodes, record=0)
-    if issues:
+    scalars = dict(scalar_leaves(root))
+    if issues or any(scalars.get(path) != sel["value"] for path, sel in selections.items()):
         raise ValueError("batch reply did not conform to the extraction schema")
     return root, [source_link(path, sel, tools) for path, sel in selections.items()]
 
@@ -121,19 +166,25 @@ def read_items(rows, answers, shape, field, tools):
         merged, splits = answer.get("joins"), answer.get("cuts")
         if not isinstance(merged, list) or not isinstance(splits, list):
             raise ValueError("missing list boundaries")
-        for i in merged:
-            if type(i) is not int or i not in ids or i in joins:
+        for join in merged:
+            i, anchor = join["row"], join["through"]
+            if type(i) is not int or i not in ids or i in joins or not anchor:
                 raise ValueError("invalid continuation")
             joins.add(i)
+            text = ids[i].text
+            at = boundary(text, anchor, None, 0, end=True)
+            at += len(text[at:]) - len(text[at:].lstrip())
+            if at < len(text):
+                cuts[i] = {at}
         for split in splits:
             i, anchor = split["row"], split["before"]
             if type(i) is not int or i not in ids or not isinstance(anchor, str) or not anchor:
                 raise ValueError("invalid item boundary")
             text = ids[i].text
-            at = text.find(anchor)
-            if at <= 0 or text.find(anchor, at + 1) >= 0 or at in cuts.get(i, ()):
-                raise ValueError("ambiguous item boundary")
-            cuts.setdefault(i, []).append(at)
+            at = boundary(text, anchor, None, 0)
+            if at == 0:
+                raise ValueError("an internal boundary must follow the start of the row")
+            cuts.setdefault(i, set()).add(at)
     if len(number_modes) != 1 or rows[0][0] in joins:
         raise ValueError("inconsistent list numbering or initial continuation")
     items, links, sources = [], [], {}
@@ -169,20 +220,22 @@ def read_items(rows, answers, shape, field, tools):
     return items, links, sources
 
 
-def read_source_batch(evidence, schema, chat, counters, *, on_partial=None):
+def read_source_batch(evidence, schema, chat, counters):
     """Plan independent bulk reads alongside the document root; keep determinate selections on their source revision."""
     calls = []
     def refused(reason=None):
         issues = [Issue("source_batch_fallback", reason, 0)] if reason else []
         return None, [], {}, calls, issues
-    if not evidence.passages or evidence.withheld or evidence.order_issues:
+    if not evidence.passages or evidence.order_issues or any(p.text.strip() for p in evidence.withheld):
         return refused()
     nodes = schema.record_nodes
     tools = SourceTools(evidence)
     shapes = list_shapes(nodes)
     rows = repeated_rows(evidence, tools) if shapes else []
     row_ids = {i for i, p in rows}
-    render = lambda i, p: f"@{i} [page {p.page}, {p.label}] {p.text}"
+    def render(i, p):
+        return f"@{i} [page {p.page}, {p.label}] {p.text}"
+
     body = "\n".join(render(i, p) for i, p in enumerate(evidence.passages, 1) if i not in row_ids)
     request_schema = json_schema(nodes)
     instruction = "\n".join((DOCUMENT, GUARDRAIL, READ, f"Record: {schema.record_description}", *notes(nodes)))
@@ -217,7 +270,7 @@ def read_source_batch(evidence, schema, chat, counters, *, on_partial=None):
         if available < (4096 if chunk is None else 1024):
             return refused()
         planned.append((stage, system, user, output, chunk, counter, available if chunk is None else 1024))
-    answers, body_answer, waiting = [], None, False
+    answers, body_answer, waiting, failed = [], None, False, False
     for stage, system, user, output, chunk, counter, budget in planned:
         try:
             answer, attempts = complete(chat, stage=stage, record=0, system=system, user=user, schema=output,
@@ -229,13 +282,16 @@ def read_source_batch(evidence, schema, chat, counters, *, on_partial=None):
             continue
         calls.extend(attempts)
         if not attempts[-1].ok or not isinstance(answer, dict):
-            return refused("a batch was not answered")
+            failed = True
+            continue
         if chunk is None:
             body_answer = answer
         else:
             answers.append((chunk, answer))
     if waiting:
         raise NeedsCall()
+    if failed:
+        return refused("a batch was not answered")
     try:
         root, links = materialize(body_answer, nodes, tools, row_ids)
         segments = {}
