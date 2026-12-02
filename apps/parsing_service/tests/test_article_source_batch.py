@@ -20,9 +20,9 @@ def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_
                     for i, p in enumerate(raw)])
     doc = replace(doc, withheld=(replace(raw[-1], index=99, id="p1_s99", text="", label="Picture"),))
     def reply(system, user, schema):
-        if "Opening alone:" in user:
-            assert "Opening alone: tablet." in user
-            return {"5": "continuation"}
+        if "Fragment " in user:
+            assert "Fragment 5_0: tablet." in user
+            return {"3_0": "new", "3_12": "new", "5_0": "continuation", "5_8": "new"}
         if "THIS BATCH:" in user:
             assert "Copper jug. Tin cup." in user and "Inscribed clay" in user
             return {"array": "entries", "number": "absent", "joins": [], "cuts": [

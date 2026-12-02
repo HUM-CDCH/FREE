@@ -209,36 +209,46 @@ def list_boundaries(rows, answers, shape, field):
     return joins, cuts, number_modes == {"prefix"}
 
 
-def check_split_openings(rows, joins, cuts, field, schema, chat, counter, calls):
-    """A split exposes the opening fragment on its own. Verify whether it can really stand as an item."""
-    passages = dict(rows)
-    previous = {b[0]: a[0] for a, b in zip(rows, rows[1:])}
-    candidates = sorted(i for i in cuts if i in previous and i not in joins)
-    if not candidates:
+def check_boundaries(rows, joins, cuts, field, schema, chat, counter, calls):
+    """Check both sides of each exceptional row against complete nearby entries before accepting the split."""
+    previous = {b[0]: a[1] for a, b in zip(rows, rows[1:])}
+    following = {a[0]: b[1] for a, b in zip(rows, rows[1:])}
+    cases, keys = [], {}
+    for i, current in rows:
+        if i not in cuts and i not in joins:
+            continue
+        offsets = [0, *sorted(cuts.get(i, [])), len(current.text)]
+        fragments = []
+        for start, end in zip(offsets, offsets[1:]):
+            key = f"{i}_{start}"
+            keys[key] = (i, start)
+            fragments.append(f"Fragment {key}: {current.text[start:end]}")
+        cases.extend([f"Previous row: {previous[i].text if i in previous else '(start of list)'}",
+                      *fragments, f"Next row: {following[i].text if i in following else '(end of list)'}", ""])
+    if not keys:
         return
-    cases = []
-    for i in candidates:
-        at = min(cuts[i])
-        before, current = passages[previous[i]], passages[i]
-        cases.append(f"Case {i}\nPrevious row: {before.text}\nOpening alone: {current.text[:at]}\n"
-                     f"Following independent item: {current.text[at:]}")
-    system = ("For each case, decide if the opening alone is a complete item of the requested list or a "
-              "continuation of the previous row. Read their contents together. Label it 'continuation' if "
-              "it supplies the ending, locator or other detail of the preceding item. Use 'uncertain' if ambiguous.")
+    system = ("Printed list entries can cross blocks or pages, and several entries may share a block. "
+              "For EVERY labelled fragment decide if it begins a NEW item or CONTINUES the preceding item. "
+              "Compare its content with the adjacent fragments and rows in reading order. An item heading, name "
+              "or description may begin a new item. A trailing publication, locator, number, or sentence fragment "
+              "often completes the preceding item. The proposed fragment breaks are only possibilities. "
+              "If the boundary cannot be decided use 'uncertain'.")
     user = "\n".join([schema.record_description, f"List: {field}", *notes(schema.record_nodes), *cases])
-    props = {str(i): {"enum": ["complete", "continuation", "uncertain"]} for i in candidates}
+    props = {k: {"enum": ["new", "continuation", "uncertain"]} for k in keys}
     output = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
     answer, attempts = complete(chat, stage="grounding", record=0, system=system, user=user, schema=output,
                                 counter=counter, max_tokens=1024, minimum_reply_tokens=128, require_object=True)
     calls.extend(attempts)
-    if not attempts[-1].ok or not isinstance(answer, dict) or set(answer) != set(props):
-        raise ValueError("split openings were not checked")
-    for i in candidates:
-        verdict = answer[str(i)]
-        if verdict == "continuation":
-            joins.add(i)
-        elif verdict != "complete":
-            raise ValueError("uncertain opening in a split row")
+    if not attempts[-1].ok or not isinstance(answer, dict) or set(answer) != set(keys):
+        raise ValueError("list boundaries were not checked")
+    for key, (i, at) in keys.items():
+        verdict = answer[key]
+        if verdict not in ("new", "continuation") or (i not in previous and at == 0 and verdict != "new"):
+            raise ValueError("uncertain list boundary")
+        if at == 0:
+            (joins.add if verdict == "continuation" else joins.discard)(i)
+        elif verdict == "continuation":
+            cuts[i].discard(at)
 
 
 def read_items(rows, shape, field, tools, joins, cuts, numbered):
@@ -357,7 +367,7 @@ def read_source_batch(evidence, schema, chat, counters):
                 return refused("document did not assign the separately read list")
             name = selected[0]
             joins, cuts, numbered = list_boundaries(rows, answers, shapes[name], name)
-            check_split_openings(rows, joins, cuts, name, schema, chat, counters["reasoning"], calls)
+            check_boundaries(rows, joins, cuts, name, schema, chat, counters["reasoning"], calls)
             root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered)
             links.extend(item_links)
         return root, links, segments, calls, []

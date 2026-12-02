@@ -61,7 +61,8 @@ def test_bounded_pipeline_reaches_late_evidence_and_never_claims_measured_recall
 
 @pytest.mark.parametrize("selection", ["@1", "@999"])
 def test_source_batch_selection_and_refusal_run_through_article(selection):
-    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.llm import NuExtractChat, OpenAIChat
+    from kei_exp.kie.extract.models import supports_source_batch
 
     class ScriptedInstruct(CountingChat, OpenAIChat):
         pass
@@ -70,7 +71,8 @@ def test_source_batch_selection_and_refusal_run_through_article(selection):
         {"id": "t", "name": "title", "type": "verbatim-string"}]}, options={"strategy": "article"})
     source = evidence(passages(["Printed title"]))
     fields = ScriptedInstruct(lambda system, user, schema: {"title": selection if "@1 [page" in user else "Printed title"})
-    reason = CountingChat(lambda system, user, schema: {claim: "E1" for claim in schema["properties"]})
+    reason = ScriptedInstruct(lambda system, user, schema: {claim: "E1" for claim in schema["properties"]})
+    assert not supports_source_batch(request.options.article, fields, NuExtractChat())
     result = run.dispatch(None, source, request, Router(fields, reason),
         counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"] == [{"title": "Printed title"}]

@@ -163,9 +163,9 @@ def effective(lease):
     for role, key in routes(request.options).items():
         model = resolve(key)
         client = model.chat()
-        if role == "fields" and request.options.article is not None and request.options.article.reading:
+        if request.options.article is not None and request.options.article.reading:
             from kei_exp.kie.extract.models import supports_source_batch
-            if not supports_source_batch(client, request.options.article):
+            if not supports_source_batch(request.options.article, client):
                 request.options.article = request.options.article.model_copy(update={"reading": None})
         # Deployment endpoints only; no researcher keys/headers reach storage.
         from urllib.parse import urlsplit
@@ -247,8 +247,8 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                 project = None
                 if body["stage"] == "record" and selected["resolved"]["options"].get("article", {}).get("reading") == "source_batch":
                     from kei_exp.kie.extract.schema import Schema
-                    from kei_exp.kie.extract.source_batch import READ, source_preview
-                    if READ in body["system"]:
+                    from kei_exp.kie.extract.source_batch import BODY_PROMPT, source_preview
+                    if body["system"].startswith(BODY_PROMPT + "\n"):
                         nodes = Schema.model_validate(selected["schemaTree"]).record_nodes
                         project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1])
                 shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None, project)
