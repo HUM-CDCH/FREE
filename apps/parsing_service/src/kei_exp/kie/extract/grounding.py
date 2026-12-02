@@ -395,8 +395,12 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
                     joined = [candidate.passage] if candidate.cell is not None else _word_break(passages, candidate.passage)
                     context += tuple(whole for whole in ({"segment": each.id, "start": 0, "end": len(each.text)}
                                                          for each in joined) if whole not in context)
-                links.append(_link(path, candidate, contains(candidate.text, value), "model",
-                                   _location(candidate, value), context))
+                verbatim, location = contains(candidate.text, value), _location(candidate, value)
+                if not verbatim and location is None and isinstance(value, str) and "://" in value and (
+                        joined := _location(candidate, value, unbroken=True)):
+                    # A URL the source breaks after a slash prints its value whole (ADR 0029, Article version 23).
+                    verbatim, location = True, joined
+                links.append(_link(path, candidate, verbatim, "model", location, context))
                 if quoted and proofs is not None:
                     proofs.append({"path": list(path), "segment": candidate.passage.id,
                                    "cell": candidate.cell.cell_id if candidate.cell else None,
@@ -481,13 +485,13 @@ def _readings(number: str) -> set[Decimal]:
     return (decimal | ({Decimal("".join(groups))} if grouped and len(groups[-1]) == 3 else set())) or parts
 
 
-def _location(candidate: _Candidate | SourceSpan, value: Any) -> dict | None:
+def _location(candidate: _Candidate | SourceSpan, value: Any, *, unbroken: bool = False) -> dict | None:
     """Where `value` is printed in the candidate chosen, when it is printed there exactly once: one span of its passage
     and that span's raw text, else None. A number counts every printing of its value (`18`, `18.0`, `18,0`, `18.00`),
     and its one printing must have no other reading (`1,000`); a string is found as `locate` finds it, a string of
     digits only as a whole number (`18` never in `18.5`). The whole passage is searched, within the candidate's range,
     so the text around that range still bounds a token. A whole table is never located: its text holds the caption,
-    which its box leaves out."""
+    which its box leaves out. `unbroken` finds a string as `locate` does with a URL broken after a slash joined."""
     passage, text = candidate.passage, candidate.passage.text
     if candidate.cell is None and (passage.label == "Table" or passage.table is not None):
         return None
@@ -518,7 +522,8 @@ def _location(candidate: _Candidate | SourceSpan, value: Any) -> dict | None:
         block = BlockText.of([(passage.id, text, Span(segment_id=passage.id, start=0, end=len(text)))])
         places = {(found[0].start, found[-1].end): found
                   for form in forms(value)
-                  for found in locate(block, form, within=(low, high), numeric=bool(_NUMBER.fullmatch(value)))}
+                  for found in locate(block, form, within=(low, high), numeric=bool(_NUMBER.fullmatch(value)),
+                                      unbroken=unbroken)}
         if len(places) != 1:
             return None
         [spans] = places.values()

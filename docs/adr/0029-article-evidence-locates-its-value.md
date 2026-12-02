@@ -64,6 +64,15 @@ A value's **printing** is one place where its text, or for a number one spelling
   `verbatim` to true. A single-passage location retains the existing `verbatim` decision. The repetition diagnostic
   was retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). Table locations require a cell
   because the whole table's box excludes the caption in its text.
+  Amended 2026-12-02 (Article version 23): a value whose URL the chosen evidence breaks after a slash
+  (`doi.org/ 10.1000/j.x` for `doi.org/10.1000/j.x`) is located with that break joined and its `verbatim` set to
+  true, when nothing else located it and the joined text has exactly one place in the candidate. `locate` joins the
+  space after a slash only inside a token holding `://`, and only when what follows up to the next space holds a
+  slash or a dot besides closing punctuation and starts no URL of its own, so `example.org/ accessed` and
+  `example.org/ 2020.` stay apart. Text extraction prints a line break as a space, so a URL that really ends in a
+  slash before such a token (`example.org/ 3.5.2020`) is joined too. A break after another character, a DOI printed
+  without a scheme and a URL broken across two passages are not joined. The Catalog and `contains`, which routing
+  uses, are unchanged. One reference list showed the case; 1,086 URLs in locally saved text held no other.
 - **Beside grounding, not in it.** `plainEvidenceLink` projects it to `EvidenceLink.location` (`textSpans`, `raw`),
   never into `grounding`: grounding records how a value was accepted, which a version 1 link does not, and `location`
   would only refine how its anchor's box is drawn. Evidence is still located by its anchor's identity, as

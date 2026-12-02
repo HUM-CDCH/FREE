@@ -185,6 +185,32 @@ def test_text_is_found_without_its_brackets_only_when_asked(text, value, place):
 def test_ignoring_brackets_loosens_nothing_else(text, value):
     assert locate(one(text), value, unbracketed=True) == []
 
+
+@pytest.mark.parametrize(("text", "value", "place"), [
+    ("see https://example.org/ 10.1000/j.abc.2009. Next", "https://example.org/10.1000/j.abc.2009",
+     "https://example.org/ 10.1000/j.abc.2009"),
+    ("https://example.org/a/ b/ c.html end", "https://example.org/a/b/c.html", "https://example.org/a/ b/ c.html"),
+    ("https://example.org/\n10.1000/j.abc end", "https://example.org/10.1000/j.abc",
+     "https://example.org/\n10.1000/j.abc"),
+])
+def test_a_url_broken_after_a_slash_is_found_joined_only_when_asked(text, value, place):
+    assert locate(one(text), value) == []
+    (spans,) = locate(one(text), value, unbroken=True)
+    assert "".join(text[span.start:span.end] for span in spans) == place
+
+
+@pytest.mark.parametrize(("text", "value"), [
+    ("Site: https://example.org/ accessed in May", "https://example.org/accessed"),  # a URL, then a word
+    ("Site: https://example.org/ 2020. Next", "https://example.org/2020"),           # then a year
+    ("https://example.org/ (accessed 3.5.2020)", "https://example.org/(accessed"),   # then a bracket
+    ("https://a.example/ https://b.example/x", "https://a.example/https://b.example/x"),  # then another URL
+    ("Speed in km/ h, see p. 1/ 2.5", "km/h"), ("Ratio 1/ 2.5 of it", "1/2.5"),      # a slash outside a URL
+    ("https://example.org/10.1000/j.abc. 2009.08", "https://example.org/10.1000/j.abc.2009.08"),  # a break after a dot
+    ("https://example.org/ 10.1000/j.abc.2009", "https://example.org/10.1000/j.abc.2008"),        # another digit
+])
+def test_joining_a_broken_url_loosens_nothing_else(text, value):
+    assert locate(one(text), value, unbroken=True) == []
+
 # --- nearly verbatim text ---------------------------------------------------------------------------------------------
 
 NOTE = ("The lighthouse keeper logged a calm night with light rain from the west, two cargo ships passing well offshore "

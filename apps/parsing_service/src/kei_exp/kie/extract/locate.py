@@ -232,15 +232,43 @@ def _unbracketed(view: _Normal) -> _Normal:
     return _Normal("".join(text), tuple(ranges))
 
 
-def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = None,
-           numeric: bool = False, unbracketed: bool = False) -> list[list[Span]]:
+CLOSING = ".,;:)]}>\"'"  # punctuation that may end a token without being part of a URL's path
+
+
+def _unbroken(view: _Normal) -> _Normal:
+    """`view` without the space after a slash inside a URL, where a line broke it: the token so far holds `://`, and
+    what follows up to the next space continues a URL: it holds a slash or a dot besides closing punctuation and
+    starts no URL of its own (`doi.org/ 10.1000/j.x.2009.`, never `example.org/ 2020.` or `example.org/ accessed`).
+    shortcut: text extraction prints a line break as a space, so a URL that ends in a slash before such a token is
+    joined too; require a break once the parse records one."""
+    text: list[str] = []
+    ranges: list[tuple[int, int]] = []
+    url = False
+    for index, char in enumerate(view.text):
+        if char == " ":
+            end = view.text.find(" ", index + 1)
+            rest = view.text[index + 1:end if end != -1 else len(view.text)].rstrip(CLOSING)
+            if url and text[-1] == "/" and ("/" in rest or "." in rest) and "://" not in rest:
+                continue
+            url = False
+        text.append(char)
+        ranges.append(view.ranges[index])
+        url = url or text[-3:] == [":", "/", "/"]
+    return _Normal("".join(text), tuple(ranges))
+
+
+def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = None, numeric: bool = False,
+           unbracketed: bool = False, unbroken: bool = False) -> list[list[Span]]:
     """Every bounded occurrence of `quote` in the block, each as raw spans; `within` restricts the search to a raw
     range of the block text, and `numeric` requires the occurrence to be a whole printed number. Several occurrences
     are alternatives, never one value. `unbracketed` compares both sides without their brackets (`roll 1: 8-9` occurs
-    in `(roll 1): 8-9`); every other character still has to match, so no sign, separator, range or digit is loosened."""
+    in `(roll 1): 8-9`); every other character still has to match, so no sign, separator, range or digit is loosened.
+    `unbroken` compares both sides with a URL broken after a slash joined (`_unbroken`)."""
     needle, view = normalise(quote), normalise(block.text)
     if unbracketed:
         needle, view = _unbracketed(needle), _unbracketed(view)
+    if unbroken:
+        needle, view = _unbroken(needle), _unbroken(view)
     needle = needle.text
     if not needle:
         return []

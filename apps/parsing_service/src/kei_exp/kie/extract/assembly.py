@@ -81,7 +81,10 @@ PROMPT_VERSION = 18
 # its label alone; the context attributing a list item or object is asked once for its claims and kept beside the
 # primary evidence; the model's evidence stays primary: a word a hyphen splits across passages is cited with its
 # other half as context, whichever half was chosen, and a page end without a hyphen joins nothing.
-ARTICLE_VERSION = 22
+# 23: a value whose URL the chosen evidence breaks after a slash (`doi.org/ 10.1000/j.x`, a line break that text
+# extraction prints as a space) is verbatim and located there, when that is its one place (`locate`'s `unbroken`).
+# Seen once, in a reference list (2 December 2026); every other difference keeps version 22's decision.
+ARTICLE_VERSION = 23
 
 
 def fingerprint(result: dict, request, model: dict) -> str:

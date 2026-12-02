@@ -156,6 +156,28 @@ def test_a_quoted_link_is_located_from_its_value_never_its_quote(text, quote, ex
     assert not issues and (links[0].location and links[0].location["raw"]) == expected
 
 
+CITATION = "Hale, R. Joints 24, 15 - 26. https://example.org/ 10.1000/j.abc.2009.08.006."
+
+
+@pytest.mark.parametrize("text,value,verbatim,raw", [
+    # A line break inside a URL reaches the text as a space after a slash: the joined value is that printing.
+    (CITATION, CITATION.replace("org/ 10", "org/10"), True, CITATION),
+    (CITATION, "https://example.org/10.1000/j.abc.2009.08.006", True, CITATION[29:-1]),
+    (CITATION, CITATION, True, CITATION),                                        # as before: the value keeps the space
+    (CITATION, CITATION.replace("org/ 10", "org/10").replace("006", "007"), False, None),
+    (f"{CITATION} {CITATION}", "https://example.org/10.1000/j.abc.2009.08.006", False, None),  # two places: neither
+    ("Site: https://example.org/ accessed 3 May.", "https://example.org/accessed", False, None),  # a URL, then a word
+    ("Site: https://example.org/ 2020. Then", "https://example.org/2020", False, None),            # then a year
+])
+def test_a_url_broken_after_a_slash_is_the_joined_values_printing(text, value, verbatim, raw):
+    """Article version 23."""
+    chat = CountingChat(lambda s, u, schema: {claim: "E1" for claim in schema["properties"]})
+    links, _, issues = verify(passages([text]), {"site": value}, SCHEMA, chat, record=0, counter=WordCounter(),
+                              record_context="A")
+    assert not issues and links[0].verbatim is verbatim
+    assert (links[0].location and links[0].location["raw"]) == raw
+
+
 def test_link_json_writes_the_shared_contract():
     passage = Passage(id="p1_s3", page=1, index=3, text=FIXTURE["passage_text"], label="Text",
                       bbox_pt=(34.0, 100.5, 170.75, 116.5), extent="block")
