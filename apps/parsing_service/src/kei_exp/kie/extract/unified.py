@@ -18,9 +18,9 @@ quoted passage of the entry, never by a fabricated literal span. Heading context
 values; explicitly derived fields may retain supporting heading passages as proposals. A value code locates in its
 record's own text is accepted with code's link (`lexical`); a value located outside the record (inherited from a
 heading) is accepted only when a separate, independent reading of its field agrees (`verification`).
-Typed readings with unmatched values or quotes remain proposals for review without Evidence. A text value its quote
-prints but for the brackets of a parenthetical is linked to that place as supporting, never as a literal printing. A
-field's evidence policy can also leave its reading as a proposal.
+Typed readings with unmatched values or quotes remain proposals for review without Evidence. A text value that begins
+with a label its quote prints in round brackets before a colon is linked to that place as supporting, never as a
+literal printing. A field's evidence policy can also leave its reading as a proposal.
 
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
@@ -95,10 +95,10 @@ RECORD_VERSION = 1  # the execution record's layout
 # for in that row first, so a value printed in every row ("Tand, human") is its own row's cell.
 # 7: the entry prompt shows the full reply schema instead of a separate unwrapped value structure.
 # 8 (defaults 7): shown heading literals may supply scalars; derived and incomplete context stays proposed.
-# 9: an entry's text value that its one located quote prints but for the two brackets of a parenthetical (`roll 1: 8-9`
-# in `(roll 1): 8-9`) is linked to that place as supporting, so not verbatim; any other difference stays
-# `value_not_in_quote`, as does every date, number and document field (`locate`'s `unbracketed`). Seen once, in an
-# excavation report (2 December 2026).
+# 9: an entry's text value that is its one located quote from a label the quote prints in round brackets before a
+# colon up to the quote's end (`roll 1: 8-9` in `Photos (roll 1): 8-9`), spelled as the quote, is linked to that place
+# as supporting, so not verbatim; any other difference stays `value_not_in_quote`, as does every date, number and
+# document field (`locate`'s `unbracketed`). Seen once, in an excavation report (2 December 2026).
 # Version 4's repair of a value was retired under version 8 (29 November 2026): only a quote is repaired.
 ENTRY_VERSION = 9
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
@@ -727,6 +727,13 @@ class _Checker:
         places = nearly(self.view, text, max(3, length // 50), within=within)
         return places[0] if len(places) == 1 else None
 
+    def _labelled(self, text: str, quote: list[Span]) -> list[Span] | None:
+        """Where `text` is `quote` from a label it prints in round brackets before a colon up to the quote's end, but
+        for that label's closing bracket (`locate`'s `unbracketed`): the one shape entry version 9 links."""
+        within = raw_range(self.view, quote)
+        places = locate(self.view, text, within=within, unbracketed=True)
+        return places[0] if len(places) == 1 and raw_range(self.view, places[0])[1] == within[1] else None
+
     def _text(self, spans: list[Span]) -> str:
         """The source text a repaired quote or value stores, as an exact one is compared (`locate.printed`)."""
         start, end = raw_range(self.view, spans)
@@ -796,10 +803,9 @@ class _Checker:
             found.support, found.spans, found.alternatives = "literal", literal[0], literal[1:]
         elif passage:
             found.support, found.spans, found.alternatives = "supporting", quoted[0], quoted[1:]
-        elif free and len(unique_quoted) == 1 and len(places := locate(
-                self.view, typed, within=raw_range(self.view, unique_quoted[0]), unbracketed=True)) == 1:
-            # Printed in its quote but for brackets: that place supports the model's text, which is not rewritten.
-            found.support, found.spans = "supporting", places[0]
+        elif free and len(unique_quoted) == 1 and (place := self._labelled(typed, unique_quoted[0])):
+            # The quote from its bracketed label on: that place supports the model's text, which is not rewritten.
+            found.support, found.spans = "supporting", place
         else:
             found.kind, found.reason, found.spans = "proposed", "value_not_in_quote", quoted[0]
             return found

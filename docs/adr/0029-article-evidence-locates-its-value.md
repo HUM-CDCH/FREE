@@ -54,16 +54,18 @@ A value's **printing** is one place where its text, or for a number one spelling
   `value_not_in_quote` or takes the quote as supporting for a derived field or one with allowed values. Where the
   quote also prints the value whole, that printing is taken, and a keyed field whose value follows its key only in
   such a form reports `key_context_missing`.
-  Amended 2026-12-02 (unified Catalog entry version 9): an entry's text value that its one located quote prints but
-  for the two brackets of a parenthetical (`roll 1: 8-9` in `Photos (roll 1): 8-9`) is no longer
+  Amended 2026-12-02 (unified Catalog entry version 9): an entry's text value that begins with a label its one
+  located quote prints in round brackets before a colon (`roll 1: 8-9` in `Photos (roll 1): 8-9`) is no longer
   `value_not_in_quote`. The place is linked as supporting Evidence, so `verbatim` is false, and the value keeps the
-  model's text. The rule is an allow-list. `locate` reads only the quote without brackets, never the value, and only
-  a pair that opens after a space and before a letter and closes, as the next bracket, before a space, `.`, `,`,
-  `;`, `:` or the end. A bracket beside a digit or an operator, inside a word or a URL, or without its pair stays
-  (`[12][34]`, `[1,2)`, `(2+3)×4`). The match takes whole tokens and whole numbers, so no sign, digit or date part
-  stays outside it (`±5`, `8.5`, `2020-05-03`), and each URL in it is the quote's own, case kept. Dates, numbers,
-  document fields and heading context match as before. One excavation report showed the case; 182 saved Catalog
-  artifacts of five documents held none among 13 `value_not_in_quote` pairs.
+  model's text. The rule accepts that one shape. The opening bracket follows a space and precedes a letter; the
+  closing one is the next bracket and stands directly before the colon; the value starts at the label's first
+  character and ends where the quote ends. But for that closing bracket the value is spelled as the quote spells it:
+  case, hyphens and every character, with only runs of whitespace alike. It ends a token that at most a `.`, `,`
+  or `;` follows, and a number at its end is whole. Every other difference stays `value_not_in_quote`: any other
+  bracket, a value that starts elsewhere, another spelling (`5 MW` for `5 mW`), a cut number or a left-out mark
+  (`8.5`, `2020-05-03`, `5!`). Dates, numbers, document fields and heading context match as before. One
+  excavation report showed the case; 182 saved Catalog artifacts of five documents held none among 13
+  `value_not_in_quote` pairs. Three reviews found 24 wrong accepts in wider forms of this rule and the next.
 - **Anchored to the candidate.** The chosen candidate remains primary. A unique complete continued printing sets
   `verbatim` to true. A single-passage location retains the existing `verbatim` decision. The repetition diagnostic
   was retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). Table locations require a cell
@@ -71,14 +73,16 @@ A value's **printing** is one place where its text, or for a number one spelling
   Amended 2026-12-02 (Article version 23): a value whose DOI link the chosen evidence breaks between the resolver's
   address and the DOI (`https://doi.org/ 10.1000/j.x` for `https://doi.org/10.1000/j.x`) is located with that
   break joined and its `verbatim` set to true, when nothing else located it and the joined text has exactly one
-  place in the candidate. The rule is an allow-list. `locate` joins one space, in the evidence and never in the
-  value: after a token that is `http://` or `https://`, then `doi.org/` or `dx.doi.org/`, and before text that
-  begins as a DOI does (`10.`, four to nine digits, a slash). The match takes whole tokens and whole numbers
-  (`j.abc` is not `j.abc.2`, nor `a(b` the `a(b)` printed), and each URL in it is the evidence's own, case kept and
-  in its own place. No other URL is joined: text extraction prints a line break as a space, so a URL that ends in a
-  slash cannot be told from one a line broke (`example.org/ 03/May/2020`). A break inside the DOI, a DOI printed
-  without a scheme and a link broken across two passages are not joined. The Catalog and `contains`, which routing
-  uses, are unchanged. One reference list showed the case; 1,086 URLs in locally saved text held no other.
+  place in the candidate. The rule accepts that one shape. `locate` leaves out one space of the evidence: after a
+  whole token that is `http://` or `https://`, then `doi.org/` or `dx.doi.org/`, and before text that begins as a
+  DOI does (`10.`, four to nine digits, a slash). But for that space the value is spelled as the evidence spells
+  it: case, hyphens and every character, with only runs of whitespace alike. It starts a token and ends one that at
+  most a `.`, `,` or `;` follows, with whole numbers at its edges and no sign or operator before a leading one. No
+  other URL is joined: text extraction prints a line break as a space, so a URL that ends in a slash cannot be
+  told from one a line broke (`example.org/ 03/May/2020`). A link in brackets, a second broken link, a break
+  inside the DOI, a DOI printed without a scheme and a link broken across two passages are not joined. The Catalog
+  and `contains`, which routing uses, are unchanged. One reference list showed the case; 1,086 URLs in locally
+  saved text held no other.
 - **Beside grounding, not in it.** `plainEvidenceLink` projects it to `EvidenceLink.location` (`textSpans`, `raw`),
   never into `grounding`: grounding records how a value was accepted, which a version 1 link does not, and `location`
   would only refine how its anchor's box is drawn. Evidence is still located by its anchor's identity, as

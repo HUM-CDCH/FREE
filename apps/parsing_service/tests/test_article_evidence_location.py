@@ -185,6 +185,9 @@ CITATION = "Hale, R. Joints 24, 15 - 26. https://doi.org/ 10.1000/j.abc.2009.08.
     ("git+https://example.org/ files/A.pdf", "https://example.org/files/A.pdf", False, None),  # half a scheme
     ("git+https://doi.org/ 10.1000/A.pdf", "https://doi.org/10.1000/A.pdf", False, None),
     ("Site and date: https://example.org/ 03/May/2020", "https://example.org/03/May/2020", False, None),
+    ("1 mW at https://doi.org/ 10.1000/a", "1 MW at https://doi.org/10.1000/a", False, None),  # another spelling
+    ("<https://doi.org/ 10.1000/a!>", "https://doi.org/10.1000/a", False, None),
+    ("https://doi.org/ 10.1000/a-\nb end", "https://doi.org/10.1000/ab", False, None),  # a hyphen at a line break
 ])
 def test_a_url_broken_after_a_slash_is_the_joined_values_printing(text, value, verbatim, raw):
     """Article version 23."""

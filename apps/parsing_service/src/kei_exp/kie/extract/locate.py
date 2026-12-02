@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -207,41 +207,37 @@ def _spans(block: BlockText, raw_start: int, raw_end: int) -> list[Span]:
 
 
 BRACKETS = "()[]{}"
-PAIRS = {"(": ")", "[": "]", "{": "}"}
-# Punctuation that may open a token, and close one. No straight or single quotation mark: it is also a prime or an
-# apostrophe (`5"`, `5'`).
-OPENING, CLOSING = "([{<«“„", ".,;:!?)]}>»”"
 _NUMERIC = r"\d+(?:[.,%s]\d+)*" % JOINERS
 _LEADING, _TRAILING = re.compile(_NUMERIC), re.compile(_NUMERIC + "$")
-# A DOI resolver's address, and how the DOI it resolves begins.
-_RESOLVER = re.compile(r"[%s]*https?://(?:dx\.)?doi\.org/" % re.escape(OPENING))
-_DOI = re.compile(r"10\.\d{4,9}/\S")
+# A DOI resolver's address, a whole token, and how the DOI it resolves begins.
+_RESOLVER, _DOI = re.compile(r"https?://(?:dx\.)?doi\.org/"), re.compile(r"10\.\d{4,9}/\S")
 
 
-def _unbracketed(view: _Normal) -> _Normal:
-    """`view` without the two brackets of each parenthetical: an opening bracket after a space (or first) and before a
-    letter, whose own closing bracket is the next bracket and stands before a space, `.`, `,`, `;`, `:` or the end
-    (`(roll 1): 8-9`). Every other bracket stays: one beside a digit or an operator (`[12][34]`, `[1,2)`, `(2+3)×4`),
-    inside a word or a URL, or without its pair."""
-    text, drop = view.text, set()
-    for index, char in enumerate(text):
-        if char in PAIRS and (index == 0 or text[index - 1] == " ") and text[index + 1:index + 2].isalpha():
-            close = next((at for at in range(index + 1, len(text)) if text[at] in BRACKETS), -1)
-            if close != -1 and text[close] == PAIRS[char] and (text[close + 1:close + 2] or " ") in " .,;:":
-                drop |= {index, close}
-    kept = [index for index in range(len(text)) if index not in drop]
-    return _Normal("".join(text[index] for index in kept), tuple(view.ranges[index] for index in kept))
+def _labelled(text: str, needle: str) -> Iterator[tuple[int, int, int]]:
+    """Each place where `needle` is `text` from the first character of a label in round brackets and on past the colon
+    after it, without the closing bracket (`roll 1: 8-9` in `(roll 1): 8-9`): (start, end, that bracket). The opening
+    bracket follows a space, or is first, and precedes a letter; the closing one is the next bracket and stands
+    directly before the colon."""
+    for opener, char in enumerate(text):
+        if char == "(" and (opener == 0 or text[opener - 1] == " ") and text[opener + 1:opener + 2].isalpha():
+            close = next((at for at in range(opener + 1, len(text)) if text[at] in BRACKETS), -1)
+            end = close + 1 + len(needle) - (close - opener - 1)
+            if close != -1 and text[close:close + 2] == "):" and end > close + 1 \
+                    and text[opener + 1:close] + text[close + 1:end] == needle:
+                yield opener + 1, end, close
 
 
-def _unbroken(view: _Normal) -> _Normal:
-    """`view` without the space between a DOI resolver's address and the DOI, where a line broke the link
-    (`https://doi.org/ 10.1000/j.x`): the token so far is `http://` or `https://`, then `doi.org/` or `dx.doi.org/`,
-    and what follows begins as a DOI does. No other URL is joined: text extraction prints a line break as a space, so
-    a URL that ends in a slash cannot be told from one a line broke (`example.org/ 03/May/2020`)."""
-    kept = [index for index, char in enumerate(view.text)
-            if not (char == " " and _DOI.match(view.text, index + 1)
-                    and _RESOLVER.fullmatch(view.text, view.text.rfind(" ", 0, index) + 1, index))]
-    return _Normal("".join(view.text[index] for index in kept), tuple(view.ranges[index] for index in kept))
+def _resolved(text: str, needle: str) -> Iterator[tuple[int, int, int]]:
+    """Each place where `needle`, from the start of a token, is `text` without the one space between a DOI resolver's
+    address and the DOI after it, where a line broke the link (`https://doi.org/ 10.1000/j.x`): (start, end, that
+    space). The address is a whole token: `http://` or `https://`, then `doi.org/` or `dx.doi.org/`."""
+    for space, char in enumerate(text):
+        if char == " " and _DOI.match(text, space + 1) \
+                and _RESOLVER.fullmatch(text, text.rfind(" ", 0, space) + 1, space):
+            joined, at = text[:space] + text[space + 1:], -1
+            while (at := joined.find(needle, at + 1)) != -1:
+                if at < space < at + len(needle) and (at == 0 or joined[at - 1] == " "):
+                    yield at, at + len(needle) + 1, space
 
 
 def _whole_edges(text: str, start: int, end: int) -> bool:
@@ -252,52 +248,47 @@ def _whole_edges(text: str, start: int, end: int) -> bool:
             (trail is None or _whole_number(text, trail.start(), end, trail.start() > start)))
 
 
-def _whole_tokens(text: str, start: int, end: int) -> bool:
-    """A match takes whole tokens: before it, back to a space, only opening punctuation; after it, up to a space, only
-    closing punctuation, and no bracket closing one its last token opened (`a(b` is not the `a(b)` printed). So no
-    sign, digit, scheme or path stays outside it (`±5`, `2020-05-03`, `8.5`, `git+https://`, `j.abc.2`)."""
-    before = text[text.rfind(" ", 0, start) + 1:start]
+def _spelled(block: BlockText, view: _Normal, quote: str, start: int, end: int, gone: int) -> bool:
+    """Whether the block prints `quote` at `view.text[start:end]` but for the one character at `gone`: in the block's
+    own spelling (its case, its hyphens, its characters; only runs of whitespace are alike), up to the end of a token
+    that at most a `.`, `,` or `;` follows, with a whole number at either edge and no sign or operator before a
+    leading one (`± 5`, `< 5`). The view finds the place; what it folds is not what the block prints."""
+    text = view.text
     stop = text.find(" ", end)
-    after = text[end:stop if stop != -1 else len(text)]
-    last = text[max(start, text.rfind(" ", 0, end) + 1):end]
-    return not before.strip(OPENING) and not after.strip(CLOSING) and not any(
-        close in after and last.count(opener) > last.count(close) for opener, close in PAIRS.items())
-
-
-def _own(block: BlockText, view: _Normal, start: int, end: int) -> str:
-    """The block's own characters under `view.text[start:end]`: in their case, without what the view left out."""
-    return "".join(block.text[low:high] for low, high in dict.fromkeys(view.ranges[start:end]))
+    before = text[:start].rstrip()[-1:]
+    low, high = view.ranges[gone]
+    printed_there = block.text[view.ranges[start][0]:low] + block.text[high:view.ranges[end - 1][1]]
+    return (text[end:stop if stop != -1 else len(text)] in ("", ".", ",", ";")
+            and (not text[start].isdigit() or not before or _word(before) or before in ".,;:")
+            and _whole_edges(text, start, end)
+            and " ".join(printed_there.split()) == " ".join(quote.split()))
 
 
 def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = None, numeric: bool = False,
            unbracketed: bool = False, unbroken: bool = False) -> list[list[Span]]:
     """Every bounded occurrence of `quote` in the block, each as raw spans; `within` restricts the search to a raw
     range of the block text, and `numeric` requires the occurrence to be a whole printed number. Several occurrences
-    are alternatives, never one value. Two modes read the block, never `quote`, less literally, each for one thing:
-    `unbracketed` without the brackets of its parentheticals (`roll 1: 8-9` occurs in `(roll 1): 8-9`), `unbroken`
-    with a DOI link a line broke joined (`_unbroken`). Such an occurrence takes whole tokens and whole numbers, and each
-    URL in it is the block's own, case kept; everything else has to match as always."""
+    are alternatives, never one value. Two modes find instead what the block prints but for one character, each for
+    one thing and nothing else: `unbracketed` a label in round brackets before a colon, without its closing bracket
+    (`_labelled`); `unbroken` a DOI link a line broke after its resolver's address, without that space (`_resolved`).
+    Such an occurrence is spelled as the block spells it (`_spelled`)."""
     needle, view = normalise(quote).text, normalise(block.text)
     if not needle:
         return []
-    if unbracketed:
-        view = _unbracketed(view)
-    if unbroken:
-        view = _unbroken(view)
-    urls = [token for token in quote.split() if "://" in token]
-    # A view space is a grouping space only where it stands for one source character that is (`1\t234` is two numbers).
-    spaced = "".join("\t" if char == " " and (end - start != 1 or block.text[start] not in GROUPING) else char
-                     for char, (start, end) in zip(view.text, view.ranges)) if numeric else None
+    if unbracketed or unbroken:
+        places = [(start, end) for start, end, gone in (_labelled if unbracketed else _resolved)(view.text, needle)
+                  if _spelled(block, view, quote, start, end, gone)]
+    else:
+        # A view space is a grouping space only where it stands for one source character that is (`1\t234` is two
+        # numbers).
+        spaced = "".join("\t" if char == " " and (end - start != 1 or block.text[start] not in GROUPING) else char
+                         for char, (start, end) in zip(view.text, view.ranges)) if numeric else None
+        places = [(start, start + len(needle)) for start in _occurrences(view.text, needle, numeric, spaced)]
     found = []
-    for start in _occurrences(view.text, needle, numeric, spaced):
-        end = start + len(needle)
+    for start, end in places:
         if (start > 0 and view.ranges[start - 1] == view.ranges[start]) or \
                 (end < len(view.text) and view.ranges[end] == view.ranges[end - 1]):
             continue  # part of what one source character expands to (`½` reads `1⁄2`) is not that character
-        if (unbracketed or unbroken) and not (
-                _whole_edges(view.text, start, end) and _whole_tokens(view.text, start, end)
-                and [token for token in _own(block, view, start, end).split() if "://" in token] == urls):
-            continue
         raw_start, raw_end = view.ranges[start][0], view.ranges[end - 1][1]
         if GAP in block.text[raw_start:raw_end]:
             continue

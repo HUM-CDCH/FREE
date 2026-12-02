@@ -351,8 +351,9 @@ the support judgment is `unavailable` if there are Evidence links and
   the record's owned ranges, not a list item's identifying anchor cell. A missing or unlocated quote stays a proposal
   without Evidence. So does a value of a field that needs its literal printing when neither its quote, its table
   row nor the text enclosing the quote prints it (`value_not_in_quote`); a yes/no or an allowed value keeps its quote as
-  supporting Evidence, and a derived field's proposal keeps its supporting quote. A text value the quote prints but
-  for the two brackets of a parenthetical is linked to that place as supporting, not verbatim. Links keep record attribution context alongside value spans. A scalar located outside the
+  supporting Evidence, and a derived field's proposal keeps its supporting quote. A text value that begins with a
+  label the quote prints in round brackets before a colon (`(roll 1): 8-9`), and is otherwise spelled as the quote,
+  is linked to that place as supporting, not verbatim. Links keep record attribution context alongside value spans. A scalar located outside the
   record's owned ranges (inherited from a heading) requires an independent reading without the candidate value,
   using intervening source to expose superseded headings. That reading returns the field's value alone, or null,
   with no quote: only a candidate it equals receives Evidence (`verification`), at the place code located for the
