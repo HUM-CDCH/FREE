@@ -1156,7 +1156,8 @@ def test_entry_input_preserves_empty_table_cells_across_a_page_break():
 
 def test_a_value_in_the_quoted_table_row_is_literal_in_its_own_cell():
     """A model quoting a row's key cell ("2.") for a value printed in another cell of that row: the value is located
-    in its own cell of the same row. An unmatched value is kept without a link."""
+    in its own cell of the same row. An unmatched value is kept as a proposal, linked to its quote and never
+    verbatim."""
     table = table_passage([[f"{n}.", f"Ort{n}", f"Material: M{n}"] for n in range(1, 4)])
     source = replace(evidence(table.text), passages=(table,))
 
@@ -1173,7 +1174,8 @@ def test_a_value_in_the_quoted_table_row_is_literal_in_its_own_cell():
     sites = [link for link in result["evidence"] if link["path"][2] == "site"]
     assert [link["cell"] for link in sites] == ["r0_c1", "r1_c1", "r2_c1"] and all(link["verbatim"] for link in sites)
     assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
-    assert not [link for link in result["evidence"] if link["path"] == ["records", 2, "material"]]
+    (unmatched,) = [link for link in result["evidence"] if link["path"] == ["records", 2, "material"]]
+    assert (unmatched["raw"], unmatched["support"], unmatched["verbatim"]) == ("3.", "supporting", False)
 
 
 def printed_table(lines: list[list[tuple[str, int, int, int]]]) -> Passage:
@@ -1207,20 +1209,28 @@ def test_a_merged_cell_never_widens_the_quoted_row_to_the_rows_it_spans():
     result, _ = extract(source, Model(source, entry=keyed_to(("Adorf", "Fund: C"), ("Holz", "Fund: C"))))
     assert len(result["records"]) == 1 and result["records"][0]["material"] == "Holz"
     assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
-    assert not [link for link in result["evidence"] if link["path"][2] == "material"]
+    (material,) = [link for link in result["evidence"] if link["path"][2] == "material"]
+    assert (material["raw"], material["support"], material["verbatim"]) == ("Fund: C", "supporting", False)
     (site,) = [link for link in result["evidence"] if link["path"][2] == "site"]
     assert (result["records"][0]["site"], site["cell"], site["verbatim"]) == ("Adorf", "r0_c0", True)
 
 
 def test_the_row_rule_applies_only_to_a_quote_found_in_one_place():
-    """A quote printed in two rows names no one row, so a value printed in either is not literal through it."""
+    """A quote printed in two rows names no one row, so a value printed in either is not literal through it. The
+    proposal links the quote where it is printed first, the other printing its alternative."""
     table = printed_table([[("1. Adorf", 0, 0, 1), ("Typ A", 0, 1, 1), ("Material: Holz", 0, 2, 1)],
                            [("Teil", 1, 0, 1), ("Typ A", 1, 1, 1), ("Material: Stein", 1, 2, 1)]])
     source = replace(evidence(table.text), passages=(table,))
     result, _ = extract(source, Model(source, entry=keyed_to(("Adorf", "Adorf"), ("Holz", "Typ A"))))
     assert len(result["records"]) == 1 and result["records"][0]["material"] == "Holz"
     assert [row["reason"] for row in result["proposed"] if row["path"][2] == "material"] == ["value_not_in_quote"]
-    assert not [link for link in result["evidence"] if link["path"][2] == "material"]
+    (material,) = [link for link in result["evidence"] if link["path"][2] == "material"]
+    first = table.text.index("Typ A")
+    second = table.text.index("Typ A", first + 1)
+    assert (material["raw"], material["verbatim"]) == ("Typ A", False)
+    assert [(span["start"], span["end"]) for span in material["spans"]] == [(first, first + 5)]
+    assert [[(span["start"], span["end"]) for span in spans] for spans in material["alternatives"]] == [
+        [(second, second + 5)]]
 
 
 def test_a_cell_larger_than_any_window_keeps_its_cell_after_the_cut():
@@ -1374,12 +1384,16 @@ def test_a_repaired_quote_can_ground_the_unchanged_model_value():
     (PARAGRAPH.replace("had been", "has been"), PARAGRAPH),
 ])
 def test_a_value_with_a_matching_quote_preserves_its_model_text(value, quote):
+    """Whatever the difference, a bracket dropped or a number changed: nothing compares the value with the quote. The
+    value stays a proposal, and its quote is linked as where the model read it, never verbatim."""
     source = evidence(f"1. Adorf. {quote}")
 
     result, _ = extract(source, Model(source, entry=noted(candidate(value, quote))), schema=NOTES)
 
     assert result["records"][0]["notes"] == value
-    assert not result["evidence"]
+    (link,) = result["evidence"]
+    assert (link["path"], link["raw"], link["support"], link["verbatim"], link["linked_by"]) == (
+        ["records", 0, "notes"], quote, "supporting", False, "lexical")
     assert [(row["path"], row["value"], row["reason"]) for row in result["proposed"]] == [
         (["records", 0, "notes"], value, "value_not_in_quote")]
     assert not result["completeness"]["evidence"]
@@ -1398,7 +1412,32 @@ def test_an_unmatched_value_is_kept_in_its_located_item():
     assert result["records"][0]["finds"] == [{"name": "Bone", "count": 3}]
     path = ["records", 0, "finds", 0, "count"]
     assert [row["path"] for row in result["proposed"]] == [path]
-    assert not [link for link in result["evidence"] if link["path"] == path]
+    (link,) = [link for link in result["evidence"] if link["path"] == path]
+    assert (link["raw"], link["support"], link["verbatim"]) == ("(2)", "supporting", False)
+
+
+def test_only_a_proposal_its_record_keeps_links_its_quote():
+    """The quote of a `value_not_in_quote` proposal is Evidence only where the record publishes that proposal: not
+    beside an accepted value of the same text, not for a scalar its record left empty between competing proposals,
+    not in an item no value of which was located, and not for a proposal of another reason. Equal proposals are one
+    link, and a number is its record's whether a window wrote it `2` or `2.0`."""
+    from kei_exp.kie.blocks import Span
+    passages = {"p1_s0": passage("p1_s0", "1. Adorf. Material: Holz.")}
+    spans = [Span(segment_id="p1_s0", start=10, end=24)]
+
+    def found(path, value, kind="proposed", reason="value_not_in_quote", **more):
+        return unified._Found(path, value, "Material: Holz", 0, spans=spans, kind=kind, reason=reason, **more)
+    work = unified._Work(
+        found=[found(("site",), "Adorf", "accepted", None, support="literal"), found(("site",), "Adorf"),
+               found(("material",), "Stein"), found(("material",), "Stein"), found(("label",), "9"),
+               found(("title",), "Holz", reason="no_quote"), found(("gilded",), 2.0),
+               found(("finds", 0, "name"), "Bone", item=(("finds",), 0, 0))],
+        record={"site": "Adorf", "material": "Stein", "label": None, "title": "Holz", "gilded": 2, "finds": []})
+
+    links = unified._links(work, 0, passages, ())
+
+    assert [(link["path"][2:], link["support"], link["verbatim"]) for link in links] == [
+        (["site"], "literal", True), (["material"], "supporting", False), (["gilded"], "supporting", False)]
 
 
 def test_an_unmatched_document_value_is_kept_unverified():
