@@ -204,7 +204,7 @@ function Overview({ article, onUse }: { article: ArticleSettings | undefined; on
       {changed >= 2 && (
         <p>
           <strong className="font-semibold">Combination not studied</strong>
-          {`: your Article draft changes ${changed} choices from the reference together. The completed studies changed one choice at a time; only the grounding pilot combined choices, on one selected document. Each finding holds only under its own study conditions.`}
+          {`: your draft for one record per document changes ${changed} choices from the reference together. The completed studies changed one choice at a time; only the grounding pilot combined choices, on one selected document. Each finding holds only under its own study conditions.`}
         </p>
       )}
       </div>
@@ -228,7 +228,7 @@ function StartingPointCard({ point, article, onUse }: { point: StartingPoint; ar
       {/* Every change can be inspected before these settings enter the draft. */}
       <div id={changesId} hidden={!shown}>
         {delta.length === 0
-          ? <p>Your Article draft already uses these settings.</p>
+          ? <p>Your draft for one record per document already uses these settings.</p>
           : <SettingsViews label="Starting point change" titles={delta.map((change) => change.label)}>{delta.map((change) => <p key={change.label}>{change.label}: {change.from} → {change.to}</p>)}</SettingsViews>}
       </div>
       <button type="button" disabled={!onUse || !shown || delta.length === 0} onClick={() => onUse?.(point)}

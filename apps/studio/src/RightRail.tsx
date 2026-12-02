@@ -27,6 +27,7 @@ import type { ExtractionController } from './useExtraction'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import EvidenceTab from './EvidenceTab'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
+import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 /** The rail's views. The chat is its home and the only way the work goes on; the others open from it and lead back. */
 export type RailView = 'chat' | 'evidence' | 'schema' | 'results' | 'history'
 
@@ -229,7 +230,7 @@ function RightRail({
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
   // Text typed for a cell outlives Results, which is mounted anew for each review cut (its key below).
   const [cellDrafts] = useState(createCellDrafts)
-  const scopeWord = recordScope?.value === 'records' ? 'Catalog' : recordScope?.value === 'document' ? 'Article' : null
+  const scopeWord = recordScope?.value ? RECORD_SCOPE_WORDS[recordScope.value].short.toLowerCase() : null
   const schemaDetail = schemaSnap.view === 'generating' ? 'Generating…'
     : schemaReady ? [`${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`, scopeWord].filter(Boolean).join(' · ')
       : 'Not created yet'
@@ -268,7 +269,7 @@ function RightRail({
     : shown ? STATUS_HEADLINES[shown.executionStatus]
       : schemaReady ? ['Ready to extract', 'todo'] : ['No template yet', 'todo']
   const templateWord = schemaSnap.generating ? 'generating…' : !schemaReady ? 'not created yet'
-    : shown ? (shown.strategy === 'ARTICLE' ? 'Article' : 'Catalog') : scopeWord ?? `${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`
+    : shown ? RECORD_SCOPE_WORDS[shown.strategy === 'ARTICLE' ? 'document' : 'records'].short.toLowerCase() : scopeWord ?? `${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`
   const resultCount = shown && shown.extractionId === latestAttempt?.extractionId ? latestPage?.total : undefined
 
   return (

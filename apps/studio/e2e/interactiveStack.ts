@@ -145,7 +145,7 @@ export async function prepareInteractiveDocument(
       // The rail lands on the chat (ADR 0026), whose Template line counts the current template's fields once it loads
       // (a spec may have saved a later revision than the seeded one).
       if (extractionSchemaId) await expect(workspaceRail(target).getByRole('button', {
-        name: /^Open template: [1-9]\d* fields?( · (Article|Catalog))?$/,
+        name: /^Open template: [1-9]\d* fields?( · (one record|many records))?$/,
       })).toBeVisible({ timeout: 20_000 })
     },
     async schemaRevisions() {

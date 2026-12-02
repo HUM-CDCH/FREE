@@ -89,7 +89,7 @@ describe('the Explain guide', () => {
   it('study evidence names date, corpus, revision and evidence type; unmeasured effects say so', () => {
     renderGuide()
     fireEvent.click(screen.getByRole('button', { name: 'Explain Recipe Catalog' }))
-    const dialog = screen.getByRole('dialog', { name: 'Catalog' })
+    const dialog = screen.getByRole('dialog', { name: 'Many records per document' })
     expect(within(dialog).getAllByText('Not measured').length).toBeGreaterThan(0)
     selectView('Topics', 'Verification')
     selectView('Topic section', 'Study evidence')
@@ -169,7 +169,7 @@ describe('the Explain guide', () => {
     selectView('Guide section', 'Reference controls')
     const point = within(within(screen.getByRole('dialog', { name: 'How this works' })).getByRole('region', { name: 'Reference controls' }))
     fireEvent.click(point.getByRole('button', { name: 'Show changes' }))
-    expect(point.getByText('Your Article draft already uses these settings.')).toBeInTheDocument()
+    expect(point.getByText('Your draft for one record per document already uses these settings.')).toBeInTheDocument()
     expect(point.getByRole('button', { name: 'Use these settings' })).toBeDisabled()
   })
 })

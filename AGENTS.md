@@ -5,6 +5,9 @@ Use the existing code to establish current behavior. The
 behavior. Report every mismatch between code and documentation you encounter
 during the task in your final reply.
 
+- For fallback source searches, use `rg --no-require-git` (also with
+  `--files`) so nested `.gitignore` rules exclude generated bundles even
+  when the sandbox hides Git metadata from ripgrep.
 - Read `docs/product-contract.md` before changing authentication, persistence,
   deployment, database lifecycle, or verification. It is the normative product
   and safety contract.

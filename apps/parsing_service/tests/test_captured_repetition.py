@@ -1,11 +1,13 @@
-"""The durable transport stops only source-anchored runs of identical array objects."""
+"""The durable transport stops source-anchored runs of identical array objects, and whitespace loops of a first
+schema-constrained instruction-model reply."""
 import json
 from unittest.mock import patch
 
 import pytest
 
 from kei_exp.kie.extract import calls
-from kei_exp.kie.extract.captured_provider import CapturedChat, _ItemRepetitionGuard
+from kei_exp.kie.extract.captured_provider import (CapturedChat, WhitespaceLoop, _ItemRepetitionGuard,
+                                                   _WhitespaceRunGuard)
 from kei_exp.kie.extract.llm import ModelOutputError
 
 
@@ -35,9 +37,15 @@ class Stream:
             yield b'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":34}}'
 
 
-def chat(stage="entry", adapter="nuextract", on_text=None):
-    return CapturedChat({"url": "http://model", "model": "test", "timeout": 1, "adapter": adapter}, {},
+def chat(stage="entry", adapter="nuextract", on_text=None, payload=None):
+    return CapturedChat({"url": "http://model", "model": "test", "timeout": 1, "adapter": adapter}, payload or {},
                         on_text=on_text, stage=stage)
+
+
+SCHEMA_REPLY = {"response_format": {"type": "json_schema",
+                                    "json_schema": {"name": "reply", "schema": {}, "strict": True}}}
+# The 2026-12-02 production loop: the model never left an object it could not fill.
+LOOP = ['{\n  "grave_number": {"value": 8, "quote": "Grav 8"},\n  "description": {\n    '] + ["\r    "] * 10_000
 
 
 def item(anchor="anchor", **values):
@@ -174,6 +182,57 @@ def test_nested_array_runs_do_not_share_adjacency():
     value = item()
     _ItemRepetitionGuard("anchor", 0).feed("[[" + ",".join([value] * 25) + "],[" +
                                           ",".join([value] * 25) + "]]")
+
+
+@pytest.mark.parametrize("stage", ["record", "entry"])
+def test_whitespace_run_closes_the_stream_as_the_loop_the_bounded_retry_recovers(stage):
+    response = Stream(LOOP)
+    with patch("kei_exp.kie.extract.captured_provider.requests.post", return_value=response) as post:
+        parsed, attempts = calls.complete(chat(stage, "instruct", on_text=lambda _: None, payload=SCHEMA_REPLY),
+                                          stage=stage, record=0, system="", user="", schema={})
+    call = attempts[0]
+    sent = post.call_args.kwargs
+    assert sent["stream"] and sent["json"]["response_format"] == SCHEMA_REPLY["response_format"]
+    # commit_output grants the bounded retry to exactly this: a failed length call of the stage, loop error first.
+    assert parsed is None and calls.looped(call) and (call.finish, call.stage) == ("length", stage)
+    assert "256 consecutive whitespace characters" in call.error
+    assert call.input_tokens is None and call.output_tokens is None and call.seconds > 0
+    assert response.closed and response.read < 60
+
+
+def test_whitespace_inside_strings_and_runs_below_the_limit_pass_at_any_chunk_boundary():
+    text = ('{"a":' + " " * 255 + '"' + " " * 1000 + '\\" \\\\' + " " * 300 + '",' + "\n" * 255 +
+            '"b": {' + "\t" * 255 + "}}")
+    guard = _WhitespaceRunGuard(0)
+    for char in text:
+        guard.feed(char)
+    guard = _WhitespaceRunGuard(0)
+    with pytest.raises(WhitespaceLoop, match=f"^{calls.WHITESPACE_LOOP}"):
+        for piece in ["{", " \t\r\n" * 32, " \t\r\n" * 32]:
+            guard.feed(piece)
+
+
+def test_bounded_retries_prompt_only_fallbacks_and_other_stages_are_not_cut():
+    bounded = {"structured_outputs": {"grammar": "GRAMMAR 16"}}
+    for adapter, stage, payload in [("instruct", "entry", bounded), ("instruct", "entry", {}),
+                                    ("instruct", "discovery", SCHEMA_REPLY), (None, "entry", SCHEMA_REPLY)]:
+        response = Stream(LOOP[:100])
+        with patch("kei_exp.kie.extract.captured_provider.requests.post", return_value=response):
+            reply = chat(stage, adapter, on_text=lambda _: None, payload=payload).complete()
+        assert reply.finish == "stop" and response.read == 100
+
+
+def test_earlier_selections_keep_their_buffered_transport_and_a_whole_reply_is_never_cut():
+    class Buffered(Stream):
+        headers = {"content-type": "application/json"}
+        def json(self):
+            return {"choices": [{"message": {"content": '{"x":' + " " * 256 + "1}"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 34}}
+    for on_text in (None, lambda _: None):  # no field preview pin; a field preview server that ignores the stream
+        with patch("kei_exp.kie.extract.captured_provider.requests.post", return_value=Buffered([])) as post:
+            reply = chat("entry", "instruct", on_text=on_text, payload=SCHEMA_REPLY).complete()
+        assert (reply.finish, reply.input_tokens, reply.output_tokens) == ("stop", 12, 34)
+        assert bool(post.call_args.kwargs.get("stream")) is (on_text is not None)
 
 
 def test_compressed_quantity_can_trip_the_guard_without_changing_values():

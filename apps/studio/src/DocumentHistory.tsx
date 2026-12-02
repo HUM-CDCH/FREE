@@ -1,3 +1,4 @@
+import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 import { useEffect, useState } from 'react'
 import type { DocumentHistory as History } from '../shared/documentHistory.contract'
 import { readDocumentHistory } from './durableExtractionApi'
@@ -57,7 +58,7 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
                     <span className={isShown ? 'font-semibold text-ink' : 'text-ink'}>{at(extraction.createdAt)}</span>
                     {tags.map((tag) => <span key={String(tag)} className="ml-1.5 rounded bg-surface-muted px-1 text-overline font-semibold text-ink-muted">{tag}</span>)}
                     <span className="block text-compact text-ink-muted">
-                      {[word(extraction.status), word(extraction.strategy), schema,
+                      {[word(extraction.status), RECORD_SCOPE_WORDS[extraction.strategy === 'CATALOG' ? 'records' : 'document'].short.toLowerCase(), schema,
                         extraction.pendingSchemaRevision && `rev ${extraction.pendingSchemaRevision.revisionNumber} pending`].filter(Boolean).join(' · ')}
                     </span>
                   </span>

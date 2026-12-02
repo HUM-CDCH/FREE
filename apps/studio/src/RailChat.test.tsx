@@ -38,11 +38,11 @@ describe('RailChat', () => {
         asking: busy && request === 'reply' ? 'make it simpler' : null }} />
     }
     const view = render(<PendingRequest busy={false} />)
-    expect(screen.getByRole('region', { name: 'Choose Record Scope' })).toBeVisible()
+    expect(screen.getByRole('region', { name: 'One record or many?' })).toBeVisible()
     view.rerender(<PendingRequest busy />)
-    expect(screen.queryByRole('region', { name: 'Choose Record Scope' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'One record or many?' })).not.toBeInTheDocument()
     view.rerender(<PendingRequest busy={false} />)
-    expect(screen.getByRole('region', { name: 'Choose Record Scope' })).toBeVisible()
+    expect(screen.getByRole('region', { name: 'One record or many?' })).toBeVisible()
   })
 
   it('asks for Generate template before the first template and generates with the kept instructions', () => {
@@ -215,10 +215,10 @@ describe('RailChat', () => {
   it('saves the Record Scope from its step and folds the answer into the conversation', () => {
     const onChange = vi.fn()
     renderChat({ recordScope: { value: null, onChange } })
-    fireEvent.click(screen.getByRole('button', { name: /^Catalog: many records per document/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Many records per document/ }))
     expect(onChange).toHaveBeenCalledExactlyOnceWith('records')
     // The step's title, and its answer folded into the open conversation.
-    expect(screen.getAllByText('Choose Record Scope')).toHaveLength(2)
+    expect(screen.getAllByText('One record or many?')).toHaveLength(2)
   })
 
   it('runs the extraction from its step, with keys 1 and Esc', () => {
@@ -260,12 +260,12 @@ describe('RailChat', () => {
     expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
     // The step is folded to its title line with its options, leaving the view the rail's height; its title unfolds
     // it, ⌄ folds it back.
-    const step = within(screen.getByRole('region', { name: 'Choose Record Scope' }))
-    const question = 'Is each Source Document one record, or does it hold many?'
-    expect(step.getByRole('button', { name: 'Catalog: many records per document' })).toBeVisible()
+    const step = within(screen.getByRole('region', { name: 'One record or many?' }))
+    const question = 'Does each document hold one record, or many?'
+    expect(step.getByRole('button', { name: 'Many records per document' })).toBeVisible()
     expect(step.queryByText(question)).not.toBeInTheDocument()
-    fireEvent.click(step.getByRole('button', { name: 'Show the Choose Record Scope step' }))
-    expect(within(screen.getByRole('region', { name: 'Choose Record Scope' })).getByText(question)).toBeVisible()
+    fireEvent.click(step.getByRole('button', { name: 'Show the One record or many? step' }))
+    expect(within(screen.getByRole('region', { name: 'One record or many?' })).getByText(question)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Fold the step' }))
     expect(screen.queryByText(question)).not.toBeInTheDocument()
     const input = screen.getByPlaceholderText('Describe a change to the template…')
@@ -283,9 +283,9 @@ describe('RailChat', () => {
 
   it('leaves the view as it is for a choice that moves on under another view, and opens the view a choice asks for', () => {
     const { onShowView } = renderChat({ mode: 'step', recordScope: { value: null, onChange: vi.fn() } })
-    fireEvent.click(within(screen.getByRole('region', { name: 'Choose Record Scope' })).getByRole('button', { name: 'View template' }))
+    fireEvent.click(within(screen.getByRole('region', { name: 'One record or many?' })).getByRole('button', { name: 'View template' }))
     expect(onShowView).toHaveBeenCalledExactlyOnceWith('schema')
-    fireEvent.click(within(screen.getByRole('region', { name: 'Choose Record Scope' })).getByRole('button', { name: /Catalog: many records/ }))
+    fireEvent.click(within(screen.getByRole('region', { name: 'One record or many?' })).getByRole('button', { name: /Many records per document/ }))
     expect(onShowView).toHaveBeenCalledOnce()
   })
 
@@ -306,7 +306,7 @@ describe('RailChat', () => {
       onShowView,
       recordScope: { value: 'records', onChange: vi.fn() },
       run: { start: vi.fn(), available: true, unavailableReason: null },
-      latest: { extractionId: 'extraction-1', schemaRevisionId: 'missing', status: 'COMPLETED', progress: 'Completed · Catalog · 3 records', toCheck: 2 },
+      latest: { extractionId: 'extraction-1', schemaRevisionId: 'missing', status: 'COMPLETED', progress: 'Completed · 3 records found', toCheck: 2 },
     })
     // The schema changed since that run (its revision is not this draft's): a new run is offered, not the review.
     expect(screen.getByRole('region', { name: 'Run extraction again' })).toBeInTheDocument()

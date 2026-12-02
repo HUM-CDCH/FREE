@@ -255,12 +255,12 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
           )}
           {node.recordIdentity && (
             isDiff ? (
-              <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries in Catalog runs)">
+              <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries when a document holds many records)">
                 Record ID
               </Pill>
             ) : (
               <button type="button" data-row-pill className={PILL_BUTTON}
-                title="Identifies each record (merges repeated entries in Catalog runs) — click to edit"
+                title="Identifies each record (merges repeated entries when a document holds many records) — click to edit"
                 disabled={editDisabled || readOnly} onClick={onEdit}>
                 <Pill tone="accent" size="compact">Record ID</Pill>
               </button>

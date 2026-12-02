@@ -13,6 +13,7 @@ import {
 import { Button, Pill } from '../ui'
 import { memberStatus, type StatusTone } from './batchExtractionStatus'
 import { batchStoppable } from '../stopBatchExtraction'
+import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
 const statusInk: Record<StatusTone, string> = {
   neutral: 'text-ink-muted',
@@ -150,8 +151,8 @@ function RetainedBatchExport({disabled,primary=false,schemaNodes,onExport}:{disa
 
 function selectionLine(batch: BatchExtraction): string {
   const count = batch.members.length
-  const strategy = batch.strategy === 'CATALOG' ? 'Catalog' : 'Article'
-  return `${count} Source Document${count === 1 ? '' : 's'} · ${strategy}`
+  const records = RECORD_SCOPE_WORDS[batch.strategy === 'CATALOG' ? 'records' : 'document'].short.toLowerCase()
+  return `${count} Source Document${count === 1 ? '' : 's'} · ${records} each`
 }
 
 /** Where a settled batch stands for the researcher: what is left before it is done, or that it is. Null while it runs

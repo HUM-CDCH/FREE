@@ -18,7 +18,7 @@ async function openCatalogSettings(page: Page): Promise<Locator> {
   const dialog = page.getByRole('dialog', { name: 'Model configuration' })
   await expect(dialog.getByRole('tab', { name: 'Models' })).toBeVisible({ timeout: 15_000 })
   await dialog.getByRole('tab', { name: 'Advanced' }).click()
-  await dialog.getByRole('radio', { name: 'Catalog' }).check()
+  await dialog.getByRole('radio', { name: 'Many records per document' }).check()
   return dialog
 }
 
@@ -29,10 +29,10 @@ async function stored(page: Page): Promise<ModelConfig> {
 }
 
 /** The unified group's settings are paged, one control per view, chosen by the "Catalog setting" selector. */
-const pageSelector = (dialog: Locator) => dialog.getByRole('combobox', { name: 'Catalog setting', exact: true })
+const pageSelector = (dialog: Locator) => dialog.getByRole('combobox', { name: 'Many-records setting', exact: true })
 async function showPage(dialog: Locator, title: string): Promise<void> {
   await pageSelector(dialog).selectOption({ label: title })
-  await expect(dialog.getByRole('region', { name: title.startsWith('Catalog: ') ? 'Catalog' : title, exact: true })).toBeVisible()
+  await expect(dialog.getByRole('region', { name: title.startsWith('Many records: ') ? 'Many records per document' : title, exact: true })).toBeVisible()
 }
 
 test('one Catalog group replaces Generic and Recipe; an invalid ceiling is found by keyboard; Apply saves it', async ({ page }) => {
@@ -42,7 +42,7 @@ test('one Catalog group replaces Generic and Recipe; an invalid ceiling is found
   await expect(dialog.getByText('Generic Catalog')).toHaveCount(0)
   await expect(dialog.getByText('Recipe Catalog')).toHaveCount(0)
   await activateWithKeyboard(page, dialog.getByRole('button', { name: 'Customize' }))
-  await showPage(dialog, 'Catalog: Input token ceiling')
+  await showPage(dialog, 'Many records: Input token ceiling')
   const ceiling = dialog.getByRole('textbox', { name: 'Input token ceiling' })
   await expect(ceiling).toHaveAttribute('placeholder', 'Auto')
   await ceiling.fill('100')
@@ -54,7 +54,7 @@ test('one Catalog group replaces Generic and Recipe; an invalid ceiling is found
   await activateWithKeyboard(page, dialog.getByRole('button', { name: '1 issue blocks Apply' }))
   await expect(ceiling).toBeFocused()
   await ceiling.fill('')
-  await showPage(dialog, 'Catalog: Window overlap')
+  await showPage(dialog, 'Many records: Window overlap')
   await dialog.getByRole('textbox', { name: 'Window overlap' }).fill('0')
   await showPage(dialog, 'Effective settings')
   await expect(dialog.getByText(/Shared headings are checked separately/)).toBeVisible()
@@ -87,9 +87,9 @@ test('the Catalog group reflows without horizontal scrolling at 360 px and the r
     }
     const dialog = await openCatalogSettings(page)
     await dialog.getByRole('button', { name: 'Customize' }).click()
-    await showPage(dialog, 'Catalog: Input token ceiling')
+    await showPage(dialog, 'Many records: Input token ceiling')
     await expectOperableInViewport(page, dialog.getByRole('textbox', { name: 'Input token ceiling' }))
-    await showPage(dialog, 'Catalog: Heading context')
+    await showPage(dialog, 'Many records: Heading context')
     await expectOperableInViewport(page, dialog.getByRole('switch', { name: 'Heading context' }))
     // Every view fits without an inner scroll area, as the other Advanced settings do.
     for (const title of await pageSelector(dialog).locator('option').allTextContents()) {

@@ -1,3 +1,4 @@
+import { RECORD_SCOPE_WORDS } from './recordScopeWords.js'
 import type { FieldEdit, ProposedSchemaEdit, SchemaAddition, SchemaEditIssue } from './schemaEdit.contract.js'
 import {
   enumerateFieldPaths,
@@ -51,7 +52,6 @@ function nodePositions(nodes: readonly SchemaNode[]): Map<string, NodePosition> 
 
 type SummarizedDefinition = SchemaDefinition & { recordScope?: RecordScope | null }
 
-const SCOPE_LABEL: Record<RecordScope, string> = { document: 'Article', records: 'Catalog' }
 
 export function summarizeSchemaRevision(
   previous: SummarizedDefinition | null,
@@ -60,7 +60,7 @@ export function summarizeSchemaRevision(
   if (!previous) return 'Initial schema'
   // A revision that declares a scope its predecessor did not (or another one) is an explicit Article/Catalog choice.
   const scope = current.recordScope && current.recordScope !== (previous.recordScope ?? null)
-    ? `Saved as ${SCOPE_LABEL[current.recordScope]}`
+    ? `Saved as ${RECORD_SCOPE_WORDS[current.recordScope].long.toLowerCase()}`
     : null
   const before = nodePositions(previous.schemaNodes)
   const after = nodePositions(current.schemaNodes)
