@@ -116,8 +116,11 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
                                        record_exception=False, set_status_on_exception=False) as span:
         try:
             if "prompts" in CAPTURE:
+                # The reply schema declares each field's shape; without it a trace cannot tell a text field from a group.
                 span.set_attributes({"input.value": json.dumps({"system": system, "user": user}, ensure_ascii=False),
-                                     "input.mime_type": "application/json"})
+                                     "input.mime_type": "application/json",
+                                     "llm.invocation_parameters": json.dumps(
+                                         {"response_schema": schema, "max_tokens": max_tokens}, ensure_ascii=False)})
             parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span,
                                       require_object=require_object)
             _trace(span, parsed, calls)
@@ -134,7 +137,7 @@ def _trace(span: Span, parsed: Any, calls: list[Call]) -> None:
         span.add_event("refused attempt", {"attempt": attempt})
     span.set_attributes({key: value for key, value in {
         "llm.token_count.prompt": last.input_tokens, "llm.token_count.completion": last.output_tokens,
-        "free.record": last.record}.items() if value is not None})
+        "free.record": last.record, "free.finish": last.finish}.items() if value is not None})
     if not last.ok:
         span.set_status(StatusCode.ERROR)
     if parsed is not None and "parsed" in CAPTURE:
@@ -189,8 +192,9 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
     started = time.monotonic()
     try:
         reply = chat.complete(system=system, user=user, schema=schema, max_tokens=max_tokens)
-    except ModelOutputError as error:  # a fake or a client that already judged the reply
-        return None, [Call(stage, record, None, None, time.monotonic() - started, None, False, str(error),
+    except ModelOutputError as error:  # a fake or a client that already judged the reply; a closed loop reads as length
+        return None, [Call(stage, record, None, None, time.monotonic() - started, getattr(error, "finish", None),
+                           False, str(error),
                            counted, counter.context_tokens if counter else None, max_tokens)]
     if "responses" in CAPTURE:
         span.set_attributes({"llm.output_messages.0.message.role": "assistant",

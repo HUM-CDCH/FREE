@@ -68,7 +68,10 @@ this worker's boot clock; cancellation alone never proves that.
 
 A schema-constrained instruction-model record reply that loops on whitespace
 gets one separate durable recovery call with at most 16 whitespace characters
-between JSON tokens. It keeps the original source, guidance and token budget;
+between JSON tokens. A first call streaming for field preview is closed at 256
+consecutive whitespace characters between JSON tokens instead of letting the
+loop run to the served context; that cut is read as the same loop (ADR 0017).
+The recovery keeps the original source, guidance and token budget;
 both attempts stay in History. A failed bounded reply still halts the attempt;
 Retry/Resume continues the bounded recovery and never repeats the original.
 

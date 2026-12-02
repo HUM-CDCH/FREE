@@ -8,11 +8,46 @@ import unicodedata
 
 import requests
 
+from kei_exp.kie.extract.calls import WHITESPACE_LOOP
 from kei_exp.kie.extract.llm import UNSUPPORTED, ModelOutputError, Reply, _reply
+
+# Consecutive whitespace between JSON tokens that ends a first schema-constrained reply as a loop. The longest run in
+# normal entry replies measured 13; the 2026-12-02 loops reached 256 within 364 characters, not at the 32k context.
+WHITESPACE_RUN = 256
 
 
 class FormatRefused(Exception):
     """A saved refusal allows a separate, captured format fallback."""
+
+
+class WhitespaceLoop(ModelOutputError):
+    """A reply closed inside a whitespace run: the same failure as a length cut ending in the loop, so the saved
+    whitespace recovery (`calls.looped`, commit_output) retries it with the bounded grammar."""
+    finish = "length"
+
+
+class _WhitespaceRunGuard:
+    """Count consecutive whitespace between JSON tokens. Whitespace inside strings is copied source text."""
+
+    def __init__(self, started):
+        self.started, self.run, self.quoted, self.escaped = started, 0, False, False
+
+    def feed(self, text):
+        for char in text:
+            if self.quoted:
+                if self.escaped:
+                    self.escaped = False
+                elif char == "\\":
+                    self.escaped = True
+                elif char == '"':
+                    self.quoted = False
+            elif char in " \t\r\n":
+                self.run += 1
+                if self.run >= WHITESPACE_RUN:
+                    raise WhitespaceLoop(f"{WHITESPACE_LOOP} ({self.run} consecutive whitespace characters outside "
+                                         f"JSON strings; stream closed after {time.monotonic() - self.started:.3f}s)")
+            else:
+                self.quoted, self.run = char == '"', 0
 
 
 class _ItemRepetitionGuard:
@@ -118,8 +153,14 @@ class CapturedChat:
             return ClaudeCodeChat(model=self.model, timeout=self.provider["timeout"]).complete_request(
                 self.payload, on_text=self.on_text)
         started=time.monotonic()
+        adapter = self.provider.get("adapter")
+        # Only on field preview's streamed transport: earlier selections keep theirs (ADR 0017). A bounded retry sends
+        # a grammar instead of `response_format`, and a prompt-only fallback neither: both pass unguarded.
         guard = (_ItemRepetitionGuard(logical_request["user"], started)
-                 if self.provider.get("adapter") == "nuextract" and self.stage == "entry" else None)
+                 if adapter == "nuextract" and self.stage == "entry" else
+                 _WhitespaceRunGuard(started)
+                 if adapter == "instruct" and self.stage in ("record", "entry") and "response_format" in self.payload
+                 and self.on_text is not None else None)
         if self.on_text is not None or guard is not None:
             return self._streamed(started, guard)
         response=requests.post(self.provider["url"],json=self.payload,timeout=self.provider["timeout"])
@@ -134,7 +175,7 @@ class CapturedChat:
                 raise FormatRefused()
             if not response.headers.get("content-type","").startswith("text/event-stream"):
                 reply = _reply(response,started,(), on_content=self.capture_scores if self.payload.get("logprobs") else None)
-                if guard is not None:
+                if isinstance(guard, _ItemRepetitionGuard):  # a whole reply has no loop left to stop
                     guard.feed(reply.text)
                 if self.on_text is not None:
                     self.on_text(reply.text)
