@@ -192,8 +192,9 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
     started = time.monotonic()
     try:
         reply = chat.complete(system=system, user=user, schema=schema, max_tokens=max_tokens)
-    except ModelOutputError as error:  # a fake or a client that already judged the reply
-        return None, [Call(stage, record, None, None, time.monotonic() - started, None, False, str(error),
+    except ModelOutputError as error:  # a fake or a client that already judged the reply; a closed loop reads as length
+        return None, [Call(stage, record, None, None, time.monotonic() - started, getattr(error, "finish", None),
+                           False, str(error),
                            counted, counter.context_tokens if counter else None, max_tokens)]
     if "responses" in CAPTURE:
         span.set_attributes({"llm.output_messages.0.message.role": "assistant",
