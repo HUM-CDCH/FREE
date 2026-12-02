@@ -2861,6 +2861,43 @@ it('E edits an unreviewed cell of a value approved as a whole, as its Edit butto
   expect(await card.findByRole('textbox',{name:'Reviewed value'})).toHaveValue('Tooth')
 })
 
+it.each([['edited',false],['approved',false],['edited',true],['approved',true]] as const)(
+  'E on an already %s cell never starts a whole-value edit (table complete: %s)',async (status,complete)=>{
+  const path=cellPath('note')
+  const approvedCells=status==='approved'?[path]:[]
+  if(complete)approvedCells.push(cellPath('nr'))
+  const editedCells=status==='edited'?[{path,value:'Molar'}]:[]
+  const page=skeletPage({revision:1,feedbackVersion:1,decision:{action:complete?'APPROVED':'PENDING',approvedCells,editedCells,evidence:[],included:false}})
+  page.feedbackVersion=1
+  page.values[0]={...page.values[0]!,modelValue:{art:null,dele:[{nr:'1',note:'Tooth'}]},reviewRevision:1,approvedCells,editedCells}
+  page.values.push(reviewValue('next','Next field') as DurablePage['values'][number])
+  page.total=2
+  page.reviewCounts={required:2,approved:Number(complete),edited:0,rejected:0,toCheck:complete?1:2}
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,feedbackVersion:1},page} as never)
+  const saves=cellSaves(page),selection=createSelectionChannel()
+  selection.select('v1',true,'extraction')
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={()=>{}}/>)
+  const saved=status==='edited'?'Molar':'Tooth'
+  const inList=await screen.findByRole('button',{name:`${noteCell}: ${saved}, ${status}`})
+  fireEvent.click(inList)
+  fireEvent.click(screen.getByRole('button',{name:'Review one by one'}))
+  const card=within(screen.getByRole('region',{name:'Review skelet'}))
+  fireEvent.keyDown(card.getByRole('heading',{name:saved}),{key:'e'})
+  if(status==='approved'){
+    expect(card.queryByRole('textbox',{name:'Reviewed value'})).toBeNull()
+    expect(card.getByRole('button',{name:'Undo approval'})).toBeEnabled()
+    expect(saves).toHaveLength(0)
+  }else{
+    const decision=within(card.getByRole('group',{name:`Decision for ${noteCell}`}))
+    const input=decision.getByRole('textbox',{name:'Reviewed value'})
+    expect(input).toHaveValue('Molar')
+    fireEvent.change(input,{target:{value:'Upper molar'}})
+    fireEvent.click(decision.getByRole('button',{name:'Save and next'}))
+    expect(saves).toEqual([{snapshotVersion:1,expectedRevision:1,path,value:'Upper molar'}])
+    await act(async()=>{})
+  }
+})
+
 it('a whole edit after a cell decision starts as guidance, as any whole edit does',()=>{
   const cells={revision:2,decision:{action:'PENDING',included:false,evidence:[],approvedCells:[],editedCells:[{path:cellPath('note'),value:'Molar'}]}}
   const value={...skeletPage(cells).values[0],editedCells:cells.decision.editedCells}
