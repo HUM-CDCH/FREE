@@ -27,5 +27,5 @@ export type PartsReview = {
   /** One cell, a row's or every open cell: one correction either way. */
   onApproval: (parts: readonly ValuePart[], approved: boolean) => void
   /** The picked cell's own edit: `active` while its editor is open; `save` decides the cell with the researcher's value. */
-  edit?: { active: boolean; draft?: unknown; start: () => void; cancel: () => void; save: (part: ValuePart, value: unknown) => void }
+  edit?: { active: boolean; draft?: unknown; typed?: (text: string) => void; start: () => void; cancel: () => void; save: (part: ValuePart, value: unknown) => void }
 }

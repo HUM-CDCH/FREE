@@ -58,7 +58,7 @@ function CellEditor({ pick, part, node, ...field }: { pick: PartPick; part: Valu
   const read = part.edited ? part.extracted : part.value
   return <ReviewedValueEditor {...field} node={node} initial={pick.review!.edit!.draft ?? part.value}
     check={value => value === read ? `Same as the extracted value. ${part.edited ? 'Undo the edit' : 'Approve the cell'} instead.` : null}
-    onSave={value => pick.review!.edit!.save(part, value)} onCancel={() => cancelEdit(pick, part)} />
+    onDraft={pick.review!.edit!.typed} onSave={value => pick.review!.edit!.save(part, value)} onCancel={() => cancelEdit(pick, part)} />
 }
 
 /** The picked cell's own decision, where the cell is and in room that is already there, so picking a cell moves
@@ -71,7 +71,8 @@ function CellDecision({ pick, part, node, formId }: { pick: PartPick; part: Valu
   return <div role="group" aria-label={`Decision for ${part.name}`} className={`flex min-w-0 items-center gap-2 ${formId ? 'justify-end' : 'flex-1'}`}>
     {/* The bar names its cell by row and column, as a table does. */}
     {!formId && <span className={`${said} max-w-[40%] shrink-0 font-mono text-ink-muted`} title={part.name}>#{Number(part.path.at(-2)) + 1} › {part.path.at(-1)}</span>}
-    {review.open && edit?.active ? <>
+    {/* A cell approved meanwhile (another view) is undone before its retained draft can be saved. */}
+    {review.open && edit?.active && (!part.approved || part.edited) ? <>
       {!formId && <CellEditor pick={pick} part={part} node={node} formId={form} />}
       <span className={segments}>
         <button type="submit" form={form} title="Enter" className={segment}><ApprovedGlyph />Save{review.advance && <> and next <Kbd>↵</Kbd></>}</button>

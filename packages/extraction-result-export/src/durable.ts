@@ -230,7 +230,8 @@ const evidenceWords = (value: DurableExportValue): string => {
       ? "Correction Evidence linked" : "No correction Evidence linked";
   }
   if (value.disagreement) return "Not checked";
-  if (value.links?.length) return "Evidence linked";
+  const edited = value.editedCells?.map(edit => edit.path) ?? [];
+  if (value.links?.some(link => !edited.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))) return "Evidence linked";
   return value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked";
 };
 

@@ -163,7 +163,10 @@ it('exports the snapshot at the saved Decision Version while a cell save is ahea
     values: [{ ...finds, approvedCells: [path], reviewRevision: 1 }], total: 1, next: null, coverage: {} }
   vi.mocked(durableRequest).mockImplementation((async (_url: string, body?: unknown) => body !== undefined
     ? { id: 'cell', revision: 1, feedbackVersion: 1, included: false } : saved) as never)
-  vi.mocked(readValues).mockResolvedValue(saved as never)
+  // Another view has undone the cell since: the head is at Decision Version 2.
+  const undone = { ...saved, feedbackVersion: 2, reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+    values: [{ ...finds, approvedCells: [], reviewRevision: 2 }] }
+  vi.mocked(readValues).mockImplementation((async (_id: string, query: Record<string, unknown>) => query.feedbackVersion === 1 ? saved : undone) as never)
   fireEvent.click(await screen.findByRole('button', { name: /^To check finds › #1 › name/i }))
   fireEvent.click(within(screen.getByRole('group', { name: 'Decision for finds › #1 › name' })).getByRole('button', { name: 'Approve' }))
   await screen.findByRole('button', { name: 'finds › #1 › name: Nadel, approved' })
@@ -173,5 +176,5 @@ it('exports the snapshot at the saved Decision Version while a cell save is ahea
   // The results read are still at Decision Version 0: the file names the version the cell save made, with its counts.
   expect(vi.mocked(downloadDurableExport).mock.calls[0]![0].page).toMatchObject({ feedbackVersion: 1,
     reviewCounts: { approved: 1, toCheck: 0 }, values: [{ approvedCells: [path] }] })
-  expect(readValues).toHaveBeenCalledWith('extraction', { snapshotVersion: 1 }, expect.any(AbortSignal))
+  expect(readValues).toHaveBeenCalledWith('extraction', { snapshotVersion: 1, feedbackVersion: 1 }, expect.any(AbortSignal))
 })

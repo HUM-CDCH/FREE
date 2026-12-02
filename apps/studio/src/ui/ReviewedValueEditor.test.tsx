@@ -52,3 +52,9 @@ it('edits text in a field that wraps, where Enter saves and Shift+Enter does not
   fireEvent.keyDown(field,{key:'Enter'})
   expect(save).toHaveBeenCalledWith('A long value')
 })
+
+it('does not advertise Enter on the Save of a group or table, whose editor breaks the line',()=>{
+  const table={id:'t',name:'finds',type:'array',children:[{id:'n',name:'name',type:'string'}]} as unknown as SchemaNode
+  render(<ReviewedValueEditor node={table} initial={[{name:'Nadel'}]} saveLabel="Save edit" onSave={vi.fn()} onTypedSave={vi.fn()} onCancel={vi.fn()}/>)
+  expect(screen.getByRole('button',{name:'Save edit'})).not.toHaveAttribute('title')
+})

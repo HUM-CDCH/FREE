@@ -20,7 +20,7 @@ const editableText = (value: unknown) =>
  * with its reason.
  */
 export default function ReviewedValueEditor({ node, initial, saveLabel, fieldClass = 'rounded-md px-2 py-1 text-content', lead,
-  formId, check, onSave, onTypedSave, onCancel }: {
+  formId, check, onDraft, onSave, onTypedSave, onCancel }: {
   node: SchemaNode | null
   initial: unknown
   /** The label of the editor's own Save; unused with `formId`. */
@@ -34,6 +34,8 @@ export default function ReviewedValueEditor({ node, initial, saveLabel, fieldCla
   formId?: string
   /** Why a value that fits its field is still not saved, said at the field. */
   check?: (value: unknown) => string | null
+  /** Told what is typed, as it is typed. */
+  onDraft?: (text: string) => void
   onSave: (value: unknown) => void
   /** Retained corrections use the complete producing type, including composites. */
   onTypedSave?: (value: unknown) => void
@@ -67,7 +69,7 @@ export default function ReviewedValueEditor({ node, initial, saveLabel, fieldCla
     if (event.key === 'Enter' && !composite && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); save() }
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onCancel() }
   }
-  const edit = (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => { setDraft(event.target.value); setError(null) }
+  const edit = (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => { setDraft(event.target.value); setError(null); onDraft?.(event.target.value) }
   const common = { id, 'aria-label': 'Reviewed value', autoFocus: true, onKeyDown: keys, onChange: edit, value: draft, 'aria-invalid': error !== null || undefined,
     'aria-describedby': error ? `${id}-error` : undefined, className: control }
   // A list of scalars is edited as text, whatever its items are.
@@ -101,7 +103,7 @@ export default function ReviewedValueEditor({ node, initial, saveLabel, fieldCla
         </div>
         {!formId && (
           <div className="flex shrink-0 gap-1.5">
-            <Button variant="outline-positive" title="Enter" onClick={save}><ApprovedGlyph className="text-current" />{saveLabel}</Button>
+            <Button variant="outline-positive" title={composite ? undefined : 'Enter'} onClick={save}><ApprovedGlyph className="text-current" />{saveLabel}</Button>
             <Button title="Esc" onClick={onCancel}>Cancel</Button>
           </div>
         )}

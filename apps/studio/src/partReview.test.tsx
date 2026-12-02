@@ -174,3 +174,14 @@ it('edits the picked cell in place when it is picked again, and only unpicks one
   expect(onPick).toHaveBeenCalledExactlyOnceWith(null)
   expect(edit.start).toHaveBeenCalledOnce()
 })
+
+it('shows a cell approved meanwhile as approved, never its retained editor, until the approval is undone', () => {
+  const onApproval = vi.fn(), edit = { active: true, draft: 43, start: vi.fn(), cancel: vi.fn(), save: vi.fn() }
+  render(<ReviewedValueDisplay node={node} value={value} path={['sizes']} pick={{ valueId: 'v1', selected: inexact.key, onPick: vi.fn(),
+    review: { open: true, onApproval, edit }, parts: new Map([exact, { ...inexact, approved: true }, unlinked, empty].map(each => [each.key, each])) }} />)
+  const decision = within(screen.getByRole('group', { name: 'Decision for sizes › #1 › week12' }))
+  expect(decision.queryByRole('button', { name: /^Save/ })).toBeNull()
+  expect(screen.queryByRole('spinbutton', { name: 'Reviewed value' })).toBeNull()
+  fireEvent.click(decision.getByRole('button', { name: 'Undo approval' }))
+  expect(onApproval).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ path: inexact.path })], false)
+})

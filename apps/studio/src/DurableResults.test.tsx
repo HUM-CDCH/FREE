@@ -2879,9 +2879,11 @@ it('keeps the value typed for a cell when its save is refused, through the reloa
   fireEvent.click(screen.getByRole('button',{name:'Save'}))
   expect(await screen.findByText('Another view saved a newer correction.')).toBeVisible()
   expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+  // What is typed after the refusal is what the reload keeps.
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Upper molar'}})
   fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
   await waitFor(()=>expect(screen.queryByText('Another view saved a newer correction.')).toBeNull())
-  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Molar')
+  expect(screen.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Upper molar')
 })
 
 it('gives the saved cell the keyboard focus its editor held, in the list',async()=>{
@@ -2910,4 +2912,46 @@ it('names the passage of an edited cell as what was extracted there, never as th
   const mark=marks.savedLinks!.find(saved=>JSON.stringify(saved.link.resultPath)===JSON.stringify(path))!
   expect(mark.key).toBe(value.id+'#'+JSON.stringify(path))
   expect(marks.describe.get(mark.key)).toMatchObject({name:'skelet › dele › #1 › note (extracted)',value:'Tooth',word:null})
+})
+
+it('gives the cell the keyboard focus its Undo held, in the list',async()=>{
+  const path=cellPath('note')
+  const page=skeletPage(null),edited={...page.values[0],approvedCells:[],editedCells:[{path,value:'Molar'}],reviewRevision:1}
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page:{...page,values:[edited]}} as never)
+  const selection=createSelectionChannel()
+  selection.select('v1',true,'extraction')
+  render(<Results attempt={article} document={null} currentSchema={null} selection={selection} onEvidence={()=>{}}/>)
+  await screen.findByRole('region',{name:'Review skelet'})
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>body!==undefined
+    ? {id:'correction',revision:2,feedbackVersion:1,included:false}
+    : {...page,feedbackVersion:1,values:[{...page.values[0],approvedCells:[],reviewRevision:2}]}) as never)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Molar, edited'}))
+  const undo=within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Undo edit'})
+  undo.focus()
+  fireEvent.click(undo)
+  await waitFor(()=>expect(screen.getByRole('button',{name:/^skelet › dele › #1 › note: Tooth/})).toHaveFocus())
+})
+
+it('does not reopen a refused cell draft on another snapshot of the results',async()=>{
+  const {page,marks,selection}=await openSkelet()
+  const tooth=marks().savedLinks!.find(saved=>saved.link===skeletNote)!.key
+  vi.mocked(durableRequest).mockImplementation((async(_url:string,body?:unknown)=>{
+    if(body!==undefined)throw new Error('Another view saved a newer correction.')
+    return {...page,values:[page.values[0]]}
+  }) as never)
+  fireEvent.click(screen.getByRole('button',{name:'skelet › dele › #1 › note: Tooth'}))
+  fireEvent.click(within(screen.getByRole('group',{name:'Decision for skelet › dele › #1 › note'})).getByRole('button',{name:'Edit'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Reviewed value'}),{target:{value:'Molar'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  await screen.findByText('Another view saved a newer correction.')
+  // The results move on to another snapshot; the review is closed, and the cell at that path opened there.
+  vi.mocked(readDurable).mockResolvedValue({state:{...pausedState,snapshotVersion:2},page:{...page,snapshotVersion:2}} as never)
+  vi.mocked(durableRequest).mockResolvedValue({...page,snapshotVersion:2,values:[page.values[0]]} as never)
+  fireEvent.click(screen.getByRole('button',{name:'Reload saved cells'}))
+  await waitFor(()=>expect(readDurable).toHaveBeenCalledTimes(2))
+  fireEvent.click(within(screen.getByRole('region',{name:'Review skelet'})).getAllByRole('button',{expanded:true})[0]!)
+  await waitFor(()=>expect(screen.queryByRole('region',{name:'Review skelet'})).toBeNull())
+  act(()=>{selection.select(tooth,false,'extraction')})
+  await waitFor(()=>expect(screen.getByRole('button',{name:/^skelet › dele › #1 › note: Tooth/})).toHaveAttribute('aria-pressed','true'))
+  expect(screen.queryByRole('textbox',{name:'Reviewed value'})).toBeNull()
 })

@@ -88,8 +88,9 @@ export function valueParts(value: RetainedValue): ValuePart[] {
   const cells = new Set(eligible.map(path=>JSON.stringify(path)))
   const approvals = new Set(value.approvedCells?.map(path=>JSON.stringify(path)))
   const edits = new Set(value.editedCells?.map(edit=>JSON.stringify(edit.path)))
-  // A cell edit names its cell: every other cell stays at the model's own index, with its link.
-  const byCell = action !== 'EDITED' && !value.correction?.decision.choices
+  // A cell edit names its cell, and a chosen reading its place: every other cell stays at the model's own index, with
+  // its link.
+  const byCell = action !== 'EDITED'
   // Two readings are the same whatever their keys' order; an unedited value's parts are the model's own.
   // shortcut: an edited list's moved, resized or repeated items and a row with one edited cell lose their links; upgrade
   // when an edit carries each item's model index.
@@ -163,7 +164,9 @@ export type ReviewEvidenceLink = EvidenceLink & {readonly occurrenceIds?: readon
 /** The whole value's Evidence: an edit uses only its own correction Evidence. */
 export function valueEvidenceLink(value: RetainedValue): ReviewEvidenceLink | null {
   const decision = value.correction?.decision
-  if (decision?.action !== 'EDITED') return value.links[0] ?? null
+  // A passage that printed a cell the researcher edited is not the reviewed value's Evidence.
+  const edited = new Set(value.editedCells?.map(edit => JSON.stringify(edit.path)))
+  if (decision?.action !== 'EDITED') return value.links.find(link => !edited.has(JSON.stringify(link.resultPath))) ?? null
   const evidence = decision.evidence?.[0]
   return evidence ? {resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds} : null
 }

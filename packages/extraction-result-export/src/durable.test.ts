@@ -281,6 +281,9 @@ test("the Evidence sheet includes individually approved table cells alongside th
   assert.equal(editedRows[0]["Evidence anchors"], "a_p2_s9_r1_c0");
   assert.equal(editedRows[0]["Extracted evidence anchors"], "a_p2_s9_r1_c0, a_p2_s9_r1_c1");
 
+  // A table whose only linked cell was edited has no Evidence for its reviewed value.
+  const onlyLinked = buildDurableEvidenceTable([{ ...cellEdited, links: [links[1]!] }]).rows[0]!;
+  assert.deepEqual([onlyLinked.Evidence, onlyLinked['Evidence anchors'], onlyLinked['Extracted evidence anchors']], ['No Evidence linked', null, 'a_p2_s9_r1_c1']);
   // Beside a chosen reading of the same value, the edited cell keeps its row and the chosen value carries the edit.
   const chosen = { ...cellEdited, disagreement: [{ path: ["sample"], alternatives: [{ value: "A", segments: ["p2_s9"] }, { value: "B", segments: ["p2_s9"] }] }],
     correction: { decision: { action: "APPROVED" as const, choices: [{ path: ["sample"], value: "A" }], value: modelValue } } };

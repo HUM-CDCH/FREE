@@ -38,6 +38,8 @@ import { keyAction } from './reviewKeys'
 import { tableCellReview } from 'extraction/table-cell-review'
 
 type Value=DurablePage['values'][number]
+/** The value typed for one cell of one result snapshot, kept while its save has not succeeded. */
+type CellDraft={key:string;version:number;value:unknown}
 const inputClass='w-full rounded-md border border-line bg-surface px-3 py-2 text-secondary text-ink focus-visible:outline-accent'
 const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
@@ -57,10 +59,10 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   projectId:string;sourceDocumentId:string;article:boolean;
   /** The open value's chosen part, whose Evidence the row shows, and its parts to pick from. */
   part?:ValuePart;pick?:PartPick;
-  onCellsChanged:(value:Value,feedbackVersion:number,approvedKey?:string)=>void;
+  onCellsChanged:(value:Value,feedbackVersion:number,approvedKey?:string,changedKey?:string)=>void;
   /** The value typed for a cell whose save has not succeeded yet: kept through a refused save and the reload of the
    *  saved cells, which opens this review anew. */
-  cellDraft:{key:string;value:unknown}|null;onCellDraft:(draft:{key:string;value:unknown}|null)=>void;
+  cellDraft:CellDraft|null;onCellDraft:(draft:CellDraft|null)=>void;
   /** Opens this value's history across the document's Extractions. */
 }) {
   const [state,send]=useMachine(durableReviewMachine,{input:{extractionId:id,value,snapshotVersion}})
@@ -68,7 +70,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const [savingCell,setSavingCell]=useState(false)
   const [cellError,setCellError]=useState<string|null>(null)
   // The cell whose own editor is open: it closes when another part is chosen.
-  const [editingCell,setEditingCell]=useState<string|null>(cellDraft?.key??null)
+  const [editingCell,setEditingCell]=useState<string|null>(cellDraft?.version===snapshotVersion?cellDraft.key:null)
   const cellEditing=editingCell!==null&&editingCell===parts?.selected
   const headingRef=useRef<HTMLHeadingElement>(null)
   useEffect(()=>{if(focus&&!editing&&!cellEditing&&!menuOpen&&!detailsOpen&&!exportOpen)headingRef.current?.focus({preventScroll:true})},[focus,editing,cellEditing,menuOpen,detailsOpen,exportOpen,part?.key])
@@ -104,7 +106,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
     if(change)onSaveStart()
     setSavingCell(true)
     setCellError(null)
-    if(change?.value!==undefined)onCellDraft({key:change.parts[0]!.key,value:change.value})
+    if(change?.value!==undefined)onCellDraft({key:change.parts[0]!.key,version:snapshotVersion,value:change.value})
     try {
       // One cell goes as `path`, which a server without `paths` takes too (dev:spark against a deployed Studio).
       if(change)await durableRequest(valueUrl+'/cells',{snapshotVersion,expectedRevision:reviewRevision(state.context.value),
@@ -117,14 +119,16 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       // One by one goes on after the last cell this save decided: a row's last, or the value's for all of them.
       const decided=decidedCells(savedValue)
       const approvedKey=change&&change.approved!==false?change.parts.map(part=>part.key).findLast(key=>decided.has(key)):undefined
-      onCellsChanged(savedValue,page.feedbackVersion,approvedKey)
+      onCellsChanged(savedValue,page.feedbackVersion,approvedKey,change?.parts.at(-1)?.key)
     } catch(error) {
       setCellError(error instanceof Error?error.message:'Unable to update this cell.')
     } finally {setSavingCell(false)}
   }
+  // The draft of the cell picked, in the snapshot it was typed in: a cell at the same path of another snapshot is another.
+  const retained=cellDraft&&cellDraft.version===snapshotVersion&&cellDraft.key===parts?.selected?cellDraft:null
   const openCells=!busy&&!readOnly&&!editing&&Boolean(row.retained?.reviewable)
   const pick=parts?{...parts,onPick:(key:string|null)=>{setEditingCell(null);onCellDraft(null);parts.onPick(key)},review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved}),
-    edit:{active:cellEditing,draft:cellDraft?.key===parts.selected?cellDraft.value:undefined,start:()=>setEditingCell(parts.selected),cancel:()=>{setEditingCell(null);onCellDraft(null)},save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
+    edit:{active:cellEditing,draft:retained?.value,typed:retained?(text:string)=>onCellDraft({...retained,value:text}):undefined,start:()=>setEditingCell(parts.selected),cancel:()=>{setEditingCell(null);onCellDraft(null)},save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
   const common={pick,onChoose,editing,canApproveWhole,canUndoWhole,node:value.node,locked:busy||readOnly,onDecide:decide,onEdit:()=>setEditing(true),
     onCancelEdit:()=>setEditing(false),onUndo:undo,onTypedEdit:(edited:unknown)=>decide('EDITED',edited)}
   useEffect(()=> {
@@ -400,7 +404,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     {status:'pending';format:ExportFormat}|{status:'started'}|{status:'failed';message:string}|null
   >(null)
   const [exportOpen,setExportOpen]=useState(false)
-  const [cellDraft,setCellDraft]=useState<{key:string;value:unknown}|null>(null)
+  const [cellDraft,setCellDraft]=useState<CellDraft|null>(null)
   const exportRequest=useRef<AbortController|null>(null)
   const menuButton=useRef<HTMLButtonElement>(null)
   useEffect(()=>()=>{exportRequest.current?.abort()},[])
@@ -832,8 +836,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       const module=await import('./durableExport')
       const sourceName=sourceDocumentName??document?.document.source.original_filename??`extraction-${id}`
       // A cell save's re-read value stands in the page shown ahead of its Decision Version and counts: the file is
-      // built from the snapshot as saved, read whole at the decisions that save made.
-      const saved=page!==read?await readValues(id,{snapshotVersion:page.snapshotVersion},controller.signal):page
+      // built from the snapshot as saved, read whole at the Decision Version of the newest such save, whatever was
+      // decided elsewhere since.
+      const acknowledged=[...pendingDecisions.values()].filter(ack=>ack.reread?.version===page.snapshotVersion).map(ack=>ack.feedbackVersion)
+      const saved=page!==read?await readValues(id,{snapshotVersion:page.snapshotVersion,feedbackVersion:Math.max(...acknowledged)},controller.signal):page
       await module.downloadDurableExport({state,page:saved},format,choices,sourceName,controller.signal)
       if(!controller.signal.aborted)setExportState({status:'started'})
     } catch(error) {
@@ -873,7 +879,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     }}:undefined
   const cellReviewGeneration=selectedGeneration.current
   // A cell save answers after the view may have moved on: this is the handler of the render it was started from.
-  const onCellsChanged=(value:Value,feedbackVersion:number,approvedKey?:string)=> {
+  const onCellsChanged=(value:Value,feedbackVersion:number,approvedKey?:string,changedKey?:string)=> {
     const beforeSettled=savingReview?.key===reviewKey?savingReview.settled:undefined
     setSavingReview(null)
     if(!review)return
@@ -891,9 +897,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     }
     // The review the save was made in shows it, also when another of its cells was chosen meanwhile.
     setReview(previous=>previous?.value.id===value.id&&previous.version===version&&previous.cutGeneration===cutGeneration?{...previous,value,feedbackVersion}:previous)
-    // A save made from the list removes what held the keyboard focus (the cell's editor, its Approve): the saved cell
-    // takes it, as a cancelled edit gives it back.
-    if(!focus&&approvedKey&&window.document.activeElement===window.document.body)pendingReveal.current=approvedKey
+    // A save made from the list removes what held the keyboard focus (the cell's editor, its Approve or Undo): the
+    // changed cell takes it, as a cancelled edit gives it back.
+    if(!focus&&changedKey&&window.document.activeElement===window.document.body)pendingReveal.current=changedKey
     if(selectedGeneration.current!==cellReviewGeneration||!focus||!approvedKey)return
     const approved=decidedCells(value)
     // As a saved decision does: the sequence this approval makes, by what the review learns from it.
