@@ -852,13 +852,17 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const quiet=quietRevision({page,state,current:currentSchema,controlled,readOnly})
   const reviewed=reviewState(page)
   const canSave=!readOnly&&!active&&settled&&reviewed!=='reviewed'&&page.total>0&&page.reviewCounts.toCheck===0
-  const latest=latestPage.snapshotVersion===page.snapshotVersion&&latestPage.feedbackVersion===page.feedbackVersion
-    &&(latestPage.assessmentVersion??0)===(page.assessmentVersion??0)
+  // While History is open only the live head is polled; its cached page can predate that head.
+  const headSnapshot=pinned?Math.max(latestPage.snapshotVersion,state.snapshotVersion):latestPage.snapshotVersion
+  const headFeedback=pinned?Math.max(latestPage.feedbackVersion,observedHead):latestPage.feedbackVersion
+  const headAssessment=pinned&&state.snapshotVersion===page.snapshotVersion?state.assessmentVersion??latestPage.assessmentVersion:latestPage.assessmentVersion
+  const latest=headSnapshot===page.snapshotVersion&&headFeedback===page.feedbackVersion
+    &&(headAssessment??0)===(page.assessmentVersion??0)
   // An earlier cut names itself in the status line: the run's word and details stay the latest state's.
   const status=statusLine(state,model,article,reviewed==='reviewed')
   // The header says only that a completed run is completed: its list shows the records. The chat keeps the whole line.
   if(status.mark==='completed'&&(article||model.records.some(record=>record.state==='finished')))status.rest=''
-  if(page.snapshotVersion<latestPage.snapshotVersion)status.rest=[status.rest,`· Results ${page.snapshotVersion} of ${latestPage.snapshotVersion}`].filter(Boolean).join(' ')
+  if(page.snapshotVersion<headSnapshot)status.rest=[status.rest,`· Results ${page.snapshotVersion} of ${headSnapshot}`].filter(Boolean).join(' ')
   if(onOpenLatest) {
     const started=attempt?.createdAt?new Date(attempt.createdAt).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):null
     status.rest=[status.rest,`·${started?` Extraction ${started} ·`:''} not the latest`].filter(Boolean).join(' ')
@@ -1053,7 +1057,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     </div>}
     <div ref={resultsContainer} className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-canvas p-2">
       {historySlot&&createPortal(<div className="space-y-3 p-3">
-        <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===latestPage.feedbackVersion} review={page.finalization?.id??null} onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
+        <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null} onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
       </div>,historySlot)}
       {page.coverage?.historicalProposals&&Object.keys(page.coverage.historicalProposals).length>0&&<details className="rounded-md border border-line p-3"><summary className="cursor-pointer text-secondary font-semibold">Remaining-source proposals need review</summary><pre className="whitespace-pre-wrap break-words text-compact">{JSON.stringify(page.coverage.historicalProposals,null,2)}</pre></details>}
       {review&&(focus||!inline)&&<div data-result-key={review.value.id} style={evidenceColorVars(fieldColor(fieldOrder,review.value.node.name))} className="space-y-2 border-b border-line pb-3">{valueReview}</div>}

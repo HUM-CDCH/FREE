@@ -205,7 +205,9 @@ export function createDurableReader(seed: ExtractionAttempt) {
       const state = reading.state
       publish({ latestPage: page, pageError: null, cellFeedbackFloor: Math.max(reading.cellFeedbackFloor ?? 0, receipt.feedbackVersion),
         ...(state && state.feedbackVersion === receipt.baseFeedbackVersion
-          ? { state: { ...state, feedbackVersion: receipt.feedbackVersion } } : {}) })
+          ? { state: { ...state, feedbackVersion: receipt.feedbackVersion,
+              ...(state.snapshotVersion === receipt.snapshotVersion ? { latestFinalization: receipt.review
+                ? { id: receipt.review.id, feedbackVersion: receipt.review.feedbackVersion } : null } : {}) } } : {}) })
       return page
     },
     acceptReceipt(receipt: ControlReceipt) {
