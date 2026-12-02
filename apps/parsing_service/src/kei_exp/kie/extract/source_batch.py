@@ -6,6 +6,7 @@ from itertools import groupby
 
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.contexts import HEADINGS
+from kei_exp.kie.extract import derived
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.schema import json_schema, notes
 from kei_exp.kie.extract.source_tools import SourceTools, boundary
@@ -57,9 +58,22 @@ def list_shapes(nodes):
     return shapes
 
 
+def numbered_rows(rows):
+    # A complete consecutive printed sequence gives stronger start boundaries than layout labels alone.
+    numbered = {}
+    for i, p in rows:
+        match = NUMBER.match(p.text) if p.label.lower() == "list-item" else None
+        if match:
+            number = int(next(digits for digits in match.groups() if digits is not None))
+            if number != len(numbered) + 1:
+                return {}
+            numbered[i] = p
+    return numbered if len(numbered) >= 12 else {}
+
+
 def repeated_rows(evidence, tools):
     # A layout label proposes a list. Only the two readings can assign it to an array or interpret item boundaries.
-    visible = ((i, p) for i, p in enumerate(evidence.passages, 1) if p.id not in tools.furniture)
+    visible = [(i, p) for i, p in enumerate(evidence.passages, 1) if p.id not in tools.furniture]
     candidates = []
     for heading, group in groupby(visible, lambda pair: pair[1].label in HEADINGS):
         if heading:
@@ -69,11 +83,16 @@ def repeated_rows(evidence, tools):
         if labels.count("list-item") < 12:
             continue
         first = labels.index("list-item")
-        end = len(labels) - labels[::-1].index("list-item")
-        # Include every intervening passage, even a continuation labelled Text. The root sees both outer margins.
-        if all(label in {"list-item", "text"} for label in labels[first:end]):
-            candidates.append(section[first:end])
-    return max(candidates, key=len, default=[])
+        # Text at the end of a section may be the final item or a last-page continuation.
+        if all(label in {"list-item", "text"} for label in labels[first:]):
+            candidates.append(section[first:])
+    rows = max(candidates, key=len, default=[])
+    if not rows or not NUMBER.match(rows[0][1].text):
+        return rows
+    numbered = numbered_rows(visible)
+    if rows[0][0] not in numbered:
+        return []  # No proven beginning: read the entire source with the ordinary pointer protocol.
+    return sorted((numbered | dict(rows)).items())
 
 
 def choice_schema(shapes):
@@ -126,7 +145,7 @@ def source_preview(nodes, load_evidence):
     def source():
         evidence = load_evidence()
         tools = SourceTools(evidence)
-        rows = repeated_rows(evidence, tools) if list_shapes(nodes) else []
+        rows = repeated_rows(evidence, tools) if not generated and list_shapes(nodes) else []
         return tools, {i for i, _ in rows}
 
     @cache
@@ -138,13 +157,15 @@ def source_preview(nodes, load_evidence):
             return None
 
     spec = json_schema(nodes)
+    generated = derived.derived_fields(nodes)
 
     def project(preview):
         writing = {tuple(path) for path in preview["open"]}
         def select(pointer, path):
             return None if path in writing else printed(pointer)
         try:
-            values = expand_selections(preview["values"], spec, select, True)
+            raw = derived.without_derived(preview["values"], generated) if generated else preview["values"]
+            values = expand_selections(raw, spec, select, True)
             # The compact list marker can arrive a character at a time in a field that ultimately holds an array.
             for name in values:
                 if isinstance(values[name], str) and "items" in spec["properties"][name]:
@@ -156,14 +177,16 @@ def source_preview(nodes, load_evidence):
     return project
 
 
-def materialize(answer, nodes, tools, row_ids):
+def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None):
     selections = {}
     def select(pointer, path):
         selections[path] = selected = select_pointer(pointer, tools, row_ids)
         return selected["value"]
     expanded = expand_selections(answer, json_schema(nodes), select, bool(row_ids))
-    if isinstance(answer, CapturedAnswer):
-        expanded = Reading(expanded, {path: [answer.source(path, value)] for path, value in scalar_leaves(expanded)})
+    original = answer if captured is None else captured
+    if isinstance(original, CapturedAnswer):
+        expanded = Reading(expanded, {path: [original.source((origins or {}).get(path, path), value)]
+                                      for path, value in scalar_leaves(expanded)})
     root, issues = validated_reading(expanded, nodes, record=0)
     scalars = dict(scalar_leaves(root))
     if issues or any(scalars.get(path) != sel["value"] for path, sel in selections.items()):
@@ -252,6 +275,11 @@ def check_boundaries(rows, joins, cuts, field, schema, chat, counter, calls):
 
 
 def read_items(rows, shape, field, tools, joins, cuts, numbered):
+    labelled = numbered_rows(rows)
+    joins.difference_update(labelled)
+    if labelled and any(cuts.values()):
+        # Splitting a numbered series inside an item needs a missing printed label. A complete sequence has none.
+        raise ValueError("unresolved internal division in a consecutively numbered list")
     items, links, sources = [], [], {}
     starts = [(i, at) for i, p in rows for at in ([0] if i not in joins else []) + sorted(cuts.get(i, []))]
     previous = {b[0]: a for a, b in zip(rows, rows[1:])}
@@ -295,7 +323,9 @@ def read_source_batch(evidence, schema, chat, counters):
         return refused()
     nodes = schema.record_nodes
     tools = SourceTools(evidence)
-    shapes = list_shapes(nodes)
+    generated = derived.derived_fields(nodes)
+    # A calculation or synthesis may need premises in any part of the list.
+    shapes = {} if generated else list_shapes(nodes)
     rows = repeated_rows(evidence, tools) if shapes else []
     row_ids = {i for i, p in rows}
     def render(i, p):
@@ -304,6 +334,9 @@ def read_source_batch(evidence, schema, chat, counters):
     body = "\n".join(render(i, p) for i, p in enumerate(evidence.passages, 1) if i not in row_ids)
     request_schema = json_schema(nodes)
     instruction = "\n".join((BODY_PROMPT, f"Record: {schema.record_description}", *notes(nodes)))
+    if generated:
+        derived.with_premises(request_schema, generated)
+        instruction += "\n" + derived.GENERATE
     if rows:
         first, last = rows[0], rows[-1]
         body += (f"\nSeparately read list, @{first[0]} through @{last[0]}. "
@@ -359,7 +392,12 @@ def read_source_batch(evidence, schema, chat, counters):
     if failed:
         return refused("a batch was not answered")
     try:
-        root, links = materialize(body_answer, nodes, tools, row_ids)
+        answer, generated_links, origins, issues = body_answer, [], {}, []
+        if generated:
+            answer, generated_links, origins = derived.checked_values(
+                body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues)
+        root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins)
+        links.extend(generated_links)
         segments = {}
         if rows:
             selected = [k for k in shapes if body_answer.get(k) == ROWS]
@@ -370,6 +408,6 @@ def read_source_batch(evidence, schema, chat, counters):
             check_boundaries(rows, joins, cuts, name, schema, chat, counters["reasoning"], calls)
             root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered)
             links.extend(item_links)
-        return root, links, segments, calls, []
+        return root, links, segments, calls, issues
     except (ValueError, KeyError, TypeError, IndexError) as error:
         return refused(str(error))

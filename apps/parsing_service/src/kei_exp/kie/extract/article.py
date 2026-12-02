@@ -21,6 +21,7 @@ from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, partition,
                                           sharing, value_disagreements)
 from kei_exp.kie.extract.durable import Boundary, NeedsCall
+from kei_exp.kie.extract.derived import derived_fields, without_derived
 from kei_exp.kie.extract.grounding import record_scalars
 from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, LimitedCounter
@@ -136,6 +137,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     batch_root = None
     batch_links, batch_calls, batch_issues = [], [], []
     batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
+    generated = derived_fields(schema.record_nodes) if batch else {}
     if batch and schema.document_nodes:
         # Document-sourced fields still read literal text and may need the bounded context plan.
         fields = counter["fields"]
@@ -174,6 +176,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         issues.append(fallback)
     calls += batch_calls
     issues += batch_issues
+    if generated and batch_root is None:
+        issues.append(Issue("derived_unavailable", "the literal fallback could not verify derived premises", 0))
 
     def retained_context(*args):
         index, total, answered, failed, group, fields, root, disagreements, ok, context_calls, item_segments = args
@@ -208,7 +212,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     else:
         try:
             extracted = document_root(evidence.passages, schema, chat, counters=counter,
-                method=method, contexts=contexts, start_page=options.start_page,
+                method=method, contexts=contexts, start_page=options.start_page, without_generated=generated,
                 on_context=retained_context if durable or method.grounding == "semantic" else None)
         except (NeedsCall, Boundary):
             if latest is not None:
@@ -343,7 +347,7 @@ def _document_identity(passages):
 def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counters: dict,
                   method: ArticleOptions = REFERENCE,
                   contexts: list[Context] | None = None, start_page: int | None = None,
-                  on_context: Callable[..., None] | None = None) -> Records:
+                  on_context: Callable[..., None] | None = None, without_generated=None) -> Records:
     """The document's one root, from each of its value contexts, assembled; grounding belongs to the shared path.
 
     The whole document is the object: no identity is inventoried or bound, and every record field is asked of every
@@ -370,13 +374,17 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     calls_by_key = {}
     total = len(groups)
 
+    def literal_fields(answer, nodes):
+        fields, issues = _typed_reading(answer, nodes)
+        return without_derived(fields, without_generated), issues
+
     def read(key, group):
         nonlocal total
         page = None if start_page is None else min((passage.page for passage in group.passages),
                                                    key=lambda page: abs(page - start_page), default=None)
         fields, attempts, problems = extract_record(group.passages, schema, chat, record=0,
             counter=counters["fields"], structured=structured,
-            bounded_document=method.context == "bounded", page=page, read_fields=_typed_reading)
+            bounded_document=method.context == "bounded", page=page, read_fields=literal_fields if without_generated else _typed_reading)
         calls_by_key[key] = attempts
         failures = [call for call in attempts if not call.ok and not call.recovered]
         if failures and not _answered(attempts) and all(
