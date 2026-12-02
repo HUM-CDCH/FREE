@@ -244,6 +244,17 @@ export function StudioHome({
   const pageStart = Math.min(page, lastProjectPage) * PAGE_SIZE
   const open = (projectContextId: string) =>
     onNavigate({ kind: 'project', projectContextId, tab: 'sources' })
+  // Toggling a pin moves its row, or takes it to another page, and a button that moves or unmounts loses focus:
+  // give it back to that project's pin button, or to the one that took its place on this page.
+  const list = useRef<HTMLUListElement>(null)
+  const toggled = useRef<{ projectContextId: string; index: number } | null>(null)
+  useEffect(() => {
+    const target = toggled.current
+    toggled.current = null
+    if (!target || document.activeElement !== document.body) return
+    const pins = [...(list.current?.querySelectorAll<HTMLElement>('[data-pin]') ?? [])]
+    ;(pins.find((pin) => pin.dataset.pin === target.projectContextId) ?? pins[target.index])?.focus()
+  })
 
   const createModal = creating && (
     <CreateProjectModal
@@ -357,8 +368,8 @@ export function StudioHome({
                 <Overline className="hidden @2xl:block">Progress</Overline>
                 <Overline className="hidden @2xl:block">Updated</Overline>
               </div>
-              <ul className="divide-y divide-line">
-                {projects.slice(pageStart, pageStart + PAGE_SIZE).map((project) => (
+              <ul ref={list} className="divide-y divide-line">
+                {projects.slice(pageStart, pageStart + PAGE_SIZE).map((project, index) => (
                   <li key={project.projectContextId} className="group/row relative">
                     {/* `-mx-2 px-2` keeps the hover fill wider than the row while
                         the row itself stays flush with its column headings. */}
@@ -411,7 +422,11 @@ export function StudioHome({
                       aria-label={`Pin ${project.name}`}
                       aria-pressed={pinned.has(project.projectContextId)}
                       title={pinned.has(project.projectContextId) ? 'Unpin project' : 'Pin project'}
-                      onClick={() => togglePin(project.projectContextId)}
+                      data-pin={project.projectContextId}
+                      onClick={() => {
+                        toggled.current = { projectContextId: project.projectContextId, index }
+                        togglePin(project.projectContextId)
+                      }}
                     >
                       <PinGlyph filled={pinned.has(project.projectContextId)} />
                     </button>

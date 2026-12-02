@@ -739,6 +739,19 @@ describe('Studio home', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Unpin project' }))
     expect(homeOrder()).toEqual([project.name, secondProject.name])
   })
+
+  it('keeps a pin another tab stored when pinning here', async () => {
+    renderRoutes(lifecycleFetch({ projects: [project, secondProject] }))
+    const pin = () => home().getByRole('button', { name: `Pin ${secondProject.name}` })
+    await home().findByRole('button', { name: secondProject.name })
+    localStorage.setItem('free.pinnedProjects.v1', JSON.stringify(['pinned-in-another-tab']))
+
+    fireEvent.click(pin())
+    expect(JSON.parse(localStorage.getItem('free.pinnedProjects.v1')!)).toEqual([
+      'pinned-in-another-tab',
+      secondProject.projectContextId,
+    ])
+  })
 })
 
 describe('Project Context lifecycle in the rail', () => {
@@ -1199,7 +1212,7 @@ describe('Project Context navigation', () => {
     )
     expect(screen.queryByLabelText('Open a PDF (dev)')).not.toBeInTheDocument()
     // Exactly seven: the row's disclosure, add-sources and actions controls,
-    // the menu's open/pin/delete actions, and the Source Document's open/delete actions.
+    // the menu's open/pin/delete actions, and the Source Document's open action.
     expect(rail().getAllByRole('button')).toHaveLength(7)
     // The list, the branch, and the uploads the server is still ingesting.
     expect(fetch).toHaveBeenCalledTimes(3)
