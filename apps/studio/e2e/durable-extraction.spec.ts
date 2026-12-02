@@ -1253,7 +1253,8 @@ test('retained Catalog review fits actual 344px and 264px rails and a narrow vie
     await assertGeometry()
     await page.screenshot({path:testInfo.outputPath('durable-rail-edit-264.png')})
     await page.setViewportSize({width:375,height:812})
-    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth)).toBe(true)
+    // Read once the layout has settled after the viewport change: an immediate read is flaky on a loaded CI host.
+    await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth)).toBe(true)
     await assertGeometry()
     await page.screenshot({path:testInfo.outputPath('durable-rail-mobile.png')})
   } finally {await fixture.close()}

@@ -347,7 +347,8 @@ test(`native ${context} Article: an ungrounded UI correction guides a later work
     expect(capture.request.body.system).toContain('Researcher guidance sentinel')
     expect(capture.request.body.system).toContain(JSON.stringify(correction.candidate.sourceContext).slice(1,-1))
     expect(capture.request.body.user).not.toContain('Researcher guidance sentinel')
-    expect(providerRequest).toEqual(capture.request.body.httpRequest)
+    // A shown extraction streams its reply: the transport adds these two flags at send, outside the captured request.
+    expect(providerRequest).toEqual({...capture.request.body.httpRequest,stream:true,stream_options:{include_usage:true}})
 
     // A later project-guidance edit affects future captures, never this started call. History's "Corrections the model
     // learns from" (ProjectFeedback) is hidden for now, so this sends the request its Stop using sends; restore the
