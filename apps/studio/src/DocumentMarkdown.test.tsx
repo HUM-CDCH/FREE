@@ -21,16 +21,18 @@ const describe_ = new Map([[key, { name: 'orientation', value: 'NE–SW', word: 
 
 const ignoreSelection = () => {}
 // All passages in this fixture share a1. Publish real saved links rather than making descriptions own geometry.
-function TestMarkdown({ marks, channel, ...props }: Pick<ComponentProps<typeof DocumentMarkdown>, 'markdown' | 'document' | 'marksShown'> & {
+function TestMarkdown({ marks, channel, dim = null, ...props }: Pick<ComponentProps<typeof DocumentMarkdown>, 'markdown' | 'document' | 'marksShown' | 'active' | 'overviewRef'> & {
   marks: (Omit<RailMarkState, 'savedLinks'> & { savedLinks?: RailMarkState['savedLinks']; onSelect: (keys: string[], element: HTMLElement) => void }) | null
   channel?: SelectionChannel
+  /** One-by-one's followed link, as Results publishes it. */
+  dim?: EvidenceLink | null
 }) {
   const [ownChannel] = useState(createSelectionChannel)
   const selection = channel ?? ownChannel
   useLayoutEffect(() => {
-    selection.publish({ marks: marks && { ...marks, extractionId: 'markdown', savedLinks: marks.savedLinks
+    selection.publish({ dim, marks: marks && { ...marks, extractionId: 'markdown', savedLinks: marks.savedLinks
       ?? [...marks.describe.keys()].map(key => ({ key, link: { resultPath: ['field'], evidenceAnchorId: 'a1' } })) } })
-  }, [selection, marks])
+  }, [selection, marks, dim])
   return <DocumentMarkdown {...props} selection={selection} extractionId="markdown" onSelect={marks?.onSelect ?? ignoreSelection} />
 }
 
@@ -335,6 +337,75 @@ describe('mark visibility preserves the Markdown source', () => {
     render(<TestMarkdown markdown={markdown} document={document} marks={{ describe, selected: key, onSelect: vi.fn(), savedLinks: [{ key, link: { resultPath: ['field'], evidenceAnchorId: 'a1', precision: 'input' } }] }} />)
     expect(screen.getByLabelText('Parsed Markdown').textContent).toBe(markdown)
     expect(screen.queryByRole('button', { name: 'orientation: NE–SW' })).toBeNull()
+  })
+})
+
+describe('one-by-one in Markdown, as on the page', () => {
+  const passage = 'The wall faces NE–SW here.', markdown = `Intro line\n\n${passage}`
+  const anchor = { kind: 'text', anchor_id: 'a_p1_s1', block_id: 'b_p1_s1', markdown_span: { start: bytes('Intro line\n\n'), end: bytes(markdown) } }
+  const document = { content_stream: [{ kind: 'paragraph', block_id: 'b_p1_s1', text: passage }], evidence_index: { anchors: [anchor] } } as unknown as ParsedDocument
+  const at = Array.from(passage).indexOf('N')
+  const link: EvidenceLink = { resultPath: ['orientation'], evidenceAnchorId: anchor.anchor_id, precision: 'segment',
+    location: { raw: 'NE–SW', textSpans: [{ segment: 'p1_s1', start: at, end: at + 5 }] } }
+  const marks = (selected: string | null) => ({ describe: describe_, selected, savedLinks: [{ key, link }], onSelect: vi.fn() })
+  const pre = () => screen.getByLabelText('Parsed Markdown')
+  const focus = () => [...pre().querySelectorAll('.evidence-focus')].map(element => element.textContent).join('')
+
+  it('fades the text around the followed passage and keeps the whole passage, its mark included, clear', () => {
+    const { rerender } = render(<TestMarkdown markdown={markdown} document={document} marks={marks(key)} />)
+    expect(pre()).not.toHaveClass('evidence-dimmed')
+    rerender(<TestMarkdown markdown={markdown} document={document} marks={marks(key)} dim={link} />)
+    expect(pre()).toHaveClass('evidence-dimmed')
+    expect(focus()).toBe(passage)
+    expect(screen.getByRole('button', { name: 'orientation: NE–SW' })).toHaveClass('evidence-focus', 'selected')
+    expect(pre().textContent).toBe(markdown)
+    // A selected mark already shows where the passage is: no outline besides it.
+    expect(pre().querySelector('.parsed-evidence-focus')).toBeNull()
+  })
+  it('keeps the passage clear with "Highlight everything" off, and outlines it when no selected mark shows it', () => {
+    render(<TestMarkdown markdown={markdown} document={document} marks={marks(null)} dim={link} marksShown={false} />)
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(focus()).toBe(passage)
+    expect([...pre().querySelectorAll('.parsed-evidence-focus')].map(element => element.textContent).join('')).toBe(passage)
+  })
+  it('fades nothing while the marks are not shown', () => {
+    render(<TestMarkdown markdown={markdown} document={document} marks={marks(key)} dim={link} active={false} />)
+    expect(pre()).not.toHaveClass('evidence-dimmed')
+    expect(pre().querySelector('.evidence-focus')).toBeNull()
+  })
+  it('keeps a followed cell\'s own words clear, never the whole table, and its other cells marked', () => {
+    const body = 'Port\tRegion\nParis\tEast', before = 'Intro\n\n'
+    const document = { content_stream: [{ kind: 'table', parser: 'kei-exp', block_id: 'b_p2_s0', table_id: 't_p2_s0',
+      markdown_span: { start: bytes(before), end: bytes(before + body) } }], evidence_index: { anchors: [
+      { kind: 'table_cell', anchor_id: 'c0', logical_table_id: 't_p2_s0' }, { kind: 'table_cell', anchor_id: 'c1', logical_table_id: 't_p2_s0' }] } } as unknown as ParsedDocument
+    const cell = (anchor: string, raw: string): EvidenceLink => {
+      const start = body.indexOf(raw)
+      return { resultPath: [anchor], evidenceAnchorId: anchor, precision: 'cell', grounding: { linkedBy: 'verification', support: 'literal',
+        precision: 'cell', raw, textSpans: [{ segment: 'p2_s0', start, end: start + raw.length }], alternatives: [], itemSpans: null } }
+    }
+    const describe = new Map([['place', { name: 'place', value: 'Paris', word: null, style: 'link' as const }],
+      ['region', { name: 'region', value: 'East', word: null, style: 'link' as const }]])
+    render(<TestMarkdown markdown={before + body} document={document} dim={cell('c0', 'Paris')} marks={{ describe, selected: 'place', onSelect: vi.fn(),
+      savedLinks: [{ key: 'place', link: cell('c0', 'Paris') }, { key: 'region', link: cell('c1', 'East') }] }} />)
+    expect(pre()).toHaveClass('evidence-dimmed')
+    expect(focus()).toBe('Paris')
+    expect(screen.getByRole('button', { name: 'region: East' })).not.toHaveClass('evidence-focus')
+  })
+  it('ticks every mark over the scrollbar, the selected one in the accent', () => {
+    const height = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(100)
+    try {
+      const overview = { current: window.document.createElement('div') }
+      const describe = new Map<string, MarkInfo>([...describe_, ['wall', { name: 'wall', value: 'wall', word: null, style: 'link' }]])
+      const wallAt = passage.indexOf('wall')
+      render(<TestMarkdown markdown={markdown} document={document} overviewRef={overview} marks={{ describe, selected: key, onSelect: vi.fn(), savedLinks: [
+        { key, link }, { key: 'wall', link: { ...link, resultPath: ['wall'], location: { raw: 'wall', textSpans: [{ segment: 'p1_s1', start: wallAt, end: wallAt + 4 }] } } }] }} />)
+      expect(overview.current.querySelectorAll('.evidence-tick')).toHaveLength(2)
+      expect(overview.current.querySelectorAll('.evidence-tick.selected')).toHaveLength(1)
+      cleanup()
+      expect(overview.current.children).toHaveLength(0)
+    } finally {
+      height.mockRestore()
+    }
   })
 })
 
