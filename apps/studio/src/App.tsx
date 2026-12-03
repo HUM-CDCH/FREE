@@ -810,6 +810,7 @@ export function DocumentWorkspace({
   const [selection] = useState(createSelectionChannel)
   const markdownContainerRef = useRef<HTMLDivElement>(null)
   const evidenceOverviewRef = useRef<HTMLDivElement>(null)
+  const markdownOverviewRef = useRef<HTMLDivElement>(null)
   // "Highlight everything" shows every value's marks; selecting a value isolates its own (highlightMachine).
   const [highlight, sendHighlight] = useMachine(highlightMachine)
   const marksShown = highlight.matches('everything')
@@ -1312,11 +1313,13 @@ export function DocumentWorkspace({
                 <div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />
                 {/* Over the PDF, which stays mounted with its marks and position. The Markdown's marks show only while the
                     rail is open. */}
-                {documentView === 'markdown' && (
+                {documentView === 'markdown' && (<>
                   <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
-                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} onSelect={selectMark} />
+                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} onSelect={selectMark} overviewRef={markdownOverviewRef} />
                   </div>
-                )}
+                  {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
+                  <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />
+                </>)}
               </div>
               {/* Under the document toolbar, over the page: the toast never covers the toolbar's controls. Above the loading
                   cover (z-20), which a notice outliving a switch of Source Representation shows under, and above the

@@ -63,6 +63,39 @@ export const describeMarks = (keys: readonly string[], describe: RailMarkState['
     return [{key, info}]
   })
 
+/** With "Highlight everything" off only the selected value's marks show: the PDF and the Markdown ask this alike. */
+export const markShown = (marksShown: boolean, current: boolean) => marksShown || current
+
+/** The anchors one-by-one dims around: the followed link's own, for a passage or a cell, never its context. */
+export function dimmedAnchors(link: EvidenceLink | null, anchors: ReadonlyMap<string, ParsedEvidenceAnchor>): ParsedEvidenceAnchor[] {
+  if (!link || !anchors.has(link.evidenceAnchorId) || (link.precision !== 'segment' && link.precision !== 'cell')) return []
+  return sourceEvidenceLinks(link, anchors).flatMap(each => {
+    const target = each.contextOnly ? undefined : anchors.get(each.evidenceAnchorId)
+    return target ? [target] : []
+  })
+}
+
+/** What the pointer and the colour need of a mark or tick: the values it lights, its name tag and its field's colour. */
+export function decorateMark(element: HTMLElement, keys: readonly string[], name: string | undefined, color?: string) {
+  element.dataset.hoverKeys = JSON.stringify(keys)
+  if (keys.length && name !== undefined) {
+    element.dataset.evidenceName = name
+  } else { delete element.dataset.evidenceName }
+  const colors = evidenceColorVars(color)
+  for (const property of ['--color-ev', '--color-ev-soft', '--color-ev-ghost'])
+    if (colors[property]) element.style.setProperty(property, colors[property]); else element.style.removeProperty(property)
+}
+
+/** One tick of the scrollbar's overview strip: where a mark lies in the whole scrolled height, in its values' colour,
+ *  in the accent when it is the selected value's. `top` and `height` are fractions of that height. */
+export function drawTick(tick: HTMLElement, keys: readonly string[], marks: RailMarkState | null, top: number, height: number) {
+  tick.classList.add('evidence-tick')
+  tick.classList.toggle('selected', keys.some(key => !!marks?.selected && ownsMark(marks.selected, key)))
+  tick.style.top = `${top * 100}%`
+  tick.style.height = `${height * 100}%`
+  decorateMark(tick, keys, undefined, sharedColor(describeMarks(keys, marks?.describe).map(({ info }) => info.color)))
+}
+
 function appendOverlay(
   pages: PageMap,
   parsedDocument: ParsedDocument,
@@ -235,15 +268,6 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
       const mark = interactive(event.target)
       if (mark) { clearName(); presentation.current.onSelect(keysOf(mark), mark) }
     }
-    const decorate = (element: HTMLElement, keys: readonly string[], name: string | undefined, color?: string) => {
-      element.dataset.hoverKeys = JSON.stringify(keys)
-      if (keys.length && name !== undefined) {
-        element.dataset.evidenceName = name
-      } else { delete element.dataset.evidenceName }
-      const colors = evidenceColorVars(color)
-      for (const property of ['--color-ev', '--color-ev-soft', '--color-ev-ghost'])
-        if (colors[property]) element.style.setProperty(property, colors[property]); else element.style.removeProperty(property)
-    }
     // Both initial paint and zoom use the occurrence geometry. No mark rectangles, copied CSS percentages or
     // disposable page children are needed to keep off-screen overview ticks positioned.
     const paintOverview = (pages = pageMap(container)) => {
@@ -263,11 +287,8 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
         previous.delete(occurrence.occurrence_id)
         tick.dataset.occurrenceId = occurrence.occurrence_id
         tick.dataset.pageNumber = String(occurrence.page_number)
-        tick.classList.add('evidence-tick')
-        tick.classList.toggle('selected', keys.some(key => !!marks?.selected && ownsMark(marks.selected, key)))
-        tick.style.top = `${(page.top + bbox.y0 / meta.height_pt * page.height - top) / height * 100}%`
-        tick.style.height = `${(bbox.y1 - bbox.y0) / meta.height_pt * page.height / height * 100}%`
-        decorate(tick, keys, undefined, sharedColor(describeMarks(keys, marks?.describe).map(({ info }) => info.color)))
+        drawTick(tick, keys, marks, (page.top + bbox.y0 / meta.height_pt * page.height - top) / height,
+          (bbox.y1 - bbox.y0) / meta.height_pt * page.height / height)
         if (tick.parentElement !== overview) overview.append(tick)
       }
       previous.forEach(element => element.remove())
@@ -293,7 +314,7 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
         const cue = unplaced.length ? unplaced : infos
         const style = cue.some(info => info.style === 'preview') ? 'preview' : cue[0]?.style ?? 'link'
         const current = keys.some(key => marks?.selected && ownsMark(marks.selected, key))
-        const selectable = focus && !presentation.current.marksShown && !current ? [] : keys.filter(key => marks?.describe.has(key))
+        const selectable = focus && !markShown(presentation.current.marksShown, current) ? [] : keys.filter(key => marks?.describe.has(key))
         const element = appendOverlay(pages, parsedDocument, occurrence, {
           element: previous.get(occurrence.occurrence_id),
           className: `${keys.length ? `parsed-evidence-highlight evidence-mark ${style}${infos.length && infos.every(info => info.word !== null) ? ' decided' : ''}${valued ? ' valued' : ''}${current ? ' selected' : ''}` : ''}${focus ? ' parsed-evidence-focus' : ''}`,
@@ -302,7 +323,7 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
           ...(focus ? { border: '2px solid var(--color-accent)', background: 'var(--color-ev-soft)' } : {}),
         })
         previous.delete(occurrence.occurrence_id)
-        if (element) decorate(element, selectable, infos.length ? [...new Set(infos.map(info => fieldWords(info.name)))].join(', ') : undefined, sharedColor(infos.map(info => info.color)))
+        if (element) decorateMark(element, selectable, infos.length ? [...new Set(infos.map(info => fieldWords(info.name)))].join(', ') : undefined, sharedColor(infos.map(info => info.color)))
       }
       previous.forEach(element => element.remove())
       const previousValues = new Map(elements('.parsed-evidence-value').map(element => [element.dataset.valueMark!, element]))
@@ -318,7 +339,7 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
         mark.dataset.occurrenceId = occurrence.occurrence_id
         mark.dataset.resultPath = JSON.stringify(link.resultPath)
         Object.assign(mark.style, { ...boxStyle(box, meta), pointerEvents: info ? 'auto' : 'none', zIndex: '5' })
-        decorate(mark, [key], info ? fieldWords(info.name) : undefined, info?.color)
+        decorateMark(mark, [key], info ? fieldWords(info.name) : undefined, info?.color)
         if (mark.parentElement !== page) page.append(mark)
       }
       previousValues.forEach(element => element.remove())
@@ -371,13 +392,7 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
             blocks.set(occurrence.occurrence_id, block)
           }
         }
-        const link = marks ? selection.snapshot().dim : null, anchor = link && anchors.get(link.evidenceAnchorId)
-        if (anchor && link && (link.precision === 'segment' || link.precision === 'cell')) {
-          dim = sourceEvidenceLinks(link, anchors).flatMap(each => {
-            const target = each.contextOnly ? undefined : anchors.get(each.evidenceAnchorId)
-            return target ? anchorOccurrences(target) : []
-          })
-        }
+        dim = dimmedAnchors(marks ? selection.snapshot().dim : null, anchors).flatMap(anchorOccurrences)
       }
       // Precedence is a property of the evidence, not state inferred back from CSS or DOM. Invalid geometry cannot
       // suppress a focus. Keep the exact located anchor: correction navigation may restrict its occurrences.

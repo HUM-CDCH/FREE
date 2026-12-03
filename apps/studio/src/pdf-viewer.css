@@ -331,4 +331,10 @@ span.record-block[data-record-label]::before { margin-right: 4px; }
 .evidence-tick { position: absolute; inset-inline: 0; min-height: 3px; border-radius: 1px; background: var(--color-ev); opacity: 0.55; }
 .evidence-tick.hovered { opacity: 1; }
 .evidence-tick.selected { left: -4px; z-index: 1; background: var(--color-accent); opacity: 1; }
-.pdf-viewer.evidence-marks-off ~ .evidence-overview .evidence-tick:not(.selected) { display: none; }
+.evidence-marks-off ~ .evidence-overview .evidence-tick:not(.selected) { display: none; }
+/* One-by-one in the Markdown: the text around the followed passage fades as the page's 45% veil fades it, marks and
+   record blocks with it; the passage keeps its ink. An outline marks it, as on the page, when no selected mark does. */
+.markdown-view pre.evidence-dimmed { color: color-mix(in srgb, var(--color-ink) 55%, var(--color-canvas)); }
+.markdown-view pre.evidence-dimmed :is(.evidence-mark, .record-block):not(.evidence-focus, .evidence-focus *) { opacity: 0.55; }
+.markdown-view pre.evidence-dimmed .evidence-focus { color: var(--color-ink); }
+.markdown-view .parsed-evidence-focus { outline: 2px solid var(--color-accent); background: var(--color-ev-soft); }
