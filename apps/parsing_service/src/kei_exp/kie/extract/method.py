@@ -18,7 +18,7 @@ class ArticleOptions(BaseModel):
     rendering: Literal["structured"] | None = None
     grouping: Literal["structural"] | None = None
     grounding_overflow: Literal["windows"] | None = None
-    reading: Literal["source_batch"] | None = None
+    reading: Literal["source_batch", "source_spans"] | None = None
     document_overflow: Literal["batches"] | None = None
 
     @model_serializer(mode="wrap")
@@ -43,7 +43,7 @@ class ArticleOptions(BaseModel):
 
 
 # Article uses the same explicit defaults in Studio and the Parsing Service.
-REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_batch", document_overflow="batches")
+REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_spans", document_overflow="batches")
 
 
 class LimitedCounter:

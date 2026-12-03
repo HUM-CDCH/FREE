@@ -5,6 +5,16 @@ import { RECORD_IDENTITY_FIELD_TYPES, parseBatchSuggestionDefinition, parseSchem
 const definition = (schemaNodes: SchemaNode[]) => ({ recordDescription: 'One record.', schemaNodes })
 const scalar = (name: string): SchemaNode => ({ id: name, name, type: 'string' })
 
+test('calculations require a derived numeric record field and preserve their declared operation', () => {
+  const valid = { id: 'net', name: 'net', type: 'number', evidencePolicy: 'derived', calculation: 'difference' } as const
+  assert.deepEqual(parseSchemaDefinition(definition([valid])).schemaNodes, [valid])
+  for (const changes of [{ calculation: null }, { calculation: 'count' }, { type: 'string' },
+    { evidencePolicy: 'quoted' }, { valueSource: 'document' }])
+    assert.throws(() => parseSchemaDefinition({ ...definition([valid]), schemaNodes: [{ ...valid, ...changes }] }))
+  assert.throws(() => parseSchemaDefinition(definition([{ id: 'm', name: 'metadata', type: 'object',
+    valueSource: 'document', children: [valid] }])))
+})
+
 test('batch suggestions accept every field name ordinary schema validation accepts', () => {
   for (const name of ['page', 'pages', 'evidence', 'Evidence', 'snippet', 'bbox', 'fuzzyMatches', 'occurrence_id', '_catalogue_id', 'internal', '頁']) {
     const nested = definition([

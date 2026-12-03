@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import replace
 
+from kei_exp.kie.extract import calculation
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import _enclosing
@@ -51,7 +52,7 @@ def derived_fields(nodes):
 
 
 def with_premises(spec, fields):
-    for path in fields:
+    for path, node in fields.items():
         parent = spec
         for step in path[:-1]:
             parent = parent["items"] if type(step) is int else parent["properties"][step]
@@ -59,8 +60,9 @@ def with_premises(spec, fields):
             slot, key = parent, "items"
         else:
             slot, key = parent["properties"], path[-1]
-        slot[key] = {"type": ["object", "null"], "additionalProperties": False, "required": ["value", "sources"],
-                     "properties": {"value": slot[key], "sources": {"type": "array", "items": {"type": "integer"}}}}
+        values = {"left": calculation.OPERAND, "right": calculation.OPERAND} if node.calculation else {"value": slot[key]}
+        props = {**values, "sources": {"type": "array", "items": {"type": "integer"}}}
+        slot[key] = {"type": ["object", "null"], "additionalProperties": False, "required": list(props), "properties": props}
 
 
 def project(values, fields, derived, origins=None, *, keep_positions=False):
@@ -69,7 +71,7 @@ def project(values, fields, derived, origins=None, *, keep_positions=False):
         if shape in fields:
             v = derived(path, dest, fields[shape], v)
             if origins is not None:
-                origins[dest] = (*path, "value")
+                origins[dest] = None if fields[shape].calculation else (*path, "value")
             return v
         if isinstance(v, dict):
             return {k: visit(child, (*path, k), (*dest, k), (*shape, k)) for k, child in v.items()}
@@ -91,8 +93,8 @@ def without_derived(values, fields, *, keep_positions=False):
     return Reading(masked, values.sources) if isinstance(values, Reading) else masked
 
 
-def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, item_fields):
-    proposals = {}
+def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, item_fields, *, collected=(), audit=None):
+    proposals, operands = {}, {}
     def usable(i):
         if type(i) is not int or not 1 <= i <= len(tools.passages):
             return False
@@ -100,18 +102,36 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
         return p.status == "ok" and p.id not in tools.furniture and p.text.strip()
 
     def propose(path, _dest, node, reply):
+        if audit is not None:
+            audit[path] = {"index": 0, "state": "none" if reply is None else "invalid", "segments": []}
         if reply is None:
             return None
-        if isinstance(reply, dict) and typed(reply.get("value"), node):
+        if isinstance(reply, dict):
             ids = reply.get("sources")
             if isinstance(ids, list) and ids and all(usable(i) for i in ids):
-                proposals[path] = (reply["value"], list(dict.fromkeys(ids)), node)
-                return reply["value"]
+                if audit is not None:
+                    audit[path] = {"index": 0, "state": "selected", "segments": [tools.passages[i-1].id for i in dict.fromkeys(ids)]}
+                value = reply.get("value")
+                if node.calculation:
+                    try:
+                        pair = calculation.select(reply, ids, tools)
+                        value = calculation.evaluate(node.calculation, pair, node.type)
+                    except ValueError as error:
+                        issues.append(Issue("invalid_calculation", str(error), 0, ("records", 0, *path)))
+                        return None
+                    operands[path] = [location for location, _ in pair]
+                if typed(value, node):
+                    proposals[path] = (value, list(dict.fromkeys(collected or ids)), node)
+                    return value
         issues.append(Issue("derived_without_premises", "a typed answer needs valid cited source passages", 0,
                             ("records", 0, *path)))
         return None
 
     project(answer, fields, propose)
+    if audit is not None:
+        for path in fields:
+            if len(path) == 1:
+                audit.setdefault(path, {"index": 0, "state": "invalid", "segments": []})
     # Only the verifier needs fragment IDs. The generating model sees the complete, unchanged document.
     blocks, addresses = {}, {}
     for _, ids, _ in proposals.values():
@@ -151,11 +171,23 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
                 claim["sources"] = ids
                 premises.update({i: blocks[i] for i in ids})
                 result = json_schema([node])["properties"][node.name]
+                values = {"value": result}
+                if node.calculation:
+                    claim["operation"] = node.calculation
+                    values = {"left": calculation.OPERAND, "right": calculation.OPERAND}
+                sources = {"type": "array", "items": {"type": "string"}}
+                props = ({"sources": sources, "basis": {"type": "string"}, "local": {"type": "boolean"}, **values}
+                         if collected else {"basis": {"type": "string"}, **values, "sources": sources})
                 properties[key] = {"type": ["object", "null"], "additionalProperties": False,
-                    "required": ["basis", "value", "sources"], "properties": {"basis": {"type": "string"},
-                    "value": result, "sources": {"type": "array", "items": {"type": "string"}}}}
+                                   "required": list(props), "properties": props}
             claims[key] = claim
         system = COMPARE if compare else CHECK
+        if collected:
+            system += ("\nThese passages are a selection. Confirm local support only for claims directly established "
+                       "by the excerpts. Cite the supporting IDs and describe the relevant fact briefly. A count of "
+                       "mentions, a negative inferred from silence or any conclusion depending on omitted source is unsupported.")
+        if not compare and any(path in operands for path in group):
+            system += "\n" + calculation.INSTRUCTION + " For sources cite numbered fragment IDs; operand.source is the integer block ID."
         user = json.dumps({"document": schema.record_description, "fields": notes(schema.record_nodes),
                            "claims": claims, "passages": premises}, ensure_ascii=False)
         reply = {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
@@ -197,15 +229,27 @@ def checked_values(answer, fields, schema, tools, chat, counter, calls, issues, 
                     accepted[path] = tuple(paraphrases[path][1].values())
                 continue
             value, ids, node = proposals[path]
-            if (not isinstance(verdict, dict) or not isinstance(verdict.get("basis"), str)
-                    or not verdict["basis"].strip() or not typed(verdict.get("value"), node)):
+            if (not isinstance(verdict, dict) or (collected and verdict.get("local") is not True) or not isinstance(verdict.get("basis"), str)
+                    or not verdict["basis"].strip() or (not node.calculation and not typed(verdict.get("value"), node))):
                 continue
-            cited, reference = verdict.get("sources"), verdict["value"]
+            cited, reference = verdict.get("sources"), verdict.get("value")
             allowed = {k: v for i in ids for k, v in addresses[i].items()}
             if not isinstance(cited, list) or not cited or not all(isinstance(k, str) and k in allowed for k in cited):
                 continue
             fragments = {k: allowed[k] for k in cited if "." not in k or k.split(".", 1)[0] not in cited}
-            if value == reference:
+            if node.calculation:
+                try:
+                    independently_read = [location for location, _ in calculation.select(verdict, ids, tools)]
+                except ValueError:
+                    continue
+                chosen = operands[path]
+                if independently_read != chosen and not (node.calculation in ("sum", "product") and independently_read == chosen[::-1]):
+                    continue
+                context = tuple(fragments.values())
+                if all(any(s["segment"] == p["segment"] and s["start"] <= p["start"] and p["end"] <= s["end"]
+                           for s in context) for p in chosen):
+                    accepted[path] = (*chosen, *(s for s in context if s not in chosen))
+            elif value == reference:
                 accepted[path] = tuple(fragments.values())
             elif node.type in ("string", "verbatim-string") and node.allowed_values is None:
                 paraphrases[path] = reference, fragments

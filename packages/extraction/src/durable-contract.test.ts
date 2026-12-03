@@ -119,6 +119,14 @@ test('an Article version-1 link keeps its location as a plain producer and proje
   assert.ok(!('support' in parsedContinued))
   assert.deepEqual(plainEvidenceLink(parsedContinued, 'a_p1_s3').location,
     { textSpans: [span, next], raw: continued.location.raw })
+  const coarse = { ...fixture.without_location, segment: next.segment, page: 2, precision: 'input', context: [span, next] }
+  const parsedCoarse = producerSchema.parse(coarse)
+  assert.deepEqual(parsedCoarse, coarse)
+  assert.ok(!('support' in parsedCoarse))
+  const coarseLink = plainEvidenceLink(parsedCoarse, 'a_p2_s0')
+  assert.deepEqual(coarseLink.contextSpans, [span, next])
+  assert.equal(coarseLink.precision, 'input')
+  assert.equal('location' in coarseLink, false)
   // Locations are ordered ranges that include their primary segment.
   for (const location of [
     { spans: [{ ...span, segment: 'p1_s4' }], raw }, { spans: [{ ...span, end: span.start }], raw },

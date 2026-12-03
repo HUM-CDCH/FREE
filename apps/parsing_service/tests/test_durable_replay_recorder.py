@@ -101,7 +101,7 @@ def test_corrected_run_mount_retries_same_recording_admission(tmp_path, monkeypa
         replay.replay(sealed)
 
 
-@pytest.mark.parametrize(("preferences", "reading"), [({}, "source_batch"), ({"context": "bounded"}, None)])
+@pytest.mark.parametrize(("preferences", "reading"), [({}, "source_spans"), ({"context": "bounded"}, None)])
 def test_article_recorder_pins_the_account_method_for_new_runs(tmp_path, preferences, reading):
     def interrupted(path, *_):
         if path == "/model_config":

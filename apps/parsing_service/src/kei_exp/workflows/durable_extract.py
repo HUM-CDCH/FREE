@@ -243,15 +243,16 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                 selected = lease.state["selection"]
                 catalog = selected["resolved"]["options"].get("strategy") != "article"
                 project = None
-                if body["stage"] == "record" and selected["resolved"]["options"].get("article", {}).get("reading") == "source_batch":
+                if body["stage"] == "record" and (reading := selected["resolved"]["options"].get("article", {}).get("reading")) in ("source_batch", "source_spans"):
                     from kei_exp.kie.extract.schema import Schema
-                    from kei_exp.kie.extract.source_batch import BODY_PROMPT, source_preview
+                    from kei_exp.kie.extract.source_batch import BODY_PROMPT, archive_fields, source_preview
                     nodes = Schema.model_validate(selected["schemaTree"]).record_nodes
+                    archive = archive_fields(nodes) if reading == "source_spans" else {}
                     if body["system"].startswith(BODY_PROMPT + "\n"):
-                        project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1])
+                        project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1], archive=archive)
                     else:
                         from kei_exp.kie.extract.derived import derived_fields, without_derived
-                        if generated := derived_fields(nodes):
+                        if generated := derived_fields(nodes) | archive:
                             project = lambda preview: {**preview, "values": without_derived(preview["values"], generated, keep_positions=True)}
                 shown = FieldPreview(body.get("record"), selected["schemaTree"]["schemaNodes"] if catalog else None, project)
             client=CapturedChat(request["provider"],http_request,on_text=shown.feed if shown else None,

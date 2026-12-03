@@ -247,7 +247,7 @@ def _free_leaf(free_type: str) -> str:
     if free_type in _SAME:
         return free_type
     if free_type == "date":
-        # Grounding matches printed dates; it has no ISO-date normalisation.
+        # Template readers copy printed dates. The source_spans instruction reader can also verify normalized days.
         return "verbatim-string"
     raise TemplateError(f"FREE field type {free_type!r} has no NuExtract type")
 

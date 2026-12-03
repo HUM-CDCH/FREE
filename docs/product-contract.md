@@ -85,14 +85,24 @@ FREE's normative product and safety contract is:
    run (the Model Configuration page's Advanced tab). Unset settings keep the
    service defaults. Article records the shared Studio and Parsing Service
    default explicitly: the whole source, source selections in batches on supported instruction models,
-   and large checks in windows. New admissions split an oversized document-metadata schema into field batches.
+   and large checks in windows. The `source_spans` reader hydrates quoted, unrestricted verbatim record fields
+   from the selected OCR slices (LF between blocks), including in its bounded fallback. A foreign or ambiguous
+   address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates a unique,
+   valid ISO or full-month spelling in the verified passage or cell and preserves its raw text and offsets.
+   Unsupported dates remain ungrounded. New admissions split an oversized document-metadata schema into field batches.
    An oversized source or single field is read over whole passage windows. With the new default, a record field explicitly marked
    `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
-   only after a separate check against its cited premises. Unavailable premises leave the value
+   only after a separate check against its cited premises. Numeric record fields may declare a binary `calculation`.
+   On input overflow the new reader collects premises for top-level derived scalars while reading the ordinary windows.
+   Every window must answer and the cited blocks must belong to their offered windows. Conclusions requiring exhaustive coverage
+   cannot be inferred from that selection. Two independent selections must agree on the printed operands of a declared calculation,
+   then FREE computes the exact result. Unavailable premises leave the value
    absent. Previously admitted Article methods retain their original reader. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
    defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin
-   entry version 10. For direct fields of a list item with an identifiable table row, a quote confined
+   entry version 11. Instruction models may identify a quoted verbatim field by its source spans. The
+   service materializes the exact canonical slices, joined by LF across blocks. Earlier entry pins keep
+   their admitted reader. For direct fields of a list item with an identifiable table row, a quote confined
    to a sibling row leaves the value as a proposal for review. Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The
    Model Configuration page supports Ollama, OpenAI, Anthropic, Google, vLLM

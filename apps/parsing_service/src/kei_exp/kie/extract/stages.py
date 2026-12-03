@@ -67,8 +67,9 @@ def _instruction(schema: Schema, nodes: Sequence) -> str:
     return "\n".join(lines)
 
 
-def validated_reading(answer: dict, nodes: Sequence[Node], record: int | None = None) -> tuple[dict, list[Issue]]:
-    fields, invalid = typed_reading(answer, nodes)
+def validated_reading(answer: dict, nodes: Sequence[Node], record: int | None = None, *,
+                      input_paths: dict | None = None) -> tuple[dict, list[Issue]]:
+    fields, invalid = typed_reading(answer, nodes, input_paths=input_paths)
     return fields, [Issue("invalid_value", json.dumps(detail, ensure_ascii=False), record) for detail in invalid]
 
 
@@ -108,7 +109,7 @@ def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter:
 def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counter: TokenCounter,
                    record: int | None = None, structured: bool = False,
                    bounded_document: bool = False, page: int | None = None,
-                   read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None
+                   read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None, request=None
                    ) -> tuple[dict, list[Call], list[Issue]]:
     """The document's own root (Article) from one structured-output call over one of its value contexts. The root
     restates every item its context gives, so its reply may use the served context its counted input leaves, and a
@@ -118,8 +119,10 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
     nodes = schema.record_nodes
     if not nodes:
         return {}, [], []
-    source = structured_source(passages) if structured else text_of(passages)
-    system, user, reply_schema = record_request(source, schema)
+    if request is None:
+        source = structured_source(passages) if structured else text_of(passages)
+        request = record_request(source, schema)
+    system, user, reply_schema = request
     counted = counter.request_tokens(system, user, reply_schema)
     minimum_reply_tokens = max(REPLY_TOKENS, counted) if bounded_document else REPLY_TOKENS
     max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)

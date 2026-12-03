@@ -124,7 +124,7 @@ export function createResearcherApiHandlers(store: ResearcherProjectStore) {
           const state=await repository.read(id)
           if(state.status!=='RUNNING') return json(state,{headers:noStore})
           const keepRoot=state.strategy==='ARTICLE' && state.snapshotVersion===0 &&
-            state.selection?.resolved?.options?.article?.reading==='source_batch'
+            Boolean(state.selection?.resolved?.options?.article?.reading)
           const [fields,discovery]=await Promise.all([
             state.attempt && (state.counts?.inFlight || keepRoot) ? fieldPreviews(id,state.attempt.id,keepRoot) : [],
             state.strategy==='CATALOG'&&!state.recordsFinal ? discoveryProgress(state.attempt) : undefined,

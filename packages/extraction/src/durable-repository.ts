@@ -1,3 +1,4 @@
+import { refuseUnsupportedCalculations } from './calculation-compatibility.js'
 import { randomUUID, createHash } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import type { z } from 'zod'
@@ -344,7 +345,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const prior = (await client.query('SELECT method,resolved FROM extraction_runtime.selection WHERE id=$1', [head.selectionId])).rows[0]
         const method = canonicalIntent(input.method,head.strategy)
         if (!method) throw new DurableInvalid('The Extraction settings are invalid.')
-        refuseIncompatibleGliformer(method,executionDefinition(tree))
+        const definition = executionDefinition(tree)
+        refuseIncompatibleGliformer(method,definition)
+        refuseUnsupportedCalculations(method,definition)
         const ordinal = (await client.query('SELECT coalesce(max(ordinal),0)+1 AS n FROM extraction_runtime.selection WHERE "extractionId"=$1', [id])).rows[0].n
         const selectionId = randomUUID()
         const resolved = {...prior.resolved,fieldPreviewVersion:1,options:{...keiMethodOptions(extractionMethod(head.strategy,method.models,method.settings)),

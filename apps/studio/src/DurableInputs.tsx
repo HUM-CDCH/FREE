@@ -67,12 +67,17 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,onSaved,
     try {
       const method=activeMethod(editor.draft.extractionModels,editor.draft.extractionSettings,attempt.strategy)
       // Saving an existing selection keeps its admitted source-reading and grounding checks.
-      if ('unified' in method.settings && !('unified' in used.settings && used.settings.unified.entry_version))
-        delete method.settings.unified.entry_version
+      if ('unified' in method.settings && 'unified' in used.settings) {
+        if (used.settings.unified.entry_version) method.settings.unified.entry_version = used.settings.unified.entry_version
+        else delete method.settings.unified.entry_version
+      }
       if ('article' in method.settings && 'article' in used.settings) {
         const previous = used.settings.article
         if (!previous.document_overflow) delete method.settings.article.document_overflow
-        if (!previous.reading && sourceBatchReading(previous)) delete method.settings.article.reading
+        if (sourceBatchReading(previous) && method.settings.article.reading) {
+          if (previous.reading) method.settings.article.reading = previous.reading
+          else delete method.settings.article.reading
+        }
       }
       await durableRequest(`${durableRoot(attempt.extractionId)}/selection`,{expectedVersion:baseline.controlVersion,schemaRevisionId:schemaId,method})
       onSaved()

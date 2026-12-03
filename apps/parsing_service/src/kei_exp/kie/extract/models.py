@@ -149,13 +149,17 @@ class Router:
         return {"fields": self.fields, "reasoning": self.reasoning}
 
 
-def supports_source_batch(method, *clients: object) -> bool:
-    """Instruction clients can choose labelled source ranges; template and native readers use literal fields."""
+def instruction_chat(client: object) -> bool:
     from kei_exp.kie.extract.claude_code import ClaudeCodeChat
     from kei_exp.kie.extract.codex import CodexChat
-    return (method.reading == "source_batch" and method.context == "full" and method.grounding == "semantic"
+    return isinstance(client, (OpenAIChat, CodexChat, ClaudeCodeChat))
+
+
+def supports_source_batch(method, *clients: object) -> bool:
+    """Instruction clients can choose labelled source ranges; template and native readers use literal fields."""
+    return (method.reading in ("source_batch", "source_spans") and method.context == "full" and method.grounding == "semantic"
             and method.rendering is None and method.grouping is None and method.evidence_policy is None
-            and all(isinstance(client, (OpenAIChat, CodexChat, ClaudeCodeChat)) for client in clients))
+            and all(instruction_chat(client) for client in clients))
 
 
 def admitted_article(method, nodes, *clients):

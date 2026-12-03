@@ -6,7 +6,7 @@ from kei_exp.kie.extract.method import REFERENCE
 
 
 def test_catalog_defaults_to_unified_and_records_it():
-    assert Options().dumped()["unified"] == {"defaults": 12, "entry_version": 10}
+    assert Options().dumped()["unified"] == {"defaults": 12, "entry_version": 11}
     old = Options(unified={"defaults": 12})
     assert old.dumped()["unified"] == {"defaults": 12}
     assert "entry_version" not in old.model_dump()["unified"]  # existing durable configuration bytes

@@ -275,6 +275,10 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
     """
     result = GroundingResult()
     verifier = grounding.technique(method.grounding)
+    if method.reading == "source_spans" and method.grounding == "semantic":
+        dates = frozenset(grounding.date_field_paths(schema.record_nodes))
+        if dates:
+            verifier = partial(verifier, date_fields=dates)
     for number, (passages, fields) in enumerate(slices):
         source = sorted((*passages, *withheld), key=lambda p: (p.page, p.index)) if withheld else passages
         refine = partial(grounding.locate_continued_links,

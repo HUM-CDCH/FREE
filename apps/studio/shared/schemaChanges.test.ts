@@ -72,6 +72,16 @@ describe('summarizeSchemaRevision', () => {
 })
 
 describe('deriveSchemaProposal', () => {
+  it('keeps arithmetic through a compatible edit and identifies a changed calculation in history', () => {
+    const node: SchemaNode = { id: 'n', name: 'change', type: 'number', evidencePolicy: 'derived', calculation: 'difference' }
+    const before = { recordDescription: 'Report', schemaNodes: [node] }
+    const after = { ...before, schemaNodes: [{ ...node, calculation: 'sum' as const }] }
+    expect(summarizeSchemaRevision(before, after)).toBe('1 calculation updated')
+    const edit = (type: 'integer' | 'string') => deriveSchemaProposal([node], proposed({ n: { name: 'net', type, removed: false } }))
+    expect(edit('integer').nodes[0]?.calculation).toBe('difference')
+    expect(edit('string').nodes[0]?.calculation).toBeUndefined()
+  })
+
   it('preserves evidence policy across a rename and type edit and its review replay', () => {
     const original: SchemaNode[] = [{ id: 'a', name: 'status', type: 'string', evidencePolicy: 'derived' }]
     const result = deriveSchemaProposal(original, proposed({

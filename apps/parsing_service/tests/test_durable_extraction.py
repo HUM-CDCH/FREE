@@ -127,6 +127,7 @@ def finish(lease, chat, extract):
                     continue
                 body=dict(unit["input"]["request"]["body"])
                 body.pop("max_whitespace")
+                body.pop("httpRequest", None)  # Script the response to the captured provider body.
                 parsed,attempts=calls.complete(chat,**body,counter=counter)
                 unit["checkpoint"]={"output":{"parsed":parsed,"calls":[asdict(call) for call in attempts]}}
         else:

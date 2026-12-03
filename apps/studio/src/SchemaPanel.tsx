@@ -131,6 +131,7 @@ function editedField(node: SchemaNode, name: string, editing: FieldEditing, allo
     ...editedDescription(node, editing.description),
     ...(node.valueSource && { valueSource: node.valueSource }),
     ...(node.evidencePolicy && { evidencePolicy: node.evidencePolicy }),
+    ...(node.calculation && (editing.type === 'integer' || editing.type === 'number') && { calculation: node.calculation }),
     ...(keepIdentity && { recordIdentity: true as const }),
   }
   if (editing.type === 'object') {

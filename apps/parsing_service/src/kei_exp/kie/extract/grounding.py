@@ -26,6 +26,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -170,7 +171,7 @@ def record_scalars(fields):
 
 def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat, *, record: int,
            counter: TokenCounter, record_context: str | None = None,
-           quoted: bool = False,
+           quoted: bool = False, date_fields: frozenset[tuple[str, ...]] = frozenset(),
            proofs: list[dict] | None = None, span_ids: bool = False,
            skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
            on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
@@ -219,8 +220,12 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
     # Labels are local to this catalogue; saved proofs retain canonical source identities.
     labelled = {f"E{n}": candidate for n, candidate in enumerate(candidates, 1)}
     claims = {f"C{n}": claim for n, claim in enumerate(pending, 1)}
+    calendars = {claim: _date_printings(value) for claim, (path, value) in claims.items()
+                 if tuple(step for step in path[2:] if isinstance(step, str)) in date_fields
+                 and isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)} if date_fields else {}
     eligible = {claim: [label for label, candidate in labelled.items()
-                        if candidate.cell is None or contains(candidate.text, value)]
+                        if candidate.cell is None or contains(candidate.text, value)
+                        or (claim in calendars and _location(candidate, value, calendar=calendars[claim]))]
                 for claim, (_, value) in claims.items()}
     # A list item's claim located to one row that no offered cell lies in: that row, printed as table context.
     context_rows: dict[str, set[tuple[str, int]]] = {}
@@ -400,8 +405,15 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
                     joined = [candidate.passage] if candidate.cell is not None else _word_break(passages, candidate.passage)
                     context += tuple(whole for whole in ({"segment": each.id, "start": 0, "end": len(each.text)}
                                                          for each in joined) if whole not in context)
-                links.append(_link(path, candidate, contains(candidate.text, value), "model",
-                                   _location(candidate, value), context))
+                location = _location(candidate, value, calendar=calendars.get(claim))
+                if claim in calendars and location is None:
+                    if claim in fallback:
+                        retry.append(claim)
+                    else:
+                        issues.append(Issue("normalized_date_unlocated", "no unique supported printing of the ISO date",
+                                            record, path))
+                    continue
+                links.append(_link(path, candidate, contains(candidate.text, value), "model", location, context))
                 if quoted and proofs is not None:
                     proofs.append({"path": list(path), "segment": candidate.passage.id,
                                    "cell": candidate.cell.cell_id if candidate.cell else None,
@@ -486,7 +498,35 @@ def _readings(number: str) -> set[Decimal]:
     return (decimal | ({Decimal("".join(groups))} if grouped and len(groups[-1]) == 3 else set())) or parts
 
 
-def _location(candidate: _Candidate | SourceSpan, value: Any) -> dict | None:
+def date_field_paths(nodes, parent=(), policy="quoted"):
+    """Schema paths of quoted date fields, including date arrays and inherited evidence policy."""
+    for node in nodes:
+        path = (*parent, node.name)
+        effective = node.evidence_policy or policy
+        if effective == "quoted" and (node.item_type or node.type) == "date" and node.allowed_values is None:
+            yield path
+        yield from date_field_paths(node.children or (), path, effective)
+
+
+_MONTHS = ("January February March April May June July August September October November December".split(),
+           "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split())
+
+
+def _date_printings(value: str) -> re.Pattern:
+    """Spellings of a complete ISO day with an explicit month. Slash dates and two-digit years are ambiguous."""
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        return re.compile(r"(?!)")
+    english, italian = (months[day.month - 1] for months in _MONTHS)
+    number = f"0?{day.day}" if day.day < 10 else str(day.day)
+    space = r"[ \u00a0\u202f]+"
+    year = value[:4]
+    return re.compile(rf"{value}|{number}{space}(?:{english}|{italian}){space}{year}|"
+                      rf"{english}{space}{number},?{space}{year}", re.IGNORECASE)
+
+
+def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pattern | None = None) -> dict | None:
     """Where `value` is printed in the candidate chosen, when it is printed there exactly once: one span of its passage
     and that span's raw text, else None. A number counts every printing of its value (`18`, `18.0`, `18,0`, `18.00`),
     and its one printing must have no other reading (`1,000`); a string is found as `locate` finds it, a string of
@@ -498,7 +538,12 @@ def _location(candidate: _Candidate | SourceSpan, value: Any) -> dict | None:
         return None
     low, high = ((candidate.start, candidate.end) if isinstance(candidate, SourceSpan) else
                  (candidate.cell.start, candidate.cell.end) if candidate.cell else (0, len(text)))
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if calendar is not None:
+        dates = [match.span() for match in calendar.finditer(text, low, high) if _bounded(text, *match.span())]
+        if len(dates) != 1:
+            return None
+        (start, end), = dates
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
         target, found = Decimal(repr(value)), []
         for match in _NUMBER.finditer(text):
             start, end, number, parts = match.start(), match.end(), match["number"], _JOINED.split(match["number"])
@@ -686,13 +731,13 @@ Grounding = Callable[..., tuple[list[Link], list[Call], list[Issue]]]
 
 
 def semantic(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat, *, record: int,
-             counter: TokenCounter, record_context: str | None = None,
+             counter: TokenCounter, record_context: str | None = None, date_fields: frozenset = frozenset(),
              proofs: list[dict] | None = None,
              skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
              on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
         list[Link], list[Call], list[Issue]]:
     """The production reference: primary evidence and, for Article, the context establishing record attribution."""
-    return verify(passages, fields, schema, chat, record=record, counter=counter,
+    return verify(passages, fields, schema, chat, record=record, counter=counter, date_fields=date_fields,
                   record_context=record_context, proofs=proofs, skip_paths=skip_paths, on_batch=on_batch)
 
 

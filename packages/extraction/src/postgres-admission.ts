@@ -1,3 +1,4 @@
+import { refuseUnsupportedCalculations } from './calculation-compatibility.js'
 /**
  * Owns admission: the identities an Extraction or a Batch Extraction is admitted under, and the transactions that
  * commit each row, its durable coordination head and its dispatch reconciliation on one pooled client (ADR 0012:
@@ -234,7 +235,9 @@ export async function admitInteractiveExtraction(
         { models: pins.requestedModels, settings: pins.requestedSettings })))
         return 'method-changed'
 
-      refuseIncompatibleGliformer({ models: pins.requestedModels, settings: pins.requestedSettings }, pins.schemaTree)
+      const admittedMethod = { models: pins.requestedModels, settings: pins.requestedSettings }
+      refuseIncompatibleGliformer(admittedMethod, pins.schemaTree)
+      refuseUnsupportedCalculations(admittedMethod, pins.schemaTree)
       // ADR 0020, as Studio's Run: a single run waits while the newest Extraction on this revision, a batch member
       // included, is unfinished. Read under the document lock, so of two concurrent runs one is refused.
       const { heads, candidates } = await documentAttempts(transaction.orm, pins.sourceDocumentId)
@@ -412,6 +415,7 @@ export async function admitBatchExtraction(
         return 'method-changed' as const
 
       refuseIncompatibleGliformer(method, schema.schemaTree)
+      refuseUnsupportedCalculations(method, schema.schemaTree)
       await orm.public.BatchExtraction.create({
         id: batchExtractionId,
         projectContextId: input.projectContextId,

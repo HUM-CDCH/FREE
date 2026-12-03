@@ -97,6 +97,9 @@ class ExtractRequest(BaseModel):
 
     @model_validator(mode="after")
     def _strategy_serves_the_scope(self):
+        if any(n.calculation for top in self.schema_.nodes for n in _nodes(top)) and (
+                self.options.strategy != "article" or not extraction_models.supports_source_batch(self.options.article)):
+            raise ValueError("declared calculations require full-source Article with plain rendering and semantic verification")
         declared = self.schema_.record_scope
         if declared is not None and SERVICE_STRATEGIES[self.options.strategy] != declared:
             raise ValueError(f"record_scope_mismatch: the schema's recordScope is {declared!r}, which the "
