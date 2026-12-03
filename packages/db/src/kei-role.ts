@@ -5,6 +5,7 @@ export const KEI_ROLE = 'kei'
 export const KEI_SCHEMA = 'kei_dbos'
 /** Explicit allowlist: internal authorization and hash helpers are never exposed. */
 export const EXTRACTION_RUNTIME_ROUTINES = [
+  'pi_session(uuid,uuid,integer,text,jsonb)',
   'capabilities()', 'claim(uuid,uuid,uuid)', 'heartbeat(uuid,uuid,integer)',
   'publish_plan(uuid,uuid,integer,uuid,text,jsonb)',
   'capture_unit(uuid,uuid,integer,uuid,text,jsonb)',

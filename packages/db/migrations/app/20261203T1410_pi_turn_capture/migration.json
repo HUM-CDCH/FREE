@@ -1,0 +1,10 @@
+{
+  "from": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "to": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
+  "providedInvariants": [
+    "extraction-runtime.pi-session",
+    "extraction-runtime.pi-turn-capture"
+  ],
+  "createdAt": "2026-12-03T14:10:00.000Z",
+  "migrationHash": "sha256:b8425690458bdf87dfc5a8eb962302d04d25b0bb5c5d9258eb4dc33b261b3282"
+}

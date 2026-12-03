@@ -1,0 +1,12 @@
+{
+  "recordScope": "document",
+  "recordDescription": "One published meeting notice.",
+  "schemaNodes": [
+    {
+      "id": "notice.title",
+      "name": "title",
+      "type": "verbatim-string",
+      "description": "The title printed below the agency name on this notice."
+    }
+  ]
+}

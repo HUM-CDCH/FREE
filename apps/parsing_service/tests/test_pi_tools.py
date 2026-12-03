@@ -1,0 +1,181 @@
+import json
+from dataclasses import replace
+
+import pytest
+
+from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.schema import Schema
+from tests.test_extract_stages import evidence, passages
+
+
+def schema(*nodes):
+    return Schema.model_validate({"recordDescription": "One document", "recordScope": "document",
+                                  "schemaNodes": list(nodes) or [{"id": "t", "name": "title", "type": "string"}]})
+
+
+def test_commit_replay_keeps_one_candidate_its_producer_and_code_point_offsets():
+    text = "🏺 e\u0301 repeats e\u0301"
+    item, = passages([text])
+    source = evidence([item])
+    live = ArticlePiTools(source, schema())
+    committed = []
+    def call(name, args):
+        result = live.execute(name, args, capture_id="capture-3")
+        committed.append((name, args, json.loads(json.dumps(result))))
+        return result
+
+    call("read", {"segment": item.id})
+    with pytest.raises(ValueError, match="ambiguous"):
+        call("select_span", {"first": item.id, "text": "e\u0301"})
+    at = text.rindex("e\u0301")
+    anchor = call("select_span", {"first": item.id, "text": "e\u0301", "start": at})["anchor"]
+    candidate = call("propose", {"field": "t", "anchor": anchor, "value": "e\u0301"})["candidate"]
+    assert candidate["producingCapture"] == "capture-3"
+    recovered = ArticlePiTools(source, schema())
+    for name, args, result in committed:
+        recovered.restore(name, args, result)
+    duplicate = recovered.execute("propose", committed[-1][1], capture_id="replayed-call")
+    assert duplicate["candidate"] == candidate
+    recovered.execute("finish", {})
+    result = recovered.artifact()
+    assert result["records"] == [{"title": "e\u0301"}] and result["piCandidates"] == [candidate]
+    assert result["evidence"][0]["location"] == {"raw": "e\u0301", "spans": [{"segment": item.id, "start": at, "end": at+2}]}
+    with pytest.raises(ValueError, match="Source Representation"):
+        ArticlePiTools(replace(source, digest="other"), schema()).restore(*committed[0])
+
+
+def test_processing_requires_reading_all_windows_and_explicit_field_outcomes():
+    item, = passages(["a" * 5600])
+    tools = ArticlePiTools(evidence([item]), schema())
+    with pytest.raises(ValueError, match="preceding interval"):
+        tools.execute("read", {"segment": item.id, "offset": 1})
+    read = tools.execute("read", {"segment": item.id})
+    with pytest.raises(ValueError, match="read all"):
+        tools.execute("select_span", {"first": item.id, "start": 4800, "end": 4810})
+    with pytest.raises(ValueError, match="coverage"):
+        tools.execute("finish", {"absentFields": ["t"]})
+    tools.execute("read", {"segment": item.id, "offset": read["next"]["offset"]})
+    with pytest.raises(ValueError, match="each field"):
+        tools.execute("finish", {})
+    assert tools.execute("finish", {"absentFields": ["t"]})["finished"]
+    assert tools.artifact()["records"] == [{"title": None}]
+    withheld = ArticlePiTools(replace(evidence([item]), withheld=(replace(item, status="error"),)), schema())
+    for offset in (0, read["next"]["offset"]):
+        withheld.execute("read", {"segment": item.id, "offset": offset})
+    with pytest.raises(ValueError, match="coverage"):
+        withheld.execute("finish", {"absentFields": ["t"]})
+
+
+def test_ungrounded_typed_values_survive_and_alternatives_have_no_winner():
+    source = evidence(passages(["1827"]))
+    tools = ArticlePiTools(source, schema({"id": "year", "name": "year", "type": "integer"}))
+    tools.execute("read", {"segment": "p1_s0"})
+    with pytest.raises(ValueError):
+        tools.execute("propose", {"field":"year", "value":True, "ungroundedReason":"unknown"}, capture_id="cap0")
+    for value in (1827, 1828):
+        tools.execute("propose", {"field": "year", "value": value, "ungroundedReason": "ambiguous"}, capture_id="cap1")
+    tools.execute("finish", {})
+    result = tools.artifact()
+    assert result["records"] == [{"year": None}]
+    assert result["disagreements"] == [{"path": ["year"], "names": ["year"], "alternatives": [
+        {"value": 1827, "readings":[0]}, {"value":1828, "readings":[1]}]}]
+    assert not result["evidence"] and len(result["piCandidates"]) == 2
+
+
+def test_pilot_rejects_unhandled_schema_before_reading_any_source():
+    with pytest.raises(ValueError, match="quoted record scalar"):
+        ArticlePiTools(evidence(), schema({"id":"items", "name":"items", "type":"array", "itemType":"string"}))
+
+
+def test_cross_page_verbatim_and_cell_without_geometry_keep_canonical_spans():
+    from tests.test_extraction_rendering import table_passage
+
+    a, = passages(["well-"])
+    b, table = passages(["known", "table"], page=2)
+    original = table_passage()
+    table = replace(table, text=original.text, table=original.table, label="Table")
+    source = evidence([a, b, table])
+    tools = ArticlePiTools(source, schema({"id": "word", "name": "word", "type": "verbatim-string"},
+                                          {"id": "n", "name": "n", "type": "integer"}))
+    for segment in (a, b, table):
+        tools.execute("read", {"segment": segment.id})
+    anchor = tools.execute("select_span", {"first": a.id, "last": b.id})["anchor"]
+    value = tools.execute("propose", {"field": "word", "anchor": anchor, "value": "well-\nknown"}, capture_id="a")
+    assert [s["segment"] for s in value["candidate"]["sourceRef"]["spans"]] == [a.id, b.id]
+    first = tools.provisional_values()
+    assert first["field_ids"] == {"word"} and first["complete"] is False
+    anchor = tools.execute("select_span", {"first": table.id, "cell": "r2_c0", "text": "37"})["anchor"]
+    value = tools.execute("propose", {"field": "n", "value": 37, "anchor": anchor}, capture_id="b")
+    assert value["candidate"]["sourceRef"]["cell"] == "r2_c0"
+    assert value["candidate"]["evidence"]["precision"] == "segment"
+
+
+def test_failed_legacy_batch_and_failed_fallback_remain_unanswered():
+    from kei_exp.kie.extract import run
+    from kei_exp.kie.extract.article import RootUnanswered
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.models import Router
+    from tests.helpers.extraction import CountingChat, WordCounter
+
+    class Instruction(CountingChat, OpenAIChat):
+        pass
+    attempts = []
+    def invalid_reply(system, user, reply_schema):
+        attempts.append(user)
+        return []
+    chat = Instruction(invalid_reply)
+    with pytest.raises(RootUnanswered):
+        run.dispatch(None, evidence(), run.ExtractRequest(schema=schema(), options={"strategy": "article"}),
+                     Router(chat, chat), counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert len(attempts) >= 2 and attempts[0] != attempts[-1]
+
+def test_one_tool_call_reads_multiple_segments_and_status_resumes_after_replay():
+    source = evidence(passages([f"Paragraph {i}. " + "x" * 77 for i in range(72)]))
+    tools = ArticlePiTools(source, schema())
+    recovered = ArticlePiTools(source, schema())
+    calls = 0
+    cursor = {"segment": source.passages[0].id}
+    seen = []
+    while cursor is not None:
+        result = tools.execute("read", cursor)
+        calls += 1
+        assert sum(len(part["text"]) for part in result["parts"]) <= 4200
+        seen.extend(part["segment"] for part in result["parts"])
+        recovered.restore("read", cursor, json.loads(json.dumps(result)))
+        cursor = result["next"]
+        assert recovered.execute("status", {})["nextUnread"] == cursor
+    assert 1 < calls <= 3
+    assert seen == [p.id for p in source.passages]
+    assert recovered.execute("finish", {"absentFields": ["t"]})["finished"]
+
+
+def test_direct_string_proposal_requires_one_read_literal_and_uses_code_points():
+    tools = ArticlePiTools(evidence(passages(["😀 alpha beta beta"])), schema())
+    args = {"field": "t", "segment": "p1_s0", "value": "alpha"}
+    with pytest.raises(ValueError):
+        tools.execute("propose", args, capture_id="first")
+    tools.execute("read", {"segment": "p1_s0"})
+    with pytest.raises(ValueError):
+        tools.execute("propose", {**args, "value": "beta"}, capture_id="second")
+    result = tools.execute("propose", args, capture_id="third")["candidate"]
+    assert result["sourceRef"]["spans"] == [{"segment": "p1_s0", "start": 2, "end": 7}]
+    assert result["producingCapture"] == "third"
+
+def test_provisional_and_final_snapshots_keep_the_pdf_value_mark_after_recovery(tmp_path):
+    from tests.test_value_mark import assert_at, block, write_pdf
+
+    lines = [(72, 100, "Amphora 4 of 12")]
+    write_pdf(tmp_path / "input.pdf", [lines])
+    passage = block(lines[0][2], lines)
+    source = evidence([passage])
+    live = ArticlePiTools(source, schema(), run_dir=tmp_path)
+    recovered = ArticlePiTools(source, schema())
+    for name, args in [("read", {"segment": passage.id}),
+                       ("propose", {"field": "t", "segment": passage.id, "value": "Amphora"})]:
+        receipt = live.execute(name, args, capture_id="capture")
+        recovered.restore(name, args, json.loads(json.dumps(receipt)))
+    (link,) = recovered.provisional_values()["links"]
+    (box,) = link["value_boxes_pt"]
+    assert_at(box, 72, 100, 0, 7)
+    recovered.execute("finish", {})
+    assert recovered.artifact()["evidence"] == [link]

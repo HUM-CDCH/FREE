@@ -210,6 +210,19 @@ def drop_stale_counts(extraction: str, attempt: str, attempts: list[calls.Call],
     return False
 
 
+def save_capture_output(lease, capture, input_digest, output):
+    """Keep the returned response in this step while retrying a transient persistence failure."""
+    from time import sleep
+    for retry in range(3):
+        try:
+            return lease.call("commit_output", capture, input_digest, output)
+        except Exception:
+            if retry == 2:
+                lease.call("fail_call", capture)
+                raise RuntimeError("returned output could not be saved") from None
+            sleep(0.1 * (retry + 1))
+
+
 @DBOS.step(name="invokeExtractionCaptureV1")
 def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 0) -> dict:
     with Lease(coordinator(), extraction, attempt) as lease:
@@ -223,6 +236,9 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
         if finalized is None:
             raise ValueError("capture input was not finalized")
         request = finalized["request"]
+        if request["composer"] == 2:
+            from kei_exp.kie.extract.pi_capture import invoke_turn
+            return invoke_turn(lease, capture, saved, save_capture_output)
         if request["composer"] != 1:
             raise ValueError("unsupported captured composer")
         client = chat_for(request["provider"])
@@ -291,18 +307,7 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             else:
                 lease.call("fail_call", capture)
                 return {"ok": False, "reason": type(error).__name__}
-        # A transient commit failure retains the returned output in this native
-        # step and retries persistence. It must never present it as already saved.
-        from time import sleep
-        for retry in range(3):
-            try:
-                committed = lease.call("commit_output", capture, finalized["digest"], output)
-                break
-            except Exception:
-                if retry == 2:
-                    lease.call("fail_call", capture)
-                    raise RuntimeError("returned output could not be saved") from None
-                sleep(0.1 * (retry + 1))
+        committed = save_capture_output(lease, capture, finalized["digest"], output)
         # The fenced commit owns failure policy. Recoverable replies let the
         # existing bounded planner split its window on the next replay.
         return {"ok": not failed_output(output) or bool(committed and committed.get("recoverable")), "capture": capture}
@@ -332,15 +337,30 @@ def plan_next(extraction: str, attempt: str) -> dict:
     with Lease(coordinator(), extraction, attempt) as lease:
         if lease.state["intent"] != "RUN" and lease.call("resolve_selection",None) is None:
             return {"boundary": True}
+        selection = lease.state["selection"]
+        pi_article = "pi" in selection.get("method", {})
+        if pi_article:
+            if lease.state["intent"] != "RUN":
+                return {"boundary": True}
+            from kei_exp.kie.extract.pi_method import validate_selection
+            validate_selection(selection, lease.state["generation"])
         request, router = effective(lease)
         planner = CapturePlanner(lease)
-        router = Router(router.fields, router.reasoning, planner)
-        if isinstance(router.fields,GLiFormerFields):
-            router.fields.runtime=planner
         directory, evidence = planned_source(lease, planner)
-        if not evidence.passages:
-            return {"historicalOnly":True}
         try:
+            if pi_article:
+                # The pilot reads one whole Article. An empty source cannot supply historical coverage.
+                if planner.historical["snapshot"] is not None or not evidence.passages:
+                    raise ValueError("Pi Article requires a complete, nonempty source without historical coverage")
+                if lease.state["source"].get("contentDigest") != evidence.digest:
+                    raise ValueError("Pi Article source content differs from its admission pin")
+                from kei_exp.kie.extract.pi_bridge import plan_article
+                return plan_article(lease, evidence, selection, run_dir=directory)
+            if not evidence.passages:
+                return {"historicalOnly":True}
+            router = Router(router.fields, router.reasoning, planner)
+            if isinstance(router.fields, GLiFormerFields):
+                router.fields.runtime = planner
             with tokens.counting(f"{extraction}/{attempt}"):  # each round replays the earlier rounds' counts
                 result = dispatch(directory, evidence, request, router, chunks=config.CATALOG_CHUNKS)
         except NeedsCall:
