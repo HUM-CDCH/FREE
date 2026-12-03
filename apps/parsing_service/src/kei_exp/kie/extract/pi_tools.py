@@ -35,12 +35,12 @@ class Read(Arguments):
 
 
 class SelectSpan(Arguments):
-    first: str = Field(description="Canonical segment ID from read.parts[].segment where the span begins.")
-    last: str | None = Field(default=None, description="Canonical segment ID where the span ends. Omit for one segment.")
+    first: str = Field(description="First ID from read.parts[].segment.")
+    last: str | None = Field(default=None, description="Last read segment ID, if different.")
     cell: str | None = None
-    text: str | None = Field(default=None, description="Exact printed literal within one read segment or cell.")
-    start: int | None = Field(default=None, ge=0, description="Inclusive raw Unicode code-point offset in first.")
-    end: int | None = Field(default=None, ge=0, description="Exclusive raw Unicode code-point offset in last (or first).")
+    text: str | None = Field(default=None, description="Exact printed text in one segment or cell.")
+    start: int | None = Field(default=None, ge=0, description="Inclusive raw offset in first.")
+    end: int | None = Field(default=None, ge=0, description="Exclusive raw offset in last or first.")
 
 
 class Propose(Arguments):
@@ -58,12 +58,10 @@ class Finish(Arguments):
 TOOLS = {
     "outline": (Outline, "List canonical landmarks and page starts."),
     "search": (Search, "Find text. Read the indicated segments before proposing a value."),
-    "read": (Read, "Read a window of consecutive raw segments and cells. Use next for the following window. Offsets count Unicode code points."),
-    "select_span": (SelectSpan, "Anchor a literal in read text by exact text or half-open code point offsets. "
-                                  "Name the cell in a table. Use first and last for a selection across segments."),
-    "propose": (Propose, "Save one typed scalar by field ID. For an exact string, pass the read segment ID with value. "
-                          "Alternatively pass an anchor from select_span or explain why the value is ungrounded. "
-                          "Preserve alternative readings. The researcher reviews candidates."),
+    "read": (Read, "Read consecutive segments and cells. Follow next. Offsets count Unicode code points."),
+    "select_span": (SelectSpan, "Anchor read text. Offsets count Unicode code points. For a table cell, specify cell."),
+    "propose": (Propose, "Save a scalar by field ID. For an exact string, pass its read segment ID and value. "
+                          "Otherwise pass an anchor or ungroundedReason. Preserve alternatives for review."),
     "status": (Arguments, "Show requested fields, proposals and the next unread source interval."),
     "finish": (Finish, "After reading and assessing the entire source, finish alone. List explicitly absent field IDs."),
 }
