@@ -10,6 +10,7 @@ The first reply identifies the source generation, digest, page count and first s
 
 | Operation | Example | Result |
 | --- | --- | --- |
+| Outline | `{"op":"outline"}` | Page starts and canonical headings in reading order. Follow `nextCursor` for more. Read the indicated segment for the complete text. |
 | Search | `{"op":"grep","text":"archive"}` | Paginated occurrences with context and original spans. Pass `nextCursor` as `cursor` for subsequent matches. |
 | Read | `{"op":"read","segment":"p1_s0"}` | Raw text, layout label, addressable cells and the next segment. Use `nextOffset` or `nextCellCursor` to continue a window. |
 | Extract | `{"op":"extract","first":"p1_s0","last":"p2_s1","prefix":"The archive","suffix":"in May."}` | Reconstructed text, exact raw slices, ordered spans and the IDs of intervening blocks that were excluded. |
@@ -25,4 +26,8 @@ To exercise the model loop for **one verbatim value**, use the configured extrac
 python -m experiments.source_tools /path/to/canonical/run --find "The port of arrival for lot A18"
 ```
 
-The driver asks the model to inspect search results, request a selection and check its boundaries against the adjacent source text before accepting or revising it. The result includes its actions and token counts. An unresolved request and an exhausted step budget have separate statuses. This experiment runs independently of Studio extraction and its saved results.
+The model navigates by emitting one JSON action at a time with unconstrained decoding. Each request includes the question, source identity, two recent observations and the latest valid selection's boundaries. Each observation has an 8,192-character display limit. The complete selection stays outside the prompt. Only a successful canonical extraction supplies the returned value and raw spans. The model can accept, replace or decline it.
+
+The result records model actions, token counts, actual tool dispatch outcomes, oversized observations withheld from the model, and the canonical ranges returned by reads and selections. Search previews and outline entries guide navigation. The outline returns up to 16 entries per page of results, with up to 96 original characters per heading. It reports the labels present in the canonical generation.
+
+An unresolved request and an exhausted step budget have separate statuses. This experiment runs independently of Studio extraction and its saved results.

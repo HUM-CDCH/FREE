@@ -94,7 +94,7 @@ def prepare(parent: Path, source_id: str, verification: Path) -> dict:
     contexts = restore_contexts(expected["contexts"], evidence.passages)
     router = Router(**chats)
     document, conflicts, calls, issues = document_values(evidence, contexts, schema, router,
-        counter=counters["fields"], structured=method.rendering == "structured")
+        counter=counters["fields"], method=method)
     extracted = document_root(evidence.passages, schema, router, counters=counters,
         method=method, contexts=contexts)
     calls += extracted.calls

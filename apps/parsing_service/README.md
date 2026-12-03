@@ -330,6 +330,9 @@ the support judgment is `unavailable` if there are Evidence links and
   keeps their evidence. A closed selection can display its text during streaming. After batch acceptance, selected
   links are saved while other values pass through semantic verification. A rejected selection retries the literal
   document reader. Earlier pinned methods continue using their original reader.
+  New admissions also pin `document_overflow: "batches"`. If the metadata request exceeds the fields model's context,
+  Article splits top-level document fields into independent batches over the same source. An oversized source
+  or single field uses whole passage windows. Arrays keep their item schema and source order.
   Article version 23 grounds in one call the remaining claims that fit its input and reply budgets. A claim answers with its
   primary evidence; the context attributing a list item or nested object is asked once for that item's claims and
   retained on each of them, and a claim of the record itself carries none. The model's evidence stays primary: a word
@@ -342,9 +345,9 @@ the support judgment is `unavailable` if there are Evidence links and
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
-  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?}` runs the unified
+  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted; the number is recorded as the execution's provenance, never read as a switch.
+  version 12 is accepted. New selections also pin `entry_version: 10`; selections without that pin keep the version 9 checks.
   Discovery reads records across physical pages within counted token budgets, discovers peer records according to
   the schema, identifies shared table qualifications, and pipelines children discovery for settled records. A child
   owns its lines and reads its enclosing record's remaining text as context. Durable runs save entries once their
@@ -378,8 +381,12 @@ the support judgment is `unavailable` if there are Evidence links and
   invalid reply (one that is not the value alone included) stays undecided, a `verification_unresolved` proposal.
   Disagreeing accepted values go to arbitration with their source.
   Known limits: a heading value reaches this check only when the entry model quotes the heading, although the
-  entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null. A list
-  item's value quoted from a sibling item's text is still located, and linked, by rule. The independent reading
+  entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null.
+  For a list item located in a single table row, entry version 10 checks its direct fields against that row.
+  A quote located only in a sibling row leaves an ungrounded proposal. Merged cells belonging to the row can
+  supply Evidence. A verbatim value may continue from the last row into the first row of the next page's
+  aligned table when its identifying cell is blank and the value stays in the same column.
+  Items without a known table row and nested lists use record-wide lookup. The independent reading
   names no source: when it agrees, nothing tells a value it took from another record's text from one it read at
   the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
   then stays an unresolved proposal.

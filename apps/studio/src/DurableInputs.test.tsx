@@ -17,7 +17,10 @@ const boundedArticle = { context: 'bounded', context_tokens: 8192, overlap_passa
 
 it.each([
   {strategy:'ARTICLE',settings:{article: REFERENCE_ARTICLE}},
+  {strategy:'ARTICLE',settings:{article:{context:'full',context_tokens:12288,overlap_passages:0,
+    grounding:'semantic',grounding_overflow:'windows'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12}}},
+  {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:10}}},
   {strategy:'ARTICLE',settings:{article:boundedArticle}},
   {strategy:'ARTICLE',settings:{article:{...boundedArticle,grounding:'spans'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,input_tokens:8192,output_tokens:1024,overlap:0,headings:false}}},

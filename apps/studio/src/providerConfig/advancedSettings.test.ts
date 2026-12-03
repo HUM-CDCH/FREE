@@ -19,9 +19,11 @@ describe('current Article controls', () => {
   })
 
   it('omits unset factors and keeps a stable key order', () => {
-    const on = orderedArticle({ ...REFERENCE_ARTICLE, context: 'bounded', grouping: 'structural' })
-    expect(Object.keys(orderedArticle({ ...on, grouping: undefined }))).toEqual(Object.keys(REFERENCE_ARTICLE).filter(key => key !== 'reading'))
-    expect(orderedArticle(Object.fromEntries(Object.entries(REFERENCE_ARTICLE).reverse()))).toEqual(REFERENCE_ARTICLE)
+    const { document_overflow, ...preferences } = REFERENCE_ARTICLE
+    expect(document_overflow).toBe('batches')
+    const on = orderedArticle({ ...preferences, context: 'bounded', grouping: 'structural' })
+    expect(Object.keys(orderedArticle({ ...on, grouping: undefined }))).toEqual(Object.keys(preferences).filter(key => key !== 'reading'))
+    expect(orderedArticle(Object.fromEntries(Object.entries(REFERENCE_ARTICLE).reverse()))).toEqual(preferences)
   })
 
   it('describes the shared default and explicit changes', () => {

@@ -16,6 +16,10 @@
   },
   "valid": [
     {
+      "defaults": 12,
+      "entry_version": 10
+    },
+    {
       "defaults": 12
     },
     {
@@ -41,6 +45,14 @@
     }
   ],
   "invalid": [
+    {
+      "defaults": 12,
+      "entry_version": null
+    },
+    {
+      "defaults": 12,
+      "entry_version": 11
+    },
     {},
     {
       "defaults": 1

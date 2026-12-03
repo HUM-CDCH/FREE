@@ -15,9 +15,10 @@ literal in one segment or cell use extract(first, text=...). An optional offset 
 from array import array
 from bisect import bisect_right
 from collections import defaultdict
+from functools import cached_property
 from itertools import islice, pairwise
 
-from kei_exp.kie.extract.contexts import FURNITURE
+from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
 from kei_exp.kie.extract.grounding import running_footer_copies
 from kei_exp.kie.extract.locate import normalise, printed, unspaced
 
@@ -135,10 +136,33 @@ class SourceTools:
         try:
             if not isinstance(request, dict):
                 raise ValueError("expected an operation object")
-            op = {"grep": self.grep, "read": self.read, "extract": self.extract}[request["op"]]
+            op = {"outline": self.outline, "grep": self.grep, "read": self.read, "extract": self.extract}[request["op"]]
             return op(**{k: v for k, v in request.items() if k != "op"})
         except (KeyError, ValueError, TypeError) as error:
             return {"error": str(error)}
+
+    @cached_property
+    def _landmarks(self):
+        landmarks = []
+        previous_page = None
+        for p in self.passages:
+            if p.status != "ok" or p.id in self.furniture:
+                continue
+            if p.page != previous_page or p.label in HEADINGS:
+                landmarks.append(p)
+            previous_page = p.page
+        return landmarks
+
+    def outline(self, cursor=0):
+        """The first readable body block on each page and each canonical heading, in source order."""
+        start = index(cursor)
+        if start > len(self._landmarks):
+            raise ValueError("cursor exceeds outline")
+        stop = start + MATCHES
+        return {"entries": [{"segment": p.id, "page": p.page, "label": p.label,
+                             **({"title": p.text[:96]} if p.label in HEADINGS else {})}
+                            for p in self._landmarks[start:stop]],
+                "nextCursor": stop if stop < len(self._landmarks) else None}
 
     def read(self, segment, offset=0, cellCursor=0):
         pos = self.positions[segment]

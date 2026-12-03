@@ -168,6 +168,7 @@ records its method version, options and completion dimensions.
 | Option | Effect | Requires |
 | --- | --- | --- |
 | `reading=source_batch` | Read the document body and eligible repeated lists in separate calls. Validate selections against the pinned source and retain their links. An inapplicable or refused batch uses the literal reader. An accepted run records `source_batch_version=1`. | Full context, semantic grounding, plain rendering and instruction models in both roles. New admissions pin the reader. Older settings omit it. |
+| `document_overflow=batches` | On document-metadata input overflow, bisect top-level fields and retain their children. When the source alone overflows, split it into whole passage windows for all fields. A single oversized field also reads passage windows. Each call reserves 2,048 reply tokens. An indivisible oversized passage is reported once. Other passages still contribute values with incomplete source coverage. A truncated reply remains a visible failure. | New admissions. Earlier pins keep their original requests. |
 | `context=full\|bounded` | The complete source, or whole canonical passages partitioned under `context_tokens` (default 12,288, at least 8,192), output reserves included. A refused bounded call never falls back to the complete source. | |
 | `overlap_passages=0..2` | Preceding passages as context that never changes primary ownership. Tables are indivisible; an oversized passage is refused, never clipped. | `context=bounded` |
 | `grouping=structural` | Keep a heading with its first body block and tables with adjacent captions and footnotes, across page furniture; carry the latest heading into continuation units. An oversized group is refused intact; no heading hierarchy or cross-page table is inferred. | `context=bounded` |
@@ -295,6 +296,19 @@ independence. Literal quoted-source checking follows the decoding constraint in
 training or voting. Trained models, coordinate embeddings, supervised SCRI/GEC
 training, stochastic voting, VLM crop rereading, learned routing and cross-unit
 semantic reconciliation are not implemented.
+
+### Reading a long source with an open-weight model
+
+| When the limiting factor is | FREE path | What to measure |
+| --- | --- | --- |
+| Finding one printed value in an unfamiliar document | The [source tools experiment](../experiments/source_tools/README.md) exposes the canonical page starts, headings, search hits and bounded text reads. The model navigates without a response grammar. Code materializes a selection from the pinned source. | Compare the entire returned value and its location with independent gold. The trace distinguishes requested actions from tool dispatches and records input and output tokens. |
+| Fitting document-level fields and their source into an Article request | New admissions count the rendered document-field request. The reader can divide top-level fields or partition source passages while preserving each field's nested schema. | Check field accuracy, array multiplicity, unresolved conflicts and the number of calls on the same document. |
+| Covering every Catalog record | Discovery tracks source ownership across windows. Each discovered entry gets its own reading. An anchored table item uses the canonical cell geometry to constrain which printed row can supply its Evidence. | Score record recall and the correct row or cell for each field. Account separately for unread ranges and provisional values. |
+| Resolving contradictory readings | Article and Catalog retain alternatives and use a separate reasoning role where arbitration is required. Review can inspect retained values and Evidence from the pinned generation. | Score support for the specific field and record alongside the value. A locatable quote alone measures occurrence. |
+
+Native Docling blocks and cells already supply layout for these paths. The source outline uses those labels directly, so it can also navigate a page whose headings the parser missed. The experiment adapts windowed navigation and source offsets described by [SWE-agent](https://github.com/SWE-agent/SWE-agent), [PageIndex](https://github.com/VectifyAI/PageIndex) and [LangExtract](https://github.com/google/langextract).
+
+The [registered Article comparison](../experiments/article_candidates/RESULT.md) found lower value F1 and supported yield for its candidate on the tested PLOS papers. For a different prompt, decoder or model, use a fresh held-out cohort and keep the source generations, schemas and scorer identical across arms. Report field scores, evidence attribution, calls, tokens and wall time together.
 
 ## Run a study
 

@@ -138,7 +138,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     batch_links, batch_calls, batch_issues = [], [], []
     batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
     generated = derived_fields(schema.record_nodes) if supports_source_batch(method) else {}
-    if batch and schema.document_nodes:
+    if batch and schema.document_nodes and method.document_overflow is None:
         # Document-sourced fields still read literal text and may need the bounded context plan.
         fields = counter["fields"]
         size = fields.request_tokens(*document_request(text_of(evidence.passages), schema))
@@ -171,7 +171,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     from kei_exp.kie.extract.retained import plan_records
     plan_records(chat, "article-contexts", [context.dumped() for context in contexts])
     document, document_conflicts, calls, issues = document_values(evidence, contexts, schema, chat,
-        counter=counter["fields"], structured=method.rendering == "structured")
+        counter=counter["fields"], method=method)
     if fallback is not None:
         issues.append(fallback)
     issues += batch_issues

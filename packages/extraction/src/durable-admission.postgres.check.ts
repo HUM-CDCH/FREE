@@ -68,7 +68,7 @@ test('admission commits only durable work, replays it, rolls back a failed enque
   assert.equal((await persistence.scheduleExtraction(single))?.disposition, 'replayed')
   assert.equal((await counts()).queued, 1)
   const changedArticle=articleSettingsSchema.parse({grounding_overflow:'windows',rendering:'structured'})
-  const changedMethod={models:null,settings:{article:changedArticle}}
+  const changedMethod={models:null,settings:{article:{...changedArticle,document_overflow:'batches' as const}}}
   const beforeRefusals=await counts()
   await assert.rejects(persistence.scheduleExtraction({...single,method:changedMethod}),{code:'extraction_id_conflict'})
   await assert.rejects(persistence.scheduleExtraction({...single,extractionId:randomUUID(),method:changedMethod}),{code:'method_changed'})

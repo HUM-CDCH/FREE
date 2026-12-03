@@ -1,5 +1,5 @@
 {
-  "source": "advanced-extraction-configuration contract-cases.json (4e2a5820): the nineteen Article method examples, copied verbatim, plus `grounding_overflow` in all-optional-factors and an unknown-value case; `canonical` is ArticleOptions.model_dump(mode='json') for accepted cases; new source-batch reading and unknown-reading cases",
+  "source": "advanced-extraction-configuration contract-cases.json (4e2a5820): the nineteen Article method examples, copied verbatim, plus `grounding_overflow` in all-optional-factors and an unknown-value case; `canonical` is ArticleOptions.model_dump(mode='json') for accepted cases; source-batch reading and document overflow cases with unknown-value refusals",
   "cases": [
     {
       "id": "reference",
@@ -206,6 +206,23 @@
         "grounding": "semantic",
         "reading": "source_batch"
       }
+    },
+    {
+      "id": "partition-document-fields",
+      "input": {"document_overflow": "batches"},
+      "accepted": true,
+      "canonical": {
+        "context": "full",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding": "semantic",
+        "document_overflow": "batches"
+      }
+    },
+    {
+      "id": "unknown-document-overflow",
+      "input": {"document_overflow": "drop"},
+      "accepted": false
     },
     {
       "id": "unknown-reading",

@@ -101,6 +101,23 @@ def test_corrected_run_mount_retries_same_recording_admission(tmp_path, monkeypa
         replay.replay(sealed)
 
 
+@pytest.mark.parametrize(("preferences", "reading"), [({}, "source_batch"), ({"context": "bounded"}, None)])
+def test_article_recorder_pins_the_account_method_for_new_runs(tmp_path, preferences, reading):
+    def interrupted(path, *_):
+        if path == "/model_config":
+            return {"config": {"extractionModels": {}, "extractionSettings": {"article": preferences}}}
+        raise ConnectionError("project creation interrupted")
+
+    args = SimpleNamespace(case="sample", pdf=tmp_path / "source.pdf", schema=tmp_path / "schema.json",
+                           state=tmp_path / "state.json", method=None, id=None, strategy="ARTICLE", require_ocr=False)
+    args.pdf.write_bytes(b"synthetic")
+    replay.save_json(args.schema, {"recordScope": "document"})
+    with pytest.raises(ConnectionError, match="project creation interrupted"):
+        admit.prepare(SimpleNamespace(owner="owner", api=interrupted), args)
+    article = json.loads(args.state.read_bytes())["method"]["settings"]["article"]
+    assert article["document_overflow"] == "batches" and article.get("reading") == reading
+
+
 def test_retried_preparation_reuses_id_and_fresh_preparation_gets_its_own(tmp_path):
     def interrupted(path, _):
         assert path == "/project-contexts"

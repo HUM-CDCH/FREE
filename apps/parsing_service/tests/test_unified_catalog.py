@@ -1081,6 +1081,27 @@ def test_list_items_locate_repeated_partial_quotes_in_their_own_table_rows(item_
     assert [link["item"] for link in links] == [link["spans"] for link in numbers]
 
 
+@pytest.mark.parametrize("settings, version", [({}, 9), ({"entry_version": 10}, 10)])
+def test_a_known_table_item_cannot_borrow_its_siblings_quote(settings, version):
+    table = replace(table_passage([["A-1", "Skull"], ["A-2", "Tibia"]]), id="p1_s1", index=1)
+    source = replace(evidence("1. Remains."), passages=(passage("p1_s0", "1. Remains."), table))
+
+    def entry(record, user, reply_schema):
+        return {"parts": [{"_item_text": "A-1", "number": candidate("A-1", "A-1"),
+                           "description": candidate("Tibia", "Tibia")}]}
+
+    result, _ = extract(source, Model(source, entry=entry), schema=PARTS, **settings)
+    assert result["execution"]["entry_version"] == version
+    assert result["records"][0]["parts"] == [{"number": "A-1", "description": "Tibia"}]
+    links = {link["path"][-1]: link["cell"] for link in result["evidence"]}
+    if version == 9:
+        assert links == {"number": "r0_c0", "description": "r1_c1"}
+    else:
+        assert links == {"number": "r0_c0"}
+        proposal, = result["proposed"]
+        assert (proposal["reason"], proposal["spans"]) == ("quote_outside_item_row", [])
+
+
 def test_an_item_whose_values_name_different_rows_is_no_row():
     table = replace(table_passage([["A-1", "Skull", ""], ["A-2", "Tibia", ""]]), id="p1_s1", index=1)
     source = replace(evidence("1. Remains."), passages=(passage("p1_s0", "1. Remains."), table))
@@ -1111,7 +1132,8 @@ def test_a_value_also_printed_in_a_merged_cell_names_no_row():
     assert all(link["item"] is None for link in result["evidence"] if link["path"][2] == "parts")
 
 
-def test_a_table_item_value_can_continue_verbatim_into_the_next_page():
+@pytest.mark.parametrize("settings", [{}, {"entry_version": 10}])
+def test_a_table_item_value_can_continue_verbatim_into_the_next_page(settings):
     first = replace(table_passage([["A-1", "Bone fragments,", ""]], "\t"), id="p1_s1", index=1)
     second = replace(table_passage([["", "probably tibia", ""]], "\t"), id="p2_s0", page=2)
     source = replace(evidence("1. Remains A-1.", second.text), passages=(
@@ -1125,10 +1147,61 @@ def test_a_table_item_value_can_continue_verbatim_into_the_next_page():
         return {"parts": [{"_item_text": "A-1", "number": candidate("A-1", "A-1"),
                            "description": candidate("Bone fragments, probably tibia", "Bone fragments,")}]}
 
-    result, _ = extract(source, Model(source, entry=entry), schema=schema)
+    result, _ = extract(source, Model(source, entry=entry), schema=schema, **settings)
     assert result["records"][0]["parts"][0]["description"] == "Bone fragments, probably tibia"
     link = next(link for link in result["evidence"] if link["path"][-1] == "description")
     assert [span["segment"] for span in link["spans"]] == ["p1_s1", "p2_s0"]
+
+
+@pytest.mark.parametrize("settings", [{}, {"entry_version": 10}])
+@pytest.mark.parametrize("in_table_segment", [True, False])
+def test_an_independent_paragraph_cannot_extend_a_table_item_quote(settings, in_table_segment):
+    table = replace(table_passage([["A-1", "Remaining bones"]]), id="p1_s1", index=1)
+    note = "A new context follows."
+    body = (replace(table, text=table.text + "\n" + note),) if in_table_segment else (table, passage("p1_s2", note))
+    source = replace(evidence("1. Remains."), passages=(passage("p1_s0", "1. Remains."), *body))
+    combined = "Remaining bones " + note
+
+    def entry(record, user, reply_schema):
+        return {"parts": [{"_item_text": "A-1", "number": candidate("A-1", "A-1"),
+                           "description": candidate(combined, combined)}]}
+
+    result, _ = extract(source, Model(source, entry=entry), schema=PARTS, **settings)
+    links = {link["path"][-1]: link for link in result["evidence"]}
+    if settings:
+        assert set(links) == {"number"}
+        assert result["proposed"][0]["reason"] == "quote_outside_item_row"
+    else:
+        assert [span["segment"] for span in links["description"]["spans"]] == (
+            ["p1_s1", "p1_s1"] if in_table_segment else ["p1_s1", "p1_s2"])
+
+
+@pytest.mark.parametrize("delimiter", [" | ", "\t"])
+def test_a_table_item_can_quote_its_whole_row_with_column_separators(delimiter):
+    table = replace(table_passage([["A-1", "Skull"]], delimiter), id="p1_s1", index=1)
+    source = replace(evidence("1. Remains."), passages=(passage("p1_s0", "1. Remains."), table))
+
+    def entry(record, user, reply_schema):
+        return {"parts": [{"_item_text": "A-1", "number": candidate("A-1", "A-1"),
+                           "description": candidate("Skull", table.text)}]}
+
+    result, _ = extract(source, Model(source, entry=entry), schema=PARTS, entry_version=10)
+    assert {link["path"][-1]: link["cell"] for link in result["evidence"]} == {"number": "r0_c0", "description": "r0_c1"}
+
+
+def test_a_printed_key_on_the_next_page_starts_another_table_item():
+    first = replace(table_passage([["A-1", "Bone fragments,"]], "\t"), id="p1_s1", index=1)
+    second = replace(table_passage([["A-2", "probably tibia"]], "\t"), id="p2_s0", page=2)
+    source = replace(evidence("1. Remains.", second.text), passages=(passage("p1_s0", "1. Remains."), first, second))
+    combined = "Bone fragments, A-2 probably tibia"
+
+    def entry(record, user, reply_schema):
+        return {"parts": [{"_item_text": "A-1", "number": candidate("A-1", "A-1"),
+                           "description": candidate(combined, combined)}]}
+
+    result, _ = extract(source, Model(source, entry=entry), schema=PARTS, entry_version=10)
+    assert [link["path"][-1] for link in result["evidence"]] == ["number"]
+    assert result["proposed"][0]["reason"] == "quote_outside_item_row"
 
 
 def test_entry_input_preserves_empty_table_cells_across_a_page_break():

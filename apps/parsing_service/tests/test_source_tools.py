@@ -140,3 +140,59 @@ def test_repeated_header_parts_can_be_read_and_explicitly_included_at_the_page_b
     assert tools.call(query)["value"] == "Reading continues."
     kept = tools.call({**query, "segments": ["p1_s2", "p2_s1", "p2_s2"]})
     assert kept["raw"] == ["Reading", "Archives", "continues."] and kept["excluded"] == ["p2_s0"]
+
+
+def test_outline_pages_through_canonical_headings_and_page_starts():
+    header, title, body, section = passages(["Running title", "A" * 140, "Not a heading", "Inventory"])
+    first_page = [replace(header, label="PageHeader"), replace(title, label="Title"), body,
+                  replace(section, label="SectionHeader")]
+    later = [passages(["Opening paragraph"], page=n)[0] for n in range(2, 20)]
+    tools = SourceTools(replace(evidence([*first_page, *later]), page_count=19))
+    first = tools.call({"op": "outline"})
+    rest = tools.call({"op": "outline", "cursor": first["nextCursor"]})
+    entries = first["entries"] + rest["entries"]
+    assert rest["nextCursor"] is None
+    assert [row["segment"] for row in entries] == [title.id, section.id, *(p.id for p in later)]
+    assert entries[0]["title"] == "A" * 96 and entries[1]["title"] == "Inventory"
+    assert "title" not in entries[2]
+    assert tools.read(entries[0]["segment"])["text"] == title.text
+    assert "error" in tools.call({"op": "outline", "cursor": -1})
+
+
+def test_navigation_keeps_the_selection_and_dispatches_outside_the_model_history():
+    blocks = passages(["Object C-4", *("text " * 300 for _ in range(4))])
+    actions = iter([{"op": "accept", "text": "imaginary"},
+                    {"op": "extract", "first": blocks[0].id, "text": "C-4"},
+                    *({"op": "read", "segment": p.id} for p in blocks[1:]), {"op": "accept"}])
+    chat = FakeChat(lambda *_: next(actions))
+    result = find(evidence(blocks), "Which object?", chat)
+    assert result["status"] == "selected" and result["value"] == "C-4"
+    assert all(call["schema"] is None for call in chat.calls)
+    final = json.loads(chat.calls[-1]["user"])
+    assert [o["action"]["segment"] for o in final["observations"]] == [p.id for p in blocks[-2:]]
+    assert final["selection"]["first"] == "C-4"
+    steps = result["steps"]
+    assert "dispatch" not in steps[0] and "dispatch" not in steps[-1]
+    assert steps[1]["spans"] == result["spans"] and steps[1]["dispatch"] == "ok"
+    assert [s["spans"][0]["segment"] for s in steps[2:-1]] == [p.id for p in blocks[1:]]
+
+
+def test_a_failed_replacement_invalidates_the_previously_selected_source():
+    actions = iter([{"op": "extract", "first": "p1_s0", "text": "C-4"},
+                    {"op": "extract", "first": "p1_s0", "text": "D-5"}, {"op": "accept"}, {"op": "unresolved"}])
+    chat = FakeChat(lambda *_: next(actions))
+    result = find(evidence(passages(["Object C-4"])), "Which object?", chat)
+    assert result["status"] == "unresolved" and "value" not in result
+    assert result["steps"][1]["dispatch"] == "error"
+    assert "selection" not in json.loads(chat.calls[-1]["user"])
+
+
+def test_an_oversized_search_result_records_dispatch_and_tells_the_model_to_narrow_it(monkeypatch):
+    from experiments.source_tools import __main__ as driver
+    monkeypatch.setattr(driver, "OBSERVATION_CHARS", 256)
+    actions = iter([{"op": "grep", "text": "heading"}, {"op": "unresolved"}])
+    chat = FakeChat(lambda *_: next(actions))
+    result = find(evidence(passages(["heading " * 40])), "Find the heading", chat)
+    assert result["steps"][0]["dispatch"] == "ok" and result["steps"][0]["observationOmitted"]
+    [shown] = json.loads(chat.calls[-1]["user"])["observations"]
+    assert "error" in shown["result"] and len(json.dumps(shown)) < 256

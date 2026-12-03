@@ -23,16 +23,16 @@ from functools import partial
 from kei_exp.canonical import canonical_json
 from kei_exp.kie.extract import grounding
 from kei_exp.kie.extract.calls import Call
-from kei_exp.kie.extract.contexts import GROUPING_VERSION, Context, assemble_document, sharing
+from kei_exp.kie.extract.contexts import GROUPING_VERSION, Context, assemble_document, partition, sharing
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, verify_routed
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
-from kei_exp.kie.extract.rendering import RENDERING_VERSION
+from kei_exp.kie.extract.rendering import RENDERING_VERSION, structured_source
 from kei_exp.kie.extract.schema import Schema, evidence_policy
-from kei_exp.kie.extract.stages import Issue, Link, extract_document, leaves, merge
+from kei_exp.kie.extract.stages import DOCUMENT_REPLY_TOKENS, Issue, Link, document_request, extract_document, leaves, merge
 from kei_exp.kie.extract.tokens import TokenCounter
-from kei_exp.kie.passages import Evidence, Passage
+from kei_exp.kie.passages import Evidence, Passage, text_of
 
 EXTRACTION_VERSION = 1
 # 13: a unique text hit is verified like any claim; no lexical-only links.
@@ -104,19 +104,118 @@ def fingerprint(result: dict, request, model: dict) -> str:
     })).hexdigest()
 
 
+def _document_batches(evidence, contexts, schema, counter, method):
+    """Plan document-field work and report indivisible source windows that no field batch can read."""
+    def count(passages, group):
+        source = structured_source(passages) if method.rendering == "structured" else text_of(passages)
+        return counter.request_tokens(*document_request(source, group))
+
+    def fits(passages, group):
+        return count(passages, group) + DOCUMENT_REPLY_TOKENS <= counter.context_tokens
+
+    def windows(group):
+        return partition(evidence.passages, lambda passages: fits(passages, group), overlap=method.overlap_passages,
+                         structural=method.grouping == "structural") or contexts
+
+    def refusals(unread, group):
+        failures = []
+        for context in unread:
+            counted = count(context.passages, group)
+            segments = ", ".join(p.id for p in context.primary)
+            error = (f"Document fields at [{segments}]: {counted} input + {DOCUMENT_REPLY_TOKENS} output tokens "
+                     f"exceed the served context {counter.context_tokens}; complete source was not sent")
+            failures.append(Call("document", None, None, None, 0, None, False, error, counted,
+                                 counter.context_tokens, DOCUMENT_REPLY_TOKENS))
+        return failures
+
+    oversized = [context for context in contexts if not fits(context.passages, schema)]
+    if not oversized:
+        return [(schema, contexts, [])], []
+    empty = schema.model_copy(update={"nodes": []})
+    unread = []
+    readable = contexts
+    if any(not fits(context.passages, empty) for context in oversized):
+        readable = []
+        for context in windows(schema):
+            if fits(context.passages, empty):
+                readable.append(context)
+            else:
+                unread.append(context)
+    excluded = {passage.id for context in unread for passage in context.primary}
+
+    def batches(group):
+        if all(fits(context.passages, group) for context in readable):
+            yield group, readable, []
+            return
+        nodes = group.document_nodes
+        if len(nodes) > 1:
+            middle = len(nodes) // 2
+            for fields in (nodes[:middle], nodes[middle:]):
+                yield from batches(group.model_copy(update={"nodes": fields}))
+            return
+        # The entire schema of this field stays together, even when only some of its windows fit.
+        admitted, rejected = [], []
+        for context in windows(group):
+            if not any(p.id in excluded for p in context.primary):
+                (admitted if fits(context.passages, group) else rejected).append(context)
+        yield group, admitted, refusals(rejected, group)
+
+    return batches(schema), refusals(unread, schema)
+
+
 def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Schema, chat: Router, *,
-                    counter: TokenCounter, structured: bool = False
+                    counter: TokenCounter, structured: bool = False, method: ArticleOptions | None = None
                     ) -> tuple[dict, list[dict], list[Call], list[Issue]]:
+    from kei_exp.kie.extract.durable import NeedsCall
+    from kei_exp.kie.extract.retained import document_inputs, saved_document
+    from kei_exp.kie.extract.token_lineage import Reading
+    schema, carried = document_inputs(chat, schema)
+    saved_document(chat, {node.name: evidence.source_name for node in schema.filename_nodes}, complete=True)
+    if not schema.document_nodes:
+        return carried, [], [], []
+    batches, unread = (_document_batches(evidence, contexts, schema, counter, method) if method and method.document_overflow
+                       else ([(schema, contexts, [])], []))
+    values, sources = dict(carried), {}
+    conflicts, calls, issues = [], list(unread), [Issue("call_failed", call.error) for call in unread]
+    waiting = False
+    count, window_count = 0, 0
+    for group, windows, refused in batches:
+        count += 1
+        window_count += len(windows)
+        calls.extend(refused)
+        issues.extend(Issue("call_failed", call.error) for call in refused)
+        if not windows:
+            values.update(dict.fromkeys(node.name for node in group.document_nodes))
+            continue
+        try:
+            fields, disputes, attempts, problems = _read_document_fields(evidence, windows, group, chat, counter,
+                structured=structured if method is None else method.rendering == "structured", partial=bool(unread or refused))
+        except NeedsCall:
+            waiting = True
+            continue
+        values.update(fields)
+        if isinstance(fields, Reading):
+            sources.update(fields.sources)
+        conflicts.extend(disputes)
+        calls.extend(attempts)
+        issues.extend(problems)
+    if waiting:
+        raise NeedsCall()
+    if count > 1 or window_count != len(contexts):
+        issues.append(Issue("document_fields_partitioned",
+                            f"Read document fields in {count} schema batches over {window_count} source windows."))
+    return Reading(values, sources) if sources else values, conflicts, calls, issues
+
+
+def _read_document_fields(evidence, contexts, schema, chat, counter, *, structured, partial):
     """The document-level fields read in each context and reconciled across them, the conflicts, calls and issues.
 
     Several contexts' answers are assembled by `contexts.assemble_document`, as Article's root is: every list
     occurrence kept, an equal item that contexts sharing an overlap passage both returned joined once
     (`overlap_items_joined`), equal items from other contexts named (`possible_repeated_items`). A scalar the contexts
     disagree on is null, with its conflict and a `conflicting_document_values` issue."""
-    from kei_exp.kie.extract.retained import document_inputs, saved_document
-    schema, carried = document_inputs(chat, schema)
-    saved_document(chat, {node.name: evidence.source_name for node in schema.filename_nodes}, complete=True)
-    source_read = not any(passage.text.strip() for passage in evidence.withheld)
+    from kei_exp.kie.extract.retained import saved_document
+    source_read = not partial and not any(passage.text.strip() for passage in evidence.withheld)
     documents: list[dict] = []
     calls: list[Call] = []
     issues: list[Issue] = []
@@ -140,7 +239,7 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
     issues += [Issue("overlap_items_joined", json.dumps(join, ensure_ascii=False), None, tuple(join["path"]))
                for join in joined]
     from kei_exp.kie.extract.token_lineage import Reading, merged_reading, scalar_leaves
-    result = {**carried, **document}
+    result = document
     if any(isinstance(reading, Reading) for reading in documents):
         from kei_exp.kie.extract.routing import value_origins
         origins = value_origins(documents, document, strict=False,
