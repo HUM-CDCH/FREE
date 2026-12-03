@@ -2,6 +2,8 @@
 
 This suite measures Article selection, published citations, abstentions and cost on 30 real research papers. Each paper contributes one question from the official QASPER v0.3 test archive. During inference the runner reads only the separate question manifest and the pinned paper. The tracked cohort manifest contains public identifiers, split assignments, source hashes and reference hashes. Paper text, model output and judgments remain in study storage.
 
+The comparative study reports per-paper outcomes, timing by stage, the OCR scan comparison and a selective thinking trial. [Experimental results and limitations](routing-evaluation.md)
+
 ## Cohort
 
 The selection was frozen before observing model output. Each question needs at least two original annotators. A positive case requires all annotators to mark it answerable and to supply evidence paragraphs that occur once in the official paper. In the single-premise stratum, every annotator cites one paragraph. In the multiple-premise stratum, every annotator cites at least two distinct paragraphs. In the unanswerable stratum, every annotator marks the question unanswerable and supplies no evidence. The 3,500-word threshold divides each stratum into shorter and longer papers. Word count includes headings, abstract, body and captions and is a proxy for input cost.
