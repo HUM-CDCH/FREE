@@ -72,6 +72,7 @@ MAX_READ_BYTES = 8192
 
 def read_wire_size(value):
     # The OpenAI tool message carries the JSON result as a string, so the wire escapes it twice.
+    require_storable(value)
     return len(canonical(canonical(value)).encode("utf-8"))
 
 
@@ -249,7 +250,6 @@ class ArticlePiTools:
                 if not parts:
                     raise ValueError("the read batch has too little space for this page; call read alone")
                 break
-            require_storable(part)
             size += len(part["text"])
             cells += count
             parts.append(part)
