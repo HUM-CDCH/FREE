@@ -179,3 +179,10 @@ def test_provisional_and_final_snapshots_keep_the_pdf_value_mark_after_recovery(
     assert_at(box, 72, 100, 0, 7)
     recovered.execute("finish", {})
     assert recovered.artifact()["evidence"] == [link]
+
+def test_incorrect_segment_offers_search_hint_and_saves_no_candidate():
+    tools = ArticlePiTools(evidence(passages(["The title", "Body text"])), schema())
+    tools.execute("read", {"segment": "p1_s0"})
+    with pytest.raises(ValueError, match="Matching read segments: p1_s0"):
+        tools.execute("propose", {"field": "t", "segment": "p1_s1", "value": "The title"}, capture_id="wrong")
+    assert not tools.provisional_values()["field_ids"]

@@ -130,6 +130,11 @@ def drive_session(lease, domain, durable, start, saved):
                         # Replay repairs a crash between the tool commit and snapshot publication.
                         publish_values(lease, **domain.provisional_values())
                     value = record["value"] if record["ok"] else {"error": record["error"]}
+                    if name == "read" and record["ok"]:
+                        # jsonb reorders the keys of each receipt. Put the segment id next
+                        # to its text when presenting each source part to the model.
+                        value = {**value, "parts": [{"segment": part["segment"], "text": part["text"], **part}
+                                                    for part in value["parts"]]}
                     result = {"content": [{"type": "text", "text": encode(value)}],
                               "details": {"finished": name == "finish" and record["ok"] and domain.finished}}
                 else:

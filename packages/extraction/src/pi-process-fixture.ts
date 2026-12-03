@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { Client, Pool } from 'pg'
 import { validateDisposableTestDatabaseTarget } from '../../db/src/database-url.js'
 import { seedResearchPins } from '../../db/src/postgres-fixture.js'
+import { durableJsonResults } from '../../extraction-result-export/src/json.js'
 import { createDurableRepository } from './durable-repository.js'
 import { REFERENCE_ARTICLE } from './extraction-method.js'
 
@@ -39,7 +40,10 @@ async function exerciseApp() {
     if (input.action === 'edit') {
       return await repository.saveCorrection(input.extraction,input.valueId,input.decision,async () => {})
     }
-    if (input.action === 'page') return await repository.page(input.extraction)
+    if (input.action === 'page') {
+      const page = await repository.page(input.extraction)
+      return { ...page, exported: durableJsonResults(page.values) }
+    }
     const head = await repository.read(input.extraction)
     await repository.command(input.extraction,{ id:randomUUID(),expectedVersion:head.controlVersion,action:input.action })
     const after = await repository.read(input.extraction)

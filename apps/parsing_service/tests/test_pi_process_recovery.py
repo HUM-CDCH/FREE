@@ -26,19 +26,7 @@ MODEL = "qwen2.5:fixture"
 
 
 def fault_worker():
-    from kei_exp.workflows import cli, durable_extract
-    import traceback
-
-    plan_next = durable_extract.plan_next
-
-    def diagnosed(*args):
-        try:
-            return plan_next(*args)
-        except Exception:
-            traceback.print_exc()
-            raise
-
-    durable_extract.plan_next = diagnosed
+    from kei_exp.workflows import cli
     from kei_exp.workflows.coordination import CoordinationPool
 
     publish = CoordinationPool.call
@@ -202,10 +190,13 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
             enqueue(resumed["id"], resumed["workflowId"])
             until(lambda: reached(lambda: head() == "COMPLETED"), timeout=80)
             _, values = snapshot()
-            assert [(v["fieldId"], v["modelValue"]) for v in values] == [("title", "Étoile"), ("year", 1872)]
-            assert values[0]["id"] == value["id"]
-            assert values[0]["evidence"][0]["producer"]["location"]["spans"][0]["start"] == 2  # non-BMP character
+            assert len(values) == 2
+            by_field = {v["fieldId"]: v for v in values}
+            assert {key: v["modelValue"] for key, v in by_field.items()} == {"title": "Étoile", "year": 1872}
+            assert by_field["title"]["id"] == value["id"]
+            assert by_field["title"]["evidence"][0]["producer"]["location"]["spans"][0]["start"] == 2  # non-BMP character
             page = app("page", extraction=extraction)
+            assert page["exported"]["records"] == [{"title": decision["value"], "year": 1872}]
             reviewed, = [v for v in page["values"] if v["id"] == value["id"]]
             assert reviewed["correction"]["decision"]["value"] == decision["value"]
             assert reviewed["correction"]["revision"] == edit["revision"] and page["feedbackVersion"] == edit["feedbackVersion"]

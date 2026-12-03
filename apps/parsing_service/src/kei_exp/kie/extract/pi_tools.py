@@ -201,7 +201,16 @@ class ArticlePiTools:
         if segment:
             if not isinstance(value, str):
                 raise ValueError("use select_span for typed non-string values")
-            selected = self._select({"first": segment, "text": value})
+            try:
+                selected = self._select({"first": segment, "text": value})
+            except ValueError as error:
+                # A bad address must never relocate evidence. Give the agent the same
+                # bounded search hints it could request, for an explicit new proposal.
+                matches = self.source.grep(value)["matches"]
+                places = list(dict.fromkeys(span["segment"] for match in matches for span in match["spans"]
+                                            if self.read_ends.get(span["segment"], 0) >= span["end"]))
+                hint = f" Matching read segments: {', '.join(places)}." if places else ""
+                raise ValueError(f"{error}. Check the selected segment or use search.{hint}") from error
             anchor = selected["anchor"]
         elif anchor:
             if anchor not in self.anchors:
