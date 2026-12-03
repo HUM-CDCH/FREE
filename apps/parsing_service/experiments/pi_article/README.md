@@ -33,7 +33,8 @@ run_dir=$(dirname "$(find "$pilot_dir/ingestion" -path '*/runs/run-*/input.pdf' 
 Use the already-running model deployment assigned for this experiment. The
 vLLM profile uses its OpenAI-compatible chat-completions route, version and
 model metadata. The `tool_choice: required` wire requires a server started with
-a model-compatible `--tool-call-parser`. A server missing that launch option
+`--enable-auto-tool-choice` and a model-compatible `--tool-call-parser`. The
+Qwen3.8 27B NVFP4 pilot used `--tool-call-parser qwen3_xml`. A service missing its parser
 returns HTTP 400 before producing its first tool response. The gate compares
 the selected model ID and its advertised
 `max_model_len` with the 32768-token experiment. Its pin also records the model

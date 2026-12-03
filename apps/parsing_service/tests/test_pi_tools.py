@@ -200,3 +200,45 @@ def test_incomplete_source_is_rejected_before_loading_pi_or_starting_inference(m
     monkeypatch.setattr(pi_bridge, "PiSession", lambda *args: pytest.fail("opened a Pi session"))
     with pytest.raises(ValueError, match="complete, readable source"):
         pi_bridge.plan_article(None, source, selection)
+
+
+@pytest.mark.slow
+def test_select_span_repairs_a_literal_in_first_on_the_next_pi_wire(monkeypatch):
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import pi_bridge
+
+    literal = "Granite"
+    passage, = passages(["🏺 " + literal + " vessel"])
+    domain = ArticlePiTools(evidence([passage]), schema())
+    read = domain.execute("read", {"segment": passage.id})["parts"][0]
+    start = {"type": "start", "instructions": "Select the printed material.", "prompt": "Anchor the material.",
+             "model": {"id": "fixture", "contextWindow": 32768, "maxTokens": 256},
+             "tools": domain.definitions, "sessionId": "repair-span"}
+
+    def prepare(lease, turn, request, *, purpose):
+        if turn == 0:
+            args = {"first": literal}
+        elif turn == 1:
+            correction = json.loads(request["messages"][-1]["content"])["error"]
+            assert "read.parts[].segment" in correction and '"text":"<exact printed text>"' in correction
+            assert 'propose({"field"' in correction and literal not in correction
+            assert not domain.anchors
+            args = {"first": read["segment"], "text": literal}
+        else:
+            assert turn == 2
+            answer = json.loads(request["messages"][-1]["content"])
+            assert answer["raw"] == [literal] and answer["anchor"] in domain.anchors
+            assert answer["spans"] == [{"segment": passage.id, "start": 2, "end": 9}]
+            return {"capture": "verified", "response": None}
+        call = {"id": f"span-{turn}", "type": "function",
+                "function": {"name": "select_span", "arguments": json.dumps(args)}}
+        response = {"created": 1, "model": "fixture",
+                    "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [call]}}],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}}
+        return {"capture": f"call-{turn}", "response": response}
+
+    journal = SimpleNamespace(apply_tool=lambda capture, name, call_id, args, execute: execute(),
+                              checkpoint=lambda *args: None)
+    monkeypatch.setattr(pi_bridge, "prepare_turn", prepare)
+    result = pi_bridge.drive_session(None, domain, journal, start, {"entries": [], "turn": 0})
+    assert result["pending"] == ["verified"]

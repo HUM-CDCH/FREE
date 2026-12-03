@@ -35,12 +35,12 @@ class Read(Arguments):
 
 
 class SelectSpan(Arguments):
-    first: str
-    last: str | None = None
+    first: str = Field(description="Canonical segment ID from read.parts[].segment where the span begins.")
+    last: str | None = Field(default=None, description="Canonical segment ID where the span ends. Omit for one segment.")
     cell: str | None = None
-    text: str | None = None
-    start: int | None = Field(default=None, ge=0)
-    end: int | None = Field(default=None, ge=0)
+    text: str | None = Field(default=None, description="Exact printed literal within one read segment or cell.")
+    start: int | None = Field(default=None, ge=0, description="Inclusive raw Unicode code-point offset in first.")
+    end: int | None = Field(default=None, ge=0, description="Exclusive raw Unicode code-point offset in last (or first).")
 
 
 class Propose(Arguments):
@@ -110,6 +110,13 @@ class ArticlePiTools:
             raise ValueError("this Article has already finished")
         if name not in TOOLS:
             raise ValueError(f"unsupported Pi Article tool: {name}")
+        if name == "select_span" and isinstance(arguments, dict):
+            endpoints = (arguments.get("first"), arguments.get("last"))
+            if "segment" in arguments or any(isinstance(v, str) and v not in self.source.positions for v in endpoints):
+                raise ValueError('Copy a segment ID from read.parts[].segment into first and, if needed, last. '
+                                 'For one segment use select_span({"first":"<segment ID>","text":"<exact printed text>"}). '
+                                 'For a string field you can directly propose({"field":"<field ID>","segment":"<segment ID>",'
+                                 '"value":"<exact printed text>"}).')
         args = TOOLS[name][0].model_validate(arguments).model_dump(exclude_none=True)
         if name == "read":
             result = self._read(args, read_bytes)
