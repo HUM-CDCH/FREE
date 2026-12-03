@@ -418,11 +418,13 @@ def publish_final(lease, result):
     if document_fields is not None:
         complete_ids = filename_ids
         if document_ids and not document_complete(result):
-            compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False)
+            compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False,
+                          disagreements=result.get("disagreements", ()))
         else:
             complete_ids = filename_ids | document_ids
         if complete_ids:
-            completed_document_values = compile_scope(document_fields, "document-fields", field_ids=complete_ids)
+            completed_document_values = compile_scope(document_fields, "document-fields", field_ids=complete_ids,
+                                                      disagreements=result.get("disagreements", ()))
     # Record scopes were captured at the producer boundary.
     scopes = lease.state.get("recordScopes", {})
     if records and result["strategy"] == "catalog":

@@ -85,9 +85,23 @@ def test_ungrounded_typed_values_survive_and_alternatives_have_no_winner():
     assert not result["evidence"] and len(result["piCandidates"]) == 2
 
 
-def test_pilot_rejects_unhandled_schema_before_reading_any_source():
-    with pytest.raises(ValueError, match="quoted record scalar"):
-        ArticlePiTools(evidence(), schema({"id":"items", "name":"items", "type":"array", "itemType":"string"}))
+def test_pilot_rejects_non_document_scope_and_duplicate_nested_ids():
+    with pytest.raises(ValueError, match="document Record Scope"):
+        ArticlePiTools(evidence(), Schema.model_validate({
+            "recordDescription": "Catalog records",
+            "recordScope": "records",
+            "schemaNodes": [{"id": "t", "name": "title", "type": "string"}],
+        }))
+    with pytest.raises(ValueError, match="unique field IDs"):
+        ArticlePiTools(evidence(), schema({
+            "id": "outer",
+            "name": "outer",
+            "type": "object",
+            "children": [
+                {"id": "dup", "name": "a", "type": "string"},
+                {"id": "dup", "name": "b", "type": "string"},
+            ],
+        }))
 
 
 def test_cross_page_verbatim_and_cell_without_geometry_keep_canonical_spans():

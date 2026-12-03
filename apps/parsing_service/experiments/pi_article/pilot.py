@@ -261,31 +261,46 @@ def grounded_values(conn, extraction, run, successes):
         ORDER BY version DESC LIMIT 1''', (extraction,)).fetchone()
     if not saved:
         return []
-    proposals = conn.execute('''SELECT manifest#>'{receipt,result,value,candidate}' FROM extraction_runtime.plan
+    proposals = conn.execute('''SELECT manifest#>'{receipt,result,value}' FROM extraction_runtime.plan
         WHERE "extractionId"=%s AND manifest#>>'{receipt,name}'='propose'
         AND manifest#>'{receipt,result,ok}'='true'::jsonb ORDER BY (manifest->>'seq')::integer''', (extraction,)).fetchall()
-    return grounded_readings(run, {row[0] for row in successes}, (candidate for candidate, in proposals), saved[0])
+    candidates = (
+        candidate
+        for value, in proposals
+        for candidate in (value['candidates'] if 'candidates' in value else [value['candidate']])
+    )
+    return grounded_readings(run, {row[0] for row in successes}, candidates, saved[0])
 
 
 def grounded_readings(run, completed, proposals, retained):
+    from decimal import Decimal
+    from kei_exp.kie.extract.pi_values import parse_number_readings, parse_supported_date
+
     matches = {}
     passages = {p.id: (position, p) for position, p in enumerate(run.passages)}
     for candidate in proposals:
         ref = candidate.get('sourceRef')
-        if (not ref or candidate['producingCapture'] not in completed or ref['generation'] != run.generation
+        evidence = candidate.get('evidence')
+        if (not ref or not evidence or candidate['producingCapture'] not in completed or ref['generation'] != run.generation
                 or ref['sourceDigest'] != run.digest or ref['offsetUnit'] != 'unicode-code-point'):
             continue
         quote = canonical_reading(ref['spans'], passages)
-        if quote not in forms(candidate['value']) or not same_producer_spans(candidate['evidence'], ref['spans'], quote):
+        if quote is None:
+            continue
+        value_ok = quote in forms(candidate['value']) or parse_supported_date(quote) == candidate['value']
+        if not value_ok and not isinstance(candidate['value'], bool) and isinstance(candidate['value'], (int, float)):
+            readings, unambiguous = parse_number_readings(quote)
+            value_ok = unambiguous and Decimal(repr(candidate['value'])) in readings
+        if not value_ok or not same_producer_spans(evidence, ref['spans'], quote):
             continue
         for value in retained:
             if (value['fieldId'] == candidate['fieldId'] and scalar_key(value['modelValue']) == scalar_key(candidate['value'])
                     and value['processing'] == 'saved' and value['grounding'] == 'grounded'
-                    and any(e['producer'] == candidate['evidence'] for e in value['evidence'])):
+                    and any(e['producer'] == evidence for e in value['evidence'])):
                 matches.setdefault((value['id'], quote), {
                     'valueId': value['id'], 'fieldId': value['fieldId'], 'reading': quote, 'value': candidate['value'],
                     'capture': candidate['producingCapture'], 'spans': ref['spans'],
-                    'precision': candidate['evidence']['precision'], 'primarySegment': candidate['evidence']['segment']})
+                    'precision': evidence['precision'], 'primarySegment': evidence['segment']})
     return list(matches.values())
 
 
@@ -356,6 +371,11 @@ def execute_gate(args, socket_path):
         field_id, = fields
     if (args.expect is not None and not field_id) or (field_id is not None and field_id not in fields):
         raise ValueError('select a schema field with --expect-field for the expected reading')
+    if args.gate == 'article':
+        node = fields[field_id]
+        if (node.type not in {'verbatim-string', 'string', 'date', 'integer', 'number', 'boolean'}
+                or node.evidence_policy not in (None, 'quoted') or node.value_source is not None):
+            raise ValueError('article gate expects a quoted record scalar field')
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     if args.gate == 'article':
         preregistration.update(expectedField=field_id, expectedValue=args.expect)
