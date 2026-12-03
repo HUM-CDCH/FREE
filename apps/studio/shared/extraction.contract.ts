@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import {
-  activeSettingsSchema,
+  historicalSettingsSchema,
   articleSettingsIssues,
   extractionMethodIntentSchema,
   settingsFit,
@@ -99,7 +99,7 @@ export const extractionAttemptSchema = z
     /** The admitted Extraction Model Choice; null when every role kept kei-exp's deployment default. */
     requestedModels: extractionModelChoiceSchema.nullable(),
     /** The settings admitted with the Extraction. */
-    requestedSettings: activeSettingsSchema,
+    requestedSettings: historicalSettingsSchema,
     executionStatus: extractionExecutionStatusSchema,
     /** The latest finalization of any of its cuts; later work stays separate and live inspection shows the live cut. */
     finalizedReview: finalizedReviewSchema.nullable(),

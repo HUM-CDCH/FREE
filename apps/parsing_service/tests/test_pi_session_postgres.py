@@ -1,5 +1,6 @@
 """Partial Pi batches, published values and split-turn compaction under a real worker lease."""
 import json
+from dataclasses import replace
 from uuid import uuid4
 
 import psycopg
@@ -27,7 +28,8 @@ ENTRIES = [{"type": "session", "id": "977b5b69-298a-40b6-ae60-db40915ae152"},
 
 @pytest.fixture
 def admitted(database, coordination_database):
-    ids = seed(database, "fixture", strategy="ARTICLE", method={"pi": PIN}, options={"strategy": "article"}, schema=TREE)
+    ids = seed(database, "fixture", strategy="ARTICLE", method={"pi": PIN}, options={"strategy": "article"}, schema=TREE,
+               content_digest="d1")
     provider = {"key": "instruct", "adapter": "instruct", "adapterVersion": 1, "model": MODEL, "maxTokens": 64,
                 "timeout": 1, "url": "http://127.0.0.1:1/v1/chat/completions"}
     pool = CoordinationPool(coordination_database)
@@ -59,6 +61,7 @@ def test_partial_batch_keeps_receipt_and_reviewed_snapshot(admitted):
     propose = {"field": "t", "value": "A title", "ungroundedReason": "source location not available"}
     source = evidence(passages(["Printed title"]))
     domain = ArticlePiTools(source, Schema.model_validate(TREE))
+    domain.execute("read", {"segment": source.passages[0].id})
     session = PiSession(lease)
     assert session.load() == {"turn": 0, "entries": [], "tools": []}
     session.checkpoint(ENTRIES, 0)
@@ -140,3 +143,138 @@ def test_checkpoint_after_split_compaction_requires_every_committed_summary(admi
         session.checkpoint(ENTRIES + [{"type": "message"}], 2)
     session.checkpoint(compacted, 2)
     assert PiSession(lease).load() == {"entries": compacted, "turn": 2, "tools": []}
+
+
+def test_worker_enters_pi_session_only_through_the_restricted_runtime_owner(coordination_database):
+    with psycopg.connect(coordination_database) as worker:
+        row = worker.execute("""
+            SELECT pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,
+                   has_function_privilege(current_user, p.oid, 'EXECUTE'),
+                   EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                           WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+            FROM pg_proc p WHERE p.oid='extraction_runtime.pi_session(uuid,uuid,integer,text,jsonb)'::regprocedure
+        """).fetchone()
+        assert row == ("free_extraction_runtime", True, ["search_path=pg_catalog"], True, False)
+
+
+def test_resumed_turn_reuses_its_frozen_researcher_guidance(admitted):
+    from kei_exp.kie.extract.durable import field_meaning
+
+    db, pool, lease, ids = admitted
+    node, = TREE["schemaNodes"]
+
+    def correction(value_id, revision, version, value, meaning=None):
+        correction_id = str(uuid4())
+        record = {"id": correction_id, "fieldId": node["id"], "meaning": meaning or field_meaning(node),
+                  "node": node, "value": value, "sourceContext": {"sourceRevisionId": ids["source"]}}
+        db.execute('''INSERT INTO extraction_runtime.correction
+            (id,"projectId","extractionId","valueId",revision,"feedbackVersion","snapshotVersion","selectionId",decision,candidate,included)
+            VALUES (%s,%s,%s,%s,%s,%s,1,%s,%s,%s,true)''', (correction_id, ids["project"], lease.extraction, value_id,
+                   revision, version, ids["selection"], Jsonb({"action": "EDITED", "value": value}), Jsonb(record)))
+        db.execute('UPDATE extraction_runtime."feedbackHead" SET version=%s WHERE id=%s', (version, ids["project"]))
+        return record
+
+    accepted = correction("v1", 1, 1, "First correction")
+    changed = correction("v2", 1, 2, "Old meaning", "different-field-meaning")
+    too_large = correction("v3", 1, 3, "Large omitted example " * 800)
+    capture = prepare_turn(lease, 0, BODY)["capture"]
+    before = lease.call("read_call", capture)["input"]
+    frozen = before["request"]
+    assert frozen["examples"] == [accepted]
+    assert frozen["omissions"] == [{"id": too_large["id"], "reason": "budget"},
+                                   {"id": changed["id"], "reason": "incompatible"}]
+    wire = json.loads(frozen["wire"])
+    assert "First correction" in wire["messages"][0]["content"] and wire["messages"][1:] == BODY["messages"]
+    assert frozen["budget"]["counted"] + frozen["budget"]["reserve"] <= PIN["contextTokens"]
+    commit(lease, capture, {"content": "First answer"})
+    db.execute("UPDATE extraction_runtime.head SET intent='PAUSE' WHERE id=%s", (lease.extraction,))
+    assert lease.call("acknowledge", False, None) == "PAUSED"
+
+    replacement = correction("v1", 2, 4, "Later correction")
+    resume = str(uuid4())
+    db.execute('''INSERT INTO extraction_runtime.attempt (id,"extractionId","selectionId",fence,"workflowId")
+                  VALUES (%s,%s,%s,2,%s)''', (resume, lease.extraction, ids["selection"], "kei-extract:" + resume))
+    db.execute('''UPDATE extraction_runtime.head SET intent='RUN',"attemptId"=%s,fence=2 WHERE id=%s''',
+               (resume, lease.extraction))
+    with Lease(pool, lease.extraction, resume) as next_lease:
+        replay = prepare_turn(next_lease, 0, BODY)
+        assert replay["capture"] == capture and replay["response"]["choices"][0]["message"]["content"] == "First answer"
+        assert next_lease.call("read_call", capture)["input"] == before
+        next_id = prepare_turn(next_lease, 1, BODY, purpose="repair")["capture"]
+        fresh = next_lease.call("read_call", next_id)["input"]["request"]
+        assert fresh["examples"] == [replacement]
+        assert "Later correction" in fresh["wire"] and "First correction" not in fresh["wire"]
+        compact = prepare_turn(next_lease, 2, BODY, purpose="compaction")["capture"]
+        summary = next_lease.call("read_call", compact)["input"]["request"]
+        assert summary["examples"] == [] and json.loads(summary["wire"]) == BODY
+        assert {o["id"] for o in summary["omissions"]} == {replacement["id"], changed["id"], too_large["id"]}
+        assert all(o["reason"] == "stage" for o in summary["omissions"])
+
+def test_stop_publishes_all_committed_ungrounded_readings_without_new_calls(admitted):
+    from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
+
+    db, _, lease, _ = admitted
+    source = replace(evidence(passages(["Conflicting readings."])), generation=lease.state["source"]["generation"])
+    domain = ArticlePiTools(source, Schema.model_validate(TREE))
+    session = PiSession(lease)
+    session.checkpoint(ENTRIES, 0)
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+             for name in ("read", "propose")]
+    capture = prepare_turn(lease, 0, {**BODY, "tools": tools})["capture"]
+    invocations = [("read", {"segment": source.passages[0].id})] + [
+        ("propose", {"field": "t", "value": v, "ungroundedReason": "uncertain attribution"}) for v in ("North", "South")]
+    calls = [{"id": f"p{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+             for i, (name, args) in enumerate(invocations)]
+    commit(lease, capture, {"tool_calls": calls})
+    for i, (name, args) in enumerate(invocations):
+        session.apply_tool(capture, name, f"p{i}", args, lambda: {
+            "ok": True, "value": domain.execute(name, args, capture_id=capture)})
+    assert lease.call("read_latest_snapshot") is None
+    db.execute("UPDATE extraction_runtime.head SET intent='STOP' WHERE id=%s", (lease.extraction,))
+    flush_pi_proposals(lease)
+    snapshot = lease.call("read_latest_snapshot")
+    value, = snapshot["values"]
+    assert value["modelValue"] is None and not value["evidence"]
+    assert value["disagreement"] == [{"path": [], "alternatives": [
+        {"value": "North", "segments": ["p1_s0"]}, {"value": "South", "segments": ["p1_s0"]}]}]
+    assert len(PiSession(lease).load()["tools"]) == 3
+    flush_pi_proposals(lease)
+    assert lease.call("read_latest_snapshot") == snapshot
+    assert db.execute('SELECT count(*) FROM extraction_runtime.capture WHERE "extractionId"=%s', (lease.extraction,)).fetchone() == (1,)
+    assert lease.call("acknowledge", False, None) == "STOPPED"
+
+
+def test_pi_selection_and_capture_accept_the_same_resource_versions(database, admitted):
+    from kei_exp.kie.extract.pi_method import validate_selection
+
+    _, pool, original, ids = admitted
+    models = {"fields": "instruct", "reasoning": "instruct"}
+    options = {"strategy": "article", "models": models}
+    effective = {**original.call("resolve_selection", None)["configuration"], "options": options}
+    versions = [
+        ("v0.0.0", "0.0.0", True),
+        ("v24.17.0", "1.2.3-0.rc.00a+001.0", True),
+        ("v01.2.3", "1.2.3", False),
+        ("v1.2.03", "1.2.3", False),
+        ("v1.2.3-rc", "1.2.3", False),
+        ("v24.17.0", "01.2.3", False),
+        ("v24.17.0", "1.02.3", False),
+        ("v24.17.0", "1.2.03", False),
+        ("v24.17.0", "1.2.3-rc.01", False),
+        ("v24.17.0", "1.2.3-beta..alpha", False),
+        ("v24.17.0", "1.2.3+", False),
+    ]
+    for node_version, server_version, accepted in versions:
+        pin = {**PIN, "resources": {**RESOURCES, "nodeVersion": node_version, "serverVersion": server_version}}
+        case = seed(database, "fixture", ids={key: str(uuid4()) for key in ids}, strategy="ARTICLE",
+                    method={"pi": pin, "models": models}, schema=TREE, options=options)
+        with Lease(pool, case["extraction"], case["attempt"]) as lease:
+            lease.call("resolve_selection", effective)
+            if accepted:
+                validate_selection(lease.state["selection"], 1)
+                assert prepare_turn(lease, 0, BODY)["capture"]
+            else:
+                with pytest.raises(ValueError, match="invalid pinned Pi resource"):
+                    validate_selection(lease.state["selection"], 1)
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    prepare_turn(lease, 0, BODY)

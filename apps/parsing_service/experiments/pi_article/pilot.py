@@ -26,11 +26,44 @@ from kei_exp.pagefile import read_manifest
 from tests.helpers import postgres
 from tests.helpers.kei_worker import WorkerProcess
 
-URL = 'http://127.0.0.1:11434/v1/chat/completions'
 MODULE = 'experiments.pi_article.pilot'
+POLICIES = {'ollama': 'ollama:qwen2.5:utf8-v1', 'vllm': 'vllm:chat-template-v1'}
 
 
-def admit(conn, run_dir, schema, pin):
+def app_fixture(database, action, **data):
+    request = {'action': action, 'databaseUrl': postgres.url(database), **data}
+    child = subprocess.run(['pnpm', '--filter', 'extraction', 'exec', 'tsx', 'src/pi-process-fixture.ts'],
+                           cwd=Path(__file__).resolve().parents[4], input=json.dumps(request), text=True,
+                           capture_output=True, timeout=60)
+    if child.returncode:
+        raise RuntimeError(f'pilot application {action} failed: {child.stderr[-1500:]}')
+    return json.loads(child.stdout)
+
+
+def register_source(conn, ids, schema, pin, models, source, package):
+    provenance = package['provenance']
+    if provenance['preprocessId'] != f"kei-exp:{source['runId']}:{source['generation']}":
+        raise ValueError('canonical package belongs to another parse')
+    conn.execute('''INSERT INTO public."researcherAccount" (id,"tenantId","objectId","displayName","updatedAt")
+        VALUES (%s,gen_random_uuid(),gen_random_uuid(),'Pilot',clock_timestamp())''', (ids['account'],))
+    conn.execute('''INSERT INTO public."projectContext" (id,"researcherAccountId",name) VALUES (%s,%s,'Pi Article pilot')''',
+                 (ids['project'], ids['account']))
+    conn.execute('''INSERT INTO public."sourceDocument" (id,"projectContextId","contentSha256","mediaType","originalName")
+        VALUES (%s,%s,%s,'application/pdf','input.pdf')''', (ids['document'], ids['project'], source['sourceSha256']))
+    conn.execute('''INSERT INTO public."sourceRepresentationRevision" (id,"sourceDocumentId","revisionNumber","artifactReference",
+        "artifactSha256","contractVersion","preprocessId","parserName","parserVersion") VALUES (%s,%s,1,%s,%s,%s,%s,%s,%s)''',
+                 (ids['source'], ids['document'], source['artifactReference'], source['artifactSha256'],
+                  provenance['contractVersion'], provenance['preprocessId'], provenance['parserName'], provenance['parserVersion']))
+    conn.execute('''INSERT INTO public."extractionSchema" (id,"projectContextId",name) VALUES (%s,%s,'Pilot Article')''',
+                 (ids['schema'], ids['project']))
+    conn.execute('''INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope")
+        VALUES (%s,%s,1,'RESEARCHER_EDIT',%s,'document')''', (ids['revision'], ids['schema'], Jsonb(schema)))
+    conn.execute('''INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,
+        "requestedSettings","requestedModels") VALUES (%s,%s,%s,%s,'ARTICLE',%s,%s)''',
+                 (ids['extraction'], ids['document'], ids['source'], ids['revision'], Jsonb({'pi': pin}), Jsonb(models)))
+
+
+def admit(conn, run_dir, schema, pin, package=None):
     """The pilot owns a fresh database. One transaction creates the entire initial selection."""
     manifest = read_manifest(run_dir / 'result')
     with (run_dir / 'input.pdf').open('rb') as pdf:
@@ -39,9 +72,11 @@ def admit(conn, run_dir, schema, pin):
         raise ValueError('input.pdf differs from the admitted parse recipe')
     admission = digest([manifest.generation, manifest.digest, run_dir.name, schema, pin])
     ids = {key: str(uuid5(NAMESPACE_URL, f'free-pi-pilot/{admission}/{key}'))
-           for key in ('extraction', 'project', 'source', 'selection', 'attempt', 'revision')}
+           for key in ('extraction', 'project', 'source', 'selection', 'attempt', 'revision', 'account', 'document', 'schema')}
     source = {'runId': run_dir.name, 'generation': manifest.generation, 'sourceRevisionId': ids['source'],
               'contentDigest': manifest.digest, 'sourceSha256': pdf_sha}
+    if package:
+        source.update(package['descriptor'])
     models = {'fields': 'instruct', 'reasoning': 'instruct'}
     method = {'models': models, 'settings': {}, 'pi': pin}
     resolved = {'options': {'strategy': 'article', 'models': models}}
@@ -53,10 +88,16 @@ def admit(conn, run_dir, schema, pin):
                                 (ids['selection'], ids['attempt'])).fetchone()
         if previous == (selection_digest,):
             return ids
+        if package:
+            register_source(conn, ids, schema, pin, models, source, package)
         conn.execute('''INSERT INTO extraction_runtime.head (id,"projectId","sourceRevisionId","sourcePin",strategy,
             "selectionId",intent,"attemptId",fence,acknowledgement,"controlVersion","pendingResume","leaseEpoch",
             generation,"snapshotVersion",deleted) VALUES (%s,%s,%s,%s,'ARTICLE',%s,'RUN',%s,1,'QUEUED',0,false,0,1,0,false)''',
                      (ids['extraction'], ids['project'], ids['source'], Jsonb(source), ids['selection'], ids['attempt']))
+        if package:
+            conn.execute('''INSERT INTO extraction_runtime."artifactReference" (id,"extractionId",reference,digest,generation,kind)
+                VALUES (gen_random_uuid(),%s,%s,%s,%s,'source')''',
+                         (ids['extraction'], source['artifactReference'], source['artifactSha256'], source['generation']))
         conn.execute('''INSERT INTO extraction_runtime.selection (id,"extractionId",ordinal,"schemaRevisionId","schemaHash",
             "schemaTree",method,resolved,digest) VALUES (%s,%s,1,%s,%s,%s,%s,%s,%s)''',
                      (ids['selection'], ids['extraction'], ids['revision'], digest(schema), Jsonb(schema), Jsonb(method),
@@ -76,6 +117,25 @@ def run_worker():
     """Inject a single SIGKILL strictly after PostgreSQL commits its model response."""
     from kei_exp.workflows import cli, durable_extract
     import traceback
+
+    # Keep provider refusals private. This observes the worker's existing HTTP request.
+    original_send = requests.Session.send
+
+    def observed_send(session, request, **options):
+        reply = original_send(session, request, **options)
+        if (request.method == 'POST' and request.url == os.environ['KEI_EXTRACT_URL']
+                and reply.status_code >= 400):
+            try:
+                error = reply.json().get('error')
+            except (ValueError, AttributeError):
+                error = None
+            record = {'status': reply.status_code, 'error': error}
+            refusal = Path(os.environ['PI_PILOT_OUTPUT']) / 'private-provider-errors.jsonl'
+            with refusal.open('a') as handle:
+                handle.write(json.dumps(record) + '\n')
+        return reply
+
+    requests.Session.send = observed_send
 
     original_plan = durable_extract.plan_next
 
@@ -143,38 +203,67 @@ def turn_summary(row):
     return summary
 
 
-def served_context(model):
+def served_context(endpoint, model, backend):
+    path, rows, key, counter = (('/v1/models', 'data', 'id', 'max_model_len') if backend == 'vllm'
+                                else ('/api/ps', 'models', 'name', 'context_length'))
     with requests.Session() as session:
         session.trust_env = False
-        response = session.get(URL.split('/v1/', 1)[0] + '/api/ps', timeout=5, allow_redirects=False)
+        response = session.get(endpoint.rsplit('/v1/', 1)[0] + path, timeout=5, allow_redirects=False)
         response.raise_for_status()
-    return next((entry['context_length'] for entry in response.json()['models'] if entry['name'] == model), None)
+    contexts = [item.get(counter) for item in response.json()[rows] if item[key] == model]
+    if len(contexts) != 1 or type(contexts[0]) is not int:
+        raise ValueError('serving model context unavailable')
+    return contexts[0]
 
 
-def grounded_count(conn, extraction, run, successes, expected):
+def grounded_values(conn, extraction, run, successes):
     saved = conn.execute('''SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s
         ORDER BY version DESC LIMIT 1''', (extraction,)).fetchone()
     if not saved:
-        return 0
+        return []
     proposals = conn.execute('''SELECT manifest#>'{receipt,result,value,candidate}' FROM extraction_runtime.plan
         WHERE "extractionId"=%s AND manifest#>>'{receipt,name}'='propose'
         AND manifest#>'{receipt,result,ok}'='true'::jsonb''', (extraction,)).fetchall()
     completed = {row[0] for row in successes}
-    matches = set()
+    matches = {}
     for (candidate,) in proposals:
         ref = candidate.get('sourceRef')
         if (not ref or candidate['producingCapture'] not in completed or ref['generation'] != run.generation
                 or ref['sourceDigest'] != run.digest or ref['offsetUnit'] != 'unicode-code-point'):
             continue
         quote = '\n'.join(run.by_id(s['segment']).text[s['start']:s['end']] for s in ref['spans'])
-        if quote != str(candidate['value']) or expected is not None and expected != quote:
+        if quote != str(candidate['value']):
             continue
         for value in saved[0]:
             if (value['fieldId'] == candidate['fieldId'] and value['modelValue'] == candidate['value']
                     and value['processing'] == 'saved' and value['grounding'] == 'grounded'
                     and any(e['producer'] == candidate['evidence'] for e in value['evidence'])):
-                matches.add(value['id'])
-    return len(matches)
+                matches[value['id']] = {'valueId': value['id'], 'fieldId': value['fieldId'], 'reading': quote,
+                                        'capture': candidate['producingCapture'], 'spans': ref['spans']}
+    return list(matches.values())
+
+
+def review_export_counts(database, ids, validated, pin, expected, field_id=None):
+    page = app_fixture(database, 'page', owner=ids['account'], extraction=ids['extraction'])
+    models = {'fields': 'instruct', 'reasoning': 'instruct'}
+    if page['settings'] != {'pi': pin} or page['models'] != models or not any(
+            selected.get('pi') == pin and selected.get('models') == models for selected in page['selections']):
+        raise ValueError('the application history differs from the producing selection')
+    review_count = export_count = 0
+    for candidate in validated:
+        reading = candidate['reading']
+        if (expected is not None and reading != expected) or (field_id is not None and candidate['fieldId'] != field_id):
+            continue
+        for value in page['values']:
+            if (value['id'] != candidate['valueId'] or value['fieldId'] != candidate['fieldId'] or value['modelValue'] != reading
+                    or value['grounding'] != 'grounded' or not any(
+                        e['producer'].get('location', {}).get('spans') == candidate['spans'] and
+                        e['producer']['location'].get('raw') == reading for e in value['evidence'])):
+                continue
+            review_count += 1
+            if any(record.get(value['node']['name']) == reading for record in page['exported']['records']):
+                export_count += 1
+    return {'appReviewExpectedGroundedValues': review_count, 'appExportExpectedGroundedValues': export_count}
 
 
 def execute(args):
@@ -183,19 +272,29 @@ def execute(args):
     passages = {p.id: p.text for p in run.passages}
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     schema = json.loads(args.schema.read_bytes())
+    field_id = args.expect_field
+    fields = [node['id'] for node in schema['schemaNodes']]
+    if field_id is None and len(fields) == 1:
+        field_id = fields[0]
+    if (args.expect is not None and not field_id) or (field_id is not None and field_id not in fields):
+        raise ValueError('select a schema field with --expect-field for the expected reading')
     from kei_exp.kie.extract.pi_resources import resource_pins
-    pin = {'resources': resource_pins(URL, args.model), 'version': 1, 'sdk': '1.7.0', 'tokenizer': 'ollama:qwen2.5:utf8-v1',
+    policy = POLICIES[args.backend]
+    pin = {'resources': resource_pins(args.endpoint, args.model, policy=policy),
+           'version': 1, 'sdk': '1.7.0', 'tokenizer': policy,
            'contextTokens': 32768, 'maxAttempts': args.max_attempts, 'maxTokens': args.max_attempts * 32768}
     fresh, coordinated = contextmanager(postgres.fresh), contextmanager(postgres.coordinated)
     owner = os.environ.get('PARSING_TEST_DATABASE_URL', '')
     postgres.checked_conninfo(owner)
     with fresh(owner) as database, coordinated(database) as worker_url, psycopg.connect(database, autocommit=True) as conn:
-        ids = admit(conn, run_dir, schema, pin)
-        if admit(conn, run_dir, schema, pin) != ids:
+        package = app_fixture(database, 'package', runDirectory=str(run_dir), generation=run.generation,
+                              packageDirectory=str(output / 'canonical-packages'))
+        ids = admit(conn, run_dir, schema, pin, package)
+        if admit(conn, run_dir, schema, pin, package) != ids:
             raise AssertionError('duplicate pilot admission')
         workflow = 'kei-extract:' + ids['attempt']
         env = {**os.environ, 'KEI_SYSTEM_DATABASE_URL': worker_url, 'KEI_RUNS': str(run_dir.parent),
-               'KEI_EXTRACT_PROVIDER': 'vllm', 'KEI_EXTRACT_URL': URL, 'KEI_EXTRACT_MODEL': args.model,
+               'KEI_EXTRACT_PROVIDER': 'vllm', 'KEI_EXTRACT_URL': args.endpoint, 'KEI_EXTRACT_MODEL': args.model,
                'PI_PILOT_OUTPUT': str(output), 'PI_PILOT_DIAGNOSTIC': str(int(args.gate == 'diagnostic')),
                'PYTHONUNBUFFERED': '1'}
         workers = []
@@ -214,6 +313,7 @@ def execute(args):
                             'application_name': 'kei', 'serialization_type': WorkflowSerializationFormat.PORTABLE},
                            {'protocol': 1, 'extraction_id': ids['extraction'], 'attempt_id': ids['attempt']})
             deadline = time.monotonic() + args.timeout
+            model_context, measured = None, 0
             while time.monotonic() < deadline:
                 interrupted = first.process.poll() == -signal.SIGKILL and (output / 'committed.json').is_file()
                 if interrupted and len(workers) == 1:
@@ -226,10 +326,15 @@ def execute(args):
                 successes = [row for row in captures if row[2] and row[2]['calls'][0]['ok']]
                 reservations = conn.execute('''SELECT manifest#>>'{coverage,capture}',count(*) FROM extraction_runtime.plan
                     WHERE "extractionId"=%s AND starts_with(stage,'pi-admission:') GROUP BY 1''',(ids['extraction'],)).fetchall()
-                model_context = served_context(args.model) if successes else None
+                if len(successes) > measured:
+                    model_context = served_context(args.endpoint, args.model, args.backend)
+                    measured = len(successes)
                 marker = output / 'committed.json'
                 killed_capture = json.loads(marker.read_text())['capture'] if marker.is_file() else None
-                report = {'source': run.generation, 'sourceDigest': run.digest, 'model': args.model,
+                values = grounded_values(conn, ids['extraction'], run, successes)
+                expected = sum((args.expect is None or value['reading'] == args.expect) and
+                               (field_id is None or value['fieldId'] == field_id) for value in values)
+                report = {'source': run.generation, 'sourceDigest': run.digest, 'model': args.model, 'backend': args.backend,
                           'resources': pin['resources'], 'servedContext': model_context,
                           'attemptsForKilledCapture': dict(reservations).get(killed_capture,0),
                           'physicalAttempts': sum(n for _, n in reservations),
@@ -238,8 +343,16 @@ def execute(args):
                           'committed': sum(bool(row[2] and row[2]['calls'][0]['ok']) for row in captures),
                           'killed': interrupted, 'replayed': (output / 'replayed').is_file(),
                           'canonicalTextInCompletedTurn': canonical_tool_text(captures, passages),
-                          'reviewableGroundedValues': grounded_count(conn, ids['extraction'], run, successes, args.expect)}
+                          'reviewableGroundedValues': len(values), 'expectedGroundedValues': expected}
+                failures = conn.execute('''SELECT f."captureId"::text,f."attemptId"::text,f.output
+                    FROM extraction_runtime."callFailure" f JOIN extraction_runtime.capture c ON c.id=f."captureId"
+                    WHERE c."extractionId"=%s ORDER BY f."captureId", f."attemptId"''',(ids['extraction'],)).fetchall()
+                report['callFailures'] = [{'capture': cid, 'attempt': aid,
+                                           'calls': failure.get('calls', [])} for cid, aid, failure in failures]
                 report['gate'] = args.gate
+                if head[0] == 'COMPLETED':
+                    report.update(review_export_counts(database, ids, values, pin, args.expect, field_id))
+                (output / 'private-grounded-values.json').write_text(json.dumps(values, indent=2) + '\n')
                 if captures:
                     (output / 'private-responses.json').write_text(json.dumps(
                         [row[2].get('response') for row in captures if row[2]], indent=2) + '\n')
@@ -250,7 +363,8 @@ def execute(args):
                 p0 = spike and report['attemptsForKilledCapture'] == 1 and model_context == pin['contextTokens']
                 if p0 and not (output / 'turn-gate.json').exists():
                     (output / 'turn-gate.json').write_text(json.dumps(report, indent=2) + '\n')
-                if p0 and (args.gate == 'turn' or head[0] == 'COMPLETED' and report['reviewableGroundedValues'] > 0):
+                if p0 and (args.gate == 'turn' or head[0] == 'COMPLETED' and expected > 0 and
+                           report['appReviewExpectedGroundedValues'] == report['appExportExpectedGroundedValues'] == expected):
                     print(json.dumps(report, indent=2))
                     return
                 if head[0] in ('FAILED', 'COMPLETED', 'STOPPED'):
@@ -274,7 +388,10 @@ if __name__ == '__main__':
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--run', type=Path, required=True, help='Sealed FREE parse run directory containing input.pdf and result/')
-        parser.add_argument('--model', required=True, help='Local Qwen 2.5 tag configured for a 32768-token context')
+        parser.add_argument('--backend', required=True, choices=tuple(POLICIES))
+        parser.add_argument('--endpoint', required=True, help='Explicit chat/completions URL of the approved model server through its SSH tunnel')
+        parser.add_argument('--model', required=True, help='Exact ID of the served model with a 32768-token context')
+        parser.add_argument('--expect-field', help='Expected field ID (automatic for a single-field schema)')
         parser.add_argument('--expect', help='Require this exact scalar in the final Article snapshot')
         parser.add_argument('--schema', type=Path, required=True)
         parser.add_argument('--output', type=Path, required=True, help='Fresh private evidence directory')

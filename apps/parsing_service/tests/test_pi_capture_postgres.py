@@ -90,7 +90,7 @@ def test_pi_capture_replays_exact_wire_and_charges_unknown_attempts(database, co
         worker.close_coordination()
 
 
-@pytest.mark.parametrize('bad', ['created', 'finish', 'usage', 'model', 'text'])
+@pytest.mark.parametrize('bad', ['created', 'finish', 'usage', 'model', 'text', 'zero_usage', 'prose_repair', 'rounded_tool_int'])
 def test_pi_retry_obeys_budget_after_failed_response(database, coordination_database, monkeypatch, bad):
     from copy import deepcopy
     from uuid import uuid4
@@ -109,6 +109,16 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
                 'usage': {'prompt_tokens': 9, 'completion_tokens': 4, 'total_tokens': 13}}]
     replies[0]['created'] = 1
     replies.append(deepcopy(replies[0]))
+    purpose = 'repair' if bad == 'prose_repair' else 'turn'
+    tool_reply = {'finish_reason': 'tool_calls', 'message': {'role':'assistant','tool_calls': [
+        {'type':'function','id':'retained','function':{'name':'read','arguments':'{}'}}]}}
+    if bad == 'prose_repair':
+        replies[1]['choices'] = [tool_reply]
+    if bad == 'rounded_tool_int':
+        replies[0]['choices'] = [tool_reply]
+        tool_reply['message']['tool_calls'][0]['function']['arguments'] = '{"offset":9007199254740993}'
+    if bad == 'zero_usage':
+        replies[0]['usage'] = dict.fromkeys(('prompt_tokens','completion_tokens','total_tokens'),0)
     if bad == 'created':
         del replies[0]['created']
     elif bad == 'finish':
@@ -130,7 +140,7 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
     try:
         with Lease(pool, extract, first) as lease:
             lease.call('resolve_selection', frozen)
-            turn = prepare_turn(lease, 0, request)
+            turn = prepare_turn(lease, 0, request, purpose=purpose)
             saved = lease.call('read_call', turn['capture'])
             with pytest.raises(psycopg.errors.InvalidParameterValue):
                 lease.call('commit_output', turn['capture'], saved['input']['digest'], {})
@@ -140,7 +150,7 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
         assert not invoke(extract, first, turn['capture'])['ok']  # malformed output goes to attempt-local failures
         with Lease(pool, extract, first) as lease:
             with pytest.raises(ValueError, match='failed in this attempt'):
-                prepare_turn(lease, 0, request)
+                prepare_turn(lease, 0, request, purpose=purpose)
         retry = str(uuid4())
         with psycopg.connect(database, autocommit=True) as db:
             assert db.execute('SELECT intent FROM extraction_runtime.head WHERE id=%s',(extract,)).fetchone() == ('PAUSE',)
@@ -148,15 +158,15 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
                        (retry,extract,ids['selection'],'kei-extract:'+retry))
             db.execute('UPDATE extraction_runtime.head SET intent=\'RUN\',"attemptId"=%s,fence=2,"leaseUntil"=NULL WHERE id=%s', (retry,extract))
         with Lease(pool, extract, retry) as lease:
-            assert prepare_turn(lease, 0, request) == turn
-        if bad in ('usage', 'model'):
+            assert prepare_turn(lease, 0, request, purpose=purpose) == turn
+        if bad in ('usage', 'zero_usage', 'model'):
             with pytest.raises(psycopg.errors.ProgramLimitExceeded):
                 invoke(extract, retry, turn['capture'])  # untrusted usage retains the entire first reservation
             assert len(replies) == 1
             return
         assert invoke(extract, retry, turn['capture'])['ok']  # validated usage from the failed attempt reconciled
         with Lease(pool, extract, retry) as lease:
-            assert prepare_turn(lease, 0, request)['response']['created'] == 1
+            assert prepare_turn(lease, 0, request, purpose=purpose)['response']['created'] == 1
             third = prepare_turn(lease, 1, request)
         with pytest.raises(psycopg.errors.ProgramLimitExceeded):
             invoke(extract, retry, third['capture'])  # token budget, despite eight attempt slots remaining
@@ -181,3 +191,68 @@ def test_pi_rejects_non_local_or_wrong_route(database, coordination_database, ba
                 prepare_turn(lease,0,{'model':model,'messages':[{'role':'user','content':'test'}],'max_tokens':32})
     finally:
         pool.close()
+
+
+@pytest.mark.parametrize('observed', [10, 50])
+def test_vllm_tool_schema_count_is_exact_and_replay_is_offline(database, coordination_database, monkeypatch, observed):
+    import json
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import pi_capture
+    model = 'nvidia/Qwen3.8-27B-NVFP4'
+    pin = {'version': 1, 'sdk': '1.7.0', 'tokenizer': pi_capture.VLLM_POLICY, 'contextTokens': 32768,
+           'maxTokens': 66, 'maxAttempts': 4, 'resources': {**RESOURCES, 'modelRevision': 'b'*40,
+            'serverImage': 'sha256:' + 'c'*64, 'templateDigest':'d'*64}}
+    ids = seed(database, 'fixture', strategy='ARTICLE', method={'pi': pin}, options={'strategy': 'article'})
+    extraction, attempt = ids['extraction'], ids['attempt']
+    provider = {'key':'instruct','adapter':'instruct','adapterVersion':1,'model':model,'maxTokens':16,
+                'timeout':1,'url':'http://127.0.0.1:1/v1/chat/completions'}
+    request = {'model':model,'messages':[{'role':'user','content':'読んで' }], 'max_tokens':16, 'temperature':0,
+               'tools':[{'type':'function','function':{'name':'read','parameters':{'type':'object'}}}], 'tool_choice':'required'}
+    requests = []
+    def post(session, url, *, data, headers, allow_redirects, timeout):
+        assert not session.trust_env and not allow_redirects
+        body = json.loads(data)
+        requests.append((url, body))
+        if url.endswith('/tokenize'):
+            assert body == {key:request[key] for key in ('model','messages','tools')} | {'add_generation_prompt':True}
+            answer = {'count':11, 'tokens':[1]*11, 'max_model_len':32768}
+        else:
+            assert url == provider['url'] and body == request
+            prompt_tokens = 11 if len(requests) == 2 else observed  # wrong prefill on second generation
+            answer = {'model':model,'created':1,'choices':[{'message':{'role':'assistant','content':'reply'},'finish_reason':'stop'}],
+                      'usage':{'prompt_tokens':prompt_tokens,'completion_tokens':1,'total_tokens':prompt_tokens+1}}
+        return SimpleNamespace(status_code=200,json=lambda:answer)
+    monkeypatch.setattr('requests.Session.post',post)
+    worker.configure(coordination_database)
+    pool = worker.coordinator()
+    invoke = inspect.unwrap(worker.invoke_capture)
+    try:
+        with Lease(pool,extraction,attempt) as lease:
+            lease.call('resolve_selection',{'models':{'fields':provider,'reasoning':provider},'planner':1,
+                'options':{'strategy':'article'},'protocols':{'calls':1,'source':'document'}})
+            first = prepare_turn(lease,0,request)['capture']
+            assert lease.call('read_call',first)['input']['request']['budget']['counted'] == 11
+        assert invoke(extraction,attempt,first)['ok']
+        with Lease(pool,extraction,attempt) as lease:
+            assert prepare_turn(lease,0,request)['response']['usage']['prompt_tokens'] == 11
+            assert len(requests)==2
+            second = prepare_turn(lease,1,request)['capture']
+        assert not invoke(extraction,attempt,second)['ok']
+        assert [url.rsplit('/',1)[1] for url,_ in requests] == ['tokenize','completions','tokenize','completions']
+        # First use 12 tokens, second reservation 27. Below the reservation, unknown cost
+        # retains all 27. Above it, the larger reported spend must also count on Retry.
+        from uuid import uuid4
+        retry = str(uuid4())
+        with psycopg.connect(database, autocommit=True) as db:
+            db.execute('INSERT INTO extraction_runtime.attempt (id,"extractionId","selectionId",fence,"workflowId") VALUES (%s,%s,%s,2,%s)',
+                       (retry,extraction,ids['selection'],'kei-extract:'+retry))
+            db.execute("""UPDATE extraction_runtime.head SET intent='RUN',"attemptId"=%s,fence=2,"leaseUntil"=NULL WHERE id=%s""", (retry,extraction))
+        with Lease(pool,extraction,retry) as lease:
+            assert prepare_turn(lease,1,request)['capture'] == second
+            if observed > 27:
+                with pytest.raises(psycopg.errors.ProgramLimitExceeded):
+                    lease.call('begin_call',second)
+            else:
+                assert lease.call('begin_call',second)  # 12 + full 27 retained + next 27 == 66
+    finally:
+        worker.close_coordination()

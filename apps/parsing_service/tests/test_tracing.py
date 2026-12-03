@@ -99,3 +99,46 @@ def test_raised_errors_keep_the_failure_without_exporting_their_content(spans):
     assert "PRIVATE PROVIDER RESPONSE" not in recorded(span)
     assert [(event.name, dict(event.attributes)) for event in span.events] == [
         ("exception", {"exception.type": "RuntimeError"})]
+
+
+@pytest.mark.parametrize("capture_content,bad", [(False, False), (True, False), (False, True)])
+def test_pi_traces_each_admitted_http_call_with_the_shared_capture_policy(spans, monkeypatch, capture_content, bad):
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import pi_capture
+
+    if capture_content:
+        monkeypatch.setattr(calls, "CAPTURE", {"prompts", "responses", "parsed"})
+    response = {"model": "fixture", "internal-metadata": "PRIVATE SERVER METADATA", "created": 3, "choices": [{"message": {"role": "assistant", "content": "RAW ANSWER"},
+                "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}
+    monkeypatch.setattr(pi_capture, "verify_model", lambda *_: None)
+    monkeypatch.setattr(pi_capture, "verify_served_context", lambda *_: None)
+    monkeypatch.setattr(pi_capture.requests.Session, "post", lambda *_a, **_kw: SimpleNamespace(
+        status_code=400 if bad else 200, json=lambda: response))
+    lease = SimpleNamespace(state={"selection": {"method": {"pi": {"resources": {}}}}}, call=lambda *_: True,
+                            attempt="attempt", epoch=1)
+    request = {"provider": {"model": "fixture", "url": "http://invalid.local/secret", "timeout": 1},
+               "budget": {"context": 8192, "counted": 128, "reserve": 64}, "tokenizer": pi_capture.POLICY,
+               "wire": '{"messages":[{"role":"user","content":"PRIVATE DOCUMENT"}]}', "purpose": "compaction"}
+    saved = {"input": {"request": request, "digest": "digest"}}
+    result = pi_capture.invoke_turn(lease, "capture-id", saved, lambda *_: True)
+    assert result["ok"] is not bad
+    [span] = spans.get_finished_spans()
+    attributes = dict(span.attributes)
+    assert attributes["openinference.span.kind"] == "LLM"
+    assert (span.name, attributes["llm.model_name"], attributes["free.pi.purpose"]) == ("pi-turn", "fixture", "compaction")
+    assert "secret" not in repr(attributes) and "PRIVATE SERVER METADATA" not in repr(attributes)
+    if bad:
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.events[0].attributes["exception.type"] == "ValueError"
+    else:
+        assert (attributes["llm.token_count.prompt"], attributes["llm.token_count.completion"]) == (2, 1)
+        assert attributes["free.finish"] == "stop"
+    if capture_content:
+        assert attributes["input.value"] == request["wire"]
+        assert json.loads(attributes["llm.output_messages.0.message.content"]) == {"content": "RAW ANSWER"}
+        assert json.loads(attributes["output.value"])["content"][0]["text"] == "RAW ANSWER"
+    else:
+        assert "PRIVATE DOCUMENT" not in repr(attributes) and "RAW ANSWER" not in repr(attributes)
+    lease.call = lambda *_: False
+    assert pi_capture.invoke_turn(lease, "capture-id", saved, lambda *_: True)["boundary"]
+    assert len(spans.get_finished_spans()) == 1

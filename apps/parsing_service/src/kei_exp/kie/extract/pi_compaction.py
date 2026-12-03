@@ -2,6 +2,20 @@
 from kei_exp.kie.extract.durable import canonical
 
 
+def ollama_input_bound(wire: str, message_count: int) -> int:
+    return len(wire.encode("utf-8")) + 512 + 64 * message_count
+
+
+def retained_tail_needs_compaction(entries: list, request: dict, context_limit: int) -> bool:
+    """The SDK's actual next request includes the previous summary and retained tool batches."""
+    if not entries or entries[-1].get("message", {}).get("role") != "toolResult":
+        return False
+    if not any(entry["type"] == "compaction" for entry in entries):
+        return False
+    counted = ollama_input_bound(canonical(request), len(request["messages"]))
+    return counted + request["max_tokens"] > context_limit
+
+
 def needs_compaction(entries: list, context_limit: int) -> bool:
     """Summarize at a tool boundary once new conversation data uses half the byte budget.
 

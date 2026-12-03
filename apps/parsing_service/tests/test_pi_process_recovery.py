@@ -1,4 +1,4 @@
-"""Recover a real Pi/DBOS worker after publishing just the first proposal of a two-tool turn."""
+"""Recover a real Pi/DBOS worker after publishing just the first proposal of a multi-tool turn."""
 import json
 import os
 import signal
@@ -46,7 +46,7 @@ def fault_worker():
 
 
 @contextmanager
-def model_server(segment):
+def model_server(segment, other_segment):
     requests, wires = [], []
 
     def tool(key, name, args):
@@ -89,7 +89,9 @@ def model_server(segment):
                 calls = [tool("first-proposal", "propose", {"field": "title", "value": "Étoile",
                                                            "anchor": results["first-anchor"]["anchor"]}),
                          tool("second-proposal", "propose", {"field": "year", "value": 1872,
-                                                            "anchor": results["second-anchor"]["anchor"]})]
+                                                            "anchor": results["second-anchor"]["anchor"]}),
+                         tool("place-one", "propose", {"field": "place", "value": "North", "segment": segment}),
+                         tool("place-two", "propose", {"field": "place", "value": "South", "segment": other_segment})]
             else:
                 calls = [tool("finish", "finish", {})]
             reply = {"model": MODEL, "created": 123, "choices": [{"finish_reason": "tool_calls",
@@ -109,8 +111,9 @@ def model_server(segment):
 
 def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_database, tmp_path):
     root, run_id = tmp_path / "runs", "pi-process-recovery"
-    source = write_source(root, run_id, [["🏺 Étoile 1872"]])
-    fields = [{"id": "title", "name": "title", "type": "string"}, {"id": "year", "name": "year", "type": "integer"}]
+    source = write_source(root, run_id, [["🏺 Étoile 1872 North"], ["South"]])
+    fields = [{"id": "title", "name": "title", "type": "string"}, {"id": "year", "name": "year", "type": "integer"},
+              {"id": "place", "name": "place", "type": "string"}]
     tree = {"recordScope": "document", "recordDescription": "Museum entry 🏺 e\u0301", "schemaNodes": fields}
     models = {"fields": "instruct", "reasoning": "instruct"}
     resources = {**local_resources(), "modelDigest": "a"*64, "serverVersion": "0.12.0"}
@@ -125,7 +128,7 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
         assert completed.returncode == 0, completed.stderr
         return json.loads(completed.stdout)
 
-    fixture = app("prepare", tree=tree, preprocessId=f"kei-exp:{run_id}:{source.generation}")
+    fixture = app("prepare", tree=tree, pin=pin, models=models, preprocessId=f"kei-exp:{run_id}:{source.generation}")
     owner = fixture["owner"]
     ids = seed(database, run_id, ids=fixture["ids"], schema=tree, content_digest=source.digest, strategy="ARTICLE", method={"models": models, "pi": pin},
                options={"strategy": "article", "models": models})
@@ -149,7 +152,7 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
                         "serialization_type": WorkflowSerializationFormat.PORTABLE},
                        {"protocol": 1, "extraction_id": extraction, "attempt_id": attempt})
 
-    with model_server(source.passages[0].id) as (url, requests, wires), psycopg.connect(database, autocommit=True) as db:
+    with model_server(*(p.id for p in source.passages)) as (url, requests, wires), psycopg.connect(database, autocommit=True) as db:
         client = None
         def head():
             return db.execute('SELECT acknowledgement FROM extraction_runtime.head WHERE id=%s', (extraction,)).fetchone()[0]
@@ -163,7 +166,12 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
         def reached(predicate):
             if predicate():
                 return True
-            assert head() not in ("FAILED", "STOPPED"), f"unexpected worker state {head()}"
+            status = head()
+            if status in ("FAILED", "STOPPED"):
+                failure = db.execute('SELECT failure FROM extraction_runtime.attempt WHERE "extractionId"=%s AND outcome=%s',
+                                     (extraction, status)).fetchone()
+                same_runtime = local_resources() == {k: resources[k] for k in ("runnerDigest", "nodeVersion")}
+                pytest.fail(f"unexpected worker state {status}, failure={failure}, same_runtime={same_runtime}")
             return False
         try:
             first = start(url)
@@ -190,27 +198,39 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
             enqueue(resumed["id"], resumed["workflowId"])
             until(lambda: reached(lambda: head() == "COMPLETED"), timeout=80)
             _, values = snapshot()
-            assert len(values) == 2
+            assert len(values) == 3
             by_field = {v["fieldId"]: v for v in values}
-            assert {key: v["modelValue"] for key, v in by_field.items()} == {"title": "Étoile", "year": 1872}
+            assert {key: v["modelValue"] for key, v in by_field.items()} == {"title": "Étoile", "year": 1872, "place": None}
             assert by_field["title"]["id"] == value["id"]
             assert by_field["title"]["evidence"][0]["producer"]["location"]["spans"][0]["start"] == 2  # non-BMP character
             page = app("page", extraction=extraction)
-            assert page["exported"]["records"] == [{"title": decision["value"], "year": 1872}]
+            assert page["settings"] == {"pi": pin} and page["models"] == models
+            selection_method, = page["selections"]
+            assert selection_method["pi"] == pin and selection_method["models"] == models
+            assert page["exported"]["records"] == [{"title": decision["value"], "year": 1872, "place": None}]
+            disputed, = [v for v in page["values"] if v["fieldId"] == "place"]
+            assert disputed["disagreement"] == [{"path": [], "alternatives": [
+                {"value": "North", "segments": [source.passages[0].id]},
+                {"value": "South", "segments": [source.passages[1].id]}]}]
+            assert [(e["producer"]["location"]["raw"], e["producer"]["location"]["spans"][0]["segment"])
+                    for e in disputed["evidence"]] == [("North", source.passages[0].id), ("South", source.passages[1].id)]
+            disagreement, = page["exported"]["disagreements"]
+            assert disagreement["field"] == "place" and disagreement["alternatives"] == [
+                {"value": "North", "readIn": "p. 1"}, {"value": "South", "readIn": "p. 2"}]
             reviewed, = [v for v in page["values"] if v["id"] == value["id"]]
             assert reviewed["correction"]["decision"]["value"] == decision["value"]
             assert reviewed["correction"]["revision"] == edit["revision"] and page["feedbackVersion"] == edit["feedbackVersion"]
             end = [r for (r,) in receipts()]
-            assert [r["callId"] for r in end] == ["read", "first-anchor", "second-anchor", "first-proposal", "second-proposal", "finish"]
+            assert [r["callId"] for r in end] == ["read", "first-anchor", "second-anchor", "first-proposal", "second-proposal", "place-one", "place-two", "finish"]
             candidates = [r["result"]["value"]["candidate"] for r in end if r["name"] == "propose"]
-            assert len({c["id"] for c in candidates}) == 2 and len({c["producingCapture"] for c in candidates}) == 1
+            assert len({c["id"] for c in candidates}) == 4 and len({c["producingCapture"] for c in candidates}) == 1
             captured = db.execute("""SELECT i.request->>'wire' FROM extraction_runtime.input i
                 JOIN extraction_runtime.capture c USING (id) WHERE c."extractionId"=%s
                 ORDER BY (c.descriptor->>'ordinal')::integer""", (extraction,)).fetchall()
             assert [wire.encode() for (wire,) in captured] == wires
             assert "🏺 e\u0301".encode() in wires[-1]
             assert requests == [[], ["read"], ["read", "first-anchor", "second-anchor"],
-                                ["read", "first-anchor", "second-anchor", "first-proposal", "second-proposal"]]
+                                ["read", "first-anchor", "second-anchor", "first-proposal", "second-proposal", "place-one", "place-two"]]
         finally:
             for index, worker in enumerate(workers):
                 worker.shutdown()

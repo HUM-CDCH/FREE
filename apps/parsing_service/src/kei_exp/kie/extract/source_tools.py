@@ -110,7 +110,10 @@ def repeated_header_parts(passages):
 
 
 class SourceTools:
-    def __init__(self, evidence):
+    def __init__(self, evidence, *, read_size=READ_SIZE, cells_per_read=CELLS):
+        if not (1 <= read_size <= READ_SIZE and 1 <= cells_per_read <= CELLS):
+            raise ValueError("invalid source read page size")
+        self.read_size, self.cells_per_read = read_size, cells_per_read
         self.passages = evidence.passages
         self._indexes = {}
         self.positions = {p.id: i for i, p in enumerate(self.passages)}
@@ -194,7 +197,7 @@ class SourceTools:
             raise ValueError("normalized must be a boolean")
         if start > len(p.text):
             raise ValueError("offset exceeds segment")
-        end = min(start + READ_SIZE, len(p.text))
+        end = min(start + self.read_size, len(p.text))
         cells = [c for c in p.table.cells if
                  (c.start < end and start < c.end or c.start == c.end and start <= c.start <= end)] if p.table else []
         if item > len(cells):
@@ -211,8 +214,8 @@ class SourceTools:
                            **({"rowspan": c.rowspan} if c.rowspan != 1 else {}),
                            **({"colspan": c.colspan} if c.colspan != 1 else {}),
                            **({"role": c.role} if c.role else {})}
-                          for c in cells[item:item + CELLS]],
-                "nextCellCursor": item + CELLS if item + CELLS < len(cells) else None}
+                          for c in cells[item:item + self.cells_per_read]],
+                "nextCellCursor": item + self.cells_per_read if item + self.cells_per_read < len(cells) else None}
 
     def _flows(self, inferred, first, stop):
         flow = []

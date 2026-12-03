@@ -73,7 +73,7 @@ def test_refuse_catalog_reselection_and_model_drift(selection):
 ])
 def test_pi_cannot_complete_empty_historical_or_paused_work(monkeypatch, selection, intent, passages, historical):
     lease = SimpleNamespace(state={"selection": selection, "intent": intent, "generation": 1},
-                            call=lambda *_: {"configuration": {}})
+                            call=lambda routine, *_: {"tools": []} if routine == "pi_session" else {"configuration": {}})
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
     monkeypatch.setattr(worker, "coordinator", lambda: None)
     monkeypatch.setattr(worker, "effective", lambda *_: (None, None))
@@ -101,3 +101,30 @@ def test_same_generation_without_original_content_is_refused(monkeypatch, select
     monkeypatch.setattr(worker, "planned_source", lambda *_: (None, evidence))
     with pytest.raises(ValueError, match="content differs"):
         unwrap(worker.plan_next)("extraction", "attempt")
+
+
+@pytest.mark.parametrize("intent,terminal", [("PAUSE", "PAUSED"), ("STOP", "STOPPED")])
+def test_control_acknowledgement_waits_for_durable_proposals(monkeypatch, selection, intent, terminal):
+    from kei_exp.kie.extract import pi_bridge
+
+    events = []
+
+    def call(operation, *_):
+        events.append(operation)
+        return {} if operation == "resolve_selection" else terminal
+
+    def flush(lease):
+        events.append("publish")
+        if events.count("publish") == 1:
+            raise OSError("transient publication failure")
+
+    lease = SimpleNamespace(state={"selection": selection, "intent": intent}, call=call)
+    monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
+    monkeypatch.setattr(worker, "coordinator", lambda: SimpleNamespace(call=lambda *_: None))
+    monkeypatch.setattr(pi_bridge, "flush_pi_proposals", flush)
+    acknowledge = unwrap(worker.acknowledge)
+    with pytest.raises(OSError, match="publication failure"):
+        acknowledge("extraction", "attempt", False, None)
+    assert events == ["resolve_selection", "publish"]
+    assert acknowledge("extraction", "attempt", False, None) == terminal
+    assert events == ["resolve_selection", "publish", "resolve_selection", "publish", "acknowledge"]

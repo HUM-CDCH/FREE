@@ -66,6 +66,12 @@ and operators never edit lease timestamps. `deleteDurableHistoryV1` deletes a
 deleted graph's history only once every linked attempt and call is quiescent by
 this worker's boot clock; cancellation alone never proves that.
 
+The experimental Pi Article worker uses the same capture child and persists
+its session checkpoints and tool results through the restricted
+`extraction_runtime.pi_session` routine. Its native pilot requires the
+locked Pi package and Node runtime. See the [Pi Article pilot](experiments/pi_article/README.md)
+for document ingestion, model pins and interruption/recovery verification.
+
 A schema-constrained instruction-model record reply that loops on whitespace
 gets one separate durable recovery call with at most 16 whitespace characters
 between JSON tokens. A first call streaming for field preview is closed at 256

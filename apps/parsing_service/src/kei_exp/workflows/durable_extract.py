@@ -9,6 +9,7 @@ from dataclasses import asdict
 from time import monotonic
 
 from dbos import DBOS, SetWorkflowID, WorkflowSerializationFormat
+from psycopg.errors import ProgramLimitExceeded
 
 from kei_exp.kie.extract.discovery import StreamedPlaces
 
@@ -318,7 +319,12 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
 def call_workflow(extraction: str, attempt: str, capture: str, priority: int) -> dict:
     # `priority` is its place in the model server's queue, never its identity: a recovered workflow's recorded child
     # start is matched by name alone.
-    return invoke_capture(extraction, attempt, capture, priority)
+    try:
+        return invoke_capture(extraction, attempt, capture, priority)
+    except ProgramLimitExceeded as error:
+        if error.diag.message_primary != "global Pi model budget exhausted":
+            raise
+        return {"ok": False, "reason": "pi_budget_exhausted"}
 
 
 def planned_source(lease, planner):
@@ -341,6 +347,8 @@ def plan_next(extraction: str, attempt: str) -> dict:
         pi_article = "pi" in selection.get("method", {})
         if pi_article:
             if lease.state["intent"] != "RUN":
+                from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
+                flush_pi_proposals(lease)
                 return {"boundary": True}
             from kei_exp.kie.extract.pi_method import validate_selection
             validate_selection(selection, lease.state["generation"])
@@ -380,6 +388,11 @@ def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | N
     if saved is not None:
         return saved
     with Lease(coordinator(), extraction, attempt) as lease:
+        if (lease.state["intent"] != "RUN" and "pi" in lease.state["selection"].get("method", {})
+                and lease.call("resolve_selection", None) is not None):
+            # A failed drain cannot acknowledge Pause or Stop until committed proposals are visible.
+            from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
+            flush_pi_proposals(lease)
         return lease.call("acknowledge", complete, failure)
 
 
@@ -387,9 +400,14 @@ def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | N
 def settled(workflow_ids: list[str]) -> dict:
     """The listed call workflows that have ended, each with whether planning may go on after it: not after a call that
     failed (it paused the attempt) or a call workflow that did not return."""
-    return {status.workflow_id: status.status == "SUCCESS" and bool((status.output or {}).get("ok"))
-            for status in DBOS.list_workflows(workflow_ids=workflow_ids, load_input=False)
-            if status.status not in ("PENDING", "ENQUEUED", "DELAYED")}
+    outcomes = {}
+    for status in DBOS.list_workflows(workflow_ids=workflow_ids, load_input=False):
+        if status.status in ("PENDING", "ENQUEUED", "DELAYED"):
+            continue
+        result = status.output or {}
+        outcomes[status.workflow_id] = ("pi_budget_exhausted" if status.status == "SUCCESS" and result.get("reason") == "pi_budget_exhausted"
+                                        else status.status == "SUCCESS" and bool(result.get("ok")))
+    return outcomes
 
 
 @DBOS.workflow(name="extractDurableV1", max_recovery_attempts=config.MAX_RECOVERY_ATTEMPTS,
@@ -403,15 +421,19 @@ def extract_workflow(request: dict) -> dict:
     # so a Pause or a failure keeps every output already admitted.
     running: dict = {}  # capture -> (role, handle), in start order
     ended: set[str] = set()
+    budget_exhausted = False
 
     def wait() -> bool:
         """Until a running call ends; whether every call that ended meanwhile lets planning go on."""
+        nonlocal budget_exhausted
         DBOS.wait_first([handle for _, handle in running.values()], polling_interval_sec=0.2)
         outcomes = settled([handle.workflow_id for _, handle in running.values()])
         ok = True
         for capture, (_, handle) in list(running.items()):
             if handle.workflow_id in outcomes:
-                ok = ok and outcomes[handle.workflow_id]
+                outcome = outcomes[handle.workflow_id]
+                budget_exhausted |= outcome == "pi_budget_exhausted"
+                ok = ok and outcome is True
                 ended.add(capture)
                 del running[capture]
         return ok
@@ -457,6 +479,9 @@ def extract_workflow(request: dict) -> dict:
         if not running:  # a method that yields must have planned a call
             return stop(False, {"code": "nothing_planned"}, compile_saved=False)
         if not wait():
+            if budget_exhausted and DBOS.patch("pi-budget-exhausted-v1"):
+                # Pi publishes each accepted proposal before planning its next capture.
+                return stop(False, {"code": "pi_budget_exhausted"}, compile_saved=False)
             return stop(False, {"code": "capture_failed"})
 
 

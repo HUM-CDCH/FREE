@@ -6,6 +6,12 @@ import type { Contract as Start } from '../20261128T1807_review_assessment/end-c
 import startContract from '../20261128T1807_review_assessment/end-contract.json' with { type: 'json' };
 import { Migration, MigrationCLI } from '@prisma-next/postgres/migration';
 
+// All fragments below are static SQL from this migration. Each failed postcheck
+// identifies the specific legacy routine whose expected body changed.
+function hasHook(signature: string, fragment: string) {
+  return `SELECT cardinality(string_to_array(pg_get_functiondef('extraction_runtime.${signature}'::regprocedure), $hook$${fragment}$hook$)) = 2 AS ok`;
+}
+
 export default class M extends Migration<Start, End> {
   override readonly startContractJson = startContract;
   override readonly endContractJson = endContract;
@@ -20,8 +26,20 @@ export default class M extends Migration<Start, End> {
       precheck: [],
       execute: [{ description: 'Validate and charge versioned Pi turns in the FREE registry', sql: readFileSync(new URL('./capture.sql', import.meta.url), 'utf8').replaceAll('\r\n', '\n') }],
       postcheck: [{
-        description: 'Pi admission uses the fenced call reservation',
-        sql: "SELECT strpos(pg_get_functiondef('extraction_runtime.begin_call(uuid,uuid,integer,uuid)'::regprocedure),'reserve_pi_turn')>0 AS ok",
+        description: 'Finalizing a composer-2 input checks the selected Pi provider and wire',
+        sql: hasHook('finalize_input(uuid,uuid,integer,uuid,jsonb)', 'PERFORM extraction_runtime.validate_pi_turn(h,c,request);'),
+      }, {
+        description: 'A Pi selection cannot finalize an earlier composer',
+        sql: hasHook('finalize_input(uuid,uuid,integer,uuid,jsonb)', "RAISE EXCEPTION 'Pi uses only composer 2'"),
+      }, {
+        description: 'Starting a Pi provider attempt reserves its global budget',
+        sql: hasHook('begin_call(uuid,uuid,integer,uuid)', 'PERFORM extraction_runtime.reserve_pi_turn(h,c,i.request,p_attempt,epoch)'),
+      }, {
+        description: 'Committing a Pi output validates its attempt, usage and terminal state',
+        sql: hasHook('commit_output(uuid,uuid,integer,uuid,text,jsonb)', "RAISE EXCEPTION 'invalid Pi checkpoint'"),
+      }, {
+        description: 'Ordinary planner publications cannot forge a budget reservation',
+        sql: hasHook('publish_plan(uuid,uuid,integer,uuid,text,jsonb)', "IF starts_with(stage,'pi-admission:') THEN"),
       }],
     }, {
       id: 'extraction-runtime.pi-session',
@@ -32,8 +50,16 @@ export default class M extends Migration<Start, End> {
       precheck: [],
       execute: [{ description: 'Install the fenced Pi session journal', sql: readFileSync(new URL('./session.sql', import.meta.url), 'utf8').replaceAll('\r\n', '\n') }],
       postcheck: [{
-        description: 'The current worker can address a Pi session through its restricted routine',
-        sql: "SELECT to_regprocedure('extraction_runtime.pi_session(uuid,uuid,integer,text,jsonb)') IS NOT NULL AS ok",
+        description: 'Ordinary planner publications cannot forge session entries or tool receipts',
+        sql: hasHook('publish_plan(uuid,uuid,integer,uuid,text,jsonb)', "IF starts_with(stage, 'pi-session:') OR"),
+      }, {
+        description: 'Session writes run as the restricted Extraction role with no public entry point',
+        sql: `SELECT EXISTS (SELECT FROM pg_proc p
+          WHERE p.oid = to_regprocedure('extraction_runtime.pi_session(uuid,uuid,integer,text,jsonb)')
+            AND p.proowner = 'free_extraction_runtime'::regrole AND p.prosecdef
+            AND p.proconfig = ARRAY['search_path=pg_catalog']
+            AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                            WHERE a.grantee=0 AND a.privilege_type='EXECUTE')) AS ok`,
       }],
     }];
   }

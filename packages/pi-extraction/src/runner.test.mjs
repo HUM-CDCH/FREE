@@ -97,7 +97,6 @@ test('restarts at committed response and mid-batch with the same request and too
   const partial = worker(t, { entries })
   assert.deepEqual(await partial.checkpoint(), entries)
   const replay = await partial.read('generate')
-  assert.deepEqual(replay.context, first.context)
   assert.deepEqual(replay.request, first.request)
   partial.reply(replay, response)
   const mutation = await partial.read('tool')
@@ -179,6 +178,7 @@ test('a mixed finish is refused and a narrative reply receives only one repair a
   child.reply(await child.read('generate'), assistant([]))
   const entries = await child.checkpoint()
   const repair = await child.read('generate')
+  assert.equal(repair.purpose, 'repair')
   assert.equal(repair.request.messages.at(-2).role, 'assistant')
   assert.match(
     repair.request.messages.at(-2).content,
@@ -191,6 +191,54 @@ test('a mixed finish is refused and a narrative reply receives only one repair a
   assert.deepEqual(await resumed.checkpoint(), entries)
   const replay = await resumed.read('generate')
   assert.deepEqual(replay.request, repair.request)
+  assert.equal(replay.purpose, 'repair')
   resumed.reply(replay, assistant([]))
   assert.equal((await resumed.read('done')).stopReason, 'stop')
+})
+
+test('the bridge receives the captured read arguments before SDK null and default coercion', async (t) => {
+  const tool = {
+    name: 'read',
+    description: 'Read one segment',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['segment'],
+      properties: {
+        segment: { type: 'string' },
+        offset: { type: 'integer', minimum: 0, default: 0 },
+        cellCursor: { type: 'integer', minimum: 0, default: 0 },
+      },
+    },
+  }
+  const child = worker(t, { tools: [tool] })
+  for (const raw of [
+    { segment: 'p1_s0', offset: 0, cellCursor: null },
+    { segment: 'p1_s0' },
+  ]) {
+    await child.checkpoint()
+    const turn = await child.read('generate')
+    const response = assistant(['read'])
+    response.content[0].arguments = raw
+    child.reply(turn, response)
+    const operation = await child.read('tool')
+    assert.deepEqual(operation.args, raw)
+    child.reply(
+      operation,
+      feedback(
+        raw.cellCursor === null
+          ? 'cellCursor must be an integer'
+          : 'canonical passage',
+      ),
+    )
+  }
+  await child.checkpoint()
+  const next = await child.read('generate')
+  const history = next.request.messages.filter((msg) => msg.tool_calls)
+  assert.deepEqual(
+    history.map((msg) => JSON.parse(msg.tool_calls[0].function.arguments)),
+    [{ segment: 'p1_s0', offset: 0, cellCursor: null }, { segment: 'p1_s0' }],
+  )
+  child.reply(next, assistant([]))
+  assert.equal((await child.read('done')).stopReason, 'stop')
 })

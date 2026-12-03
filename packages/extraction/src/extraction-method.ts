@@ -185,6 +185,38 @@ export const activeSettingsSchema = z.union([
 ])
 export type ActiveSettings = z.output<typeof activeSettingsSchema>
 
+// The pilot persists these pins on its app-side history row. Only the response schema accepts them.
+const budgetLimit = z.number().int().min(1).max(999_999_999)
+const digest = z.string().regex(/^[a-f0-9]{64}$/)
+const piResources = z.object({
+  modelDigest: digest, runnerDigest: digest, nodeVersion: z.string().min(1), serverVersion: z.string().min(1),
+}).strict()
+const piLimits = z.object({
+  version: z.literal(1), sdk: z.literal('1.7.0'), contextTokens: budgetLimit, maxAttempts: budgetLimit, maxTokens: budgetLimit,
+}).strict()
+const piHistorySettings = z.object({
+  pi: z.discriminatedUnion('tokenizer', [
+    piLimits.extend({ tokenizer: z.literal('ollama:qwen2.5:utf8-v1'), resources: piResources }),
+    piLimits.extend({
+      tokenizer: z.literal('vllm:chat-template-v1'),
+      resources: piResources.extend({
+        modelRevision: z.string().regex(/^[a-f0-9]{40}$/), serverImage: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+        templateDigest: digest,
+      }),
+    }),
+  ]),
+}).strict()
+export const historicalSettingsSchema = z.union([activeSettingsSchema, piHistorySettings])
+export type HistoricalSettings = z.output<typeof historicalSettingsSchema>
+
+export function historicalSettings(value: unknown, strategy: ExtractionStrategy): HistoricalSettings {
+  if (strategy === 'ARTICLE') {
+    const experimental = piHistorySettings.safeParse(value)
+    if (experimental.success) return experimental.data
+  }
+  return storedSettings(value, strategy)
+}
+
 /** Only the settings belonging to the declared strategy can run. */
 export function settingsFit(strategy: ExtractionStrategy, settings: object): boolean {
   return (strategy === 'ARTICLE' ? 'article' : 'unified') in settings

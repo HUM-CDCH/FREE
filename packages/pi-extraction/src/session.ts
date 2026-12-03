@@ -1,10 +1,9 @@
 import {
   createAssistantMessageEventStream,
-  getCurrentSystemPrompt,
-  getCurrentTools,
   InMemoryCredentialStore,
   type AssistantMessage,
   type Tool,
+  type ToolCall,
 } from '@earendil-works/pi-ai'
 import {
   createAgentSession,
@@ -163,7 +162,7 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
   })
   const price = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   let purpose: 'turn' | 'compaction' = 'turn'
-  let soleFinish = false
+  let committedCalls = new Map<string, ToolCall>()
   let finished = false
   let transportFailure: unknown
   let lastStop = 'error'
@@ -191,21 +190,24 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
           model.maxTokens,
           options?.maxTokens ?? model.maxTokens,
         )
+        // A session gets one prose correction. Once Pi records it, every later
+        // ordinary generation must use tools; a second prose reply is an
+        // attempt-local model failure, so Retry can request it again.
+        const repair = manager.getEntries().some(
+          (entry) => entry.type === 'custom' && entry.customType === repairEntry,
+        )
         const raw = await exchange({
           type: 'generate',
-          purpose,
-          model,
+          purpose: purpose === 'turn' && repair ? 'repair' : purpose,
           request: chatRequest(_model, context, maxTokens),
-          context: {
-            ...context,
-            systemPrompt: getCurrentSystemPrompt(context.messages),
-            tools: getCurrentTools(context.messages),
-          },
-          options: { maxTokens, reasoning: options?.reasoning ?? 'off' },
         })
         const message = checkedResponse(raw, model.id)
         const calls = message.content.filter((part) => part.type === 'toolCall')
-        soleFinish = calls.length === 1 && calls[0].name === 'finish'
+        // Pi intentionally coerces optional nulls and numeric strings for
+        // tool execution. FREE receipts must match the captured call verbatim.
+        committedCalls = new Map(
+          calls.map((call) => [call.id, structuredClone(call)]),
+        )
         lastStop = message.stopReason
         if (
           message.stopReason === 'error' ||
@@ -251,20 +253,22 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
     ...tool,
     label: tool.name,
     executionMode: 'sequential',
-    async execute(toolCallId, args) {
-      if (tool.name === 'finish' && !soleFinish)
+    async execute(toolCallId) {
+      if (tool.name === 'finish' && committedCalls.size !== 1)
         throw new Error('Call finish alone in a turn')
       if (transportFailure) throw transportFailure
       try {
+        const committed = committedCalls.get(toolCallId)
+        if (!committed || committed.name !== tool.name)
+          throw new Error('Pi tool execution does not match the captured call')
         const reply = (await exchange({
           type: 'tool',
           name: tool.name,
           toolCallId,
-          args,
+          args: committed.arguments,
         })) as {
           content: { type: 'text'; text: string }[]
           details?: { finished?: boolean }
-          isError?: boolean
         }
         if (
           !Array.isArray(reply?.content) ||
@@ -274,10 +278,7 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
         ) {
           throw new Error('Invalid FREE tool result')
         }
-        finished =
-          tool.name === 'finish' &&
-          !reply.isError &&
-          reply.details?.finished === true
+        finished = tool.name === 'finish' && reply.details?.finished === true
         return {
           content: reply.content,
           details: reply.details,
@@ -319,7 +320,10 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
     // A compaction record as leaf means its approved result was already applied.
     if (start.compact && leaf?.type !== 'compaction') {
       purpose = 'compaction'
-      await session.compact()
+      await session.compact(
+        'Preserve the requested field IDs, unread source cursors, saved candidate and evidence references, ' +
+          'conflicts, and unresolved fields. Use status to recover current coverage before finishing.',
+      )
       purpose = 'turn'
       await checkpoint()
     }

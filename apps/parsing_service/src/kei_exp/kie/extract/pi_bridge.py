@@ -8,12 +8,14 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
 
-from kei_exp.kie.extract.pi_capture import assistant_message, prepare_turn
-from kei_exp.kie.extract.pi_compaction import needs_compaction
+from kei_exp.kie.extract.pi_capture import POLICY, assistant_message, prepare_turn
+from kei_exp.kie.extract.pi_compaction import needs_compaction, retained_tail_needs_compaction
 from kei_exp.kie.extract.pi_resources import local_resources
 from kei_exp.kie.extract.pi_session import PiSession
-from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.pi_strings import require_storable
+from kei_exp.kie.extract.pi_tools import ArticlePiTools, MAX_READ_BYTES, proposal_values
 from kei_exp.kie.extract.retained import publish_values
 from kei_exp.kie.extract.schema import Schema
 
@@ -46,12 +48,87 @@ def worker():
         finally:
             # A planning yield deliberately stops the worker before a new DBOS capture.
             process.kill()
-            process.communicate()
+            process.wait()
+            process.stdout.close()
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
 
 
 def send(process, message):
-    process.stdin.write(encode(message) + "\n")
+    require_storable(message)
+    # Node readline recognizes both Unicode separators as line boundaries before JSON parsing.
+    frame = encode(message).replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
+    process.stdin.write(frame + "\n")
     process.stdin.flush()
+
+
+def exchange(process, reply, *, timeout=60):
+    """Bound a local SDK protocol round trip, including a stalled write or a partial line.
+
+    Model inference and database operations execute outside this deadline. Discard worker error
+    text and stderr because either may include document text or model output.
+    """
+    expired = Event()
+
+    def stop_unresponsive_child():
+        expired.set()
+        process.kill()
+
+    watchdog = Timer(timeout, stop_unresponsive_child)
+    watchdog.start()
+    try:
+        try:
+            send(process, reply)
+            line = process.stdout.readline()
+        except (BrokenPipeError, ConnectionResetError):
+            line = ""
+        except UnicodeDecodeError:
+            raise RuntimeError("Pi worker emitted invalid UTF-8") from None
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+    if expired.is_set():
+        raise TimeoutError("Pi worker timed out waiting for a complete protocol frame")
+    if not line:
+        raise RuntimeError("Pi worker closed before completion")
+    if not line.endswith("\n"):
+        raise RuntimeError("Pi worker emitted a partial protocol frame")
+    try:
+        message = json.loads(line)
+    except (ValueError, RecursionError):
+        raise RuntimeError("Pi worker emitted invalid protocol JSON") from None
+    if not isinstance(message, dict) or not isinstance(message.get("type"), str):
+        raise RuntimeError("Pi worker emitted an invalid protocol envelope")
+    if message["type"] == "error":
+        raise RuntimeError("Pi SDK reported a session failure")
+    if message["type"] != "done" and type(message.get("id")) is not int:
+        raise RuntimeError("Pi worker omitted the protocol frame ID")
+    return message
+
+
+def flush_pi_proposals(lease):
+    """At a drained control boundary publish all committed proposals. No source or inference is required."""
+    selected = lease.state["selection"]
+    latest = lease.call("read_latest_snapshot") or {}
+    final = latest.get("coverage", {}).get("finalizedAttempt", {})
+    if final.get("complete") and final.get("selectionId") == selected["id"]:
+        return
+    receipts = lease.call("pi_session", "load", {})["tools"]
+    candidates = {}
+    for entry in receipts:
+        if entry["name"] == "propose" and entry["result"]["ok"]:
+            receipt = entry["result"]["value"]
+            source = lease.state["source"]
+            if receipt["generation"] != source["generation"] or receipt["sourceDigest"] != source["contentDigest"]:
+                raise ValueError("the proposal receipt differs from the admitted source")
+            candidate = receipt["candidate"]
+            candidates.setdefault(candidate["id"], candidate)
+    if candidates:
+        schema = Schema.model_validate(selected["schemaTree"])
+        # publish_values addresses the complete projection by content, including its disagreements and links.
+        publish_values(lease, **proposal_values(schema, candidates.values()))
 
 
 def plan_article(lease, evidence, selection, *, run_dir=None):
@@ -61,6 +138,8 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
     schema = Schema.model_validate(selection["schemaTree"])
     domain = ArticlePiTools(evidence, schema, run_dir=run_dir)
     initial = domain.execute("status", {})
+    if initial["sourceIncomplete"]:
+        raise ValueError("Pi Article requires a complete, readable source in canonical order")
     durable = PiSession(lease)
     saved = durable.load()
     for tool in saved["tools"]:
@@ -70,23 +149,25 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
     start = {"type": "start", "instructions": INSTRUCTIONS,
              "prompt": "Begin with read on the next unread segment. Initial Article status: " + encode(initial),
              "model": {"id": provider["model"], "contextWindow": policy["contextTokens"],
-                       "maxTokens": provider["maxTokens"]},
+                       "maxTokens": min(provider["maxTokens"], max(1, policy["contextTokens"] // 4))},
              "tools": domain.definitions, "sessionId": selection["id"]}
-    return drive_session(lease, domain, durable, start, saved)
+    return drive_session(lease, domain, durable, start, saved, byte_budgeted=policy["tokenizer"] == POLICY)
 
 
-def drive_session(lease, domain, durable, start, saved):
+def drive_session(lease, domain, durable, start, saved, *, byte_budgeted=True):
     entries, turn = saved["entries"], saved["turn"]
     checkpoint_turn = turn
+    compact_retained_tail = False
     while True:
-        compact = needs_compaction(entries, start["model"]["contextWindow"])
+        compact = compact_retained_tail or needs_compaction(entries, start["model"]["contextWindow"])
+        compact_retained_tail = False
         if entries:
             start.update(entries=entries, compact=compact)
         capture_id = None
         with worker() as process:
-            send(process, start)
-            for line in process.stdout:
-                message = json.loads(line)
+            reply = start
+            while True:
+                message = exchange(process, reply)
                 kind = message["type"]
                 if kind == "done":
                     if message["stopReason"] != "finish" or not domain.finished:
@@ -107,20 +188,29 @@ def drive_session(lease, domain, durable, start, saved):
                     result = True
                 elif kind == "generate":
                     purpose = message["purpose"]
-                    if purpose != ("compaction" if compact else "turn"):
+                    if purpose not in (("compaction",) if compact else ("turn", "repair")):
                         raise ValueError("unexpected Pi provider purpose")
+                    if (byte_budgeted and not compact and retained_tail_needs_compaction(
+                            entries, message["request"], start["model"]["contextWindow"])):
+                        # Reopen the last checkpoint without assigning an ordinal to the unsent request.
+                        compact_retained_tail = True
+                        break
                     capture = prepare_turn(lease, turn, message["request"], purpose=purpose)
                     capture_id = capture["capture"]
                     if capture["response"] is None:
                         return {"pending": [capture_id], "roles": {capture_id: "fields"}, "priorities": {capture_id: 0}}
                     result = assistant_message(capture["response"])
+                    read_count = sum(part.get("name") == "read" for part in result["content"])
+                    # Each call in a committed batch receives the same share, including on partial-batch replay.
+                    room = start["model"]["contextWindow"] - message["request"]["max_tokens"]
+                    read_bytes = min(MAX_READ_BYTES, room // 3) // max(1, read_count)
                     turn += 1
                 elif kind == "tool" and capture_id is not None:
                     name, args = message["name"], message["args"]
 
                     def execute():
                         try:
-                            return {"ok": True, "value": domain.execute(name, args, capture_id=capture_id)}
+                            return {"ok": True, "value": domain.execute(name, args, capture_id=capture_id, read_bytes=read_bytes)}
                         except ValueError as error:
                             return {"ok": False, "error": str(error)}
 
@@ -130,15 +220,8 @@ def drive_session(lease, domain, durable, start, saved):
                         # Replay repairs a crash between the tool commit and snapshot publication.
                         publish_values(lease, **domain.provisional_values())
                     value = record["value"] if record["ok"] else {"error": record["error"]}
-                    if name == "read" and record["ok"]:
-                        # jsonb reorders the keys of each receipt. Put the segment id next
-                        # to its text when presenting each source part to the model.
-                        value = {**value, "parts": [{"segment": part["segment"], "text": part["text"], **part}
-                                                    for part in value["parts"]]}
                     result = {"content": [{"type": "text", "text": encode(value)}],
                               "details": {"finished": name == "finish" and record["ok"] and domain.finished}}
                 else:
                     raise RuntimeError("Pi worker failed or sent an unexpected message")
-                send(process, {"id": message["id"], "result": result})
-            else:
-                raise RuntimeError("Pi worker closed before completion")
+                reply = {"id": message["id"], "result": result}

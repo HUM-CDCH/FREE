@@ -2,9 +2,11 @@
 import json
 
 from .durable import Boundary
+from .pi_strings import require_storable
 
 
 def _serialize(entries):
+    require_storable(entries)
     return json.dumps(entries, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 

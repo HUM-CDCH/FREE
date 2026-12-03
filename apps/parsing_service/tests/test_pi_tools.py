@@ -69,6 +69,9 @@ def test_processing_requires_reading_all_windows_and_explicit_field_outcomes():
 def test_ungrounded_typed_values_survive_and_alternatives_have_no_winner():
     source = evidence(passages(["1827"]))
     tools = ArticlePiTools(source, schema({"id": "year", "name": "year", "type": "integer"}))
+    with pytest.raises(ValueError, match="read the source"):
+        tools.execute("propose", {"field": "year", "value": 1827, "ungroundedReason": "ambiguous"}, capture_id="unread")
+    assert tools.candidates == {}
     tools.execute("read", {"segment": "p1_s0"})
     with pytest.raises(ValueError):
         tools.execute("propose", {"field":"year", "value":True, "ungroundedReason":"unknown"}, capture_id="cap0")
@@ -78,7 +81,7 @@ def test_ungrounded_typed_values_survive_and_alternatives_have_no_winner():
     result = tools.artifact()
     assert result["records"] == [{"year": None}]
     assert result["disagreements"] == [{"path": ["year"], "names": ["year"], "alternatives": [
-        {"value": 1827, "readings":[0]}, {"value":1828, "readings":[1]}]}]
+        {"value": 1827, "segments":["p1_s0"]}, {"value":1828, "segments":["p1_s0"]}]}]
     assert not result["evidence"] and len(result["piCandidates"]) == 2
 
 
@@ -186,3 +189,14 @@ def test_incorrect_segment_offers_search_hint_and_saves_no_candidate():
     with pytest.raises(ValueError, match="Matching read segments: p1_s0"):
         tools.execute("propose", {"field": "t", "segment": "p1_s1", "value": "The title"}, capture_id="wrong")
     assert not tools.provisional_values()["field_ids"]
+
+def test_incomplete_source_is_rejected_before_loading_pi_or_starting_inference(monkeypatch):
+    from kei_exp.kie.extract import pi_bridge
+
+    item, = passages(["One readable passage"])
+    source = replace(evidence([item]), withheld=(replace(item, status="error"),))
+    selection = {"method": {"pi": {"resources": {}}}, "schemaTree": schema().model_dump(by_alias=True, exclude_none=True)}
+    monkeypatch.setattr(pi_bridge, "local_resources", lambda: {})
+    monkeypatch.setattr(pi_bridge, "PiSession", lambda *args: pytest.fail("opened a Pi session"))
+    with pytest.raises(ValueError, match="complete, readable source"):
+        pi_bridge.plan_article(None, source, selection)

@@ -1,7 +1,7 @@
 # Pi Article pilot
 
 Run this opt-in experiment from `apps/parsing_service` with the locked Python and
-Node dependencies and a local Ollama server on loopback port 11434. Set
+Node dependencies. The pilot takes the model endpoint explicitly. Set
 `PARSING_TEST_DATABASE_URL` to an existing PostgreSQL 17 database accepted by
 `tests.helpers.postgres.checked_conninfo`. Each run migrates a fresh database and
 uses a restricted worker role. The experimental admission writes the coordination
@@ -28,26 +28,47 @@ KEI_SMOKE_PDF="$pilot_dir/notice.pdf" uv run --no-sync pytest -q -o 'addopts=' \
 run_dir=$(dirname "$(find "$pilot_dir/ingestion" -path '*/runs/run-*/input.pdf' -print -quit)")
 ```
 
-## Pin a local model and run the gate
+## Supply the model endpoint and run the gate
 
-Use `qwen2.5:7b-instruct-q4_K_M` for the Article pilot. The weights and
-manifest occupy about 4.7 GB. Pull the tag if it is absent. The source manifest
-in this experiment had digest
-`845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e`.
-The smaller `qwen2.5:1.5b-instruct` model also completed the turn gate.
-Pin a local tag with `PARAMETER num_ctx 32768`. The server's default context
-can be shorter than the trained maximum. The commands use the new temporary directory's name so each run owns its tag.
+Use the already-running model deployment assigned for this experiment. The
+vLLM profile uses its OpenAI-compatible chat-completions route, version and
+model metadata. The `tool_choice: required` wire requires a server started with
+a model-compatible `--tool-call-parser`. A server missing that launch option
+returns HTTP 400 before producing its first tool response. The gate compares
+the selected model ID and its advertised
+`max_model_len` with the 32768-token experiment. Its pin also records the model
+revision, serving image, launch argument digest, chat template and tokenizer.
+Use the exact native checkout throughout the run. Forward requests to the assigned host.
+
+Set `FREE_PI_VLLM_SSH_HOST` to the approved SSH alias and
+`FREE_PI_VLLM_CONTAINER` to the existing model container. Export both in the
+shell that runs the pilot so the worker can verify the deployed image and
+tokenizer revision. That account needs read access to Docker metadata and the
+container. Set `MODEL_SERVER_HOST` and `MODEL_SERVER_PORT` to the address of that
+service as reachable from the SSH host. In a separate terminal, open a dedicated
+loopback tunnel and leave it running for the whole experiment. SSH reports a
+bind failure if the local port is already in use.
 
 ```bash
-export OLLAMA_HOST=127.0.0.1:11434
-model="qwen2.5:free-pi-$(basename "$pilot_dir" | tr '[:upper:]' '[:lower:]')"
-printf '%s\n' 'FROM qwen2.5:7b-instruct-q4_K_M' 'PARAMETER num_ctx 32768' > "$pilot_dir/Modelfile"
-ollama create "$model" -f "$pilot_dir/Modelfile"
+ssh -NT -o ExitOnForwardFailure=yes \
+  -L "127.0.0.1:19434:${MODEL_SERVER_HOST:?set the remote bind address}:${MODEL_SERVER_PORT:?set the remote model port}" \
+  "${FREE_PI_VLLM_SSH_HOST:?set the approved SSH destination}"
+```
+
+In the original terminal, set `MODEL_TAG` to the approved model ID reported by the
+forwarded service. Run each gate with a fresh evidence directory. Both
+pre-registered expectations stay outside the model prompt.
+
+```bash
+endpoint=http://127.0.0.1:19434/v1/chat/completions
 uv run --no-sync python -m experiments.pi_article.pilot \
-  --gate article --model "$model" --run "$run_dir" \
-  --schema experiments/pi_article/notice.schema.json --expect 'Sunshine Act Meetings' \
-  --output "$pilot_dir/extraction"
-ollama rm "$model"
+  --gate article --backend vllm --endpoint "$endpoint" --model "${MODEL_TAG:?set the served tag}" \
+  --run "$run_dir" --schema experiments/pi_article/notice.schema.json \
+  --expect 'Sunshine Act Meetings' --max-attempts 14 --output "$pilot_dir/title"
+uv run --no-sync python -m experiments.pi_article.pilot \
+  --gate article --backend vllm --endpoint "$endpoint" --model "$MODEL_TAG" \
+  --run "$run_dir" --schema experiments/pi_article/notice-status.schema.json \
+  --expect 'Closed' --max-attempts 14 --output "$pilot_dir/status"
 ```
 
 `--gate turn` stops after the worker recovers a committed response, reads
@@ -63,7 +84,7 @@ the lease expiration and the service's retry policy intact.
 Inspect `turn-gate.json` for the first successful turn gate and `report.json`
 for the latest state. The report includes the pinned runtime and model identity,
 observed serving context, attempt counts, usage, capture and response digests,
-requested tool names, and number of grounded saved values verified. Model
+requested tool names, recorded call failures, and counts of all grounded saved values and those matching the expected reading. Model
 responses may legitimately stop early. An incomplete extraction fails the
 Article gate even when the turn gate passes. `--gate diagnostic` records the
 terminal status without injecting a crash. Its exit code indicates the diagnostic

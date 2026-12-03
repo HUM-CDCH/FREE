@@ -6,9 +6,10 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from kei_exp.kie.extract.assembly import link_json
-from kei_exp.kie.extract.contexts import value_disagreements
-from kei_exp.kie.extract.durable import digest
+from kei_exp.kie.extract.contexts import scalar_key
+from kei_exp.kie.extract.durable import canonical, digest
 from kei_exp.kie.extract.locate import _bounded, _whole_number, forms
+from kei_exp.kie.extract.pi_strings import require_storable
 from kei_exp.kie.extract.schema import Schema, typed
 from kei_exp.kie.extract.source_batch import source_link
 from kei_exp.kie.extract.source_tools import SourceTools
@@ -45,8 +46,8 @@ class SelectSpan(Arguments):
 class Propose(Arguments):
     field: str
     value: str | int | float | bool
-    anchor: str | None = None
-    segment: str | None = None
+    anchor: str | None = Field(default=None, min_length=1)
+    segment: str | None = Field(default=None, min_length=1)
     ungroundedReason: str | None = Field(default=None, min_length=1)
 
 
@@ -68,6 +69,14 @@ TOOLS = {
 }
 
 
+MAX_READ_BYTES = 8192
+
+
+def read_wire_size(value):
+    # The OpenAI tool message carries the JSON result as a string, so the wire escapes it twice.
+    return len(canonical(canonical(value)).encode("utf-8"))
+
+
 class ArticlePiTools:
     """One generation and schema. Rebuild local state in ledger order with restore before another turn."""
 
@@ -87,21 +96,23 @@ class ArticlePiTools:
         if len(self.nodes) != len(schema.nodes):
             raise ValueError("Pi Article requires unique field IDs")
         self.evidence = evidence
-        self.source = SourceTools(evidence)
+        # A stable page width keeps cellCursor valid even when subsequent turns request different batch sizes.
+        self.source = SourceTools(evidence, read_size=256, cells_per_read=8)
+        self.source_ref = {"generation": evidence.generation, "sourceDigest": evidence.digest, "offsetUnit": "unicode-code-point"}
         self.read_ends: dict[str, int] = {}
         self.cell_cursors: dict[tuple[str, int], int] = {}
         self.anchors: dict[str, dict] = {}
         self.candidates: dict[str, dict] = {}
         self.finished = False
 
-    def execute(self, name: str, arguments: dict, *, capture_id: str | None = None) -> dict:
+    def execute(self, name: str, arguments: dict, *, capture_id: str | None = None, read_bytes: int = MAX_READ_BYTES) -> dict:
         if self.finished:
             raise ValueError("this Article has already finished")
         if name not in TOOLS:
             raise ValueError(f"unsupported Pi Article tool: {name}")
         args = TOOLS[name][0].model_validate(arguments).model_dump(exclude_none=True)
         if name == "read":
-            result = self._read(args)
+            result = self._read(args, read_bytes)
         elif name in {"outline", "search"}:
             result = self.source.call({"op": "grep" if name == "search" else name, **args})
             if "error" in result:
@@ -121,7 +132,8 @@ class ArticlePiTools:
             if len(set(absent)) != len(absent) or missing != set(absent):
                 raise ValueError("account for each field with a proposal or one explicit absent field ID")
             result = {"finished": True, "absentFields": absent}
-        result.update(generation=self.evidence.generation, sourceDigest=self.evidence.digest, offsetUnit="unicode-code-point")
+        result.update(self.source_ref)
+        require_storable(result)
         self.restore(name, arguments, result)
         return result
 
@@ -149,32 +161,41 @@ class ArticlePiTools:
         elif name == "finish":
             self.finished = result["finished"]
 
-    def _read(self, args):
+    def _read(self, args, read_bytes):
         segment, offset = args["segment"], args["offset"]
         if offset > self.read_ends.get(segment, 0) or args["cellCursor"] > self.cell_cursors.get((segment, offset), 0):
             raise ValueError("read the preceding interval before this offset or cell cursor")
         parts, size, cells = [], 0, 0
         cursor = args
-        # SourceTools emits up to 1,200 code points or 64 cells per read.
+        # Reserve the result envelope and charge each serialized part plus its continuation cursor.
+        remaining = read_bytes - read_wire_size({**self.source_ref, "parts": [], "next": None})
         while cursor and size < 3000 and len(parts) < 48 and cells < 64:
             page = self.source.call({"op": "read", **cursor})
             if "error" in page:
                 raise ValueError(page["error"])
             part = {key: page[key] for key in ("segment", "page", "label", "start", "end", "text")}
-            size += len(part["text"])
             if page["cells"]:
                 part["cells"] = page["cells"]
-                cells += len(page["cells"])
             if page["nextCellCursor"] is not None:
                 part["nextCellCursor"] = page["nextCellCursor"]
-                cursor = {"segment": page["segment"], "offset": page["start"], "cellCursor": page["nextCellCursor"]}
+                following = {"segment": page["segment"], "offset": page["start"], "cellCursor": page["nextCellCursor"]}
             elif page["nextOffset"] is not None:
-                cursor = {"segment": page["segment"], "offset": page["nextOffset"]}
+                following = {"segment": page["segment"], "offset": page["nextOffset"]}
             elif page["nextSegment"] is not None:
-                cursor = {"segment": page["nextSegment"], "offset": 0}
+                following = {"segment": page["nextSegment"], "offset": 0}
             else:
-                cursor = None
+                following = None
+            require_storable(part)
+            charge = read_wire_size(part) + 1
+            if charge + read_wire_size(following) > remaining:
+                if not parts:
+                    raise ValueError("the read batch has too little space for this page; call read alone")
+                break
+            remaining -= charge
+            size += len(part["text"])
+            cells += len(page["cells"])
             parts.append(part)
+            cursor = following
         return {"parts": parts, "next": cursor}
 
     def _select(self, args):
@@ -206,9 +227,10 @@ class ArticlePiTools:
             except ValueError as error:
                 # A bad address must never relocate evidence. Give the agent the same
                 # bounded search hints it could request, for an explicit new proposal.
-                matches = self.source.grep(value)["matches"]
+                matches = self.source.call({"op": "grep", "text": value}).get("matches", [])
                 places = list(dict.fromkeys(span["segment"] for match in matches for span in match["spans"]
-                                            if self.read_ends.get(span["segment"], 0) >= span["end"]))
+                                            if self.read_ends.get(span["segment"], 0) >= span["end"]
+                                            and self.evidence.by_id(span["segment"]).text[span["start"]:span["end"]] == value))
                 hint = f" Matching read segments: {', '.join(places)}." if places else ""
                 raise ValueError(f"{error}. Check the selected segment or use search.{hint}") from error
             anchor = selected["anchor"]
@@ -241,8 +263,13 @@ class ArticlePiTools:
         if link is not None and self.run_dir is not None:
             from kei_exp.kie.extract.value_mark import place_links
             place_links([link], self.evidence.passages, self.run_dir / "input.pdf")
+        # For an unlocated reading these are the segments shown to the model, not Evidence anchors.
+        read_in = (list(dict.fromkeys(span["segment"] for span in reference["spans"])) if reference else
+                   [segment for segment, end in self.read_ends.items() if end > 0])
+        if not read_in:
+            raise ValueError("read the source before proposing an ungrounded reading")
         candidate = {"id": identity, "fieldId": node.id, "value": value, "anchor": anchor, "sourceRef": reference,
-                     "evidence": link,
+                     "evidence": link, "readIn": read_in,
                      "generation": self.evidence.generation, "producingCapture": capture, "ungroundedReason": reason}
         return {"candidate": candidate}
 
@@ -262,29 +289,34 @@ class ArticlePiTools:
                             "proposals": [c["value"] for c in self.candidates.values() if c["fieldId"] == n.id]}
                            for n in self.schema.nodes]}
 
-    def _values(self):
-        candidates = list(self.candidates.values())
-        readings = [{self.nodes[c["fieldId"]].name: c["value"]} for c in candidates]
-        fields, conflicts, links = {}, [], []
-        for field in self._status()["fields"]:
-            values = list(dict.fromkeys(field["proposals"]))
-            name = field["name"]
-            fields[name] = values[0] if len(values) == 1 else None
-            if len(values) > 1:
-                conflicts.append({"path": [name]})
-            else:
-                links.extend(c["evidence"] for c in candidates if c["fieldId"] == field["id"] and c["evidence"])
-        return fields, links, value_disagreements(readings, conflicts, self.schema.nodes)
-
     def provisional_values(self):
-        """Arguments for retained.publish_values after a committed proposal."""
-        fields, links, disagreements = self._values()
-        return {"scope": "document", "fields": fields, "links": links, "disagreements": disagreements,
-                "field_ids": {c["fieldId"] for c in self.candidates.values()}, "complete": False}
+        return proposal_values(self.schema, self.candidates.values())
 
     def artifact(self):
         if not self.finished:
             raise ValueError("no accepted finish")
-        fields, links, disagreements = self._values()
-        return {"strategy": "article", "records": [fields], "evidence": links, "disagreements": disagreements,
+        result = self.provisional_values()
+        return {"strategy": "article", "records": [result["fields"]], "evidence": result["links"],
+                "disagreements": result["disagreements"],
                 "piCandidates": list(self.candidates.values()), "completeness": {"processing": True}, "complete": False}
+
+def proposal_values(schema, candidates):
+    """Compile the same provisional projection from a live session or from its committed proposals alone."""
+    fields, links, conflicts, produced = {}, [], [], set()
+    for node in schema.nodes:
+        alternatives = {}
+        for candidate in candidates:
+            if candidate["fieldId"] != node.id:
+                continue
+            produced.add(node.id)
+            value = candidate["value"]
+            group = alternatives.setdefault(scalar_key(value), {"value": value, "segments": {}})
+            group["segments"].update(dict.fromkeys(candidate["readIn"]))
+            if candidate["evidence"]:
+                links.append(candidate["evidence"])
+        readings = [{"value": a["value"], "segments": list(a["segments"])} for a in alternatives.values()]
+        fields[node.name] = readings[0]["value"] if len(readings) == 1 else None
+        if len(readings) > 1:
+            conflicts.append({"path": [node.id], "names": [node.name], "alternatives": readings})
+    return {"scope": "document", "fields": fields, "links": links, "disagreements": conflicts,
+            "field_ids": produced, "complete": False}

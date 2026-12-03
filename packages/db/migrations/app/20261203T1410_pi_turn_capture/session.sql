@@ -129,4 +129,5 @@ BEGIN
     RETURNING * INTO latest;
   RETURN CASE WHEN action = 'tool' THEN receipt ELSE to_jsonb(latest.digest) END;
 END $$;
+ALTER FUNCTION extraction_runtime.pi_session(uuid,uuid,integer,text,jsonb) OWNER TO free_extraction_runtime;
 REVOKE ALL ON FUNCTION extraction_runtime.pi_session(uuid,uuid,integer,text,jsonb) FROM PUBLIC;
