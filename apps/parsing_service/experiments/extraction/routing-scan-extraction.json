@@ -1,0 +1,37 @@
+{
+  "task": "One positive printed question-value association per unique real Italian XFUND validation scan. Include every case in the preregistered manifest. One extraction with no target-aware retries.",
+  "source": "Input exclusively from the independent Italian Tesseract OCR. Preserve lines in order; one Passage Text per nonblank line, with exact line text and its own box, one page. Treat page pixels as coordinate units of an image-only experiment at 72 dpi for comparison to original human pixel boxes; coordinates are not physical PDF units.",
+  "recordDescription": "Un modulo italiano acquisito da una scansione.",
+  "field": {
+    "id": "value",
+    "name": "value",
+    "type": "verbatim-string",
+    "evidencePolicy": "quoted"
+  },
+  "description": "{question} Riporta soltanto il valore stampato associato a questa etichetta, rispettando esattamente il testo della sorgente OCR. Se il valore manca o risulta illeggibile, lascia il campo vuoto.",
+  "options": {
+    "strategy": "article",
+    "article": {
+      "reading": "source_spans",
+      "grounding_overflow": "windows",
+      "document_overflow": "batches"
+    }
+  },
+  "serving": {
+    "preset": "Supplied as a local frozen llama.cpp preset; the original single-slot CUDA run used the same GGUF and build as the QASPER cohort.",
+    "slots": 1,
+    "context": 8192,
+    "seed": 42,
+    "temperature": 0,
+    "prompt_cache": false,
+    "warmup": "One fixed synthetic Italian form outside the cohort. Excluded from aggregate."
+  },
+  "metrics": {
+    "text": "Strict match and normalized exact match per case; normalize Unicode NFKC, casefold, trim and collapse all whitespace. Preserve punctuation, accents and digits. Empty or missing result = abstention, thrown processing exception = separate error; both score 0 on all-case accuracy.",
+    "box": "For each output with an evidence link, score pixel IoU of its primary returned segment bbox with its human answer_box. Additionally score IoU of the enclosing box of all Tesseract word boxes touched by verified character spans. Never align by searching gold/prediction text. Report median among available, counts IoU>=0.5 over all, joint normalized exact+IoU>=0.5. Missing boxes count as failures in rates. Refit is an evaluation diagnostic, not a product-issued mark.",
+    "ocr": "After generation only, measure diagnostic normalized exact gold present as a contiguous substring in OCR lines joined by spaces; report separately from extraction accuracy.",
+    "cost": "Record actual chat requests, cache tokens, input/output token usage and wall/HTTP time per image. Median and total for cohort; split metrics; OCR time excluded and reported separately if available.",
+    "privacy": "No external calls. Private records, OCR and gold remain under ignored artifacts. Release aggregate results only."
+  },
+  "arm_history": "The initial quoted string arm ran first. Inspection of its source_batch_version showed that the archival type was required for selecting text by source address. The second arm changes only the declared field type. Both keep every registered case, the same prompt and the original scoring rules. Aggregate baseline results were visible before the type correction."
+}
