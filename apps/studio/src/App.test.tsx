@@ -1464,11 +1464,13 @@ describe('reopened Source Document workspace', () => {
       openRailView('Results')
       fireEvent.click(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' }))
       const pane = screen.getByLabelText('Parsed Markdown').parentElement!
-      if (!shown) fireEvent.click(screen.getByRole('button', { name: 'Evidence marks' }))
+      if (!shown) fireEvent.click(screen.getByRole('button', { name: 'Highlight everything' }))
       fireEvent.click(await screen.findByRole('button', { name: /^To check parish Rome/ }))
       if (from === 'Results') {
         // Close and choose it again: reach its own mark, not the first value in a shared anchor.
         fireEvent.click(screen.getByRole('button', { name: /^To check parish Rome/ }))
+        // Deselected, every mark shows again, unless the switch was turned off.
+        expect(screen.getByRole('button', { name: 'Highlight everything' })).toHaveAttribute('aria-pressed', String(shown))
         const target = [...pane.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')].find(element => element.textContent === 'Rome')
         reveal.mockClear()
         fireEvent.click(screen.getByRole('button', { name: /^To check parish Rome/ }))
@@ -1478,6 +1480,12 @@ describe('reopened Source Document workspace', () => {
       } else {
         const row = document.querySelector<HTMLElement>('[data-result-key="place"]')!
         fireEvent.click(row.closest('section')!.querySelector('button[aria-expanded]')!)
+        // The selection isolates its own marks; switching "Highlight everything" back on shows the others again.
+        const highlightAll = screen.getByRole('button', { name: 'Highlight everything' })
+        expect(highlightAll).toHaveAttribute('aria-pressed', 'false')
+        expect(screen.queryByRole('button', { name: 'place: Paris' })).not.toBeInTheDocument()
+        fireEvent.click(highlightAll)
+        expect(highlightAll).toHaveAttribute('aria-pressed', 'true')
         reveal.mockClear()
         // A value can have several marks. Clicking the later one must not jump the source back to its first.
         fireEvent.click(screen.getAllByRole('button', { name: 'place: Paris' })[1]!)
@@ -1487,6 +1495,9 @@ describe('reopened Source Document workspace', () => {
         expect(selectedRow.querySelector('button')).toHaveFocus()
       }
       expect(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' })).toHaveAttribute('aria-pressed', 'true')
+      // Markdown, as PDF, draws marks only while the rail is on Results.
+      openRailView('Template')
+      expect(pane.querySelector('.evidence-mark')).toBeNull()
     } finally {
       reveal.mockRestore()
     }

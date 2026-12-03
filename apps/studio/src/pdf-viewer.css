@@ -281,7 +281,7 @@ button.evidence-mark[data-name] { position: relative; }
 button.evidence-mark[data-name].hovered:hover::after { content: attr(data-name); position: absolute; left: 0; bottom: calc(100% + 4px);
   z-index: 6; padding: 2px 6px; border-radius: 3px; background: var(--color-ink); color: var(--color-canvas);
   font: 600 11px/1.3 var(--font-sans); white-space: nowrap; pointer-events: none; animation: evidence-mark-name 0.12s 0.4s both; }
-/* The "Evidence marks" switch hides every mark but the selected one. */
+/* With "Highlight everything" off, or isolating a selection, every mark but the selected one is hidden. */
 .evidence-marks-off .evidence-mark:not(.selected):not(.parsed-evidence-focus) { display: none; }
 /* On the PDF a mark lies over the page's own text, so an alpha fill of a pale token washes the ink out. Multiply
    tints the paper and never lightens the ink, however many marks stack. */
@@ -308,7 +308,7 @@ button.evidence-mark[data-name].hovered:hover::after { content: attr(data-name);
 .pdf-viewer .evidence-value-mark:is(.hovered, .selected) { background: color-mix(in srgb, var(--color-ev) 30%, var(--color-ev-soft)); }
 .evidence-marks-off .evidence-value-mark:not(.selected) { display: none; }
 /* A Catalog record's block while its run goes on: drawn as an Evidence mark (it carries `evidence-mark` too, so the
-   fill, the underline, the blend and the "Evidence marks" switch are the marks' own) in a light blue no field has,
+   fill, the underline, the blend and the "Highlight everything" switch are the marks' own) in a light blue no field has,
    under every mark and taking no pointer. Dashed with a "Preview" tag while the record's limits can still change (the
    marks' `preview`), underlined with its record's name once they are settled; its tag sits where it begins. In the
    Markdown view it lies inside the Evidence mark of its text, so it multiplies there too and never covers that fill. */

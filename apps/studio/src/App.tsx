@@ -24,6 +24,8 @@ import {
 import { useEvidenceOverlays } from './useEvidenceOverlays'
 import { markValueId } from './durableRailModel'
 import { createSelectionChannel } from './selectionChannel'
+import { useMachine } from '@xstate/react'
+import { highlightMachine } from './highlightMachine'
 import { scrollWithinPane } from './scrollWithinPane'
 import DocumentMarkdown from './DocumentMarkdown'
 import { durableRequest, durableRoot, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
@@ -808,7 +810,12 @@ export function DocumentWorkspace({
   const [selection] = useState(createSelectionChannel)
   const markdownContainerRef = useRef<HTMLDivElement>(null)
   const evidenceOverviewRef = useRef<HTMLDivElement>(null)
-  const [marksShown, setMarksShown] = useState(true)
+  // "Highlight everything" shows every value's marks; selecting a value isolates its own (highlightMachine).
+  const [highlight, sendHighlight] = useMachine(highlightMachine)
+  const marksShown = highlight.matches('everything')
+  const selectedMark = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks?.selected ?? null)
+  // A layout effect, so a new selection never paints among every mark first.
+  useLayoutEffect(() => { sendHighlight({ type: selectedMark ? 'select' : 'deselect' }) }, [selectedMark, sendHighlight])
   // A value link asks Results for its value once per arrival, as soon as its Extraction is known. Leaving it, or
   // another value, withdraws an ask not taken yet; a layout effect, so before Results' effects in the same commit.
   const routedKey = routedValue?.key ?? null, routedExtractionId = routedValue?.extractionId ?? null
@@ -1282,9 +1289,9 @@ export function DocumentWorkspace({
               )}
               {/* One group, so a narrow pane wraps both to the next row together, still at the far end. */}
               <div className="view-controls ml-auto flex shrink-0 items-center gap-2">
-              <button type="button" aria-label="Evidence marks" title="Evidence marks" aria-pressed={marksShown} onClick={() => setMarksShown((shown) => !shown)}
+              <button type="button" aria-label="Highlight everything" title="Highlight everything" aria-pressed={marksShown} onClick={() => sendHighlight({ type: 'toggle' })}
                 className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent aria-pressed:text-ink">
-                <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Evidence marks</span>
+                <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Highlight everything</span>
               </button>
               <SegmentedControl aria-label="Document view" value={documentView} onChange={setDocumentView}
                 options={[{ value: 'pdf', label: 'PDF' }, { value: 'markdown', label: 'Markdown' }]} />
@@ -1307,7 +1314,7 @@ export function DocumentWorkspace({
                     rail is open. */}
                 {documentView === 'markdown' && (
                   <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
-                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen} marksShown={marksShown} onSelect={selectMark} />
+                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} onSelect={selectMark} />
                   </div>
                 )}
               </div>

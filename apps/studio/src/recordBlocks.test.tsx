@@ -124,7 +124,7 @@ it('the Markdown view highlights a record\'s lines inside the Evidence mark of t
   fireEvent.click(second)
   expect(onSelect).toHaveBeenCalledWith(['value'], mark)
   expect(screen.getByLabelText('Parsed Markdown')).toHaveTextContent('# Catalogue 1 Vase 𝔸 réd 2 Bowl blue found at the north wall')
-  // The "Evidence marks" switch clears the highlights with the marks.
+  // "Highlight everything" off clears the highlights with the marks.
   rerender(<DocumentMarkdown markdown={markdown} document={document} selection={selection} extractionId="x" marksShown={false} onSelect={onSelect} />)
   expect(screen.queryByRole('group')).toBeNull()
 })

@@ -689,7 +689,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         style:'preview',color:fieldColor(fieldOrder,preview.field)})
       savedLinks.push({key:preview.key,link:preview.link})
     }
-    // Every value's marks stay on the source; the chosen one is emphasized among them, not shown alone.
+    // Every value's marks are published with the chosen one; the workspace's "Highlight everything" decides which show.
     // Record blocks go beside the links, never among them: they are no Evidence, and nothing selects them.
     selection.publish({marks:{describe,selected:activeQueueKey,savedLinks,extractionId:id,records:blocks}})
   },[model,page,selection,review,document,blocks,id,activeQueueKey,fieldOrder,previews,displayed])
