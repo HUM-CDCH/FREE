@@ -188,8 +188,13 @@ export type ActiveSettings = z.output<typeof activeSettingsSchema>
 // The pilot persists these pins on its app-side history row. Only the response schema accepts them.
 const budgetLimit = z.number().int().min(1).max(999_999_999)
 const digest = z.string().regex(/^[a-f0-9]{64}$/)
+const versionNumber = '(?:0|[1-9][0-9]*)'
+const release = [versionNumber, versionNumber, versionNumber].join('\\.')
+const prereleaseId = `(?:${versionNumber}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)`
+const semver = new RegExp(String.raw`^${release}(?:-${prereleaseId}(?:\.${prereleaseId})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 const piResources = z.object({
-  modelDigest: digest, runnerDigest: digest, nodeVersion: z.string().min(1), serverVersion: z.string().min(1),
+  modelDigest: digest, runnerDigest: digest,
+  nodeVersion: z.string().regex(new RegExp(`^v${release}$`)), serverVersion: z.string().regex(semver),
 }).strict()
 const piLimits = z.object({
   version: z.literal(1), sdk: z.literal('1.7.0'), contextTokens: budgetLimit, maxAttempts: budgetLimit, maxTokens: budgetLimit,

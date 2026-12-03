@@ -58,13 +58,11 @@ def model_resources(endpoint: str, model: str):
     return {"modelDigest": matches[0], "serverVersion": version}
 
 
-def resource_pins(endpoint: str, model: str, policy="ollama:qwen2.5:utf8-v1"):
+def resource_pins(endpoint: str, model: str, policy="ollama:qwen2.5:utf8-v1", *, attestation_socket=None):
     from . import pi_vllm
     if policy == pi_vllm.POLICY:
-        with requests.Session() as session:
-            session.trust_env = False
-            remote = pi_vllm.vllm_resources(_local_base(endpoint), model,
-                                            lambda base, path: _metadata(session, base, path))
+        from .pi_vllm_broker import request_pins
+        remote = request_pins(endpoint, model, attestation_socket)
     elif policy == "ollama:qwen2.5:utf8-v1":
         remote = model_resources(endpoint, model)
     else:

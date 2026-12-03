@@ -73,7 +73,7 @@ def test_refuse_catalog_reselection_and_model_drift(selection):
 ])
 def test_pi_cannot_complete_empty_historical_or_paused_work(monkeypatch, selection, intent, passages, historical):
     lease = SimpleNamespace(state={"selection": selection, "intent": intent, "generation": 1},
-                            call=lambda routine, *_: {"tools": []} if routine == "pi_session" else {"configuration": {}})
+                            call=lambda routine, *_: [] if routine == "pi_session" else {"configuration": {}})
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
     monkeypatch.setattr(worker, "coordinator", lambda: None)
     monkeypatch.setattr(worker, "effective", lambda *_: (None, None))

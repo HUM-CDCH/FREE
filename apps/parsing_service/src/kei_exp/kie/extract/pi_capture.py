@@ -1,6 +1,6 @@
 """Pi's composer-v2 turn in the FREE call registry. Only the DBOS child sends the frozen request."""
 from dataclasses import asdict
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 import json
 from time import monotonic
 from uuid import uuid4
@@ -17,6 +17,8 @@ from kei_exp.kie.extract.pi_strings import require_storable
 from kei_exp.kie.extract.pi_vllm import POLICY as VLLM_POLICY
 
 POLICY = "ollama:qwen2.5:utf8-v1"
+# Reserve room for the tool name, arguments and stop tokens on a nearly full vLLM turn.
+MIN_STRUCTURED_OUTPUT = 64
 
 
 def count_vllm(provider, request, context_tokens):
@@ -58,6 +60,34 @@ def prepare_turn(lease, turn: int, request: dict, purpose: str = "turn") -> dict
     scope = digest(request)
     manifest = {"plannerVersion": 1, "selectionId": selection["id"], "sourceGeneration": lease.state["source"]["generation"],
                 "units": [{"key": key, "scope": scope, "ordinal": turn}], "coverage": {"turn": turn, "purpose": purpose}}
+    context, reserve = pin["contextTokens"], request["max_tokens"]
+    # Repeated counts during feedback selection need only the most recent body.
+    last_wire, last_count = None, None
+
+    def count(body):
+        nonlocal last_wire, last_count
+        wire = canonical(body)
+        if last_wire != wire:
+            last_count = (count_vllm(provider, body, context) if policy == VLLM_POLICY else
+                          ollama_input_bound(wire, len(body["messages"])))
+            last_wire = wire
+        return last_count
+
+    if policy == VLLM_POLICY:
+        # A previous scheduler already assigned this ordinal. Follow its decision without
+        # requesting a token count, even after a crash between either part of a split summary.
+        assigned = lease.call("pi_session", "planned_turn", {"turn": turn})
+        if assigned == "compaction" and purpose != "compaction":
+            return {"compact": True}
+        if assigned is None:
+            if lease.call("heartbeat") != "RUN":
+                raise Boundary()
+            verify_model(provider, pin["resources"])
+            room = context - count(request)
+            if reserve < 2 or room < min(MIN_STRUCTURED_OUTPUT, reserve):
+                if purpose == "compaction" or reserve < 2:
+                    raise ValueError("Pi lacks output context for a useful summary or tool call")
+                return {"compact": True}
     plan = lease.call("publish_plan", str(uuid4()), key, manifest)
     if plan is None:
         raise Boundary()
@@ -67,22 +97,9 @@ def prepare_turn(lease, turn: int, request: dict, purpose: str = "turn") -> dict
         raise Boundary()
     identity = {"composer": 2, "purpose": purpose, "provider": provider, "tokenizer": policy, "baseDigest": scope}
     if capture["input"] is None:
-        if policy == VLLM_POLICY:
+        if policy == VLLM_POLICY and last_count is None:
             # The tokenizer receives the document too. Verify the pinned deployment before sending it.
             verify_model(provider, pin["resources"])
-        context, reserve = pin["contextTokens"], request["max_tokens"]
-        # Repeated counts during feedback selection need only the most recent body.
-        last_wire, last_count = None, None
-
-        def count(body):
-            nonlocal last_wire, last_count
-            wire = canonical(body)
-            if last_wire != wire:
-                last_count = (count_vllm(provider, body, context) if policy == VLLM_POLICY else
-                              ollama_input_bound(wire, len(body["messages"])))
-                last_wire = wire
-            return last_count
-
         if purpose == "compaction":
             examples = []
             omissions = [{"id": correction["id"], "reason": "stage"} for correction in capture["candidates"]]
@@ -90,6 +107,10 @@ def prepare_turn(lease, turn: int, request: dict, purpose: str = "turn") -> dict
             request, examples, omissions = compose_guidance(selection["schemaTree"], capture["candidates"], request,
                                                            count=count, ctx=context, reserve=reserve)
         prompt = count(request)
+        if policy == VLLM_POLICY and (reserve < 2 or context - prompt < min(MIN_STRUCTURED_OUTPUT, reserve)):
+            # A plan can exist without an input if a process died while composing it.
+            # Its assigned purpose is immutable, even when the resumed count is unusable.
+            raise ValueError("Pi lacks output context for the assigned turn")
         if prompt + reserve > context:
             # max_tokens is a ceiling. Preserve the whole transcript and give the model the
             # remaining context rather than failing merely because its configured maximum is large.
@@ -219,7 +240,7 @@ def invoke_turn(lease, capture: str, saved: dict, save_output) -> dict:
             if (message["model"] != provider["model"] or prompt_tokens > budget["counted"]
                     or message["usage"]["output"] > budget["reserve"]):
                 raise ValueError("unexpected Pi response model or usage")
-        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, RecursionError, DecimalException) as exc:
             # Never persist arbitrary exception text (URLs, HTTP headers or intermediary bodies).
             error = type(exc).__name__
             span.add_event("exception", {"exception.type": error})

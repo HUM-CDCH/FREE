@@ -137,3 +137,95 @@ def test_small_context_keeps_room_for_read_after_compaction(monkeypatch, context
     result = pi_bridge.plan_article(lease, source, selection)
     assert result["result"]["completeness"]["processing"] and purposes.count("compaction") >= 1
     assert purposes[-1] == "turn" and next_read is None
+
+
+def test_first_8k_table_read_progresses_with_all_cell_coordinates_across_recovery():
+    text = "😀" * 256
+    cells = [TableCell(cell_id=f"r0_c{i}", row=0, column=i, rowspan=1, colspan=1, role="column_header",
+                       bbox_pt=None, text=text[i * 4:i * 4 + 4], start=i * 4, end=i * 4 + 4) for i in range(64)]
+    p, = passages([text])
+    table = PageTable(rows=1, columns=64, cells=cells, producer="fixture")
+    source = replace(evidence([replace(p, table=table)]), digest="0" * 64)
+    domain = ArticlePiTools(source, schema())
+    cursor = {"segment": p.id}
+    receipts, seen_cells, seen_text = [], [], {}
+    for turn in range(80):
+        allowance = 2048 if turn % 2 == 0 else 1024
+        result = domain.execute("read", cursor, read_bytes=allowance)
+        assert read_wire_size(result) <= allowance
+        for part in result["parts"]:
+            assert text[part["start"]:part["end"]] == part["text"]
+            seen_text.update(zip(range(part["start"], part["end"]), part["text"]))
+            seen_cells.extend((c["id"], c["start"], c["end"]) for c in part["cells"])
+        receipts.append((cursor, result))
+        cursor = result["next"]
+        if cursor is None:
+            break
+        domain = ArticlePiTools(source, schema())
+        for args, saved in receipts:
+            domain.restore("read", args, saved)
+        assert domain.execute("status", {})["nextUnread"] == cursor
+    assert cursor is None and "".join(seen_text.values()) == text
+    assert seen_cells == [(c.cell_id, c.start, c.end) for c in cells]
+
+
+def test_small_tool_shares_page_navigation_and_status_without_losing_rows():
+    blocks = passages([f"needle text {i}" for i in range(32)])
+    items = [replace(p, page=i + 1, label="Title") for i, p in enumerate(blocks)]
+    fields = [{"id": f"f{i}", "name": f"field {i}", "type": "string"} for i in range(24)]
+    domain = ArticlePiTools(evidence(items), schema(*fields))
+    cases = [("search", {"text": "needle"}, "matches"), ("outline", {}, "entries"), ("status", {}, "fields")]
+    for name, args, key in cases:
+        cursor, rows = 0, []
+        while cursor is not None:
+            page = domain.execute(name, {**args, "cursor": cursor}, read_bytes=650)
+            assert read_wire_size(page) <= 650
+            rows.extend(page[key])
+            cursor = page.get("nextCursor")
+            assert cursor is None or cursor == len(rows)
+        if name == "search":
+            assert [item["spans"][0]["segment"] for item in rows] == [p.id for p in items]
+        elif name == "outline":
+            assert [item["segment"] for item in rows] == [p.id for p in items]
+        else:
+            assert [item["id"] for item in rows] == [f["id"] for f in fields]
+    assert domain.execute("status", {})["nextUnread"] == {"segment": items[0].id, "offset": 0}
+
+
+@pytest.mark.slow
+def test_first_mixed_navigation_batch_fits_an_8k_turn(monkeypatch):
+    from kei_exp.kie.extract.pi_compaction import ollama_input_bound
+
+    items = [replace(p, page=i + 1, label='Title')
+             for i, p in enumerate(passages(['needle ' + '漢😀' * 100] * 24))]
+    fields = [{'id': f'f{i}', 'name': f'field {i}', 'type': 'string'} for i in range(24)]
+    domain = ArticlePiTools(evidence(items), schema(*fields))
+    start = {'type': 'start', 'instructions': pi_bridge.INSTRUCTIONS, 'prompt': 'Read the source.',
+             'model': {'id': 'fixture', 'contextWindow': 8192, 'maxTokens': 2048},
+             'tools': domain.definitions, 'sessionId': 'paged-navigation'}
+    names = [('outline', {}), ('search', {'text': 'needle'}), ('status', {})]
+    results = []
+
+    def apply(capture, name, call_id, args, execute):
+        receipt = execute()
+        assert receipt['ok'] and receipt['value']['nextCursor'] > 0
+        results.append(receipt['value'])
+        return receipt
+
+    def prepare(lease, turn, request, *, purpose):
+        assert purpose == 'turn'
+        if turn == 1:
+            assert len(results) == 3 and sum(map(read_wire_size, results)) <= 2048
+            assert ollama_input_bound(canonical(request), len(request['messages'])) < 8192
+            return {'capture': 'next', 'response': None}
+        calls = [{'type': 'function', 'id': name, 'function': {'name': name, 'arguments': json.dumps(args)}}
+                 for name, args in names]
+        response = {'created': 1, 'model': 'fixture', 'choices': [{'finish_reason': 'tool_calls',
+                    'message': {'role': 'assistant', 'tool_calls': calls}}],
+                    'usage': {'prompt_tokens': 9, 'completion_tokens': 4, 'total_tokens': 13}}
+        return {'capture': 'mixed', 'response': response}
+
+    monkeypatch.setattr(pi_bridge, 'prepare_turn', prepare)
+    journal = SimpleNamespace(apply_tool=apply, checkpoint=lambda *args: None)
+    result = pi_bridge.drive_session(None, domain, journal, start, {'entries': [], 'turn': 0})
+    assert result['pending'] == ['next']

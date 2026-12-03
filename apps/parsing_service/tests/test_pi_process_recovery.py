@@ -16,7 +16,7 @@ from dbos import DBOSClient, WorkflowSerializationFormat
 
 from kei_exp.kie.extract.pi_capture import POLICY
 from kei_exp.kie.extract.pi_resources import local_resources
-from experiments.pi_article.pilot import app_fixture
+from experiments.pi_article.pilot import app_fixture, grounded_values, read_wire, review_export_counts
 from tests.helpers.kei_worker import WorkerProcess
 from tests.test_durable_entry_reuse_postgres import seed, write_source
 from tests.test_durable_workflow_recovery import until
@@ -179,9 +179,9 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
             assert value["fieldId"] == "title" and value["modelValue"] == "Étoile"
             assert [r["callId"] for (r,) in receipts()] == ["read", "first-anchor", "second-anchor", "first-proposal"]
             decision = {"action": "EDITED", "value": "Researcher's title", "snapshotVersion": saved,
-                        "expectedRevision": 0, "evidence": [], "included": False}
+                        "expectedRevision": 0, "evidence": []}
             edit = app("edit", extraction=extraction, valueId=value["id"], decision=decision)
-            assert edit["revision"] == 1
+            assert edit["revision"] == 1 and edit["included"] is True
             app("pause", extraction=extraction)
             os.kill(first.pid, signal.SIGKILL)
             assert first.wait(timeout=10) == -signal.SIGKILL
@@ -220,10 +220,20 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
             assert [r["callId"] for r in end] == ["read", "first-anchor", "second-anchor", "first-proposal", "second-proposal", "place-one", "place-two", "finish"]
             candidates = [r["result"]["value"]["candidate"] for r in end if r["name"] == "propose"]
             assert len({c["id"] for c in candidates}) == 4 and len({c["producingCapture"] for c in candidates}) == 1
-            captured = db.execute("""SELECT i.request->>'wire' FROM extraction_runtime.input i
+            wire_rows = read_wire(db, extraction)
+            grounded = grounded_values(db, extraction, source, [r for r in wire_rows if r[2] and r[2]['calls'][0]['ok']])
+            assert review_export_counts(database, {**ids, 'account': owner}, grounded, pin, '1872', 'year') == {
+                'appReviewExpectedGroundedValues': 1, 'appExportExpectedGroundedValues': 1}
+            assert reviewed["correction"]["decision"]["included"] is True
+            captured = db.execute("""SELECT i.request->>'wire', i.request->'examples' FROM extraction_runtime.input i
                 JOIN extraction_runtime.capture c USING (id) WHERE c."extractionId"=%s
                 ORDER BY (c.descriptor->>'ordinal')::integer""", (extraction,)).fetchall()
-            assert [wire.encode() for (wire,) in captured] == wires
+            assert [wire.encode() for wire, _ in captured] == wires
+            assert all(examples == [] for _, examples in captured[:-1])
+            guidance, = captured[-1][1]
+            assert (guidance["id"], guidance["fieldId"], guidance["value"]) == (edit["id"], "title", decision["value"])
+            assert decision["value"] in json.loads(wires[-1])["messages"][0]["content"]
+            assert all(decision["value"].encode() not in wire for wire in wires[:-1])
             assert "🏺 e\u0301".encode() in wires[-1]
             assert requests == [[], ["read"], ["read", "first-anchor", "second-anchor"],
                                 ["read", "first-anchor", "second-anchor", "first-proposal", "second-proposal", "place-one", "place-two"]]

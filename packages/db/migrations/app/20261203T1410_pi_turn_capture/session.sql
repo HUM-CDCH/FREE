@@ -29,10 +29,28 @@ DECLARE
   base_manifest jsonb;
 BEGIN
   h := extraction_runtime.authorized(p_extraction, p_attempt, epoch);
+  -- A failed attempt can have no admitted Pi session. Read just its publishable tool results,
+  -- scoped by the authorized head, without materializing the SDK transcript or other tool output.
+  IF action = 'proposals' THEN
+    RETURN (SELECT coalesce(jsonb_agg(p.manifest#>'{receipt,result,value}' ORDER BY (p.manifest->>'seq')::integer), '[]'::jsonb)
+      FROM extraction_runtime.plan p WHERE p."extractionId" = h.id AND p.generation = h.generation
+        AND p.manifest->>'selectionId' = h."selectionId"::text AND starts_with(p.stage, 'pi-session:tool:')
+        AND p.manifest#>>'{receipt,name}' = 'propose' AND p.manifest#>'{receipt,result,ok}' = 'true'::jsonb);
+  END IF;
   IF h.strategy <> 'ARTICLE' OR NOT EXISTS (
     SELECT FROM extraction_runtime.selection s WHERE s.id = h."selectionId" AND s."extractionId" = h.id
       AND s.method->'pi'->'version' = '1'::jsonb AND s.method->'pi'->>'sdk' = '1.7.0'
   ) THEN RAISE EXCEPTION 'selection did not admit Pi' USING ERRCODE = '22023'; END IF;
+
+  IF action = 'planned_turn' THEN
+    IF jsonb_typeof(data->'turn') IS DISTINCT FROM 'number' OR data - 'turn' <> '{}'::jsonb
+      OR data->>'turn' !~ '^(0|[1-9][0-9]*)$' THEN
+      RAISE EXCEPTION 'invalid Pi turn ordinal' USING ERRCODE='22023';
+    END IF;
+    RETURN (SELECT p.manifest#>'{coverage,purpose}' FROM extraction_runtime.plan p
+      WHERE p."extractionId" = h.id AND p.generation = h.generation
+        AND p.manifest->>'selectionId' = h."selectionId"::text AND p.stage = 'pi-turn:' || (data->>'turn'));
+  END IF;
 
   IF action IN ('load', 'checkpoint') THEN
     SELECT p.* INTO latest FROM extraction_runtime.plan p

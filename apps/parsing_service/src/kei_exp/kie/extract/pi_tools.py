@@ -62,7 +62,7 @@ TOOLS = {
     "select_span": (SelectSpan, "Anchor read text. Offsets count Unicode code points. For a table cell, specify cell."),
     "propose": (Propose, "Save a scalar by field ID. For an exact string, pass its read segment ID and value. "
                           "Otherwise pass an anchor or ungroundedReason. Preserve alternatives for review."),
-    "status": (Arguments, "Show requested fields, proposals and the next unread source interval."),
+    "status": (Outline, "Page through fields, proposals and the next unread interval."),
     "finish": (Finish, "After reading and assessing the entire source, finish alone. List explicitly absent field IDs."),
 }
 
@@ -73,6 +73,22 @@ MAX_READ_BYTES = 8192
 def read_wire_size(value):
     # The OpenAI tool message carries the JSON result as a string, so the wire escapes it twice.
     return len(canonical(canonical(value)).encode("utf-8"))
+
+
+def tool_feedback(name, record, allowance):
+    """Keep the complete receipt durable; avoid echoing large mutations or validation errors into the next turn."""
+    value = record["value"] if record["ok"] else {"error": record["error"]}
+    if read_wire_size(value) <= allowance:
+        return value
+    if not record["ok"]:
+        return {"error": "Tool failed; retry this call alone with corrected arguments."}
+    if name == "select_span":
+        return {"anchor": value["anchor"]}
+    if name == "propose":
+        return {"candidate": {"id": value["candidate"]["id"]}}
+    if name == "finish":
+        return {"finished": True}
+    return value  # read, search, outline and status enforce their limit before the receipt is produced.
 
 
 class ArticlePiTools:
@@ -94,8 +110,11 @@ class ArticlePiTools:
         if len(self.nodes) != len(schema.nodes):
             raise ValueError("Pi Article requires unique field IDs")
         self.evidence = evidence
+        self.source_incomplete = bool(any(p.text.strip() for p in evidence.withheld) or evidence.order_issues
+                                 or not any(p.text.strip() for p in evidence.passages)
+                                 or any(p.status != "ok" for p in evidence.passages))
         # A stable page width keeps cellCursor valid even when subsequent turns request different batch sizes.
-        self.source = SourceTools(evidence, read_size=256, cells_per_read=8)
+        self.source = SourceTools(evidence, read_size=256, cells_per_read=8, table_read_size=128)
         self.source_ref = {"generation": evidence.generation, "sourceDigest": evidence.digest, "offsetUnit": "unicode-code-point"}
         self.read_ends: dict[str, int] = {}
         self.cell_cursors: dict[tuple[str, int], int] = {}
@@ -122,12 +141,18 @@ class ArticlePiTools:
             result = self.source.call({"op": "grep" if name == "search" else name, **args})
             if "error" in result:
                 raise ValueError(result["error"])
+            result = self._page(result, "matches" if name == "search" else "entries", args["cursor"], read_bytes)
         elif name == "select_span":
             result = self._select(args)
         elif name == "propose":
             result = self._propose(args, capture_id)
         elif name == "status":
-            result = self._status()
+            status = self._status()
+            cursor = args["cursor"]
+            if cursor > len(status["fields"]):
+                raise ValueError("cursor exceeds status")
+            status["fields"] = status["fields"][cursor:]
+            result = self._page(status, "fields", cursor, read_bytes)
         else:
             status = self._status()
             if status["nextUnread"] is not None or status["sourceIncomplete"]:
@@ -166,39 +191,67 @@ class ArticlePiTools:
         elif name == "finish":
             self.finished = result["finished"]
 
+    def _page(self, result, key, start, allowance):
+        rows = result[key]
+        # Page at complete source/field boundaries. The absolute cursor addresses the first omitted item.
+        for count in range(min(len(rows), 16), -1, -1):
+            if not count and rows:
+                break
+            page = {**result, key: rows[:count]}
+            if count < len(rows):
+                page["nextCursor"] = start + count
+            if read_wire_size({**self.source_ref, **page}) <= allowance:
+                return page
+        # Drop optional display details before refusing a singleton. Canonical addresses and field identity stay intact.
+        if rows:
+            brief = {**rows[0]}
+            if key == "matches":
+                brief.pop("preview", None)
+            elif key == "entries":
+                brief.pop("title", None)
+            else:
+                brief["proposalCount"] = len(brief.pop("proposals"))
+            page = {**result, key: [brief], "nextCursor": start + 1 if len(rows) > 1 else result.get("nextCursor")}
+            if read_wire_size({**self.source_ref, **page}) <= allowance:
+                return page
+        raise ValueError("tool result exceeds its share of this batch; call it alone with a narrower query or schema")
+
     def _read(self, args, read_bytes):
         segment, offset = args["segment"], args["offset"]
         if offset > self.read_ends.get(segment, 0) or args["cellCursor"] > self.cell_cursors.get((segment, offset), 0):
             raise ValueError("read the preceding interval before this offset or cell cursor")
         parts, size, cells = [], 0, 0
         cursor = args
-        # Reserve the result envelope and charge each serialized part plus its continuation cursor.
-        remaining = read_bytes - read_wire_size({**self.source_ref, "parts": [], "next": None})
         while cursor and size < 3000 and len(parts) < 48 and cells < 64:
+            # Keep each table window stable across retries at different batch sizes. The cell cursor
+            # indexes this canonical window; fewer cells may be sent without skipping the rest.
             page = self.source.call({"op": "read", **cursor})
             if "error" in page:
                 raise ValueError(page["error"])
             part = {key: page[key] for key in ("segment", "page", "label", "start", "end", "text")}
-            if page["cells"]:
-                part["cells"] = page["cells"]
-            if page["nextCellCursor"] is not None:
-                part["nextCellCursor"] = page["nextCellCursor"]
-                following = {"segment": page["segment"], "offset": page["start"], "cellCursor": page["nextCellCursor"]}
-            elif page["nextOffset"] is not None:
-                following = {"segment": page["segment"], "offset": page["nextOffset"]}
-            elif page["nextSegment"] is not None:
-                following = {"segment": page["nextSegment"], "offset": 0}
+            visible = page["cells"]
+            for count in (range(len(visible), 0, -1) if visible else (0,)):
+                cell_cursor = cursor.get("cellCursor", 0) + count if count < len(visible) else page["nextCellCursor"]
+                if count:
+                    part["cells"] = visible[:count]
+                if cell_cursor is not None:
+                    part["nextCellCursor"] = cell_cursor
+                    following = {"segment": page["segment"], "offset": page["start"], "cellCursor": cell_cursor}
+                elif page["nextOffset"] is not None:
+                    following = {"segment": page["segment"], "offset": page["nextOffset"]}
+                elif page["nextSegment"] is not None:
+                    following = {"segment": page["nextSegment"], "offset": 0}
+                else:
+                    following = None
+                if read_wire_size({**self.source_ref, "parts": [*parts, part], "next": following}) <= read_bytes:
+                    break
             else:
-                following = None
-            require_storable(part)
-            charge = read_wire_size(part) + 1
-            if charge + read_wire_size(following) > remaining:
                 if not parts:
                     raise ValueError("the read batch has too little space for this page; call read alone")
                 break
-            remaining -= charge
+            require_storable(part)
             size += len(part["text"])
-            cells += len(page["cells"])
+            cells += count
             parts.append(part)
             cursor = following
         return {"parts": parts, "next": cursor}
@@ -261,7 +314,8 @@ class ArticlePiTools:
                 if len(selected["spans"]) != 1 or not _bounded(text, a, b) or (
                         node.type != "boolean" and not _whole_number(text, a, b, raw.startswith(("-", "+")))):
                     raise ValueError("the selection is a fragment of a printed value")
-            link = link_json(source_link((node.name,), {**selected, "value": raw, "cell": cell}, self.source, raw=True))
+            link = link_json(source_link((node.name,), {**selected, "value": raw, "cell": cell}, self.source,
+                                         raw=True, allow_table_fragment=True))
         identity = digest([self.evidence.digest, node.id, value, anchor])
         if identity in self.candidates:
             return {"candidate": self.candidates[identity]}
@@ -285,10 +339,7 @@ class ArticlePiTools:
             cell = self.cell_cursors.get((next_read["segment"], next_read["offset"]))
             if cell:
                 next_read["cellCursor"] = cell
-        source_incomplete = bool(any(p.text.strip() for p in self.evidence.withheld) or self.evidence.order_issues
-                                 or not any(p.text.strip() for p in self.evidence.passages)
-                                 or any(p.status != "ok" for p in self.evidence.passages))
-        return {"record": self.schema.record_description, "nextUnread": next_read, "sourceIncomplete": source_incomplete,
+        return {"record": self.schema.record_description, "nextUnread": next_read, "sourceIncomplete": self.source_incomplete,
                 "fields": [{"id": n.id, "name": n.name, "type": n.type, "description": n.instruction_description,
                             "allowedValues": n.allowed_values,
                             "proposals": [c["value"] for c in self.candidates.values() if c["fieldId"] == n.id]}

@@ -41,11 +41,14 @@ the selected model ID and its advertised
 revision, serving image, launch argument digest, chat template and tokenizer.
 Use the exact native checkout throughout the run. Forward requests to the assigned host.
 
+<!-- Operator and worker configuration from pi_vllm_broker.py and pilot.py. -->
 Set `FREE_PI_VLLM_SSH_HOST` to the approved SSH alias and
 `FREE_PI_VLLM_CONTAINER` to the existing model container. Export both in the
-shell that runs the pilot so the worker can verify the deployed image and
-tokenizer revision. That account needs read access to Docker metadata and the
-container. Set `MODEL_SERVER_HOST` and `MODEL_SERVER_PORT` to the address of that
+operator shell that starts the pilot. The pilot opens a temporary Unix socket for
+that endpoint and model. The worker reads fresh deployment pins through the socket
+at each verification. Its private home and environment omit the operator's SSH
+agent and Docker configuration. The operator needs read access to Docker metadata,
+access logs and the deployed tokenizer in the container. Set `MODEL_SERVER_HOST` and `MODEL_SERVER_PORT` to the address of that
 service as reachable from the SSH host. In a separate terminal, open a dedicated
 loopback tunnel and leave it running for the whole experiment. SSH reports a
 bind failure if the local port is already in use.
@@ -55,6 +58,13 @@ ssh -NT -o ExitOnForwardFailure=yes \
   -L "127.0.0.1:19434:${MODEL_SERVER_HOST:?set the remote bind address}:${MODEL_SERVER_PORT:?set the remote model port}" \
   "${FREE_PI_VLLM_SSH_HOST:?set the approved SSH destination}"
 ```
+
+Keep vLLM's Uvicorn access log enabled and readable with `docker logs` by the
+SSH operator. At each deployment identity check, FREE sends a fresh challenge
+in a GET to `/v1/models` through the same fixed TCP forward. The deployment
+probe must find that successful GET in the selected container's access log.
+Only the match is used. Log contents stay on the SSH host. Deployments using
+`--disable-uvicorn-access-log` or excluding that route cannot satisfy this check.
 
 In the original terminal, set `MODEL_TAG` to the approved model ID reported by the
 forwarded service. Run each gate with a fresh evidence directory. Both
@@ -83,8 +93,14 @@ on the public Source Representation Revision. The Article gate also checks
 the same field, quote and spans through the Review repository and the same field
 and value in its JSON export. Their matching counts are
 `appReviewExpectedGroundedValues` and `appExportExpectedGroundedValues`.
-For a multi-field schema, supply the field ID alongside the expected reading
-with `--expect-field`.
+The Article gate requires a nonempty `--expect`. Supply `--expect-field` for
+a multi-field schema. Before contacting the model service, the pilot records
+`expectedField` and the exact `expectedValue` in its private `report.json`.
+Both survive subsequent report updates. For a boolean or number, `--expect`
+is the exact printed reading. The retained value and JSON export must preserve
+the typed scalar. For input-precision Evidence, the gate verifies the producer's
+ordered text ranges against the admitted source. The served context must
+accommodate the pilot's 32,768-token request.
 Both gates require exactly one physical model attempt for the recovered capture.
 The worker is killed after `commit_output` returns, before Pi sees the response.
 The next worker takes the same slot and recovers through DBOS. The probe leaves

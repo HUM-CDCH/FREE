@@ -90,7 +90,7 @@ def test_pi_capture_replays_exact_wire_and_charges_unknown_attempts(database, co
         worker.close_coordination()
 
 
-@pytest.mark.parametrize('bad', ['created', 'finish', 'usage', 'model', 'text', 'zero_usage', 'prose_repair', 'rounded_tool_int'])
+@pytest.mark.parametrize('bad', ['created', 'finish', 'usage', 'model', 'text', 'zero_usage', 'prose_repair', 'rounded_tool_int', 'tool_decode_depth', 'reply_decode_depth', 'tool_decimal_error'])
 def test_pi_retry_obeys_budget_after_failed_response(database, coordination_database, monkeypatch, bad):
     from copy import deepcopy
     from uuid import uuid4
@@ -117,6 +117,16 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
     if bad == 'rounded_tool_int':
         replies[0]['choices'] = [tool_reply]
         tool_reply['message']['tool_calls'][0]['function']['arguments'] = '{"offset":9007199254740993}'
+    if bad in ('tool_decode_depth', 'tool_decimal_error'):
+        from decimal import InvalidOperation
+        # Exercise failures inside the decoder with a small, well-formed response.
+        replies[0]['choices'] = [tool_reply]
+        tool_reply['message']['tool_calls'][0]['function']['arguments'] = '{"offset":1.0}'
+        def fail_inner_decoder(_):
+            if bad == 'tool_decimal_error':
+                raise InvalidOperation()
+            raise RecursionError('decoder nesting limit')
+        monkeypatch.setattr('kei_exp.kie.extract.pi_capture._safe_float', fail_inner_decoder)
     if bad == 'zero_usage':
         replies[0]['usage'] = dict.fromkeys(('prompt_tokens','completion_tokens','total_tokens'),0)
     if bad == 'created':
@@ -132,6 +142,9 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
     class Reply:
         status_code = 200
         def json(self):
+            if bad == 'reply_decode_depth' and len(replies) == 2:
+                replies.pop(0)
+                raise RecursionError('decoder nesting limit')
             return replies.pop(0)
     monkeypatch.setattr('requests.Session.post', lambda *args, **kwargs: Reply())
     worker.configure(coordination_database)
@@ -153,13 +166,14 @@ def test_pi_retry_obeys_budget_after_failed_response(database, coordination_data
                 prepare_turn(lease, 0, request, purpose=purpose)
         retry = str(uuid4())
         with psycopg.connect(database, autocommit=True) as db:
+            assert db.execute('SELECT "inFlight" FROM extraction_runtime.capture WHERE id=%s', (turn['capture'],)).fetchone() == (False,)
             assert db.execute('SELECT intent FROM extraction_runtime.head WHERE id=%s',(extract,)).fetchone() == ('PAUSE',)
             db.execute('INSERT INTO extraction_runtime.attempt (id,"extractionId","selectionId",fence,"workflowId") VALUES (%s,%s,%s,2,%s)',
                        (retry,extract,ids['selection'],'kei-extract:'+retry))
             db.execute('UPDATE extraction_runtime.head SET intent=\'RUN\',"attemptId"=%s,fence=2,"leaseUntil"=NULL WHERE id=%s', (retry,extract))
         with Lease(pool, extract, retry) as lease:
             assert prepare_turn(lease, 0, request, purpose=purpose) == turn
-        if bad in ('usage', 'zero_usage', 'model'):
+        if bad in ('usage', 'zero_usage', 'model', 'reply_decode_depth'):
             with pytest.raises(psycopg.errors.ProgramLimitExceeded):
                 invoke(extract, retry, turn['capture'])  # untrusted usage retains the entire first reservation
             assert len(replies) == 1

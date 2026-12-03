@@ -1,9 +1,12 @@
 """Read-only deployment probe sent to the operator's SSH host via standard input."""
 import hashlib
 import json
+import os
 import re
+import selectors
 import subprocess
 import sys
+from time import monotonic
 
 
 # The Hub cache is inside the container. Resolve the deployed revision offline
@@ -28,9 +31,42 @@ def inspect(container, field):
         ["docker", "inspect", "--format", "{{json ." + field + "}}", container], text=True))
 
 
-def deployment_metadata(container, model):
+def require_access_witness(instance, nonce):
+    """Match only this fresh GET in this container's own bounded access-log slice.
+
+    Log bytes stay on the SSH host. Follow handles a buffered access line without
+    sleeping and rereading potentially unrelated requests.
+    """
+    if not re.fullmatch(r"[a-f0-9]{32}", nonce):
+        raise ValueError("invalid Pi attestation challenge")
+    expected = re.compile(b'"GET /v1/models\\?free_pi_attest=' + nonce.encode("ascii") +
+                          br' HTTP/1\.[01]" 200(?: OK)?\r?\n')
+    end = monotonic() + 3
+    remaining_bytes = 2 * 1024 * 1024
+    command = ["docker", "logs", "--since", "2m", "--tail", "512", "--follow", instance]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as reader:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(reader.stdout, selectors.EVENT_READ)
+                tail = b""
+                while remaining_bytes > 0 and (left := end - monotonic()) > 0 and selector.select(left):
+                    block = os.read(reader.stdout.fileno(), min(65536, remaining_bytes))
+                    if not block:
+                        break
+                    data = tail + block
+                    if expected.search(data):
+                        return
+                    remaining_bytes -= len(block)
+                    tail = data[-128:]  # a match may straddle two pipe reads
+        finally:
+            reader.kill()
+    raise ValueError("the selected vLLM container did not witness the forwarded request")
+
+
+def deployment_metadata(container, model, nonce):
     # Resolve the name once, so a replacement between inspections cannot mix two deployments.
     instance = inspect(container, "Id")
+    require_access_witness(instance, nonce)
     cmd = inspect(instance, "Config.Cmd")
     args = []
     for arg in cmd:

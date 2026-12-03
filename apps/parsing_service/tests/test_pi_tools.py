@@ -113,6 +113,40 @@ def test_cross_page_verbatim_and_cell_without_geometry_keep_canonical_spans():
     assert value["candidate"]["evidence"]["precision"] == "segment"
 
 
+@pytest.mark.parametrize("with_grid, quote", [(False, "OCR caption"), (True, "in water")])
+def test_noncell_table_text_publishes_segment_evidence(with_grid, quote):
+    from kei_exp.kie.extract.source_batch import source_link
+    from tests.test_extraction_rendering import table_passage
+
+    passage = table_passage() if with_grid else replace(passages(["📝 OCR caption"])[0], label="Table")
+    tools = ArticlePiTools(evidence([passage]), schema())
+    tools.execute("read", {"segment": passage.id})
+    with pytest.raises(ValueError, match="cell must belong|unknown or ambiguous cell"):
+        tools.execute("select_span", {"first": passage.id, "cell": "invented", "text": quote})
+    if with_grid:
+        with pytest.raises(ValueError, match="name that cell"):
+            tools.execute("select_span", {"first": passage.id, "text": "37"})
+
+    selection = tools.source.extract(passage.id, text=quote)
+    with pytest.raises(ValueError, match="cell-aware verifier"):
+        source_link(("title",), selection, tools.source, raw=True)
+    with pytest.raises(ValueError, match="canonical text"):
+        source_link(("title",), {**selection, "raw": ["invented"]}, tools.source, raw=True, allow_table_fragment=True)
+    anchor = tools.execute("select_span", {"first": passage.id, "text": quote})["anchor"]
+    candidate = tools.execute("propose", {"field": "t", "anchor": anchor, "value": quote},
+                              capture_id="caption")["candidate"]
+    tools.execute("finish", {})
+    artifact = tools.artifact()
+    start = passage.text.index(quote)
+    spans = [{"segment": passage.id, "start": start, "end": start + len(quote)}]
+    assert artifact["records"] == [{"title": quote}]
+    assert artifact["evidence"] == [candidate["evidence"]]
+    link = candidate["evidence"]
+    assert candidate["sourceRef"]["cell"] is None and link.get("cell") is None
+    assert link["precision"] == "segment" and link["bbox_pt"] == list(passage.bbox_pt)
+    assert link["location"] == {"raw": quote, "spans": spans}
+
+
 def test_failed_legacy_batch_and_failed_fallback_remain_unanswered():
     from kei_exp.kie.extract import run
     from kei_exp.kie.extract.article import RootUnanswered

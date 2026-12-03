@@ -15,7 +15,7 @@ from kei_exp.kie.extract.pi_compaction import needs_compaction, retained_tail_ne
 from kei_exp.kie.extract.pi_resources import local_resources
 from kei_exp.kie.extract.pi_session import PiSession
 from kei_exp.kie.extract.pi_strings import require_storable
-from kei_exp.kie.extract.pi_tools import ArticlePiTools, MAX_READ_BYTES, proposal_values
+from kei_exp.kie.extract.pi_tools import ArticlePiTools, MAX_READ_BYTES, proposal_values, tool_feedback
 from kei_exp.kie.extract.retained import publish_values
 from kei_exp.kie.extract.schema import Schema
 
@@ -110,25 +110,24 @@ def exchange(process, reply, *, timeout=60):
 
 def flush_pi_proposals(lease):
     """At a drained control boundary publish all committed proposals. No source or inference is required."""
+    receipts = lease.call("pi_session", "proposals", {})
+    if not receipts:
+        return
     selected = lease.state["selection"]
     latest = lease.call("read_latest_snapshot") or {}
     final = latest.get("coverage", {}).get("finalizedAttempt", {})
     if final.get("complete") and final.get("selectionId") == selected["id"]:
         return
-    receipts = lease.call("pi_session", "load", {})["tools"]
     candidates = {}
-    for entry in receipts:
-        if entry["name"] == "propose" and entry["result"]["ok"]:
-            receipt = entry["result"]["value"]
-            source = lease.state["source"]
-            if receipt["generation"] != source["generation"] or receipt["sourceDigest"] != source["contentDigest"]:
-                raise ValueError("the proposal receipt differs from the admitted source")
-            candidate = receipt["candidate"]
-            candidates.setdefault(candidate["id"], candidate)
-    if candidates:
-        schema = Schema.model_validate(selected["schemaTree"])
-        # publish_values addresses the complete projection by content, including its disagreements and links.
-        publish_values(lease, **proposal_values(schema, candidates.values()))
+    source = lease.state["source"]
+    for receipt in receipts:
+        if receipt["generation"] != source["generation"] or receipt["sourceDigest"] != source["contentDigest"]:
+            raise ValueError("the proposal receipt differs from the admitted source")
+        candidate = receipt["candidate"]
+        candidates.setdefault(candidate["id"], candidate)
+    schema = Schema.model_validate(selected["schemaTree"])
+    # publish_values addresses the complete projection by content, including its disagreements and links.
+    publish_values(lease, **proposal_values(schema, candidates.values()))
 
 
 def plan_article(lease, evidence, selection, *, run_dir=None):
@@ -137,9 +136,9 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
         raise ValueError("the installed Pi runtime differs from the admitted selection")
     schema = Schema.model_validate(selection["schemaTree"])
     domain = ArticlePiTools(evidence, schema, run_dir=run_dir)
-    initial = domain.execute("status", {})
-    if initial["sourceIncomplete"]:
+    if domain.source_incomplete:
         raise ValueError("Pi Article requires a complete, readable source in canonical order")
+    initial = domain.execute("status", {}, read_bytes=min(MAX_READ_BYTES, policy["contextTokens"] // 4))
     durable = PiSession(lease)
     saved = durable.load()
     for tool in saved["tools"]:
@@ -152,6 +151,15 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
                        "maxTokens": min(provider["maxTokens"], max(1, policy["contextTokens"] // 4))},
              "tools": domain.definitions, "sessionId": selection["id"]}
     return drive_session(lease, domain, durable, start, saved, byte_budgeted=policy["tokenizer"] == POLICY)
+
+
+def _has_new_tool_result(entries):
+    for entry in reversed(entries):
+        if entry["type"] == "compaction":
+            break
+        if entry.get("message", {}).get("role") == "toolResult":
+            return True
+    return False
 
 
 def drive_session(lease, domain, durable, start, saved, *, byte_budgeted=True):
@@ -196,14 +204,21 @@ def drive_session(lease, domain, durable, start, saved, *, byte_budgeted=True):
                         compact_retained_tail = True
                         break
                     capture = prepare_turn(lease, turn, message["request"], purpose=purpose)
+                    if capture.get("compact"):
+                        # Pi can compact only when there is new history past its last summary.
+                        # Reject an oversized initial prompt or retained summary without charging inference.
+                        if not _has_new_tool_result(entries):
+                            raise ValueError("Pi lacks output context and has no saved tool boundary to compact")
+                        compact_retained_tail = True
+                        break
                     capture_id = capture["capture"]
                     if capture["response"] is None:
                         return {"pending": [capture_id], "roles": {capture_id: "fields"}, "priorities": {capture_id: 0}}
                     result = assistant_message(capture["response"])
-                    read_count = sum(part.get("name") == "read" for part in result["content"])
+                    result_count = sum(part["type"] == "toolCall" for part in result["content"])
                     # Each call in a committed batch receives the same share, including on partial-batch replay.
                     room = start["model"]["contextWindow"] - message["request"]["max_tokens"]
-                    read_bytes = min(MAX_READ_BYTES, room // 3) // max(1, read_count)
+                    read_bytes = min(MAX_READ_BYTES, room // 3) // max(1, result_count)
                     turn += 1
                 elif kind == "tool" and capture_id is not None:
                     name, args = message["name"], message["args"]
@@ -219,7 +234,7 @@ def drive_session(lease, domain, durable, start, saved, *, byte_budgeted=True):
                         # publish_values addresses the complete provisional projection by content.
                         # Replay repairs a crash between the tool commit and snapshot publication.
                         publish_values(lease, **domain.provisional_values())
-                    value = record["value"] if record["ok"] else {"error": record["error"]}
+                    value = tool_feedback(name, record, read_bytes)
                     result = {"content": [{"type": "text", "text": encode(value)}],
                               "details": {"finished": name == "finish" and record["ok"] and domain.finished}}
                 else:

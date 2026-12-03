@@ -162,6 +162,12 @@ test('single Article history returns the exact experimental pin while admission 
     ...settings.pi.resources, modelRevision: 'c'.repeat(40), serverImage: 'sha256:' + 'd'.repeat(64), templateDigest: 'e'.repeat(64),
   } } }
   assert.deepEqual(historicalSettings(serverSettings, 'ARTICLE'), serverSettings)
+  for (const [resources, accepted] of fixture('pi-resource-versions') as [Record<string, unknown>, boolean][]) {
+    const baseline = 'modelRevision' in resources ? serverSettings : settings
+    const candidate = { pi: { ...baseline.pi, resources: { ...baseline.pi.resources, ...resources } } }
+    if (accepted) assert.deepEqual(historicalSettings(candidate, 'ARTICLE'), candidate)
+    else assert.throws(() => historicalSettings(candidate, 'ARTICLE'), ExtractionError)
+  }
   assert.equal(canonicalIntent({models: null, settings: serverSettings}, 'ARTICLE'), null)
   assert.throws(() => historicalSettings({pi: {...settings.pi, tokenizer: 'vllm:chat-template-v1'}}, 'ARTICLE'), ExtractionError)
   assert.throws(() => historicalSettings(settings, 'CATALOG'), ExtractionError)

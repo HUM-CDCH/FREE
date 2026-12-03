@@ -6,7 +6,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from experiments.pi_article.pilot import admit, app_fixture, review_export_counts
+from experiments.pi_article.pilot import admit, app_fixture, grounded_readings, review_export_counts
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
 from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
@@ -52,7 +52,8 @@ def test_pilot_registers_the_actual_pdf_and_exports_the_grounded_field(database,
         tools.execute('finish', {})
         publish_final(lease, tools.artifact())
         value, = lease.call('read_latest_snapshot')['values']
-        validated = [{'valueId': value['id'], 'fieldId': 't', 'reading': reading, 'spans': candidate['sourceRef']['spans']}]
+        validated = grounded_readings(run, {'fixture'}, [candidate], [value])
+        assert len(validated) == 1
         page = app_fixture(database, 'page', owner=ids['account'], extraction=ids['extraction'])
         reviewed, = page['values']
         assert reviewed['modelValue'] == reading
@@ -63,5 +64,47 @@ def test_pilot_registers_the_actual_pdf_and_exports_the_grounded_field(database,
             'appReviewExpectedGroundedValues': 1, 'appExportExpectedGroundedValues': 1}
         assert review_export_counts(database, ids, validated, PIN, reading, 'another-field') == {
             'appReviewExpectedGroundedValues': 0, 'appExportExpectedGroundedValues': 0}
+    finally:
+        pool.close()
+
+
+def test_coarse_typed_values_survive_review_and_export(database, coordination_database):
+    from dataclasses import replace
+    from tests.helpers import catalogue
+    from tests.test_durable_entry_reuse_postgres import seed
+    from tests.test_extract_stages import evidence, passages
+
+    tree = {'recordScope': 'document', 'recordDescription': 'One observation', 'schemaNodes': [
+        {'id': 'flag', 'name': 'flag', 'type': 'boolean'}, {'id': 'count', 'name': 'count', 'type': 'integer'}]}
+    models = {'fields': 'instruct', 'reasoning': 'instruct'}
+    passage, = passages(['observed: true; count: 7'])
+    source = replace(evidence([replace(passage, extent='input')]), generation=catalogue.GENERATION)
+    fixture = app_fixture(database, 'prepare', tree=tree, pin=PIN, models=models,
+                          preprocessId=f'kei-exp:{source.run_id}:{source.generation}')
+    ids = seed(database, source.run_id, ids=fixture['ids'], schema=tree, content_digest=source.digest,
+               strategy='ARTICLE', method={'pi': PIN, 'models': models}, options={'strategy': 'article', 'models': models})
+    pool = CoordinationPool(coordination_database)
+    try:
+        lease = Lease(pool, ids['extraction'], ids['attempt'])
+        tools = ArticlePiTools(source, Schema.model_validate(tree))
+        tools.execute('read', {'segment': passage.id})
+        for key, literal, typed in [('flag', 'true', True), ('count', '7', 7)]:
+            anchor = tools.execute('select_span', {'first': passage.id, 'text': literal})['anchor']
+            tools.execute('propose', {'field': key, 'value': typed, 'anchor': anchor}, capture_id='fixture')
+        tools.execute('finish', {})
+        publish_final(lease, tools.artifact())
+        retained = lease.call('read_latest_snapshot')['values']
+        verified = grounded_readings(source, {'fixture'}, tools.candidates.values(), retained)
+        assert len(verified) == 2
+        owner = {**ids, 'account': fixture['owner']}
+        page = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
+        record, = page['exported']['records']
+        assert record['flag'] is True and type(record['count']) is int and record['count'] == 7
+        for candidate in verified:
+            saved, = [v for v in page['values'] if v['id'] == candidate['valueId']]
+            producer, = (e['producer'] for e in saved['evidence'])
+            assert producer['precision'] == 'input' and 'location' not in producer and producer['context'] == candidate['spans']
+            assert review_export_counts(database, owner, verified, PIN, candidate['reading'], candidate['fieldId']) == {
+                'appReviewExpectedGroundedValues': 1, 'appExportExpectedGroundedValues': 1}
     finally:
         pool.close()

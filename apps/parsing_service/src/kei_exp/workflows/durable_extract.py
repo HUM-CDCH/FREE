@@ -22,7 +22,7 @@ from kei_exp.kie.extract.gliformer import GLiFormerFields
 from kei_exp.kie.extract.captured_provider import CapturedChat, FormatRefused
 from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.unified import UnifiedOptions
-from kei_exp.kie.extract.models import Router, resolve, routes
+from kei_exp.kie.extract.models import Router, check, resolve, routes
 from kei_exp.kie.extract.run import ExtractRequest, dispatch, Options
 from kei_exp.kie.passages import load
 from kei_exp.workflows import config
@@ -140,54 +140,70 @@ def chat_for(provider):
                 max_tokens=provider["maxTokens"])
 
 
-def effective(lease):
-    selected = lease.state["selection"]
-    existing = lease.call("resolve_selection", None)
-    if existing is not None:
-        pinned = existing["configuration"]
-        lease.state["effective"] = pinned
-        # The pinned routes/defaults are authoritative on recovery. Pydantic's
-        # deployment model availability validator is relevant only at admission.
-        from kei_exp.kie.extract.schema import Schema
-        options = Options.model_construct(**pinned["options"])
-        for name, kind in (("article", ArticleOptions), ("unified", UnifiedOptions)):
-            if getattr(options,name) is not None:
-                setattr(options,name,kind.model_validate(getattr(options,name)))
-        request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]),options=options)
-        return request, Router(**{role: chat_for(provider) for role,provider in pinned["models"].items()})
+def provider_for(key):
+    from urllib.parse import urlsplit
+
+    model = resolve(key)
+    client = model.chat()
+    # Deployment endpoints only; no researcher keys/headers reach storage.
+    url = urlsplit(model.url)
+    if url.username or url.password or url.query:
+        raise ValueError("model endpoint credentials cannot enter capture history")
+    provider = {"key": key, "model": model.repo, "adapter": model.adapter, "adapterVersion": 1,
+                "url": model.url, "timeout": client.timeout, "maxTokens": getattr(client, "max_tokens", 0)}
+    if model.adapter == "gliformer":
+        info = client.info()
+        provider["nativeInfo"] = {name: info[name] for name in ("protocol", "model", "identity", "max_input_tokens")}
+    return provider, client
+
+
+def resolve_configuration(selected):
     options = selected["resolved"]["options"]
+    if "pi" in selected.get("method", {}):
+        # Protocol 1 requires both provider slots. The Pi pin selects the same instruction model for both.
+        keys = selected["method"]["models"]
+        check(keys)
+        provider, _ = provider_for(keys["fields"])
+        return {"models": {"fields": provider, "reasoning": provider}, "planner": 1,
+                "options": {"strategy": "article", "models": keys},
+                "protocols": {"calls": 1, "composer": 2, "source": selected["schemaTree"]["recordScope"]}}
     if options.get("strategy") == "article" and "article" not in options:
         # Studio now pins every new reader. An older unresolved selection predates the batch default.
         options = {**options, "article": {"grounding_overflow": "windows"}}
     request = ExtractRequest.model_validate({"schema": selected["schemaTree"], "options": options})
+    from kei_exp.kie.extract.models import admitted_article
+    from kei_exp.kie.extract.token_lineage import capability
     models = {}
     for role, key in routes(request.options).items():
-        model = resolve(key)
-        client = model.chat()
-        from kei_exp.kie.extract.models import admitted_article
+        models[role], client = provider_for(key)
         request.options.article = admitted_article(request.options.article, request.schema_.record_nodes, client)
-        # Deployment endpoints only; no researcher keys/headers reach storage.
-        from urllib.parse import urlsplit
-        url = urlsplit(model.url)
-        if url.username or url.password or url.query:
-            raise ValueError("model endpoint credentials cannot enter capture history")
-        models[role] = {"key": key, "model": model.repo, "adapter": model.adapter, "adapterVersion": 1,
-                        "url": model.url, "timeout": client.timeout, "maxTokens": getattr(client,"max_tokens",0)}
-        if model.adapter=="gliformer":
-            info=client.info()
-            models[role]["nativeInfo"]={name:info[name] for name in ("protocol","model","identity","max_input_tokens")}
     # Nested method serializers own optional fields; exclude_none would remove
     # their keys before Article's serializer can apply its canonical contract.
     frozen_options = {name: value for name, value in request.options.model_dump().items() if value is not None}
-    from kei_exp.kie.extract.token_lineage import capability
     protocols = {"calls": 1, "source": request.record_scope}
     token = capability(models["fields"])
     if token:
         protocols["reviewToken"] = token
-    pinned = lease.call("resolve_selection", {"models": models, "options": frozen_options, "planner": 1,
-                                             "protocols": protocols})
-    lease.state["effective"] = pinned["configuration"]
-    return request, Router(**{role: chat_for(provider) for role, provider in pinned["configuration"]["models"].items()})
+    return {"models": models, "options": frozen_options, "planner": 1, "protocols": protocols}
+
+
+def effective(lease):
+    selected = lease.state["selection"]
+    existing = lease.call("resolve_selection", None)
+    if existing is None:
+        existing = lease.call("resolve_selection", resolve_configuration(selected))
+    pinned = existing["configuration"]
+    lease.state["effective"] = pinned
+    if "pi" in selected.get("method", {}):
+        return None  # The bridge uses the pinned provider directly, including on recovery.
+    # Recovery uses the frozen routes even when the local deployment registry has changed.
+    from kei_exp.kie.extract.schema import Schema
+    options = Options.model_construct(**pinned["options"])
+    for name, kind in (("article", ArticleOptions), ("unified", UnifiedOptions)):
+        if getattr(options, name) is not None:
+            setattr(options, name, kind.model_validate(getattr(options, name)))
+    request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]), options=options)
+    return request, Router(**{role: chat_for(provider) for role, provider in pinned["models"].items()})
 
 
 class PinnedCounter:
@@ -352,7 +368,7 @@ def plan_next(extraction: str, attempt: str) -> dict:
                 return {"boundary": True}
             from kei_exp.kie.extract.pi_method import validate_selection
             validate_selection(selection, lease.state["generation"])
-        request, router = effective(lease)
+        method = effective(lease)
         planner = CapturePlanner(lease)
         directory, evidence = planned_source(lease, planner)
         try:
@@ -366,6 +382,7 @@ def plan_next(extraction: str, attempt: str) -> dict:
                 return plan_article(lease, evidence, selection, run_dir=directory)
             if not evidence.passages:
                 return {"historicalOnly":True}
+            request, router = method
             router = Router(router.fields, router.reasoning, planner)
             if isinstance(router.fields, GLiFormerFields):
                 router.fields.runtime = planner
@@ -388,9 +405,9 @@ def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | N
     if saved is not None:
         return saved
     with Lease(coordinator(), extraction, attempt) as lease:
-        if (lease.state["intent"] != "RUN" and "pi" in lease.state["selection"].get("method", {})
+        if ((not complete or lease.state["intent"] != "RUN") and "pi" in lease.state["selection"].get("method", {})
                 and lease.call("resolve_selection", None) is not None):
-            # A failed drain cannot acknowledge Pause or Stop until committed proposals are visible.
+            # A stopped, paused or failed attempt must expose proposals committed before publication.
             from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
             flush_pi_proposals(lease)
         return lease.call("acknowledge", complete, failure)
@@ -480,7 +497,6 @@ def extract_workflow(request: dict) -> dict:
             return stop(False, {"code": "nothing_planned"}, compile_saved=False)
         if not wait():
             if budget_exhausted and DBOS.patch("pi-budget-exhausted-v1"):
-                # Pi publishes each accepted proposal before planning its next capture.
                 return stop(False, {"code": "pi_budget_exhausted"}, compile_saved=False)
             return stop(False, {"code": "capture_failed"})
 

@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -21,6 +21,8 @@ from dbos._serialization import WorkflowSerializationFormat
 from psycopg.types.json import Jsonb
 
 from kei_exp.kie.extract.durable import digest
+from kei_exp.kie.extract.contexts import scalar_key
+from kei_exp.kie.extract.locate import forms
 from kei_exp.kie.passages import load
 from kei_exp.pagefile import read_manifest
 from tests.helpers import postgres
@@ -218,6 +220,42 @@ def served_context(endpoint, model, backend):
     return contexts[0]
 
 
+def passed_turn_gate(report, admitted_context):
+    served = report['servedContext']
+    if served is None:
+        return False
+    if served < admitted_context:
+        raise RuntimeError('served context is smaller than the pinned context; see report.json')
+    return (report['killed'] and report['replayed'] and report['canonicalTextInCompletedTurn']
+            and report['attemptsForKilledCapture'] == 1)
+
+
+def canonical_reading(spans, passages):
+    if not spans:
+        return None
+    fragments = []
+    previous = -1
+    for span in spans:
+        if span['segment'] not in passages:
+            return None
+        position, passage = passages[span['segment']]
+        start, end = span['start'], span['end']
+        if (position <= previous or type(start) is not int or type(end) is not int or
+                not 0 <= start < end <= len(passage.text)):
+            return None
+        fragments.append(passage.text[start:end])
+        previous = position
+    return '\n'.join(fragments)
+
+
+def same_producer_spans(producer, spans, reading):
+    if producer.get('precision') == 'input':
+        # The producer's broad PDF box has exact text context but no fine-grained location.
+        return ('location' not in producer and producer.get('context') == spans and
+                any(span['segment'] == producer['segment'] for span in spans))
+    return producer.get('precision') in ('segment', 'cell') and producer.get('location') == {'raw': reading, 'spans': spans}
+
+
 def grounded_values(conn, extraction, run, successes):
     saved = conn.execute('''SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s
         ORDER BY version DESC LIMIT 1''', (extraction,)).fetchone()
@@ -225,23 +263,29 @@ def grounded_values(conn, extraction, run, successes):
         return []
     proposals = conn.execute('''SELECT manifest#>'{receipt,result,value,candidate}' FROM extraction_runtime.plan
         WHERE "extractionId"=%s AND manifest#>>'{receipt,name}'='propose'
-        AND manifest#>'{receipt,result,ok}'='true'::jsonb''', (extraction,)).fetchall()
-    completed = {row[0] for row in successes}
+        AND manifest#>'{receipt,result,ok}'='true'::jsonb ORDER BY (manifest->>'seq')::integer''', (extraction,)).fetchall()
+    return grounded_readings(run, {row[0] for row in successes}, (candidate for candidate, in proposals), saved[0])
+
+
+def grounded_readings(run, completed, proposals, retained):
     matches = {}
-    for (candidate,) in proposals:
+    passages = {p.id: (position, p) for position, p in enumerate(run.passages)}
+    for candidate in proposals:
         ref = candidate.get('sourceRef')
         if (not ref or candidate['producingCapture'] not in completed or ref['generation'] != run.generation
                 or ref['sourceDigest'] != run.digest or ref['offsetUnit'] != 'unicode-code-point'):
             continue
-        quote = '\n'.join(run.by_id(s['segment']).text[s['start']:s['end']] for s in ref['spans'])
-        if quote != str(candidate['value']):
+        quote = canonical_reading(ref['spans'], passages)
+        if quote not in forms(candidate['value']) or not same_producer_spans(candidate['evidence'], ref['spans'], quote):
             continue
-        for value in saved[0]:
-            if (value['fieldId'] == candidate['fieldId'] and value['modelValue'] == candidate['value']
+        for value in retained:
+            if (value['fieldId'] == candidate['fieldId'] and scalar_key(value['modelValue']) == scalar_key(candidate['value'])
                     and value['processing'] == 'saved' and value['grounding'] == 'grounded'
                     and any(e['producer'] == candidate['evidence'] for e in value['evidence'])):
-                matches[value['id']] = {'valueId': value['id'], 'fieldId': value['fieldId'], 'reading': quote,
-                                        'capture': candidate['producingCapture'], 'spans': ref['spans']}
+                matches.setdefault((value['id'], quote), {
+                    'valueId': value['id'], 'fieldId': value['fieldId'], 'reading': quote, 'value': candidate['value'],
+                    'capture': candidate['producingCapture'], 'spans': ref['spans'],
+                    'precision': candidate['evidence']['precision'], 'primarySegment': candidate['evidence']['segment']})
     return list(matches.values())
 
 
@@ -257,32 +301,68 @@ def review_export_counts(database, ids, validated, pin, expected, field_id=None)
         if (expected is not None and reading != expected) or (field_id is not None and candidate['fieldId'] != field_id):
             continue
         for value in page['values']:
-            if (value['id'] != candidate['valueId'] or value['fieldId'] != candidate['fieldId'] or value['modelValue'] != reading
-                    or value['grounding'] != 'grounded' or not any(
-                        e['producer'].get('location', {}).get('spans') == candidate['spans'] and
-                        e['producer']['location'].get('raw') == reading for e in value['evidence'])):
+            typed_value = scalar_key(candidate['value'])
+            if (value['id'] != candidate['valueId'] or value['fieldId'] != candidate['fieldId']
+                    or scalar_key(value['modelValue']) != typed_value or value['grounding'] != 'grounded'
+                    or not any(e['producer'].get('precision') == candidate['precision']
+                               and e['producer'].get('segment') == candidate['primarySegment']
+                               and same_producer_spans(e['producer'], candidate['spans'], reading) for e in value['evidence'])):
                 continue
             review_count += 1
-            if any(record.get(value['node']['name']) == reading for record in page['exported']['records']):
+            if any(scalar_key(record.get(value['node']['name'])) == typed_value for record in page['exported']['records']):
                 export_count += 1
     return {'appReviewExpectedGroundedValues': review_count, 'appExportExpectedGroundedValues': export_count}
 
 
 def execute(args):
+    from kei_exp.kie.extract.pi_vllm_broker import operator_attestation
+    broker = operator_attestation(args.endpoint, args.model) if args.backend == 'vllm' else nullcontext()
+    with broker as socket_path:
+        return execute_gate(args, socket_path)
+
+
+def worker_environment(args, worker_url, run_dir, output, socket_path):
+    from kei_exp.kie.extract.pi_vllm_broker import SOCKET_ENV
+    home = output / 'worker-home'
+    home.mkdir(mode=0o700, exist_ok=True)
+    package = Path(__file__).resolve().parents[2]
+    allowed = ('PATH', 'LANG', 'LC_ALL', 'KEI_EXTRACT_TIMEOUT', 'KEI_LOG_LEVEL')
+    environment = {key: os.environ[key] for key in allowed if key in os.environ}
+    environment.update(HOME=str(home), PYTHONPATH=os.pathsep.join(map(str, (package / 'src', package))),
+                       KEI_SYSTEM_DATABASE_URL=worker_url, KEI_RUNS=str(run_dir.parent), KEI_EXTRACT_PROVIDER='vllm',
+                       KEI_EXTRACT_URL=args.endpoint, KEI_EXTRACT_MODEL=args.model, PI_PILOT_OUTPUT=str(output),
+                       PI_PILOT_DIAGNOSTIC=str(int(args.gate == 'diagnostic')), PYTHONUNBUFFERED='1')
+    if socket_path:
+        environment[SOCKET_ENV] = socket_path
+    return environment
+
+
+def execute_gate(args, socket_path):
     run_dir, output = args.run.resolve(), args.output.resolve()
     run = load(run_dir)
     passages = {p.id: p.text for p in run.passages}
-    output.mkdir(mode=0o700, parents=True, exist_ok=False)
     schema = json.loads(args.schema.read_bytes())
     field_id = args.expect_field
-    fields = [node['id'] for node in schema['schemaNodes']]
+    preregistration = {'gate': args.gate}
+    if args.gate == 'article':
+        from kei_exp.kie.extract.pi_tools import ArticlePiTools
+        from kei_exp.kie.extract.schema import Schema
+        if not (args.expect and args.expect.strip()):
+            raise ValueError('--gate article requires a nonempty --expect reading')
+        fields = ArticlePiTools(run, Schema.model_validate(schema)).nodes
+    else:
+        fields = [node['id'] for node in schema['schemaNodes']]
     if field_id is None and len(fields) == 1:
-        field_id = fields[0]
+        field_id, = fields
     if (args.expect is not None and not field_id) or (field_id is not None and field_id not in fields):
         raise ValueError('select a schema field with --expect-field for the expected reading')
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if args.gate == 'article':
+        preregistration.update(expectedField=field_id, expectedValue=args.expect)
+        (output / 'report.json').write_text(json.dumps(preregistration, indent=2) + '\n')
     from kei_exp.kie.extract.pi_resources import resource_pins
     policy = POLICIES[args.backend]
-    pin = {'resources': resource_pins(args.endpoint, args.model, policy=policy),
+    pin = {'resources': resource_pins(args.endpoint, args.model, policy=policy, attestation_socket=socket_path),
            'version': 1, 'sdk': '1.7.0', 'tokenizer': policy,
            'contextTokens': 32768, 'maxAttempts': args.max_attempts, 'maxTokens': args.max_attempts * 32768}
     fresh, coordinated = contextmanager(postgres.fresh), contextmanager(postgres.coordinated)
@@ -295,10 +375,7 @@ def execute(args):
         if admit(conn, run_dir, schema, pin, package) != ids:
             raise AssertionError('duplicate pilot admission')
         workflow = 'kei-extract:' + ids['attempt']
-        env = {**os.environ, 'KEI_SYSTEM_DATABASE_URL': worker_url, 'KEI_RUNS': str(run_dir.parent),
-               'KEI_EXTRACT_PROVIDER': 'vllm', 'KEI_EXTRACT_URL': args.endpoint, 'KEI_EXTRACT_MODEL': args.model,
-               'PI_PILOT_OUTPUT': str(output), 'PI_PILOT_DIAGNOSTIC': str(int(args.gate == 'diagnostic')),
-               'PYTHONUNBUFFERED': '1'}
+        env = worker_environment(args, worker_url, run_dir, output, socket_path)
         workers = []
         client = None
         def start():
@@ -345,13 +422,13 @@ def execute(args):
                           'committed': sum(bool(row[2] and row[2]['calls'][0]['ok']) for row in captures),
                           'killed': interrupted, 'replayed': (output / 'replayed').is_file(),
                           'canonicalTextInCompletedTurn': canonical_tool_text(captures, passages),
-                          'reviewableGroundedValues': len(values), 'expectedGroundedValues': expected}
+                          'reviewableGroundedValues': len({v['valueId'] for v in values}), 'expectedGroundedValues': expected}
                 failures = conn.execute('''SELECT f."captureId"::text,f."attemptId"::text,f.output
                     FROM extraction_runtime."callFailure" f JOIN extraction_runtime.capture c ON c.id=f."captureId"
                     WHERE c."extractionId"=%s ORDER BY f."captureId", f."attemptId"''',(ids['extraction'],)).fetchall()
                 report['callFailures'] = [{'capture': cid, 'attempt': aid,
                                            'calls': failure.get('calls', [])} for cid, aid, failure in failures]
-                report['gate'] = args.gate
+                report.update(preregistration)
                 if head[0] == 'COMPLETED':
                     report.update(review_export_counts(database, ids, values, pin, args.expect, field_id))
                 (output / 'private-grounded-values.json').write_text(json.dumps(values, indent=2) + '\n')
@@ -359,10 +436,7 @@ def execute(args):
                     (output / 'private-responses.json').write_text(json.dumps(
                         [row[2].get('response') for row in captures if row[2]], indent=2) + '\n')
                 (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
-                spike = all(report[key] for key in ('killed', 'replayed', 'canonicalTextInCompletedTurn'))
-                if model_context is not None and model_context < pin['contextTokens']:
-                    raise RuntimeError('served context is smaller than the pinned context; see report.json')
-                p0 = spike and report['attemptsForKilledCapture'] == 1 and model_context == pin['contextTokens']
+                p0 = passed_turn_gate(report, pin['contextTokens'])
                 if p0 and not (output / 'turn-gate.json').exists():
                     (output / 'turn-gate.json').write_text(json.dumps(report, indent=2) + '\n')
                 if p0 and (args.gate == 'turn' or head[0] == 'COMPLETED' and expected > 0 and
@@ -394,7 +468,7 @@ if __name__ == '__main__':
         parser.add_argument('--endpoint', required=True, help='Explicit chat/completions URL of the approved model server through its SSH tunnel')
         parser.add_argument('--model', required=True, help='Exact ID of the served model with a 32768-token context')
         parser.add_argument('--expect-field', help='Expected field ID (automatic for a single-field schema)')
-        parser.add_argument('--expect', help='Require this exact scalar in the final Article snapshot')
+        parser.add_argument('--expect', help='Required for the Article gate: exact expected printed reading')
         parser.add_argument('--schema', type=Path, required=True)
         parser.add_argument('--output', type=Path, required=True, help='Fresh private evidence directory')
         parser.add_argument('--gate', choices=('turn', 'article', 'diagnostic'), required=True)

@@ -165,14 +165,19 @@ def choice_schema(shapes):
     return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
 
-def source_link(path, selection, tools, *, raw=False):
+def source_link(path, selection, tools, *, raw=False, allow_table_fragment=False):
     spans = selection["spans"]
     first = spans[0]
     passages = [tools.passages[tools.positions[s["segment"]]] for s in spans]
     p = passages[0]
     cell = selection.get("cell")
     if cell is None and any(part.table or part.label == "Table" for part in passages):
-        raise ValueError("table evidence needs the cell-aware verifier")
+        if not allow_table_fragment or len(spans) != 1:
+            raise ValueError("table evidence needs the cell-aware verifier")
+        # A non-cell fragment has passage geometry. The canonical selector also rejects overlaps with cells.
+        fragment = tools.extract(p.id, start=first["start"], end=first["end"])
+        if fragment["raw"] != selection["raw"]:
+            raise ValueError("table fragment differs from the canonical text")
     coarse = next((part for part in passages if part.precision != "segment"), None)
     if len(spans) > 1 and coarse is not None and not raw:
         raise ValueError("a continued printing needs segment precision throughout")

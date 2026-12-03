@@ -1,6 +1,8 @@
 """Partial Pi batches, published values and split-turn compaction under a real worker lease."""
 import json
+from inspect import unwrap
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -210,10 +212,12 @@ def test_resumed_turn_reuses_its_frozen_researcher_guidance(admitted):
         assert {o["id"] for o in summary["omissions"]} == {replacement["id"], changed["id"], too_large["id"]}
         assert all(o["reason"] == "stage" for o in summary["omissions"])
 
-def test_stop_publishes_all_committed_ungrounded_readings_without_new_calls(admitted):
-    from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
+@pytest.mark.parametrize("intent,terminal", [("STOP", "STOPPED"), ("RUN", "FAILED")])
+def test_drained_attempt_publishes_committed_proposals(admitted, monkeypatch, intent, terminal):
+    from kei_exp.kie.extract import pi_bridge
+    from kei_exp.workflows import durable_extract as worker
 
-    db, _, lease, _ = admitted
+    db, pool, lease, _ = admitted
     source = replace(evidence(passages(["Conflicting readings."])), generation=lease.state["source"]["generation"])
     domain = ArticlePiTools(source, Schema.model_validate(TREE))
     session = PiSession(lease)
@@ -230,42 +234,110 @@ def test_stop_publishes_all_committed_ungrounded_readings_without_new_calls(admi
         session.apply_tool(capture, name, f"p{i}", args, lambda: {
             "ok": True, "value": domain.execute(name, args, capture_id=capture)})
     assert lease.call("read_latest_snapshot") is None
-    db.execute("UPDATE extraction_runtime.head SET intent='STOP' WHERE id=%s", (lease.extraction,))
-    flush_pi_proposals(lease)
-    snapshot = lease.call("read_latest_snapshot")
-    value, = snapshot["values"]
+    if intent == "STOP":
+        db.execute("UPDATE extraction_runtime.head SET intent='STOP' WHERE id=%s", (lease.extraction,))
+    monkeypatch.setattr(worker, "coordinator", lambda: pool)
+    acknowledge = unwrap(worker.acknowledge)
+    monkeypatch.setattr(worker, "acknowledge", acknowledge)
+    if intent == "RUN":
+        attempts = 0
+        publish = pi_bridge.publish_values
+
+        def fail_first_publication(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("publication after the tool receipt failed")
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(pi_bridge, "publish_values", fail_first_publication)
+        monkeypatch.setattr(worker, "plan_next", lambda *_: pi_bridge.flush_pi_proposals(lease))
+        result = unwrap(worker.extract_workflow)({"protocol": 1, "extraction_id": lease.extraction, "attempt_id": lease.attempt})
+        assert result == {"status": terminal} and attempts == 2
+        assert db.execute('SELECT failure FROM extraction_runtime.attempt WHERE id=%s', (lease.attempt,)).fetchone() == (
+            {"code": "TimeoutError"},)
+    else:
+        assert acknowledge(lease.extraction, lease.attempt, False, None) == terminal
+    assert acknowledge(lease.extraction, lease.attempt, False, None) == terminal
+    rows = db.execute('SELECT "values" FROM extraction_runtime.snapshot WHERE "extractionId"=%s', (lease.extraction,)).fetchall()
+    assert len(rows) == 1
+    value, = rows[0][0]
     assert value["modelValue"] is None and not value["evidence"]
     assert value["disagreement"] == [{"path": [], "alternatives": [
         {"value": "North", "segments": ["p1_s0"]}, {"value": "South", "segments": ["p1_s0"]}]}]
-    assert len(PiSession(lease).load()["tools"]) == 3
-    flush_pi_proposals(lease)
-    assert lease.call("read_latest_snapshot") == snapshot
     assert db.execute('SELECT count(*) FROM extraction_runtime.capture WHERE "extractionId"=%s', (lease.extraction,)).fetchone() == (1,)
-    assert lease.call("acknowledge", False, None) == "STOPPED"
 
 
-def test_pi_selection_and_capture_accept_the_same_resource_versions(database, admitted):
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_failed_pi_without_publishable_proposals_keeps_its_original_failure(admitted, monkeypatch, refused):
+    from kei_exp.workflows import durable_extract as worker
+
+    db, pool, lease, _ = admitted
+    if refused:
+        PiSession(lease).checkpoint(ENTRIES, 0)
+        body = {**BODY, "tools": [{"type": "function", "function": {"name": "propose", "parameters": {"type": "object"}}}]}
+        capture = prepare_turn(lease, 0, body)["capture"]
+        commit(lease, capture, {"tool_calls": [{"id": "invalid", "type": "function", "function": {"name": "propose", "arguments": "{}"}}]})
+        PiSession(lease).apply_tool(capture, "propose", "invalid", {}, lambda: {"ok": False, "error": "unknown field"})
+    assert lease.call("pi_session", "proposals", {}) == []
+    monkeypatch.setattr(worker, "coordinator", lambda: pool)
+    monkeypatch.setattr(worker, "acknowledge", unwrap(worker.acknowledge))
+
+    def fail_before_tools(*_):
+        raise ValueError("invalid source")
+
+    monkeypatch.setattr(worker, "plan_next", fail_before_tools)
+    assert unwrap(worker.extract_workflow)({"protocol": 1, "extraction_id": lease.extraction,
+                                           "attempt_id": lease.attempt}) == {"status": "FAILED"}
+    assert db.execute('SELECT failure FROM extraction_runtime.attempt WHERE id=%s', (lease.attempt,)).fetchone() == (
+        {"code": "ValueError"},)
+    assert db.execute('SELECT count(*) FROM extraction_runtime.snapshot WHERE "extractionId"=%s', (lease.extraction,)).fetchone() == (0,)
+
+
+def test_pi_frozen_configuration_only_records_the_method_that_executes(database, admitted, monkeypatch):
+    from kei_exp.kie.extract import models
+    from kei_exp.kie.extract.token_lineage import MODEL as token_capable_model
+    from kei_exp.workflows import durable_extract as worker
+
+    _, pool, _, ids = admitted
+    keys = {"fields": "instruct", "reasoning": "instruct"}
+    options = {"strategy": "article", "models": keys}
+    model = models.ExtractModel("instruct", token_capable_model, "http://127.0.0.1:1/v1/chat/completions", "instruct", frozenset(keys))
+    monkeypatch.setitem(models.EXTRACT_MODELS, "instruct", model)
+    case = seed(database, "fixture", ids={key: str(uuid4()) for key in ids}, strategy="ARTICLE",
+                method={"pi": PIN, "models": keys}, schema=TREE, options=options)
+    with Lease(pool, case["extraction"], case["attempt"]) as lease:
+        worker.effective(lease)
+        saved = lease.call("resolve_selection", None)
+        frozen = saved["configuration"]
+        assert frozen["options"] == options
+        assert frozen["protocols"] == {"calls": 1, "composer": 2, "source": "document"}
+        assert frozen["models"]["fields"] == frozen["models"]["reasoning"]
+        assert frozen["models"]["fields"]["model"] == token_capable_model
+    monkeypatch.delitem(models.EXTRACT_MODELS, "instruct")
+    with Lease(pool, case["extraction"], case["attempt"]) as restarted:
+        worker.effective(restarted)
+        assert restarted.state["effective"] == frozen and restarted.call("resolve_selection", None) == saved
+
+
+def test_pi_selection_and_capture_accept_the_same_resource_versions(database, admitted, monkeypatch):
+    from kei_exp.kie.extract import pi_capture
     from kei_exp.kie.extract.pi_method import validate_selection
 
     _, pool, original, ids = admitted
     models = {"fields": "instruct", "reasoning": "instruct"}
     options = {"strategy": "article", "models": models}
     effective = {**original.call("resolve_selection", None)["configuration"], "options": options}
-    versions = [
-        ("v0.0.0", "0.0.0", True),
-        ("v24.17.0", "1.2.3-0.rc.00a+001.0", True),
-        ("v01.2.3", "1.2.3", False),
-        ("v1.2.03", "1.2.3", False),
-        ("v1.2.3-rc", "1.2.3", False),
-        ("v24.17.0", "01.2.3", False),
-        ("v24.17.0", "1.02.3", False),
-        ("v24.17.0", "1.2.03", False),
-        ("v24.17.0", "1.2.3-rc.01", False),
-        ("v24.17.0", "1.2.3-beta..alpha", False),
-        ("v24.17.0", "1.2.3+", False),
-    ]
-    for node_version, server_version, accepted in versions:
-        pin = {**PIN, "resources": {**RESOURCES, "nodeVersion": node_version, "serverVersion": server_version}}
+    monkeypatch.setattr(pi_capture, "verify_model", lambda provider, resources: None)
+    monkeypatch.setattr(pi_capture, "count_vllm", lambda provider, body, context: 16)
+    cases = json.loads((Path(__file__).parent / "fixtures/contracts/pi-resource-versions.json").read_text())
+    for overrides, accepted in cases:
+        resources = {**RESOURCES, **overrides}
+        pin = {**PIN, "resources": resources}
+        if "modelRevision" in overrides:
+            pin["tokenizer"] = pi_capture.VLLM_POLICY
+            resources.update(serverImage="sha256:" + "d" * 64, templateDigest="e" * 64)
         case = seed(database, "fixture", ids={key: str(uuid4()) for key in ids}, strategy="ARTICLE",
                     method={"pi": pin, "models": models}, schema=TREE, options=options)
         with Lease(pool, case["extraction"], case["attempt"]) as lease:

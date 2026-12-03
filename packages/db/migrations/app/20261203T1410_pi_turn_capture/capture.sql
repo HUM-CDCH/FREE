@@ -55,7 +55,8 @@ BEGIN
   END IF;
   IF pin->>'tokenizer'='vllm:chat-template-v1' THEN
     IF (pin->'resources')-ARRAY['modelDigest','serverVersion','runnerDigest','nodeVersion','serverImage','modelRevision','templateDigest']<>'{}'::jsonb
-      OR coalesce(pin#>>'{resources,modelRevision}','') !~ '^([0-9a-f]{40}|[0-9a-f]{64})$'
+      OR jsonb_typeof(pin#>'{resources,modelRevision}') IS DISTINCT FROM 'string'
+      OR (pin#>>'{resources,modelRevision}') COLLATE "C" !~ '^[0-9a-f]{40}$'
       OR coalesce(pin#>>'{resources,serverImage}','') !~ '^sha256:[0-9a-f]{64}$'
       OR coalesce(pin#>>'{resources,templateDigest}','') !~ '^[0-9a-f]{64}$' THEN
       RAISE EXCEPTION 'invalid vLLM deployment identity' USING ERRCODE='22023';
