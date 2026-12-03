@@ -80,10 +80,11 @@ test('both real durable methods drain Pause, cancel pending Resume and retain wo
       response.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({state,page,history,attempt}))
     } catch(error){response.writeHead(500).end(JSON.stringify({error:error instanceof Error?error.message:'fixture command failed'}))}
   })
-  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+  // Docker Desktop and the WSL test runner have distinct loopbacks. Both can reach this private fixture mount.
+  const socketPath=resolve(directory,'control.sock')
+  await new Promise<void>(ready=>server.listen(socketPath,ready))
   t.after(()=>new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve())))
-  const port=(server.address() as {port:number}).port
-  await writeFile(resolve(directory,'fixture.json'),JSON.stringify({admin:target.url,worker:worker.toString(),cases,bridge:`http://127.0.0.1:${port}`,token}),{mode:0o600})
+  await writeFile(resolve(directory,'fixture.json'),JSON.stringify({admin:target.url,worker:worker.toString(),cases,token}),{mode:0o600})
   const root=resolve(import.meta.dirname,'../../..')
   const {stdout}=await promisify(execFile)('docker',['run','--rm','--network',network,'--entrypoint','sh','-e','PYTHONDONTWRITEBYTECODE=1',
     '-e','DURABLE_LIFECYCLE_FIXTURE=/fixture/fixture.json','-v',`${root}/apps/parsing_service:/test:ro`,'-v',`${directory}:/fixture:ro`,'-w','/test',

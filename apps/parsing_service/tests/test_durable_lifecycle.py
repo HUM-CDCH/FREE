@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 
 import psycopg
 import pytest
-import requests
+import httpx
 from dbos import DBOSClient,WorkflowSerializationFormat
 
 from kei_exp.kie.passages import load
@@ -20,6 +20,13 @@ from tests.test_unified_catalog import Model,section
 
 FIXTURE=os.environ.get('DURABLE_LIFECYCLE_FIXTURE')
 pytestmark=[pytest.mark.postgres,pytest.mark.slow,pytest.mark.skipif(not FIXTURE,reason='run durable-lifecycle.postgres.check.ts')]
+
+def control_request(fixture, case, action=None):
+    transport = httpx.HTTPTransport(uds=str(Path(FIXTURE).with_name("control.sock")))
+    with httpx.Client(transport=transport, timeout=15) as client:
+        return client.post("http://localhost/", json={"id": case["id"], **({"action": action} if action else {})},
+                           headers={"Authorization": f"Bearer {fixture['token']}"})
+
 
 
 def claims(schema):
@@ -76,9 +83,8 @@ def test_both_strategies_pause_and_continue_at_saved_boundaries(tmp_path,index):
     process=subprocess.Popen([sys.executable,'-c',CHILD],env=env,stdout=log,stderr=log)
     client=None
     def control(action=None):
-        response=requests.post(fixture['bridge'],json={'id':case['id'],**({'action':action} if action else {})},
-            headers={'Authorization':f"Bearer {fixture['token']}"},timeout=15)
-        assert response.ok,response.text
+        response=control_request(fixture, case, action)
+        assert response.is_success,response.text
         return response.json()
     def enqueue(attempt,workflow):
         client.enqueue({'workflow_name':'extractDurableV1','queue_name':'kei-extract','application_name':'kei',
@@ -142,9 +148,8 @@ def test_both_strategies_pause_and_continue_at_saved_boundaries(tmp_path,index):
         # Planning captures every entry ahead of execution; Stop can leave captures without a successful checkpoint.
         assert len({capture['id'] for capture in completed['history']['captures'] if capture['output'] is not None})==len(calls)-(1 if failed_at else 0)
         if case['terminal']=='stop':
-            refused=requests.post(fixture['bridge'],json={'id':case['id'],'action':'resume'},
-                headers={'Authorization':f"Bearer {fixture['token']}"},timeout=15)
-            assert not refused.ok and 'Stopped Extractions cannot resume' in refused.text
+            refused=control_request(fixture, case, "resume")
+            assert not refused.is_success and 'Stopped Extractions cannot resume' in refused.text
     finally:
         release.set()
         if process.poll() is None:process.terminate()
@@ -205,9 +210,8 @@ def test_truncated_discovery_is_saved_and_split_until_complete_or_exhausted(tmp_
                        {'protocol':1,'extraction_id':case['id'],'attempt_id':case['attempt']})
         ended=until(lambda:(status:=client.retrieve_workflow(case['workflow']).get_status()).status in {'SUCCESS','ERROR'} and status,timeout=90)
         assert ended.status=='SUCCESS',ended.error
-        response=requests.post(fixture['bridge'],json={'id':case['id']},
-                               headers={'Authorization':f"Bearer {fixture['token']}"},timeout=15)
-        assert response.ok,response.text
+        response=control_request(fixture, case)
+        assert response.is_success,response.text
         completed=response.json()
         assert completed['state']['status']==('COMPLETED' if max_width else 'FAILED'),{
             'failure':completed['history']['attempts'][-1]['failure'],
@@ -284,9 +288,8 @@ def hold_lane(number):
     process=subprocess.Popen([sys.executable,'-c',child],env=env,stdout=log,stderr=log)
     client=None
     def control(case,action=None):
-        response=requests.post(fixture['bridge'],json={'id':case['id'],**({'action':action} if action else {})},
-            headers={'Authorization':f"Bearer {fixture['token']}"},timeout=15)
-        assert response.ok,response.text
+        response=control_request(fixture, case, action)
+        assert response.is_success,response.text
         return response.json()
     def enqueue(name,identity,*args):
         client.enqueue({'workflow_name':name,'queue_name':'kei-extract','application_name':'kei',
@@ -389,9 +392,8 @@ def test_guard_failure_can_resume_with_new_model_and_retained_values(tmp_path):
     process = subprocess.Popen([sys.executable, '-c', child], env=env, stdout=log, stderr=log)
     client = None
     def control(action=None):
-        response = requests.post(fixture['bridge'], json={'id': case['id'], **({'action': action} if action else {})},
-                                 headers={'Authorization': f"Bearer {fixture['token']}"}, timeout=15)
-        assert response.ok, response.text
+        response = control_request(fixture, case, action)
+        assert response.is_success, response.text
         return response.json()
     def enqueue(attempt, workflow):
         client.enqueue({'workflow_name': 'extractDurableV1', 'queue_name': 'kei-extract', 'application_name': 'kei',
