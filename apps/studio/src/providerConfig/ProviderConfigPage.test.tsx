@@ -1018,7 +1018,9 @@ describe('Advanced', () => {
     fail = false
     apply()
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(server.stored().extractionSettings).toEqual({ article: { ...REFERENCE_ARTICLE, grounding: 'spans', reading: undefined } })
+    expect(server.stored().extractionSettings).toEqual({ article: {
+      context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'spans', grounding_overflow: 'windows',
+    } })
   })
 
   it('Bounded + overlap 1 → Full keeps overlap 1 visibly invalid and blocks Apply; Bounded again resolves it', async () => {

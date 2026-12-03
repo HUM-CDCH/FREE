@@ -325,11 +325,26 @@ the support judgment is `unavailable` if there are Evidence links and
   Article whose root no value context answered (`article_root_unanswered: ...`)
   rather than retain an all-null root.
 - Article extracts the document as one object, which may contain arrays; `options.article` holds its settings.
-  New full-source semantic methods on instruction models pin `reading: "source_batch"`. The body and eligible
+  New full-source semantic methods on instruction models pin `reading: "source_spans"`. The body and eligible
   repeated-list passages can be read in parallel. The reader materializes accepted selections from canonical text and
   keeps their evidence. A closed selection can display its text during streaming. After batch acceptance, selected
-  links are saved while other values pass through semantic verification. A rejected selection retries the literal
-  document reader. Earlier pinned methods continue using their original reader.
+  links are saved while other values pass through semantic verification. For record fields of type
+  `verbatim-string` with the quoted policy (the default) and no enum, the model selects whole blocks or short
+  exact boundaries. Each block slice preserves its original Unicode and whitespace. LF separates consecutive slices.
+  If a continuation includes a whole-page OCR input, its link retains every text range in source order and
+  the first coarse input's own box as its primary anchor.
+  Invalid or ambiguous addresses can be retried in counted windows and then abstain. A window only accepts addresses
+  it actually offered. Other record fields keep their own value and verification protocols. The earlier
+  `source_batch` reader retains its printed-text joining and literal fallback on replay.
+  New admissions also pin `document_overflow: "batches"`. If the metadata request exceeds the fields model's context,
+  Article splits top-level document fields into independent batches over the same source. An oversized source
+  or single field uses whole passage windows. Arrays keep their item schema and source order.
+  Quoted record dates returned as ISO days retain the exact supported spelling and offsets when the selected
+  passage or cell has a unique matching date. See [Normalized dates and numbers](docs/extraction-experiments.md#normalized-dates-and-numbers-in-article).
+  When a complete source exceeds the model budget, this reader gathers the premises for each top-level derived scalar
+  in the same windows that read the ordinary fields. Proposal and verification receive only those source blocks.
+  A numeric derived field with a declared calculation stores its computed value only when two readers agree on
+  the printed operands. See [Calculations and summaries](docs/extraction-experiments.md#calculations-and-summaries-in-article).
   Article version 23 grounds in one call the remaining claims that fit its input and reply budgets. A claim answers with its
   primary evidence; the context attributing a list item or nested object is asked once for that item's claims and
   retained on each of them, and a claim of the record itself carries none. The model's evidence stays primary: a word
@@ -342,9 +357,26 @@ the support judgment is `unavailable` if there are Evidence links and
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
-  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?}` runs the unified
+  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted; the number is recorded as the execution's provenance, never read as a switch.
+  version 12 is accepted. New selections pin `entry_version: 11`. An explicit version 10 or an older selection
+  without an entry pin keeps its original reader and source checks.
+  With an instruction model in the fields role, version 11 asks for a source address instead of a generated
+  value and quotation for `verbatim-string` leaves whose effective Evidence policy is `quoted`. This applies
+  to record fields, nested lists and document metadata. Other adapters keep their own field-reading protocols.
+  `@17` selects a complete offered block. `@17..22|first words|last words` selects a continuous range between
+  unique literal boundaries of up to 96 Unicode code points each. `@17/r2_c1` selects a canonical cell. A cell or block can also use an exact
+  substring or absolute half-open Unicode code-point offsets, as in `@17/r2_c1[120:133]`. The saved value
+  preserves each raw source slice, including whitespace, and inserts one LF between blocks. The link keeps
+  every span. A list item with a known table row may select its aligned continuation on the next page, e.g.
+  `@17/r2_c1..18/r0_c1`, subject to the same row checks. A selection that escapes its window, crosses an
+  uncertain boundary or cannot be located leaves the field empty with an `invalid_source_selection` issue.
+  Document metadata retains its unverified status. Each typed field keeps its own reading and source quote:
+  for example the number `1.25` can link to the original `1,25` in `evidence.raw`. A transformation the
+  source check cannot establish remains a proposal. For example, an ISO date read from a date written in words
+  keeps the model's normalized value, the original quote and its spans, with support marked non-verbatim.
+  A Catalog field marked `evidencePolicy: derived` also
+  remains a proposal; a declared arithmetic calculation requires a supported Article method.
   Discovery reads records across physical pages within counted token budgets, discovers peer records according to
   the schema, identifies shared table qualifications, and pipelines children discovery for settled records. A child
   owns its lines and reads its enclosing record's remaining text as context. Durable runs save entries once their
@@ -378,8 +410,12 @@ the support judgment is `unavailable` if there are Evidence links and
   invalid reply (one that is not the value alone included) stays undecided, a `verification_unresolved` proposal.
   Disagreeing accepted values go to arbitration with their source.
   Known limits: a heading value reaches this check only when the entry model quotes the heading, although the
-  entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null. A list
-  item's value quoted from a sibling item's text is still located, and linked, by rule. The independent reading
+  entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null.
+  For a list item located in a single table row, entry versions 10 and 11 check its direct fields against that row.
+  A quote located only in a sibling row leaves an ungrounded proposal. Merged cells belonging to the row can
+  supply Evidence. A verbatim value may continue from the last row into the first row of the next page's
+  aligned table when its identifying cell is blank and the value stays in the same column.
+  Items without a known table row and nested lists use record-wide lookup. The independent reading
   names no source: when it agrees, nothing tells a value it took from another record's text from one it read at
   the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
   then stays an unresolved proposal.

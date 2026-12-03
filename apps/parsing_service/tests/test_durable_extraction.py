@@ -127,6 +127,7 @@ def finish(lease, chat, extract):
                     continue
                 body=dict(unit["input"]["request"]["body"])
                 body.pop("max_whitespace")
+                body.pop("httpRequest", None)  # Script the response to the captured provider body.
                 parsed,attempts=calls.complete(chat,**body,counter=counter)
                 unit["checkpoint"]={"output":{"parsed":parsed,"calls":[asdict(call) for call in attempts]}}
         else:
@@ -139,6 +140,33 @@ def finish(lease, chat, extract):
 def final_snapshot(lease):
     snapshot, = [saved for saved in lease.publications.values() if "finalizedAttempt" in saved["coverage"]]
     return snapshot
+
+
+def test_article_metadata_batches_have_independent_captures_and_replay():
+    tree = {"recordDescription": "A report", "schemaNodes": [
+        {"id": "record", "name": "record", "type": "string"},
+        *[{"id": name, "name": name, "type": "string", "valueSource": "document",
+           "description": "printed metadata " * 850} for name in ("early", "late")]]}
+    request = run.ExtractRequest(schema=tree, options={"strategy": "article"})
+    source = evidence(passages(["Start " + "word " * 1750, "End " + "word " * 1750]))
+    lease = MemoryLease(tree)
+    chat = CountingChat(lambda s, u, spec: {key: None if key == "record" else key for key in spec["properties"]})
+    def extract(router, counter):
+        counter.context_tokens = 8192
+        return run.dispatch(None, source, request, router, counter={"fields": counter, "reasoning": counter})
+
+    counter = Counter()
+    planner = CapturePlanner(lease, {"fields": counter, "reasoning": counter})
+    with pytest.raises(NeedsCall):
+        extract(Router(chat, chat, planner), counter)
+    assert len(planner.pending) == 2
+    result = finish(lease, chat, extract)
+    assert result["records"] == [{"record": None, "early": "early", "late": "late"}]
+    assert len(final_snapshot(lease)["coverage"]["completedDocumentFields"]) == 2
+    requests = len(chat.calls)
+    lease.attempt = str(uuid4())
+    replayed = finish(lease, chat, extract)
+    assert replayed["records"] == result["records"] and len(chat.calls) == requests
 
 
 def test_article_retry_keeps_its_plan_and_reuses_completed_calls():

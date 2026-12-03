@@ -112,6 +112,12 @@ async function modelServer(options: ScriptedModelOptions = {}) {
         const [site, finds, year] = match[0].split(/:\s*| dated /)
         return { site, finds, year: Number(year) }
       })
+      const pointer = (value: string) => {
+        const line = source.split('\n').find((row: string) => /^\[?@\d+\b/.test(row) && row.includes(value))
+        const address = line?.match(/^\[?(@\d+)\b/)?.[1]
+        if (!address) throw new Error(`Fixture value lacks an offered address: ${value}`)
+        return `${address}|${value}`
+      }
       let answer: unknown
       if (system.startsWith('You find where records begin')) {
         // Unified discovery uses line labels and printed record identifiers.
@@ -128,7 +134,9 @@ async function modelServer(options: ScriptedModelOptions = {}) {
         if (records.length !== 1) throw new Error(`Unified fields received ${records.length} records: ${prompt}`)
         const record = records[0]!
         answer = Object.fromEntries(Object.keys(properties).map(name => [name,
-          name in record ? { value: record[name as keyof typeof record], quote: String(record[name as keyof typeof record]) } : null]))
+          name in record ? (system.includes('whose reply has only a quote property') && name !== 'year'
+            ? { quote: pointer(String(record[name as keyof typeof record])) }
+            : { value: record[name as keyof typeof record], quote: String(record[name as keyof typeof record]) }) : null]))
       } else if (system.startsWith('You check values extracted')) {
         answer = Object.fromEntries(Object.keys(properties).map(name => [name, 'supported']))
       } else if (system.startsWith(DOCUMENT_INSTRUCTION)) {
@@ -137,7 +145,9 @@ async function modelServer(options: ScriptedModelOptions = {}) {
         else {
           if (!('sites' in properties)) throw new Error(`Article call without the document's sites array: ${JSON.stringify(properties)}`)
           if (records.length !== 2) throw new Error(`Article call did not receive both entries: ${prompt}`)
-          answer = { sites: records }
+          answer = { sites: system.includes('Verbatim fields:') ? records.map(record => ({
+            site: pointer(record.site!), finds: pointer(record.finds!), year: record.year,
+          })) : records }
         }
       } else if (Object.keys(properties).every(key => /^[CG]\d+$/.test(key))) {
         if (options.articleGrounding) {

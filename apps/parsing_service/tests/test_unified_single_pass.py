@@ -188,7 +188,8 @@ SAME_AS_A_SUPPORTING_VERIFIER = [
       for text in (lambda number: number, lambda number: None, lambda number: "Bone fragments, probably tibia")],
     (catalog.test_an_item_whose_values_name_different_rows_is_no_row, {}),
     (catalog.test_a_value_also_printed_in_a_merged_cell_names_no_row, {}),
-    (catalog.test_a_table_item_value_can_continue_verbatim_into_the_next_page, {}),
+    *[(catalog.test_a_table_item_value_can_continue_verbatim_into_the_next_page, {"settings": settings})
+      for settings in ({}, {"entry_version": 10})],
     (catalog.test_a_value_in_the_quoted_table_row_is_literal_in_its_own_cell, {}),
     (catalog.test_a_merged_cell_never_widens_the_quoted_row_to_the_rows_it_spans, {}),
     (catalog.test_the_row_rule_applies_only_to_a_quote_found_in_one_place, {}),

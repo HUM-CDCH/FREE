@@ -32,6 +32,7 @@ class Node(BaseModel):
     description_source: Literal["suggested"] | None = Field(default=None, alias="descriptionSource")
     value_source: Literal["document", "source-filename"] | None = Field(default=None, alias="valueSource")
     evidence_policy: EvidencePolicy | None = Field(default=None, alias="evidencePolicy")
+    calculation: Literal["sum", "difference", "product", "ratio"] | None = None
     record_identity: Literal[True] | None = Field(default=None, alias="recordIdentity")
     type: Literal["verbatim-string", "string", "date", "number", "integer", "boolean", "object", "array"]
     allowed_values: list[str] | None = Field(default=None, alias="allowedValues")
@@ -49,6 +50,13 @@ class Node(BaseModel):
             raise ValueError("omit evidencePolicy to inherit; explicit null is not a policy")
         return value
 
+    @field_validator("calculation")
+    @classmethod
+    def _explicit_calculation_is_not_null(cls, value):
+        if value is None:
+            raise ValueError("omit calculation when unset")
+        return value
+
     @field_validator("record_identity")
     @classmethod
     def _explicit_record_identity_is_not_null(cls, value):
@@ -58,6 +66,8 @@ class Node(BaseModel):
 
     @model_validator(mode="after")
     def _one_shape(self) -> Self:
+        if self.calculation is not None and (self.type not in ("integer", "number") or self.evidence_policy != "derived"):
+            raise ValueError("calculation requires an integer or number field with evidencePolicy derived")
         if self.type in SCALAR_JSON and (self.item_type is not None or self.children is not None):
             raise ValueError(f"field {self.name!r}: a {self.type} field takes no itemType or children")
         if self.allowed_values is not None:
@@ -123,6 +133,8 @@ class Schema(BaseModel):
     @model_validator(mode="after")
     def _value_source_on_top_level_only(self) -> Self:
         for node in self.nodes:
+            if node.value_source is not None and any(n.calculation for n in (node, *_descendants(node))):
+                raise ValueError("calculation is allowed only on record fields")
             if any(child.value_source is not None for child in _descendants(node)):
                 raise ValueError("valueSource is allowed only on top-level schema fields")
         return self
@@ -188,6 +200,8 @@ def notes(nodes: Sequence[Node], prefix: str = "", *, include_undescribed: bool 
     for node in nodes:
         path = f"{prefix}{node.name}"
         description = node.instruction_description or ""
+        if node.calculation:
+            description += f" Declared calculation: {node.calculation}."
         if node.allowed_values is not None:
             description += f" Allowed labels: {', '.join(repr(value) for value in node.allowed_values)}; null if unsupported."
         if description or include_undescribed:
@@ -265,7 +279,7 @@ def typed(value, node: Node) -> bool:
         node.allowed_values is not None and value not in node.allowed_values))
 
 
-def typed_reading(answer: dict, nodes: Sequence[Node]) -> tuple[dict, list[dict]]:
+def typed_reading(answer: dict, nodes: Sequence[Node], *, input_paths: dict | None = None) -> tuple[dict, list[dict]]:
     """Conform an Article reply and validate its scalar leaves. Issues address the original reply.
 
     Walk source and destination paths together so dropping a list member moves its successors
@@ -300,6 +314,8 @@ def typed_reading(answer: dict, nodes: Sequence[Node]) -> tuple[dict, list[dict]
         if not typed(result, node):
             invalid.append({"path": original, "value": value})
             return None
+        if input_paths is not None and original != destination:
+            input_paths[destination] = original
         if isinstance(answer, CapturedAnswer):
             sources[destination] = [answer.source(original, value)]
         elif isinstance(answer, Reading):

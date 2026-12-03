@@ -97,6 +97,7 @@ function nodeWithChildren(node: SchemaNode, children: SchemaNode[]): SchemaNode 
   delete group.itemType
   delete group.allowedValues
   delete group.recordIdentity
+  delete group.calculation
   // A conversion, not a restore into (or a drop onto) an existing group.
   if (node.children === undefined) delete group.valueSource
   return group as SchemaNode

@@ -264,6 +264,103 @@ def test_a_document_too_long_for_one_root_call_is_read_in_bounded_parts_and_reso
     assert [issue["code"] for issue in result["issues"]] == ["context_fallback", "resolved_value", "resolution_not_applied"]
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_wide_document_fields_keep_the_root_context_and_the_historical_reader(pinned):
+    nodes = [{"id": "title", "name": "title", "type": "string"}] + [
+        {"id": f"m{i}", "name": f"m{i}", "type": "string", "description": "printed metadata " * 15,
+         "valueSource": "document"} for i in range(110)]
+    options = {"strategy": "article", **({"article": {"grounding": "off"}} if pinned else {})}
+    request = run.ExtractRequest(schema={"recordDescription": "One report", "schemaNodes": nodes}, options=options)
+    source = evidence(passages(["Opening " + "word " * 1750, "Closing " + "word " * 1750]))
+    def read(system, user, output):
+        assert "Opening" in user and "Closing" in user
+        return {key: ("Opening" if key == "m0" else None) for key in output["properties"]}
+    counter = WordCounter()
+    counter.context_tokens = 8192
+    result = run.dispatch(None, source, request, CountingChat(read), counter={"fields": counter, "reasoning": counter})
+    documents = [c for c in result["calls"] if c["stage"] == "document"]
+    assert len(result["value_contexts"][0]) == 1
+    assert result["records"][0]["m0"] == (None if pinned else "Opening")
+    assert result["completion"]["processing"] is not pinned
+    if pinned:
+        assert len(documents) == 1 and not documents[0]["ok"]
+        assert "exceed the served context" in documents[0]["error"]
+    else:
+        assert len(documents) == 2 and all(c["ok"] for c in documents)
+        assert any(i["code"] == "document_fields_partitioned" for i in result["issues"])
+
+
+def test_long_source_is_windowed_once_for_all_metadata_fields():
+    from kei_exp.kie.extract.assembly import document_values
+    from kei_exp.kie.extract.contexts import Context
+    from kei_exp.kie.extract.method import REFERENCE
+
+    nodes = [{"id": f"m{i}", "name": f"m{i}", "type": "string", "valueSource": "document"} for i in range(110)]
+    schema = Schema.model_validate({"recordDescription": "One report", "schemaNodes": nodes})
+    source = evidence(passages(["Start " + "word " * 3300, "End " + "word " * 3300]))
+    counter = WordCounter()
+    counter.context_tokens = 8192
+    def read(system, user, output):
+        assert len(output["properties"]) == 110 and ("Start" in user) != ("End" in user)
+        return {key: ("End" if key == "m0" and "End" in user else None) for key in output["properties"]}
+    fields, _, calls, _ = document_values(source, [Context(source.passages)], schema, CountingChat(read),
+                                          counter=counter, method=REFERENCE)
+    assert fields["m0"] == "End" and len(calls) == 2 and all(call.ok for call in calls)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unreadable_metadata_passage_does_not_hide_values_from_other_passages(reverse, monkeypatch):
+    from kei_exp.kie.extract.assembly import document_values
+    from kei_exp.kie.extract.contexts import Context
+    from kei_exp.kie.extract.method import REFERENCE
+    from kei_exp.kie.extract import retained
+
+    nodes = [{"id": f"m{i}", "name": f"m{i}", "type": "string", "valueSource": "document",
+              "description": "printed metadata " * 15} for i in range(110)]
+    schema = Schema.model_validate({"recordDescription": "One report", "schemaNodes": nodes})
+    texts = ["Oversized " + "word " * 6600, "Opening " + "word " * 3450]
+    source = evidence(passages(texts[::-1] if reverse else texts))
+    giant = source.passages[1 if reverse else 0]
+    counter = WordCounter()
+    counter.context_tokens = 8192
+    saved = []
+    monkeypatch.setattr(retained, "saved_document",
+                        lambda chat, fields, complete: saved.append(complete) if fields else None)
+    def read(system, user, output):
+        assert "Oversized" not in user and "Opening" in user
+        return {key: ("Opening" if key == "m0" else None) for key in output["properties"]}
+    model = CountingChat(read)
+    fields, _, calls, issues = document_values(source, [Context(source.passages)], schema, model,
+                                               counter=counter, method=REFERENCE)
+    assert fields["m0"] == "Opening" and len(fields) == 110 and len(model.calls) == 2
+    assert len(calls) == 3 and sum(call.ok for call in calls) == 2
+    assert [issue.code for issue in issues].count("call_failed") == 1
+    assert giant.id in next(call.error for call in calls if not call.ok)
+    assert saved == [False, False]
+
+
+def test_one_large_document_field_reads_its_source_in_parts_and_keeps_source_order():
+    schema = {"recordDescription": "One report", "schemaNodes": [
+        {"name": "title", "id": "title", "type": "string"},
+        {"name": "notices", "id": "notices", "type": "array", "valueSource": "document",
+         "description": "printed notices " * 1550, "children": [{"name": "note", "id": "n", "type": "string"}]},
+        {"name": "archive", "id": "archive", "type": "string", "valueSource": "document"}]}
+    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    source = evidence(passages(["First " + "word " * 1750, "Last " + "word " * 1750]))
+    counter = WordCounter()
+    counter.context_tokens = 8192
+    def read(system, user, output):
+        if "notices" in output["properties"]:
+            assert len(output["properties"]) == 1 and ("First" in user) != ("Last" in user)
+            return {"notices": [{"note": "First" if "First" in user else "Last"}]}
+        assert "First" in user and "Last" in user
+        return {key: "Last" if key == "archive" else None for key in output["properties"]}
+    result = run.dispatch(None, source, request, CountingChat(read), counter={"fields": counter, "reasoning": counter})
+    assert result["records"] == [{"title": None, "notices": [{"note": "First"}, {"note": "Last"}], "archive": "Last"}]
+    assert len(result["value_contexts"][0]) == 1 and result["completion"]["processing"]
+    assert sum(c["stage"] == "document" for c in result["calls"]) == 3
+
+
 def test_truncated_root_is_replaced_by_complete_passage_readings_in_source_order():
     result = run.dispatch(None, finds_source(8, 4), finds_request(),
                           Lister(cut=lambda user: "Part 0." in user and "Part 1." in user), counter=counters())

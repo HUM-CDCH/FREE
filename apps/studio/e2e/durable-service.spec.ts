@@ -19,7 +19,7 @@ type Method=typeof methods[number]
 const hasColumn=(header:string,name:string)=>header.split(',').some(column=>column===name||column.startsWith(`${name}.`))
 
 async function seedNative(page:Page,project:string,sourceId:string,method:Method,
-  options:{nodes?:SchemaNode[];schemaRevisionId?:string;articleContext?:'full'|'bounded';models?:{fields:'gliformer'|'instruct';reasoning:'instruct'};defaults?:12}={}) {
+  options:{nodes?:SchemaNode[];schemaRevisionId?:string;articleContext?:'full'|'bounded';models?:{fields:'gliformer'|'instruct';reasoning:'instruct'};defaults?:12;entry_version?:11}={}) {
   const reopen=await (await page.request.get(`/api/project-contexts/${project}/source-documents/${sourceId}/reopen`)).json()
   const sourceRevisionId=reopen.sourceRepresentation.sourceRepresentationId as string
   const nodes=options.nodes??(method==='article'?[{id:'sites',name:'sites',type:'array' as const,children:siteNodes}]
@@ -33,7 +33,7 @@ async function seedNative(page:Page,project:string,sourceId:string,method:Method
   }
   const id=randomUUID()
   const strategy=method==='article'?'ARTICLE':'CATALOG'
-  const settings={[method]:method==='unified'?{defaults:options.defaults??12}:method==='article'
+  const settings={[method]:method==='unified'?{defaults:options.defaults??12,...(options.entry_version && {entry_version:options.entry_version})}:method==='article'
     ?{...REFERENCE_ARTICLE,...(options.articleContext?{context:options.articleContext,context_tokens:8192}:{})}:null},models=options.models??null
   // All callers start the service helper, which refuses every database except
   // its owned guarded stack. Use the normal initializer to seed saved producer data.
@@ -145,7 +145,7 @@ for(const method of methods) {
       if(ingestion.status!=='succeeded')throw new Error('The disposable native source was not published.')
       const sourceId=ingestion.sourceDocumentId
       service.holdNextExtraction()
-      const id=await seedNative(page,project,sourceId,method,method==='unified'?{defaults:12}:{})
+      const id=await seedNative(page,project,sourceId,method,method==='unified'?{defaults:12,entry_version:11}:{})
       await service.reconcileDurable()
       await expect.poll(()=>service.extractionHeld(),{timeout:60_000}).toBe(true)
       const state=async()=>await (await page.request.get(`/api/extractions/${id}/durable`)).json()
@@ -181,7 +181,13 @@ for(const method of methods) {
       const saved=await (await page.request.get(`/api/extractions/${id}/durable/values`)).json()
       const value=saved.values.find((each:{processing:string;node:{type:string}})=>each.processing==='saved'&&['string','verbatim-string'].includes(each.node.type))??saved.values.find((each:{processing:string})=>each.processing==='saved')
       expect(value).toBeDefined()
-      if(method==='article'||method==='unified')expect(value.evidence.flatMap((link:DurableValue['evidence'][number])=>link.producer.context??[]).length).toBeGreaterThan(0)
+      const proofs=value.evidence.map((link:DurableValue['evidence'][number])=>link.producer)
+      const expectedRaw=method==='article'?'Hill':value.modelValue
+      if(method==='article')expect(value.modelValue).toContainEqual({site:'Hill',finds:'pottery',year:1801})
+      else expect(['Hill','Valley','pottery','flint']).toContain(value.modelValue)
+      expect(proofs.some((proof:DurableValue['evidence'][number]['producer'])=>
+        ('raw' in proof ? proof.raw : proof.location?.raw)===expectedRaw)).toBe(true)
+      expect(saved.values.some((row:DurableValue)=>row.evidence.some(link=>link.producer.context?.length))).toBe(true)
       await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}&value=${encodeURIComponent(value.id)}`)
       await openRailView(page,'Results')
       const review=page.getByRole('region',{name:`Review ${value.node.name}`,exact:true})

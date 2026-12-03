@@ -1,5 +1,5 @@
 import {
-  canonicalArticle, REFERENCE_ARTICLE, UNIFIED_CATALOG_DEFAULTS, type ActiveSettings, type UnifiedCatalogSettings,
+  canonicalArticle, REFERENCE_ARTICLE, UNIFIED_CATALOG_DEFAULTS, UNIFIED_PREFERENCE_KEYS, type ActiveSettings, type UnifiedCatalogSettings,
 } from 'extraction/extraction-method'
 import type { ExtractionModelChoice } from '../shared/extraction.contract'
 import {
@@ -42,7 +42,7 @@ export const UNIFIED_LABELS = {
 
 export function settingsHeadline(settings: ActiveSettings): string {
   if ('unified' in settings) {
-    const custom = Object.keys(settings.unified).length > 1
+    const custom = UNIFIED_PREFERENCE_KEYS.some(key => settings.unified[key] !== undefined)
     return `Many records per document, defaults version ${settings.unified.defaults}${custom ? ' with custom settings' : ''}`
   }
   const defaults = JSON.stringify(canonicalArticle(settings.article)) === JSON.stringify(canonicalArticle(REFERENCE_ARTICLE))

@@ -9,6 +9,7 @@ function sameNode(left: SchemaNode, right: SchemaNode): boolean {
     left.descriptionSource !== right.descriptionSource ||
     left.valueSource !== right.valueSource ||
     left.evidencePolicy !== right.evidencePolicy ||
+    left.calculation !== right.calculation ||
     left.recordIdentity !== right.recordIdentity ||
     left.itemType !== right.itemType
   )

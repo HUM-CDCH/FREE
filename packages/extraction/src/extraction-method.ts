@@ -45,7 +45,8 @@ export const articleSettingsSchema = z.object({
   rendering: optionalFactor('structured'),
   grouping: optionalFactor('structural'),
   grounding_overflow: optionalFactor('windows'),
-  reading: optionalFactor('source_batch'),
+  reading: z.enum(['source_batch', 'source_spans']).nullable().optional(),
+  document_overflow: optionalFactor('batches'),
 }).strict()
 export type ArticleSettings = z.output<typeof articleSettingsSchema>
 
@@ -55,10 +56,10 @@ export const ARTICLE_KEYS = [
   'evidence_policy', 'rendering', 'grouping', 'grounding_overflow',
 ] as const satisfies readonly (keyof ArticleSettings)[]
 
-/** Reading is pinned at admission. Older selections without it keep their literal reader on resume. */
-export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading'] as const
+/** Execution pins preserve the source reader and document-field budget policy across resumed selections. */
+export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow'] as const
 /** Article's shared default: batched source selections on instruction models, with oversized checks read in windows. */
-export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows', reading: 'source_batch' }))
+export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches' }))
 
 export const UNIFIED_CATALOG_DEFAULTS_VERSION = 12 as const
 /** The unified Catalog's service defaults (`unified.py` `DEFAULTS`), pinned to it by the shared contract fixture:
@@ -87,13 +88,14 @@ export type UnifiedCatalogPreference = z.output<typeof unifiedCatalogPreferenceS
  *  and the overrides, so it stays identifiable when every control is left to the defaults. */
 export const unifiedCatalogSettingsSchema = unifiedCatalogPreferenceSchema.extend({
   defaults: z.literal(UNIFIED_CATALOG_DEFAULTS_VERSION),
+  entry_version: z.union([z.literal(10), z.literal(11)]).optional(),
 }).strict()
 export type UnifiedCatalogSettings = z.output<typeof unifiedCatalogSettingsSchema>
 /** Unified option order: saved, compared and sent unified settings keep it, so equal drafts serialize alike. */
 export const UNIFIED_PREFERENCE_KEYS = [
   'input_tokens', 'output_tokens', 'overlap', 'candidates', 'headings',
 ] as const satisfies readonly (keyof UnifiedCatalogPreference)[]
-const UNIFIED_KEYS = ['defaults', ...UNIFIED_PREFERENCE_KEYS] as const
+const UNIFIED_KEYS = ['defaults', ...UNIFIED_PREFERENCE_KEYS, 'entry_version'] as const
 
 /** One group of Catalog controls for single and batch work. */
 export const catalogSettingsSchema = z.object({ unified: unifiedCatalogPreferenceSchema.optional() }).strict()
@@ -169,8 +171,9 @@ export function canonicalUnified(preference: UnifiedCatalogPreference | UnifiedC
 /** Saved settings as stored: an explicit Article in full, Catalog members only when they carry a value. */
 export function canonicalExtractionSettings(settings: ExtractionSettings): ExtractionSettings {
   const unified = present(settings.catalog?.unified, UNIFIED_PREFERENCE_KEYS)
+  const article = settings.article && present(canonicalArticle(settings.article), [...ARTICLE_KEYS, 'reading'])
   return {
-    ...(settings.article ? { article: canonicalArticle(settings.article) } : {}),
+    ...(article ? { article } : {}),
     ...(unified ? { catalog: { unified } } : {}),
   }
 }
@@ -189,14 +192,14 @@ export function settingsFit(strategy: ExtractionStrategy, settings: object): boo
 
 export function sourceBatchReading(article: Readonly<Partial<Record<keyof ArticleSettings, unknown>>>): ArticleSettings['reading'] {
   return article.context === 'full' && article.grounding === 'semantic' && !article.rendering && !article.grouping && !article.evidence_policy
-    ? 'source_batch' : undefined
+    ? 'source_spans' : undefined
 }
 
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
-  if (strategy === 'CATALOG') return { unified: canonicalUnified(canonical.catalog?.unified) }
+  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 11 } }
   const article = canonical.article ?? REFERENCE_ARTICLE
-  return { article: canonicalArticle({ ...article, reading: sourceBatchReading(article) }) }
+  return { article: canonicalArticle({ ...article, reading: sourceBatchReading(article), document_overflow: 'batches' }) }
 }
 
 /** What a start view shows and submits, and what admission compares and pins: the Extraction Model Choice and the

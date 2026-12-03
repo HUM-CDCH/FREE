@@ -30,7 +30,7 @@ from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.method import REFERENCE, ArticleOptions
 from kei_exp.kie.extract.models import Router, as_router, chats_for
 from kei_exp.kie.extract.schema import RecordScope, Schema
-from kei_exp.kie.extract.unified import DEFAULTS_VERSION, ITEM, UnifiedOptions
+from kei_exp.kie.extract.unified import DEFAULTS_VERSION, ENTRY_VERSION, ITEM, UnifiedOptions
 from kei_exp.kie.passages import Evidence, load
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ class Options(BaseModel):
         if self.article is not None and self.strategy != "article":
             raise ValueError("options.article applies to the article strategy only")
         if self.strategy == "catalog" and self.unified is None:
-            self.unified = UnifiedOptions(defaults=DEFAULTS_VERSION)  # an omitted Catalog runs the current defaults
+            self.unified = UnifiedOptions(defaults=DEFAULTS_VERSION, entry_version=ENTRY_VERSION)
         if self.strategy == "article" and self.article is None:
             if "article" in self.model_fields_set:
                 raise ValueError("options.article cannot be null")
@@ -97,6 +97,9 @@ class ExtractRequest(BaseModel):
 
     @model_validator(mode="after")
     def _strategy_serves_the_scope(self):
+        if any(n.calculation for top in self.schema_.nodes for n in _nodes(top)) and (
+                self.options.strategy != "article" or not extraction_models.supports_source_batch(self.options.article)):
+            raise ValueError("declared calculations require full-source Article with plain rendering and semantic verification")
         declared = self.schema_.record_scope
         if declared is not None and SERVICE_STRATEGIES[self.options.strategy] != declared:
             raise ValueError(f"record_scope_mismatch: the schema's recordScope is {declared!r}, which the "

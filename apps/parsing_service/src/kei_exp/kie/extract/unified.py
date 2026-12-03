@@ -45,12 +45,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from kei_exp.canonical import canonical_json
 from kei_exp.failures import TransientBackendError, classify
 from kei_exp.kie.blocks import Span
-from kei_exp.kie.extract import discovery, gliformer, tokens
+from kei_exp.kie.extract import catalog_selections, discovery, gliformer, tokens
 from kei_exp.kie.extract.acceptance import typed_value
 from kei_exp.kie.extract.calls import MAX_WHITESPACE, Call, complete, looped
 from kei_exp.kie.extract.catalog_result import evidence_link, place, spans_json
@@ -59,13 +59,14 @@ from kei_exp.kie.extract.discovery import Window, occurrences, plan, ranges_json
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.locate import BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range, unspaced
 from kei_exp.kie.extract.llm import bounded
-from kei_exp.kie.extract.models import ROLE, Router
+from kei_exp.kie.extract.models import ROLE, Router, instruction_chat
 from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes
+from kei_exp.kie.extract.source_tools import SourceTools
 from kei_exp.kie.extract.stages import Issue, merge
 from kei_exp.kie.extract.tokens import counters_for
 from kei_exp.kie.extract.windows import Unit
 from kei_exp.kie.passages import Evidence
-from kei_exp.pagefile import PageTable
+from kei_exp.pagefile import PageTable, TableCell
 
 EXTRACTION_VERSION = 3
 PROMPT_VERSION = 12  # 3: compact discovery places; 4: discovery WINDOW labels name their layout kinds;
@@ -98,7 +99,9 @@ RECORD_VERSION = 1  # the execution record's layout
 # 9: a proposal its record keeps whose located quote does not print its value (`value_not_in_quote`) links that quote
 # as supporting Evidence, never verbatim, the quote's other places as its alternatives. It stays a proposal: nothing
 # compares the value with the quote (`_links`). Before, the researcher was shown no source for it.
-ENTRY_VERSION = 9
+# 10: a list item with a known table row can use only quotes touching its row without crossing a sibling.
+# 11: instruction models select a verbatim field's exact source ranges in place of restating it.
+ENTRY_VERSION = 11
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source
@@ -178,6 +181,14 @@ class UnifiedOptions(BaseModel):
     overlap: int | None = Field(default=None, ge=0, le=4)
     candidates: int | None = Field(default=None, ge=1, le=1024)
     headings: bool | None = None
+    entry_version: Literal[10, 11] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("entry_version")
+    @classmethod
+    def _recorded_entry_version(cls, version: int | None) -> int:
+        if version is None:
+            raise ValueError("omit entry_version for a historical Catalog selection")
+        return version
 
     def dumped(self) -> dict:
         return self.model_dump(exclude_none=True)
@@ -278,10 +289,12 @@ def _execution(evidence: Evidence, schema: Schema, options: UnifiedOptions, chat
             "effective": {name: options.setting(name) for name in ("overlap", "headings", "splits")}
             | {"entry_reply": DEFAULTS[options.defaults]["entry_reply"]}
             | {"candidates": options.setting("candidates")}
+            | ({"entry_version": options.entry_version} if options.entry_version else {})
             | {"stages": stages} | ({"headings": False} if native else {})
             | ({"entry_reply": "reserve"} if native or options.output_tokens else {}),
             "models": chat.models,
-            "prompt_version": PROMPT_VERSION, "discovery_version": discovery.VERSION, "entry_version": ENTRY_VERSION,
+            "prompt_version": PROMPT_VERSION, "discovery_version": discovery.VERSION,
+            "entry_version": options.entry_version or 9,
             "tokenizers": {role: {**counter.identity(), "context_tokens": counter.context_tokens}
                            for role, counter in counters.items()}}
 
@@ -411,9 +424,11 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         if schema.identity_node is not None
         else {}
     )
+    selectable = (options.entry_version == 11 and instruction_chat(chat.fields)
+                  and (catalog_selections.fields(schema.record_nodes) or catalog_selections.fields(schema.document_nodes)))
     run = _Run(schema, budget, {passage.id: passage.text for passage in evidence.passages}, effective,
                {passage.id: passage.table for passage in evidence.passages if passage.table is not None},
-               found["entries"], entry_breaks=entry_breaks)
+               found["entries"], entry_breaks=entry_breaks, source_tools=SourceTools(evidence) if selectable else None)
     passages = {passage.id: passage for passage in evidence.passages}
     pages = {passage.id: passage.page for passage in (*evidence.passages, *evidence.withheld)}
 
@@ -515,6 +530,8 @@ class _Found:
     repaired: bool = False            # its quote was restored from the source
     verified: bool = False
     token_sources: list[dict] = field(default_factory=list, compare=False, repr=False)
+    selected: bool = False
+    selected_in_record: bool = False
 
 
 def _value(node: Node) -> dict:
@@ -580,11 +597,14 @@ class _Checker:
     def __init__(self, view: BlockText, shown: tuple[int, int], window: int, nodes: list[Node],
                  tables: dict[str, PageTable] | None = None, *, repair: bool = True, enclosing: bool = False,
                  context: BlockText | None = None, heading_context: bool = False,
-                 fragments: tuple[tuple[int, int], ...] = ()):
+                 fragments: tuple[tuple[int, int], ...] = (), table_row_grounding: bool = False,
+                 select=None, select_fields=frozenset()):
         self.view, self.shown, self.window, self.nodes = view, shown, window, nodes
         self.tables, self.repair, self.enclosing = tables or {}, repair, enclosing
         self.context, self.heading_context = context, heading_context
         self.fragments = fragments
+        self.table_row_grounding = table_row_grounding
+        self.select, self.select_fields = select, select_fields
 
     def _first_fragment_unique(self, candidates: list[list[Span]]) -> list[list[Span]]:
         """When a reconciled record spans non-contiguous fragments and `candidates` occurs multiple times,
@@ -607,7 +627,8 @@ class _Checker:
         found = [each for node in self.nodes for each in self._field((node.name,), node, answer.get(node.name))]
         if isinstance(answer, CapturedAnswer):
             for each in found:
-                each.token_sources = [answer.source((*each.path, "value"), each.value)]
+                member = "quote" if each.selected else "value"
+                each.token_sources = [answer.source((*each.path, member), each.value)]
         return found
 
     def _rejected(self, path, value, reason, item=None, anchor=None) -> _Found:
@@ -675,26 +696,72 @@ class _Checker:
                 found += leaves
         return found
 
+    def _cell(self, spans: list[Span]) -> TableCell | None:
+        if len(spans) == 1 and spans[0].segment_id in self.tables:
+            span = spans[0]
+            return next((cell for cell in self.tables[span.segment_id].cells
+                         if cell.start <= span.start and span.end <= cell.end), None)
+        return None
+
     def _item_row(self, spans: list[Span]) -> list[tuple[int, int]]:
         """An item's identity must name one row, never a cell shared by several rows."""
-        if len(spans) != 1 or spans[0].segment_id not in self.tables:
-            return []
-        span = spans[0]
-        if any(cell.rowspan == 1 and cell.start <= span.start and span.end <= cell.end
-               for cell in self.tables[span.segment_id].cells):
-            return self._row(spans)
-        return []
+        cell = self._cell(spans)
+        return self._row(spans) if cell and cell.rowspan == 1 else []
+
+    def _item_support(self, spans: list[Span], segment: str, item: TableCell) -> bool:
+        """A verbatim continuation may join the last row to an aligned cell with a blank key on the next page."""
+        touched: dict[str, list[TableCell]] = {}
+        for span in spans:
+            if span.segment_id not in self.tables:
+                return False
+            cells = sorted((cell for cell in self.tables[span.segment_id].cells
+                            if max(cell.start, span.start) < min(cell.end, span.end)), key=lambda cell: cell.start)
+            if not cells:
+                return False
+            # Canonical offsets can leave a note outside the table cells but in the very same segment.
+            cursor = span.start
+            gaps = []
+            for cell in cells:
+                if cursor < cell.start:
+                    gaps.append((cursor, cell.start))
+                cursor = max(cursor, cell.end)
+            if cursor < span.end:
+                gaps.append((cursor, span.end))
+            if gaps:
+                offset = raw_range(self.view, [span])[0] - span.start
+                if any(self.view.text[offset + lo:offset + hi].replace("|", "").strip() for lo, hi in gaps):
+                    return False
+            touched.setdefault(span.segment_id, []).extend(cells)
+        local = touched.pop(segment, [])
+        if not local or any(not cell.row <= item.row < cell.row + cell.rowspan for cell in local):
+            return False
+        if not touched:
+            return True
+        if len(touched) != 1 or item.row != self.tables[segment].rows - 1:
+            return False
+        following, continuation = next(iter(touched.items()))
+        page = segment.partition("_")[0].removeprefix("p")
+        if not page.isdecimal() or not following.startswith(f"p{int(page) + 1}_"):
+            return False
+        if list(dict.fromkeys(span.segment_id for span in spans)) != [segment, following]:
+            return False
+        table = self.tables[following]
+        columns = {(cell.column, cell.colspan) for cell in local}
+        if (table.columns != self.tables[segment].columns or len(columns) != 1 or not continuation
+                or any(cell.row != 0 or cell.rowspan != 1 or (cell.column, cell.colspan) not in columns
+                       for cell in continuation)):
+            return False
+        return any(cell.row == 0 and cell.column == item.column and cell.colspan == item.colspan
+                   and not cell.text.strip() for cell in table.cells)
 
     def _row(self, spans: list[Span]) -> list[tuple[int, int]]:
         """The view range of each cell of the table row whose cell holds the whole quote, from the parse's own cells;
         none when the quote is not inside one table cell. Cells are searched apart, never as one range from the first to
         the last: a cell spanning several rows (or the text between cells) would otherwise widen it over other rows."""
-        if len(spans) != 1 or spans[0].segment_id not in self.tables:
-            return []
-        span, cells = spans[0], self.tables[spans[0].segment_id].cells
-        cell = next((each for each in cells if each.start <= span.start and span.end <= each.end), None)
+        cell = self._cell(spans)
         if cell is None:
             return []
+        span, cells = spans[0], self.tables[spans[0].segment_id].cells
         ranges = []
         for each in cells:
             if each.start < each.end and each.row <= cell.row < each.row + each.rowspan:
@@ -724,6 +791,25 @@ class _Checker:
         return printed(self.view.text[start:end])
 
     def _scalar(self, path: tuple, node: Node, candidate: Any, item: tuple | None, anchor: tuple | None) -> _Found:
+        if self.select and _field_path(path) in self.select_fields:
+            pointer = candidate.get("quote") if isinstance(candidate, dict) and set(candidate) == {"quote"} else None
+            item_spans = [Span(segment_id=s, start=a, end=b) for s, a, b in anchor] if anchor else []
+            direct = item is not None and not any(isinstance(step, int) for step in path[len(item[0]) + 1:])
+            cell = self._cell(item_spans) if direct else None
+            identified_row = cell is not None and cell.rowspan == 1
+            try:
+                value, spans, owned = self.select(pointer, allow_heading=item is None,
+                                                  allow_table_continuation=identified_row)
+                if owned and len(self.fragments) > 1:
+                    start, end = raw_range(self.view, spans)
+                    if not any(lo <= start and end <= hi for lo, hi in self.fragments):
+                        raise ValueError("selection crosses a record fragment")
+                if identified_row and not self._item_support(spans, item_spans[0].segment_id, cell):
+                    raise ValueError("selection outside the identified item's row")
+            except (KeyError, ValueError):
+                return self._rejected(path, None, "invalid_source_selection", item, anchor)
+            return _Found(path, value, value, self.window, spans=spans, support="literal", item=item, anchor=anchor,
+                          selected=True, selected_in_record=owned)
         if not isinstance(candidate, dict):
             return self._rejected(path, candidate, "malformed_candidate", item, anchor)
         value, quote = candidate.get("value"), candidate.get("quote")
@@ -738,16 +824,32 @@ class _Checker:
         item_spans = [Span(segment_id=s, start=a, end=b) for s, a, b in anchor] if anchor else []
         own = raw_range(self.view, item_spans) if item_spans else None
         row = self._item_row(item_spans)
+        direct_item = item is not None and not any(isinstance(step, int) for step in path[len(item[0]) + 1:])
+        item_cell = self._cell(item_spans) if self.table_row_grounding and direct_item and row else None
+
+        def belongs(spans: list[Span]) -> bool:
+            if item_cell is None:
+                return True
+            segment = item_spans[0].segment_id
+            return self._item_support(spans, segment, item_cell)
+
         policy = evidence_policy(self.nodes, _field_path(path))
         passage = isinstance(typed, bool) or node.allowed_values is not None or \
             policy == "derived"  # a passage may support it, unprinted
         free = self.repair and node.type in ("string", "verbatim-string") and not passage
+        row_quotes = []
         quoted = []
         if found.quote and found.quote.strip():
-            quoted = ([spans for within in row for spans in self._places(quote, within)]
-                      or (self._places(quote, own) if own else []) or self._places(quote))
+            row_quotes = [spans for within in row for spans in self._places(quote, within)]
+            quoted = row_quotes or (self._places(quote, own) if own else []) or self._places(quote)
             if not quoted and free and (near := (self._near(quote, own) if own else None) or self._near(quote)):
                 quoted, found.quote, found.repaired = [near], self._text(near), True
+        if item_cell is not None and quoted and not row_quotes:
+            quoted = [spans for spans in quoted if belongs(spans)]
+            if not quoted:
+                found.kind, found.reason = "proposed", "quote_outside_item_row"
+                found.quote, found.repaired = quote, False
+                return found
         if not quoted:
             if self.context is not None and item is None:
                 # Context grounds printed literals only; an explicitly derived field may retain a supporting
@@ -764,12 +866,12 @@ class _Checker:
         for spans in quoted:
             for text in forms(typed):
                 literal += [each for each in self._places(text, raw_range(self.view, spans), numeric)
-                            if each not in literal]
+                            if each not in literal and (bool(row_quotes) or belongs(each))]
         # A quoted row identifier may locate a value in another cell. For a boolean, a neighbouring
         # field's true/false says nothing about the quoted field: keep its supporting passage.
         unique_quoted = self._first_fragment_unique(quoted)
         if not literal and len(unique_quoted) == 1 and not isinstance(typed, bool):
-            for within in self._row(unique_quoted[0]):
+            for within in (row if item_cell is not None else self._row(unique_quoted[0])):
                 for text in forms(typed):
                     literal += [each for each in self._places(text, within, numeric) if each not in literal]
         if not literal and free and len(unique_quoted) == 1:
@@ -778,7 +880,7 @@ class _Checker:
             # (`enclosing`) also takes a whole passage quoted by part of it: nothing reads that value again.
             for text in forms(typed):
                 for spans in self._places(text):
-                    if len(spans) < 2 and not self.enclosing:
+                    if (len(spans) < 2 and not self.enclosing) or not belongs(spans):
                         continue
                     start, end = raw_range(self.view, spans)
                     if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in unique_quoted)):
@@ -894,7 +996,7 @@ def _notes(nodes: list[Node]) -> str:
 
 
 def _source_text(units: Sequence[Unit], texts: dict[str, str], tables: dict[str, PageTable],
-                 breaks: frozenset[int] = frozenset()) -> str:
+                 breaks: frozenset[int] = frozenset(), label=None) -> str:
     """Discovery owns nonblank ranges; model input restores the empty columns beside each table line.
 
     When `breaks` marks non-contiguous record fragments, separates fragments with `[...]` so the model sees that
@@ -910,16 +1012,18 @@ def _source_text(units: Sequence[Unit], texts: dict[str, str], tables: dict[str,
             while end < len(text) and text[end] in " \t":
                 end += 1
         shown.append(Unit(unit.segment, start, end))
+    labels = [label(unit) for unit in units] if label else None
     if not breaks:
-        return text_of(shown, texts)
+        return text_of(shown, texts, labels)
     cuts = [0, *(index for index in sorted(breaks) if 0 < index < len(shown)), len(shown)]
-    return "\n\n[...]\n\n".join(text_of(shown[first:last], texts) for first, last in pairwise(cuts))
+    return "\n\n[...]\n\n".join(text_of(shown[first:last], texts, labels[first:last] if labels else None)
+                         for first, last in pairwise(cuts))
 
 
 def _user(window: Window, texts: dict[str, str], marker: str, tables: dict[str, PageTable], *,
-          heading_context: bool = False, parent: bool = False, breaks: frozenset[int] = frozenset()) -> str:
+          heading_context: bool = False, parent: bool = False, breaks: frozenset[int] = frozenset(), label=None) -> str:
     def source(units, unit_breaks: frozenset[int] = frozenset()):
-        return _source_text(units, texts, tables, unit_breaks)
+        return _source_text(units, texts, tables, unit_breaks, label)
     if parent:
         return "\n\n".join(([f"### CONTEXT (the enclosing record's own text, in source order)\n{source(window.heading)}"]
                              if window.heading else []) +
@@ -1003,7 +1107,7 @@ class _Work:
 class _Run:
     def __init__(self, schema: Schema, budget: _Budget, texts: dict[str, str], effective: dict,
                  tables: dict[str, PageTable] | None = None, entries: Sequence[dict] = (),
-                 *, entry_breaks: dict[str, frozenset[int]] | None = None):
+                 *, entry_breaks: dict[str, frozenset[int]] | None = None, source_tools=None):
         self.schema, self.budget, self.texts, self.effective = schema, budget, texts, effective
         self.tables = tables or {}
         self.nodes = schema.record_nodes
@@ -1011,6 +1115,9 @@ class _Run:
         self.order = {segment: index for index, segment in enumerate(texts)}  # each segment's place in source order
         self.entries = entries
         self.entry_breaks = entry_breaks or {}
+        self.source_tools = source_tools
+        self.source_label = catalog_selections.source_labels(source_tools) if source_tools else None
+        self.select_fields = catalog_selections.fields(self.nodes) if source_tools else set()
         # Entry number -> (the earliest heading admitted for it, the entries sharing that heading in source order).
         # Complete discovery alone decides it, so every member composes the same shared reading (`_shared`). A child,
         # or an entry with context that does not precede it (a table qualification), is in none and reads alone.
@@ -1031,7 +1138,7 @@ class _Run:
 
     def _read(self, stage: str, number: int | None, units: list[Unit], system: str, schema: dict, marker: str,
               heading: tuple[Unit, ...], out: _Work, *, parent: bool = False,
-              breaks: frozenset[int] = frozenset()) -> list[tuple[Window, dict | None]]:
+              breaks: frozenset[int] = frozenset(), label=None) -> list[tuple[Window, dict | None]]:
         """Every window's reply in source order; a failed window is halved up to the versioned number of times.
         For a child record (`parent`), select excerpts of its enclosing record from `heading` within the request budget."""
         selected = parent
@@ -1047,7 +1154,7 @@ class _Run:
 
         def fits(window: Window) -> bool:
             user = _user(window, self.texts, marker, self.tables,
-                         parent=parent, breaks=window_breaks(window.primary)) + \
+                         parent=parent, breaks=window_breaks(window.primary), label=label) + \
                 "\n\nReturn the JSON object now."
             return self.budget.fits(stage, system, user, schema)
         windows = plan(units, self.texts, fits, overlap=self.effective["overlap"], heading=heading,
@@ -1072,7 +1179,7 @@ class _Run:
             window, depth = queue.pop(0)
             wb = window_breaks(window.primary)
             user = _user(window, self.texts, marker, self.tables,
-                         parent=parent, breaks=wb) + \
+                         parent=parent, breaks=wb, label=label) + \
                 "\n\nReturn the JSON object now."
             answer = self.budget.ask(stage, number, system, user, schema, out.calls, out.issues, out.unit, out.page)
             if answer is None and len(window.primary) > 1 and depth < self.effective["splits"]:
@@ -1132,8 +1239,12 @@ class _Run:
             description=self.schema.record_description, notes=_notes(self.nodes))
         system += SINGLE_PASS + COMPLETE_TEXT_V9
         breaks = self.entry_breaks.get(entry["id"], frozenset()) if "id" in entry and self.entry_breaks else frozenset()
-        replies = self._read("entry", number, units, system, candidates_schema(self.nodes), "RECORD", heading, out,
-                             parent=parent, breaks=breaks)
+        reply_schema = candidates_schema(self.nodes)
+        if self.select_fields:
+            catalog_selections.apply_schema(reply_schema, self.select_fields)
+            system += "\n" + catalog_selections.READ
+        replies = self._read("entry", number, units, system, reply_schema, "RECORD", heading, out,
+                             parent=parent, breaks=breaks, label=self.source_label if self.select_fields else None)
         view = _view(units, self.texts, breaks=breaks)
         fragments = _fragment_ranges(units, breaks)
         found: list[_Found] = []
@@ -1143,7 +1254,15 @@ class _Run:
                 shown = (_position(units, first.segment, first.start), _position(units, last.segment, last.end))
                 context = _view(list(window.heading), self.texts) if heading_context and window.heading else None
                 found += _Checker(view, shown, index, self.nodes, self.tables, enclosing=True,
-                                  context=context, heading_context=heading_context, fragments=fragments).reply(answer)
+                                  context=context, heading_context=heading_context, fragments=fragments,
+                                  table_row_grounding=self.effective.get("entry_version") in (10, 11),
+                                  select=partial(catalog_selections.select, tools=self.source_tools, window=window)
+                                  if self.select_fields else None, select_fields=self.select_fields).reply(answer)
+        for each in found:
+            if each.reason == "invalid_source_selection":
+                out.undecided += 1
+                out.issues.append(Issue(each.reason, "Verbatim selection outside its permitted source or ambiguous",
+                                        number, ("records", number, *each.path)))
         out.issues += [Issue("quote_repaired", REPAIRED, number, ("records", number, *path))
                        for path in sorted({_field_path(each.path) for each in found if each.repaired})]
         out.found, out.items = _merged(found, view, _edges(replies), out.issues, number)
@@ -1282,7 +1401,7 @@ class _Run:
             policy = evidence_policy(self.nodes, _field_path(found.path))
             if policy != "quoted":
                 found.kind, found.reason = "proposed", f"evidence_policy_{policy}"
-            elif not outside(found):  # code located this candidate in the record: linked `lexical`
+            elif found.selected_in_record or not outside(found):  # code located this candidate in the record: linked `lexical`
                 found.kind, found.reason = "accepted", None
         system = VERIFY_RECORD.format(description=self.schema.record_description, notes=_notes(self.nodes))
         # The candidates left are quoted values code located outside the record, each read again. Only a scalar is: a
@@ -1405,7 +1524,13 @@ class _Run:
             return out
         system = DOCUMENT.format(notes=_notes(nodes))
         units = discovery.units_of(evidence.passages)
-        replies = self._read("document", None, units, system, candidates_schema(nodes), "SOURCE", (), out)
+        select_fields = catalog_selections.fields(nodes) if self.source_tools else set()
+        reply_schema = candidates_schema(nodes)
+        if select_fields:
+            catalog_selections.apply_schema(reply_schema, select_fields)
+            system += "\n" + catalog_selections.READ
+        replies = self._read("document", None, units, system, reply_schema, "SOURCE", (), out,
+                             label=self.source_label if select_fields else None)
         per_window, shown_units = [], []
 
         def retained(leaf: _Found) -> bool:
@@ -1415,7 +1540,14 @@ class _Run:
             if answer is None:
                 continue
             shown = [*window.before, *window.primary, *window.after]
-            found = _Checker(_view(shown, self.texts), (0, 0), index, nodes, self.tables, repair=False).reply(answer)
+            found = _Checker(_view(shown, self.texts), (0, 0), index, nodes, self.tables, repair=False,
+                             select=partial(catalog_selections.select, tools=self.source_tools, window=window)
+                             if select_fields else None, select_fields=select_fields).reply(answer)
+            invalid = [each for each in found if each.reason == "invalid_source_selection"]
+            if invalid:
+                out.failed += 1
+                out.issues.extend(Issue(each.reason, "Unusable verbatim document selection", path=each.path)
+                                  for each in invalid)
             per_window.append(conform(_placed(found, retained), nodes))
             _renumbered(found, retained)
             out.found += found
@@ -1580,6 +1712,8 @@ def _link(found: _Found, number: int, passages: dict, ranges: Sequence[dict] = (
     record's identity, from source ownership, not another extracted field: a list item's own located occurrence, else
     `ranges`, its entry's own."""
     shared = evidence_link(("records", number, *found.path), found.spans, found.alternatives, passages)
+    if found.selected:
+        shared["raw"] = found.value
     item = [{"segment": s, "start": a, "end": b} for s, a, b in found.anchor] if found.anchor else None
     return {**shared, "verbatim": found.support == "literal", "support": found.support,
             "linked_by": "verification" if found.verified else "lexical",
@@ -1619,7 +1753,8 @@ def _review(found: _Found, number: int | None, texts: dict[str, str]) -> dict:
             "value": found.value, "quote": found.quote, "support": found.support, "spans": spans_json(found.spans),
             "alternatives": [spans_json(spans) for spans in found.alternatives], "window": found.window,
             "reason": found.reason,
-            "raw": "".join(texts[span.segment_id][span.start:span.end] for span in found.spans) or None,
+            "raw": found.value if found.selected else
+            "".join(texts[span.segment_id][span.start:span.end] for span in found.spans) or None,
             "item": {"window": found.item[1], "index": found.item[2]} if found.item and None in found.path else None}
 
 

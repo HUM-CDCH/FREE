@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-from kei_exp.pagefile import CropResult, PageResult, PageTable, ResultError, load_result, page_path, segment_id
+from kei_exp.pagefile import CropResult, LoadedResult, PageResult, PageTable, ResultError, load_result, page_path, segment_id
 
 
 class EvidenceUnavailable(Exception):
@@ -96,6 +96,11 @@ def load(run_dir: Path) -> Evidence:
         loaded = load_result(run_dir / "result", require_complete=True)
     except ResultError as error:
         raise EvidenceUnavailable(str(error)) from error
+    return project(run_dir, loaded)
+
+
+def project(run_dir: Path, loaded: LoadedResult) -> Evidence:
+    """Project one verified generation into extraction passages without reopening its page files."""
     passages: list[Passage] = []
     withheld: list[Passage] = []
     text_layer = loaded.manifest.recipe.get("transcriber") in ("native", "hybrid")

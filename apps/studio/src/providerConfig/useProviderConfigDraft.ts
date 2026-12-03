@@ -197,7 +197,7 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
   /** Customize: that strategy's override starts from Studio's defaults (`REFERENCE_ARTICLE` with windows, or an empty
    *  unified Catalog group) and no number text is left over from before. */
   function customize(strategy: AdvancedStrategy): void {
-    setSettings((settings) => ({ ...settings, [strategy]: strategy === 'article' ? REFERENCE_ARTICLE : { unified: {} } }))
+    setSettings((settings) => ({ ...settings, [strategy]: strategy === 'article' ? orderedArticle(REFERENCE_ARTICLE) : { unified: {} } }))
     setNumberEdits((edits) => Object.fromEntries(Object.entries(edits).filter(([path]) => !path.startsWith(`${strategy}.`))))
   }
 

@@ -100,10 +100,10 @@ the source and builds the prompt and reply schema, and who interprets the answer
 | Article | `grounding` → reasoning | [`assembly.ground_records`](../src/kei_exp/kie/extract/assembly.py) → `grounding.technique` (default `semantic`), each claim first in the context its value was read from (`routing.verify_routed`) | [`grounding.verify`](../src/kei_exp/kie/extract/grounding.py): `RECORD_GROUNDING` (`semantic`, which also asks once per list item for the evidence attributing its claims), `QUOTED_GROUNDING` or `SPAN_GROUNDING`, the record's scalar fields, each claim beside the scalar fields of the list items enclosing it, and complete evidence; per-batch reply schema enumerating eligible labels; counted, 2,048 output tokens (`semantic`: more when its longest possible reply needs them), batches split to fit | `grounding.verify` accepts only offered labels (and, when quoted, exact substrings with attribution) as `Link`s; every claim is verified by the model, with exhaustive fallback stopping at support |
 | Unified Catalog | `discovery` → reasoning | `discovery.discover`, per counted source window, with bounded splitting on failed replies | `discovery.DISCOVERY`, also identifying shared table qualifications | Locate copied starts in source; unique neighbouring-line starts can be relocated; unresolved ranges remain explicit |
 | Unified Catalog | `discovery` children → reasoning | `discovery.children`, per settled window of records while discovery continues | `discovery.CHILDREN`, lines of each enclosing record | Children own whole lines, keep a parent reference, and read its remaining text as context; invalid children are dropped |
-| Unified Catalog | `entry` → fields | `unified._Run.entry`, per counted window of record text with overlap and bounded context | `unified.ENTRY`, field notes, reply schema and `{value, quote}` candidates, with single-pass and complete-text instructions | `_Checker` validates types, located quotes and list ownership; child scalars can use their enclosing record context; disagreements and partial observations stay explicit |
+| Unified Catalog | `entry` → fields | `unified._Run.entry`, per counted window of record text with overlap and bounded context | `unified.ENTRY`, field notes and reply schema. Version 11 instruction adapters select quoted `verbatim-string` leaves by source address; typed and derived fields use `{value, quote}` | `_Checker` validates types, located quotes and list ownership; child scalars can use their enclosing record context; disagreements and partial observations stay explicit |
 | Unified Catalog | `verification` → reasoning | `unified._Run._verify`, per candidate batch | `VERIFY_RECORD` reads a scalar located outside its record (inherited) afresh, without its candidate; records sharing a heading are read together (`VERIFY_RECORDS`, `_Run._shared`); the reply schema is the field's value alone, or null, per label | Values located in the record are linked `lexical` without this call; an inherited value is accepted only when the reading equals it, at the place code located for the entry's quote, never corrected; a null or different reading rejects it, a reply that is not a value stays undecided, and a check that cannot fit is a final `verification_over_budget` proposal |
 | Unified Catalog | `arbitration` → reasoning | `unified._Run._settle`, per disagreeing scalar | Candidates and source snippets (`ARBITRATION`) | Keep the chosen candidate or retain the disagreement |
-| Unified Catalog | `document` → fields | `unified._Run.document`, per counted window over every admitted line | `unified.DOCUMENT`: `{value, quote}` candidates for document fields | located in the window; windows assembled by `contexts.assemble_document`, list occurrences preserved and scalar conflicts kept; always `unverified` |
+| Unified Catalog | `document` → fields | `unified._Run.document`, per counted window over every admitted line | `unified.DOCUMENT` uses the same address or typed candidate as an entry for each document field | located in the window; windows assembled by `contexts.assemble_document`, list occurrences preserved and scalar conflicts kept; always `unverified` |
 
 Article counts every request on the serving endpoint of its role
 ([`tokens.counters_for`](../src/kei_exp/kie/extract/tokens.py) over `/tokenize`)
@@ -167,7 +167,9 @@ records its method version, options and completion dimensions.
 
 | Option | Effect | Requires |
 | --- | --- | --- |
-| `reading=source_batch` | Read the document body and eligible repeated lists in separate calls. Validate selections against the pinned source and retain their links. An inapplicable or refused batch uses the literal reader. An accepted run records `source_batch_version=1`. | Full context, semantic grounding, plain rendering and instruction models in both roles. New admissions pin the reader. Older settings omit it. |
+| `reading=source_spans` | Quoted verbatim record fields select original OCR slices by address. LF separates blocks. Oversized or refused roots use counted windows with addresses restricted to their offered passages. Accepted full-source batches with archival leaves record `source_batch_version=2`. | New full-source semantic admissions with instruction models. |
+| `reading=source_batch` | Read the document body and eligible repeated lists in separate calls. Validate selections against the pinned source and retain their links. An inapplicable or refused batch uses the literal reader. An accepted run records `source_batch_version=1`. | Full context, semantic grounding, plain rendering and instruction models in both roles. Pinned historical selections keep this reader. Earlier selections may omit it. |
+| `document_overflow=batches` | On document-metadata input overflow, bisect top-level fields and retain their children. When the source alone overflows, split it into whole passage windows for all fields. A single oversized field also reads passage windows. Each call reserves 2,048 reply tokens. An indivisible oversized passage is reported once. Other passages still contribute values with incomplete source coverage. A truncated reply remains a visible failure. | New admissions. Earlier pins keep their original requests. |
 | `context=full\|bounded` | The complete source, or whole canonical passages partitioned under `context_tokens` (default 12,288, at least 8,192), output reserves included. A refused bounded call never falls back to the complete source. | |
 | `overlap_passages=0..2` | Preceding passages as context that never changes primary ownership. Tables are indivisible; an oversized passage is refused, never clipped. | `context=bounded` |
 | `grouping=structural` | Keep a heading with its first body block and tables with adjacent captions and footnotes, across page furniture; carry the latest heading into continuation units. An oversized group is refused intact; no heading hierarchy or cross-page table is inferred. | `context=bounded` |
@@ -175,6 +177,19 @@ records its method version, options and completion dimensions.
 | `grounding=semantic\|quoted\|spans\|off` | Source-label verification; exact source-substring checks with model-attested attribution; span IDs chosen from offered canonical ranges, with quotes rebuilt from the source; or no links. A valid substring and the model's attribution are not independent proof of semantic correctness. | |
 | `grounding_overflow=windows` | A claim whose check over a whole context exceeds the reasoning budget (`grounding_exceeds_budget`) is checked next in that context's two halves of passages, halved again when refused, at most three times (`routing.WINDOW_DEPTH`), stopping at support: each claim checks at most 14 windows of a refused context (2 + 4 + 8), and claims at the same window in the same round share its pass. A single passage or an eighth that still does not fit keeps the refusal. Without it the refusal stands, as before. Records `grounding_overflow_version`. | grounding |
 | `evidence_policy=schema` | Apply the schema's `evidencePolicy` metadata (below). | `quoted` or `spans` grounding |
+
+### Normalized dates and numbers in Article
+
+The `source_spans` reader can verify a complete ISO day returned for a quoted record `date` field or date array.
+The selected passage or table cell must contain one matching spelling. Recognized forms include `2024-03-08`,
+`8 marzo 2024`, `8 March 2024` and `March 8, 2024`, with full month names. The record keeps its ISO value.
+Evidence carries the source spelling in `location.raw` and its half-open Unicode offsets in `location.spans`.
+An invalid day, repeated equivalent spellings or a solely numeric slash date leaves the value ungrounded.
+Older pins keep their original passage-level verification. When the researcher requests the printed wording
+of a date, a `verbatim-string` selects that wording directly.
+
+A number such as `1.25` already keeps its printed decimal comma `1,25` and offsets when the selected
+passage or cell contains a unique unambiguous printing. No exchange rate, scale or unit conversion is inferred.
 
 ### Calculations and summaries in Article
 
@@ -185,11 +200,23 @@ to `schemaNodes`, then choose **Save**. Preserve IDs when editing existing field
 {
   "id": "inventory-change", "name": "inventory_change", "type": "integer",
   "description": "Change in inventory between 2023 and 2024, in units (2024 minus 2023).",
-  "evidencePolicy": "derived"
+  "evidencePolicy": "derived",
+  "calculation": "difference"
 }
 ```
 
-For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
+A declared `sum`, `difference`, `product` or `ratio` takes exactly two printed operands. The description identifies
+their roles and units. Difference subtracts the right operand from the left. Ratio divides the left by the right.
+Two independent reads select each operand by its block, unique quote and complete numeric literal.
+FREE verifies the Unicode offsets and computes the result using exact rational arithmetic. The first two context
+spans identify the operands in operation order. The remaining spans provide their attribution. Missing operands,
+a repeated printing, equal operands with indistinguishable quotes, disagreeing locations, division by zero and results that would need
+rounding leave the field empty. Plain signed integers and unambiguous decimals with a point or comma are accepted.
+Grouping separators, parenthesized negatives and percentages require interpretation and are refused. For example,
+opening 20 and closing 25 give a difference of 5 with both source locations preserved.
+
+The operator belongs to the saved Schema Revision. An existing derived field without an operator retains its
+independent model check. For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
 A child inherits the policy of its object or array and may override it. The batch reader asks for a typed
 answer and the IDs of all source blocks needed to establish it. An independent reader answers the same
 field from those complete blocks without seeing the proposed value or saved correction examples. It identifies the subject, reconstructs
@@ -201,12 +228,22 @@ cited range, including its part of the primary passage, as context spans. They h
 Missing premises, a rejected answer or a check that cannot fit leaves the scalar null. Unsupported entries
 in arrays of scalars are omitted as required by their item type.
 
-This path requires an Article record field, plain full-source semantic reading (`source_batch_version=1`)
-and instruction models in both roles. Derived templates include the complete admitted text so premises on
-different pages can support one answer. A source-order problem, withheld nonblank text, previously completed source masked by adoption, or a request that
-does not fit the served context sends ordinary values to the literal reader. Derived leaves then remain
-null with `derived_unavailable`. The same applies if a new full/semantic Article request names derived
-fields and one of its adapters cannot verify them. Earlier selections use the method they recorded. The calculation
+This path requires an Article record field, plain full-source semantic settings and instruction models in both roles. On the `source_spans` reader, an oversized request for a top-level derived scalar
+collects up to eight global block addresses per field during each ordinary window read. The writer receives only the
+collected passages for that field. The independent reader checks the full collected set, including passages the writer
+did not cite. Each window must answer successfully. A foreign ID, a refused window or premises exceeding the synthesis
+budget leaves that field empty. Exhaustive counts or absence inferred from the selected subset are unsupported. The
+ordinary window reads continue to provide other fields. Each window reports `selected` with addresses, `none` when it
+has no relevant passage, or `uncertain` when it cannot decide. A final artifact records the collection separately from
+published Evidence in `premise_collection` version 2. Per-field reports name the canonical segment IDs and window index;
+`invalid` and `failed` distinguish malformed reports from unanswered windows. The full reader records validated proposal
+source IDs before the independent check. An indexed path in this full-mode audit identifies the original proposal occurrence,
+before omitted items are compacted. Nested derived fields still need the successful full-source
+batch. When the source fits, derived templates include the complete admitted text so premises on
+different pages can support one answer. A source-order issue, withheld nonblank text, previously completed
+source masked by adoption, or an adapter unable to check premises sends ordinary fields to the fallback reader
+and leaves derived values absent with `derived_unavailable`. The historical `source_batch` reader also abstains
+on derived fields when the full request exceeds its context. Earlier selections use the method they recorded. The calculation
 does not change verification of fields declared `valueSource: document`. Those remain document-level metadata.
 
 With `evidence_policy=schema`, each schema node's `evidencePolicy` decides
@@ -295,6 +332,19 @@ independence. Literal quoted-source checking follows the decoding constraint in
 training or voting. Trained models, coordinate embeddings, supervised SCRI/GEC
 training, stochastic voting, VLM crop rereading, learned routing and cross-unit
 semantic reconciliation are not implemented.
+
+### Reading a long source with an open-weight model
+
+| When the limiting factor is | FREE path | What to measure |
+| --- | --- | --- |
+| Finding one printed value in an unfamiliar document | The [source tools experiment](../experiments/source_tools/README.md) exposes the canonical page starts, headings, search hits and bounded text reads. The model navigates without a response grammar. Code materializes a selection from the pinned source. | Compare the entire returned value and its location with independent gold. The trace distinguishes requested actions from tool dispatches and records input and output tokens. |
+| Fitting document-level fields and their source into an Article request | New admissions count the rendered document-field request. The reader can divide top-level fields or partition source passages while preserving each field's nested schema. | Check field accuracy, array multiplicity, unresolved conflicts and the number of calls on the same document. |
+| Covering every Catalog record | Discovery tracks source ownership across windows. Each discovered entry gets its own reading. An anchored table item uses the canonical cell geometry to constrain which printed row can supply its Evidence. | Score record recall and the correct row or cell for each field. Account separately for unread ranges and provisional values. |
+| Resolving contradictory readings | Article and Catalog retain alternatives and use a separate reasoning role where arbitration is required. Review can inspect retained values and Evidence from the pinned generation. | Score support for the specific field and record alongside the value. A locatable quote alone measures occurrence. |
+
+Native Docling blocks and cells already supply layout for these paths. The source outline uses those labels directly, so it can also navigate a page whose headings the parser missed. The experiment adapts windowed navigation and source offsets described by [SWE-agent](https://github.com/SWE-agent/SWE-agent), [PageIndex](https://github.com/VectifyAI/PageIndex) and [LangExtract](https://github.com/google/langextract).
+
+The [registered Article comparison](../experiments/article_candidates/RESULT.md) found lower value F1 and supported yield for its candidate on the tested PLOS papers. For a different prompt, decoder or model, use a fresh held-out cohort and keep the source generations, schemas and scorer identical across arms. Report field scores, evidence attribution, calls, tokens and wall time together.
 
 ## Run a study
 

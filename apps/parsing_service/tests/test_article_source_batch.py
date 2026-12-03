@@ -148,7 +148,7 @@ def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_val
                          (CountingChat, source)]:
         fields = adapter(lambda *_: {"period": "Q1", "delta": 19})
         reason = Instruct(lambda system, user, spec: {k: "E1" for k in spec["properties"]})
-        assert admitted_article(request.options.article, request.schema_.record_nodes, fields, reason).reading == "source_batch"
+        assert admitted_article(request.options.article, request.schema_.record_nodes, fields, reason).reading == "source_spans"
         result = run.dispatch(None, doc, request, Router(fields, reason),
             counter={role: WordCounter() for role in ("fields", "reasoning")})
         assert result["records"] == [{"period": "Q1", "delta": None}]

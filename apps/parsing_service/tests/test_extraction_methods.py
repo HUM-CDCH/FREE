@@ -68,7 +68,8 @@ def test_source_batch_selection_and_refusal_run_through_article(selection):
         pass
 
     request = run.ExtractRequest(schema={"recordDescription": "One document", "schemaNodes": [
-        {"id": "t", "name": "title", "type": "verbatim-string"}]}, options={"strategy": "article"})
+        {"id": "t", "name": "title", "type": "verbatim-string"}]}, options={"strategy": "article",
+            "article": {"grounding_overflow": "windows", "reading": "source_batch", "document_overflow": "batches"}})
     source = evidence(passages(["Printed title"]))
     def read(system, user, schema):
         from kei_exp.kie.extract.llm import Reply
@@ -118,10 +119,10 @@ def test_contract_cases_and_their_dumps_match_the_shared_fixture():
         assert article_options.accepted(case["input"]) is case["accepted"], case["id"]
         if case["accepted"]:
             assert ArticleOptions.model_validate(case["input"]).model_dump(mode="json") == case["canonical"], case["id"]
-    assert len(shared["cases"]) == 22
+    assert len(shared["cases"]) == 25
 
 
 def test_categorical_inventory_verdicts_match_the_shared_fixture():
     inventory = fixture("article-options")["inventory"]
     assert article_options.verdicts(inventory) == inventory["verdicts"]
-    assert (inventory["accepted"], inventory["rejected"]) == (308, 460)
+    assert (inventory["accepted"], inventory["rejected"]) == (462, 690)

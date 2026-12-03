@@ -15,6 +15,7 @@ type SchemaNodeBase = {
   descriptionSource?: 'suggested'
   valueSource?: ValueSource
   evidencePolicy?: EvidencePolicy
+  calculation?: 'sum' | 'difference' | 'product' | 'ratio'
   recordIdentity?: true
 }
 
@@ -42,6 +43,7 @@ const schemaNodeBaseShape = {
   descriptionSource: z.literal('suggested').optional(),
   valueSource: z.enum(['document', 'source-filename']).optional(),
   evidencePolicy: z.enum(['quoted', 'derived', 'unverified']).optional(),
+  calculation: z.enum(['sum', 'difference', 'product', 'ratio']).optional(),
   recordIdentity: z.literal(true).optional(),
 }
 
@@ -77,10 +79,17 @@ export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
         children: z.array(schemaNodeSchema),
       })
       .strict(),
-  ]),
+  ]).refine(node => !node.calculation || ((node.type === 'number' || node.type === 'integer') && node.evidencePolicy === 'derived'),
+    { message: 'calculation requires an integer or number field with evidencePolicy derived' }),
 )
 
+export function hasCalculation(node: SchemaNode): boolean {
+  return Boolean(node.calculation || node.children?.some(hasCalculation))
+}
+
 export const schemaNodesSchema = z.array(schemaNodeSchema).superRefine((nodes, context) => {
+  if (nodes.some(node => node.valueSource && hasCalculation(node)))
+    context.addIssue({ code: 'custom', message: 'calculation is allowed only on record fields' })
   if (nodes.some((node) => node.children?.some(hasNestedValueSource)))
     context.addIssue({ code: 'custom', message: 'valueSource is allowed only on top-level schema fields' })
   if (nodes.some((node) => node.children?.some(hasNestedRecordIdentity)))

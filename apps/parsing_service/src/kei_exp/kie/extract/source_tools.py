@@ -1,6 +1,7 @@
 """Read-only JSON tools over one pinned Evidence. Offsets count Unicode code points.
 
-grep(text, cursor=0) searches normalized substrings, including overlapping ones. Results follow body
+outline() maps the pinned passages to heading sections and page starts. grep(text, cursor=0, section=None)
+searches normalized substrings, including overlapping ones, within the supplied section or the document. Results follow body
 flows, then running furniture. read(segment, offset=0, cellCursor=0) pages through canonical text and
 its visible cells. extract(first, last=first, prefix?, suffix?, cell?, start?, end?, segments?) selects segment IDs
 and literal boundary strings. Optional start/end are absolute half-open offsets from grep. If combined with
@@ -15,9 +16,10 @@ literal in one segment or cell use extract(first, text=...). An optional offset 
 from array import array
 from bisect import bisect_right
 from collections import defaultdict
+from functools import cached_property
 from itertools import islice, pairwise
 
-from kei_exp.kie.extract.contexts import FURNITURE
+from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
 from kei_exp.kie.extract.grounding import running_footer_copies
 from kei_exp.kie.extract.locate import normalise, printed, unspaced
 
@@ -135,15 +137,61 @@ class SourceTools:
         try:
             if not isinstance(request, dict):
                 raise ValueError("expected an operation object")
-            op = {"grep": self.grep, "read": self.read, "extract": self.extract}[request["op"]]
+            op = {"outline": self.outline, "grep": self.grep, "read": self.read, "extract": self.extract}[request["op"]]
             return op(**{k: v for k, v in request.items() if k != "op"})
         except (KeyError, ValueError, TypeError) as error:
             return {"error": str(error)}
 
-    def read(self, segment, offset=0, cellCursor=0):
+    @cached_property
+    def _sections(self):
+        """A heading, or the first body block following a gap, through the last body block before the next."""
+        sections = {}
+        first = previous_page = None
+        for i, p in enumerate(self.passages):
+            if i in self.breaks or p.status != "ok":
+                first = None
+            if p.status != "ok" or p.id in self.furniture:
+                continue
+            if first is None or p.label in HEADINGS or p.page > previous_page + 1:
+                first = i
+            sections[self.passages[first].id] = first, i + 1
+            previous_page = p.page
+        return sections
+
+    @cached_property
+    def _landmarks(self):
+        landmarks = []
+        for section, (first, stop) in self._sections.items():
+            previous_page = None
+            for i in range(first, stop):
+                p = self.passages[i]
+                if p.id not in self.furniture and p.status == "ok" and p.page != previous_page:
+                    landmarks.append((p, section))
+                    previous_page = p.page
+        return landmarks
+
+    def outline(self, cursor=0):
+        """Page starts and heading sections with inclusive canonical bounds, in reading order."""
+        start = index(cursor)
+        if start > len(self._landmarks):
+            raise ValueError("cursor exceeds outline")
+        stop = start + MATCHES
+        entries = []
+        for p, section in self._landmarks[start:stop]:
+            first, after = self._sections[section]
+            last = self.passages[after - 1]
+            entries.append({"segment": p.id, "page": p.page, "label": p.label,
+                            "section": section, "firstPage": self.passages[first].page,
+                            "lastSegment": last.id, "lastPage": last.page,
+                            **({"title": p.text[:96]} if p.label in HEADINGS else {})})
+        return {"entries": entries, "nextCursor": stop if stop < len(self._landmarks) else None}
+
+    def read(self, segment, offset=0, cellCursor=0, normalized=False):
         pos = self.positions[segment]
         p = self.passages[pos]
         start, item = index(offset), index(cellCursor)
+        if type(normalized) is not bool:
+            raise ValueError("normalized must be a boolean")
         if start > len(p.text):
             raise ValueError("offset exceeds segment")
         end = min(start + READ_SIZE, len(p.text))
@@ -151,18 +199,26 @@ class SourceTools:
                  (c.start < end and start < c.end or c.start == c.end and start <= c.start <= end)] if p.table else []
         if item > len(cells):
             raise ValueError("cell cursor exceeds window")
+        raw = p.text[start:end]
         return {"segment": p.id, "page": p.page, "label": p.label, "start": start, "end": end,
-                "text": p.text[start:end], "nextOffset": end if end < len(p.text) else None,
+                "text": raw, **({"normalizedText": normalise(raw).text} if normalized else {}),
+                "nextOffset": end if end < len(p.text) else None,
                 "nextSegment": self.passages[pos + 1].id if pos + 1 < len(self.passages) else None,
                 "runningFurniture": p.id in self.furniture, "inferredFurniture": p.id in self.inferred,
-                "cells": [{"id": c.cell_id, "row": c.row, "column": c.column, "start": c.start, "end": c.end}
+                **({"table": {"rows": p.table.rows, "columns": p.table.columns, "producer": p.table.producer}}
+                   if p.table else {}),
+                "cells": [{"id": c.cell_id, "row": c.row, "column": c.column, "start": c.start, "end": c.end,
+                           **({"rowspan": c.rowspan} if c.rowspan != 1 else {}),
+                           **({"colspan": c.colspan} if c.colspan != 1 else {}),
+                           **({"role": c.role} if c.role else {})}
                           for c in cells[item:item + CELLS]],
                 "nextCellCursor": item + CELLS if item + CELLS < len(cells) else None}
 
-    def _flows(self, inferred):
+    def _flows(self, inferred, first, stop):
         flow = []
         furniture = []
-        for i, p in enumerate(self.passages):
+        for i in range(first, stop):
+            p = self.passages[i]
             if i in self.breaks or p.status != "ok" or p.table or p.label == "Table":
                 if flow:
                     yield flow
@@ -194,9 +250,9 @@ class SourceTools:
             yield flow
         yield from furniture
 
-    def _matches(self, needle, glue, inferred=False):
-        for number, flow in enumerate(self._flows(inferred)):
-            key = inferred, glue, number
+    def _matches(self, needle, glue, bounds, inferred=False):
+        for number, flow in enumerate(self._flows(inferred, *bounds)):
+            key = bounds, inferred, glue, number
             if key not in self._indexes:
                 raw = glue.join(part for _, _, part in flow)
                 starts, at = [], 0
@@ -204,13 +260,13 @@ class SourceTools:
                     starts.append(at)
                     at += len(part) + len(glue)
                 self._indexes[key] = raw, starts, *search_index(raw)
-            raw, starts, folded, bounds = self._indexes[key]
+            raw, starts, folded, offsets = self._indexes[key]
             hit = folded.find(needle)
             while hit >= 0:
                 stop = hit + len(needle)
-                left, right = bounds(hit), bounds(stop - 1)
+                left, right = offsets(hit), offsets(stop - 1)
                 # A normalized code point may expand, e.g. a ligature. Return only complete source characters.
-                if ((hit == 0 or bounds(hit - 1) != left) and (stop == len(folded) or bounds(stop) != right)):
+                if ((hit == 0 or offsets(hit - 1) != left) and (stop == len(folded) or offsets(stop) != right)):
                     low, high = left[0], right[1]
                     spans = []
                     for j in range(bisect_right(starts, low) - 1, bisect_right(starts, high - 1)):
@@ -228,17 +284,18 @@ class SourceTools:
         at = bisect_right(self.inferred_positions, self.positions[spans[0]["segment"]])
         return at < len(self.inferred_positions) and self.inferred_positions[at] < self.positions[spans[-1]["segment"]]
 
-    def grep(self, text, cursor=0, join=None):
+    def grep(self, text, cursor=0, join=None, section=None):
         start, glue = index(cursor), separator(join)
+        bounds = (0, len(self.passages)) if section is None else self._sections[section]
         if not isinstance(text, str) or not text.strip():
             raise ValueError("expected nonempty search text")
         needle = normalise(text).text
         if not needle.strip():
             raise ValueError("search text has no searchable characters")
         def matches():
-            yield from self._matches(needle, glue)
+            yield from self._matches(needle, glue, bounds)
             if self.inferred:
-                yield from self._matches(needle, glue, inferred=True)
+                yield from self._matches(needle, glue, bounds, inferred=True)
 
         found = list(islice(matches(), start, start + MATCHES + 1))
         return {"matches": found[:MATCHES], "nextCursor": start + MATCHES if len(found) > MATCHES else None}
