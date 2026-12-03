@@ -2,12 +2,12 @@
 import { randomUUID } from 'node:crypto'
 import { Client, Pool } from 'pg'
 import { createDisposableRuntime } from 'db/postgres-test-helpers'
-import { validateDisposableTestDatabaseTarget } from '../../db/src/database-url.js'
-import { seedResearchPins } from '../../db/src/postgres-fixture.js'
-import { durableJsonResults } from '../../extraction-result-export/src/json.js'
-import { createDurableRepository } from './durable-repository.js'
-import { historicalSettings } from './extraction-method.js'
-import { attemptSnapshot, deriveAttempts, readAttemptRows } from './postgres-attempts.js'
+import { validateDisposableTestDatabaseTarget } from '../../../db/src/database-url.js'
+import { seedResearchPins } from '../../../db/src/postgres-fixture.js'
+import { durableJsonResults } from '../../../extraction-result-export/src/json.js'
+import { createDurableRepository } from '../../src/durable-repository.js'
+import { historicalSettings } from '../../src/extraction-method.js'
+import { attemptSnapshot, deriveAttempts, readAttemptRows } from '../../src/postgres-attempts.js'
 
 let body = ''
 for await (const chunk of process.stdin) body += chunk
@@ -18,8 +18,8 @@ async function exerciseApp() {
   if (input.action === 'package') {
     const { readFile } = await import('node:fs/promises')
     const { basename, join } = await import('node:path')
-    const { createCanonicalPackageStore } = await import('../../db/src/artifact-store.js')
-    const { packageConversion } = await import('../../../apps/studio/api/_kei_conversion.js')
+    const { createCanonicalPackageStore } = await import('../../../db/src/artifact-store.js')
+    const { packageConversion } = await import('../../../../apps/studio/api/_kei_conversion.js')
     const runId = basename(input.runDirectory)
     const prefix = `/api/runs/${runId}/`
     const fetcher: typeof fetch = async (target) => {

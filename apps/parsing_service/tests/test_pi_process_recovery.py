@@ -16,7 +16,7 @@ from dbos import DBOSClient, WorkflowSerializationFormat
 
 from kei_exp.kie.extract.pi_capture import POLICY
 from kei_exp.kie.extract.pi_resources import local_resources
-from tests.helpers import postgres
+from experiments.pi_article.pilot import app_fixture
 from tests.helpers.kei_worker import WorkerProcess
 from tests.test_durable_entry_reuse_postgres import seed, write_source
 from tests.test_durable_workflow_recovery import until
@@ -122,11 +122,7 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
     owner = None
 
     def app(action, **args):
-        submitted = {"action": action, "databaseUrl": postgres.url(database), "owner": owner, **args}
-        completed = subprocess.run(["pnpm", "--filter", "extraction", "exec", "tsx", "src/pi-process-fixture.ts"],
-                                   input=json.dumps(submitted), capture_output=True, text=True, timeout=30)
-        assert completed.returncode == 0, completed.stderr
-        return json.loads(completed.stdout)
+        return app_fixture(database, action, owner=owner, **args)
 
     fixture = app("prepare", tree=tree, pin=pin, models=models, preprocessId=f"kei-exp:{run_id}:{source.generation}")
     owner = fixture["owner"]

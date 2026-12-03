@@ -8,7 +8,7 @@ import pytest
 
 from experiments.pi_article.pilot import admit, app_fixture, review_export_counts
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
-from kei_exp.kie.extract.retained import publish_values
+from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.kie.passages import load
 from kei_exp.workflows.coordination import CoordinationPool, Lease
@@ -47,9 +47,18 @@ def test_pilot_registers_the_actual_pdf_and_exports_the_grounded_field(database,
         reading = passage.text[:12]
         anchor = tools.execute('select_span', {'first': passage.id, 'start': 0, 'end': len(reading)})['anchor']
         candidate = tools.execute('propose', {'field': 't', 'value': reading, 'anchor': anchor}, capture_id='fixture')['candidate']
-        publish_values(lease, **tools.provisional_values())
+        while cursor := tools.execute('status', {})['nextUnread']:
+            tools.execute('read', cursor)
+        tools.execute('finish', {})
+        publish_final(lease, tools.artifact())
         value, = lease.call('read_latest_snapshot')['values']
         validated = [{'valueId': value['id'], 'fieldId': 't', 'reading': reading, 'spans': candidate['sourceRef']['spans']}]
+        page = app_fixture(database, 'page', owner=ids['account'], extraction=ids['extraction'])
+        reviewed, = page['values']
+        assert reviewed['modelValue'] == reading
+        assert reviewed['grounding'] == 'grounded'
+        assert reviewed['evidence'][0]['producer']['location'] == {'raw': reading, 'spans': candidate['sourceRef']['spans']}
+        assert page['exported']['records'] == [{'title': reading}]
         assert review_export_counts(database, ids, validated, PIN, reading, 't') == {
             'appReviewExpectedGroundedValues': 1, 'appExportExpectedGroundedValues': 1}
         assert review_export_counts(database, ids, validated, PIN, reading, 'another-field') == {

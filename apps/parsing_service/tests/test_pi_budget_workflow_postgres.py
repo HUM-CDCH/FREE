@@ -1,5 +1,4 @@
 """A budget denied by FREE reaches the DBOS root and the same ceiling applies after a researcher Retry."""
-import json
 import os
 import subprocess
 import sys
@@ -10,7 +9,7 @@ from dbos import DBOSClient, WorkflowSerializationFormat
 
 from kei_exp.kie.extract.pi_capture import POLICY
 from kei_exp.kie.extract.pi_resources import local_resources
-from tests.helpers import postgres
+from experiments.pi_article.pilot import app_fixture
 from tests.helpers.kei_worker import WorkerProcess
 from tests.test_durable_entry_reuse_postgres import seed, until, write_source
 from tests.test_pi_process_recovery import MODEL, model_server
@@ -27,10 +26,7 @@ def test_budget_exhaustion_fails_the_extraction_and_keeps_its_ceiling_on_app_ret
            'maxTokens':32768, 'resources':{**local_resources(), 'modelDigest':'a'*64, 'serverVersion':'0.12.0'}}
 
     def app(action, **args):
-        data = {'action':action, 'databaseUrl':postgres.url(database), **args}
-        result = subprocess.run(['pnpm','--filter','extraction','exec','tsx','src/pi-process-fixture.ts'],
-                                input=json.dumps(data),capture_output=True,check=True,text=True,timeout=30)
-        return json.loads(result.stdout)
+        return app_fixture(database, action, **args)
 
     app_state = app('prepare',tree=tree,pin=pin,models=models,preprocessId=f'kei-exp:{run_id}:{source.generation}')
     ids = seed(database,run_id,ids=app_state['ids'],schema=tree,content_digest=source.digest,strategy='ARTICLE',

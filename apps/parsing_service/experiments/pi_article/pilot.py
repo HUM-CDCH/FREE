@@ -32,11 +32,13 @@ POLICIES = {'ollama': 'ollama:qwen2.5:utf8-v1', 'vllm': 'vllm:chat-template-v1'}
 
 def app_fixture(database, action, **data):
     request = {'action': action, 'databaseUrl': postgres.url(database), **data}
-    child = subprocess.run(['pnpm', '--filter', 'extraction', 'exec', 'tsx', 'src/pi-process-fixture.ts'],
+    child = subprocess.run(['pnpm', '--filter', 'extraction', 'exec', 'tsx', 'experiments/pi-article/fixture.ts'],
                            cwd=Path(__file__).resolve().parents[4], input=json.dumps(request), text=True,
                            capture_output=True, timeout=60)
     if child.returncode:
-        raise RuntimeError(f'pilot application {action} failed: {child.stderr[-1500:]}')
+        from kei_exp.workflows.cli import redacted
+        detail = redacted(child.stderr, request['databaseUrl'])
+        raise RuntimeError(f'pilot application {action} failed: {detail[-1500:]}')
     return json.loads(child.stdout)
 
 

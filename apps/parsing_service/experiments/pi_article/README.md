@@ -76,6 +76,14 @@ canonical text and receives a response to a subsequent request that carried
 that text. `--gate article` continues to the final saved snapshot. It requires a
 grounded value with the expected reading and compares the underlying quote,
 code-point ranges, producing capture and saved Evidence against the source.
+Studio's conversion code packages the supplied PDF and proven page files in the
+private evidence directory. The pilot stores that package's digest and provenance
+on the public Source Representation Revision. The Article gate also checks
+the same field, quote and spans through the Review repository and the same field
+and value in its JSON export. Their matching counts are
+`appReviewExpectedGroundedValues` and `appExportExpectedGroundedValues`.
+For a multi-field schema, supply the field ID alongside the expected reading
+with `--expect-field`.
 Both gates require exactly one physical model attempt for the recovered capture.
 The worker is killed after `commit_output` returns, before Pi sees the response.
 The next worker takes the same slot and recovers through DBOS. The probe leaves
