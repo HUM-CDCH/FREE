@@ -1,5 +1,5 @@
 import type { ParsedContentBlock, ParsedDocument, TextEvidenceAnchor } from 'extraction/parsed-document'
-import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react'
 import { markLabel, describeMarks, dimmedAnchors, drawTick, markShown, type RailMarkState } from './useEvidenceOverlays'
 import { evidenceColorVars, ownsMark, sharedColor } from './durableRailModel'
 import { fieldWords } from './reviewVocabulary'
@@ -88,7 +88,8 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   const anchorsById = useMemo(() => new Map((document?.evidence_index.anchors ?? []).map(anchor => [anchor.anchor_id, anchor])), [document])
   // One-by-one's dimming goes with the marks Results publishes: the shown Extraction's only, while they show.
   const focused = new Set(dimmedAnchors(marks ? followed : null, anchorsById).map(anchor => anchor.anchor_id))
-  // Ticks from the marks as laid out. The text wraps with the pane, so they are placed again when it resizes.
+  // Ticks from the marks as laid out: placed when the marks change, and again when the pane's width rewraps the text.
+  const paintTicks = useRef(() => {})
   useLayoutEffect(() => {
     const overview = overviewRef?.current, text = root.current, pane = text?.parentElement
     if (!overview || !text || !pane) return
@@ -97,16 +98,29 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
       const height = pane.scrollHeight, top = pane.getBoundingClientRect().top - pane.scrollTop
       if (height <= 0) return
       for (const mark of text.querySelectorAll<HTMLElement>('[data-hover-keys]')) {
-        const keys = JSON.parse(mark.dataset.hoverKeys!) as string[], box = mark.getBoundingClientRect(), tick = window.document.createElement('div')
+        const keys = JSON.parse(mark.dataset.hoverKeys!) as string[]
+        if (!keys.length) continue
+        const box = mark.getBoundingClientRect(), tick = window.document.createElement('div')
         drawTick(tick, keys, marks, (box.top - top) / height, box.height / height)
         overview.append(tick)
       }
     }
+    paintTicks.current = paint
     paint()
-    const resized = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(paint)
-    resized?.observe(text)
-    return () => { resized?.disconnect(); overview.replaceChildren() }
-  })
+    return () => { paintTicks.current = () => {}; overview.replaceChildren() }
+  }, [overviewRef, marks, marksShown, followed, markdown, document])
+  useEffect(() => {
+    const text = root.current
+    if (!text || typeof ResizeObserver === 'undefined') return
+    let width = text.clientWidth
+    const resized = new ResizeObserver(() => {
+      if (text.clientWidth === width) return
+      width = text.clientWidth
+      paintTicks.current()
+    })
+    resized.observe(text)
+    return () => resized.disconnect()
+  }, [markdown])
   useLayoutEffect(() => observeEvidenceHover(selection, [root.current, overviewRef?.current]))
   // Reveal the retained selection on mount; later clicks scroll only their destination pane.
   useLayoutEffect(() => {

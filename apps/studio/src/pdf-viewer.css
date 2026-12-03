@@ -335,6 +335,7 @@ span.record-block[data-record-label]::before { margin-right: 4px; }
 /* One-by-one in the Markdown: the text around the followed passage fades as the page's 45% veil fades it, marks and
    record blocks with it; the passage keeps its ink. An outline marks it, as on the page, when no selected mark does. */
 .markdown-view pre.evidence-dimmed { color: color-mix(in srgb, var(--color-ink) 55%, var(--color-canvas)); }
-.markdown-view pre.evidence-dimmed :is(.evidence-mark, .record-block):not(.evidence-focus, .evidence-focus *) { opacity: 0.55; }
+/* A mark fades once: its ink comes back under the opacity, and a record block inside a mark fades with the mark. */
+.markdown-view pre.evidence-dimmed :is(.evidence-mark, .record-block):not(.evidence-focus, .evidence-focus *, .evidence-mark *) { color: var(--color-ink); opacity: 0.55; }
 .markdown-view pre.evidence-dimmed .evidence-focus { color: var(--color-ink); }
 .markdown-view .parsed-evidence-focus { outline: 2px solid var(--color-accent); background: var(--color-ev-soft); }
