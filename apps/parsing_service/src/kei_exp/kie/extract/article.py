@@ -95,12 +95,12 @@ def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
 
 
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter: dict | None = None,
-            chunks: int = 1) -> dict:
+            chunks: int = 1, premise_routing: str | None = None) -> dict:
     """The Article artifact for `request` (the validated `run.ExtractRequest`) over `evidence`.
 
     The result is exactly one record, the document's root (`run.dispatch` holds it to that); when no value context
     answered the root, `RootUnanswered` is raised before grounding instead. Both roles need a served context size:
-    `counter` is one counter per role, by default the counter of each role's endpoint. `chunks` is not used: Article
+    `counter` is one counter per role, by default the counter of each role's endpoint. The experimental premise reader uses `chunks` for its bounded fan-out. Ordinary Article
     runs unsplit and publishes nothing itself; each answered value context is handed to the durable retained-result
     producer (`retained.saved_record`), its links with value marks placed from `run_dir`'s PDF (ADR 0031).
     `options.start_page` orders bounded value contexts, nearest first."""
@@ -146,7 +146,20 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         size = fields.request_tokens(*document_request(text_of(evidence.passages), schema))
         batch = size + DOCUMENT_REPLY_TOKENS <= fields.context_tokens
     full_premises = {} if generated and method.reading == "source_spans" else None
-    if batch:
+    route = None
+    if premise_routing:
+        from kei_exp.kie.extract.premise_routing import read_ranked
+        if (not batch or method.reading != "source_spans" or len(generated) != len(schema.nodes)
+                or any((n.name,) not in generated or n.type in ("object", "array") for n in schema.nodes)):
+            raise ValueError("the experimental premise reader requires source_spans and only top-level derived record scalars on instruction models")
+        if (not evidence.passages or evidence.order_issues or any(p.text.strip() for p in evidence.withheld)
+                or any(p.status != "ok" for p in evidence.passages if p.text.strip())
+                or getattr(getattr(chat, "runtime", None), "historical_source_masked", False)):
+            raise ValueError("the experimental premise reader requires a complete ordered source")
+        batch_root, batch_links, batch_calls, batch_issues, contexts, route = read_ranked(
+            evidence, schema, generated, chat, counter, chunks, premise_routing)
+        batch_segments = {}
+    elif batch:
         from kei_exp.kie.extract.source_batch import read_source_batch
         batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(evidence, schema, chat, counter, archive=archive, premise_audit=full_premises)
         if batch_root is not None:
@@ -319,14 +332,23 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         {link.path for link in links}, support.issues, excluded={tuple(item["path"]): item["policy"] for item in support.skipped},
         disabled=method.grounding == "off", disagreeing=disagreeing)
     result["method_version"] = 1
-    if premise_windows:
+    if route:
+        from kei_exp.kie.extract.durable import digest
+        result["premise_collection"], result["premise_routing"] = route
+        audit = result["premise_routing"]
+        recipe = [result["fingerprint"], premise_routing, audit["version"]]
+        if premise_routing == "budgeted_sections" and audit["fanout"] > 1:
+            # A second slot changes section coalescing. Keep the registered single-slot fingerprint.
+            recipe.append(audit["fanout"])
+        result["fingerprint"] = digest(recipe)
+    elif premise_windows:
         result["premise_collection"] = premise_windows.audit(value_contexts)
     elif full_premises is not None and batch_calls:
         if batch_root is None and not full_premises:
             full_premises = {path: {"index": 0, "state": "failed", "segments": []} for path in scalar_derived}
         result["premise_collection"] = {"version": 2, "mode": "full", "fields": [
             {"path": ["records", 0, *path], "windows": [report]} for path, report in full_premises.items()]}
-    if batch_root is not None:
+    if batch_root is not None and not route:
         result["source_batch_version"] = 2 if archive else 1
     result["contexts"] = [context.dumped() for context in value_contexts]
     result["value_contexts"] = [[context.dumped() for context in group] for group in extracted.value_contexts]
