@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 from experiments.pi_article import pilot
-from kei_exp.kie.extract import pi_resources
 from tests.test_extract_stages import evidence, passages
 
 
@@ -17,10 +16,9 @@ from tests.test_extract_stages import evidence, passages
     ('article', 'one', ['invalid'], 'invalid', 'quoted record scalar'),
     ('article', ' one ', ['title'], None, {'gate': 'article', 'expectedField': 'title', 'expectedValue': ' one '}),
     ('article', 'one', ['title', 'other'], 'other', {'gate': 'article', 'expectedField': 'other', 'expectedValue': 'one'}),
-    ('turn', None, ['title', 'other'], None, None),
     ('diagnostic', None, ['title', 'other'], None, None),
 ])
-def test_preregister_article_gate_before_requesting_resources(tmp_path, monkeypatch, gate, value, fields, field_id, outcome):
+def test_preregister_article_gate_before_contacting_provider(tmp_path, monkeypatch, gate, value, fields, field_id, outcome):
     schema = tmp_path / 'schema.json'
     schema.write_text(json.dumps({'recordScope': 'document', 'recordDescription': 'An Article',
                                  'schemaNodes': [{'id': field, 'name': field, 'type': 'string',
@@ -40,7 +38,7 @@ def test_preregister_article_gate_before_requesting_resources(tmp_path, monkeypa
         assert (json.loads(report.read_text()) if report.exists() else None) == outcome
         raise ResourcesRequested
 
-    monkeypatch.setattr(pi_resources, 'resource_pins', before_provider)
+    monkeypatch.setattr(pilot, 'served_context', before_provider)
     if isinstance(outcome, str):
         with pytest.raises(ValueError, match=outcome):
             pilot.execute(args)
@@ -48,16 +46,6 @@ def test_preregister_article_gate_before_requesting_resources(tmp_path, monkeypa
     else:
         with pytest.raises(ResourcesRequested):
             pilot.execute(args)
-
-
-def test_turn_gate_accepts_a_larger_served_context_without_loosening_replay():
-    report = {'killed': True, 'replayed': True, 'canonicalTextInCompletedTurn': True, 'attemptsForKilledCapture': 1}
-    for size in (32768, 65536):
-        assert pilot.passed_turn_gate({**report, 'servedContext': size}, 32768)
-    assert not pilot.passed_turn_gate({**report, 'servedContext': 65536, 'replayed': False}, 32768)
-    assert not pilot.passed_turn_gate({**report, 'servedContext': None}, 32768)
-    with pytest.raises(RuntimeError, match='smaller'):
-        pilot.passed_turn_gate({**report, 'servedContext': 8192}, 32768)
 
 
 def test_printed_readings_keep_the_json_type_and_coarse_context_order(monkeypatch):
@@ -71,19 +59,20 @@ def test_printed_readings_keep_the_json_type_and_coarse_context_order(monkeypatc
              [('flag', 'boolean'), ('count', 'integer'), ('ratio', 'number'), ('label', 'string')]]
     domain = ArticlePiTools(source, schema(*nodes))
     domain.execute('read', {'segment': first.id})
+    domain.execute('read', {'segment': second.id})
     values, candidates, exported = [], [], {}
     for key, literal, value in [('flag', 'true', True), ('count', '7', 7), ('ratio', '1,5', 1.5),
                                 ('label', 'true 7 1,5\nriver bank', 'true 7 1,5\nriver bank')]:
         args = {'first': first.id, 'last': second.id} if key == 'label' else {'first': first.id, 'text': literal}
         anchor = domain.execute('select_span', args)['anchor']
-        candidate = domain.execute('propose', {'field': key, 'anchor': anchor, 'value': value}, capture_id='capture')['candidate']
+        candidate = domain.execute('propose', {'items': [{'path': [key], 'anchor': anchor, 'value': value}]}, attempt_id='attempt')['candidates'][0]
         assert 'location' not in candidate['evidence'] and candidate['evidence']['precision'] == 'input'
         candidates.append(candidate)
         values.append({'id': key, 'fieldId': key, 'modelValue': value, 'node': {'name': key}, 'processing': 'saved',
                        'grounding': 'grounded', 'evidence': [{'producer': candidate['evidence']}]})
         exported[key] = value
 
-    verified = pilot.grounded_readings(source, {'capture'}, candidates, values)
+    verified = pilot.grounded_readings(source, {'attempt'}, candidates, values)
     pin, models = {}, {'fields': 'instruct', 'reasoning': 'instruct'}
     page = {'values': values, 'exported': {'records': [exported]}, 'settings': {'pi': pin}, 'models': models,
             'selections': [{'pi': pin, 'models': models}]}
@@ -107,4 +96,4 @@ def test_printed_readings_keep_the_json_type_and_coarse_context_order(monkeypatc
     values[-1]['evidence'] = [{'producer': {**label['evidence'], 'context': spans}}]
     assert counts(verified[-1]['reading'], 'label') == (0, 0)
     reversed_receipt = {**label, 'sourceRef': {**label['sourceRef'], 'spans': spans}}
-    assert not pilot.grounded_readings(source, {'capture'}, [reversed_receipt], values)
+    assert not pilot.grounded_readings(source, {'attempt'}, [reversed_receipt], values)

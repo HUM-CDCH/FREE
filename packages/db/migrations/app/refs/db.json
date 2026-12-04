@@ -8,6 +8,7 @@
     "extraction-runtime.claude-code-extraction",
     "extraction-runtime.codex-extraction",
     "extraction-runtime.indexed-value-disagreement",
+    "extraction-runtime.pi-current-guidance",
     "extraction-runtime.pi-session",
     "extraction-runtime.pi-turn-capture",
     "extraction-runtime.review-attempt-bound",

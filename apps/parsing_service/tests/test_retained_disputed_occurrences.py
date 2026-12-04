@@ -194,7 +194,7 @@ def test_reference_publication_records_one_changed_leaf_on_a_confirmed_provision
 
 def test_undisputed_pi_intervals_share_the_existing_article_provisional_representation():
     from copy import deepcopy
-    from kei_exp.kie.extract.pi_bridge import publish_pi_proposals
+    from kei_exp.kie.extract.pi_runtime import publish_pi_proposals
     from tests.test_pi_occurrences import array, item, propose, select, session
     from tests.test_extract_stages import passages
 

@@ -1,12 +1,10 @@
-"""Private paired Article/Pi diagnostics on one immutable source, with gold read only after inference."""
+"""Analyze archived paired Article/Pi observations; no inference or runtime ablations."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
-from threading import Lock
-from time import monotonic
 
 ARMS = ('article', 'pi', 'pi-explicit-value', 'pi-single-item')
 
@@ -29,118 +27,6 @@ def checkout_pin(checkout):
     except (OSError, subprocess.SubprocessError):
         return None
     return {'commit': commit, 'clean': not status.stdout}
-
-
-def configure_pi(arm):
-    """These ablations exist only in the comparison worker, never in an admitted product method."""
-    from kei_exp.kie.extract import pi_bridge
-    current = pi_bridge.ArticlePiTools
-    original, product_instructions = getattr(current, 'comparison_baseline', (current, pi_bridge.INSTRUCTIONS))
-    pi_bridge.ArticlePiTools, pi_bridge.INSTRUCTIONS = original, product_instructions
-    if arm not in ('pi-explicit-value', 'pi-single-item'):
-        return
-    single = arm == 'pi-single-item'
-    instruction = ('Use flat, single-item arguments for each propose call.' if single else
-                   'Supply the typed value explicitly for each literal proposal, including when you use an anchor.')
-    instructions = product_instructions.replace('in propose.items', 'with individual propose calls') if single else product_instructions
-    pi_bridge.INSTRUCTIONS = f'{instructions} {instruction}'
-
-    class Ablation(original):
-        comparison_baseline = original, product_instructions
-        definitions = []
-        for tool in original.definitions:
-            if tool['name'] == 'propose':
-                spec, description = tool['parameters'], tool['description']
-                if single:
-                    spec = spec['properties']['items']['items']
-                    description = description.replace('Save items together.', 'Save one item per call.')
-                else:
-                    description = description.replace('omit value', 'supply its typed value')
-                tool = {**tool, 'parameters': spec, 'description': description}
-            definitions.append(tool)
-
-        def execute(self, name, arguments, **options):
-            if name == 'propose':
-                if single and 'items' in arguments:
-                    raise ValueError(instruction)
-                for item in arguments.get('items') or [arguments]:
-                    if (not single and isinstance(item, dict) and item.get('anchor')
-                            and item.get('value') is None and not (item.get('operands') or item.get('premises'))):
-                        raise ValueError(instruction)
-            return super().execute(name, arguments, **options)
-
-    pi_bridge.ArticlePiTools = Ablation
-
-
-def observe_requests(output, endpoint, model, maximum):
-    """Measure physical inference intervals, including streamed bodies. Enforce the same request cap."""
-    import requests
-    from kei_exp.kie.extract.llm import THINKING_OFF
-
-    send = requests.Session.send
-    lock = Lock()
-    count = 0
-
-    def observed(session, request, **options):
-        nonlocal count
-        if request.method != 'POST' or request.url != endpoint:
-            return send(session, request, **options)
-        body = json.loads(request.body)
-        if (body.get('model') != model or body.get('temperature') != 0
-                or body.get('chat_template_kwargs', THINKING_OFF) != THINKING_OFF
-                or not 1 <= body.get('max_tokens', 0) <= 32768):
-            raise ValueError('inference request differs from the paired model configuration')
-        with lock:
-            if count >= maximum:
-                raise ValueError('comparison inference budget exhausted')
-            count += 1
-            path = output / f'request-{count:05}.json'
-        row = {'start': monotonic(), 'toolFeedbackBytes': sum(len(m['content'].encode()) for m in body['messages']
-                                                              if m['role'] == 'tool')}
-        path.write_text(json.dumps(row))
-        def finish():
-            row['end'] = monotonic()
-            path.write_text(json.dumps(row))
-        try:
-            response = send(session, request, **options)
-            if options.get('stream') and response.headers.get('content-type', '').startswith('text/event-stream'):
-                lines = response.iter_lines
-                def observed_lines(*args, **kwargs):
-                    try:
-                        for line in lines(*args, **kwargs):
-                            if line.startswith(b'data:') and line[5:].strip() != b'[DONE]':
-                                part = json.loads(line[5:])
-                                if part.get('usage'):
-                                    row['usage'] = part['usage']
-                            yield line
-                    finally:
-                        finish()
-                response.iter_lines = observed_lines
-            else:
-                if response.ok:
-                    row['usage'] = response.json().get('usage')
-                finish()
-            return response
-        except BaseException:
-            finish()
-            raise
-    requests.Session.send = observed
-
-
-def check_template_default():
-    """Pi relies on the serving default. Article sends the same thinking switch explicitly."""
-    import os
-    import subprocess
-    probe = """import json,subprocess,sys
-argv=json.loads(subprocess.check_output(['docker','inspect','--format','{{json .Config.Cmd}}',sys.argv[1]]))
-switch='--default-chat-template-kwargs'
-print(json.dumps(json.loads(argv[argv.index(switch)+1]) if switch in argv else None))
-"""
-    remote = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', os.environ['FREE_PI_VLLM_SSH_HOST'],
-                             'python3', '-', os.environ['FREE_PI_VLLM_CONTAINER']],
-                            input=probe, text=True, capture_output=True, timeout=30, check=True)
-    if json.loads(remote.stdout) != {'enable_thinking': False}:
-        raise ValueError('paired comparison requires an attested thinking-disabled deployment default')
 
 
 def telemetry(rows, started, ended):
@@ -173,50 +59,6 @@ def telemetry(rows, started, ended):
             'inferenceHttpSecondsLower': low, 'inferenceHttpSecondsUpper': high,
             'outsideInferenceHttpSecondsLower': max(0, duration - high), 'outsideInferenceHttpSecondsUpper': max(0, duration - low)}
 
-
-
-def save_cell(conn, extraction, arm, pin, state, run, schema, output, started, ended, model, deadline, code_at_start):
-    from kei_exp.kie.extract.durable import digest
-
-    rows = [json.loads(p.read_bytes()) for p in sorted(output.glob('request-*.json'))]
-    summary = telemetry(rows, started, ended)
-    periods = conn.execute('''SELECT coalesce(i.request->>'purpose','ordinary'),c.descriptor ? 'derivedFrom',
-        count(*) FROM extraction_runtime.capture c JOIN extraction_runtime.input i USING (id)
-        WHERE c."extractionId"=%s AND (c.invoked OR EXISTS (SELECT 1 FROM extraction_runtime.checkpoint o WHERE o.id=c.id)
-        OR EXISTS (SELECT 1 FROM extraction_runtime."callFailure" f WHERE f."captureId"=c.id)) GROUP BY 1,2''', (extraction,)).fetchall()
-    summary.update(compactionCalls=sum(n for purpose, _, n in periods if purpose == 'compaction'),
-                   recoveryCalls=sum(n for purpose, retry, n in periods if retry or purpose == 'repair'))
-    results = conn.execute('''SELECT manifest->'receipt' FROM extraction_runtime.plan
-        WHERE "extractionId"=%s AND manifest#>>'{receipt,name}' IN ('select_span','propose')
-        ORDER BY (manifest->>'seq')::integer''', (extraction,)).fetchall()
-    tool_history = [row for row, in results]
-    (output / 'private-tool-history.json').write_text(json.dumps(tool_history))
-    receipts = [r for r in tool_history if r['name'] == 'propose']
-    summary['rejectedProposalCalls'] = sum(not r['result']['ok'] for r in receipts)
-    artifact = output / 'private-artifact.json'
-    if state == 'COMPLETED' and not artifact.is_file():
-        raise ValueError('completed extraction lacks its captured final artifact')
-    pins = {'generation': run.generation, 'digest': run.digest, 'run_id': run.run_id, 'schema': digest(schema),
-            'model': model, 'configuration': pin, 'temperature': 0, 'thinking': False, 'deadlineSeconds': deadline}
-    code_at_finish = checkout_pin(Path(__file__).resolve().parents[4])
-    if code_at_start:
-        pins['commit'] = code_at_start['commit']
-        pins['cleanExecutionInputs'] = code_at_start['clean'] and code_at_finish == code_at_start
-    snapshot_log = output / 'private-snapshots.jsonl'
-    snapshots = [json.loads(row) for row in snapshot_log.read_text().splitlines()] if snapshot_log.exists() else []
-    last = conn.execute('''SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s
-        ORDER BY version DESC LIMIT 1''', (extraction,)).fetchone()
-    captures = conn.execute('''SELECT c.id::text, i.request->>'purpose', o.output FROM extraction_runtime.capture c
-        JOIN extraction_runtime.input i USING (id) JOIN extraction_runtime.checkpoint o USING (id)
-        WHERE c."extractionId"=%s''', (extraction,)).fetchall()
-    (output / 'private-completed-captures.json').write_text(json.dumps(captures))
-    result = json.loads(artifact.read_bytes()) if artifact.is_file() and state in ('COMPLETED', 'FAILED') else None
-    if state == 'FAILED' and result and (result.get('completeness') or {}).get('outcome') not in ('partial', 'failed'):
-        result = None
-    cell = {'arm': arm, 'retainedValues': last[0] if last else None, 'captureMetrics': capture_metrics(captures),
-            'snapshots': snapshots, 'pins': pins, 'state': state, 'telemetry': summary, 'started': started,
-            'artifact': result, 'proposals': receipts}
-    (output / 'private-cell.json').write_text(json.dumps(cell))
 
 
 def compare(run, gold, cells):

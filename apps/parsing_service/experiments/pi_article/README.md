@@ -1,13 +1,12 @@
 # Pi Article pilot
 
 Run this opt-in experiment from `apps/parsing_service` with the locked Python and
-Node dependencies. The pilot takes the model endpoint explicitly. Set
-`PARSING_TEST_DATABASE_URL` to an existing PostgreSQL 17 database accepted by
-`tests.helpers.postgres.checked_conninfo`. Each run migrates a fresh database and
-uses a restricted worker role. The experimental admission writes the coordination
-head, first selection and attempt in one transaction. Repeating that admission in
-the same database must return the same identities. This entry point exercises
-the queue and worker. Studio admissions still use the published Article methods.
+Node dependencies. Set `PARSING_TEST_DATABASE_URL` to an existing PostgreSQL 17
+`free_test_*` database as `postgres` on loopback port 5432. The existing guarded
+fixture creates and migrates a fresh database and restricted worker role for each
+run. Admission commits one initial document-scoped Article selection and attempt;
+repeating it returns the same identities. Studio still admits the reference
+Article and Catalog methods.
 
 ## Ingest the pilot document
 
@@ -34,108 +33,61 @@ A detached page archive can support offline reading. To run extraction on it,
 use the production admission steps for the same input PDF, restore the verified
 page files and recheck the complete generation and digest before starting inference.
 
-## Supply the model endpoint and run the gate
+## Run the application recovery gate
 
-Use the already-running model deployment assigned for this experiment. The
-vLLM profile uses its OpenAI-compatible chat-completions route, version and
-model metadata. The `tool_choice: required` wire requires a server started with
-`--enable-auto-tool-choice` and a model-compatible `--tool-call-parser`. The
-Qwen3.8 27B NVFP4 pilot used `--tool-call-parser qwen3_xml`. A service missing its parser
-returns HTTP 400 before producing its first tool response. The gate compares
-the selected model ID and its advertised
-`max_model_len` with the 32768-token experiment. Its pin also records the model
-revision, serving image, launch argument digest, chat template and tokenizer.
-Use the exact native checkout throughout the run. Forward requests to the assigned host.
-
-<!-- Operator and worker configuration from pi_vllm_broker.py and pilot.py. -->
-Set `FREE_PI_VLLM_SSH_HOST` to the approved SSH alias and
-`FREE_PI_VLLM_CONTAINER` to the existing model container. Export both in the
-operator shell that starts the pilot. The pilot opens a temporary Unix socket for
-that endpoint and model. The worker reads fresh deployment pins through the socket
-at each verification. Its private home and environment omit the operator's SSH
-agent and Docker configuration. The operator needs read access to Docker metadata,
-access logs and the deployed tokenizer in the container. Set `MODEL_SERVER_HOST` and `MODEL_SERVER_PORT` to the address of that
-service as reachable from the SSH host. In a separate terminal, open a dedicated
-loopback tunnel and leave it running for the whole experiment. SSH reports a
-bind failure if the local port is already in use.
+Supply an approved, already-running vLLM or Ollama OpenAI-compatible endpoint and
+its served model ID. Pi's native provider handles inference, retries and
+compaction. The server must support that model's tool calling and advertise at
+least the selected context (32768 tokens by default). Endpoint forwarding and
+server configuration belong to the deployment; the worker does not inspect
+containers, SSH credentials, chat templates or tokenizer files.
 
 ```bash
-ssh -NT -o ExitOnForwardFailure=yes \
-  -L "127.0.0.1:19434:${MODEL_SERVER_HOST:?set the remote bind address}:${MODEL_SERVER_PORT:?set the remote model port}" \
-  "${FREE_PI_VLLM_SSH_HOST:?set the approved SSH destination}"
+uv run --no-sync python -m experiments.pi_article.pilot \
+  --gate article --backend vllm --endpoint "${MODEL_ENDPOINT:?set the approved chat/completions URL}" \
+  --model "${MODEL_TAG:?set the served tag}" --run "$run_dir" \
+  --schema experiments/pi_article/notice.schema.json \
+  --expect 'Sunshine Act Meetings' --output "$pilot_dir/title"
 ```
 
-Keep vLLM's Uvicorn access log enabled and readable with `docker logs` by the
-SSH operator. At each deployment identity check, FREE sends a fresh challenge
-in a GET to `/v1/models` through the same fixed TCP forward. The deployment
-probe must find that successful GET in the selected container's access log.
-Only the match is used. Log contents stay on the SSH host. Deployments using
-`--disable-uvicorn-access-log` or excluding that route cannot satisfy this check.
+Use a fresh private output directory. `--expect` is required for the Article gate;
+for a multi-field schema also supply `--expect-field`. The expected printed
+reading is recorded before contacting the provider and never enters the model
+prompt. The gate checks its canonical Unicode ranges, retained typed value,
+producer Evidence, Review projection and deterministic JSON export.
 
-In the original terminal, set `MODEL_TAG` to the approved model ID reported by the
-forwarded service. Run each gate with a fresh evidence directory. Both
-pre-registered expectations stay outside the model prompt.
+The worker is killed after a nonempty application snapshot commits and before Pi
+receives that tool result. DBOS recovers the same attempt without changing the
+lease timestamps. The gate succeeds only after completion, recovery and matching
+Review/export evidence. HTTP inference may repeat. The test makes no assertion
+about one physical request or a byte-identical transcript. Native provider and
+process tests separately cover tool dispatch, compaction, interrupted journals,
+partial Retry and Pause draining.
 
-```bash
-endpoint=http://127.0.0.1:19434/v1/chat/completions
-uv run --no-sync python -m experiments.pi_article.pilot \
-  --gate article --backend vllm --endpoint "$endpoint" --model "${MODEL_TAG:?set the served tag}" \
-  --run "$run_dir" --schema experiments/pi_article/notice.schema.json \
-  --expect 'Sunshine Act Meetings' --max-attempts 14 --output "$pilot_dir/title"
-uv run --no-sync python -m experiments.pi_article.pilot \
-  --gate article --backend vllm --endpoint "$endpoint" --model "$MODEL_TAG" \
-  --run "$run_dir" --schema experiments/pi_article/notice-status.schema.json \
-  --expect 'Closed' --max-attempts 14 --output "$pilot_dir/status"
-```
+`report.json` records the selection, source digest, terminal state, recovery and
+matching value counts. `private-grounded-values.json` and worker logs can contain
+source text. Share aggregate observations separately. `--gate diagnostic` omits
+the injected crash and records the model's terminal status without claiming that
+the Article acceptance gate passed. Its default 600-second limit is a harness
+deadline, not a new product timeout.
 
-`--gate turn` stops after the worker recovers a committed response, reads
-canonical text and receives a response to a subsequent request that carried
-that text. `--gate article` continues to the final saved snapshot. It requires a
-grounded value with the expected reading and compares the underlying quote,
-code-point ranges, producing capture and saved Evidence against the source.
-Studio's conversion code packages the supplied PDF and proven page files in the
-private evidence directory. The pilot stores that package's digest and provenance
-on the public Source Representation Revision. The Article gate also checks
-the same field, quote and spans through the Review repository and the same field
-and value in its JSON export. Their matching counts are
-`appReviewExpectedGroundedValues` and `appExportExpectedGroundedValues`.
-The Article gate requires a nonempty `--expect`. Supply `--expect-field` for
-a multi-field schema. Before contacting the model service, the pilot records
-`expectedField` and the exact `expectedValue` in its private `report.json`.
-Both survive subsequent report updates. For a boolean or number, `--expect`
-is the exact printed reading. The retained value and JSON export must preserve
-the typed scalar. For input-precision Evidence, the gate verifies the producer's
-ordered text ranges against the admitted source. The served context must
-accommodate the pilot's 32,768-token request.
-Both gates require exactly one physical model attempt for the recovered capture.
-The worker is killed after `commit_output` returns, before Pi sees the response.
-The next worker takes the same slot and recovers through DBOS. The probe leaves
-the lease expiration and the service's retry policy intact.
+## Analyze archived comparisons
 
-Inspect `turn-gate.json` for the first successful turn gate and `report.json`
-for the latest state. The report includes the pinned runtime and model identity,
-observed serving context, attempt counts, usage, capture and response digests,
-requested tool names, recorded call failures, and counts of all grounded saved values and those matching the expected reading. Model
-responses may legitimately stop early. An incomplete extraction fails the
-Article gate even when the turn gate passes. `--gate diagnostic` records the
-terminal status without injecting a crash. Its exit code indicates the diagnostic
-finished. Check `head` and the value count to see what the model produced.
-Worker logs and complete model responses stay in the private output directory
-and can contain source text. Share the numeric report separately.
-
-## Paired development comparison
-
-Use the diagnostic gate with `--comparison article`, `pi`, `pi-explicit-value` or `pi-single-item` and a fresh private output directory per cell. The first runs the current Article reference through the durable worker. The last two change only the Pi experiment worker's proposal contract. A single-item condition can still issue multiple tool calls in a turn. Both methods use the selected instruction model for both roles. The vLLM deployment must serve exactly 32768 tokens and set the chat template default to `{"enable_thinking":false}`. The worker checks the model ID, temperature, output ceiling and physical request cap. Pin the same deadline, endpoint, model, input PDF, canonical generation and schema across cells. Keep the gold outside the worker. Use `PI_COMPARISON_WORKER_PATH` when the operator's PATH includes a credential-bearing SSH wrapper; set it to the worker's ordinary Node, pnpm and system binaries.
-
-Each cell writes the terminal state, raw artifact when completed, rejected Pi proposal receipts, request intervals and snapshots privately. Time starts at enqueue with the worker ready and ends when the polling client observes the terminal state (250 ms polling). The union of provider HTTP intervals includes transport and server queueing. Its complement includes tokenization, model attestation and orchestration. Missing token categories are unknown. Timeout and failed cells keep their observations.
-
-Supply the canonical run, an existing Article gold file in `article_candidates` format, a fresh private report and the paths to the cells to obtain paired field scores and an arm-blind citation packet:
+`comparison.py` is an offline scorer for archived development observations. It
+never patches product tools or runs alternate inference clients. The former
+`--comparison`, single-item/explicit-value ablations, turn-capture gate and
+request-attestation broker have been removed from the executable pilot. Historical
+cells and their original pins remain readable; their metrics do not verify the
+native runtime.
 
 ```sh
 python -m experiments.pi_article.comparison RUN GOLD.json REPORT.json article/private-cell.json pi/private-cell.json
 ```
 
-List-leaf recall respects the declared identities and reference multiplicity. First useful value is the first persisted snapshot containing a gold-matched claim. The packet requires independent judgments of semantic support. Existing Article gold/scoring excludes booleans from grounding claims. Track booleans, partial references and previously unjudged candidates separately in the study report. This comparison has no automatic promotion gate.
+List-leaf recall respects declared identities and reference multiplicity. First
+useful value is the first persisted snapshot containing a gold-matched claim.
+Semantic support still requires independent judgments; missing telemetry is
+unknown. This scorer has no automatic promotion gate.
 
 ### Registered occurrence and equivalence-class scoring
 

@@ -113,30 +113,6 @@ def test_registered_deadline_mismatch_and_old_cell_reference_digest():
         registered_compare(*args, **kwargs)
 
 
-def test_switching_ablation_restores_product_and_advertises_only_the_active_contract(monkeypatch):
-    from experiments.pi_article.comparison import configure_pi
-    from kei_exp.kie.extract import pi_bridge
-
-    runtime, instructions = pi_bridge.ArticlePiTools, pi_bridge.INSTRUCTIONS
-    monkeypatch.setattr(pi_bridge, 'ArticlePiTools', runtime)
-    monkeypatch.setattr(pi_bridge, 'INSTRUCTIONS', instructions)
-    before = next(t for t in runtime.definitions if t['name'] == 'propose')
-    configure_pi('pi-single-item')
-    after = next(t for t in pi_bridge.ArticlePiTools.definitions if t['name'] == 'propose')
-    assert after['parameters'] == before['parameters']['properties']['items']['items']
-    assert 'omit value' in after['description']
-    assert 'Save items together' not in after['description'] and 'propose.items' not in pi_bridge.INSTRUCTIONS
-    configure_pi('pi-explicit-value')
-    explicit = next(t for t in pi_bridge.ArticlePiTools.definitions if t['name'] == 'propose')
-    assert explicit['parameters'] == before['parameters']
-    assert 'omit value' not in explicit['description'] and 'supply its typed value' in explicit['description']
-    assert 'flat, single-item' not in pi_bridge.INSTRUCTIONS
-    configure_pi('pi-explicit-value')
-    assert pi_bridge.INSTRUCTIONS.count('Supply the typed value explicitly') == 1
-    configure_pi('pi')
-    assert pi_bridge.ArticlePiTools is runtime and pi_bridge.INSTRUCTIONS == instructions
-
-
 def test_exclusive_counter_recovery_for_request_still_open_at_deadline():
     from experiments.pi_article.comparison import exclusive_server_usage
 

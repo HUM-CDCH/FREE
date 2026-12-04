@@ -152,26 +152,20 @@ test('Catalog always pins unified defaults and refuses retired methods and prefe
   assert.equal(JSON.stringify(canonicalExtractionSettings(reordered)), JSON.stringify(canonicalExtractionSettings({ catalog: { unified: { overlap: 0, headings: true } } })))
 })
 
-test('single Article history returns the exact experimental pin while admission refuses it', () => {
-  const settings = { pi: {
-    version: 1, sdk: '1.7.0', tokenizer: 'ollama:qwen2.5:utf8-v1', contextTokens: 32768, maxAttempts: 4, maxTokens: 131072,
-    resources: { modelDigest: 'a'.repeat(64), runnerDigest: 'b'.repeat(64), nodeVersion: 'v24.17.0', serverVersion: '0.12.0' },
-  } }
+test('Pi history preserves saved provenance while ordinary admission stays disabled', () => {
+  const settings = { pi: { version: 2, sdk: '1.7.0', contextTokens: 32768 } }
   assert.deepEqual(historicalSettings(settings, 'ARTICLE'), settings)
-  const serverSettings = { pi: { ...settings.pi, tokenizer: 'vllm:chat-template-v1', resources: {
-    ...settings.pi.resources, modelRevision: 'c'.repeat(40), serverImage: 'sha256:' + 'd'.repeat(64), templateDigest: 'e'.repeat(64),
-  } } }
-  assert.deepEqual(historicalSettings(serverSettings, 'ARTICLE'), serverSettings)
-  for (const [resources, accepted] of fixture('pi-resource-versions') as [Record<string, unknown>, boolean][]) {
-    const baseline = 'modelRevision' in resources ? serverSettings : settings
-    const candidate = { pi: { ...baseline.pi, resources: { ...baseline.pi.resources, ...resources } } }
-    if (accepted) assert.deepEqual(historicalSettings(candidate, 'ARTICLE'), candidate)
-    else assert.throws(() => historicalSettings(candidate, 'ARTICLE'), ExtractionError)
+  const legacy = { pi: { ...settings.pi, version: 1, tokenizer: 'ollama:qwen2.5:utf8-v1',
+    resources: { modelDigest: 'a'.repeat(64), runnerDigest: 'b'.repeat(64), nodeVersion: 'v24.17.0', serverVersion: '0.12.0' },
+    maxAttempts: 4, maxTokens: 131072,
+  } }
+  assert.deepEqual(historicalSettings(legacy, 'ARTICLE'), legacy)
+  for (const value of [settings, legacy]) {
+    assert.throws(() => historicalSettings(value, 'CATALOG'), ExtractionError)
+    assert.equal(canonicalIntent({models: null, settings: value}, 'ARTICLE'), null)
+    assert.throws(() => extractionMethod('ARTICLE', null, value), ExtractionError)
   }
-  assert.equal(canonicalIntent({models: null, settings: serverSettings}, 'ARTICLE'), null)
-  assert.throws(() => historicalSettings({pi: {...settings.pi, tokenizer: 'vllm:chat-template-v1'}}, 'ARTICLE'), ExtractionError)
-  assert.throws(() => historicalSettings(settings, 'CATALOG'), ExtractionError)
-  assert.throws(() => historicalSettings({pi: {...settings.pi, resources: {}}}, 'ARTICLE'), ExtractionError)
-  assert.equal(canonicalIntent({models: null, settings}, 'ARTICLE'), null)
-  assert.throws(() => extractionMethod('ARTICLE', null, settings), ExtractionError)
+  for (const delta of [{version: 3}, {sdk: 'unknown'}, {contextTokens: 0}, {contextTokens: true}, {resources: {}}]) {
+    assert.throws(() => historicalSettings({pi: {...settings.pi, ...delta}}, 'ARTICLE'), ExtractionError)
+  }
 })

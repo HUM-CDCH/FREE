@@ -48,22 +48,6 @@ class Target:
         return tuple(path)
 
 
-def _validate_occurrence_key(key: Any) -> str | int:
-    if type(key) is int and key >= 0:
-        return key
-    if type(key) is str and key.strip():
-        return key
-    raise ValueError("occurrence key must be a nonnegative integer or nonempty string")
-
-
-def _normalize_occurrence(occurrence: Any) -> tuple[str | int, ...]:
-    if occurrence is None:
-        return ()
-    if isinstance(occurrence, list):
-        return tuple(_validate_occurrence_key(item) for item in occurrence)
-    return (_validate_occurrence_key(occurrence),)
-
-
 class SchemaIndex:
     """Validates a document-scoped Article schema and resolves field/path/occurrence proposals."""
 
@@ -74,7 +58,6 @@ class SchemaIndex:
         self.nodes: dict[tuple[str, ...], Node] = {}
         self.filename_ids = {node.id for node in schema.filename_nodes}
         self.by_id_path: dict[tuple[str, ...], Target] = {}
-        self.by_leaf_id: dict[str, list[Target]] = defaultdict(list)
 
         self._check_unique_ids(schema.nodes)
         for top in schema.nodes:
@@ -107,58 +90,33 @@ class SchemaIndex:
         leaf = node.model_copy(update={"type": node.item_type, "item_type": None}) if node.item_type else node
         target = Target(schema_path, name_path, top, leaf, array_depths, evidence_policy(self.schema.nodes, name_path))
         self.by_id_path[schema_path] = target
-        self.by_leaf_id[leaf.id].append(target)
 
-    def resolve_target(
-        self,
-        field: str | None,
-        path: list[str | int] | None,
-        occurrence: str | int | list[str | int] | None,
-        *, allow_missing_occurrences: bool = False,
-    ) -> tuple[Target, tuple[str | int, ...]]:
-        if (field is not None) == (path is not None):
-            raise ValueError("provide either field or path")
-        explicit_occ = _normalize_occurrence(occurrence)
-
-        if field is not None:
-            if field in self.filename_ids:
-                raise ValueError("source-filename fields are populated automatically by FREE")
-            matches = self.by_leaf_id.get(field, ())
-            if not matches:
-                raise ValueError("proposal does not fit its schema field")
-            if len(matches) > 1:
-                raise ValueError("ambiguous leaf field ID; use path with schema node IDs")
-            target, = matches
-            occurrences = explicit_occ
-        else:
-            assert path is not None
-            if not path:
-                raise ValueError("proposal path cannot be empty")
-            if type(path[0]) is str and path[0] in self.filename_ids:
-                raise ValueError("source-filename fields are populated automatically by FREE")
-            schema_path = []
-            inline_occ = []
-            steps = iter(path)
-            for step in steps:
+    def resolve_path(self, path):
+        """One path syntax: schema IDs interleaved with zero-based list positions."""
+        if not isinstance(path, (list, tuple)) or not path:
+            raise ValueError("a nonempty schema path is required")
+        schema_path, occurrences, needs_index = [], [], False
+        for step in path:
+            if needs_index:
+                if type(step) is not int or step < 0:
+                    raise ValueError("array paths require nonnegative integer positions")
+                occurrences.append(step)
+                needs_index = False
+            else:
                 if type(step) is not str:
-                    raise ValueError("proposal path must address schema nodes by ID")
+                    raise ValueError("paths address schema fields by ID")
                 schema_path.append(step)
                 node = self.nodes.get(tuple(schema_path))
                 if node is None:
                     raise ValueError("proposal does not fit its schema field")
-                if node.type == "array" and not explicit_occ:
-                    key = next(steps, None)
-                    if key is not None:
-                        inline_occ.append(_validate_occurrence_key(key))
-            target = self.by_id_path.get(tuple(schema_path))
-            if target is None:
-                raise ValueError("proposal path must address a scalar schema field")
-            occurrences = explicit_occ or tuple(inline_occ)
+                needs_index = node.type == "array"
+        return tuple(schema_path), tuple(occurrences)
 
-        if not target.array_depths and occurrences:
-            raise ValueError("occurrence is allowed only for fields inside an array")
-        if len(occurrences) > len(target.array_depths) or (not allow_missing_occurrences and len(occurrences) < len(target.array_depths)):
-            raise ValueError(f"expected {len(target.array_depths)} occurrence key(s) for this array field")
+    def resolve_target(self, path):
+        schema_path, occurrences = self.resolve_path(path)
+        target = self.by_id_path.get(schema_path)
+        if target is None or len(occurrences) != len(target.array_depths):
+            raise ValueError("proposal path must address one scalar occurrence")
         return target, occurrences
 
 
@@ -341,10 +299,9 @@ def build_derived_link(
     return link_json(link)
 
 
-def _candidate_location(candidate: dict) -> tuple[tuple[str, ...], tuple[str | int, ...]]:
-    schema_path = tuple(candidate.get("schemaPath") or (candidate["fieldId"],))
-    occurrences = tuple(candidate.get("occurrences") or ())
-    return schema_path, occurrences
+def _candidate_location(candidate):
+    return (tuple(step for step in candidate["path"] if type(step) is str),
+            tuple(step for step in candidate["path"] if type(step) is int))
 
 
 def _intersect(left, right):
@@ -362,9 +319,8 @@ class RepeatedPrinting(ValueError):
 class OccurrenceEvidence:
     """Compare canonical printings at one leaf and justify shared evidence at the first differing list level."""
 
-    def __init__(self, evidence, anchors, index, committed, staged):
+    def __init__(self, evidence, index, committed, staged):
         self.evidence = evidence
-        self.anchors = anchors
         self.index = index
         self.by_leaf = defaultdict(list)
         self.by_row = defaultdict(lambda: defaultdict(list))
@@ -502,7 +458,9 @@ class OccurrenceEvidence:
         _, other = _candidate_location(right)
         row, other_row = keys[:level + 1], other[:level + 1]
         shared = left["sourceRef"]
-        if self._table_rows(shared, self.anchors.get(keys[level]), self.anchors.get(other[level])):
+        left_sources, right_sources = left.get("occurrenceSources", ()), right.get("occurrenceSources", ())
+        if (len(left_sources) > level and len(right_sources) > level
+                and self._table_rows(shared, left_sources[level], right_sources[level])):
             return True
         # Require a printed sibling of the same schema leaf in BOTH rows, at exactly this list nesting level.
         list_depth = self.index.by_id_path[path].array_depths[level] + 1
@@ -545,201 +503,107 @@ class OccurrenceEvidence:
         previous.append(candidate)
 
 
-def _stored_key(siblings, key):
-    # A historical list may already contain both spellings: its exact keys always win.
-    if key not in siblings:
-        if type(key) is int and str(key) in siblings:
-            return str(key)
-        if isinstance(key, str) and len(key) <= 16 and key.isascii() and key.isdecimal():
-            number = int(key)
-            if number <= _MAX_SAFE_INT and str(number) == key:
-                return number
-    return key
-
-
-def resolved_occurrence_keys(order, target, keys):
-    resolved = []
-    for depth, key in zip(target.array_depths, keys):
-        siblings = order.get((target.schema_path[:depth + 1], tuple(resolved)), {})
-        resolved.append(_stored_key(siblings, key))
-    return tuple(resolved)
-
-
-def resolved_place(index, order, path, *, list_only=False, occurrence=None):
-    """Use the same occurrence key for a finish declaration. Numeric schema IDs remain ordinary IDs."""
-    result, schema_path, parents = [], [], []
-    steps = iter(path)
-    explicit = _normalize_occurrence(occurrence)
-    keys = iter(explicit) if explicit else steps
-    for step in steps:
-        result.append(step)
-        schema_path.append(step)
-        node = index.nodes.get(tuple(schema_path))
-        if list_only and node is None:
-            return None
-        if node is not None and node.type == "array":
-            key = next(keys, None)
-            if key is None and list_only:
-                return tuple(result) if next(steps, None) is None else None
-            if key is not None:
-                if list_only:
-                    _validate_occurrence_key(key)
-                key = _stored_key(order.get((tuple(schema_path), tuple(parents)), {}), key)
-                result.append(key)
-                parents.append(key)
-    return None if list_only else tuple(result)
-
-
 def register_occurrence(order, target, keys):
-    """Assign each parent's keys stable first-seen indices and return this leaf's result path."""
+    """Retain each parent's stable list positions and return this leaf's result path."""
     path = []
     level = 0
     for depth, name in enumerate(target.name_path):
         path.append(name)
         if depth in target.array_depths:
             siblings = order.setdefault((target.schema_path[:depth + 1], keys[:level]), {})
-            path.append(siblings.setdefault(keys[level], len(siblings)))
+            position = keys[level]
+            if type(position) is not int or not 0 <= position <= len(siblings):
+                raise ValueError("use an existing occurrence position or the next consecutive position")
+            path.append(siblings.setdefault(position, position))
             level += 1
     return tuple(path)
 
 
-def assemble_proposals(
-    schema: Schema,
-    candidates: list[dict] | Any,
-    *,
-    source_name: str | None = None,
-) -> dict[str, Any]:
-    """Compile committed Pi candidates into the full Article tree, Evidence links, and disagreements."""
-    grouped: dict[tuple[tuple[str, ...], tuple[str | int, ...]], list[dict]] = {}
-    occurrence_order = {}
-    targets = SchemaIndex(schema).by_id_path
+def legacy_proposals(schema, receipts):
+    """Normalize persisted pilot receipts once; model inputs never use this retired shape."""
+    index, order, converted = SchemaIndex(schema), {}, []
+    for receipt in receipts:
+        for candidate in receipt.get("candidates", [receipt.get("candidate")]):
+            path = tuple(candidate.get("schemaPath") or [candidate["fieldId"]])
+            target = index.by_id_path[path]
+            previous = tuple(candidate.get("occurrences", ()))
+            keys = []
+            for level, depth in enumerate(target.array_depths):
+                siblings = order.setdefault((path[:depth + 1], previous[:level]), {})
+                keys.append(siblings.setdefault(previous[level], len(siblings)))
+            converted.append({**{k: v for k, v in candidate.items() if k not in {"fieldId", "schemaPath", "occurrences"}},
+                              "path": list(target.place(keys))})
+    return converted
+
+
+def assemble_proposals(schema: Schema, candidates, *, source_name=None):
+    """Compile canonical leaf paths once into the shared publisher's tree, links and alternatives."""
+    index, order, grouped, produced = SchemaIndex(schema), {}, defaultdict(list), set()
+    item_segments = defaultdict(set)
+    record_ids, document_ids = set(), set()
     for candidate in candidates:
-        schema_path, occurrences = _candidate_location(candidate)
-        grouped.setdefault((schema_path, occurrences), []).append(candidate)
-        register_occurrence(occurrence_order, targets[schema_path], occurrences)
+        path = tuple(candidate["path"])
+        target, keys = index.resolve_target(path)
+        names = register_occurrence(order, target, keys)
+        grouped[path].append(candidate)
+        produced.update(path[:end] for end in range(1, len(path) + 1))
+        (document_ids if target.top_node.value_source == "document" else record_ids).add(path[0])
+        if target.top_node.value_source is None:
+            for depth, step in enumerate(names):
+                if type(step) is int:
+                    item_segments[("records", 0, *names[:depth + 1])].update(candidate["readIn"])
 
-    links: list[dict] = []
-    record_disagreements: list[dict] = []
-    document_disagreements: list[dict] = []
-    record_field_ids: set[str] = set()
-    document_field_ids: set[str] = set()
-    item_segments: dict[tuple[str | int, ...], set[str]] = {}
-    fields: dict[str, Any] = {}
-    places: dict[tuple[str | int, ...], str] = {}
+    links, record_disagreements, document_disagreements, places = [], [], [], {}
 
-    def address(schema_path, name_path, occurrences):
-        ids, keys = iter(schema_path), iter(occurrences)
-        return tuple(next(keys) if isinstance(step, int) else next(ids) for step in name_path)
-
-    def build_node(
-        node: Node,
-        schema_path: tuple[str, ...],
-        name_path: tuple[str | int, ...],
-        occurrences: tuple[str | int, ...],
-        top_node: Node,
-    ) -> tuple[Any, bool, set[str]]:
-        if node.type == "object":
-            children_vals: dict[str, Any] = {}
-            any_produced = False
-            all_segments: set[str] = set()
-            for child in node.children or ():
-                val, child_produced, child_segs = build_node(
-                    child,
-                    (*schema_path, child.id),
-                    (*name_path, child.name),
-                    occurrences,
-                    top_node,
-                )
-                children_vals[child.name] = val
-                any_produced |= child_produced
-                all_segments.update(child_segs)
-            if not any_produced:
-                return None, False, set()
-            return children_vals, True, all_segments
-
-        if node.type == "array":
-            places[address(schema_path, name_path, occurrences)] = "list"
-            occ_keys = occurrence_order.get((schema_path, occurrences), [])
-            if not occ_keys:
-                return None, False, set()
-            items: list[Any] = []
-            all_segments = set()
-            for index, occ_key in enumerate(occ_keys):
-                elem_name_path = (*name_path, index)
-                elem_occurrences = (*occurrences, occ_key)
-                if node.item_type is not None:
-                    item_val, _, item_segs = build_scalar(schema_path, elem_name_path, elem_occurrences, top_node)
-                else:
-                    row = node.model_copy(update={"type": "object"})
-                    item_val, _, item_segs = build_node(row, schema_path, elem_name_path, elem_occurrences, top_node)
-                if top_node.value_source is None and item_segs:
-                    item_segments[("records", 0, *elem_name_path)] = item_segs
-                items.append(item_val)
-                all_segments.update(item_segs)
-            return items, True, all_segments
-
-        return build_scalar(schema_path, name_path, occurrences, top_node)
-
-    def build_scalar(
-        schema_path: tuple[str, ...],
-        name_path: tuple[str | int, ...],
-        occurrences: tuple[str | int, ...],
-        top_node: Node,
-    ) -> tuple[Any, bool, set[str]]:
-        items = grouped.get((schema_path, occurrences), [])
-        place = address(schema_path, name_path, occurrences)
-        places[place] = "unprocessed"
+    def scalar(path, names, top):
+        items = grouped.get(path, ())
+        places[path] = "unprocessed"
         if not items:
-            return None, False, set()
-        alternatives: dict[Any, dict[str, Any]] = {}
-        all_segments: set[str] = set()
+            return None
+        alternatives = {}
         for candidate in items:
             value = candidate["value"]
-            group = alternatives.setdefault(scalar_key(value), {"value": value, "segments": {}})
-            group["segments"].update(dict.fromkeys(candidate["readIn"]))
-            all_segments.update(candidate["readIn"])
-        readings = [{"value": alt["value"], "segments": list(alt["segments"])} for alt in alternatives.values()]
+            reading = alternatives.setdefault(scalar_key(value), {"value": value, "segments": {}})
+            reading["segments"].update(dict.fromkeys(candidate["readIn"]))
+        readings = [{"value": a["value"], "segments": list(a["segments"])} for a in alternatives.values()]
         for candidate in items:
-            if top_node.value_source is None and candidate.get("evidence"):
-                link = {**candidate["evidence"], "path": ["records", 0, *name_path]}
+            if top.value_source is None and candidate.get("evidence"):
+                link = {**candidate["evidence"], "path": ["records", 0, *names]}
                 if len(readings) > 1:
                     link["alternativeValue"] = candidate["value"]
                 links.append(link)
-        places[place] = "saved" if len(readings) == 1 else "disagreement"
+        places[path] = "saved" if len(readings) == 1 else "disagreement"
         if len(readings) == 1:
-            return readings[0]["value"], True, all_segments
-        path = list(address(schema_path, name_path, (str(step) for step in name_path if isinstance(step, int))))
-        disagreement = {"path": path, "names": list(name_path), "alternatives": readings}
-        if top_node.value_source == "document":
-            document_disagreements.append(disagreement)
+            return readings[0]["value"]
+        disagreements = document_disagreements if top.value_source == "document" else record_disagreements
+        # The shared retained contract serializes list positions as strings in schema-ID disagreement paths.
+        disagreements.append({"path": [str(step) for step in path], "names": list(names), "alternatives": readings})
+        return None
+
+    def build(node, path, names, top):
+        if node.type == "object":
+            fields = {child.name: build(child, (*path, child.id), (*names, child.name), top)
+                      for child in node.children or ()}
+            return fields if path in produced else None
+        if node.type == "array":
+            places[path] = "list"
+            schema_path = tuple(step for step in path if type(step) is str)
+            parents = tuple(step for step in path if type(step) is int)
+            element = node.model_copy(update={"type": node.item_type or "object"})
+            return [build(element, (*path, position), (*names, position), top)
+                    for position in order.get((schema_path, parents), ())] or None
+        return scalar(path, names, top)
+
+    fields = {}
+    for node in schema.nodes:
+        if node.value_source == "source-filename":
+            fields[node.name] = source_name if isinstance(source_name, str) and source_name.strip() else None
+            if fields[node.name] is not None:
+                document_ids.add(node.id)
         else:
-            record_disagreements.append(disagreement)
-        return None, True, all_segments
-
-    for top in schema.nodes:
-        if top.value_source == "source-filename":
-            if isinstance(source_name, str) and source_name.strip():
-                fields[top.name] = source_name
-                document_field_ids.add(top.id)
-            else:
-                fields[top.name] = None
-            continue
-        val, produced, _ = build_node(top, (top.id,), (top.name,), (), top)
-        fields[top.name] = val
-        if produced:
-            if top.value_source == "document":
-                document_field_ids.add(top.id)
-            else:
-                record_field_ids.add(top.id)
-
-    return {
-        "fields": fields,
-        "links": links,
-        "record_disagreements": record_disagreements,
-        "document_disagreements": document_disagreements,
-        "disagreements": [*record_disagreements, *document_disagreements],
-        "record_field_ids": record_field_ids,
-        "document_field_ids": document_field_ids,
-        "item_segments": item_segments,
-        "places": places,
-    }
+            fields[node.name] = build(node, (node.id,), (node.name,), node)
+    return {"fields": fields, "links": links,
+            "record_disagreements": record_disagreements, "document_disagreements": document_disagreements,
+            "disagreements": [*record_disagreements, *document_disagreements],
+            "record_field_ids": record_ids, "document_field_ids": document_ids,
+            "item_segments": dict(item_segments), "places": places}

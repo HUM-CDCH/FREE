@@ -1,13 +1,37 @@
-import { createInterface } from 'node:readline'
 import { run } from './session.ts'
 
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-const input = lines[Symbol.asyncIterator]()
+async function* records() {
+  process.stdin.setEncoding('utf8')
+  let pending = ''
+  for await (const chunk of process.stdin) {
+    pending += chunk
+    let newline: number
+    while ((newline = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, newline)
+      pending = pending.slice(newline + 1)
+      yield JSON.parse(line)
+    }
+  }
+  if (pending.trim()) throw new Error('Incomplete FREE bridge record')
+}
+const input = records()
+// Host death is a process interruption: native Pi history is reopened by recovery.
+const disconnected = () => process.exit(1)
+process.stdin.once('end', disconnected)
+function receive() {
+  const pending = input.next()
+  // read() observes protocol errors; cleanup may also reject an unused read.
+  void pending.catch(() => {})
+  return pending
+}
+let pending = receive()
 let sequence = 0
 async function read() {
-  const line = await input.next()
+  const line = await pending
   if (line.done) throw new Error('FREE bridge closed')
-  return JSON.parse(line.value)
+  // Read ahead to observe host death even while Pi is waiting on inference.
+  pending = receive()
+  return line.value
 }
 function send(message: unknown) {
   process.stdout.write(JSON.stringify(message) + '\n')
@@ -33,6 +57,6 @@ try {
   })
   process.exitCode = 1
 } finally {
-  lines.close()
+  process.stdin.off('end', disconnected)
   process.stdin.destroy()
 }

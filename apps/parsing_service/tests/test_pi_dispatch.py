@@ -12,18 +12,15 @@ from kei_exp.workflows import durable_extract as worker
 @pytest.fixture
 def selection():
     models = {"fields": "instruct", "reasoning": "instruct"}
-    resources = {"modelDigest": "a" * 64, "runnerDigest": "b" * 64, "serverVersion": "0.13.4",
-                 "nodeVersion": "v24.17.0"}
-    return {"ordinal": 1, "schemaTree": {"recordScope": "document"},
+    return {"id": "selection", "ordinal": 1, "schemaTree": {"recordScope": "document"},
             "resolved": {"options": {"strategy": "article", "models": models}},
-            "method": {"models": models, "pi": {"version": 1, "sdk": "1.7.0", "tokenizer": "ollama:qwen2.5:utf8-v1",
-                                                 "contextTokens": 32768, "maxAttempts": 24, "maxTokens": 100000,
-                                                 "resources": resources}}}
+            "method": {"models": models, "pi": {"version": 2, "sdk": "1.7.0", "contextTokens": 32768}}}
+
 
 
 @pytest.mark.parametrize("bad_pin", [
-    None, {"version": 2}, {"sdk": "1.8.0"}, {"maxAttempts": True}, {"tokenizer": "unknown"},
-    {"contextTokens": 0}, {"maxTokens": -1}, {"unknown": True},
+    None, {"version": 3}, {"sdk": "1.8.0"}, {"contextTokens": True},
+    {"contextTokens": 0}, {"contextTokens": 1_000_000_000}, {"unknown": True},
 ])
 def test_invalid_pi_pin_refused(selection, bad_pin):
     if bad_pin is None:
@@ -34,27 +31,9 @@ def test_invalid_pi_pin_refused(selection, bad_pin):
         validate_selection(selection, 1)
 
 
-@pytest.mark.parametrize("changed", [
-    {"modelDigest": "tag"}, {"runnerDigest": "A" * 64}, {"serverVersion": 13},
-    {"serverVersion": "1.2"}, {"serverVersion": "01.2.3"}, {"serverVersion": "1.2.3-01"},
-    {"nodeVersion": "24.17.0"}, {"unexpected": True},
-])
-def test_refuse_unversioned_resources(selection, changed):
-    selection["method"]["pi"]["resources"].update(changed)
-    with pytest.raises(ValueError, match="resource identity"):
-        validate_selection(selection, 1)
-
-
-def test_require_all_resource_pins(selection):
-    resources = selection["method"]["pi"]["resources"]
-    resources["serverVersion"] = "0.13.4-rc.2+build.1"
+def test_persisted_version_one_pin_remains_readable(selection):
+    selection["method"]["pi"].update(version=1, resources={"retired": "historical metadata"}, tokenizer="old")
     validate_selection(selection, 1)
-    del resources["nodeVersion"]
-    with pytest.raises(ValueError, match="resource identity"):
-        validate_selection(selection, 1)
-    del selection["method"]["pi"]["resources"]
-    with pytest.raises(ValueError, match="method pin"):
-        validate_selection(selection, 1)
 
 
 def test_refuse_catalog_reselection_and_model_drift(selection):
@@ -72,40 +51,43 @@ def test_refuse_catalog_reselection_and_model_drift(selection):
     ("RUN", [], None), ("RUN", ["one"], {"id": "previous"}), ("PAUSE", ["one"], None),
 ])
 def test_pi_cannot_complete_empty_historical_or_paused_work(monkeypatch, selection, intent, passages, historical):
-    lease = SimpleNamespace(state={"selection": selection, "intent": intent, "generation": 1},
-                            call=lambda routine, *_: [] if routine == "pi_session" else {"configuration": {}})
+    source = {"runId": "run", "generation": "unchanged", "contentDigest": "a" * 64}
+    lease = SimpleNamespace(state={"selection": selection, "intent": intent, "generation": 1, "source": source},
+                            call=lambda *_: {"snapshot": historical})
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
     monkeypatch.setattr(worker, "coordinator", lambda: None)
-    monkeypatch.setattr(worker, "effective", lambda *_: (None, None))
-    monkeypatch.setattr(worker, "CapturePlanner", lambda _: SimpleNamespace(historical={"snapshot": historical}))
-    monkeypatch.setattr(worker, "planned_source", lambda *_: (None, SimpleNamespace(passages=passages)))
-    plan = unwrap(worker.plan_next)
-    if intent == "PAUSE":
-        assert plan("extraction", "attempt") == {"boundary": True}
-    else:
-        with pytest.raises(ValueError, match="nonempty source without historical coverage"):
-            plan("extraction", "attempt")
+    monkeypatch.setattr(worker, "effective", lambda *_: None)
+    monkeypatch.setattr(worker.runs, "directory_of", lambda *_: "run")
+    monkeypatch.setattr(worker, "load", lambda *_: SimpleNamespace(passages=passages, generation="unchanged", digest="a" * 64))
+    outcome = unwrap(worker.run_pi_attempt)("extraction", "attempt")
+    assert outcome == {"complete": False, "failure": None if intent == "PAUSE" else {"code": "ValueError"}}
 
 
 @pytest.mark.parametrize("pinned", [None, "b" * 64])
 def test_same_generation_without_original_content_is_refused(monkeypatch, selection, pinned):
-    source = {"generation": "unchanged"}
-    if pinned is not None:
-        source["contentDigest"] = pinned
+    source = {"runId": "run", "generation": "unchanged", "contentDigest": pinned}
     lease = SimpleNamespace(state={"selection": selection, "intent": "RUN", "generation": 1, "source": source})
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
     monkeypatch.setattr(worker, "coordinator", lambda: None)
-    monkeypatch.setattr(worker, "effective", lambda *_: (None, None))
-    monkeypatch.setattr(worker, "CapturePlanner", lambda _: SimpleNamespace(historical={"snapshot": None}))
-    evidence = SimpleNamespace(passages=["one"], generation="unchanged", digest="a" * 64)
-    monkeypatch.setattr(worker, "planned_source", lambda *_: (None, evidence))
-    with pytest.raises(ValueError, match="content differs"):
-        unwrap(worker.plan_next)("extraction", "attempt")
+    monkeypatch.setattr(worker, "effective", lambda *_: None)
+    monkeypatch.setattr(worker.runs, "directory_of", lambda *_: "run")
+    monkeypatch.setattr(worker, "load", lambda *_: SimpleNamespace(passages=["one"], generation="unchanged", digest="a" * 64))
+    assert unwrap(worker.run_pi_attempt)("extraction", "attempt") == {"complete": False, "failure": {"code": "ValueError"}}
+
+
+def test_new_pi_history_runs_one_native_step_before_acknowledgement(monkeypatch):
+    events = []
+    monkeypatch.setattr(worker.DBOS, "patch", lambda name: name == "pi-native-session-v2")
+    monkeypatch.setattr(worker, "run_pi_attempt", lambda *args: events.append("session") or {"complete": True, "failure": None})
+    monkeypatch.setattr(worker, "acknowledge", lambda *args: events.append("acknowledge") or "COMPLETED")
+    monkeypatch.setattr(worker, "plan_next", lambda *args: pytest.fail("Pi should not plan captured child workflows"))
+    assert unwrap(worker.extract_workflow)({"protocol": 1, "extraction_id": "extraction", "attempt_id": "attempt"}) == {"status": "COMPLETED"}
+    assert events == ["session", "acknowledge"]
 
 
 @pytest.mark.parametrize("intent,terminal", [("PAUSE", "PAUSED"), ("STOP", "STOPPED")])
 def test_control_acknowledgement_waits_for_durable_proposals(monkeypatch, selection, intent, terminal):
-    from kei_exp.kie.extract import pi_bridge
+    from kei_exp.kie.extract import pi_runtime
 
     events = []
 
@@ -121,7 +103,7 @@ def test_control_acknowledgement_waits_for_durable_proposals(monkeypatch, select
     lease = SimpleNamespace(state={"selection": selection, "intent": intent}, call=call)
     monkeypatch.setattr(worker, "Lease", lambda *_: nullcontext(lease))
     monkeypatch.setattr(worker, "coordinator", lambda: SimpleNamespace(call=lambda *_: None))
-    monkeypatch.setattr(pi_bridge, "flush_pi_proposals", flush)
+    monkeypatch.setattr(pi_runtime, "flush_pi_proposals", flush)
     acknowledge = unwrap(worker.acknowledge)
     with pytest.raises(OSError, match="publication failure"):
         acknowledge("extraction", "attempt", False, None)

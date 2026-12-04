@@ -185,31 +185,15 @@ export const activeSettingsSchema = z.union([
 ])
 export type ActiveSettings = z.output<typeof activeSettingsSchema>
 
-// The pilot persists these pins on its app-side history row. Only the response schema accepts them.
-const budgetLimit = z.number().int().min(1).max(999_999_999)
-const digest = z.string().regex(/^[a-f0-9]{64}$/)
-const versionNumber = '(?:0|[1-9][0-9]*)'
-const release = [versionNumber, versionNumber, versionNumber].join('\\.')
-const prereleaseId = `(?:${versionNumber}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)`
-const semver = new RegExp(String.raw`^${release}(?:-${prereleaseId}(?:\.${prereleaseId})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
-const piResources = z.object({
-  modelDigest: digest, runnerDigest: digest,
-  nodeVersion: z.string().regex(new RegExp(`^v${release}$`)), serverVersion: z.string().regex(semver),
-}).strict()
-const piLimits = z.object({
-  version: z.literal(1), sdk: z.literal('1.7.0'), contextTokens: budgetLimit, maxAttempts: budgetLimit, maxTokens: budgetLimit,
+// Pi remains opt-in: ordinary admission accepts activeSettingsSchema only.
+const piSettings = z.object({
+  version: z.literal(2), sdk: z.literal('1.7.0'),
+  contextTokens: z.number().int().min(1).max(999_999_999),
 }).strict()
 const piHistorySettings = z.object({
-  pi: z.discriminatedUnion('tokenizer', [
-    piLimits.extend({ tokenizer: z.literal('ollama:qwen2.5:utf8-v1'), resources: piResources }),
-    piLimits.extend({
-      tokenizer: z.literal('vllm:chat-template-v1'),
-      resources: piResources.extend({
-        modelRevision: z.string().regex(/^[a-f0-9]{40}$/), serverImage: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-        templateDigest: digest,
-      }),
-    }),
-  ]),
+  // Preserve old pilot provenance when reading saved results; it no longer
+  // authorizes a second inference client or exact-request replay.
+  pi: z.union([piSettings, piSettings.extend({ version: z.literal(1) }).passthrough()]),
 }).strict()
 export const historicalSettingsSchema = z.union([activeSettingsSchema, piHistorySettings])
 export type HistoricalSettings = z.output<typeof historicalSettingsSchema>

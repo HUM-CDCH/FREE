@@ -1,7 +1,7 @@
 """kei's Extraction workflows: one durable attempt (`extractDurableV1`) per admitted attempt, on the kei-extract lane.
 
-A planning step yields immutable captures. One child workflow and step per
-provider request preserves outputs across the coordination/DBOS ack gap.
+Pi runs its native session inside one step. The reference Article/Catalog
+readers retain their existing capture workflow and recovery history.
 """
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from dataclasses import asdict
 from time import monotonic
 
 from dbos import DBOS, SetWorkflowID, WorkflowSerializationFormat
-from psycopg.errors import ProgramLimitExceeded
 
 from kei_exp.kie.extract.discovery import StreamedPlaces
 
@@ -166,7 +165,7 @@ def resolve_configuration(selected):
         provider, _ = provider_for(keys["fields"])
         return {"models": {"fields": provider, "reasoning": provider}, "planner": 1,
                 "options": {"strategy": "article", "models": keys},
-                "protocols": {"calls": 1, "composer": 2, "source": selected["schemaTree"]["recordScope"]}}
+                "protocols": {"calls": 1, "source": selected["schemaTree"]["recordScope"]}}
     if options.get("strategy") == "article" and "article" not in options:
         # Studio now pins every new reader. An older unresolved selection predates the batch default.
         options = {**options, "article": {"grounding_overflow": "windows"}}
@@ -195,7 +194,7 @@ def effective(lease):
     pinned = existing["configuration"]
     lease.state["effective"] = pinned
     if "pi" in selected.get("method", {}):
-        return None  # The bridge uses the pinned provider directly, including on recovery.
+        return None  # Pi uses the pinned deployment provider directly, including on recovery.
     # Recovery uses the frozen routes even when the local deployment registry has changed.
     from kei_exp.kie.extract.schema import Schema
     options = Options.model_construct(**pinned["options"])
@@ -253,9 +252,6 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
         if finalized is None:
             raise ValueError("capture input was not finalized")
         request = finalized["request"]
-        if request["composer"] == 2:
-            from kei_exp.kie.extract.pi_capture import invoke_turn
-            return invoke_turn(lease, capture, saved, save_capture_output)
         if request["composer"] != 1:
             raise ValueError("unsupported captured composer")
         client = chat_for(request["provider"])
@@ -335,12 +331,7 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
 def call_workflow(extraction: str, attempt: str, capture: str, priority: int) -> dict:
     # `priority` is its place in the model server's queue, never its identity: a recovered workflow's recorded child
     # start is matched by name alone.
-    try:
-        return invoke_capture(extraction, attempt, capture, priority)
-    except ProgramLimitExceeded as error:
-        if error.diag.message_primary != "global Pi model budget exhausted":
-            raise
-        return {"ok": False, "reason": "pi_budget_exhausted"}
+    return invoke_capture(extraction, attempt, capture, priority)
 
 
 def planned_source(lease, planner):
@@ -359,27 +350,10 @@ def plan_next(extraction: str, attempt: str) -> dict:
     with Lease(coordinator(), extraction, attempt) as lease:
         if lease.state["intent"] != "RUN" and lease.call("resolve_selection",None) is None:
             return {"boundary": True}
-        selection = lease.state["selection"]
-        pi_article = "pi" in selection.get("method", {})
-        if pi_article:
-            if lease.state["intent"] != "RUN":
-                from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
-                flush_pi_proposals(lease)
-                return {"boundary": True}
-            from kei_exp.kie.extract.pi_method import validate_selection
-            validate_selection(selection, lease.state["generation"])
         method = effective(lease)
         planner = CapturePlanner(lease)
         directory, evidence = planned_source(lease, planner)
         try:
-            if pi_article:
-                # The pilot reads one whole Article. An empty source cannot supply historical coverage.
-                if planner.historical["snapshot"] is not None or not evidence.passages:
-                    raise ValueError("Pi Article requires a complete, nonempty source without historical coverage")
-                if lease.state["source"].get("contentDigest") != evidence.digest:
-                    raise ValueError("Pi Article source content differs from its admission pin")
-                from kei_exp.kie.extract.pi_bridge import plan_article
-                return plan_article(lease, evidence, selection, run_dir=directory)
             if not evidence.passages:
                 return {"historicalOnly":True}
             request, router = method
@@ -398,6 +372,40 @@ def plan_next(extraction: str, attempt: str) -> dict:
         return {"result": result, "scopes": planner.scopes}
 
 
+@DBOS.step(name="runPiArticleV2")
+def run_pi_attempt(extraction: str, attempt: str) -> dict | None:
+    """DBOS may repeat inference after a crash; canonical application publication is idempotent."""
+    with Lease(coordinator(), extraction, attempt) as lease:
+        selection = lease.state["selection"]
+        if "pi" not in selection.get("method", {}):
+            return None
+        try:
+            if lease.state["intent"] != "RUN":
+                return {"complete": False, "failure": None}
+            from kei_exp.kie.extract.pi_method import validate_selection
+            from kei_exp.kie.extract.pi_runtime import run_article
+            from kei_exp.kie.extract.retained import processing_complete, publish_final
+            validate_selection(selection, lease.state["generation"])
+            effective(lease)
+            source = lease.state["source"]
+            directory = runs.directory_of(source["runId"])
+            if directory is None:
+                raise ValueError("pinned source is unavailable")
+            evidence = load(directory)
+            if evidence.generation != source["generation"] or evidence.digest != source.get("contentDigest"):
+                raise ValueError("Pi Article source content differs from its admission pin")
+            if lease.call("historical_coverage")["snapshot"] is not None or not evidence.passages:
+                raise ValueError("Pi Article requires a complete, nonempty source without historical coverage")
+            result = run_article(lease, evidence, selection, run_dir=directory)
+            if result is None:
+                return {"complete": False, "failure": None}
+            publish_final(lease, result)
+            complete = processing_complete(result)
+            return {"complete": complete, "failure": None if complete else {"code": "incomplete_processing"}}
+        except Exception as error:
+            return {"complete": False, "failure": {"code": type(error).__name__}}
+
+
 @DBOS.step(name="acknowledgeExtractionV1")
 def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | None):
     tokens.forget(f"{extraction}/{attempt}")
@@ -408,7 +416,7 @@ def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | N
         if ((not complete or lease.state["intent"] != "RUN") and "pi" in lease.state["selection"].get("method", {})
                 and lease.call("resolve_selection", None) is not None):
             # A stopped, paused or failed attempt must expose proposals committed before publication.
-            from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
+            from kei_exp.kie.extract.pi_runtime import flush_pi_proposals
             flush_pi_proposals(lease)
         return lease.call("acknowledge", complete, failure)
 
@@ -422,8 +430,7 @@ def settled(workflow_ids: list[str]) -> dict:
         if status.status in ("PENDING", "ENQUEUED", "DELAYED"):
             continue
         result = status.output or {}
-        outcomes[status.workflow_id] = ("pi_budget_exhausted" if status.status == "SUCCESS" and result.get("reason") == "pi_budget_exhausted"
-                                        else status.status == "SUCCESS" and bool(result.get("ok")))
+        outcomes[status.workflow_id] = status.status == "SUCCESS" and bool(result.get("ok"))
     return outcomes
 
 
@@ -433,23 +440,26 @@ def extract_workflow(request: dict) -> dict:
     if set(request) != {"protocol", "extraction_id", "attempt_id"} or request["protocol"] != 1:
         return {"ok": False, "reason": "invalid durable attempt"}
     extraction, attempt = request["extraction_id"], request["attempt_id"]
+    # Existing production histories keep exactly their old step order. New Pi attempts
+    # have one native session step, with no captured-inference child workflows.
+    if DBOS.patch("pi-native-session-v2"):
+        outcome = run_pi_attempt(extraction, attempt)
+        if outcome is not None:
+            return {"status": acknowledge(extraction, attempt, outcome["complete"], outcome["failure"])}
     # Each call runs as soon as it is planned, up to CATALOG_CHUNKS per role at once, and the attempt is planned again
     # as soon as one ends: a slow call holds up no other. Nothing is acknowledged while a call it started still runs,
     # so a Pause or a failure keeps every output already admitted.
     running: dict = {}  # capture -> (role, handle), in start order
     ended: set[str] = set()
-    budget_exhausted = False
 
     def wait() -> bool:
         """Until a running call ends; whether every call that ended meanwhile lets planning go on."""
-        nonlocal budget_exhausted
         DBOS.wait_first([handle for _, handle in running.values()], polling_interval_sec=0.2)
         outcomes = settled([handle.workflow_id for _, handle in running.values()])
         ok = True
         for capture, (_, handle) in list(running.items()):
             if handle.workflow_id in outcomes:
                 outcome = outcomes[handle.workflow_id]
-                budget_exhausted |= outcome == "pi_budget_exhausted"
                 ok = ok and outcome is True
                 ended.add(capture)
                 del running[capture]
@@ -496,8 +506,6 @@ def extract_workflow(request: dict) -> dict:
         if not running:  # a method that yields must have planned a call
             return stop(False, {"code": "nothing_planned"}, compile_saved=False)
         if not wait():
-            if budget_exhausted and DBOS.patch("pi-budget-exhausted-v1"):
-                return stop(False, {"code": "pi_budget_exhausted"}, compile_saved=False)
             return stop(False, {"code": "capture_failed"})
 
 

@@ -19,9 +19,8 @@ from kei_exp.kie.extract.pi_values import (
     build_span_link,
     evaluate_operands,
     materialize_from_span,
+    legacy_proposals,
     register_occurrence,
-    resolved_occurrence_keys,
-    resolved_place,
 )
 from kei_exp.kie.extract.schema import Schema, typed
 from kei_exp.kie.extract.source_batch import ANCHOR_LIMIT
@@ -59,9 +58,8 @@ class SelectSpan(Arguments):
 
 
 class ProposeItem(Arguments):
-    field: str | None = Field(default=None, min_length=1)
-    path: list[str | int] | None = Field(default=None, min_length=1)
-    occurrence: str | int | list[str | int] | None = None
+    path: list[str | int] = Field(min_length=1)
+    occurrenceSources: list[str] | None = None
     value: str | int | float | bool | None = None
     anchor: Annotated[str, Field(min_length=1)] | SelectSpan | None = None
     segment: str | None = Field(default=None, min_length=1)
@@ -80,7 +78,7 @@ class Status(Outline):
 
 class Finish(Arguments):
     outcome: Literal["complete", "partial", "failed"] = "complete"
-    absentFields: list[str | list[str | int]] = Field(default_factory=list)
+    absentFields: list[list[str | int]] = Field(default_factory=list)
     completeLists: list[list[str | int]] = Field(default_factory=list)
 
 
@@ -89,55 +87,11 @@ TOOLS = {
     "search": (Search, "Find text. Read the indicated segments before proposing a value."),
     "read": (Read, "Read consecutive segments and cells. Follow next. Offsets count Unicode code points."),
     "select_span": (SelectSpan, "Anchor read text by first/last segment, cell, text, prefix/suffix, or code-point offsets."),
-    "propose": (Propose, "Save items together. For literals, pass a select_span object or saved anchor ID and omit value."),
+    "propose": (Propose, "Save items at schema-ID paths with zero-based list positions. For literals pass an anchor and omit value. occurrenceSources can identify enclosing list rows sharing a value."),
     "status": (Status, "Fields and coverage. Pass field for its paths and outcomes."),
     "finish": (Finish, "Finish alone. For complete, read all, name absent fields and close every list by path. If unable to finish, use partial with saved candidates or failed without any."),
 }
 
-
-MAX_READ_BYTES = 8192
-
-
-def _compact_schema(schema_dict: dict) -> dict:
-    """Inline $defs and strip decorative Pydantic keys so tool definitions fit small-context turns."""
-    defs = schema_dict.get("$defs", {})
-
-    def simplify(node: Any) -> Any:
-        if isinstance(node, list):
-            return [simplify(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        if "$ref" in node:
-            ref = node["$ref"]
-            prefix = "#/$defs/"
-            if isinstance(ref, str) and ref.startswith(prefix):
-                target = defs[ref[len(prefix):]]
-                merged = {**target, **{k: v for k, v in node.items() if k != "$ref"}}
-                return simplify(merged)
-        out: dict[str, Any] = {}
-        for key, val in node.items():
-            if key in {"$defs", "title", "default", "minLength"}:
-                continue
-            out[key] = simplify(val)
-        if "anyOf" in out and isinstance(out["anyOf"], list):
-            non_null = [branch for branch in out["anyOf"] if branch != {"type": "null"}]
-            if len(non_null) == 1 and isinstance(non_null[0], dict):
-                rest = {k: v for k, v in out.items() if k != "anyOf"}
-                out = {**non_null[0], **rest}
-            elif non_null and all(isinstance(b, dict) and set(b) == {"type"} and isinstance(b["type"], str) for b in non_null):
-                rest = {k: v for k, v in out.items() if k != "anyOf"}
-                out = {"type": [b["type"] for b in non_null], **rest}
-            elif len(non_null) < len(out["anyOf"]):
-                out["anyOf"] = non_null
-        return out
-
-    return simplify(schema_dict)
-
-
-def read_wire_size(value):
-    # The OpenAI tool message carries the JSON result as a string, so the wire escapes it twice.
-    require_storable(value)
-    return len(canonical(canonical(value)).encode("utf-8"))
 
 
 class RejectedBatchItem(ValueError):
@@ -165,21 +119,21 @@ def tool_failure(error):
             **printing}
 
 
-def tool_feedback(name, record, allowance):
+def tool_feedback(name, record):
     """Keep the complete receipt durable; avoid echoing large mutations or validation errors into the next turn."""
     value = record["value"] if record["ok"] else {"error": record["error"]}
     if not record["ok"]:
-        return value if read_wire_size(value) <= allowance else {"error": "Retry alone with corrected arguments."}
+        return value
     if name == "select_span":
         return {"anchor": value["anchor"]}
     if name == "propose":
         # No tool takes a candidate digest. Only a selected anchor is a reusable model-facing handle.
-        return {"saved": len(value["candidates"]) if "candidates" in value else 1}
+        return {"saved": len(value["candidates"])}
     if name == "finish":
         if "outcome" in value:
             return {"attemptOutcome": value["outcome"], "onRetry": "Resume extraction. Use status to find unread source and unresolved fields."}
         return {"finished": True}
-    return value  # read, search, outline and status enforce their limit before the receipt is produced.
+    return value
 
 
 def _resolve_cell(evidence: Evidence, selected: dict):
@@ -199,10 +153,10 @@ def _dedupe_spans(spans_list: list[dict]) -> list[dict]:
 
 
 class ArticlePiTools:
-    """One generation and schema. Rebuild local state in ledger order with restore before another turn."""
+    """Domain state for one pinned source and schema; Pi owns the agent session."""
 
     definitions = [
-        {"name": name, "description": desc, "parameters": _compact_schema(model.model_json_schema())}
+        {"name": name, "description": desc, "parameters": model.model_json_schema()}
         for name, (model, desc) in TOOLS.items()
     ]
 
@@ -217,8 +171,7 @@ class ArticlePiTools:
             or not any(p.text.strip() for p in evidence.passages)
             or any(p.status != "ok" for p in evidence.passages)
         )
-        # A stable page width keeps cellCursor valid even when subsequent turns request different batch sizes.
-        self.source = SourceTools(evidence, read_size=256, cells_per_read=8, table_read_size=128)
+        self.source = SourceTools(evidence)
         self.source_ref = {
             "generation": evidence.generation,
             "sourceDigest": evidence.digest,
@@ -234,34 +187,23 @@ class ArticlePiTools:
         self.refusals: dict[tuple, set[tuple[str | None, str | None]]] = {}
         self.assessment: dict = {}
 
-    def execute(self, name: str, arguments: dict, *, capture_id: str | None = None, read_bytes: int = MAX_READ_BYTES) -> dict:
+    def execute(self, name: str, arguments: dict, *, attempt_id: str | None = None) -> dict:
         if self.finished:
             raise ValueError("this Article has already finished")
         if name not in TOOLS:
             raise ValueError(f"unsupported Pi Article tool: {name}")
-        if name == "select_span" and isinstance(arguments, dict):
-            endpoints = (arguments.get("first"), arguments.get("last"))
-            if "segment" in arguments or any(isinstance(v, str) and v not in self.source.positions for v in endpoints):
-                raise ValueError(
-                    'Copy a segment ID from read.parts[].segment into first and, if needed, last. '
-                    'For one segment use select_span({"first":"<segment ID>","text":"<exact printed text>"}). '
-                    'For a string field you can directly propose({"items":[{"field":"<field ID>","segment":"<segment ID>",'
-                    '"value":"<exact printed text>"}]}).')
         model = TOOLS[name][0]
-        if name == "propose" and isinstance(arguments, dict) and "items" not in arguments:
-            model = ProposeItem  # previously admitted single-item calls
         args = model.model_validate(arguments).model_dump(exclude_none=True)
         if name == "read":
-            result = self._read(args, read_bytes)
+            result = self._read(args)
         elif name in {"outline", "search"}:
             result = self.source.call({"op": "grep" if name == "search" else name, **args})
             if "error" in result:
                 raise ValueError(result["error"])
-            result = self._page(result, "matches" if name == "search" else "entries", args["cursor"], read_bytes)
         elif name == "select_span":
             result = self._select(args)
         elif name == "propose":
-            result = self._propose(args, capture_id)
+            result = self._propose(args, attempt_id)
             if self.index.filename_ids:
                 result["sourceName"] = self.evidence.source_name
         elif name == "status":
@@ -271,13 +213,44 @@ class ArticlePiTools:
             if cursor > len(status[key]):
                 raise ValueError("cursor exceeds status")
             status[key] = status[key][cursor:]
-            result = self._page(status, key, cursor, read_bytes)
+            result = {**status, key: status[key][:16]}
+            if len(status[key]) > 16:
+                result["nextCursor"] = cursor + 16
         else:
             result = self._finish(args)
         result.update(self.source_ref)
         require_storable(result)
         self.restore(name, arguments, result)
         return result
+
+    def dump_state(self):
+        """Only application progress is durable here; Pi persists its own conversation."""
+        return {"sourceRef": self.source_ref, "schemaDigest": digest(self.schema.model_dump()),
+                "readEnds": self.read_ends,
+                "cellCursors": [[segment, offset, cursor] for (segment, offset), cursor in self.cell_cursors.items()],
+                "anchors": self.anchors, "candidates": list(self.candidates.values()),
+                "refusals": [[list(path), [list(pair) for pair in sorted(pending, key=canonical)]] for path, pending in self.refusals.items()],
+                "finished": self.finished, "assessment": self.assessment}
+
+    def restore_state(self, state):
+        if state["sourceRef"] != self.source_ref or state["schemaDigest"] != digest(self.schema.model_dump()):
+            raise ValueError("progress does not belong to this Source Representation and schema")
+        self.read_ends = dict(state["readEnds"])
+        self.cell_cursors = {(segment, offset): cursor for segment, offset, cursor in state["cellCursors"]}
+        self.anchors = dict(state["anchors"])
+        self.candidates = {candidate["id"]: candidate for candidate in state["candidates"]}
+        self.occurrence_order = {}
+        for candidate in self.candidates.values():
+            target, keys = self.index.resolve_target(candidate["path"])
+            register_occurrence(self.occurrence_order, target, keys)
+        self.refusals = {tuple(path): {tuple(pair) for pair in pending} for path, pending in state["refusals"]}
+        self.finished, self.assessment = state["finished"], dict(state["assessment"])
+
+    def import_proposals(self, receipts):
+        """Preserve real saved pilot values while retiring its arbitrary occurrence keys."""
+        if any(receipt.get(key) != value for receipt in receipts for key, value in self.source_ref.items()):
+            raise ValueError("tool result does not belong to this Source Representation")
+        self.restore("propose", {}, {**self.source_ref, "candidates": legacy_proposals(self.schema, receipts)})
 
     def restore(self, name: str, arguments: dict, result: dict):
         """Apply a successful committed result. Reapplying it is idempotent; failed calls have no effects."""
@@ -297,94 +270,41 @@ class ArticlePiTools:
         elif name == "select_span":
             self.anchors[result["anchor"]] = result
         elif name == "propose":
-            items = result["candidates"] if "candidates" in result else [result["candidate"]]
+            items = result["candidates"]
             submitted = set()
             for candidate in items:
                 self.candidates.setdefault(candidate["id"], candidate)
-                path = tuple(candidate.get("schemaPath") or [candidate["fieldId"]])
-                target = self.index.by_id_path[path]
-                keys = tuple(candidate.get("occurrences", ()))
+                target, keys = self.index.resolve_target(candidate["path"])
                 register_occurrence(self.occurrence_order, target, keys)
                 if self.refusals:
                     place = target.place(keys)
                     submitted.update(place[:end] for end in range(1, len(place) + 1))
             # A valid member submission also corrects a malformed proposal addressed to its list.
             for refused, pending in self.refusals.items():
-                if pending and resolved_place(self.index, self.occurrence_order, refused) in submitted:
+                if pending and refused in submitted:
                     pending.clear()
         elif name == "finish":
             self.finished = result["finished"]
             self.assessment = {key: result[key] for key in ("outcome", "nextUnread", "absentFields", "completeLists", "failedProposals", "failedPlaces") if key in result}
 
-    def _page(self, result, key, start, allowance):
-        rows = result[key]
-        # Page at complete source/field boundaries. The absolute cursor addresses the first omitted item.
-        for count in range(min(len(rows), 16), -1, -1):
-            if not count and rows:
-                break
-            page = {**result, key: rows[:count]}
-            if count < len(rows):
-                page["nextCursor"] = start + count
-            if read_wire_size({**self.source_ref, **page}) <= allowance:
-                return page
-        # Drop optional display details before refusing a singleton. Canonical addresses and field identity stay intact.
-        if rows:
-            brief = {**rows[0]}
-            if key == "matches":
-                brief.pop("preview", None)
-            elif key == "entries":
-                brief.pop("title", None)
-            elif key == "places":
-                brief.pop("reuse", None)
-            elif key == "fields":
-                brief.pop("coverage", None)
-            page = {**result, key: [brief], "nextCursor": start + 1 if len(rows) > 1 else result.get("nextCursor")}
-            if read_wire_size({**self.source_ref, **page}) <= allowance:
-                return page
-            if key == "fields":
-                brief.pop("description", None)
-                if read_wire_size({**self.source_ref, **page}) <= allowance:
-                    return page
-        raise ValueError("tool result exceeds its share of this batch; call it alone with a narrower query or schema")
-
-    def _read(self, args, read_bytes):
+    def _read(self, args):
         segment, offset = args["segment"], args["offset"]
         if offset > self.read_ends.get(segment, 0) or args["cellCursor"] > self.cell_cursors.get((segment, offset), 0):
             raise ValueError("read the preceding interval before this offset or cell cursor")
-        parts, size, cells = [], 0, 0
-        cursor = args
-        while cursor and size < 3000 and len(parts) < 48 and cells < 64:
-            # Keep each table window stable across retries at different batch sizes. The cell cursor
-            # indexes this canonical window; fewer cells may be sent without skipping the rest.
-            page = self.source.call({"op": "read", **cursor})
-            if "error" in page:
-                raise ValueError(page["error"])
-            part = {key: page[key] for key in ("segment", "page", "label", "start", "end", "text")}
-            visible = page["cells"]
-            for count in (range(len(visible), 0, -1) if visible else (0,)):
-                cell_cursor = cursor.get("cellCursor", 0) + count if count < len(visible) else page["nextCellCursor"]
-                if count:
-                    part["cells"] = visible[:count]
-                if cell_cursor is not None:
-                    part["nextCellCursor"] = cell_cursor
-                    following = {"segment": page["segment"], "offset": page["start"], "cellCursor": cell_cursor}
-                elif page["nextOffset"] is not None:
-                    following = {"segment": page["segment"], "offset": page["nextOffset"]}
-                elif page["nextSegment"] is not None:
-                    following = {"segment": page["nextSegment"], "offset": 0}
-                else:
-                    following = None
-                if read_wire_size({**self.source_ref, "parts": [*parts, part], "next": following}) <= read_bytes:
-                    break
-            else:
-                if not parts:
-                    raise ValueError("the read batch has too little space for this page; call read alone")
-                break
-            size += len(part["text"])
-            cells += count
-            parts.append(part)
-            cursor = following
-        return {"parts": parts, "next": cursor}
+        page = self.source.call({"op": "read", **args})
+        if "error" in page:
+            raise ValueError(page["error"])
+        following = None
+        if page["nextCellCursor"] is not None:
+            following = {"segment": segment, "offset": offset, "cellCursor": page["nextCellCursor"]}
+        elif page["nextOffset"] is not None:
+            following = {"segment": segment, "offset": page["nextOffset"]}
+        elif page["nextSegment"] is not None:
+            following = {"segment": page["nextSegment"], "offset": 0}
+        part = {key: page[key] for key in ("segment", "page", "label", "start", "end", "text", "cells")}
+        if page["nextCellCursor"] is not None:
+            part["nextCellCursor"] = page["nextCellCursor"]
+        return {"parts": [part], "next": following}
 
     def _select(self, args):
         result = self.source.call({"op": "extract", **args})
@@ -397,23 +317,7 @@ class ArticlePiTools:
         return {"anchor": identity, "spans": result["spans"], "raw": result["raw"], "cell": cell}
 
     def _select_segment_literal(self, segment: str, value: str) -> dict:
-        try:
-            return self._select({"first": segment, "text": value})
-        except ValueError as error:
-            # A bad address must never relocate evidence. Give the agent the same
-            # bounded search hints it could request, for an explicit new proposal.
-            matches = self.source.call({"op": "grep", "text": value}).get("matches", [])
-            places = list(
-                dict.fromkeys(
-                    span["segment"]
-                    for match in matches
-                    for span in match["spans"]
-                    if self.read_ends.get(span["segment"], 0) >= span["end"]
-                    and self.evidence.by_id(span["segment"]).text[span["start"]:span["end"]] == value
-                )
-            )
-            hint = f" Matching read segments: {', '.join(places)}." if places else ""
-            raise ValueError(f"{error}. Check the selected segment or use search.{hint}") from error
+        return self._select({"first": segment, "text": value})
 
     def _require_anchor(self, anchor_id: str) -> dict:
         selected = self.anchors.get(anchor_id)
@@ -427,13 +331,13 @@ class ArticlePiTools:
             raise ValueError("read the source before proposing an ungrounded reading")
         return read_in
 
-    def _build_candidate(self, item: dict, capture: str, staged: dict[str, dict], order) -> tuple[dict, bool]:
+    def _build_candidate(self, item: dict, attempt: str, staged: dict[str, dict], order) -> tuple[dict, bool]:
         """Validate and construct one candidate without mutating `self`. Returns `(candidate, is_new)`."""
-        target, occurrences = self.index.resolve_target(
-            item.get("field"), item.get("path"), item.get("occurrence")
-        )
-        occurrences = resolved_occurrence_keys(order, target, occurrences)
+        target, occurrences = self.index.resolve_target(item["path"])
         live_name_path = register_occurrence(order, target, occurrences)
+        occurrence_sources = [self._require_anchor(key) for key in item.get("occurrenceSources", ())]
+        if occurrence_sources and len(occurrence_sources) != len(occurrences):
+            raise ValueError("occurrenceSources must identify every enclosing list occurrence")
         value = item.get("value")
         anchor = item.get("anchor")
         segment = item.get("segment")
@@ -492,12 +396,8 @@ class ArticlePiTools:
         read_in = (list(dict.fromkeys(span["segment"] for span in reference["spans"]))
                    if reference else self._require_read_segments())
 
-        if len(target.schema_path) == 1 and not occurrences and not operands and not premises:
-            identity = digest([self.evidence.digest, target.top_node.id, value, anchor])
-        else:
-            identity = digest([
-                self.evidence.digest, list(target.schema_path), list(occurrences), value, anchor, operands, premises,
-            ])
+        identity = digest([self.evidence.digest, item["path"], value, anchor,
+                           operands, premises, occurrence_sources])
 
         if identity in self.candidates:
             return self.candidates[identity], False
@@ -506,52 +406,46 @@ class ArticlePiTools:
 
         candidate = {
             "id": identity,
-            "fieldId": target.top_node.id,
-            "schemaPath": list(target.schema_path),
+            "path": item["path"],
             "value": value,
             "anchor": anchor,
             "sourceRef": reference,
             "evidence": link,
             "readIn": read_in,
             "generation": self.evidence.generation,
-            "producingCapture": capture,
+            "producingAttempt": attempt,
             "ungroundedReason": reason,
-            **({"occurrences": list(occurrences)} if occurrences else {}),
+            **({"occurrenceSources": occurrence_sources} if occurrence_sources else {}),
             **({"operands": operands} if operands else {}),
             **({"premises": premises} if premises else {}),
         }
         return candidate, True
 
-    def _propose(self, args, capture):
-        if not capture:
-            raise ValueError("propose requires its producing capture")
-        batch = "items" in args
-        raw_items = args["items"] if batch else [args]
+    def _propose(self, args, attempt):
+        if not attempt:
+            raise ValueError("propose requires its producing attempt")
+        raw_items = args["items"]
 
         staged: dict[str, dict] = {}
         built: list[tuple[dict, bool]] = []
         order = {key: items.copy() for key, items in self.occurrence_order.items()}
         for index, item in enumerate(raw_items):
             try:
-                candidate, is_new = self._build_candidate(item, capture, staged, order)
+                candidate, is_new = self._build_candidate(item, attempt, staged, order)
             except ValueError as error:
-                if batch:
-                    raise RejectedBatchItem(index, error) from error
-                raise
+                raise RejectedBatchItem(index, error) from error
             staged[candidate["id"]] = candidate
             built.append((candidate, is_new))
 
-        if any(is_new and candidate.get("occurrences") for candidate, is_new in built):
+        if any(is_new and any(type(step) is int for step in candidate["path"]) for candidate, is_new in built):
             # All prospective sibling values can identify rows, including a later item in this atomic batch.
-            checks = OccurrenceEvidence(self.evidence, self.anchors, self.index, self.candidates.values(), staged.values())
+            checks = OccurrenceEvidence(self.evidence, self.index, self.candidates.values(), staged.values())
             for index, (candidate, is_new) in enumerate(built):
                 if is_new:
                     try:
                         checks.admit(candidate)
                     except ValueError as error:
-                        if batch:
-                            raise RejectedBatchItem(index, error) from error
-                        raise
+                        raise RejectedBatchItem(index, error) from error
 
         if self.run_dir is not None:
             links = [candidate["evidence"] for candidate, is_new in built if is_new and candidate["evidence"] is not None]
@@ -560,7 +454,7 @@ class ArticlePiTools:
                 place_links(links, self.evidence.passages, self.run_dir / "input.pdf")
 
         results = [candidate for candidate, _ in built]
-        return {"candidates": results} if batch else {"candidate": results[0]}
+        return {"candidates": results}
 
     def _next_unread(self):
         next_read = next(
@@ -575,36 +469,18 @@ class ArticlePiTools:
         return next_read
 
     def observe_failure(self, name, arguments, result, *, current_attempt=True):
-        # Failed receipts have no value effects. Keep their addressable targets visible across replay.
-        if name != "propose":
+        if name != "propose" or not isinstance(arguments, dict):
             return
-        if not isinstance(arguments, dict):
-            return
-        batch = arguments.get("items")
-        items = [arguments] if batch is None else []
-        if isinstance(batch, list):
-            items = [batch[index] for index in result.get("failedItems", ()) if 0 <= index < len(batch)]
-        for item in items:
-            if not isinstance(item, dict) or ("path" in item and not isinstance(item["path"], list)):
+        items = arguments.get("items", ())
+        for index in result.get("failedItems", ()):
+            if not isinstance(items, list) or not 0 <= index < len(items) or not isinstance(items[index], dict):
                 continue
+            path = items[index].get("path")
             try:
-                target, occurrences = self.index.resolve_target(
-                    item.get("field"), item.get("path"), item.get("occurrence"), allow_missing_occurrences=True)
-            except (TypeError, ValueError):
-                # Proposing an entire list of objects can still name a known list, even though it has no scalar target.
-                path = item.get("path") if "path" in item else [item.get("field")]
-                if (("path" in item and "field" in item) or not path or any(type(step) not in (str, int) for step in path)):
-                    continue
-                try:
-                    path = resolved_place(self.index, self.occurrence_order, path, list_only=True,
-                                          occurrence=item.get("occurrence"))
-                except ValueError:
-                    continue
-                if path is None:
-                    continue
-            else:
-                path = target.place(resolved_occurrence_keys(self.occurrence_order, target, occurrences))
-            pending = self.refusals.setdefault(path, set())
+                self.index.resolve_path(path)
+            except ValueError:
+                continue
+            pending = self.refusals.setdefault(tuple(path), set())
             if current_attempt:
                 pending.add((result.get("samePrintingAs"), result.get("repairReading")))
 
@@ -616,10 +492,10 @@ class ArticlePiTools:
         # A committed reading at its original key can repair a different key without inventing a row.
         represented = self.candidates.keys()
         if any(reading for pending in self.refusals.values() for _, reading in pending):
-            checks = OccurrenceEvidence(self.evidence, self.anchors, self.index, (), ())
+            checks = OccurrenceEvidence(self.evidence, self.index, (), ())
             represented = represented | {checks.reading_id(c) for c in self.candidates.values() if c.get("sourceRef")}
         for refused_path, pending in self.refusals.items():
-            path = resolved_place(self.index, self.occurrence_order, refused_path)
+            path = refused_path
             if not pending or places.get(path) in ("saved", "disagreement"):
                 continue
             if places.get(path) == "unprocessed" or path in lists:
@@ -637,8 +513,7 @@ class ArticlePiTools:
                 entry = {"path": list(path), "state": "refused"}
                 prior_ids = {prior for prior, _ in unresolved}
                 if len(prior_ids) == 1 and (previous := self.candidates.get(prior_ids.pop())):
-                    target = self.index.by_id_path[tuple(previous.get("schemaPath") or [previous["fieldId"]])]
-                    entry["reuse"] = list(target.place(previous.get("occurrences", ())))
+                    entry["reuse"] = previous["path"]
                 refused.append(entry)
         return places
 
@@ -662,12 +537,15 @@ class ArticlePiTools:
         lists = {path for path, state in places.items() if state == "list"}
         absent = set()
         for field in args["absentFields"]:
-            prefix = (field,) if isinstance(field, str) else resolved_place(self.index, self.occurrence_order, field)
+            self.index.resolve_path(field)
+            prefix = tuple(field)
             covered = {path for path in places if path[:len(prefix)] == prefix}
             if not prefix or not covered or covered - (missing | lists) or covered & absent:
                 raise ValueError("absentFields must name distinct absent fields or subtrees")
             absent.update(covered)
-        closed = {resolved_place(self.index, self.occurrence_order, path) for path in args["completeLists"]}
+        for path in args["completeLists"]:
+            self.index.resolve_path(path)
+        closed = {tuple(path) for path in args["completeLists"]}
         if missing - absent or closed != lists - absent or len(closed) != len(args["completeLists"]):
             raise ValueError("account for each field and close each list; use status(field) to inspect outstanding paths")
         return {"finished": True, **args, **({"failedProposals": failed} if failed else {})}

@@ -226,6 +226,15 @@ Routes and researchers' keys never reach it. An Extraction has no overall
 deadline; each chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
 seconds for its reply, or for the next piece of a streamed discovery or structured field reply. During a streamed field call, Studio shows growing text and marks each completed field in a read-only preview. Review and export use published snapshots.
 
+The opt-in Pi Article experiment uses the same canonical source, retained-value,
+Review and export contracts. Pi owns its session and provider; DBOS owns recovery
+of the attempt step. A crash may repeat inference, while accepted application
+values and researcher decisions retain their identities. The native session
+journal lives with the durable source run. This experimental admission does not
+replace Studio's reference Article or Catalog methods. Its model derivations are
+readings for Review, not independent semantic verification
+([ADR 0050](adr/0050-native-pi-article-session.md)).
+
 A deployment may select the Codex CLI ([ADR 0021](adr/0021-deployment-owned-codex-extraction.md)) for both extraction roles using its own operator login, with no researcher
 key or Model Connection entering the worker. It uses the same admission, captures, checkpoints, evidence and
 review path. Codex calls are ephemeral and tool-free; compaction fails the call. Since Codex exposes usage only

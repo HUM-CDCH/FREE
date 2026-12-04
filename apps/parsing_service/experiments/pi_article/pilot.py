@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -29,7 +29,7 @@ from tests.helpers import postgres
 from tests.helpers.kei_worker import WorkerProcess
 
 MODULE = 'experiments.pi_article.pilot'
-POLICIES = {'ollama': 'ollama:qwen2.5:utf8-v1', 'vllm': 'vllm:chat-template-v1'}
+BACKENDS = ('ollama', 'vllm')
 
 
 def app_fixture(database, action, **data):
@@ -125,49 +125,8 @@ def admit(conn, run_dir, schema, pin, package=None, *, reference=False):
 
 
 def run_worker():
-    """Inject a single SIGKILL strictly after PostgreSQL commits its model response."""
-    from kei_exp.workflows import cli, durable_extract
-    import traceback
-
-    # Keep provider refusals private. This observes the worker's existing HTTP request.
-    original_send = requests.Session.send
-
-    def observed_send(session, request, **options):
-        reply = original_send(session, request, **options)
-        if (request.method == 'POST' and request.url == os.environ['KEI_EXTRACT_URL']
-                and reply.status_code >= 400):
-            try:
-                error = reply.json().get('error')
-            except (ValueError, AttributeError):
-                error = None
-            record = {'status': reply.status_code, 'error': error}
-            refusal = Path(os.environ['PI_PILOT_OUTPUT']) / 'private-provider-errors.jsonl'
-            with refusal.open('a') as handle:
-                handle.write(json.dumps(record) + '\n')
-        return reply
-
-    requests.Session.send = observed_send
-
-    arm = os.environ.get('PI_COMPARISON_ARM')
-    output = Path(os.environ['PI_PILOT_OUTPUT'])
-    if arm:
-        from .comparison import configure_pi, observe_requests
-        configure_pi(arm)
-        observe_requests(output, os.environ['KEI_EXTRACT_URL'], os.environ['KEI_EXTRACT_MODEL'],
-                         int(os.environ['PI_COMPARISON_ATTEMPTS']))
-    original_plan = durable_extract.plan_next
-
-    def diagnosed(*args):
-        try:
-            planned = original_plan(*args)
-            if arm and 'result' in planned:
-                (output / 'private-artifact.json').write_text(json.dumps(planned['result']))
-            return planned
-        except Exception:
-            print(cli.redacted(traceback.format_exc(), os.environ['KEI_SYSTEM_DATABASE_URL']), flush=True)
-            raise
-
-    durable_extract.plan_next = diagnosed
+    """Inject one crash after an application snapshot commits, before Pi sees the tool result."""
+    from kei_exp.workflows import cli
     from kei_exp.workflows.coordination import CoordinationPool
 
     marker = Path(os.environ['PI_PILOT_OUTPUT']) / 'committed.json'
@@ -175,56 +134,14 @@ def run_worker():
 
     def observe(pool, routine, *args):
         result = original(pool, routine, *args)
-        if arm and routine == 'publish_snapshot' and result is not None:
-            with (output / 'private-snapshots.jsonl').open('a') as handle:
-                handle.write(json.dumps({'at': time.monotonic(), 'values': args[-2]}) + '\n')
-        if routine == 'commit_output' and os.environ.get('PI_PILOT_DIAGNOSTIC') != '1' and not marker.exists() and result is not None and args[-1]['calls'][0]['ok']:
-            record = {'capture': str(args[-3]), 'response': digest(args[-1]['response'])}
-            marker.write_text(json.dumps(record))
+        if (routine == 'publish_snapshot' and args[-2] and result is not None
+                and os.environ.get('PI_PILOT_DIAGNOSTIC') != '1' and not marker.exists()):
+            marker.write_text(json.dumps({'publication': str(args[-4]), 'values': len(args[-2])}))
             os.kill(os.getpid(), signal.SIGKILL)
-        if routine == 'capture_unit' and marker.is_file() and result and result.get('checkpoint'):
-            record = json.loads(marker.read_text())
-            if str(result['id']) == record['capture'] and digest(result['checkpoint']['output']['response']) == record['response']:
-                marker.with_name('replayed').touch()
         return result
 
     CoordinationPool.call = observe
     cli.main(['worker', '--slot', 'pi-pilot'])
-
-
-def read_wire(conn, extraction):
-    return conn.execute('''SELECT c.id::text, i.request->>'wire',o.output FROM extraction_runtime.capture c
-        JOIN extraction_runtime.input i USING (id) LEFT JOIN extraction_runtime.checkpoint o USING (id)
-        WHERE c."extractionId"=%s ORDER BY (c.descriptor->>'ordinal')::integer''', (extraction,)).fetchall()
-
-
-def canonical_tool_text(rows, passages):
-    """Compare a completed turn's actual HTTP tool message against its immutable code-point interval."""
-    for _, wire, output in rows:
-        if not output or not output['calls'][0]['ok']:
-            continue
-        for message in json.loads(wire)['messages']:
-            if message['role'] != 'tool':
-                continue
-            response = json.loads(message['content'])
-            if isinstance(response, dict) and response.get('offsetUnit') == 'unicode-code-point':
-                for part in response.get('parts', []):
-                    raw = passages.get(part['segment'])
-                    if raw and part['text'] and part['text'] == raw[part['start']:part['end']]:
-                        return True
-    return False
-
-
-def turn_summary(row):
-    capture_id, wire, output = row
-    summary = {'capture': capture_id, 'wireDigest': hashlib.sha256(wire.encode()).hexdigest()}
-    if output:
-        summary['calls'] = output['calls']
-        response = output.get('response') or {}
-        summary['responseDigest'] = digest(response)
-        summary['toolNames'] = [tool['function']['name'] for choice in response.get('choices', [])
-                                for tool in choice['message'].get('tool_calls') or []]
-    return summary
 
 
 def served_context(endpoint, model, backend):
@@ -238,16 +155,6 @@ def served_context(endpoint, model, backend):
     if len(contexts) != 1 or type(contexts[0]) is not int:
         raise ValueError('serving model context unavailable')
     return contexts[0]
-
-
-def passed_turn_gate(report, admitted_context):
-    served = report['servedContext']
-    if served is None:
-        return False
-    if served < admitted_context:
-        raise RuntimeError('served context is smaller than the pinned context; see report.json')
-    return (report['killed'] and report['replayed'] and report['canonicalTextInCompletedTurn']
-            and report['attemptsForKilledCapture'] == 1)
 
 
 def canonical_reading(spans, passages):
@@ -276,20 +183,17 @@ def same_producer_spans(producer, spans, reading):
     return producer.get('precision') in ('segment', 'cell') and producer.get('location') == {'raw': reading, 'spans': spans}
 
 
-def grounded_values(conn, extraction, run, successes):
-    saved = conn.execute('''SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s
+def grounded_values(conn, extraction, run, successes=None):
+    """Check canonical values saved with domain progress, independently of repeated inference."""
+    saved = conn.execute('''SELECT values,coverage FROM extraction_runtime.snapshot WHERE "extractionId"=%s
         ORDER BY version DESC LIMIT 1''', (extraction,)).fetchone()
     if not saved:
         return []
-    proposals = conn.execute('''SELECT manifest#>'{receipt,result,value}' FROM extraction_runtime.plan
-        WHERE "extractionId"=%s AND manifest#>>'{receipt,name}'='propose'
-        AND manifest#>'{receipt,result,ok}'='true'::jsonb ORDER BY (manifest->>'seq')::integer''', (extraction,)).fetchall()
-    candidates = (
-        candidate
-        for value, in proposals
-        for candidate in (value['candidates'] if 'candidates' in value else [value['candidate']])
-    )
-    return grounded_readings(run, {row[0] for row in successes}, candidates, saved[0])
+    progress = saved[1].get('diagnostics', {}).get('piProgress', {})
+    candidates = progress.get('state', {}).get('candidates', [])
+    attempts = conn.execute('SELECT id::text FROM extraction_runtime.attempt WHERE "extractionId"=%s',
+                            (extraction,)).fetchall()
+    return grounded_readings(run, {row[0] for row in attempts}, candidates, saved[0])
 
 
 def grounded_readings(run, completed, proposals, retained):
@@ -301,7 +205,7 @@ def grounded_readings(run, completed, proposals, retained):
     for candidate in proposals:
         ref = candidate.get('sourceRef')
         evidence = candidate.get('evidence')
-        if (not ref or not evidence or candidate['producingCapture'] not in completed or ref['generation'] != run.generation
+        if (not ref or not evidence or candidate.get('producingAttempt', candidate.get('producingCapture')) not in completed or ref['generation'] != run.generation
                 or ref['sourceDigest'] != run.digest or ref['offsetUnit'] != 'unicode-code-point'):
             continue
         quote = canonical_reading(ref['spans'], passages)
@@ -314,12 +218,12 @@ def grounded_readings(run, completed, proposals, retained):
         if not value_ok or not same_producer_spans(evidence, ref['spans'], quote):
             continue
         for value in retained:
-            if (value['fieldId'] == candidate['fieldId'] and scalar_key(value['modelValue']) == scalar_key(candidate['value'])
+            if (value['fieldId'] == candidate.get('path', [candidate.get('fieldId')])[0] and scalar_key(value['modelValue']) == scalar_key(candidate['value'])
                     and value['processing'] == 'saved' and value['grounding'] == 'grounded'
                     and any(e['producer'] == evidence for e in value['evidence'])):
                 matches.setdefault((value['id'], quote), {
                     'valueId': value['id'], 'fieldId': value['fieldId'], 'reading': quote, 'value': candidate['value'],
-                    'capture': candidate['producingCapture'], 'spans': ref['spans'],
+                    'attempt': candidate.get('producingAttempt'), 'spans': ref['spans'],
                     'precision': evidence['precision'], 'primarySegment': evidence['segment']})
     return list(matches.values())
 
@@ -349,48 +253,29 @@ def review_export_counts(database, ids, validated, pin, expected, field_id=None)
     return {'appReviewExpectedGroundedValues': review_count, 'appExportExpectedGroundedValues': export_count}
 
 
-def execute(args):
-    from kei_exp.kie.extract.pi_vllm_broker import operator_attestation
-    broker = operator_attestation(args.endpoint, args.model) if args.backend == 'vllm' else nullcontext()
-    with broker as socket_path:
-        return execute_gate(args, socket_path)
-
-
-def worker_environment(args, worker_url, run_dir, output, socket_path):
-    from kei_exp.kie.extract.pi_vllm_broker import SOCKET_ENV
+def worker_environment(args, worker_url, run_dir, output):
     home = output / 'worker-home'
     home.mkdir(mode=0o700, exist_ok=True)
     package = Path(__file__).resolve().parents[2]
-    allowed = ('PATH', 'LANG', 'LC_ALL', 'KEI_EXTRACT_TIMEOUT', 'KEI_LOG_LEVEL')
+    allowed = ('PATH', 'LANG', 'LC_ALL', 'KEI_EXTRACT_TIMEOUT', 'KEI_LOG_LEVEL',
+               'PRISMA_NEXT_DISABLE_TELEMETRY', 'DO_NOT_TRACK')
     environment = {key: os.environ[key] for key in allowed if key in os.environ}
     environment.update(HOME=str(home), PYTHONPATH=os.pathsep.join(map(str, (package / 'src', package))),
                        KEI_SYSTEM_DATABASE_URL=worker_url, KEI_RUNS=str(run_dir.parent), KEI_EXTRACT_PROVIDER='vllm',
                        KEI_EXTRACT_URL=args.endpoint, KEI_EXTRACT_MODEL=args.model, PI_PILOT_OUTPUT=str(output),
                        PI_PILOT_DIAGNOSTIC=str(int(args.gate == 'diagnostic')), PYTHONUNBUFFERED='1')
-    if getattr(args, 'comparison', None):
-        if 'PI_COMPARISON_WORKER_PATH' in os.environ:
-            environment['PATH'] = os.environ['PI_COMPARISON_WORKER_PATH']
-        environment.update(PI_COMPARISON_ARM=args.comparison, PI_COMPARISON_ATTEMPTS=str(args.max_attempts),
-                           KEI_CATALOG_CHUNKS='1')
-    if socket_path:
-        environment[SOCKET_ENV] = socket_path
     return environment
 
 
-def execute_gate(args, socket_path):
+def execute(args):
     run_dir, output = args.run.resolve(), args.output.resolve()
     run = load(run_dir)
-    passages = {p.id: p.text for p in run.passages}
     schema = json.loads(args.schema.read_bytes())
+    from kei_exp.kie.extract.schema import Schema
+    fields = {node.id: node for node in Schema.model_validate(schema).nodes}
     field_id = args.expect_field
-    preregistration = {'gate': args.gate}
-    if args.gate == 'article':
-        from kei_exp.kie.extract.schema import Schema
-        if not (args.expect and args.expect.strip()):
-            raise ValueError('--gate article requires a nonempty --expect reading')
-        fields = {node.id: node for node in Schema.model_validate(schema).nodes}
-    else:
-        fields = [node['id'] for node in schema['schemaNodes']]
+    if args.gate == 'article' and not (args.expect and args.expect.strip()):
+        raise ValueError('--gate article requires a nonempty --expect reading')
     if field_id is None and len(fields) == 1:
         field_id, = fields
     if (args.expect is not None and not field_id) or (field_id is not None and field_id not in fields):
@@ -401,36 +286,26 @@ def execute_gate(args, socket_path):
                 or node.evidence_policy not in (None, 'quoted') or node.value_source is not None):
             raise ValueError('article gate expects a quoted record scalar field')
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    registration = {'gate': args.gate}
     if args.gate == 'article':
-        preregistration.update(expectedField=field_id, expectedValue=args.expect)
-        (output / 'report.json').write_text(json.dumps(preregistration, indent=2) + '\n')
-    from kei_exp.kie.extract.pi_resources import resource_pins
-    policy = POLICIES[args.backend]
-    pin = {'resources': resource_pins(args.endpoint, args.model, policy=policy, attestation_socket=socket_path),
-           'version': 1, 'sdk': '1.7.0', 'tokenizer': policy,
-           'contextTokens': 32768, 'maxAttempts': args.max_attempts, 'maxTokens': args.max_attempts * 32768}
-    if getattr(args, 'comparison', None):
-        if args.gate != 'diagnostic' or args.backend != 'vllm':
-            raise ValueError('comparison conditions use the vLLM diagnostic gate without injected crashes')
-        from .comparison import check_template_default, checkout_pin
-        code_at_start = checkout_pin(Path(__file__).resolve().parents[4])
-        check_template_default()
-        if served_context(args.endpoint, args.model, args.backend) != pin['contextTokens']:
-            raise ValueError('both methods must run with a 32768-token serving context')
+        registration.update(expectedField=field_id, expectedValue=args.expect)
+        (output / 'report.json').write_text(json.dumps(registration, indent=2) + '\n')
+    context = getattr(args, 'context_tokens', 32768)
+    if served_context(args.endpoint, args.model, args.backend) < context:
+        raise ValueError('served context is smaller than the selected context')
+    pin = {'version': 2, 'sdk': '1.7.0', 'contextTokens': context}
     fresh, coordinated = contextmanager(postgres.fresh), contextmanager(postgres.coordinated)
     owner = os.environ.get('PARSING_TEST_DATABASE_URL', '')
     postgres.checked_conninfo(owner)
     with fresh(owner) as database, coordinated(database) as worker_url, psycopg.connect(database, autocommit=True) as conn:
         package = app_fixture(database, 'package', runDirectory=str(run_dir), generation=run.generation,
                               packageDirectory=str(output / 'canonical-packages'))
-        reference = getattr(args, 'comparison', None) == 'article'
-        ids = admit(conn, run_dir, schema, pin, package, reference=reference)
-        if admit(conn, run_dir, schema, pin, package, reference=reference) != ids:
+        ids = admit(conn, run_dir, schema, pin, package)
+        if admit(conn, run_dir, schema, pin, package) != ids:
             raise AssertionError('duplicate pilot admission')
-        workflow = 'kei-extract:' + ids['attempt']
-        env = worker_environment(args, worker_url, run_dir, output, socket_path)
-        workers = []
-        client = None
+        workers, client = [], None
+        env = worker_environment(args, worker_url, run_dir, output)
+
         def start():
             proc = subprocess.Popen([sys.executable, '-m', MODULE, '--worker'], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -438,85 +313,45 @@ def execute_gate(args, socket_path):
             workers.append(worker)
             worker.wait_serving()
             return worker
+
         try:
             first = start()
             client = DBOSClient(system_database_url=worker_url, dbos_system_schema='kei_dbos', application_name='kei')
-            started = time.monotonic()
-            client.enqueue({'workflow_name': 'extractDurableV1', 'queue_name': 'kei-extract', 'workflow_id': workflow,
-                            'application_name': 'kei', 'serialization_type': WorkflowSerializationFormat.PORTABLE},
+            client.enqueue({'workflow_name': 'extractDurableV1', 'queue_name': 'kei-extract',
+                            'workflow_id': 'kei-extract:' + ids['attempt'], 'application_name': 'kei',
+                            'serialization_type': WorkflowSerializationFormat.PORTABLE},
                            {'protocol': 1, 'extraction_id': ids['extraction'], 'attempt_id': ids['attempt']})
-            deadline = time.monotonic() + args.timeout
-            model_context, measured = None, 0
-            while time.monotonic() < deadline:
-                interrupted = first.process.poll() == -signal.SIGKILL and (output / 'committed.json').is_file()
-                if interrupted and len(workers) == 1:
+            started = time.monotonic()
+            while time.monotonic() - started < args.timeout:
+                crashed = first.process.poll() == -signal.SIGKILL and (output / 'committed.json').is_file()
+                if crashed and len(workers) == 1:
                     start()
                 if workers[-1].process.poll() is not None:
                     raise RuntimeError('worker exited outside the selected fault boundary')
                 head = conn.execute('SELECT acknowledgement,"snapshotVersion" FROM extraction_runtime.head WHERE id=%s',
                                     (ids['extraction'],)).fetchone()
-                if getattr(args, 'comparison', None):
-                    if head[0] in ('FAILED', 'COMPLETED', 'STOPPED', 'PAUSED'):
-                        from .comparison import save_cell
-                        save_cell(conn, ids['extraction'], args.comparison, pin, head[0], run, schema, output,
-                                  started, time.monotonic(), args.model, args.timeout, code_at_start)
-                        return
-                    time.sleep(0.25)
-                    continue
-                captures = read_wire(conn, ids['extraction'])
-                successes = [row for row in captures if row[2] and row[2]['calls'][0]['ok']]
-                reservations = conn.execute('''SELECT manifest#>>'{coverage,capture}',count(*) FROM extraction_runtime.plan
-                    WHERE "extractionId"=%s AND starts_with(stage,'pi-admission:') GROUP BY 1''',(ids['extraction'],)).fetchall()
-                if len(successes) > measured:
-                    model_context = served_context(args.endpoint, args.model, args.backend)
-                    measured = len(successes)
-                marker = output / 'committed.json'
-                killed_capture = json.loads(marker.read_text())['capture'] if marker.is_file() else None
-                values = grounded_values(conn, ids['extraction'], run, successes)
+                values = grounded_values(conn, ids['extraction'], run)
                 expected = sum((args.expect is None or value['reading'] == args.expect) and
                                (field_id is None or value['fieldId'] == field_id) for value in values)
-                report = {'source': run.generation, 'sourceDigest': run.digest, 'model': args.model, 'backend': args.backend,
-                          'resources': pin['resources'], 'servedContext': model_context,
-                          'attemptsForKilledCapture': dict(reservations).get(killed_capture,0),
-                          'physicalAttempts': sum(n for _, n in reservations),
-                          'turns': [turn_summary(row) for row in captures], 'extraction': ids['extraction'], 'selection': ids['selection'],
-                          'head': head[0], 'snapshots': head[1], 'captures': len(captures),
-                          'committed': sum(bool(row[2] and row[2]['calls'][0]['ok']) for row in captures),
-                          'killed': interrupted, 'replayed': (output / 'replayed').is_file(),
-                          'canonicalTextInCompletedTurn': canonical_tool_text(captures, passages),
-                          'reviewableGroundedValues': len({v['valueId'] for v in values}), 'expectedGroundedValues': expected}
-                failures = conn.execute('''SELECT f."captureId"::text,f."attemptId"::text,f.output
-                    FROM extraction_runtime."callFailure" f JOIN extraction_runtime.capture c ON c.id=f."captureId"
-                    WHERE c."extractionId"=%s ORDER BY f."captureId", f."attemptId"''',(ids['extraction'],)).fetchall()
-                report['callFailures'] = [{'capture': cid, 'attempt': aid,
-                                           'calls': failure.get('calls', [])} for cid, aid, failure in failures]
-                report.update(preregistration)
+                report = {**registration, 'source': run.generation, 'sourceDigest': run.digest, 'model': args.model,
+                          'method': pin, 'extraction': ids['extraction'], 'selection': ids['selection'],
+                          'head': head[0], 'snapshots': head[1], 'crashedAfterPublication': crashed,
+                          'recovered': crashed and len(workers) == 2,
+                          'expectedGroundedValues': expected, 'elapsedSeconds': time.monotonic() - started}
                 if head[0] == 'COMPLETED':
                     report.update(review_export_counts(database, ids, values, pin, args.expect, field_id))
-                (output / 'private-grounded-values.json').write_text(json.dumps(values, indent=2) + '\n')
-                if captures:
-                    (output / 'private-responses.json').write_text(json.dumps(
-                        [row[2].get('response') for row in captures if row[2]], indent=2) + '\n')
                 (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
-                p0 = passed_turn_gate(report, pin['contextTokens'])
-                if p0 and not (output / 'turn-gate.json').exists():
-                    (output / 'turn-gate.json').write_text(json.dumps(report, indent=2) + '\n')
-                if p0 and (args.gate == 'turn' or head[0] == 'COMPLETED' and expected > 0 and
-                           report['appReviewExpectedGroundedValues'] == report['appExportExpectedGroundedValues'] == expected):
-                    print(json.dumps(report, indent=2))
-                    return
+                (output / 'private-grounded-values.json').write_text(json.dumps(values, indent=2) + '\n')
                 if head[0] in ('FAILED', 'COMPLETED', 'STOPPED'):
                     if args.gate == 'diagnostic':
                         print(json.dumps(report, indent=2))
                         return
-                    raise RuntimeError(f'{head[0]} before {args.gate} acceptance; see report.json')
+                    if (head[0] == 'COMPLETED' and report['recovered'] and expected > 0 and
+                            report['appReviewExpectedGroundedValues'] == report['appExportExpectedGroundedValues'] == expected):
+                        print(json.dumps(report, indent=2))
+                        return
+                    raise RuntimeError(f'{head[0]} before Article acceptance; see report.json')
                 time.sleep(0.25)
-            if getattr(args, 'comparison', None):
-                from .comparison import save_cell
-                ended = time.monotonic()
-                workers[-1].shutdown()
-                save_cell(conn, ids['extraction'], args.comparison, pin, 'TIMEOUT', run, schema, output, started, ended, args.model, args.timeout, code_at_start)
-                return
             raise TimeoutError('pilot deadline exceeded; see report.json')
         finally:
             for i, worker in enumerate(workers):
@@ -531,17 +366,15 @@ if __name__ == '__main__':
         run_worker()
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        from .comparison import ARMS
-        parser.add_argument('--comparison', choices=ARMS, help='collect one private paired diagnostic condition')
         parser.add_argument('--run', type=Path, required=True, help='Sealed FREE parse run directory containing input.pdf and result/')
-        parser.add_argument('--backend', required=True, choices=tuple(POLICIES))
-        parser.add_argument('--endpoint', required=True, help='Explicit chat/completions URL of the approved model server through its SSH tunnel')
-        parser.add_argument('--model', required=True, help='Exact ID of the served model with a 32768-token context')
+        parser.add_argument('--backend', required=True, choices=BACKENDS)
+        parser.add_argument('--endpoint', required=True, help='Approved deployment chat/completions URL')
+        parser.add_argument('--model', required=True, help='Exact served model ID')
+        parser.add_argument('--context-tokens', type=int, default=32768)
         parser.add_argument('--expect-field', help='Expected field ID (automatic for a single-field schema)')
         parser.add_argument('--expect', help='Required for the Article gate: exact expected printed reading')
         parser.add_argument('--schema', type=Path, required=True)
         parser.add_argument('--output', type=Path, required=True, help='Fresh private evidence directory')
-        parser.add_argument('--gate', choices=('turn', 'article', 'diagnostic'), required=True)
-        parser.add_argument('--max-attempts', type=int, default=128)
+        parser.add_argument('--gate', choices=('article', 'diagnostic'), required=True)
         parser.add_argument('--timeout', type=float, default=600)
         execute(parser.parse_args())

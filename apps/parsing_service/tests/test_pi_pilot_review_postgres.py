@@ -7,6 +7,7 @@ import psycopg
 import pytest
 
 from experiments.pi_article.pilot import admit, app_fixture, grounded_readings, review_export_counts
+from kei_exp.kie.extract.pi_runtime import publish_pi_proposals
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
 from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
@@ -46,13 +47,14 @@ def test_pilot_registers_the_actual_pdf_and_exports_the_grounded_field(database,
         tools.execute('read', {'segment': passage.id})
         reading = passage.text[:12]
         anchor = tools.execute('select_span', {'first': passage.id, 'start': 0, 'end': len(reading)})['anchor']
-        candidate = tools.execute('propose', {'field': 't', 'value': reading, 'anchor': anchor}, capture_id='fixture')['candidate']
+        candidate, = tools.execute('propose', {'items': [{'path': ['t'], 'value': reading, 'anchor': anchor}]},
+                                   attempt_id=lease.attempt)['candidates']
         while cursor := tools.execute('status', {})['nextUnread']:
             tools.execute('read', cursor)
         tools.execute('finish', {})
         publish_final(lease, tools.artifact())
         value, = lease.call('read_latest_snapshot')['values']
-        validated = grounded_readings(run, {'fixture'}, [candidate], [value])
+        validated = grounded_readings(run, {lease.attempt}, [candidate], [value])
         assert len(validated) == 1
         page = app_fixture(database, 'page', owner=ids['account'], extraction=ids['extraction'])
         reviewed, = page['values']
@@ -90,11 +92,12 @@ def test_coarse_typed_values_survive_review_and_export(database, coordination_da
         tools.execute('read', {'segment': passage.id})
         for key, literal, typed in [('flag', 'true', True), ('count', '7', 7)]:
             anchor = tools.execute('select_span', {'first': passage.id, 'text': literal})['anchor']
-            tools.execute('propose', {'field': key, 'value': typed, 'anchor': anchor}, capture_id='fixture')
+            tools.execute('propose', {'items': [{'path': [key], 'value': typed, 'anchor': anchor}]},
+                          attempt_id=lease.attempt)
         tools.execute('finish', {})
         publish_final(lease, tools.artifact())
         retained = lease.call('read_latest_snapshot')['values']
-        verified = grounded_readings(source, {'fixture'}, tools.candidates.values(), retained)
+        verified = grounded_readings(source, {lease.attempt}, tools.candidates.values(), retained)
         assert len(verified) == 2
         owner = {**ids, 'account': fixture['owner']}
         page = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
@@ -112,14 +115,9 @@ def test_coarse_typed_values_survive_review_and_export(database, coordination_da
 
 def test_full_article_schema_flows_through_postgres_review_and_json_export(database, coordination_database):
     from dataclasses import replace
-    import json
     from tests.helpers import catalogue
     from tests.test_durable_entry_reuse_postgres import seed
     from tests.test_extract_stages import evidence, passages
-    from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
-    from kei_exp.kie.extract.pi_capture import prepare_turn
-    from kei_exp.kie.extract.pi_session import PiSession
-    from tests.test_pi_session_postgres import BODY, ENTRIES, commit
 
     tree = {
         'recordScope': 'document',
@@ -204,45 +202,36 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
 
         batch_args = {
             'items': [
-                {'field': 'summary', 'anchor': a_summary},
-                {'field': 'kind', 'anchor': a_kind},
-                {'field': 'dated', 'anchor': a_date},
-                {'field': 'count', 'anchor': a_12},
-                {'field': 'count', 'anchor': a_14},
-                {'field': 'weight', 'anchor': a_weight},
-                {'field': 'intact', 'value': True, 'anchor': a_intact},
+                {'path': ['summary'], 'anchor': a_summary},
+                {'path': ['kind'], 'anchor': a_kind},
+                {'path': ['dated'], 'anchor': a_date},
+                {'path': ['count'], 'anchor': a_12},
+                {'path': ['count'], 'anchor': a_14},
+                {'path': ['weight'], 'anchor': a_weight},
+                {'path': ['intact'], 'value': True, 'anchor': a_intact},
                 {'path': ['meta', 'site'], 'anchor': a_site},
                 {'path': ['meta', 'inspector'], 'anchor': a_insp_a},
                 {'path': ['meta', 'inspector'], 'anchor': a_insp_b},
-                {'field': 'tags', 'occurrence': 0, 'anchor': a_tag},
-                {'field': 'tags', 'occurrence': 0, 'anchor': a_rim},
-                {'field': 'tags', 'occurrence': 1, 'anchor': a_jar},
-                {'path': ['finds', 'f1', 'label'], 'anchor': a_jar},
-                {'path': ['finds', 'f1', 'label'], 'anchor': a_site},
-                {'path': ['finds', 'f1', 'subtags', 0], 'anchor': a_rim},
-                {'field': 'delta', 'operands': [a_25, a_20]},
-                {'field': 'synthesis', 'value': 'Delta is +5 units.', 'premises': [a_20, a_25]},
-                {'field': 'curator_note', 'value': 'Unverified field note.'},
-                {'field': 'doc_label', 'value': 'Doc Heading A'},
-                {'field': 'doc_label', 'value': 'Doc Heading B'},
+                {'path': ['tags', 0], 'anchor': a_tag},
+                {'path': ['tags', 0], 'anchor': a_rim},
+                {'path': ['tags', 1], 'anchor': a_jar},
+                {'path': ['finds', 0, 'label'], 'anchor': a_jar},
+                {'path': ['finds', 0, 'label'], 'anchor': a_site},
+                {'path': ['finds', 0, 'subtags', 0], 'anchor': a_rim},
+                {'path': ['delta'], 'operands': [a_25, a_20]},
+                {'path': ['synthesis'], 'value': 'Delta is +5 units.', 'premises': [a_20, a_25]},
+                {'path': ['curator_note'], 'value': 'Unverified field note.'},
+                {'path': ['doc_label'], 'value': 'Doc Heading A'},
+                {'path': ['doc_label'], 'value': 'Doc Heading B'},
             ],
         }
-        session = PiSession(lease)
-        session.checkpoint(ENTRIES, 0)
-        tool_defs = [{'type': 'function', 'function': {'name': 'propose', 'parameters': {'type': 'object'}}}]
-        capture = prepare_turn(lease, 0, {**BODY, 'tools': tool_defs})['capture']
-        commit(lease, capture, {'tool_calls': [{'id': 'batch-1', 'type': 'function',
-                                                'function': {'name': 'propose', 'arguments': json.dumps(batch_args)}}]})
-        session.apply_tool(
-            capture, 'propose', 'batch-1', batch_args,
-            lambda: {'ok': True, 'value': tools.execute('propose', batch_args, capture_id=capture)},
-        )
-        # Simulate the cut immediately after the receipt, before any inline publication.
-        flush_pi_proposals(lease)
+        tools.execute('propose', batch_args, attempt_id=lease.attempt)
+        progress = {'attemptId': lease.attempt, 'sourceName': source.source_name, 'state': tools.dump_state()}
+        publish_pi_proposals(lease, tools.schema, tools.candidates.values(), source_name=source.source_name, progress=progress)
         before_finish = lease.call('read_latest_snapshot')['values']
         assert any(v['fieldId'] == 'source_file' and v['modelValue'] == source.source_name for v in before_finish)
 
-        tools.execute('finish', {'completeLists': [['tags'], ['finds'], ['finds', 'f1', 'subtags']]})
+        tools.execute('finish', {'completeLists': [['tags'], ['finds'], ['finds', 0, 'subtags']]})
         publish_final(lease, tools.artifact())
 
         page = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
@@ -266,6 +255,13 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
         disagreements = {(d['record'], d['field'], d['part']) for d in page['exported']['disagreements']}
         assert disagreements == {(None, 'doc_label', ''), (0, 'count', ''), (0, 'meta', 'inspector'),
                                  (0, 'tags', '0'), (0, 'finds', '0.label')}
+        by_field = {value['fieldId']: value for value in page['values']}
+        for field in ('delta', 'synthesis'):
+            producer, = (item['producer'] for item in by_field[field]['evidence'])
+            assert producer['verbatim'] is False and 'location' not in producer
+            assert len(producer['context']) == 2
+        assert by_field['curator_note']['evidence'] == []
+        assert by_field['curator_note']['grounding'] == 'ungrounded'
 
         # Both integers print in the same segment. Each alternative retains its own code-point interval.
         count = next(d for d in page['exported']['disagreements'] if d['field'] == 'count')
