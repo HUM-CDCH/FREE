@@ -13,7 +13,7 @@ from kei_exp.kie.extract.durable import Boundary
 from kei_exp.kie.extract.pi_capture import POLICY, prepare_turn
 from kei_exp.kie.extract.pi_session import PiSession
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
-from kei_exp.kie.extract.retained import publish_values
+from kei_exp.kie.extract.pi_bridge import publish_pi_proposals
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.workflows.coordination import CoordinationPool, Lease
 from tests.test_durable_entry_reuse_postgres import seed
@@ -75,7 +75,7 @@ def test_partial_batch_keeps_receipt_and_reviewed_snapshot(admitted):
     commit(lease, capture, {"tool_calls": batch})
     first = session.apply_tool(capture, "propose", "first", propose, lambda: {
         "ok": True, "value": domain.execute("propose", propose, capture_id=capture)})
-    publish_values(lease, **domain.provisional_values())
+    publish_pi_proposals(lease, domain.schema, domain.candidates.values(), source_name=source.source_name)
     snapshot = lease.call("read_latest_snapshot")
     value, = snapshot["values"]
     assert value["modelValue"] == "A title"
@@ -104,7 +104,7 @@ def test_partial_batch_keeps_receipt_and_reviewed_snapshot(admitted):
     restored.restore(receipt["name"], receipt["args"], receipt["result"]["value"])
     resumed.checkpoint(ENTRIES, 0)
     assert resumed.apply_tool(capture, "propose", "first", propose, lambda: pytest.fail("duplicate propose")) == first
-    publish_values(replacement, **restored.provisional_values())
+    publish_pi_proposals(replacement, restored.schema, restored.candidates.values(), source_name=source.source_name)
     assert replacement.call("read_latest_snapshot") == snapshot
     assert db.execute('SELECT decision, "valueId", "snapshotVersion" FROM extraction_runtime.correction').fetchall() == [
         (decision, value["id"], snapshot["version"])]

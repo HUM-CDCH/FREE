@@ -160,9 +160,9 @@ def tool_failure(error):
         indexes = sorted({loc[1] for failure in failures if
                           len(loc := failure["loc"]) > 1 and loc[0] == "items" and type(loc[1]) is int})
     cause = error.__cause__ if isinstance(error, RejectedBatchItem) else error
-    saved = cause.previous if isinstance(cause, RepeatedPrinting) else None
+    printing = {"samePrintingAs": cause.previous, "repairReading": cause.reading} if isinstance(cause, RepeatedPrinting) else {}
     return {"ok": False, "error": message, **({"failedItems": indexes} if indexes else {}),
-            **({"samePrintingAs": saved} if saved else {})}
+            **printing}
 
 
 def tool_feedback(name, record, allowance):
@@ -230,8 +230,8 @@ class ArticlePiTools:
         self.candidates: dict[str, dict] = {}
         self.occurrence_order = {}
         self.finished = False
-        self.attempt_failures: set[tuple[str | int, ...]] = set()
-        self.failed_proposals: set[tuple[str | int, ...]] = set()
+        # Empty sets retain historical diagnostics. Each active refusal may identify a reading that repairs it.
+        self.refusals: dict[tuple, set[tuple[str | None, str | None]]] = {}
         self.assessment: dict = {}
 
     def execute(self, name: str, arguments: dict, *, capture_id: str | None = None, read_bytes: int = MAX_READ_BYTES) -> dict:
@@ -298,10 +298,20 @@ class ArticlePiTools:
             self.anchors[result["anchor"]] = result
         elif name == "propose":
             items = result["candidates"] if "candidates" in result else [result["candidate"]]
+            submitted = set()
             for candidate in items:
                 self.candidates.setdefault(candidate["id"], candidate)
                 path = tuple(candidate.get("schemaPath") or [candidate["fieldId"]])
-                register_occurrence(self.occurrence_order, self.index.by_id_path[path], tuple(candidate.get("occurrences", ())))
+                target = self.index.by_id_path[path]
+                keys = tuple(candidate.get("occurrences", ()))
+                register_occurrence(self.occurrence_order, target, keys)
+                if self.refusals:
+                    place = target.place(keys)
+                    submitted.update(place[:end] for end in range(1, len(place) + 1))
+            # A valid member submission also corrects a malformed proposal addressed to its list.
+            for refused, pending in self.refusals.items():
+                if pending and resolved_place(self.index, self.occurrence_order, refused) in submitted:
+                    pending.clear()
         elif name == "finish":
             self.finished = result["finished"]
             self.assessment = {key: result[key] for key in ("outcome", "nextUnread", "absentFields", "completeLists", "failedProposals", "failedPlaces") if key in result}
@@ -324,6 +334,8 @@ class ArticlePiTools:
                 brief.pop("preview", None)
             elif key == "entries":
                 brief.pop("title", None)
+            elif key == "places":
+                brief.pop("reuse", None)
             elif key == "fields":
                 brief.pop("coverage", None)
             page = {**result, key: [brief], "nextCursor": start + 1 if len(rows) > 1 else result.get("nextCursor")}
@@ -583,44 +595,56 @@ class ArticlePiTools:
                 path = item.get("path") if "path" in item else [item.get("field")]
                 if (("path" in item and "field" in item) or not path or any(type(step) not in (str, int) for step in path)):
                     continue
-                path = resolved_place(self.index, self.occurrence_order, path)
-                if self._places().get(path) != "list":
+                try:
+                    path = resolved_place(self.index, self.occurrence_order, path, list_only=True,
+                                          occurrence=item.get("occurrence"))
+                except ValueError:
+                    continue
+                if path is None:
                     continue
             else:
-                keys = iter(resolved_occurrence_keys(self.occurrence_order, target, occurrences))
-                path = []
-                for depth, node_id in enumerate(target.schema_path):
-                    path.append(node_id)
-                    if depth in target.array_depths:
-                        key = next(keys, None)
-                        if key is None:
-                            break  # Only the list is addressable.
-                        path.append(key)
-            self.failed_proposals.add(tuple(path))
-            if current_attempt and result.get("samePrintingAs") not in self.candidates:
-                self.attempt_failures.add(tuple(path))
+                path = target.place(resolved_occurrence_keys(self.occurrence_order, target, occurrences))
+            pending = self.refusals.setdefault(path, set())
+            if current_attempt:
+                pending.add((result.get("samePrintingAs"), result.get("repairReading")))
 
-    def _places(self):
+    def _places(self, refused=None):
         places = assemble_proposals(self.schema, self.candidates.values())["places"]
-        if not self.attempt_failures:
+        if not any(self.refusals.values()):
             return places
-        # A refusal does not create an occurrence. Its nearest list represents that unfinished work.
         lists = {path for path, state in places.items() if state == "list"}
-        parents = {path[:i] for path in places for i in range(1, len(path))}
-        for path in self.attempt_failures:
-            if places.get(path) == "unprocessed":
+        # A committed reading at its original key can repair a different key without inventing a row.
+        represented = self.candidates.keys()
+        if any(reading for pending in self.refusals.values() for _, reading in pending):
+            checks = OccurrenceEvidence(self.evidence, self.anchors, self.index, (), ())
+            represented = represented | {checks.reading_id(c) for c in self.candidates.values() if c.get("sourceRef")}
+        for refused_path, pending in self.refusals.items():
+            path = resolved_place(self.index, self.occurrence_order, refused_path)
+            if not pending or places.get(path) in ("saved", "disagreement"):
+                continue
+            if places.get(path) == "unprocessed" or path in lists:
                 places[path] = "failed"
-            elif path not in places or path in lists and path not in parents:
-                for length in range(len(path), 0, -1):
-                    prefix = path[:length]
-                    if prefix in lists:
-                        places[prefix] = "failed"
-                        break
+                continue
+            unresolved = [(prior, reading) for prior, reading in pending if (reading or prior) not in represented]
+            if not unresolved:
+                continue
+            for length in range(len(path) - 1, 0, -1):
+                prefix = path[:length]
+                if prefix in lists:
+                    places[prefix] = "failed"
+                    break
+            if refused is not None:
+                entry = {"path": list(path), "state": "refused"}
+                prior_ids = {prior for prior, _ in unresolved}
+                if len(prior_ids) == 1 and (previous := self.candidates.get(prior_ids.pop())):
+                    target = self.index.by_id_path[tuple(previous.get("schemaPath") or [previous["fieldId"]])]
+                    entry["reuse"] = list(target.place(previous.get("occurrences", ())))
+                refused.append(entry)
         return places
 
     def _finish(self, args):
         outcome = args.pop("outcome")
-        failed = [list(path) for path in sorted(self.failed_proposals, key=canonical)]
+        failed = [list(path) for path in sorted(self.refusals, key=canonical)]
         if outcome != "complete":
             if args["absentFields"] or args["completeLists"]:
                 raise ValueError("an incomplete attempt cannot declare absences or close lists")
@@ -649,11 +673,13 @@ class ArticlePiTools:
         return {"finished": True, **args, **({"failedProposals": failed} if failed else {})}
 
     def _status(self, field=None):
-        places = self._places()
+        refused = []
+        places = self._places(refused if field is not None else None)
         if field is not None:
             if (field,) not in self.index.nodes:
                 raise ValueError("use an extractable top-level field ID")
-            return {"places": [{"path": list(path), "state": state} for path, state in places.items() if path[0] == field]}
+            rows = [{"path": list(path), "state": state} for path, state in places.items() if path[0] == field]
+            return {"places": rows + [entry for entry in refused if entry["path"][0] == field]}
         counts = defaultdict(Counter)
         for path, state in places.items():
             counts[path[0]][state] += 1
@@ -681,9 +707,6 @@ class ArticlePiTools:
                 for node in self.schema.filename_nodes
             ]
         return status
-
-    def provisional_values(self):
-        return proposal_values(assemble_proposals(self.schema, self.candidates.values()), scope="document")
 
     def artifact(self):
         if not self.finished:

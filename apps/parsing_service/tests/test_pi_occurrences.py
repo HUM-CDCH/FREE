@@ -1,7 +1,7 @@
 """A list occurrence identifies one printing or a row with verifiable independent evidence."""
 import pytest
 
-from kei_exp.kie.extract.pi_tools import ArticlePiTools, tool_failure
+from kei_exp.kie.extract.pi_tools import ArticlePiTools, read_wire_size, tool_failure
 from tests.test_article_grounding_negative import grid
 from tests.test_extract_stages import evidence, passages
 from tests.test_pi_tools import schema
@@ -316,7 +316,7 @@ def test_failed_new_occurrence_in_populated_list_survives_replay_without_inventi
         if failure == "same-saved-printing":
             assert refusal["samePrintingAs"] in domain.candidates
         else:
-            assert "samePrintingAs" not in refusal
+            assert ("repairReading" in refusal) == (failure == "other-reading-of-same-printing")
             assert domain._places()[("tags",)] == "failed"
             with pytest.raises(ValueError, match="unresolved failed"):
                 domain.execute("finish", {"completeLists":[["tags"]]})
@@ -350,3 +350,105 @@ def test_atomic_batch_cannot_claim_that_a_tentative_sibling_was_already_committe
     refusal = tool_failure(err.value)
     tools.observe_failure("propose", args, refusal)
     assert refusal["samePrintingAs"] not in tools.candidates and tools._places()[("tags",)] == "failed"
+    # The retry may select the same printing afresh with different margins.
+    propose(tools, item("tags", 0, select(tools, p, text=" blue"), value="blue"))
+    assert tools.execute("finish", {"completeLists": [["tags"]]})["finished"]
+    assert tools.artifact()["records"] == [{"tags": ["red", "blue"]}]
+
+
+def refuse(domain, args):
+    with pytest.raises(ValueError) as error:
+        domain.execute("propose", args, capture_id="refused")
+    receipt = tool_failure(error.value)
+    domain.observe_failure("propose", args, receipt)
+    return receipt
+
+
+def test_repairing_rejected_reading_at_its_original_key_completes_after_replay():
+    p, = passages(["at 03/08/24 here, repeated as 2024-08-03"])
+    tree = {**array("dates"), "itemType": "date"}
+    tools = session([p], tree)
+    read = tools.execute("read", {"segment": p.id})
+    narrow = tools.execute("select_span", {"first": p.id, "text": "03/08/24"})
+    wide = tools.execute("select_span", {"first": p.id, "text": " 03/08/24 "})
+    saved = propose(tools, item("dates", "original", narrow["anchor"], value="2024-03-08"))
+    args = {"items": [item("dates", "second", wide["anchor"], value="2024-08-03")]}
+    refusal = refuse(tools, args)
+    restored = ArticlePiTools(evidence([p]), schema(tree))
+    for op, record in [("read", read), ("select_span", narrow), ("select_span", wide), ("propose", saved)]:
+        restored.restore(op, {}, record)
+    restored.observe_failure("propose", args, refusal)
+    for domain in (tools, restored):
+        status = domain.execute("status", {"field": "dates"})
+        assert {"path": ["dates", "second"], "state": "refused", "reuse": ["dates", "original"]} in status["places"]
+        with pytest.raises(ValueError, match="unresolved failed"):
+            domain.execute("finish", {"completeLists": [["dates"]]})
+        propose(domain, item("dates", "original", select(domain, p, text="2024-08-03")))
+        with pytest.raises(ValueError, match="unresolved failed"):
+            domain.execute("finish", {"completeLists": [["dates"]]})
+        propose(domain, item("dates", "original", narrow["anchor"], value="2024-08-03"))
+        assert domain.execute("finish", {"completeLists": [["dates"]]})["finished"]
+        result = domain.artifact()
+        assert result["records"] == [{"dates": [None]}] and len(result["disagreements"]) == 1
+
+
+def test_refused_shared_header_has_to_be_repaired_when_the_second_row_is_identified():
+    p = grid([("header", ("group", "name")), ("data", ("north", "red")), ("data", ("south", "blue"))])
+    tools = session([p], array("rows", string("name"), string("group")))
+    head, red, blue = [select(tools, p, cell=c) for c in ("r0_c0", "r1_c1", "r2_c1")]
+    propose(tools, item("name", "a", red), item("group", "a", head))
+    sharing = item("group", "b", head)
+    refuse(tools, {"items": [sharing]})
+    assert tools._places()[("rows",)] == "list"
+    propose(tools, item("name", "b", blue))
+    assert tools._places()[("rows", "b", "group")] == "failed"
+    with pytest.raises(ValueError, match="unresolved failed"):
+        tools.execute("finish", {"absentFields": [["rows", "b", "group"]], "completeLists": [["rows"]]})
+    propose(tools, sharing)
+    assert tools.execute("finish", {"completeLists": [["rows"]]})["finished"]
+
+
+def test_container_only_refusal_requires_a_later_valid_member_proposal_even_on_a_populated_list():
+    p, = passages(["North"])
+    tools = session([p], array("rows", string("name")))
+    member = item("name", "a", select(tools, p, text="North"))
+    propose(tools, member)
+    refuse(tools, {"path": ["rows"], "value": "a whole row"})
+    with pytest.raises(ValueError, match="unresolved failed"):
+        tools.execute("finish", {"completeLists": [["rows"]]})
+    propose(tools, member)
+    assert tools.execute("finish", {"completeLists": [["rows"]]})["finished"]
+    assert tools.artifact()["records"] == [{"rows": [{"name": "North"}]}]
+
+
+def test_refused_occurrences_are_inspectable_across_small_status_pages_without_creating_rows():
+    p, = passages(["North"])
+    tools = session([p], array("tags"))
+    for i in range(22):
+        refuse(tools, {"field": "tags", "occurrence": i, "anchor": "unknown"})
+    cursor, rows = 0, []
+    while True:
+        page = tools.execute("status", {"field": "tags", "cursor": cursor}, read_bytes=450)
+        assert read_wire_size(page) <= 450
+        rows.extend(page["places"])
+        if "nextCursor" not in page:
+            break
+        assert page["nextCursor"] > cursor
+        cursor = page["nextCursor"]
+    assert len(rows) == 23 and {tuple(r["path"]) for r in rows if r["state"] == "refused"} == {
+        ("tags", i) for i in range(22)}
+    assert tools._places() == {("tags",): "failed"} and not tools.candidates
+
+@pytest.mark.parametrize("target", [{"path": ["rows", "0", "samples"]},
+                                    {"path": ["rows", "samples"], "occurrence": "0"}])
+def test_refused_nested_list_beneath_an_unknown_parent_is_addressable_only_if_in_schema(target):
+    p, = passages(["North"])
+    tools = session([p], array("rows", array("samples", string("name"))))
+    bogus = {"path": ["rows", "one", "invented"], "value": "a whole row"}
+    refuse(tools, bogus)
+    assert tools._places() == {("rows",): "list"} and not tools.refusals
+    refuse(tools, {**bogus, **target})
+    assert tools._places() == {("rows",): "failed"}
+    assert {"path": ["rows", 0, "samples"], "state": "refused"} in tools.execute("status", {"field": "rows"})["places"]
+    propose(tools, item("name", [0, 0], select(tools, p, text="North")))
+    assert tools.execute("finish", {"completeLists": [["rows"], ["rows", 0, "samples"]]})["finished"]

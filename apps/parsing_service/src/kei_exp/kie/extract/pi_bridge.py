@@ -168,7 +168,8 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
             value = tool["result"]["value"]
             if tool["name"] == "finish" and "attemptId" in value and value["attemptId"] != lease.attempt:
                 # The boundary also delimits legacy refusals which did not carry an Attempt ID.
-                domain.attempt_failures.clear()
+                for pending in domain.refusals.values():
+                    pending.clear()
                 continue
             domain.restore(tool["name"], tool["args"], value)
         else:

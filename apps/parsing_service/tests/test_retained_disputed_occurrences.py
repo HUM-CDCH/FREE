@@ -190,3 +190,29 @@ def test_reference_publication_records_one_changed_leaf_on_a_confirmed_provision
     assert value["disagreement"] == old["disagreement"]
     assert fresh["coverage"]["historicalProposals"][old["id"]]["conflicts"] == [
         {"path":["0","material"], "historical":"clay", "proposed":"bronze"}]
+
+
+def test_undisputed_pi_intervals_share_the_existing_article_provisional_representation():
+    from copy import deepcopy
+    from kei_exp.kie.extract.pi_bridge import publish_pi_proposals
+    from tests.test_pi_occurrences import array, item, propose, select, session
+    from tests.test_extract_stages import passages
+
+    p, = passages(["clay clay"])
+    domain = session([p], array("tags"))
+    for offset in (0, 5):
+        propose(domain, item("tags", 0, select(domain, p, text="clay", start=offset)))
+    tree = {"recordDescription": "Article list", "recordScope": "document", "schemaNodes": [NODE]}
+    pi, reference = MemoryLease(tree), MemoryLease(tree)
+    reference.state = deepcopy(pi.state)
+    publish_pi_proposals(pi, domain.schema, domain.candidates.values())
+    first, = pi.publications.values()
+    old_links = [entry["producer"] for entry in first["values"][0]["evidence"]]
+    assert [link["location"]["spans"][0]["start"] for link in old_links] == [0, 5]
+    retained.publish_values(reference, {"tags": ["clay"]}, "document", links=old_links)
+    assert reference.publications == pi.publications  # Same immutable input, publication ID, values and coverage.
+    pi.historical = {"snapshot": {**first, "id": "pinned-cut"}}
+    pi.state["selection"]["id"] = "reference-reread"
+    new = retained.publish_values(pi, {"tags": ["clay"]}, "document", complete=True, links=old_links)
+    assert [entry["producer"] for entry in new["values"][0]["evidence"]] == old_links[:1]
+    assert len(first["values"][0]["evidence"]) == 2

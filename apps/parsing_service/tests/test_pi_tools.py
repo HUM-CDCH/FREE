@@ -3,7 +3,8 @@ from dataclasses import replace
 
 import pytest
 
-from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.pi_tools import ArticlePiTools, proposal_values
+from kei_exp.kie.extract.pi_values import assemble_proposals
 from kei_exp.kie.extract.schema import Schema
 from tests.test_extract_stages import evidence, passages
 
@@ -161,7 +162,7 @@ def test_cross_page_verbatim_and_cell_without_geometry_keep_canonical_spans():
     anchor = tools.execute("select_span", {"first": a.id, "last": b.id})["anchor"]
     value = tools.execute("propose", {"field": "word", "anchor": anchor, "value": "well-\nknown"}, capture_id="a")
     assert [s["segment"] for s in value["candidate"]["sourceRef"]["spans"]] == [a.id, b.id]
-    first = tools.provisional_values()
+    first = proposal_values(assemble_proposals(tools.schema, tools.candidates.values()), scope="document")
     assert first["field_ids"] == {"word"} and first["complete"] is False
     anchor = tools.execute("select_span", {"first": table.id, "cell": "r2_c0", "text": "37"})["anchor"]
     value = tools.execute("propose", {"field": "n", "value": 37, "anchor": anchor}, capture_id="b")
@@ -267,7 +268,7 @@ def test_provisional_and_final_snapshots_keep_the_pdf_value_mark_after_recovery(
                        ("propose", {"field": "t", "segment": passage.id, "value": "Amphora"})]:
         receipt = live.execute(name, args, capture_id="capture")
         recovered.restore(name, args, json.loads(json.dumps(receipt)))
-    (link,) = recovered.provisional_values()["links"]
+    (link,) = assemble_proposals(recovered.schema, recovered.candidates.values())["links"]
     (box,) = link["value_boxes_pt"]
     assert_at(box, 72, 100, 0, 7)
     recovered.execute("finish", {})
@@ -278,7 +279,7 @@ def test_incorrect_segment_offers_search_hint_and_saves_no_candidate():
     tools.execute("read", {"segment": "p1_s0"})
     with pytest.raises(ValueError, match="Matching read segments: p1_s0"):
         tools.execute("propose", {"field": "t", "segment": "p1_s1", "value": "The title"}, capture_id="wrong")
-    assert not tools.provisional_values()["field_ids"]
+    assert not tools.candidates
 
 def test_incomplete_source_is_rejected_before_loading_pi_or_starting_inference(monkeypatch):
     from kei_exp.kie.extract import pi_bridge
@@ -361,7 +362,8 @@ def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwri
             tools.execute("propose", args, capture_id="rejected")
         tools.observe_failure("propose", args, {"ok": False, "error": str(failure.value)})
     places = tools.execute("status", {"field": "tags"})["places"]
-    assert {tuple(p["path"]): p["state"] for p in places} == {("tags",): "failed", ("tags", "one"): "saved"}
+    assert {tuple(p["path"]): p["state"] for p in places} == {
+        ("tags",): "failed", ("tags", "one"): "saved", ("tags", "row-typo"): "refused"}
     with pytest.raises(ValueError, match="unresolved failed"):
         tools.execute("finish", {"completeLists": [["tags"]]})
     again = tools.execute("propose", good, capture_id="same-saved-item")
@@ -471,7 +473,10 @@ def test_unanswered_empty_list_cannot_close_over_rejected_proposals(target):
         tools.execute("propose", args, capture_id="refused")
     tools.observe_failure("propose", args, {"ok": False, "error": str(failure.value)})
     field = target.get("field") or target["path"][0]
-    assert tools.execute("status", {"field": field})["places"] == [{"path": [field], "state": "failed"}]
+    expected = [{"path": [field], "state": "failed"}]
+    if "occurrence" in target:
+        expected.append({"path": [field, target["occurrence"]], "state": "refused"})
+    assert tools.execute("status", {"field": field})["places"] == expected
     for finish in ({"completeLists": [["tags"], ["rows"]]}, {"absentFields": ["tags", "rows"]}):
         with pytest.raises(ValueError, match="unresolved failed"):
             tools.execute("finish", finish)

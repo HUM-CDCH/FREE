@@ -13,6 +13,7 @@ from kei_exp.kie.blocks import Span
 from kei_exp.kie.extract import calculation
 from kei_exp.kie.extract.assembly import link_json
 from kei_exp.kie.extract.contexts import scalar_key
+from kei_exp.kie.extract.durable import digest
 from kei_exp.kie.extract.grounding import parse_number_readings, parse_supported_date
 from kei_exp.kie.extract.locate import SIGNS, BlockText, _bounded, _whole_number, forms, locate, normalise
 from kei_exp.kie.extract.schema import EvidencePolicy, Node, Schema, evidence_policy, typed
@@ -33,6 +34,18 @@ class Target:
     leaf_node: Node
     array_depths: tuple[int, ...]
     policy: EvidencePolicy
+
+    def place(self, keys):
+        """Return the addressable field or the first list whose key was omitted."""
+        path, keys = [], iter(keys)
+        for depth, node_id in enumerate(self.schema_path):
+            path.append(node_id)
+            if depth in self.array_depths:
+                key = next(keys, None)
+                if key is None:
+                    break
+                path.append(key)
+        return tuple(path)
 
 
 def _validate_occurrence_key(key: Any) -> str | int:
@@ -339,10 +352,11 @@ def _intersect(left, right):
 
 
 class RepeatedPrinting(ValueError):
-    def __init__(self, previous):
+    def __init__(self, previous, reading):
         super().__init__("This printing already belongs to another occurrence. Reuse its key, select another "
                          "printing, or identify both rows with distinct row evidence.")
         self.previous = previous
+        self.reading = reading
 
 
 class OccurrenceEvidence:
@@ -398,6 +412,13 @@ class OccurrenceEvidence:
                         literal = True
             self.printings[claim["id"]] = spans, literal
         return self.printings[claim["id"]]
+
+    def reading_id(self, claim, at=None):
+        """Identify this typed reading at a particular occurrence and normalized printing."""
+        value = claim["value"]
+        if type(value) in (float, int):
+            value = Decimal(str(value)).as_integer_ratio()
+        return digest([_candidate_location(at or claim), self._printing(claim)[0], value])
 
     def _same_printing(self, left, right):
         if not any(a["segment"] == b["segment"] and a["start"] < b["end"] and b["start"] < a["end"]
@@ -520,9 +541,7 @@ class OccurrenceEvidence:
                 continue
             level = next(i for i, (a, b) in enumerate(zip(keys, other_keys)) if a != b)
             if not self._distinct_rows(path, level, candidate, other):
-                already_read = (scalar_key(candidate["value"]) == scalar_key(other["value"])
-                                and self._printing(candidate)[0] == self._printing(other)[0])
-                raise RepeatedPrinting(other["id"] if already_read else None)
+                raise RepeatedPrinting(other["id"], self.reading_id(candidate, at=other))
         previous.append(candidate)
 
 
@@ -546,21 +565,29 @@ def resolved_occurrence_keys(order, target, keys):
     return tuple(resolved)
 
 
-def resolved_place(index, order, path):
+def resolved_place(index, order, path, *, list_only=False, occurrence=None):
     """Use the same occurrence key for a finish declaration. Numeric schema IDs remain ordinary IDs."""
     result, schema_path, parents = [], [], []
     steps = iter(path)
+    explicit = _normalize_occurrence(occurrence)
+    keys = iter(explicit) if explicit else steps
     for step in steps:
         result.append(step)
         schema_path.append(step)
         node = index.nodes.get(tuple(schema_path))
+        if list_only and node is None:
+            return None
         if node is not None and node.type == "array":
-            key = next(steps, None)
+            key = next(keys, None)
+            if key is None and list_only:
+                return tuple(result) if next(steps, None) is None else None
             if key is not None:
+                if list_only:
+                    _validate_occurrence_key(key)
                 key = _stored_key(order.get((tuple(schema_path), tuple(parents)), {}), key)
                 result.append(key)
                 parents.append(key)
-    return tuple(result)
+    return None if list_only else tuple(result)
 
 
 def register_occurrence(order, target, keys):
