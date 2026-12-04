@@ -44,7 +44,7 @@ def app_fixture(database, action, **data):
     return json.loads(child.stdout)
 
 
-def register_source(conn, ids, schema, pin, models, source, package):
+def register_source(conn, ids, schema, settings, models, source, package):
     provenance = package['provenance']
     if provenance['preprocessId'] != f"kei-exp:{source['runId']}:{source['generation']}":
         raise ValueError('canonical package belongs to another parse')
@@ -64,10 +64,10 @@ def register_source(conn, ids, schema, pin, models, source, package):
         VALUES (%s,%s,1,'RESEARCHER_EDIT',%s,'document')''', (ids['revision'], ids['schema'], Jsonb(schema)))
     conn.execute('''INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,
         "requestedSettings","requestedModels") VALUES (%s,%s,%s,%s,'ARTICLE',%s,%s)''',
-                 (ids['extraction'], ids['document'], ids['source'], ids['revision'], Jsonb({'pi': pin}), Jsonb(models)))
+                 (ids['extraction'], ids['document'], ids['source'], ids['revision'], Jsonb(settings), Jsonb(models)))
 
 
-def admit(conn, run_dir, schema, pin, package=None):
+def admit(conn, run_dir, schema, pin, package=None, *, reference=False):
     """The pilot owns a fresh database. One transaction creates the entire initial selection."""
     manifest = read_manifest(run_dir / 'result')
     with (run_dir / 'input.pdf').open('rb') as pdf:
@@ -84,6 +84,13 @@ def admit(conn, run_dir, schema, pin, package=None):
     models = {'fields': 'instruct', 'reasoning': 'instruct'}
     method = {'models': models, 'settings': {}, 'pi': pin}
     resolved = {'options': {'strategy': 'article', 'models': models}}
+    if reference:
+        from kei_exp.kie.extract.method import REFERENCE
+        settings = {'article': REFERENCE.model_dump()}
+        method = {'models': models, 'settings': settings}
+        resolved['options'].update(settings)
+    else:
+        settings = {'pi': pin}
     selection_digest = digest([schema, method, resolved, source])
     with conn.transaction():
         conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (ids['extraction'],))
@@ -93,7 +100,7 @@ def admit(conn, run_dir, schema, pin, package=None):
         if previous == (selection_digest,):
             return ids
         if package:
-            register_source(conn, ids, schema, pin, models, source, package)
+            register_source(conn, ids, schema, settings, models, source, package)
         conn.execute('''INSERT INTO extraction_runtime.head (id,"projectId","sourceRevisionId","sourcePin",strategy,
             "selectionId",intent,"attemptId",fence,acknowledgement,"controlVersion","pendingResume","leaseEpoch",
             generation,"snapshotVersion",deleted) VALUES (%s,%s,%s,%s,'ARTICLE',%s,'RUN',%s,1,'QUEUED',0,false,0,1,0,false)''',
@@ -141,11 +148,21 @@ def run_worker():
 
     requests.Session.send = observed_send
 
+    arm = os.environ.get('PI_COMPARISON_ARM')
+    output = Path(os.environ['PI_PILOT_OUTPUT'])
+    if arm:
+        from .comparison import configure_pi, observe_requests
+        configure_pi(arm)
+        observe_requests(output, os.environ['KEI_EXTRACT_URL'], os.environ['KEI_EXTRACT_MODEL'],
+                         int(os.environ['PI_COMPARISON_ATTEMPTS']))
     original_plan = durable_extract.plan_next
 
     def diagnosed(*args):
         try:
-            return original_plan(*args)
+            planned = original_plan(*args)
+            if arm and 'result' in planned:
+                (output / 'private-artifact.json').write_text(json.dumps(planned['result']))
+            return planned
         except Exception:
             print(cli.redacted(traceback.format_exc(), os.environ['KEI_SYSTEM_DATABASE_URL']), flush=True)
             raise
@@ -158,6 +175,9 @@ def run_worker():
 
     def observe(pool, routine, *args):
         result = original(pool, routine, *args)
+        if arm and routine == 'publish_snapshot' and result is not None:
+            with (output / 'private-snapshots.jsonl').open('a') as handle:
+                handle.write(json.dumps({'at': time.monotonic(), 'values': args[-2]}) + '\n')
         if routine == 'commit_output' and os.environ.get('PI_PILOT_DIAGNOSTIC') != '1' and not marker.exists() and result is not None and args[-1]['calls'][0]['ok']:
             record = {'capture': str(args[-3]), 'response': digest(args[-1]['response'])}
             marker.write_text(json.dumps(record))
@@ -347,6 +367,11 @@ def worker_environment(args, worker_url, run_dir, output, socket_path):
                        KEI_SYSTEM_DATABASE_URL=worker_url, KEI_RUNS=str(run_dir.parent), KEI_EXTRACT_PROVIDER='vllm',
                        KEI_EXTRACT_URL=args.endpoint, KEI_EXTRACT_MODEL=args.model, PI_PILOT_OUTPUT=str(output),
                        PI_PILOT_DIAGNOSTIC=str(int(args.gate == 'diagnostic')), PYTHONUNBUFFERED='1')
+    if getattr(args, 'comparison', None):
+        if 'PI_COMPARISON_WORKER_PATH' in os.environ:
+            environment['PATH'] = os.environ['PI_COMPARISON_WORKER_PATH']
+        environment.update(PI_COMPARISON_ARM=args.comparison, PI_COMPARISON_ATTEMPTS=str(args.max_attempts),
+                           KEI_CATALOG_CHUNKS='1')
     if socket_path:
         environment[SOCKET_ENV] = socket_path
     return environment
@@ -360,11 +385,10 @@ def execute_gate(args, socket_path):
     field_id = args.expect_field
     preregistration = {'gate': args.gate}
     if args.gate == 'article':
-        from kei_exp.kie.extract.pi_tools import ArticlePiTools
         from kei_exp.kie.extract.schema import Schema
         if not (args.expect and args.expect.strip()):
             raise ValueError('--gate article requires a nonempty --expect reading')
-        fields = ArticlePiTools(run, Schema.model_validate(schema)).nodes
+        fields = {node.id: node for node in Schema.model_validate(schema).nodes}
     else:
         fields = [node['id'] for node in schema['schemaNodes']]
     if field_id is None and len(fields) == 1:
@@ -385,14 +409,22 @@ def execute_gate(args, socket_path):
     pin = {'resources': resource_pins(args.endpoint, args.model, policy=policy, attestation_socket=socket_path),
            'version': 1, 'sdk': '1.7.0', 'tokenizer': policy,
            'contextTokens': 32768, 'maxAttempts': args.max_attempts, 'maxTokens': args.max_attempts * 32768}
+    if getattr(args, 'comparison', None):
+        if args.gate != 'diagnostic' or args.backend != 'vllm':
+            raise ValueError('comparison conditions use the vLLM diagnostic gate without injected crashes')
+        from .comparison import check_template_default
+        check_template_default()
+        if served_context(args.endpoint, args.model, args.backend) != pin['contextTokens']:
+            raise ValueError('both methods must run with a 32768-token serving context')
     fresh, coordinated = contextmanager(postgres.fresh), contextmanager(postgres.coordinated)
     owner = os.environ.get('PARSING_TEST_DATABASE_URL', '')
     postgres.checked_conninfo(owner)
     with fresh(owner) as database, coordinated(database) as worker_url, psycopg.connect(database, autocommit=True) as conn:
         package = app_fixture(database, 'package', runDirectory=str(run_dir), generation=run.generation,
                               packageDirectory=str(output / 'canonical-packages'))
-        ids = admit(conn, run_dir, schema, pin, package)
-        if admit(conn, run_dir, schema, pin, package) != ids:
+        reference = getattr(args, 'comparison', None) == 'article'
+        ids = admit(conn, run_dir, schema, pin, package, reference=reference)
+        if admit(conn, run_dir, schema, pin, package, reference=reference) != ids:
             raise AssertionError('duplicate pilot admission')
         workflow = 'kei-extract:' + ids['attempt']
         env = worker_environment(args, worker_url, run_dir, output, socket_path)
@@ -408,6 +440,7 @@ def execute_gate(args, socket_path):
         try:
             first = start()
             client = DBOSClient(system_database_url=worker_url, dbos_system_schema='kei_dbos', application_name='kei')
+            started = time.monotonic()
             client.enqueue({'workflow_name': 'extractDurableV1', 'queue_name': 'kei-extract', 'workflow_id': workflow,
                             'application_name': 'kei', 'serialization_type': WorkflowSerializationFormat.PORTABLE},
                            {'protocol': 1, 'extraction_id': ids['extraction'], 'attempt_id': ids['attempt']})
@@ -419,9 +452,17 @@ def execute_gate(args, socket_path):
                     start()
                 if workers[-1].process.poll() is not None:
                     raise RuntimeError('worker exited outside the selected fault boundary')
-                captures = read_wire(conn, ids['extraction'])
                 head = conn.execute('SELECT acknowledgement,"snapshotVersion" FROM extraction_runtime.head WHERE id=%s',
                                     (ids['extraction'],)).fetchone()
+                if getattr(args, 'comparison', None):
+                    if head[0] in ('FAILED', 'COMPLETED', 'STOPPED', 'PAUSED'):
+                        from .comparison import save_cell
+                        save_cell(conn, ids['extraction'], args.comparison, pin, head[0], run, schema, output,
+                                  started, time.monotonic(), args.model)
+                        return
+                    time.sleep(0.25)
+                    continue
+                captures = read_wire(conn, ids['extraction'])
                 successes = [row for row in captures if row[2] and row[2]['calls'][0]['ok']]
                 reservations = conn.execute('''SELECT manifest#>>'{coverage,capture}',count(*) FROM extraction_runtime.plan
                     WHERE "extractionId"=%s AND starts_with(stage,'pi-admission:') GROUP BY 1''',(ids['extraction'],)).fetchall()
@@ -469,6 +510,12 @@ def execute_gate(args, socket_path):
                         return
                     raise RuntimeError(f'{head[0]} before {args.gate} acceptance; see report.json')
                 time.sleep(0.25)
+            if getattr(args, 'comparison', None):
+                from .comparison import save_cell
+                ended = time.monotonic()
+                workers[-1].shutdown()
+                save_cell(conn, ids['extraction'], args.comparison, pin, 'TIMEOUT', run, schema, output, started, ended, args.model)
+                return
             raise TimeoutError('pilot deadline exceeded; see report.json')
         finally:
             for i, worker in enumerate(workers):
@@ -483,6 +530,8 @@ if __name__ == '__main__':
         run_worker()
     else:
         parser = argparse.ArgumentParser(description=__doc__)
+        from .comparison import ARMS
+        parser.add_argument('--comparison', choices=ARMS, help='collect one private paired diagnostic condition')
         parser.add_argument('--run', type=Path, required=True, help='Sealed FREE parse run directory containing input.pdf and result/')
         parser.add_argument('--backend', required=True, choices=tuple(POLICIES))
         parser.add_argument('--endpoint', required=True, help='Explicit chat/completions URL of the approved model server through its SSH tunnel')

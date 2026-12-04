@@ -116,3 +116,17 @@ terminal status without injecting a crash. Its exit code indicates the diagnosti
 finished. Check `head` and the value count to see what the model produced.
 Worker logs and complete model responses stay in the private output directory
 and can contain source text. Share the numeric report separately.
+
+## Paired development comparison
+
+Use the diagnostic gate with `--comparison article`, `pi`, `pi-explicit-value` or `pi-single-item` and a fresh private output directory per cell. The first runs the current Article reference through the durable worker. The last two change only the Pi experiment worker's proposal contract. A single-item condition can still issue multiple tool calls in a turn. Both methods use the selected instruction model for both roles. The vLLM deployment must serve exactly 32768 tokens and set the chat template default to `{"enable_thinking":false}`. The worker checks the model ID, temperature, output ceiling and physical request cap. Pin the same deadline, endpoint, model, input PDF, canonical generation and schema across cells. Keep the gold outside the worker. Use `PI_COMPARISON_WORKER_PATH` when the operator's PATH includes a credential-bearing SSH wrapper; set it to the worker's ordinary Node, pnpm and system binaries.
+
+Each cell writes the terminal state, raw artifact when completed, rejected Pi proposal receipts, request intervals and snapshots privately. Time starts at enqueue with the worker ready and ends when the polling client observes the terminal state (250 ms polling). The union of provider HTTP intervals includes transport and server queueing. Its complement includes tokenization, model attestation and orchestration. Missing token categories are unknown. Timeout and failed cells keep their observations.
+
+Supply the canonical run, an existing Article gold file in `article_candidates` format, a fresh private report and the paths to the cells to obtain paired field scores and an arm-blind citation packet:
+
+```sh
+python -m experiments.pi_article.comparison RUN GOLD.json REPORT.json article/private-cell.json pi/private-cell.json
+```
+
+List-leaf recall respects the declared identities and reference multiplicity. First useful value is the first persisted snapshot containing a gold-matched claim. The packet requires independent judgments of semantic support. Existing Article gold/scoring excludes booleans from grounding claims. Track booleans, partial references and previously unjudged candidates separately in the study report. This comparison has no automatic promotion gate.
