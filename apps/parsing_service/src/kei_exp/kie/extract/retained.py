@@ -582,7 +582,9 @@ def publish_final(lease, result):
     document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "document"}
     filename_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "source-filename"}
     record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
-    incomplete = result.get("completeness", {}).get("processing") is False
+    # Catalog's aggregate processing flag also includes undecided verification.
+    # An explicit partial/failed finish leaves the published scope provisional.
+    incomplete = result.get("completeness", {}).get("outcome") in ("partial", "failed")
     completed_document_values = []
     document_fields = records[0] if records else result.get("document_values")
     if document_fields is not None:
