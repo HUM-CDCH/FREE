@@ -118,13 +118,16 @@ def test_disjoint_reread_cannot_borrow_untagged_historical_evidence_from_a_dispu
     assert "alternativeValue" not in value["evidence"][-1]["producer"]
 
 
-def test_distinct_ordinary_locations_at_a_single_field_path_survive_adoption():
+@pytest.mark.parametrize("disputed", [False, True])
+def test_legacy_evidence_deduplication_preserves_digests_and_keeps_intervals_at_disputed_places(disputed):
     first = link(0, 0, 4)
     other = link(0, 30, 34)
     old = {"node": NODE, "grounding": "provisional", "evidence": [
         {"anchorId": "a_p1_s0", "occurrenceIds": [], "producer": entry} for entry in (first, other)]}
+    if disputed:
+        old["disagreement"] = [{"path": ["0"], "alternatives": dispute(0, "clay", "rim")["alternatives"]}]
     result = retained._adopted_evidence(old, NODE, 0, [first], [], [((0,), (0,))])
-    assert [entry["producer"] for entry in result] == [first, other]
+    assert [entry["producer"] for entry in result] == ([first, other] if disputed else [first])
 
 
 def test_trailing_unused_members_after_a_dispute_are_removed_from_both_array_shapes():
@@ -154,3 +157,36 @@ def test_reordered_parent_and_nested_disputed_list_merge_at_the_saved_coordinate
     assert saved == held and not proposals
     assert ((0, "tags", 1), (1, "tags", 0)) in matched
     assert fresh == [((0, "tags", 2), (1, "tags", 2))]
+
+
+def test_reference_publication_records_one_changed_leaf_on_a_confirmed_provisional_pi_row():
+    from kei_exp.kie.extract.pi_tools import ArticlePiTools
+    from tests.test_extract_stages import evidence, passages
+    from tests.test_pi_tools import schema
+
+    node = {"id": "rows", "name": "rows", "type": "array", "children": [
+        {"id": name, "name": name, "type": "string"} for name in ("identifier", "date", "material")]}
+    lease = MemoryLease({"recordDescription":"Article", "recordScope":"document", "schemaNodes":[node]})
+    p, = passages(["F1 first other clay bronze"])
+    pi = ArticlePiTools(evidence([p]), schema(node))
+    pi.execute("read", {"segment":p.id})
+    for field, printed in [("identifier","F1"), ("date","first"), ("date","other"), ("material","clay")]:
+        pi.execute("propose", {"field":field, "occurrence":0, "value":printed, "segment":p.id}, capture_id=printed)
+    pi.execute("finish", {"outcome":"partial"})
+    retained.publish_final(lease, pi.artifact())
+    prior = list(lease.publications.values())[-1]
+    old = prior["values"][0]
+    assert old["grounding"] == "provisional" and old["disagreement"][0]["path"] == ["0","date"]
+    lease.historical = {"snapshot": {**prior, "id": "old-snapshot"}, "manifest":{"coverage":{"reprocessValueIds":[]}}}
+    # The next selection is ordinary Article, which emits scalar values and verified links.
+    from uuid import uuid4
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.state["generation"] = 2
+    identifier = next(e["producer"] for e in old["evidence"] if e["producer"]["path"][-1] == "identifier")
+    fields = {"rows":[{"identifier":"F1", "date":"first", "material":"bronze"}]}
+    fresh = retained.publish_values(lease, fields, "document", links=[identifier], complete=True)
+    value, = fresh["values"]
+    assert value["modelValue"] == [{"identifier":"F1", "date":None, "material":"clay"}]
+    assert value["disagreement"] == old["disagreement"]
+    assert fresh["coverage"]["historicalProposals"][old["id"]]["conflicts"] == [
+        {"path":["0","material"], "historical":"clay", "proposed":"bronze"}]

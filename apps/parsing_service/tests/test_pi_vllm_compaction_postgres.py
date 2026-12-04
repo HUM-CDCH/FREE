@@ -47,7 +47,8 @@ def test_exact_vllm_pressure_preserves_the_summary_ordinal_and_offline_retry(dat
         messages = request['messages']
         if url.endswith('/tokenize'):
             tokenized.append(messages)
-            count = context - 1 if request.get('tools') and fresh_summary not in json.dumps(messages) else 128
+            # Enough for a tiny call, too little for the configured 256-token reply.
+            count = context - 100 if request.get('tools') and fresh_summary not in json.dumps(messages) else 128
             reply = {'count':count,'tokens':[1]*count,'max_model_len':context}
         else:
             assert url == provider['url']

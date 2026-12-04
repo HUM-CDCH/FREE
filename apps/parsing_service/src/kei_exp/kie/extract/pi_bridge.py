@@ -107,6 +107,7 @@ def exchange(process, reply, *, timeout=60):
         detail = message.get("error")
         if isinstance(detail, str) and detail in (
             "Already compacted", "Nothing to compact (session too small)", "Compaction cancelled",
+            "Summarization attempted to call a tool", "Turn prefix summarization attempted to call a tool",
             "Invalid FREE captured assistant message", "Invalid FREE captured content or usage",
             "Inconsistent captured tool calls", "Session checkpoint identity mismatch", "Invalid FREE tool result",
         ):
@@ -146,7 +147,9 @@ def flush_pi_proposals(lease):
             candidates.setdefault(candidate["id"], candidate)
     schema = Schema.model_validate(selected["schemaTree"])
     # publish_values addresses the complete projection by content, including its disagreements and links.
-    publish_pi_proposals(lease, schema, candidates.values())
+    # Earlier receipts may predate canonical filename capture. Never guess a filename on Pause.
+    source_name = next((r["sourceName"] for r in receipts if "sourceName" in r), None)
+    publish_pi_proposals(lease, schema, candidates.values(), source_name=source_name)
 
 
 def plan_article(lease, evidence, selection, *, run_dir=None):

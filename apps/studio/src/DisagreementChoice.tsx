@@ -16,7 +16,7 @@ export default function DisagreementChoice({parts,onChoose}:{parts:NonNullable<R
       {part.part && <legend className="font-mono text-secondary text-ink">{part.part}</legend>}
       {part.alternatives.map((alternative,position)=><div key={position} className="flex items-start justify-between gap-2 rounded-md border border-line p-2">
         <div className="min-w-0"><p className="m-0 break-words text-content text-ink">{shownValue(alternative.value)}</p>
-          <p className="m-0 text-compact text-ink-muted">read in {alternative.pages??'source'} · not checked</p>
+          <p className="m-0 text-compact text-ink-muted">read in {alternative.pages??'source'} · semantic support not checked</p>
           {alternative.evidence?.length ? <details className="text-compact text-ink-muted">
             <summary>Source evidence</summary>
             {alternative.evidence.map((source,i)=><div key={i}>

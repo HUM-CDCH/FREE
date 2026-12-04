@@ -117,16 +117,16 @@ def _indexed_match(earlier, item, source, destination, remaining, indexed):
                     continue
                 a = old.regions_for(p, _item_key(previous_value))
                 b = new.regions_for(q, _item_key(value))
-                if _item_key(value) != _item_key(previous_value) or a and b and a != b:
-                    break
-                if a and a == b and old.identifies(p, a) and new.identifies(q, b):
+                if (_item_key(value) == _item_key(previous_value) and a and a == b
+                        and old.identifies(p, a) and new.identifies(q, b)):
                     witnesses += 1
-            else:
-                if witnesses:
-                    score = (2, witnesses, 0, 0)
-                    if best_score is None or score > best_score:
-                        best, best_score = i, score
-                    continue
+            if witnesses:
+                score = (2, witnesses, 0, 0)
+                if best_score is None or score > best_score:
+                    best, best_score = i, score
+                elif score == best_score:
+                    best = None  # Conflicting witnesses identify no unique historical row.
+                continue
         saved = old.leaves(previous_item, target)
         if {path[len(target):] for path in saved} != {path[len(source):] for path in incoming}:
             continue
@@ -318,15 +318,16 @@ def _adopted_evidence(old, node, record, links, fresh, matched, *, reading=None)
     previous = [entry for entry in old.get("evidence", []) if not entry["producer"].get("partialRecord")]
     historical = _adapt_evidence(old["node"], node, previous, record)
     added = _remap_adopted_links(links, record, node["name"], fresh)
+    choices = {_reading_path(node, entry["path"]): [_item_key(a["value"]) for a in entry["alternatives"]]
+               for entry in old.get("disagreement", ())}
+    indexed = {path for path in choices if any(isinstance(i, int) for i in path)}
     if matched:
         covered = {tuple(entry["producer"]["path"]) for entry in historical}
-        choices = {_reading_path(node, entry["path"]): [_item_key(a["value"]) for a in entry["alternatives"]]
-                   for entry in old.get("disagreement", ())}
         for entry in _remap_adopted_links(links, record, node["name"], matched):
             producer = entry["producer"]
             path = tuple(producer["path"])
             place = path[3:]
-            if place in choices and any(isinstance(i, int) for i in place):
+            if place in indexed:
                 if "alternativeValue" not in producer:
                     src, dst = next((src, dst) for src, dst in matched if place[:len(dst)] == dst)
                     value = _at(reading, (*src, *place[len(dst):]))
@@ -342,7 +343,7 @@ def _adopted_evidence(old, node, record, links, fresh, matched, *, reading=None)
         producer = entry["producer"]
         key = (entry["anchorId"], tuple(producer["path"]), producer.get("segment"), producer.get("cell"))
         support = producer.get("location") or producer.get("context")
-        if support:
+        if support and ("alternativeValue" in producer or tuple(producer["path"][3:]) in indexed):
             key += (canonical(support),)
         if "alternativeValue" in producer:
             key += (canonical(producer["alternativeValue"]),)

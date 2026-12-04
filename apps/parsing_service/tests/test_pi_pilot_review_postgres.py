@@ -116,7 +116,7 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
     from tests.helpers import catalogue
     from tests.test_durable_entry_reuse_postgres import seed
     from tests.test_extract_stages import evidence, passages
-    from kei_exp.kie.extract.pi_bridge import flush_pi_proposals, publish_pi_proposals
+    from kei_exp.kie.extract.pi_bridge import flush_pi_proposals
     from kei_exp.kie.extract.pi_capture import prepare_turn
     from kei_exp.kie.extract.pi_session import PiSession
     from tests.test_pi_session_postgres import BODY, ENTRIES, commit
@@ -237,8 +237,10 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
             capture, 'propose', 'batch-1', batch_args,
             lambda: {'ok': True, 'value': tools.execute('propose', batch_args, capture_id=capture)},
         )
-        publish_pi_proposals(lease, tools.schema, tools.candidates.values(), source_name=source.source_name)
+        # Simulate the cut immediately after the receipt, before any inline publication.
         flush_pi_proposals(lease)
+        before_finish = lease.call('read_latest_snapshot')['values']
+        assert any(v['fieldId'] == 'source_file' and v['modelValue'] == source.source_name for v in before_finish)
 
         tools.execute('finish', {'completeLists': [['tags'], ['finds'], ['finds', 'f1', 'subtags']]})
         publish_final(lease, tools.artifact())

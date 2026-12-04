@@ -225,14 +225,16 @@ export const decisionWords = (value: DurableExportValue): string => {
   }
 };
 
-const evidenceWords = (value: DurableExportValue): string => {
+const evidenceWords = (value: DurableExportValue, links: NonNullable<DurableExportValue["links"]>): string => {
   if (value.correction?.decision.action === "EDITED") {
     return value.correction.decision.evidence?.length
       ? "Correction Evidence linked" : "No correction Evidence linked";
   }
-  if (value.disagreement) return reviewedLinks(value).some(link => link.alternativeValue !== undefined) ? "Source evidence linked" : "Not checked";
-  const edited = value.editedCells?.map(edit => edit.path) ?? [];
-  if (value.links?.some(link => !edited.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))) return "Evidence linked";
+  if (value.disagreement) {
+    if (links.some(link => link.alternativeValue !== undefined)) return "Source evidence linked";
+    return links.length ? "Source evidence for other parts only" : "Not checked";
+  }
+  if (links.length) return "Evidence linked";
   return value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked";
 };
 
@@ -290,17 +292,17 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
       const correctionEvidence = decision?.evidence ?? [];
       // A passage that printed a cell the researcher edited supports the extracted value only, never the reviewed one.
       const editedPaths = value.editedCells?.map(edit => edit.path) ?? [];
+      const linked = reviewedLinks(value).filter(link => !editedPaths.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)));
       const anchors = decision?.action === "EDITED"
         ? correctionEvidence.map(evidence => evidence.anchorId).join(", ") || null
-        : reviewedLinks(value).filter(link => !editedPaths.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))
-          .map(link => link.evidenceAnchorId).join(", ") || null;
+        : linked.map(link => link.evidenceAnchorId).join(", ") || null;
       const rows: Record<string, CellValue>[] = [{
         Record: record,
         Field: field,
         "Extracted value": value.processing === "saved" ? scalarCell(value.modelValue) : null,
         Decision: decisionWords(value),
         "Reviewed value": scalarCell(value.editedCells?.length ? reviewedValue(value) : reviewedValue(value, null)),
-        Evidence: evidenceWords(value),
+        Evidence: evidenceWords(value, linked),
         "Evidence anchors": anchors,
         "Schema revision": value.schemaRevisionId,
         Note: value.historicalCorrection ? "An earlier correction does not fit this value; it stays saved and is not applied." : null,
@@ -313,8 +315,10 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
           ...(value.editedCells ?? []).map(edit => ({ path: edit.path, edit }))]) {
           if (cellPath.length <= value.path.length || !value.path.every((step, index) => cellPath[index] === step)) continue;
           const relative = cellPath.slice(value.path.length);
-          const cellLinks = value.links?.filter((link) => link.resultPath !== undefined && samePath(link.resultPath, cellPath)) ?? [];
-          const cellAnchors = cellLinks.map((link) => link.evidenceAnchorId).join(", ") || null;
+          const atCell = (link: NonNullable<DurableExportValue["links"]>[number]) =>
+            link.resultPath !== undefined && samePath(link.resultPath, cellPath);
+          const extractedCellAnchors = value.links?.filter(atCell).map(link => link.evidenceAnchorId).join(", ") || null;
+          const cellAnchors = linked.filter(atCell).map(link => link.evidenceAnchorId).join(", ") || null;
           rows.push({
             Record: record,
             Field: formatExportPath(field, relative),
@@ -322,11 +326,11 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
             Decision: edit ? "Edited" : "Approved",
             "Reviewed value": edit ? scalarCell(edit.value) : null,
             Evidence: edit ? "No correction Evidence linked"
-              : cellLinks.length ? "Evidence linked" : value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked",
+              : cellAnchors ? "Evidence linked" : value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked",
             "Evidence anchors": edit ? null : cellAnchors,
             "Schema revision": value.schemaRevisionId,
             Note: edit ? "Individual cell edit." : "Individual cell approval.",
-            "Extracted evidence anchors": cellAnchors,
+            "Extracted evidence anchors": extractedCellAnchors,
             "Correction evidence occurrences": null,
           });
         }

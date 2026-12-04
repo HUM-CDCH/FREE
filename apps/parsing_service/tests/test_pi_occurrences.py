@@ -146,16 +146,21 @@ def test_printed_sibling_identifiers_remain_usable_with_coarse_context_only_link
     assert all(c["evidence"].get("context") and not c["evidence"].get("location") for c in result["candidates"])
 
 
-def test_same_date_printing_with_wider_margins_and_conflicting_readings_cannot_create_two_rows():
-    p, = passages(["at 03/08/2024 here"])
-    tools = session([p], {"id": "dates", "name": "dates", "type": "array", "itemType": "string"})
-    narrow = select(tools, p, text="03/08/2024")
-    wide = select(tools, p, text=" 03/08/2024 ")
+@pytest.mark.parametrize("kind,token,readings", [
+    ("string", "03/08/2024", ("2024-03-08", "2024-08-03")),
+    ("date", "03/08/24", ("2024-03-08", "2024-08-03")),
+    ("number", "1,000", (1000, 1.0)),
+])
+def test_conflicting_readings_of_one_printed_token_stay_at_one_list_occurrence(kind, token, readings):
+    p, = passages([f"at {token} here"])
+    tools = session([p], {**array("values"), "itemType": kind})
+    narrow = select(tools, p, text=token)
+    wide = select(tools, p, text=f" {token} ")
     with pytest.raises(ValueError, match="another occurrence"):
-        propose(tools, item("dates", 0, narrow, value="2024-03-08"), item("dates", 1, wide, value="2024-08-03"))
-    propose(tools, item("dates", 0, narrow, value="2024-03-08"), item("dates", 0, wide, value="2024-08-03"))
-    tools.execute("finish", {"completeLists":[["dates"]]})
-    assert tools.artifact()["records"] == [{"dates": [None]}]
+        propose(tools, item("values", 0, narrow, value=readings[0]), item("values", 1, wide, value=readings[1]))
+    propose(tools, item("values", 0, narrow, value=readings[0]), item("values", 0, wide, value=readings[1]))
+    tools.execute("finish", {"completeLists": [["values"]]})
+    assert tools.artifact()["records"] == [{"values": [None]}]
 
 
 def test_another_printing_of_an_identical_prose_label_alone_cannot_identify_two_rows_sharing_a_value():
@@ -233,6 +238,48 @@ def test_distinct_grid_occurrences_with_merged_or_transposed_identity_cells(layo
     assert len(propose(tools, item("tags", a, head), item("tags", b, head))["candidates"]) == 2
 
 
+@pytest.mark.parametrize("role,span,shared", [
+    ("data", 2, True), ("data", 1, False), ("row_header", 2, True), ("row_header", 1, False),
+])
+def test_shared_attribute_in_transposed_table_needs_evidence_for_both_columns(role, span, shared):
+    from dataclasses import replace
+    marked = role == "row_header"
+    p = grid([("data", ("Bronze",) if marked else ("Material", "Bronze")), ("data", ("ID", "F1", "F2"))])
+    source = "r0_c0" if marked else "r0_c1"
+    cells = [c.model_copy(update={"role": role, "rowspan" if marked else "colspan": span}) if c.cell_id == source else c
+             for c in p.table.cells if not (marked and span == 2 and c.cell_id == "r1_c0")]
+    p = replace(p, table=p.table.model_copy(update={"cells": cells}))
+    tools = session([p], array("finds", string("id"), string("material")))
+    head, a, b = [select(tools, p, cell=cell) for cell in (source, "r1_c1", "r1_c2")]
+    items = [item("id", 0, a), item("id", 1, b), item("material", 0, head), item("material", 1, head)]
+    if not shared:
+        with pytest.raises(ValueError, match="another occurrence"):
+            propose(tools, *items)
+        return
+    propose(tools, *items)
+    tools.execute("finish", {"completeLists": [["finds"]]})
+    assert tools.artifact()["records"] == [{"finds": [{"id": "F1", "material": "Bronze"},
+                                                     {"id": "F2", "material": "Bronze"}]}]
+
+
+def test_shared_transposed_value_can_be_assigned_to_both_of_its_printed_column_headers():
+    from dataclasses import replace
+    p = grid([("header", ("ID", "F1", "F2", "F3")), ("data", ("Material", "Bronze"))])
+    cells = [c.model_copy(update={"colspan": 2}) if c.cell_id == "r1_c1" else c for c in p.table.cells]
+    p = replace(p, table=p.table.model_copy(update={"cells": cells}))
+    tools = session([p], array("finds", string("id"), string("material")))
+    head = select(tools, p, cell="r1_c1")
+    names = [item("id", i, select(tools, p, cell=f"r0_c{i+1}")) for i in range(3)]
+    def shared(i):
+        return item("material", i, head)
+    with pytest.raises(ValueError, match="another occurrence"):
+        propose(tools, names[0], names[2], shared(0), shared(2))
+    propose(tools, names[0], names[1], shared(0), shared(1))
+    tools.execute("finish", {"completeLists": [["finds"]]})
+    assert tools.artifact()["records"] == [{"finds": [{"id": "F1", "material": "Bronze"},
+                                                     {"id": "F2", "material": "Bronze"}]}]
+
+
 def test_finish_accepts_both_key_spellings_only_at_occurrence_steps():
     p, = passages(["Example"])
     tools = session([p], array("rows", string("0"), string("name"), array("tags")))
@@ -241,3 +288,65 @@ def test_finish_accepts_both_key_spellings_only_at_occurrence_steps():
         tools.execute("finish", {"absentFields": [["rows", "0", 0]], "completeLists": [["rows"], ["rows", "0", "tags"]]})
     assert tools.execute("finish", {"absentFields": [["rows", "0", "0"]],
                                     "completeLists": [["rows"], ["rows", "0", "tags"]]})["finished"]
+
+
+@pytest.mark.parametrize("failure", ["unknown-anchor", "same-saved-printing", "other-reading-of-same-printing"])
+def test_failed_new_occurrence_in_populated_list_survives_replay_without_inventing_a_row(failure):
+    p, = passages(["North 03/08/2024 South"])
+    tree = array("tags")
+    tools = session([p], tree)
+    read = tools.execute("read", {"segment": p.id})
+    shared = tools.execute("select_span", {"first": p.id, "text": "03/08/2024"})
+    prior_args = item("tags", 0, shared["anchor"], value="2024-03-08")
+    prior = propose(tools, prior_args)
+    anchor = "absent-anchor" if failure == "unknown-anchor" else shared["anchor"]
+    value = "2024-08-03" if failure == "other-reading-of-same-printing" else "2024-03-08"
+    args = {"items": [item("tags", 1, anchor, value=value)]}
+    with pytest.raises(ValueError) as err:
+        tools.execute("propose", args, capture_id="refused")
+    refusal = tool_failure(err.value)
+    tools.observe_failure("propose", args, refusal)
+    restored = ArticlePiTools(evidence([p]), schema(tree))
+    restored.restore("read", {}, read)
+    restored.restore("select_span", {}, shared)
+    restored.restore("propose", {}, prior)
+    restored.observe_failure("propose", args, refusal)
+    for domain in (tools, restored):
+        assert len(domain.candidates) == 1 and ("tags", 1) not in domain._places()
+        if failure == "same-saved-printing":
+            assert refusal["samePrintingAs"] in domain.candidates
+        else:
+            assert "samePrintingAs" not in refusal
+            assert domain._places()[("tags",)] == "failed"
+            with pytest.raises(ValueError, match="unresolved failed"):
+                domain.execute("finish", {"completeLists":[["tags"]]})
+            propose(domain, item("tags", 1, select(domain, p, text="South")))
+        complete = domain.execute("finish", {"completeLists":[["tags"]]})
+        assert complete["failedProposals"] == [["tags", 1]] and complete["finished"]
+
+
+def test_failure_addressed_to_an_empty_nested_object_list_normalizes_decimal_parent_keys():
+    p, = passages(["one"])
+    tree = array("rows", string("id"), array("samples", string("name")))
+    tools = session([p], tree)
+    propose(tools, item("id", 0, select(tools, p, text="one")))
+    args = {"path":["rows", "0", "samples"], "value":"missing object"}
+    with pytest.raises(ValueError) as err:
+        tools.execute("propose", args, capture_id="nested-refusal")
+    tools.observe_failure("propose", args, tool_failure(err.value))
+    assert tools._places()[("rows", 0, "samples")] == "failed"
+    with pytest.raises(ValueError, match="unresolved failed"):
+        tools.execute("finish", {"completeLists":[["rows"], ["rows", "0", "samples"]]})
+
+
+def test_atomic_batch_cannot_claim_that_a_tentative_sibling_was_already_committed():
+    p, = passages(["red blue"])
+    tools = session([p], array("tags"))
+    propose(tools, item("tags", "earlier", select(tools, p, text="red")))
+    anchor = select(tools, p, text="blue")
+    args = {"items": [item("tags", 0, anchor), item("tags", 1, anchor)]}
+    with pytest.raises(ValueError) as err:
+        tools.execute("propose", args, capture_id="tentative")
+    refusal = tool_failure(err.value)
+    tools.observe_failure("propose", args, refusal)
+    assert refusal["samePrintingAs"] not in tools.candidates and tools._places()[("tags",)] == "failed"

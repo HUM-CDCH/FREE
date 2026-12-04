@@ -348,7 +348,7 @@ def test_select_span_repairs_a_literal_in_first_on_the_next_pi_wire(monkeypatch)
 
 @pytest.mark.parametrize("outcome", ["complete", "partial"])
 def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwriting_saved_values(outcome):
-    item, = passages(["Observed"])
+    item, = passages(["Observed and confirmed"])
     tree = schema({"id": "tags", "name": "tags", "type": "array", "itemType": "string"})
     tools = ArticlePiTools(evidence([item]), tree)
     read = {"segment": item.id}
@@ -361,8 +361,14 @@ def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwri
             tools.execute("propose", args, capture_id="rejected")
         tools.observe_failure("propose", args, {"ok": False, "error": str(failure.value)})
     places = tools.execute("status", {"field": "tags"})["places"]
-    assert {tuple(p["path"]): p["state"] for p in places} == {("tags",): "list", ("tags", "one"): "saved"}
-    if outcome == "partial":
+    assert {tuple(p["path"]): p["state"] for p in places} == {("tags",): "failed", ("tags", "one"): "saved"}
+    with pytest.raises(ValueError, match="unresolved failed"):
+        tools.execute("finish", {"completeLists": [["tags"]]})
+    again = tools.execute("propose", good, capture_id="same-saved-item")
+    assert again["candidate"]["producingCapture"] == "proposal" and len(tools.candidates) == 1
+    if outcome == "complete":
+        tools.execute("propose", {**good, "occurrence": "row-typo", "value": "confirmed"}, capture_id="repaired")
+    else:
         with pytest.raises(ValueError, match="cannot declare"):
             tools.execute("finish", {"outcome": "partial", "completeLists": [["tags"]]})
     finish = {"outcome": outcome, **({"completeLists": [["tags"]]} if outcome == "complete" else {})}
@@ -370,8 +376,8 @@ def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwri
     assert receipt["failedProposals"] == [["tags", "one"], ["tags", "row-typo"]]
     artifact = tools.artifact()
     if outcome == "partial":
-        assert receipt["failedPlaces"] == []
-    assert artifact["records"] == [{"tags": ["Observed"]}]
+        assert receipt["failedPlaces"] == [["tags"]]
+    assert artifact["records"] == [{"tags": ["Observed", "confirmed"] if outcome == "complete" else ["Observed"]}]
     assert artifact["completeness"]["processing"] == (outcome == "complete")
 
 

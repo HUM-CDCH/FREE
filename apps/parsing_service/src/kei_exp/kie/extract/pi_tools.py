@@ -12,6 +12,7 @@ from kei_exp.kie.extract.durable import canonical, digest
 from kei_exp.kie.extract.pi_strings import require_storable
 from kei_exp.kie.extract.pi_values import (
     OccurrenceEvidence,
+    RepeatedPrinting,
     SchemaIndex,
     assemble_proposals,
     build_derived_link,
@@ -158,7 +159,10 @@ def tool_failure(error):
             message += ". Copy a short unique boundary from read. For a table value use its cell ID."
         indexes = sorted({loc[1] for failure in failures if
                           len(loc := failure["loc"]) > 1 and loc[0] == "items" and type(loc[1]) is int})
-    return {"ok": False, "error": message, **({"failedItems": indexes} if indexes else {})}
+    cause = error.__cause__ if isinstance(error, RejectedBatchItem) else error
+    saved = cause.previous if isinstance(cause, RepeatedPrinting) else None
+    return {"ok": False, "error": message, **({"failedItems": indexes} if indexes else {}),
+            **({"samePrintingAs": saved} if saved else {})}
 
 
 def tool_feedback(name, record, allowance):
@@ -258,6 +262,8 @@ class ArticlePiTools:
             result = self._select(args)
         elif name == "propose":
             result = self._propose(args, capture_id)
+            if self.index.filename_ids:
+                result["sourceName"] = self.evidence.source_name
         elif name == "status":
             status = self._status(args.get("field"))
             key = "places" if "places" in status else "fields"
@@ -575,8 +581,10 @@ class ArticlePiTools:
             except (TypeError, ValueError):
                 # Proposing an entire list of objects can still name a known list, even though it has no scalar target.
                 path = item.get("path") if "path" in item else [item.get("field")]
-                if (("path" in item and "field" in item) or not path or any(type(step) not in (str, int) for step in path)
-                        or self._places().get(tuple(path)) != "list"):
+                if (("path" in item and "field" in item) or not path or any(type(step) not in (str, int) for step in path)):
+                    continue
+                path = resolved_place(self.index, self.occurrence_order, path)
+                if self._places().get(path) != "list":
                     continue
             else:
                 keys = iter(resolved_occurrence_keys(self.occurrence_order, target, occurrences))
@@ -589,23 +597,23 @@ class ArticlePiTools:
                             break  # Only the list is addressable.
                         path.append(key)
             self.failed_proposals.add(tuple(path))
-            if current_attempt:
+            if current_attempt and result.get("samePrintingAs") not in self.candidates:
                 self.attempt_failures.add(tuple(path))
 
     def _places(self):
         places = assemble_proposals(self.schema, self.candidates.values())["places"]
         if not self.attempt_failures:
             return places
-        # A rejected occurrence cannot invent a row. Its nearest empty list still has unfinished work.
+        # A refusal does not create an occurrence. Its nearest list represents that unfinished work.
+        lists = {path for path, state in places.items() if state == "list"}
         parents = {path[:i] for path in places for i in range(1, len(path))}
-        empty_lists = {path for path, state in places.items() if state == "list" and path not in parents}
         for path in self.attempt_failures:
             if places.get(path) == "unprocessed":
                 places[path] = "failed"
-            else:
+            elif path not in places or path in lists and path not in parents:
                 for length in range(len(path), 0, -1):
                     prefix = path[:length]
-                    if prefix in empty_lists:
+                    if prefix in lists:
                         places[prefix] = "failed"
                         break
         return places

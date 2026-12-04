@@ -20,6 +20,12 @@ Use plain ungrouped signed integers or decimals. Do not infer operands, count me
 Difference means left minus right; ratio means left divided by right. Return null if either operand is uncertain."""
 
 
+def scaled_or_parenthesized(text: str, start: int, end: int) -> bool:
+    """A percent unit or an enclosing pair of parentheses can change the magnitude's interpretation."""
+    before, after = _before(text, start), _after(text, end)
+    return after >= 0 and (text[after] in "%‰" or (before >= 0 and text[before] == "(" and text[after] == ")"))
+
+
 def operand_value(text: str, start: int, end: int, *, allow_grouped=False) -> Fraction:
     """Read an unscaled, unambiguous whole number at its canonical passage or cell offsets."""
     number = text[start:end]
@@ -39,8 +45,7 @@ def operand_value(text: str, start: int, end: int, *, allow_grouped=False) -> Fr
         value = Fraction(number.replace("−", "-").replace(",", "."))
     if not _bounded(text, start, end) or not _whole_number(text, start, end, number[0] in "+-−"):
         raise ValueError("operand is part of another number")
-    before, after = _before(text, start), _after(text, end)
-    if after >= 0 and (text[after] in "%‰" or (before >= 0 and text[before] == "(" and text[after] == ")")):
+    if scaled_or_parenthesized(text, start, end):
         raise ValueError("ambiguous sign or scaled operand")
     return value
 

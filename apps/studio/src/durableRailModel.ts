@@ -178,6 +178,7 @@ export function valueEvidenceLink(value: RetainedValue): ReviewEvidenceLink | nu
 
 function linkedModelValue(value: RetainedValue, link: EvidenceLink): unknown {
   if (!value.path.every((key, index) => link.resultPath[index] === key)) return undefined
+  if (link.alternativeValue !== undefined) return link.alternativeValue
   let leaf = value.modelValue
   for (const key of link.resultPath.slice(value.path.length)) {
     if (leaf === null || typeof leaf !== 'object' || !Object.hasOwn(leaf, key)) return undefined

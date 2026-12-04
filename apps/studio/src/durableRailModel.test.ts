@@ -366,8 +366,26 @@ it('keeps disagreements to check with their readings, and shows a chosen reading
   const chosen=durableRailRow(approved,null)
   expect(chosen.kind).toBe('approved')
   expect(chosen.value).toBe(false)
+  const link = {resultPath:saved.path, evidenceAnchorId:'a_p3_s0', verbatim:false, alternativeValue:false,
+    location:{textSpans:context,raw:'FALSE'}}
+  expect(durableRailRow({...approved,links:[link]},null).doubt).toBeNull()
+  expect(durableRailRow({...approved,links:[{...link,location:{textSpans:context,raw:'TRUE'}}]},null).doubt).toBeTruthy()
   expect(durableRailModel({values:[approved]} as DurablePage,null).counts).toMatchObject({toCheck:0,approved:1,required:1})
   expect(rowText(durableRailRow({...saved,correction:{decision:{action:'REJECTED'}} as RetainedValue['correction']},null))).toBe('false or true')
+})
+
+it('keeps alternative sources in the disagreement details until a researcher chooses a reading',()=> {
+  const values = [false,true]
+  const saved = value({modelValue:null,disagreement:[{path:[],alternatives:values.map(value=>({value,segments:['p1_s0']}))}]})
+  const links = values.map((reading,i)=>({resultPath:saved.path,evidenceAnchorId:`source-${i}`,alternativeValue:reading,verbatim:false}))
+  const evidence = links.map(link=>({anchorId:link.evidenceAnchorId,occurrenceIds:[],producer:{
+    path:saved.path,segment:'p1_s0',page:1,bbox_pt:null,verbatim:false,linked_by:'model' as const,
+    alternativeValue:link.alternativeValue,context:[{segment:'p1_s0',start:0,end:4}]}}))
+  for (const correction of [null,{decision:{action:'REJECTED'}} as RetainedValue['correction']]) {
+    const row = durableRailRow({...saved,links,evidence,correction},null)
+    expect(row.link).toBeNull()
+    expect(row.disagreement?.[0]?.alternatives.map(a=>a.evidence?.[0]?.anchorId)).toEqual(['source-0','source-1'])
+  }
 })
 
 it('names each scalar part of a composite value with its own link, and keys it back to its value',()=> {

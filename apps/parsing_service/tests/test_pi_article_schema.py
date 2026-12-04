@@ -131,6 +131,20 @@ def test_anchor_only_number_normalization_and_disambiguation():
         tools.execute("propose", {"field": "bad_int", "anchor": frag}, capture_id="num-5")
 
 
+@pytest.mark.parametrize("printing", ["12%", "12 ‰", "(12)", "( 12 )"])
+def test_printed_magnitude_with_scale_or_accounting_sign_is_contextual(printing):
+    p, = passages([f"Value {printing}."])
+    tools = ArticlePiTools(evidence([p]), schema({"id": "amount", "name": "amount", "type": "number"}))
+    _read_all(tools)
+    anchor = tools.execute("select_span", {"first": p.id, "text": "12"})["anchor"]
+    for proposal in ({}, {"value": 12}):
+        candidate = tools.execute("propose", {"field": "amount", "anchor": anchor, **proposal},
+                                  capture_id="materialize")["candidate"]
+        assert candidate["value"] == 12
+        assert candidate["evidence"]["verbatim"] is False
+        assert candidate["evidence"]["context"] and not candidate["evidence"].get("location")
+
+
 def test_explicit_measurement_with_attached_unit_and_unambiguous_grouped_calculation():
     p, = passages(["Depth 12m. Initial 1,250.5 m, final 800.0 m."])
     tools = ArticlePiTools(evidence([p]), schema(

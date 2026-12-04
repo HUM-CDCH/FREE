@@ -167,6 +167,22 @@ test('replays a committed compaction and resumes the projected request without c
   assert.deepEqual((await final.read('generate')).request, projected.request)
 })
 
+test('forced compaction summarizes a saved tool boundary smaller than the normal retained tail', async (t) => {
+  const before = worker(t)
+  await before.checkpoint()
+  before.reply(await before.read('generate'), assistant(['propose']))
+  before.reply(await before.read('tool'), feedback('saved'))
+  const entries = await before.checkpoint()
+  await before.kill()
+
+  const resumed = worker(t, { entries, compact: true })
+  assert.deepEqual(await resumed.checkpoint(), entries)
+  const summary = await resumed.read('generate')
+  assert.equal(summary.purpose, 'compaction')
+  resumed.reply(summary, assistant([]))
+  assert.equal((await resumed.checkpoint()).at(-1).type, 'compaction')
+})
+
 test('a mixed finish is refused and a narrative reply receives only one repair across process death', async (t) => {
   const child = worker(t)
   await child.checkpoint()

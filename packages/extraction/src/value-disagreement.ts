@@ -34,17 +34,22 @@ export function alternativeSources(links: DurableValue['evidence'] | undefined, 
   return evidence.length ? {evidence} : {}
 }
 
-/** Keep extracted links available in history. At a resolved place, only a link bound to the chosen reading supports it. */
+/** At a disputed place only a chosen reading has reviewed model Evidence. Its competitors remain in extracted history. */
 export function reviewedLinks<T extends {resultPath?: readonly (string | number)[]; alternativeValue?: unknown}>(value: {
   links?: readonly T[]; path: readonly (string | number)[]; node: SchemaNode; disagreement?: DurableValue['disagreement']
   correction?: {decision: {action: string; value?: unknown; choices?: unknown}} | null
 }): readonly T[] {
   const links = value.links ?? []
   const decision = value.correction?.decision
-  if (decision?.action !== 'APPROVED' || !decision.choices || !value.disagreement) return links
+  if (!value.disagreement) return links
+  if (decision?.action === 'REJECTED') return []
   const contested = new Set(value.disagreement.map(entry => JSON.stringify([...value.path, ...(schemaPathNames(value.node, entry.path) ?? [])])))
-  return links.filter(link => link.resultPath && (!contested.has(JSON.stringify(link.resultPath))
-    || link.alternativeValue !== undefined && link.alternativeValue === link.resultPath.slice(value.path.length).reduce<unknown>(resultPart, decision.value)))
+  return links.filter(link => {
+    if (!link.resultPath) return false
+    if (!contested.has(JSON.stringify(link.resultPath))) return link.alternativeValue === undefined
+    return decision?.action === 'APPROVED' && Boolean(decision.choices) && link.alternativeValue !== undefined
+      && link.alternativeValue === link.resultPath.slice(value.path.length).reduce<unknown>(resultPart, decision.value)
+  })
 }
 
 /** The value a researcher's decision gives its field: an edit, or the readings chosen at a Value Disagreement;

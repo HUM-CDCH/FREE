@@ -239,14 +239,14 @@ def materialize_from_span(
         if explicit_value is not None:
             if readings and Decimal(repr(explicit_value)) not in readings:
                 raise ValueError("proposed value differs from its canonical text")
-            return explicit_value, unambiguous
+            return explicit_value, unambiguous and not calculation.scaled_or_parenthesized(text, start, end)
         if not readings:
             raise ValueError("selected text is not a valid number")
         if not unambiguous:
             raise ValueError("selected number is ambiguous; pass value explicitly with anchor")
         (reading,) = readings
         value = _to_json_number(reading, kind)
-        return value, Decimal(repr(value)) == reading
+        return value, Decimal(repr(value)) == reading and not calculation.scaled_or_parenthesized(text, start, end)
 
     if kind in {"boolean", "date"}:
         if kind == "date":
@@ -338,6 +338,13 @@ def _intersect(left, right):
     return any(s == t and a < d and c < b for s, a, b in left for t, c, d in right)
 
 
+class RepeatedPrinting(ValueError):
+    def __init__(self, previous):
+        super().__init__("This printing already belongs to another occurrence. Reuse its key, select another "
+                         "printing, or identify both rows with distinct row evidence.")
+        self.previous = previous
+
+
 class OccurrenceEvidence:
     """Compare canonical printings at one leaf and justify shared evidence at the first differing list level."""
 
@@ -402,17 +409,23 @@ class OccurrenceEvidence:
         if a == b and a:
             if equal_values or a_literal and b_literal:
                 return True
-            # A single calendar token can admit conflicting interpretations. A common narrative or
-            # a common set of premises alone does not make different inferred values one printing.
+            # One ambiguous numeric or calendar token can support competing readings.
+            # A common narrative or set of premises alone does not make two values one printing.
             if len(a) == 1 and left.get("anchor") and right.get("anchor"):
                 segment, start, end = a[0]
                 token = self.evidence.by_id(segment).text[start:end]
-                dates = [parse_supported_date(c["value"]) if isinstance(c["value"], str) else None for c in (left, right)]
+                values = (left["value"], right["value"])
+                if all(type(value) in (int, float) for value in values):
+                    readings, _ = parse_number_readings(token)
+                    return all(Decimal(repr(value)) in readings for value in values)
+                dates = [parse_supported_date(value) if isinstance(value, str) else None for value in values]
                 if all(dates):
                     parts = token.replace("/", "-").replace(".", "-").split("-")
                     if len(parts) == 3 and all(0 < len(x) <= 4 and x.isascii() and x.isdigit() for x in parts):
-                        printed = sorted(int(x) for x in parts)
-                        return all(printed == sorted(int(x) for x in date.split("-")) for date in dates)
+                        printed = sorted(int(part) for part in parts)
+                        return all(printed == sorted(map(int, date.split("-")))
+                                   or date[2:4] in parts and printed == sorted(map(int, date[2:].split("-")))
+                                   for date in dates)
             return False
         if a_literal and b_literal or not equal_values:
             return False
@@ -439,16 +452,20 @@ class OccurrenceEvidence:
         if any(len(ref["spans"]) != 1 or ref["spans"][0]["segment"] != segment for ref in (left, right)):
             return False
         rows = [self._cell(ref) for ref in (left, right)]
-        if any(not cell or cell.role in {"column_header", "row_section"} for cell in rows):
+        if any(not cell or cell.role == "row_section" for cell in rows):
             return False
         first, last = sorted(rows, key=lambda cell: cell.row)
         if first.row + first.rowspan <= last.row:
-            return (header.role in {"column_header", "row_section"} and header.row < first.row
-                    or header.row <= first.row and last.row < header.row + header.rowspan)
-        # In a transposed table, a marked row header can be shared by disjoint column occurrences.
+            return all(cell.role != "column_header" for cell in rows) and (
+                header.role in {"column_header", "row_section"} and header.row < first.row
+                or header.row <= first.row and last.row < header.row + header.rowspan)
+        # A transposed attribute can span both identified columns or label them on their row.
         first, last = sorted(rows, key=lambda cell: cell.column)
-        return (header.role == "row_header" and first.column + first.colspan <= last.column
-                and header.column < first.column and first.row == last.row == header.row)
+        if first.row != last.row or first.column + first.colspan > last.column:
+            return False
+        return (header.column <= first.column and last.column + last.colspan <= header.column + header.colspan
+                or header.role == "row_header" and header.column + header.colspan <= first.column
+                and header.row <= first.row < header.row + header.rowspan)
 
     def _whole_label(self, claim, spans):
         if type(claim["value"]) in (int, float) and self._printing(claim)[1]:
@@ -503,8 +520,9 @@ class OccurrenceEvidence:
                 continue
             level = next(i for i, (a, b) in enumerate(zip(keys, other_keys)) if a != b)
             if not self._distinct_rows(path, level, candidate, other):
-                raise ValueError("This printing already belongs to another occurrence. Reuse its key, select another "
-                                 "printing, or identify both rows with distinct row evidence.")
+                already_read = (scalar_key(candidate["value"]) == scalar_key(other["value"])
+                                and self._printing(candidate)[0] == self._printing(other)[0])
+                raise RepeatedPrinting(other["id"] if already_read else None)
         previous.append(candidate)
 
 

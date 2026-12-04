@@ -23,6 +23,7 @@ def test_worker_deadline_kills_and_unblocks_both_protocol_pipes(body, outgoing):
     ("not JSON: PRIVATE CONTENT", "invalid protocol JSON"),
     ('{"type":"error","error":"PRIVATE CONTENT"}', "SDK reported a session failure"),
     ('{"type":"error","error":"Nothing to compact (session too small)"}', "session failure: Nothing to compact"),
+    ('{"type":"error","error":"Summarization attempted to call a tool"}', "session failure: Summarization attempted"),
     ('{"type":"error","error":"Already compacted: PRIVATE CONTENT"}', "session failure$"),
     ('{"type":"error","error":{"document":"PRIVATE CONTENT"}}', "session failure$"),
     ("[]", "invalid protocol envelope"),

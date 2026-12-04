@@ -17,8 +17,6 @@ from kei_exp.kie.extract.pi_strings import require_storable
 from kei_exp.kie.extract.pi_vllm import POLICY as VLLM_POLICY
 
 POLICY = "ollama:qwen2.5:utf8-v1"
-# Reserve room for the tool name, arguments and stop tokens on a nearly full vLLM turn.
-MIN_STRUCTURED_OUTPUT = 64
 
 
 def count_vllm(provider, request, context_tokens):
@@ -84,7 +82,7 @@ def prepare_turn(lease, turn: int, request: dict, purpose: str = "turn") -> dict
                 raise Boundary()
             verify_model(provider, pin["resources"])
             room = context - count(request)
-            if reserve < 2 or room < min(MIN_STRUCTURED_OUTPUT, reserve):
+            if reserve < 2 or room < reserve:
                 if purpose == "compaction" or reserve < 2:
                     raise ValueError("Pi lacks output context for a useful summary or tool call")
                 return {"compact": True}
@@ -107,17 +105,15 @@ def prepare_turn(lease, turn: int, request: dict, purpose: str = "turn") -> dict
             request, examples, omissions = compose_guidance(selection["schemaTree"], capture["candidates"], request,
                                                            count=count, ctx=context, reserve=reserve)
         prompt = count(request)
-        if policy == VLLM_POLICY and (reserve < 2 or context - prompt < min(MIN_STRUCTURED_OUTPUT, reserve)):
+        if policy == VLLM_POLICY and (reserve < 2 or prompt + reserve > context):
             # A plan can exist without an input if a process died while composing it.
             # Its assigned purpose is immutable, even when the resumed count is unusable.
             raise ValueError("Pi lacks output context for the assigned turn")
         if prompt + reserve > context:
-            # max_tokens is a ceiling. Preserve the whole transcript and give the model the
-            # remaining context rather than failing merely because its configured maximum is large.
+            # The Ollama byte bound includes max_tokens itself. Recount the adjusted wire.
             reserve = max(1, context - prompt)
             request = {**request, "max_tokens": reserve}
-            if policy == POLICY:  # the Ollama bound counts even the digits in max_tokens
-                prompt = count(request)
+            prompt = count(request)
         if prompt + reserve > context:
             raise ValueError("Pi turn exceeds the pinned context budget")
         budget = {"counted": prompt, "context": context, "reserve": reserve}

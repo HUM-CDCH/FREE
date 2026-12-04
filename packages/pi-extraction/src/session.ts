@@ -314,10 +314,23 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
     // A compaction record as leaf means its approved result was already applied.
     if (start.compact && leaf?.type !== 'compaction') {
       purpose = 'compaction'
-      await session.compact(
+      const instructions =
         'Preserve the requested field IDs, unread source cursors, saved candidate and evidence references, ' +
-          'conflicts, and unresolved fields. Use status to recover current coverage before finishing.',
-      )
+        'conflicts, and unresolved fields. Use status to recover current coverage before finishing.'
+      try {
+        await session.compact(instructions)
+      } catch (error) {
+        // The SDK can keep the entire short history even when the exact wire is full.
+        // This refusal precedes generation and therefore consumes no capture ordinal.
+        if (
+          !(error instanceof Error) ||
+          error.message !== 'Nothing to compact (session too small)'
+        ) throw error
+        session.settingsManager.applyOverrides({
+          compaction: { keepRecentTokens: 1 },
+        })
+        await session.compact(instructions)
+      }
       purpose = 'turn'
       await checkpoint()
     }
