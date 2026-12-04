@@ -40,9 +40,11 @@ def test_anchor_only_verbatim_multi_segment_skips_furniture_and_stays_compact():
         "first": p1.id, "last": p2.id, "prefix": "Amphora neck", "suffix": "stamped handle."}}]}, capture_id="inline")
     assert inline["candidates"] == [candidate]
     # The canonical selection is authoritative even when the optional transcription contains a typo.
-    corrected = tools.execute("propose", {"field": "desc", "anchor": anchor, "value": "Amphroa"},
+    corrected = tools.execute("propose", {"field": "desc", "anchor": anchor, "value": expected.replace("Amphora", "Amphroa")},
                               capture_id="typo")["candidate"]
     assert corrected["id"] == candidate["id"] and corrected["value"] == expected
+    with pytest.raises(ValueError, match="supplied quote differs"):
+        tools.execute("propose", {"field": "desc", "anchor": anchor, "value": "A painted bowl."}, capture_id="wrong-span")
     assert candidate["evidence"]["verbatim"] is True
     assert candidate["evidence"]["location"] == {
         "raw": expected,
@@ -52,7 +54,7 @@ def test_anchor_only_verbatim_multi_segment_skips_furniture_and_stays_compact():
         ],
     }
     feedback = tool_feedback("propose", {"ok": True, "value": receipt}, allowance=512)
-    assert feedback == {"candidate": {"id": candidate["id"]}}
+    assert feedback == {"saved": 1}
     assert read_wire_size(feedback) <= 512
 
     restored = ArticlePiTools(evidence([p1, header, p2]), schema({"id": "desc", "name": "description", "type": "verbatim-string"}))
@@ -135,12 +137,23 @@ def test_explicit_measurement_with_attached_unit_and_unambiguous_grouped_calcula
         {"id": "depth", "name": "depth", "type": "integer"},
         {"id": "delta", "name": "delta", "type": "number", "evidencePolicy": "derived", "calculation": "difference"}))
     _read_all(tools)
-    depth = tools.execute("propose", {"items": [{"field": "depth", "value": 12,
-                          "anchor": {"first": p.id, "text": "12"}}]}, capture_id="measured")["candidates"][0]
-    assert depth["value"] == 12 and depth["evidence"]["context"] and "location" not in depth["evidence"]
+    for args in ({}, {"value": 12}):
+        depth = tools.execute("propose", {"items": [{"field": "depth", **args,
+                              "anchor": {"first": p.id, "text": "12"}}]}, capture_id="measured")["candidates"][0]
+        assert depth["value"] == 12 and depth["evidence"]["context"] and "location" not in depth["evidence"]
     anchors = [tools.execute("select_span", {"first": p.id, "text": printed})["anchor"] for printed in ("1,250.5", "800.0")]
     delta = tools.execute("propose", {"items": [{"field": "delta", "operands": anchors}]}, capture_id="computed")
     assert delta["candidates"][0]["value"] == 450.5
+
+
+@pytest.mark.parametrize("printed", ["12e3", "12E+3", "12e−3"])
+def test_scientific_mantissa_is_not_an_attached_unit(printed):
+    passage, = passages(["Depth " + printed])
+    tools = ArticlePiTools(evidence([passage]), schema({"id": "d", "name": "depth", "type": "integer"}))
+    _read_all(tools)
+    with pytest.raises(ValueError, match="fragment"):
+        tools.execute("propose", {"items": [{"field": "d", "value": 12,
+            "anchor": {"first": passage.id, "text": "12"}}]}, capture_id="exponent")
 
 
 def test_anchor_only_date_normalization_and_validation():
@@ -372,7 +385,7 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
 
 
 def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_after_restore():
-    p, = passages(["Ostia"])
+    p, = passages(["Ostia 12"])
     source = evidence([p])
     tree = Schema.model_validate({"recordScope": "document", "recordDescription": "Sites", "schemaNodes": [
         {"id": "sites", "name": "sites", "type": "array", "children": [
@@ -409,16 +422,24 @@ def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_afte
     ]:
         with pytest.raises(ValueError):
             tools.execute("finish", {"absentFields": absent_fields, "completeLists": lists})
-    args = {"absentFields": absent, "completeLists": complete}
+    with pytest.raises(ValueError, match="unresolved failed proposals"):
+        tools.execute("finish", {"absentFields": absent, "completeLists": complete})
+    select = {"first": p.id, "text": "12"}
+    anchor = tools.execute("select_span", select)
+    correction = {**failed, "anchor": anchor["anchor"]}
+    corrected = tools.execute("propose", correction, capture_id="repair")
+    args = {"absentFields": [], "completeLists": complete}
     receipt = tools.execute("finish", args)
     restored = ArticlePiTools(source, tree)
     restored.restore("read", {"segment": p.id}, read)
     restored.restore("propose", site, proposal)
     restored.observe_failure("propose", batch, refusal)
+    restored.restore("select_span", select, anchor)
+    restored.restore("propose", correction, corrected)
     restored.restore("finish", args, receipt)
     result = restored.artifact()
     assert result == tools.artifact()
-    assert result["records"] == [{"sites": [{"name": "Ostia", "notes": None, "depth": None}], "tags": None}]
+    assert result["records"] == [{"sites": [{"name": "Ostia", "notes": None, "depth": 12}], "tags": None}]
     assert result["completeness"] == {"processing": True, **args, "failedProposals": absent}
 
 

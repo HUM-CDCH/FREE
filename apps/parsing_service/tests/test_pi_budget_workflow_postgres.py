@@ -26,6 +26,8 @@ def test_failed_attempt_keeps_snapshot_and_selection_on_app_retry(database, coor
     tree = {"recordScope": "document", "recordDescription": "Trial", "schemaNodes": [
         {"id": "tags", "name": "tags", "type": "array", "itemType": "string"},
         {"id": "missing", "name": "missing", "type": "string"},
+        {"id": "group", "name": "group", "type": "object", "children": [
+            {"id": "child", "name": "child", "type": "string"}]},
         {"id": "label", "name": "label", "type": "string", "valueSource": "document"},
     ]}
     models = {"fields": "instruct", "reasoning": "instruct"}
@@ -39,16 +41,17 @@ def test_failed_attempt_keeps_snapshot_and_selection_on_app_retry(database, coor
     extraction = ids["extraction"]
     read = [("read", "read", {"segment": segment})]
     proposal = [("proposal", "propose", {"field": "tags", "occurrence": "first", "segment": segment, "value": "Observed"})]
-    invalid = [("invalid", "propose", {"field": "missing", "anchor": "unknown"})]
+    invalid = [("invalid", "propose", {"field": "missing", "anchor": "unknown"}),
+               ("invalid-child", "propose", {"field": "child", "anchor": "unknown"})]
     incomplete = [("attempt-end", "finish", {"outcome": outcome})]
-    complete = [("done", "finish", {"completeLists": [["tags"]], "absentFields": ["missing", "label"]})]
+    complete = [("done", "finish", {"completeLists": [["tags"]], "absentFields": ["missing", "group", "label"]})]
     script = [read, proposal]
     if outcome == "partial":
         script += [incomplete, complete]
     elif outcome == "failed":
         script = [invalid, incomplete, read, proposal, complete]
 
-    with model_server(segment, segment, script=script) as (url, calls, _), psycopg.connect(database, autocommit=True) as db:
+    with model_server(segment, segment, script=script) as (url, calls, wires), psycopg.connect(database, autocommit=True) as db:
         env = {**os.environ, "KEI_SYSTEM_DATABASE_URL": coordination_database, "KEI_RUNS": str(root),
                "KEI_EXTRACT_PROVIDER": "vllm", "KEI_EXTRACT_URL": url, "KEI_EXTRACT_MODEL": MODEL, "PYTHONUNBUFFERED": "1"}
         proc = subprocess.Popen([sys.executable, "-m", "kei_exp.workflows.cli", "worker", "--slot", "pi-attempt-test"],
@@ -81,13 +84,15 @@ def test_failed_attempt_keeps_snapshot_and_selection_on_app_retry(database, coor
                 assert page()["exported"]["records"][0]["tags"] == ["Observed"]
             if outcome != "budget":
                 assert observed["missing"]["processing"] == ("failed" if outcome == "failed" else "unprocessed")
+                assert observed["group"]["processing"] == observed["missing"]["processing"]
                 assert observed["label"]["processing"] == "unprocessed"
                 assert not coverage["finalizedAttempt"]["complete"] and not coverage.get("completedDocumentFields")
                 diagnostic = coverage["diagnostics"]["completeness"]
                 assert diagnostic["outcome"] == outcome and not diagnostic["processing"]
                 if outcome == "failed":
-                    assert diagnostic["nextUnread"]["segment"] == segment and diagnostic["failedProposals"] == [["missing"]]
-                    assert diagnostic["failedPlaces"] == [["missing"]]
+                    assert diagnostic["nextUnread"]["segment"] == segment
+                    for key in ("failedProposals", "failedPlaces"):
+                        assert {tuple(path) for path in diagnostic[key]} == {("missing",), ("group", "child")}
                     assert observed["tags"]["processing"] == "unprocessed"
                 chunks = db.execute("""SELECT manifest->>'entriesJson' FROM extraction_runtime.plan
                     WHERE "extractionId"=%s AND starts_with(stage,'pi-session:turn:')
@@ -107,7 +112,11 @@ def test_failed_attempt_keeps_snapshot_and_selection_on_app_retry(database, coor
             else:
                 run(str(retry), "COMPLETED")
                 assert "attempt-end" in calls[before] and len(calls) == len(script)
-                assert page()["exported"]["records"] == [{"tags": ["Observed"], "missing": None}]
+                resumed = json.loads(wires[before])["messages"]
+                cue = next(m for m in resumed if m.get("tool_call_id") == "attempt-end")
+                assert json.loads(cue["content"]) == {"attemptOutcome": outcome,
+                    "onRetry": "Resume extraction. Use status to find unread source and unresolved fields."}
+                assert page()["exported"]["records"] == [{"tags": ["Observed"], "missing": None, "group": None}]
             assert db.execute("""SELECT count(*) FROM extraction_runtime.plan WHERE "extractionId"=%s
                                  AND starts_with(stage,'pi-admission:')""", (extraction,)).fetchone() == (len(calls),)
         finally:

@@ -261,16 +261,23 @@ def _conform_field(value: Any, node: Node, path=(), disputed=frozenset()) -> Any
         if not isinstance(value, list):
             return None
         # A reviewed array index and its evidence address the original occurrence, including preceding empty slots.
-        fixed = any(p[:len(path)] == path and len(p) > len(path) and isinstance(p[len(path)], int) for p in disputed)
+        last_fixed = max((p[len(path)] for p in disputed if p[:len(path)] == path and len(p) > len(path)
+                          and isinstance(p[len(path)], int)), default=-1)
+        if last_fixed >= 0:
+            populated = (lambda v: isinstance(v, dict)) if node.item_type is None else (
+                lambda v: v is not None and (not isinstance(v, str) or v.strip()))
+            # Keep indices up to the last addressable occurrence. Trailing blanks have no review or evidence target.
+            last = max((i for i, member in enumerate(value) if populated(member)), default=-1)
+            value = value[:max(last, last_fixed) + 1]
         if node.item_type is not None:
             kept = [item if item is not None and (not isinstance(item, str) or item.strip()) else None for item in value]
-            if not fixed:
+            if last_fixed < 0:
                 kept = [item for item in kept if item is not None]
         else:
             kept = []
             for i, item in enumerate(value):
                 if not isinstance(item, dict):
-                    if not fixed:
+                    if last_fixed < 0:
                         continue
                     item = {}
                 kept.append({child.name: _conform_field(item.get(child.name), child, (*path, i, child.name), disputed)

@@ -43,8 +43,8 @@ export function reviewedLinks<T extends {resultPath?: readonly (string | number)
   const decision = value.correction?.decision
   if (decision?.action !== 'APPROVED' || !decision.choices || !value.disagreement) return links
   const contested = new Set(value.disagreement.map(entry => JSON.stringify([...value.path, ...(schemaPathNames(value.node, entry.path) ?? [])])))
-  return links.filter(link => !link.resultPath || !contested.has(JSON.stringify(link.resultPath))
-    || link.alternativeValue !== undefined && link.alternativeValue === link.resultPath.slice(value.path.length).reduce<unknown>(resultPart, decision.value))
+  return links.filter(link => link.resultPath && (!contested.has(JSON.stringify(link.resultPath))
+    || link.alternativeValue !== undefined && link.alternativeValue === link.resultPath.slice(value.path.length).reduce<unknown>(resultPart, decision.value)))
 }
 
 /** The value a researcher's decision gives its field: an edit, or the readings chosen at a Value Disagreement;

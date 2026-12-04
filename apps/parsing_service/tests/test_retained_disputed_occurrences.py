@@ -91,3 +91,66 @@ def test_empty_members_before_nested_disputes_keep_coordinates_through_conform()
     assert conform(raw, tree.nodes, disputed={("tags", 1), ("rows", 1, "label")}) == {
         "tags": [None, None, "Jar"], "rows": [{"label": None}, {"label": None}]}
     assert conform(raw, tree.nodes) == {"tags": ["Jar"], "rows": [{"label": None}]}
+
+
+@pytest.mark.parametrize("date,material,tags", [("third", None, ["a", "b"]), ("first", "bronze", ["a", "b"]),
+                                                ("first", None, ["b", "a", "c"])])
+def test_one_confirmed_object_printing_is_merged_leaf_by_leaf_across_a_reread(date, material, tags):
+    obj = {"id": "finds", "name": "finds", "type": "array", "children": [
+        {"id": n, "name": n, **({"type": "array", "itemType": "string"} if n == "tags" else {"type": "string"})}
+        for n in ("identifier", "date", "material", "tags")]}
+    old = [{"identifier": "F1", "date": None, "material": None, "tags": ["a", "b"]}]
+    new = [{"identifier": "F1", "date": date, "material": material, "tags": tags}]
+    choices = [{"path": ["0", "date"], "alternatives": [{"value": v, "segments": ["p1_s0"]} for v in ("first", "other")]}]
+    origin = {**link(0, 0, 2), "path": ["records", 0, "finds", 0, "identifier"]}
+    result, saved, conflicts = retained.adopted(obj, old, choices, new, [], reread=True, occurrence_links=([origin], [origin]))
+    assert result == [{"identifier": "F1", "date": None, "material": material,
+                       "tags": ["a", "b", "c"] if len(tags) == 3 else ["a", "b"]}]
+    assert saved == choices
+    assert conflicts == ([{"path": ["0", "date"], "historical": None, "proposed": "third"}] if date == "third" else [])
+
+
+def test_disjoint_reread_cannot_borrow_untagged_historical_evidence_from_a_disputed_place():
+    value, _ = publish_reread([None], [dispute(0, "clay", "rim")],
+                              [link(0, 0, 4), link(0, 10, 13)], ["clay"], [], [link(0, 30, 34)])
+    assert value["modelValue"] == [None, "clay"]
+    assert value["evidence"][-1]["producer"]["path"][-1] == 1
+    assert "alternativeValue" not in value["evidence"][-1]["producer"]
+
+
+def test_distinct_ordinary_locations_at_a_single_field_path_survive_adoption():
+    first = link(0, 0, 4)
+    other = link(0, 30, 34)
+    old = {"node": NODE, "grounding": "provisional", "evidence": [
+        {"anchorId": "a_p1_s0", "occurrenceIds": [], "producer": entry} for entry in (first, other)]}
+    result = retained._adopted_evidence(old, NODE, 0, [first], [], [((0,), (0,))])
+    assert [entry["producer"] for entry in result] == [first, other]
+
+
+def test_trailing_unused_members_after_a_dispute_are_removed_from_both_array_shapes():
+    tree = Schema.model_validate({"recordDescription": "List", "schemaNodes": [
+        NODE, {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "label", "name": "label", "type": "string"}]}]})
+    fields = {"tags": [None, "Roman", " ", None], "rows": [{"label": None}, " ", None]}
+    assert conform(fields, tree.nodes, disputed={("tags", 0), ("rows", 0, "label")}) == {
+        "tags": [None, "Roman"], "rows": [{"label": None}]}
+
+
+def test_reordered_parent_and_nested_disputed_list_merge_at_the_saved_coordinates():
+    node = {"id": "rows", "name": "rows", "type": "array", "children": [
+        {"id": "id", "name": "id", "type": "string"}, NODE]}
+    earlier = [{"id": "A", "tags": []}, {"id": "B", "tags": [None, "jar"]}]
+    new = [{"id": "B", "tags": ["jar", "clay", "new"]}]
+    held = [{"path": ["1", "tags", "0"], "alternatives": dispute(0, "clay", "rim")["alternatives"]}]
+    def at(path, start, end, alt=None):
+        return {**link(0, start, end, alt), "path": ["records", 0, "rows", *path]}
+    old_links = [at([1, "id"], 0, 1), at([1, "tags", 0], 10, 14, "clay"), at([1, "tags", 0], 20, 23, "rim")]
+    new_links = [at([0, "id"], 0, 1), at([0, "tags", 1], 10, 14)]
+    matched, fresh = [], []
+    actual, saved, proposals = retained.adopted(node, earlier, held, new, [], reread=True,
+                                               occurrence_links=(old_links, new_links),
+                                               matched_subtrees=matched, fresh_subtrees=fresh)
+    assert actual == [earlier[0], {"id": "B", "tags": [None, "jar", "new"]}]
+    assert saved == held and not proposals
+    assert ((0, "tags", 1), (1, "tags", 0)) in matched
+    assert fresh == [((0, "tags", 2), (1, "tags", 2))]

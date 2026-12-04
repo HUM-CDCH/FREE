@@ -156,8 +156,15 @@ The matrix declares `commit`, `schedule` as `[case, arm]` pairs, `context`,
 `maxAttempts`, `temperature`, `thinking`, `timeoutSeconds` and `inputs[case]` with
 `source` (canonical digest), `schema` and `gold` (SHA-256 of exact file bytes).
 The scorer also compares the schema parsed by the worker and its selection pins.
-Earlier cells derive the deadline from the preregistration. Newly collected
-cells store it directly and record the tracked checkout revision when Git is available. The methods apply their native completion caps within
+New registered cells must record the requested commit and a clean checkout before
+and after extraction, including untracked files under the Parsing Service, Studio,
+packages, scripts and root dependency configuration. Unrelated paths stay outside
+the check. The ordinary pilot can run without Git. The original development matrix
+predates this observation. Its precise registration file has SHA-256
+`c9a875fb96bce767203e915d27a15111e0cf66d20247fb65dac0045a94c0757a`.
+Only those archived cells may derive the deadline and code identity from the
+registration. The report marks them `legacy-registration-only`.
+The methods apply their native completion caps within
 the common per-cell deadline, request limit and serving context.
 
 For `kind: occurrences`, provide `provenance`, the ordered `rowPath` and the

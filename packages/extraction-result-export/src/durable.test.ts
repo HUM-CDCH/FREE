@@ -218,6 +218,19 @@ test('chosen values stay typed and exported with their review status',()=> {
     assert.equal(buildDurableEvidenceTable([decided]).rows[0]['Reviewed value'],action==='REJECTED'?null:1827);
   }
 });
+test('a historical unbound source stays in extracted evidence after a reading is chosen', () => {
+  const prior = disputed(year);
+  const [row] = buildDurableEvidenceTable([{
+    ...prior,
+    links: [{ resultPath: prior.path, evidenceAnchorId: "a_p3_s0" }, { evidenceAnchorId: "a_p9_s1" }],
+    correction: { decision: { action: "APPROVED", value: 1827, choices: [{ path: [], value: 1827 }] } },
+  }]).rows;
+  assert.equal(row["Reviewed value"], 1827);
+  assert.equal(row["Extracted evidence anchors"], "a_p3_s0, a_p9_s1");
+  assert.equal(row["Evidence anchors"], null);
+  assert.equal(row.Evidence, "Not checked");
+});
+
 test('generated review columns never overwrite actual field names, even across a batch registry',()=> {
   const values=[disputed(),saved(1,{id:'actual',name:'title (review)',type:'string'},'Actual field')];
   const table=buildDurableExportTable(values,root);

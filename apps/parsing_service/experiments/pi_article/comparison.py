@@ -10,26 +10,53 @@ from time import monotonic
 
 ARMS = ('article', 'pi', 'pi-explicit-value', 'pi-single-item')
 
+# Only these pre-attestation registration bytes identify the archived development cells.
+LEGACY_REGISTRATION_SHA256 = 'c9a875fb96bce767203e915d27a15111e0cf66d20247fb65dac0045a94c0757a'
+EXECUTION_INPUTS = ('apps/parsing_service', 'apps/studio', 'packages', 'scripts', 'package.json',
+                    'pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', '.gitmodules')
+
+
+def checkout_pin(checkout):
+    """Observe Git when available. Run cleanliness is required only by registered scoring."""
+    import subprocess
+    try:
+        revision = subprocess.run(['git', 'rev-parse', '--show-toplevel', 'HEAD'], cwd=checkout, capture_output=True, check=True)
+        root, commit = revision.stdout.decode().splitlines()
+        if Path(root).resolve() != Path(checkout).resolve():
+            return None
+        status = subprocess.run(['git', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', *EXECUTION_INPUTS],
+                                cwd=checkout, capture_output=True, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {'commit': commit, 'clean': not status.stdout}
+
 
 def configure_pi(arm):
     """These ablations exist only in the comparison worker, never in an admitted product method."""
     from kei_exp.kie.extract import pi_bridge
+    current = pi_bridge.ArticlePiTools
+    original, product_instructions = getattr(current, 'comparison_baseline', (current, pi_bridge.INSTRUCTIONS))
+    pi_bridge.ArticlePiTools, pi_bridge.INSTRUCTIONS = original, product_instructions
     if arm not in ('pi-explicit-value', 'pi-single-item'):
         return
-    original = pi_bridge.ArticlePiTools
     single = arm == 'pi-single-item'
-    instruction = ('Use the flat, single-item arguments for each propose call.' if single else
+    instruction = ('Use flat, single-item arguments for each propose call.' if single else
                    'Supply the typed value explicitly for each literal proposal, including when you use an anchor.')
-    pi_bridge.INSTRUCTIONS += ' For this experiment the following instruction takes precedence: ' + instruction
+    instructions = product_instructions.replace('in propose.items', 'with individual propose calls') if single else product_instructions
+    pi_bridge.INSTRUCTIONS = f'{instructions} {instruction}'
 
     class Ablation(original):
+        comparison_baseline = original, product_instructions
         definitions = []
         for tool in original.definitions:
             if tool['name'] == 'propose':
-                spec = tool['parameters']
+                spec, description = tool['parameters'], tool['description']
                 if single:
                     spec = spec['properties']['items']['items']
-                tool = {**tool, 'parameters': spec, 'description': f"{tool['description']} {instruction}"}
+                    description = description.replace('Save items together.', 'Save one item per call.')
+                else:
+                    description = description.replace('omit value', 'supply its typed value')
+                tool = {**tool, 'parameters': spec, 'description': description}
             definitions.append(tool)
 
         def execute(self, name, arguments, **options):
@@ -148,7 +175,7 @@ def telemetry(rows, started, ended):
 
 
 
-def save_cell(conn, extraction, arm, pin, state, run, schema, output, started, ended, model, deadline):
+def save_cell(conn, extraction, arm, pin, state, run, schema, output, started, ended, model, deadline, code_at_start):
     from kei_exp.kie.extract.durable import digest
 
     rows = [json.loads(p.read_bytes()) for p in sorted(output.glob('request-*.json'))]
@@ -171,14 +198,10 @@ def save_cell(conn, extraction, arm, pin, state, run, schema, output, started, e
         raise ValueError('completed extraction lacks its captured final artifact')
     pins = {'generation': run.generation, 'digest': run.digest, 'run_id': run.run_id, 'schema': digest(schema),
             'model': model, 'configuration': pin, 'temperature': 0, 'thinking': False, 'deadlineSeconds': deadline}
-    from shutil import which
-    import subprocess
-    if which('git'):
-        checkout = Path(__file__).resolve().parent
-        revision = subprocess.run(['git', 'rev-parse', '--verify', 'HEAD'], cwd=checkout, text=True, capture_output=True)
-        if revision.returncode == 0:
-            pins['commit'] = revision.stdout.strip()
-            pins['trackedCodeChanges'] = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=checkout).returncode != 0
+    code_at_finish = checkout_pin(Path(__file__).resolve().parents[4])
+    if code_at_start:
+        pins['commit'] = code_at_start['commit']
+        pins['cleanExecutionInputs'] = code_at_start['clean'] and code_at_finish == code_at_start
     snapshot_log = output / 'private-snapshots.jsonl'
     snapshots = [json.loads(row) for row in snapshot_log.read_text().splitlines()] if snapshot_log.exists() else []
     last = conn.execute('''SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=%s
@@ -274,18 +297,18 @@ def _span_addresses(source, link):
         if spans[0]['segment'] != segment:
             return []
         addresses = []
-        for span in spans:
+        for index, span in enumerate(spans):
             p = source.by_id(span['segment'])
             a, b = span['start'], span['end']
             if type(a) is not int or type(b) is not int or not 0 <= a < b <= len(p.text):
                 return []
             cid = None
-            if cell and p.id == segment:
+            if cell and index == 0:
                 if not cell.start <= a < b <= cell.end:
                     return []
                 cid = cell.cell_id
             elif p.table:
-                matching = [c.cell_id for c in p.table.cells if (c.start, c.end) == (a, b)]
+                matching = [c.cell_id for c in p.table.cells if c.start <= a < b <= c.end]
                 cid = matching[0] if len(matching) == 1 else None
             addresses.append((p.id, a, b, cid))
         return addresses
@@ -463,7 +486,7 @@ def _registered_scores(source, gold, rubric, cell):
 
 
 def registered_compare(source, gold, rubric, cells, registration, case, *, gold_sha, schema_sha, schema,
-                       class_reference=None, class_reference_sha=None):
+                       class_reference=None, class_reference_sha=None, registration_sha=None):
     from kei_exp.kie.extract.durable import digest
 
     if len(cells) < 2 or len({c['arm'] for c in cells}) != len(cells):
@@ -471,11 +494,14 @@ def registered_compare(source, gold, rubric, cells, registration, case, *, gold_
     scheduled = {arm for name, arm in registration['schedule'] if name == case}
     pins = cells[0]['pins']
     registered = registration['inputs'][case]
+    legacy = (registration_sha == LEGACY_REGISTRATION_SHA256 and registration['commit'] == '633e1a98b6e725f56d52e277a00cb1f6d0e47f02' and
+              not any(k in pins for k in ('commit', 'deadlineSeconds', 'trackedCodeChanges', 'cleanExecutionInputs')))
+    if not legacy and (not pins.get('commit') or pins['commit'] != registration['commit'] or pins.get('cleanExecutionInputs') is not True):
+        raise ValueError('registered comparison requires an attested commit and clean execution inputs')
     if (any(c['arm'] not in scheduled or c['pins'] != pins for c in cells)
             or (source.generation, source.digest, source.run_id) != (pins['generation'], pins['digest'], pins['run_id'])
             or (source.digest, gold_sha, schema_sha) != (registered['source'], registered['gold'], registered['schema'])
-            or pins.get('commit', registration['commit']) != registration['commit'] or pins.get('trackedCodeChanges')
-            or digest(schema) != pins['schema'] or pins.get('deadlineSeconds', registration['timeoutSeconds']) != registration['timeoutSeconds']
+            or digest(schema) != pins['schema'] or (not legacy and pins.get('deadlineSeconds') != registration['timeoutSeconds'])
             or (pins['configuration']['maxAttempts'], pins['configuration']['contextTokens'], pins['temperature'], pins['thinking'])
             != (registration['maxAttempts'], registration['context'], registration['temperature'], registration['thinking'])):
         raise ValueError('reference, source, schema, deadline or model budgets differ from the preregistration')
@@ -488,6 +514,7 @@ def registered_compare(source, gold, rubric, cells, registration, case, *, gold_
     if rubric['kind'] == 'occurrences' and (source.generation, source.digest) != (gold['sourceGeneration'], gold['sourceDigest']):
         raise ValueError('occurrence gold refers to another source')
     return {'case': case, 'commit': registration['commit'], 'provenance': rubric['provenance'],
+            'codeAttestation': 'legacy-registration-only' if legacy else 'clean-execution-inputs-at-start-and-finish',
             'deadlineSeconds': registration['timeoutSeconds'], 'conditions': {c['arm']: _registered_scores(source, gold, rubric, c) for c in cells}}
 
 
@@ -660,7 +687,8 @@ if __name__ == '__main__':
                                     schema_sha=hashlib.sha256(args.schema.read_bytes()).hexdigest(),
                                     schema=json.loads(args.schema.read_bytes()),
                                     class_reference=json.loads(args.class_reference.read_bytes()) if args.class_reference else None,
-                                    class_reference_sha=hashlib.sha256(args.class_reference.read_bytes()).hexdigest() if args.class_reference else None)
+                                    class_reference_sha=hashlib.sha256(args.class_reference.read_bytes()).hexdigest() if args.class_reference else None,
+                                    registration_sha=hashlib.sha256(args.registration.read_bytes()).hexdigest())
         report['registrationSha256'] = hashlib.sha256(args.registration.read_bytes()).hexdigest()
         report['rubricSha256'] = hashlib.sha256(args.rubric.read_bytes()).hexdigest()
         judgments = json.loads(args.validation_judgments.read_bytes()) if args.validation_judgments else {}

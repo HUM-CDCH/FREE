@@ -384,7 +384,7 @@ def test_failed_proposals_do_not_confirm_absence_even_after_a_complete_read():
     with pytest.raises(ValueError, match="cannot declare"):
         tools.execute("finish", {"outcome": "failed", "absentFields": ["t"]})
     tools.execute("read", {"segment": item.id})
-    with pytest.raises(ValueError, match="all proposals failed"):
+    with pytest.raises(ValueError, match="unresolved failed proposals"):
         tools.execute("finish", {"absentFields": ["t"]})
     tools.execute("finish", {"outcome": "failed"})
     result = tools.artifact()
@@ -444,3 +444,76 @@ def test_failed_finish_recovers_at_its_sdk_boundary_before_another_ordinal(monke
     assert result["result"]["completeness"]["outcome"] == "failed"
     assert saved["entries"][-1]["message"]["details"] == {"attemptId": lease.attempt, "finished": False}
     assert saved["turn"] == 1 and visits == [(0, "turn")] * (2 if crash == "after_receipt" else 1)
+
+
+@pytest.mark.parametrize("target", [
+    {"field": "tags", "occurrence": "row-typo"},
+    {"field": "tags"},
+    {"path": ["rows"]},
+])
+def test_unanswered_empty_list_cannot_close_over_rejected_proposals(target):
+    item, = passages(["Ostia"])
+    tree = schema({"id": "name", "name": "name", "type": "string"},
+                  {"id": "tags", "name": "tags", "type": "array", "itemType": "string"},
+                  {"id": "rows", "name": "rows", "type": "array", "children": [
+                      {"id": "title", "name": "title", "type": "string"}]})
+    tools = ArticlePiTools(evidence([item]), tree)
+    tools.execute("read", {"segment": item.id})
+    tools.execute("propose", {"field": "name", "segment": item.id, "value": "Ostia"}, capture_id="saved")
+    args = {**target, "anchor": "unknown"}
+    with pytest.raises(ValueError) as failure:
+        tools.execute("propose", args, capture_id="refused")
+    tools.observe_failure("propose", args, {"ok": False, "error": str(failure.value)})
+    field = target.get("field") or target["path"][0]
+    assert tools.execute("status", {"field": field})["places"] == [{"path": [field], "state": "failed"}]
+    for finish in ({"completeLists": [["tags"], ["rows"]]}, {"absentFields": ["tags", "rows"]}):
+        with pytest.raises(ValueError, match="unresolved failed"):
+            tools.execute("finish", finish)
+    tools.execute("finish", {"outcome": "partial"})
+    result = tools.artifact()
+    assert result["records"] == [{"name": "Ostia"}] and result["completeness"]["failedPlaces"] == [[field]]
+
+
+def test_unaddressable_refusal_does_not_invent_a_failed_field_on_a_read_empty_article():
+    item, = passages(["No title printed."])
+    tools = ArticlePiTools(evidence([item]), schema())
+    tools.execute("read", {"segment": item.id})
+    tools.observe_failure("propose", {"field": "not-in-schema"}, {"ok": False, "error": "unknown field"})
+    with pytest.raises(ValueError, match="each field"):
+        tools.execute("finish", {})
+    assert tools.execute("finish", {"absentFields": ["t"]})["finished"]
+
+
+@pytest.mark.parametrize("owner,boundary,blocked", [(None, False, True), (None, True, False), ("old", False, False)])
+def test_retry_reassesses_failed_fields_and_preserves_legacy_receipts(monkeypatch, owner, boundary, blocked):
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import pi_bridge
+
+    item, = passages(["No title printed."])
+    source, tree = evidence([item]), schema()
+    old = ArticlePiTools(source, tree)
+    read = {"segment": item.id}
+    bad = {"field": "t", "anchor": "unknown"}
+    refusal = {"ok": False, "error": "unknown anchor", **({"attemptId": owner} if owner else {})}
+    receipts = [{"name": "read", "args": read, "result": {"ok": True, "value": old.execute("read", read)}},
+                {"name": "propose", "args": bad, "result": refusal}]
+    if boundary:
+        old.observe_failure("propose", bad, refusal)
+        finish = {"outcome": "failed"}
+        receipts.append({"name": "finish", "args": finish, "result": {"ok": True,
+                         "value": {**old.execute("finish", finish), "attemptId": "old"}}})
+    monkeypatch.setattr(pi_bridge, "PiSession", lambda _: SimpleNamespace(load=lambda: {"tools": receipts}))
+    monkeypatch.setattr(pi_bridge, "local_resources", lambda: {})
+    monkeypatch.setattr(pi_bridge, "drive_session", lambda _, domain, *args, **kwargs: domain)
+    lease = SimpleNamespace(attempt="new", state={"effective": {"models": {"fields": {"model": "local", "maxTokens": 256}}}})
+    selection = {"schemaTree": tree.model_dump(by_alias=True, exclude_none=True), "id": "pin",
+                 "method": {"pi": {"resources": {}, "contextTokens": 32768, "tokenizer": pi_bridge.POLICY}}}
+    recovered = pi_bridge.plan_article(lease, source, selection)
+    assert recovered.execute("status", {"field": "t"})["places"][0]["state"] == ("failed" if blocked else "unprocessed")
+    with pytest.raises(ValueError):
+        recovered.execute("finish", {})
+    if blocked:
+        with pytest.raises(ValueError, match="unresolved failed"):
+            recovered.execute("finish", {"absentFields": ["t"]})
+    else:
+        assert recovered.execute("finish", {"absentFields": ["t"]})["failedProposals"] == [["t"]]

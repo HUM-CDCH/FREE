@@ -5,6 +5,8 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import math
+from os.path import commonprefix
+import re
 from typing import Any
 
 from kei_exp.kie.blocks import Span
@@ -12,7 +14,7 @@ from kei_exp.kie.extract import calculation
 from kei_exp.kie.extract.assembly import link_json
 from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.grounding import parse_number_readings, parse_supported_date
-from kei_exp.kie.extract.locate import SIGNS, BlockText, _bounded, _whole_number, locate, normalise
+from kei_exp.kie.extract.locate import SIGNS, BlockText, _bounded, _whole_number, forms, locate, normalise
 from kei_exp.kie.extract.schema import EvidencePolicy, Node, Schema, evidence_policy, typed
 from kei_exp.kie.extract.source_batch import source_link
 from kei_exp.kie.extract.source_tools import SourceTools
@@ -31,7 +33,6 @@ class Target:
     leaf_node: Node
     array_depths: tuple[int, ...]
     policy: EvidencePolicy
-    value_source: str | None
 
 
 def _validate_occurrence_key(key: Any) -> str | int:
@@ -58,32 +59,14 @@ class SchemaIndex:
             raise ValueError("the Pi Article pilot requires document Record Scope")
         self.schema = schema
         self.nodes: dict[tuple[str, ...], Node] = {}
-        self.filename_ids: set[str] = set()
-        self.filename_nodes: list[Node] = []
-        self.targets: list[Target] = []
+        self.filename_ids = {node.id for node in schema.filename_nodes}
         self.by_id_path: dict[tuple[str, ...], Target] = {}
-        self.by_unique_leaf_id: dict[str, Target] = {}
-        self.ambiguous_leaf_ids: set[str] = set()
+        self.by_leaf_id: dict[str, list[Target]] = defaultdict(list)
 
         self._check_unique_ids(schema.nodes)
         for top in schema.nodes:
-            if top.value_source == "source-filename":
-                self.filename_ids.add(top.id)
-                self.filename_nodes.append(top)
-                continue
-            self._collect(top, top, (top.id,), (top.name,), ())
-
-        counts: dict[str, int] = {}
-        for target in self.targets:
-            leaf_id = target.leaf_node.id
-            counts[leaf_id] = counts.get(leaf_id, 0) + 1
-        self.ambiguous_leaf_ids = {leaf_id for leaf_id, count in counts.items() if count > 1}
-        self.by_unique_leaf_id = {
-            target.leaf_node.id: target
-            for target in self.targets
-            if target.leaf_node.id not in self.ambiguous_leaf_ids
-        }
-        self.by_id_path = {target.schema_path: target for target in self.targets}
+            if top.id not in self.filename_ids:
+                self._collect(top, top, (top.id,), (top.name,), ())
 
     @classmethod
     def _check_unique_ids(cls, nodes: list[Node]) -> None:
@@ -102,37 +85,23 @@ class SchemaIndex:
         array_depths: tuple[int, ...],
     ) -> None:
         self.nodes[schema_path] = node
-        if node.type == "object":
-            for child in node.children or ():
+        if node.type == "array":
+            array_depths = (*array_depths, len(schema_path) - 1)
+        if node.children is not None:
+            for child in node.children:
                 self._collect(top, child, (*schema_path, child.id), (*name_path, child.name), array_depths)
             return
-        if node.type == "array":
-            next_depths = (*array_depths, len(schema_path) - 1)
-            if node.item_type is not None:
-                leaf = Node(
-                    id=node.id,
-                    name=node.name,
-                    type=node.item_type,
-                    **({"description": node.description} if node.description is not None else {}),
-                    **({"description_source": node.description_source} if node.description_source is not None else {}),
-                    **({"evidence_policy": node.evidence_policy} if node.evidence_policy is not None else {}),
-                )
-                policy = evidence_policy(self.schema.nodes, name_path)
-                self.targets.append(
-                    Target(schema_path, name_path, top, leaf, next_depths, policy, top.value_source)
-                )
-            else:
-                for child in node.children or ():
-                    self._collect(top, child, (*schema_path, child.id), (*name_path, child.name), next_depths)
-            return
-        policy = evidence_policy(self.schema.nodes, name_path)
-        self.targets.append(Target(schema_path, name_path, top, node, array_depths, policy, top.value_source))
+        leaf = node.model_copy(update={"type": node.item_type, "item_type": None}) if node.item_type else node
+        target = Target(schema_path, name_path, top, leaf, array_depths, evidence_policy(self.schema.nodes, name_path))
+        self.by_id_path[schema_path] = target
+        self.by_leaf_id[leaf.id].append(target)
 
     def resolve_target(
         self,
         field: str | None,
         path: list[str | int] | None,
         occurrence: str | int | list[str | int] | None,
+        *, allow_missing_occurrences: bool = False,
     ) -> tuple[Target, tuple[str | int, ...]]:
         if (field is not None) == (path is not None):
             raise ValueError("provide either field or path")
@@ -141,11 +110,12 @@ class SchemaIndex:
         if field is not None:
             if field in self.filename_ids:
                 raise ValueError("source-filename fields are populated automatically by FREE")
-            if field in self.ambiguous_leaf_ids:
-                raise ValueError("ambiguous leaf field ID; use path with schema node IDs")
-            target = self.by_unique_leaf_id.get(field)
-            if target is None:
+            matches = self.by_leaf_id.get(field, ())
+            if not matches:
                 raise ValueError("proposal does not fit its schema field")
+            if len(matches) > 1:
+                raise ValueError("ambiguous leaf field ID; use path with schema node IDs")
+            target, = matches
             occurrences = explicit_occ
         else:
             assert path is not None
@@ -174,7 +144,7 @@ class SchemaIndex:
 
         if not target.array_depths and occurrences:
             raise ValueError("occurrence is allowed only for fields inside an array")
-        if len(occurrences) != len(target.array_depths):
+        if len(occurrences) > len(target.array_depths) or (not allow_missing_occurrences and len(occurrences) < len(target.array_depths)):
             raise ValueError(f"expected {len(target.array_depths)} occurrence key(s) for this array field")
         return target, occurrences
 
@@ -195,6 +165,18 @@ def _to_json_number(decimal_value: Decimal, kind: str) -> int | float:
     if not math.isfinite(number):
         raise ValueError("selected number is not finite")
     return number
+
+
+def _matching_transcription(raw: str, supplied: str) -> bool:
+    """Compare the whole supplied quote, allowing a local typing error without searching for another source."""
+    a, b = normalise(raw).text, normalise(supplied).text
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 2:
+        return False
+    start = len(commonprefix((a, b)))
+    end = len(commonprefix((a[start:][::-1], b[start:][::-1])))
+    return max(len(a), len(b)) - start - end <= 2
 
 
 def materialize_from_span(
@@ -222,8 +204,12 @@ def materialize_from_span(
     if kind in {"verbatim-string", "string"} and leaf_node.allowed_values is None:
         if not typed(raw, leaf_node):
             raise ValueError("selected text is empty")
-        if kind == "verbatim-string" or explicit_value is None or explicit_value == raw:
+        if explicit_value is None or explicit_value == raw:
             return raw, True
+        if kind == "verbatim-string":
+            if _matching_transcription(raw, explicit_value):
+                return raw, True
+            raise ValueError("the supplied quote differs from this span; check the source and propose its anchor alone")
         return explicit_value, normalise(raw).text == normalise(explicit_value).text
 
     if kind == "string" and leaf_node.allowed_values is not None:
@@ -243,7 +229,10 @@ def materialize_from_span(
         if not whole or not intact:
             # A number next to a unit can support an explicit reading, without claiming a unit conversion.
             unit_suffix = (len(selected["spans"]) == 1 and text[end:end + 1].isalpha()
-                           and _bounded(text[:end], start, end))
+                           and not re.match(r"[eE][+\-−]?\d", text[end:]) and _bounded(text[:end], start, end))
+            if intact and unit_suffix and explicit_value is None and unambiguous:
+                # The selector identifies the printed magnitude; the unit and its interpretation remain contextual.
+                return _to_json_number(next(iter(readings)), kind), False
             if explicit_value is not None and (not readings or intact and unit_suffix and Decimal(repr(explicit_value)) in readings):
                 return explicit_value, False
             raise ValueError("the selection is a fragment of a printed value")
@@ -366,24 +355,39 @@ class OccurrenceEvidence:
         for claim in (*committed, *staged):
             path, keys = _candidate_location(claim)
             link = claim.get("evidence") or {}
-            if keys and link.get("location") and claim.get("sourceRef"):
+            if keys and claim.get("sourceRef") and (
+                link.get("location") or link.get("context") and claim.get("anchor") and self._printing(claim)[1]
+            ):
                 self.by_row[keys][path].append(claim)
 
     def _printing(self, claim):
         if claim["id"] not in self.printings:
-            spans = tuple((s["segment"], s["start"], s["end"]) for s in claim["sourceRef"]["spans"])
+            spans = []
+            for source in claim["sourceRef"]["spans"]:
+                seg, a, b = source["segment"], source["start"], source["end"]
+                text = self.evidence.by_id(seg).text
+                while a < b and text[a].isspace():
+                    a += 1
+                while b > a and text[b - 1].isspace():
+                    b -= 1
+                if a < b:
+                    spans.append((seg, a, b))
+            spans = tuple(spans)
             literal = False
-            if claim.get("anchor") and isinstance(claim["value"], str):
+            if claim.get("anchor") and spans:
                 # A wider selection may contain the same word, or two selections may overlap only in their margins.
                 parts = [(seg, self.evidence.by_id(seg).text, Span(segment_id=seg, start=a, end=b))
                          for seg, a, b in spans]
                 block = BlockText.of(parts)
-                if block.text == claim["value"]:
+                forms_of_value = forms(claim["value"])
+                if block.text in forms_of_value:
                     literal = True
                 else:
-                    found = locate(block, claim["value"])
+                    numeric = type(claim["value"]) in (int, float)
+                    found = {tuple((s.segment_id, s.start, s.end) for s in match)
+                             for form in forms_of_value for match in locate(block, form, numeric=numeric)}
                     if len(found) == 1:
-                        spans = tuple((s.segment_id, s.start, s.end) for s in found[0])
+                        spans = found.pop()
                         literal = True
             self.printings[claim["id"]] = spans, literal
         return self.printings[claim["id"]]
@@ -394,12 +398,27 @@ class OccurrenceEvidence:
             return False
         a, a_literal = self._printing(left)
         b, b_literal = self._printing(right)
-        if a == b:
-            return True
-        if a_literal and b_literal or scalar_key(left["value"]) != scalar_key(right["value"]):
+        equal_values = scalar_key(left["value"]) == scalar_key(right["value"])
+        if a == b and a:
+            if equal_values or a_literal and b_literal:
+                return True
+            # A single calendar token can admit conflicting interpretations. A common narrative or
+            # a common set of premises alone does not make different inferred values one printing.
+            if len(a) == 1 and left.get("anchor") and right.get("anchor"):
+                segment, start, end = a[0]
+                token = self.evidence.by_id(segment).text[start:end]
+                dates = [parse_supported_date(c["value"]) if isinstance(c["value"], str) else None for c in (left, right)]
+                if all(dates):
+                    parts = token.replace("/", "-").replace(".", "-").split("-")
+                    if len(parts) == 3 and all(0 < len(x) <= 4 and x.isascii() and x.isdigit() for x in parts):
+                        printed = sorted(int(x) for x in parts)
+                        return all(printed == sorted(int(x) for x in date.split("-")) for date in dates)
             return False
-        # A common operand or premise alone cannot identify two composite readings.
-        return len(a) == len(b) == 1 and _intersect(a, b)
+        if a_literal and b_literal or not equal_values:
+            return False
+        # All parts of two contextual anchors must overlap. One common premise or operand is insufficient.
+        return (bool(a) and len(a) == len(b) and (len(a) == 1 or left.get("anchor") and right.get("anchor"))
+                and all(_intersect((x,), (y,)) for x, y in zip(a, b)))
 
     def _cell(self, ref):
         if not ref or len(ref["spans"]) != 1:
@@ -420,15 +439,20 @@ class OccurrenceEvidence:
         if any(len(ref["spans"]) != 1 or ref["spans"][0]["segment"] != segment for ref in (left, right)):
             return False
         rows = [self._cell(ref) for ref in (left, right)]
-        if any(not cell or cell.rowspan != 1 or cell.role in {"column_header", "row_section"} for cell in rows):
+        if any(not cell or cell.role in {"column_header", "row_section"} for cell in rows):
             return False
-        first, last = sorted(cell.row for cell in rows)
-        return first < last and (
-            header.role in {"column_header", "row_section"} and header.row < first
-            or header.row <= first and last < header.row + header.rowspan
-        )
+        first, last = sorted(rows, key=lambda cell: cell.row)
+        if first.row + first.rowspan <= last.row:
+            return (header.role in {"column_header", "row_section"} and header.row < first.row
+                    or header.row <= first.row and last.row < header.row + header.rowspan)
+        # In a transposed table, a marked row header can be shared by disjoint column occurrences.
+        first, last = sorted(rows, key=lambda cell: cell.column)
+        return (header.role == "row_header" and first.column + first.colspan <= last.column
+                and header.column < first.column and first.row == last.row == header.row)
 
-    def _whole_label(self, spans):
+    def _whole_label(self, claim, spans):
+        if type(claim["value"]) in (int, float) and self._printing(claim)[1]:
+            return True  # A printed quantity can be immediately followed by its unit.
         first, start, _ = spans[0]
         last, _, end = spans[-1]
         opening = self.evidence.by_id(first).text
@@ -461,7 +485,8 @@ class OccurrenceEvidence:
                         continue
                     if self._cell(shared) is None:
                         # Two arbitrary fragments of one printed word cannot establish two prose rows.
-                        if self._whole_label(a_spans) and self._whole_label(b_spans):
+                        if (scalar_key(a["value"]) != scalar_key(b["value"])
+                                and self._whole_label(a, a_spans) and self._whole_label(b, b_spans)):
                             return True
                     elif self._table_rows(shared, a["sourceRef"], b["sourceRef"]):
                         return True
@@ -481,6 +506,43 @@ class OccurrenceEvidence:
                 raise ValueError("This printing already belongs to another occurrence. Reuse its key, select another "
                                  "printing, or identify both rows with distinct row evidence.")
         previous.append(candidate)
+
+
+def _stored_key(siblings, key):
+    # A historical list may already contain both spellings: its exact keys always win.
+    if key not in siblings:
+        if type(key) is int and str(key) in siblings:
+            return str(key)
+        if isinstance(key, str) and len(key) <= 16 and key.isascii() and key.isdecimal():
+            number = int(key)
+            if number <= _MAX_SAFE_INT and str(number) == key:
+                return number
+    return key
+
+
+def resolved_occurrence_keys(order, target, keys):
+    resolved = []
+    for depth, key in zip(target.array_depths, keys):
+        siblings = order.get((target.schema_path[:depth + 1], tuple(resolved)), {})
+        resolved.append(_stored_key(siblings, key))
+    return tuple(resolved)
+
+
+def resolved_place(index, order, path):
+    """Use the same occurrence key for a finish declaration. Numeric schema IDs remain ordinary IDs."""
+    result, schema_path, parents = [], [], []
+    steps = iter(path)
+    for step in steps:
+        result.append(step)
+        schema_path.append(step)
+        node = index.nodes.get(tuple(schema_path))
+        if node is not None and node.type == "array":
+            key = next(steps, None)
+            if key is not None:
+                key = _stored_key(order.get((tuple(schema_path), tuple(parents)), {}), key)
+                result.append(key)
+                parents.append(key)
+    return tuple(result)
 
 
 def register_occurrence(order, target, keys):

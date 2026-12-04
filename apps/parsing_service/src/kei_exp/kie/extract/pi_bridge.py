@@ -69,8 +69,8 @@ def send(process, message):
 def exchange(process, reply, *, timeout=60):
     """Bound a local SDK protocol round trip, including a stalled write or a partial line.
 
-    Model inference and database operations execute outside this deadline. Discard worker error
-    text and stderr because either may include document text or model output.
+    Model inference and database operations execute outside this deadline. Report only known fixed
+    diagnostics. Arbitrary worker error text and stderr may contain source text or model output.
     """
     expired = Event()
 
@@ -104,6 +104,13 @@ def exchange(process, reply, *, timeout=60):
     if not isinstance(message, dict) or not isinstance(message.get("type"), str):
         raise RuntimeError("Pi worker emitted an invalid protocol envelope")
     if message["type"] == "error":
+        detail = message.get("error")
+        if isinstance(detail, str) and detail in (
+            "Already compacted", "Nothing to compact (session too small)", "Compaction cancelled",
+            "Invalid FREE captured assistant message", "Invalid FREE captured content or usage",
+            "Inconsistent captured tool calls", "Session checkpoint identity mismatch", "Invalid FREE tool result",
+        ):
+            raise RuntimeError(f"Pi SDK reported a session failure: {detail}")
         raise RuntimeError("Pi SDK reported a session failure")
     if message["type"] != "done" and type(message.get("id")) is not int:
         raise RuntimeError("Pi worker omitted the protocol frame ID")
@@ -157,10 +164,14 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
         if tool["result"]["ok"]:
             value = tool["result"]["value"]
             if tool["name"] == "finish" and "attemptId" in value and value["attemptId"] != lease.attempt:
+                # The boundary also delimits legacy refusals which did not carry an Attempt ID.
+                domain.attempt_failures.clear()
                 continue
             domain.restore(tool["name"], tool["args"], value)
         else:
-            domain.observe_failure(tool["name"], tool["args"], tool["result"])
+            failure = tool["result"]
+            domain.observe_failure(tool["name"], tool["args"], failure,
+                                   current_attempt="attemptId" not in failure or failure["attemptId"] == lease.attempt)
     provider = lease.state["effective"]["models"]["fields"]
     start = {"type": "start", "instructions": INSTRUCTIONS,
              "prompt": "Begin with read on the next unread segment. Initial Article status: " + encode(initial),
@@ -261,11 +272,15 @@ def drive_session(lease, domain, durable, start, saved, *, byte_budgeted=True):
                                 value["attemptId"] = lease.attempt
                             return {"ok": True, "value": value}
                         except ValueError as error:
-                            return tool_failure(error)
+                            failure = tool_failure(error)
+                            if name == "propose" and lease is not None:
+                                failure["attemptId"] = lease.attempt
+                            return failure
 
                     record = durable.apply_tool(capture_id, name, message["toolCallId"], args, execute)
                     if not record["ok"]:
-                        domain.observe_failure(name, args, record)
+                        domain.observe_failure(name, args, record,
+                                               current_attempt="attemptId" not in record or record["attemptId"] == lease.attempt)
                     if name == "propose" and record["ok"]:
                         # publish_values addresses the complete provisional projection by content.
                         # Replay repairs a crash between the tool commit and snapshot publication.

@@ -412,7 +412,8 @@ def execute_gate(args, socket_path):
     if getattr(args, 'comparison', None):
         if args.gate != 'diagnostic' or args.backend != 'vllm':
             raise ValueError('comparison conditions use the vLLM diagnostic gate without injected crashes')
-        from .comparison import check_template_default
+        from .comparison import check_template_default, checkout_pin
+        code_at_start = checkout_pin(Path(__file__).resolve().parents[4])
         check_template_default()
         if served_context(args.endpoint, args.model, args.backend) != pin['contextTokens']:
             raise ValueError('both methods must run with a 32768-token serving context')
@@ -458,7 +459,7 @@ def execute_gate(args, socket_path):
                     if head[0] in ('FAILED', 'COMPLETED', 'STOPPED', 'PAUSED'):
                         from .comparison import save_cell
                         save_cell(conn, ids['extraction'], args.comparison, pin, head[0], run, schema, output,
-                                  started, time.monotonic(), args.model, args.timeout)
+                                  started, time.monotonic(), args.model, args.timeout, code_at_start)
                         return
                     time.sleep(0.25)
                     continue
@@ -514,7 +515,7 @@ def execute_gate(args, socket_path):
                 from .comparison import save_cell
                 ended = time.monotonic()
                 workers[-1].shutdown()
-                save_cell(conn, ids['extraction'], args.comparison, pin, 'TIMEOUT', run, schema, output, started, ended, args.model, args.timeout)
+                save_cell(conn, ids['extraction'], args.comparison, pin, 'TIMEOUT', run, schema, output, started, ended, args.model, args.timeout, code_at_start)
                 return
             raise TimeoutError('pilot deadline exceeded; see report.json')
         finally:

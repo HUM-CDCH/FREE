@@ -19,6 +19,8 @@ from kei_exp.kie.extract.pi_values import (
     evaluate_operands,
     materialize_from_span,
     register_occurrence,
+    resolved_occurrence_keys,
+    resolved_place,
 )
 from kei_exp.kie.extract.schema import Schema, typed
 from kei_exp.kie.extract.source_batch import ANCHOR_LIMIT
@@ -167,12 +169,12 @@ def tool_feedback(name, record, allowance):
     if name == "select_span":
         return {"anchor": value["anchor"]}
     if name == "propose":
-        if "candidates" in value:
-            compact = {"candidates": [{"id": c["id"]} for c in value["candidates"]]}
-            return compact if read_wire_size(compact) <= allowance else {"saved": len(value["candidates"])}
-        return {"candidate": {"id": value["candidate"]["id"]}}
+        # No tool takes a candidate digest. Only a selected anchor is a reusable model-facing handle.
+        return {"saved": len(value["candidates"]) if "candidates" in value else 1}
     if name == "finish":
-        return {"attemptOutcome": value["outcome"]} if "outcome" in value else {"finished": True}
+        if "outcome" in value:
+            return {"attemptOutcome": value["outcome"], "onRetry": "Resume extraction. Use status to find unread source and unresolved fields."}
+        return {"finished": True}
     return value  # read, search, outline and status enforce their limit before the receipt is produced.
 
 
@@ -182,16 +184,6 @@ def _resolve_cell(evidence: Evidence, selected: dict):
     if cell_id is None:
         return None
     return next(c for c in first.table.cells if c.cell_id == cell_id)
-
-
-def _reference_from_selected(evidence: Evidence, selected: dict) -> dict:
-    return {
-        "generation": evidence.generation,
-        "sourceDigest": evidence.digest,
-        "spans": selected["spans"],
-        "cell": selected["cell"],
-        "offsetUnit": "unicode-code-point",
-    }
 
 
 def _dedupe_spans(spans_list: list[dict]) -> list[dict]:
@@ -234,7 +226,7 @@ class ArticlePiTools:
         self.candidates: dict[str, dict] = {}
         self.occurrence_order = {}
         self.finished = False
-        self.had_failed_proposal = False
+        self.attempt_failures: set[tuple[str | int, ...]] = set()
         self.failed_proposals: set[tuple[str | int, ...]] = set()
         self.assessment: dict = {}
 
@@ -283,11 +275,7 @@ class ArticlePiTools:
 
     def restore(self, name: str, arguments: dict, result: dict):
         """Apply a successful committed result. Reapplying it is idempotent; failed calls have no effects."""
-        if (
-            result.get("generation") != self.evidence.generation
-            or result.get("sourceDigest") != self.evidence.digest
-            or result.get("offsetUnit") != "unicode-code-point"
-        ):
+        if any(result.get(key) != value for key, value in self.source_ref.items()):
             raise ValueError("tool result does not belong to this Source Representation")
         if name == "read":
             for part in result["parts"]:
@@ -426,6 +414,7 @@ class ArticlePiTools:
         target, occurrences = self.index.resolve_target(
             item.get("field"), item.get("path"), item.get("occurrence")
         )
+        occurrences = resolved_occurrence_keys(order, target, occurrences)
         live_name_path = register_occurrence(order, target, occurrences)
         value = item.get("value")
         anchor = item.get("anchor")
@@ -436,7 +425,7 @@ class ArticlePiTools:
         reason = reason if reason and reason.strip() else None
 
         link = reference = None
-        keep_evidence = target.value_source != "document" and target.policy != "unverified"
+        keep_evidence = target.top_node.value_source != "document" and target.policy != "unverified"
         selected = None
         context = []
         if operands is not None or target.leaf_node.calculation is not None:
@@ -472,7 +461,7 @@ class ArticlePiTools:
                     link = build_span_link(live_name_path, selected, self.source, cell, verbatim=equivalent, value=value)
                 elif keep_evidence:
                     link = build_derived_link(live_name_path, selected["spans"], self.evidence)
-                reference = _reference_from_selected(self.evidence, selected)
+                reference = {**self.source_ref, "spans": selected["spans"], "cell": selected["cell"]}
         if not typed(value, target.leaf_node):
             raise ValueError("proposal does not fit its schema field")
         if premises:
@@ -567,11 +556,10 @@ class ArticlePiTools:
                 next_read["cellCursor"] = cell
         return next_read
 
-    def observe_failure(self, name, arguments, result):
+    def observe_failure(self, name, arguments, result, *, current_attempt=True):
         # Failed receipts have no value effects. Keep their addressable targets visible across replay.
         if name != "propose":
             return
-        self.had_failed_proposal = True
         if not isinstance(arguments, dict):
             return
         batch = arguments.get("items")
@@ -582,22 +570,44 @@ class ArticlePiTools:
             if not isinstance(item, dict) or ("path" in item and not isinstance(item["path"], list)):
                 continue
             try:
-                target, occurrences = self.index.resolve_target(item.get("field"), item.get("path"), item.get("occurrence"))
+                target, occurrences = self.index.resolve_target(
+                    item.get("field"), item.get("path"), item.get("occurrence"), allow_missing_occurrences=True)
             except (TypeError, ValueError):
-                continue
-            keys = iter(occurrences)
-            path = []
-            for depth, node_id in enumerate(target.schema_path):
-                path.append(node_id)
-                if depth in target.array_depths:
-                    path.append(next(keys))
+                # Proposing an entire list of objects can still name a known list, even though it has no scalar target.
+                path = item.get("path") if "path" in item else [item.get("field")]
+                if (("path" in item and "field" in item) or not path or any(type(step) not in (str, int) for step in path)
+                        or self._places().get(tuple(path)) != "list"):
+                    continue
+            else:
+                keys = iter(resolved_occurrence_keys(self.occurrence_order, target, occurrences))
+                path = []
+                for depth, node_id in enumerate(target.schema_path):
+                    path.append(node_id)
+                    if depth in target.array_depths:
+                        key = next(keys, None)
+                        if key is None:
+                            break  # Only the list is addressable.
+                        path.append(key)
             self.failed_proposals.add(tuple(path))
+            if current_attempt:
+                self.attempt_failures.add(tuple(path))
 
     def _places(self):
         places = assemble_proposals(self.schema, self.candidates.values())["places"]
-        for path in self.failed_proposals:
+        if not self.attempt_failures:
+            return places
+        # A rejected occurrence cannot invent a row. Its nearest empty list still has unfinished work.
+        parents = {path[:i] for path in places for i in range(1, len(path))}
+        empty_lists = {path for path, state in places.items() if state == "list" and path not in parents}
+        for path in self.attempt_failures:
             if places.get(path) == "unprocessed":
                 places[path] = "failed"
+            else:
+                for length in range(len(path), 0, -1):
+                    prefix = path[:length]
+                    if prefix in empty_lists:
+                        places[prefix] = "failed"
+                        break
         return places
 
     def _finish(self, args):
@@ -613,19 +623,19 @@ class ArticlePiTools:
                     "failedProposals": failed, "failedPlaces": failed_places}
         if self._next_unread() is not None or self.source_incomplete:
             raise ValueError("source coverage is incomplete")
-        if self.had_failed_proposal and not self.candidates:
-            raise ValueError("all proposals failed; retry them or finish with outcome failed")
         places = self._places()
-        missing = {path for path, state in places.items() if state in ("unprocessed", "failed")}
+        if "failed" in places.values():
+            raise ValueError("unresolved failed proposals; repair them or finish with outcome partial or failed")
+        missing = {path for path, state in places.items() if state == "unprocessed"}
         lists = {path for path, state in places.items() if state == "list"}
         absent = set()
         for field in args["absentFields"]:
-            prefix = (field,) if isinstance(field, str) else tuple(field)
+            prefix = (field,) if isinstance(field, str) else resolved_place(self.index, self.occurrence_order, field)
             covered = {path for path in places if path[:len(prefix)] == prefix}
             if not prefix or not covered or covered - (missing | lists) or covered & absent:
                 raise ValueError("absentFields must name distinct absent fields or subtrees")
             absent.update(covered)
-        closed = {tuple(path) for path in args["completeLists"]}
+        closed = {resolved_place(self.index, self.occurrence_order, path) for path in args["completeLists"]}
         if missing - absent or closed != lists - absent or len(closed) != len(args["completeLists"]):
             raise ValueError("account for each field and close each list; use status(field) to inspect outstanding paths")
         return {"finished": True, **args, **({"failedProposals": failed} if failed else {})}
@@ -657,10 +667,10 @@ class ArticlePiTools:
             "sourceIncomplete": self.source_incomplete,
             "fields": fields,
         }
-        if self.index.filename_nodes:
+        if self.index.filename_ids:
             status["autoPopulatedFields"] = [
                 {"id": node.id, "name": node.name, "valueSource": node.value_source}
-                for node in self.index.filename_nodes
+                for node in self.schema.filename_nodes
             ]
         return status
 

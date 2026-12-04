@@ -67,6 +67,7 @@ class _IndexedReadings:
     def __init__(self, node, disagreements, links):
         self.choices = {}
         self.regions = defaultdict(list)
+        self.owners = defaultdict(set)
         self.arrays = set()
         for entry in disagreements:
             path = _reading_path(node, entry["path"])
@@ -78,7 +79,10 @@ class _IndexedReadings:
             path = tuple(link["path"][3:])
             key = _item_key(link["alternativeValue"]) if "alternativeValue" in link else None
             spans = (link.get("location") or {}).get("spans") or link.get("context") or ()
-            self.regions[path, key].extend((s["segment"], s["start"], s["end"]) for s in spans)
+            regions = [(s["segment"], s["start"], s["end"]) for s in spans]
+            self.regions[path, key].extend(regions)
+            if regions and len(path) >= 2 and isinstance(path[-2], int) and (link.get("location") or link.get("verbatim")):
+                self.owners[path[:-2], path[-1], tuple(regions)].add(path[-2])
 
     def leaves(self, item, path):
         if isinstance(item, (list, dict)):
@@ -87,17 +91,43 @@ class _IndexedReadings:
         return {path: self.choices.get(path, {_item_key(item): set()})}
 
     def regions_for(self, path, key):
-        # An untagged link to an old disputed place cannot identify which alternative it supported.
-        return self.regions.get((path, key)) or (() if path in self.choices else self.regions.get((path, None), ()))
+        # Old links without alternativeValue still delimit the possible site of the historical printing.
+        return self.regions.get((path, key)) or self.regions.get((path, None), ())
+
+    def identifies(self, path, regions):
+        return self.owners.get((path[:-2], path[-1], tuple(regions))) == {path[-2]}
 
 
-def _indexed_match(earlier, item, source, remaining, indexed):
+def _indexed_match(earlier, item, source, destination, remaining, indexed):
     old, new = indexed
     incoming = new.leaves(item, source)
     best, best_score = None, None
     for i in remaining:
-        target = (*source[:-1], i)
-        saved = old.leaves(earlier[i], target)
+        target = (*destination, i)
+        previous_item = earlier[i]
+        # A non-shared direct field printed at the very same coordinates can identify a row
+        # through a newly populated sibling, a conflicting alternative or a reordered nested list.
+        if isinstance(item, dict) and isinstance(previous_item, dict):
+            witnesses = 0
+            for field, value in item.items():
+                previous_value = previous_item.get(field)
+                p, q = (*target, field), (*source, field)
+                if (previous_value is None or value is None or isinstance(value, (list, dict))
+                        or p in old.choices or q in new.choices):
+                    continue
+                a = old.regions_for(p, _item_key(previous_value))
+                b = new.regions_for(q, _item_key(value))
+                if _item_key(value) != _item_key(previous_value) or a and b and a != b:
+                    break
+                if a and a == b and old.identifies(p, a) and new.identifies(q, b):
+                    witnesses += 1
+            else:
+                if witnesses:
+                    score = (2, witnesses, 0, 0)
+                    if best_score is None or score > best_score:
+                        best, best_score = i, score
+                    continue
+        saved = old.leaves(previous_item, target)
         if {path[len(target):] for path in saved} != {path[len(source):] for path in incoming}:
             continue
         overlap = support = same_choices = 0
@@ -114,7 +144,12 @@ def _indexed_match(earlier, item, source, remaining, indexed):
                 else:
                     left = {s for s, _, _ in a} or historical[key]
                     right = {s for s, _, _ in b} or choices[key]
-                    if not left or not right or not left.isdisjoint(right):
+                    if previous in old.choices or path in new.choices:
+                        # Two independently recorded sets of alternatives can confirm a legacy slot.
+                        # A single equal value or segment cannot establish which occurrence was reread.
+                        if (len(choices) > 1 and choices == historical and left and right and left == right):
+                            compatible.append(1)
+                    elif not left or not right or not left.isdisjoint(right):
                         compatible.append(int(bool(left and right)))
             if not compatible:
                 break
@@ -122,7 +157,7 @@ def _indexed_match(earlier, item, source, remaining, indexed):
             support += max(compatible)
             same_choices += choices.keys() == historical.keys()
         else:
-            score = (support, same_choices, overlap)
+            score = (1, support, same_choices, overlap)
             if best_score is None or score > best_score:
                 best, best_score = i, score
     return best
@@ -130,29 +165,32 @@ def _indexed_match(earlier, item, source, remaining, indexed):
 
 def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, reread: bool = False,
                        fresh_subtrees=None, matched_subtrees=None, historical_segments=frozenset(),
-                       item_segments=None, names=(), indexed=None):
+                       item_segments=None, names=(), indexed=None, destination=()):
     """Merge one adopted Article value. On request, record (reading path, published path) for each
     fresh or confirmed subtree. Only fresh subtrees supply token signals. Conflict paths use schema IDs."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
         if later is not None and later not in held[path]:
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
+        elif matched_subtrees is not None and any(isinstance(step, int) for step in destination):
+            matched_subtrees.append((names, destination))
         return None
     if later is None:
         return earlier
     if earlier is None:
         if fresh_subtrees is not None:
-            fresh_subtrees.append((names, names))
+            fresh_subtrees.append((names, destination))
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
                     conflicts, held, (*path, child["id"]), reread=reread,
                     fresh_subtrees=fresh_subtrees, matched_subtrees=matched_subtrees, names=(*names, child["name"]),
-                    historical_segments=historical_segments, item_segments=item_segments, indexed=indexed)
+                    historical_segments=historical_segments, item_segments=item_segments, indexed=indexed,
+                    destination=(*destination, child["name"]))
                 for child in node.get("children", [])}
     if node["type"] == "array":
         # A reread can account for each historical occurrence once, in any order.
         remaining = defaultdict(deque)
-        indexed_list = indexed and any(names in reading.arrays for reading in indexed)
+        indexed_list = indexed and (destination in indexed[0].arrays or names in indexed[1].arrays)
         available = dict.fromkeys(range(len(earlier))) if reread and indexed_list else {}
         if reread and not indexed_list:
             for index, item in enumerate(earlier):
@@ -163,22 +201,29 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
             segments = item_segments.get(source) if item_segments else None
             if reread and not (historical_segments and segments and segments.isdisjoint(historical_segments)):
                 if indexed_list:
-                    index = _indexed_match(earlier, item, source, available, indexed)
+                    index = _indexed_match(earlier, item, source, destination, available, indexed)
                     available.pop(index, None)
                 else:
                     matches = remaining.get(_item_key(item))
                     index = matches.popleft() if matches else None
                 if index is not None:
-                    if matched_subtrees is not None:
-                        matched_subtrees.append((source, (*names, index)))
+                    target = (*destination, index)
+                    if indexed_list and isinstance(item, dict) and node.get("children"):
+                        merged[index] = merge_contribution(
+                            {"type": "object", "children": node["children"]}, earlier[index], item, conflicts, held,
+                            (*path, str(index)), reread=True, fresh_subtrees=fresh_subtrees,
+                            matched_subtrees=matched_subtrees, historical_segments=historical_segments,
+                            item_segments=item_segments, names=source, indexed=indexed, destination=target)
+                    elif matched_subtrees is not None:
+                        matched_subtrees.append((source, target))
                     continue
             if fresh_subtrees is not None:
-                fresh_subtrees.append((source, (*names, len(merged))))
+                fresh_subtrees.append((source, (*destination, len(merged))))
             merged.append(item)
         return merged
     if later == earlier:
         if matched_subtrees is not None:
-            matched_subtrees.append((names, names))
+            matched_subtrees.append((names, destination))
         return earlier
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
     return earlier
@@ -296,8 +341,11 @@ def _adopted_evidence(old, node, record, links, fresh, matched, *, reading=None)
     for entry in [*historical, *added]:
         producer = entry["producer"]
         key = (entry["anchorId"], tuple(producer["path"]), producer.get("segment"), producer.get("cell"))
+        support = producer.get("location") or producer.get("context")
+        if support:
+            key += (canonical(support),)
         if "alternativeValue" in producer:
-            key += (canonical(producer["alternativeValue"]), canonical(producer.get("location") or producer.get("context")))
+            key += (canonical(producer["alternativeValue"]),)
         unique.setdefault(key, entry)
     return list(unique.values())
 
@@ -573,8 +621,8 @@ def publish_final(lease, result):
                       item_segments=item_segments, republished_ids=republished_ids)
     values = list(values_by_id.values())
     if incomplete_pi:
-        # Composite values keep their leaf dispositions in diagnostics. A failed scalar is visible on its Review row.
-        failed = {path[0] for path in result["completeness"].get("failedPlaces", ()) if len(path) == 1}
+        # A composite with saved siblings stays reviewable; diagnostics identify its failed leaves.
+        failed = {path[0] for path in result["completeness"].get("failedPlaces", ())}
         for value in values:
             if value["processing"] == "unprocessed" and value["fieldId"] in failed:
                 value["processing"] = "failed"
