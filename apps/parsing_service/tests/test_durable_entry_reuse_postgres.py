@@ -38,7 +38,7 @@ from tests.test_unified_catalog import Model, SCHEMA
 
 pytestmark = pytest.mark.postgres
 SRC = Path(__file__).resolve().parents[1] / "src"
-BASELINE_SRC = os.environ.get("BASELINE_SRC")  # an earlier worker's `src`, e.g. a checkout of the release before reuse
+BASELINE_SRC = os.environ.get("BASELINE_SRC")  # the explicitly pinned baseline worker's `src`
 IDS = {name: f"00000000-0000-4000-8000-{n:012d}" for n, name in enumerate(
     ("extraction", "project", "selection", "attempt", "revision", "source"), 1)}
 OPTIONS = {"strategy": "catalog", "unified": {"defaults": 12}}
@@ -368,7 +368,7 @@ EXTRACT_MODELS[key]=replace(EXTRACT_MODELS[key],url=os.environ['MODEL_URL'])
 DEFAULTS.update(fields=key,reasoning=key)
 config.CATALOG_CHUNKS=2
 url,fault=os.environ['WORKER_URL'],os.environ.get('FAULT','')
-seen={'entries':0,'final_records':0,'reused':False}
+seen={'entries':0,'reused':False}
 if hasattr(tokens,'compiled'):  # the unmodified worker has no reuse to observe
     compiled=tokens.compiled
     def observed(*args):
@@ -386,10 +386,7 @@ def faulted(pool,routine,*args):
     if fault=='before_entry_publication' and entry and seen['entries']==2:die()
     result=original(pool,routine,*args)
     if fault in('after_entry_publication','baseline_then_candidate') and entry and seen['entries']==2:die()
-    if fault=='after_final_publication' and 'finalizedAttempt' in coverage:die()
-    if fault=='baseline_mid_final' and entry and 'diagnostics' in coverage and 'finalizedAttempt' not in coverage:
-        seen['final_records']+=1
-        if seen['final_records']==2:die()
+    if fault in('after_final_publication','baseline_after_final_publication') and 'finalizedAttempt' in coverage:die()
     if fault=='after_reused_lookup' and routine=='capture_unit' and seen['reused']:die()
     return result
 CoordinationPool.call=faulted
@@ -467,12 +464,9 @@ def recover_workers(postgres, tmp_path, cases):
                     at_crash = publication_stats(owner, ids["extraction"])
                     checkpointed = [s["function_name"] for s in client.list_workflow_steps(workflow, load_output=False)]
                     assert "publishExtractionResultV1" not in checkpointed, fault
-                    if fault == "after_final_publication":
+                    if fault in ("after_final_publication", "baseline_after_final_publication"):
                         assert at_crash["finalized"] == at_crash["completed"] == [at_crash["head"]]
                         assert at_crash["jobs"] == at_crash["diagnostics"] == 1
-                    elif fault == "baseline_mid_final":
-                        assert at_crash["finalized"] == [] and at_crash["jobs"] == 0
-                        assert at_crash["diagnostics"] >= 2  # the old worker also finalizes document fields
                     with psycopg.connect(owner, autocommit=True) as connection:  # the dead owner's lease, expired
                         connection.execute('''UPDATE extraction_runtime.head SET "leaseUntil"=clock_timestamp()-interval '1 second'
                                               WHERE id=%s''', (ids["extraction"],))
@@ -496,13 +490,8 @@ def recover_workers(postgres, tmp_path, cases):
                 published = publication_stats(owner, ids["extraction"])
                 assert published["finalized"] == published["completed"] == [published["head"]], fault
                 assert published["jobs"] == 1, fault
-                if fault == "baseline_mid_final":
-                    # The old worker's diagnostic rows remain readable. Recovery appends just the new final cut.
-                    assert published["snapshots"] == at_crash["snapshots"] + 1
-                    assert published["diagnostics"] == at_crash["diagnostics"] + 1
-                else:
-                    assert published["diagnostics"] == 1, fault
-                if fault == "after_final_publication":
+                assert published["diagnostics"] == 1, fault
+                if fault in ("after_final_publication", "baseline_after_final_publication"):
                     assert published == at_crash
                 print(f"recovery case passed: {fault or 'uninterrupted'} {published}", flush=True)
         finally:
@@ -529,6 +518,6 @@ def test_a_killed_worker_is_recovered_by_a_fresh_process_to_the_uninterrupted_re
 @pytest.mark.slow
 @pytest.mark.skipif(not BASELINE_SRC, reason="BASELINE_SRC must explicitly name the pinned baseline's src")
 def test_baseline_then_candidate_recovery(postgres, tmp_path):
-    """Cross-version recovery is a separately reported check, never silently omitted from the crash matrix."""
+    """The pinned baseline already publishes one atomic final snapshot: kill after its commit, before DBOS ack."""
     assert (Path(BASELINE_SRC) / "kei_exp/workflows/durable_extract.py").is_file(), "invalid BASELINE_SRC"
-    recover_workers(postgres, tmp_path, ["", "baseline_then_candidate", "baseline_mid_final"])
+    recover_workers(postgres, tmp_path, ["", "baseline_then_candidate", "baseline_after_final_publication"])
