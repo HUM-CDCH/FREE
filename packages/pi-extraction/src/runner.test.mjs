@@ -196,7 +196,7 @@ test('a mixed finish is refused and a narrative reply receives only one repair a
   assert.equal((await resumed.read('done')).stopReason, 'stop')
 })
 
-test('the bridge receives the captured read arguments before SDK null and default coercion', async (t) => {
+test('FREE receives invalid and valid captured arguments under the published tool schema', async (t) => {
   const tool = {
     name: 'read',
     description: 'Read one segment',
@@ -212,12 +212,15 @@ test('the bridge receives the captured read arguments before SDK null and defaul
     },
   }
   const child = worker(t, { tools: [tool] })
-  for (const raw of [
+  const cases = [
     { segment: 'p1_s0', offset: 0, cellCursor: null },
     { segment: 'p1_s0' },
-  ]) {
+    { segment: 'p1_s0', offset: -1 },
+  ]
+  for (const raw of cases) {
     await child.checkpoint()
     const turn = await child.read('generate')
+    assert.deepEqual(turn.request.tools[0].function.parameters, tool.parameters)
     const response = assistant(['read'])
     response.content[0].arguments = raw
     child.reply(turn, response)
@@ -226,8 +229,8 @@ test('the bridge receives the captured read arguments before SDK null and defaul
     child.reply(
       operation,
       feedback(
-        raw.cellCursor === null
-          ? 'cellCursor must be an integer'
+        raw.cellCursor === null || raw.offset === -1
+          ? 'Correct the read cursor.'
           : 'canonical passage',
       ),
     )
@@ -237,7 +240,7 @@ test('the bridge receives the captured read arguments before SDK null and defaul
   const history = next.request.messages.filter((msg) => msg.tool_calls)
   assert.deepEqual(
     history.map((msg) => JSON.parse(msg.tool_calls[0].function.arguments)),
-    [{ segment: 'p1_s0', offset: 0, cellCursor: null }, { segment: 'p1_s0' }],
+    cases,
   )
   child.reply(next, assistant([]))
   assert.equal((await child.read('done')).stopReason, 'stop')

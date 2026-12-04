@@ -212,8 +212,8 @@ def test_resumed_turn_reuses_its_frozen_researcher_guidance(admitted):
         assert {o["id"] for o in summary["omissions"]} == {replacement["id"], changed["id"], too_large["id"]}
         assert all(o["reason"] == "stage" for o in summary["omissions"])
 
-@pytest.mark.parametrize("intent,terminal", [("STOP", "STOPPED"), ("RUN", "FAILED")])
-def test_drained_attempt_publishes_committed_proposals(admitted, monkeypatch, intent, terminal):
+@pytest.mark.parametrize("boundary,terminal", [("stop", "STOPPED"), ("publication_error", "FAILED"), ("budget", "FAILED")])
+def test_drained_attempt_publishes_committed_proposals(admitted, monkeypatch, boundary, terminal):
     from kei_exp.kie.extract import pi_bridge
     from kei_exp.workflows import durable_extract as worker
 
@@ -234,12 +234,12 @@ def test_drained_attempt_publishes_committed_proposals(admitted, monkeypatch, in
         session.apply_tool(capture, name, f"p{i}", args, lambda: {
             "ok": True, "value": domain.execute(name, args, capture_id=capture)})
     assert lease.call("read_latest_snapshot") is None
-    if intent == "STOP":
+    if boundary == "stop":
         db.execute("UPDATE extraction_runtime.head SET intent='STOP' WHERE id=%s", (lease.extraction,))
     monkeypatch.setattr(worker, "coordinator", lambda: pool)
     acknowledge = unwrap(worker.acknowledge)
     monkeypatch.setattr(worker, "acknowledge", acknowledge)
-    if intent == "RUN":
+    if boundary == "publication_error":
         attempts = 0
         publish = pi_bridge.publish_values
 
@@ -257,7 +257,8 @@ def test_drained_attempt_publishes_committed_proposals(admitted, monkeypatch, in
         assert db.execute('SELECT failure FROM extraction_runtime.attempt WHERE id=%s', (lease.attempt,)).fetchone() == (
             {"code": "TimeoutError"},)
     else:
-        assert acknowledge(lease.extraction, lease.attempt, False, None) == terminal
+        failure = {"code": "pi_budget_exhausted"} if boundary == "budget" else None
+        assert acknowledge(lease.extraction, lease.attempt, False, failure) == terminal
     assert acknowledge(lease.extraction, lease.attempt, False, None) == terminal
     rows = db.execute('SELECT "values" FROM extraction_runtime.snapshot WHERE "extractionId"=%s', (lease.extraction,)).fetchall()
     assert len(rows) == 1

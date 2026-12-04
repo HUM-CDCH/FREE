@@ -78,6 +78,37 @@ def test_split_compaction_keeps_its_first_capture_ordinal(monkeypatch):
     assert requests[5]["tools"][0]["function"]["name"] == "read"
 
 
+@pytest.mark.slow
+def test_tokenized_profile_keeps_byte_heavy_history_on_restore_and_after_a_tool(monkeypatch):
+    from unittest.mock import Mock
+
+    start, entries = split_history()
+    assert pi_bridge.needs_compaction(entries, start["model"]["contextWindow"])
+    read = {"id": "next-read", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    continued = {"created": 10, "model": "local", "usage": {"prompt_tokens": 1024, "completion_tokens": 8,
+                 "total_tokens": 1032}, "choices": [{"finish_reason": "tool_calls",
+                 "message": {"role": "assistant", "tool_calls": [read]}}]}
+    admitted = []
+
+    def prepare(_lease, turn, request, *, purpose):
+        admitted.append((turn, purpose))
+        assert purpose == "turn" and "tools" in request
+        return {"capture": str(turn), "response": continued if turn == 3 else None}
+
+    saved = []
+    worker = Mock(wraps=pi_bridge.worker)
+    monkeypatch.setattr(pi_bridge, "worker", worker)
+    monkeypatch.setattr(pi_bridge, "prepare_turn", prepare)
+    journal = SimpleNamespace(checkpoint=lambda current, turn: saved.append((current, turn)),
+                              apply_tool=lambda *_: {"ok": True, "value": {"parts": []}})
+    result = pi_bridge.drive_session(None, None, journal, start, {"entries": entries, "turn": 3},
+                                     byte_budgeted=False)
+    assert result["pending"] == ["4"] and admitted == [(3, "turn"), (4, "turn")]
+    latest, turn = saved[-1]
+    assert turn == 4 and len(latest) > len(entries) and latest[-1]["message"]["role"] == "toolResult"
+    assert worker.call_count == 1
+
+
 @contextmanager
 def summary_server(model):
     """The real HTTP transport receives a distinct, identifiable response for each summary."""

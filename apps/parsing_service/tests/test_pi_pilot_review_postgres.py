@@ -265,6 +265,14 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
         assert disagreements == {(None, 'doc_label', ''), (0, 'count', ''), (0, 'meta', 'inspector'),
                                  (0, 'tags', '0'), (0, 'finds', '0.label')}
 
+        # Both integers print in the same segment. Each alternative retains its own code-point interval.
+        count = next(d for d in page['exported']['disagreements'] if d['field'] == 'count')
+        for alt in count['alternatives']:
+            reading = str(alt['value'])
+            origin, = alt['evidence']
+            start = p1.text.index('Count 12 or 14.') + 'Count 12 or 14.'.index(reading)
+            assert origin == {'anchorId': 'a_' + p1.id, 'kind': 'location', 'raw': reading,
+                              'spans': [{'segment': p1.id, 'start': start, 'end': start + len(reading)}]}
         disputed = next(v for v in page['values'] if v['fieldId'] == 'tags')
         assert [e['producer']['path'] for e in disputed['evidence']].count(['records', 0, 'tags', 0]) == 2
         app_fixture(
@@ -274,6 +282,8 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
         )
         chosen = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
         assert chosen['exported']['records'][0]['tags'] == ['rim', 'Jar-1']
+        tag = next(d for d in chosen['exported']['disagreements'] if d['field'] == 'tags')
+        assert [(a['value'], a['evidence'][0]['raw']) for a in tag['alternatives']] == [('clay', 'clay'), ('rim', 'rim')]
         # Manual Review edit updates the deterministic JSON export without any LLM call.
         curator_val = next(v for v in page['values'] if v['fieldId'] == 'curator_note')
         app_fixture(

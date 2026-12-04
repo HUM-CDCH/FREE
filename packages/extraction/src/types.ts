@@ -17,6 +17,7 @@ export type ResultPath = readonly (string | number)[]
 export type EvidenceLink = Readonly<{
   resultPath: ResultPath
   evidenceAnchorId: string
+  alternativeValue?: string | number | boolean
   precision?: 'cell' | 'segment' | 'input'
   /** The value prints in the linked Evidence. Unified links may instead carry supporting Evidence,
    *  including for boolean values. Absent on a provisional mark Studio places itself (`provisionalMarks`). */

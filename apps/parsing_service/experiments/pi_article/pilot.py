@@ -458,7 +458,7 @@ def execute_gate(args, socket_path):
                     if head[0] in ('FAILED', 'COMPLETED', 'STOPPED', 'PAUSED'):
                         from .comparison import save_cell
                         save_cell(conn, ids['extraction'], args.comparison, pin, head[0], run, schema, output,
-                                  started, time.monotonic(), args.model)
+                                  started, time.monotonic(), args.model, args.timeout)
                         return
                     time.sleep(0.25)
                     continue
@@ -514,7 +514,7 @@ def execute_gate(args, socket_path):
                 from .comparison import save_cell
                 ended = time.monotonic()
                 workers[-1].shutdown()
-                save_cell(conn, ids['extraction'], args.comparison, pin, 'TIMEOUT', run, schema, output, started, ended, args.model)
+                save_cell(conn, ids['extraction'], args.comparison, pin, 'TIMEOUT', run, schema, output, started, ended, args.model, args.timeout)
                 return
             raise TimeoutError('pilot deadline exceeded; see report.json')
         finally:

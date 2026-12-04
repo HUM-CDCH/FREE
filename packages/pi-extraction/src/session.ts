@@ -3,7 +3,6 @@ import {
   InMemoryCredentialStore,
   type AssistantMessage,
   type Tool,
-  type ToolCall,
 } from '@earendil-works/pi-ai'
 import {
   createAgentSession,
@@ -34,7 +33,7 @@ const terminalEntry = 'free-extraction-finished'
 const repairEntry = 'free-extraction-prose-repair'
 const repairPrompt =
   'Save the value you just reported by calling propose with its field and source evidence. ' +
-  'If a source reference is needed, call select_span first. When every value has been saved, call finish alone.'
+  'Use propose.items with a source selector or saved anchor. When every value has been saved, call finish alone.'
 
 // An explicit loader keeps discovery of shell tools, extensions, prompts and
 // project or operator files out of the admitted extraction.
@@ -162,7 +161,7 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
   })
   const price = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   let purpose: 'turn' | 'compaction' = 'turn'
-  let committedCalls = new Map<string, ToolCall>()
+  let callCount = 0
   let finished = false
   let transportFailure: unknown
   let lastStop = 'error'
@@ -199,15 +198,10 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
         const raw = await exchange({
           type: 'generate',
           purpose: purpose === 'turn' && repair ? 'repair' : purpose,
-          request: chatRequest(_model, context, maxTokens),
+          request: chatRequest(_model, context, maxTokens, tools),
         })
         const message = checkedResponse(raw, model.id)
-        const calls = message.content.filter((part) => part.type === 'toolCall')
-        // Pi intentionally coerces optional nulls and numeric strings for
-        // tool execution. FREE receipts must match the captured call verbatim.
-        committedCalls = new Map(
-          calls.map((call) => [call.id, structuredClone(call)]),
-        )
+        callCount = message.content.filter((part) => part.type === 'toolCall').length
         lastStop = message.stopReason
         if (
           message.stopReason === 'error' ||
@@ -251,21 +245,21 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
   if (!chosen) throw new Error('FREE capture provider registration failed')
   const customTools: ToolDefinition[] = tools.map((tool) => ({
     ...tool,
+    // FREE validates the captured object and journals failures before returning feedback.
+    // The provider still advertises each tool's complete admitted schema.
+    parameters: { type: 'object' },
     label: tool.name,
     executionMode: 'sequential',
-    async execute(toolCallId) {
-      if (tool.name === 'finish' && committedCalls.size !== 1)
+    async execute(toolCallId, args) {
+      if (tool.name === 'finish' && callCount !== 1)
         throw new Error('Call finish alone in a turn')
       if (transportFailure) throw transportFailure
       try {
-        const committed = committedCalls.get(toolCallId)
-        if (!committed || committed.name !== tool.name)
-          throw new Error('Pi tool execution does not match the captured call')
         const reply = (await exchange({
           type: 'tool',
           name: tool.name,
           toolCallId,
-          args: committed.arguments,
+          args,
         })) as {
           content: { type: 'text'; text: string }[]
           details?: { finished?: boolean }

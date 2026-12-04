@@ -31,3 +31,103 @@ def test_pair_uses_gold_multiplicity_and_requires_identical_pins():
     cells[0]['pins']['schema'] = 'another-schema'
     with pytest.raises(ValueError, match='differ'):
         compare(run, gold, cells)
+
+
+def test_registered_occurrence_scores_retained_and_ordered_evidence():
+    from experiments.pi_article.comparison import _registered_scores
+
+    source = SimpleNamespace(by_id=lambda s: SimpleNamespace(id=s, text='one two', table=None))
+    gold = {'record': {'observations': [{'id': 1, 'word': 'one'}, {'id': 2, 'word': 'one'}], 'difference': 1},
+            'readings': []}
+    first = {'segment': 'p', 'start': 0, 'end': 3}
+    second = {'segment': 'p', 'start': 4, 'end': 7}
+    for i, row in enumerate(gold['record']['observations']):
+        for name, value in row.items():
+            gold['readings'].append({'path': ['observations', i, name], 'value': value, 'anchors': [first]})
+    gold['readings'].append({'path': ['difference'], 'value': 1, 'anchors': [first, second]})
+    rubric = {'kind': 'occurrences', 'provenance': 'controlled', 'rowPath': ['observations'], 'rowIdentity': 'id'}
+    rows = [*reversed(gold['record']['observations']), gold['record']['observations'][0]]
+    def saved(name, value, evidence):
+        return {'id': name, 'node': {'name': name}, 'modelValue': value, 'evidence': [{'producer': e} for e in evidence]}
+    link = {'path': ['records', 0, 'difference'], 'segment': 'p', 'location': {'spans': [second, first]}}
+    snapshots = [{'at': 3, 'values': [saved('difference', 1, [link])]},
+                 {'at': 4, 'values': [saved('observations', rows, [])]}]
+    cell = {'state': 'TIMEOUT', 'started': 1, 'snapshots': snapshots, 'telemetry': {}}
+    result = _registered_scores(source, gold, rubric, cell)
+    got = result['quality']['retained']
+    assert result['quality']['final'] is None
+    assert (got['tp'], got['fp'], got['fn'], got['complete_correct_rows'], got['duplicate_row_ids']) == (5, 2, 0, 2, 1)
+    assert got['derived_all_operands_located'] == 1 and got['derived_ordered_operands_located'] == 0
+    assert got['correct_and_attributed_paths'] == 0
+    assert result['firstGoldMatchSeconds'] == 2
+
+
+def test_registered_development_equivalences_and_reviewable_loss():
+    from experiments.pi_article.comparison import _registered_scores, _review_loss
+
+    source = SimpleNamespace(by_id=lambda s: SimpleNamespace(id=s, text='a-b', table=None))
+    raw = {'classes': [{'id': 'c1', 'text': 'A-B', 'field': 'words'}],
+           'candidates': [{'field': 'words', 'text': 'a-b', 'class': 'c1', 'verdict': 'IN'},
+                          {'field': 'words', 'text': 'maybe', 'verdict': 'UNSURE'}]}
+    rubric = {'kind': 'classes', 'provenance': 'controlled', 'fields': ['words']}
+    cell = {'state': 'COMPLETED', 'started': 0, 'telemetry': {},
+            'artifact': {'records': [{'words': ['A–B', 'a-b', 'maybe', 'new']}],
+                         'evidence': [{'path': ['records', 0, 'words', 0], 'segment': 'p'}]}}
+    result = _registered_scores(source, raw, rubric, cell)['quality']['final']['fields']['words']
+    assert (result['tp'], result['fp_dup'], result['fp_unjudged'], result['unsure'], result['correct_classes_with_linked_literal']) == (1, 1, 1, 1, 1)
+    counts = _review_loss({'traceComplete': False, 'rows': [{'useful': True, 'inPrimary': False, 'inReview': True}]})
+    assert counts['availableInReview'] == 1 and counts['lost'] == 0 and counts['totalUsefulLost'] is None
+
+
+def test_registered_deadline_mismatch_and_old_cell_reference_digest():
+    from experiments.pi_article.comparison import registered_compare
+    from kei_exp.kie.extract.durable import digest
+
+    source = SimpleNamespace(generation='g', digest='d', run_id='r')
+    pins = {'generation': 'g', 'digest': 'd', 'run_id': 'r', 'schema': digest({}), 'temperature': 0, 'thinking': False,
+            'configuration': {'maxAttempts': 10, 'contextTokens': 100}}
+    cells = [{'arm': arm, 'pins': pins.copy(), 'state': 'TIMEOUT', 'snapshots': [], 'started': 0, 'telemetry': {}}
+             for arm in ('pi', 'article')]
+    reg = {'commit': 'commit', 'schedule': [['case', arm] for arm in ('pi','article')], 'timeoutSeconds': 123,
+           'maxAttempts': 10, 'context': 100, 'temperature': 0, 'thinking': False,
+           'inputs': {'case': {'gold': 'gold', 'schema': 'schema', 'source': 'd'}}}
+    args = (source, {'originalReferenceDigest': 'reference'}, {'kind': 'classes', 'fields': ['word'], 'provenance': 'test'},
+            cells, reg, 'case')
+    kwargs = dict(gold_sha='gold', schema_sha='schema', schema={}, class_reference={'candidates': [], 'classes': []},
+                  class_reference_sha='reference')
+    assert registered_compare(*args, **kwargs)['deadlineSeconds'] == 123
+    with pytest.raises(ValueError, match='original pinned'):
+        registered_compare(*args, **{**kwargs, 'class_reference_sha': 'foreign'})
+    for c in cells:
+        c['pins']['deadlineSeconds'] = 124
+    with pytest.raises(ValueError, match='deadline'):
+        registered_compare(*args, **kwargs)
+
+
+def test_native_batch_schema_can_be_ablated_without_erasing_shared_description(monkeypatch):
+    from experiments.pi_article.comparison import configure_pi
+    from kei_exp.kie.extract import pi_bridge
+
+    runtime, instructions = pi_bridge.ArticlePiTools, pi_bridge.INSTRUCTIONS
+    monkeypatch.setattr(pi_bridge, 'ArticlePiTools', runtime)
+    monkeypatch.setattr(pi_bridge, 'INSTRUCTIONS', instructions)
+    before = next(t for t in runtime.definitions if t['name'] == 'propose')
+    configure_pi('pi-single-item')
+    after = next(t for t in pi_bridge.ArticlePiTools.definitions if t['name'] == 'propose')
+    assert after['parameters'] == before['parameters']['properties']['items']['items']
+    assert before['description'] in after['description']
+
+
+def test_exclusive_counter_recovery_for_request_still_open_at_deadline():
+    from experiments.pi_article.comparison import exclusive_server_usage
+
+    requests = [{'start': 2, 'end': 3, 'usage': {'prompt_tokens': 7, 'completion_tokens': 1}, 'toolFeedbackBytes': 0},
+                {'start': 10, 'toolFeedbackBytes': 0}]
+    cell = {'started': 0, 'telemetry': telemetry(requests, 0, 20), '_requests': requests}
+    def sample(at, inp, out):
+        return {'at': at, 'num_requests_running': 0, 'num_requests_waiting': 0,
+                'prompt_tokens_total': inp, 'generation_tokens_total': out}
+    observed = [sample(5, 107, 21), sample(8, 107, 21), sample(21, 117, 25), sample(24, 117, 25)]
+    got = exclusive_server_usage(cell, observed, 0, 30)
+    assert (got['engineInputTokens'], got['engineGeneratedTokens']) == (17, 5)
+    assert exclusive_server_usage(cell, observed, 0, 24) is None

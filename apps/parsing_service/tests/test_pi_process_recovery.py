@@ -46,7 +46,7 @@ def fault_worker():
 
 
 @contextmanager
-def model_server(segment, other_segment):
+def model_server(segment, other_segment, *, script=None):
     requests, wires = [], []
 
     def tool(key, name, args):
@@ -80,7 +80,9 @@ def model_server(segment, other_segment):
             body = json.loads(wires[-1])
             results = {m["tool_call_id"]: json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"}
             requests.append(list(results))
-            if "read" not in results:
+            if script is not None:
+                calls = [tool(*step) for step in script[len(requests) - 1]]
+            elif "read" not in results:
                 calls = [tool("read", "read", {"segment": segment})]
             elif "first-anchor" not in results:
                 calls = [tool(key, "select_span", {"first": segment, "text": text})
@@ -211,8 +213,14 @@ def test_kill_after_first_proposal_then_pause_and_resume(database, coordination_
             assert [(e["producer"]["location"]["raw"], e["producer"]["location"]["spans"][0]["segment"])
                     for e in disputed["evidence"]] == [("North", source.passages[0].id), ("South", source.passages[1].id)]
             disagreement, = page["exported"]["disagreements"]
-            assert disagreement["field"] == "place" and disagreement["alternatives"] == [
-                {"value": "North", "readIn": "p. 1"}, {"value": "South", "readIn": "p. 2"}]
+            assert disagreement["field"] == "place"
+            alternatives = disagreement["alternatives"]
+            assert [(alt["value"], alt["readIn"]) for alt in alternatives] == [("North", "p. 1"), ("South", "p. 2")]
+            for alt, passage in zip(alternatives, source.passages, strict=True):
+                citation, = alt["evidence"]
+                at = passage.text.index(alt["value"])
+                assert citation["kind"] == "location" and citation["raw"] == alt["value"]
+                assert citation["spans"] == [{"segment": passage.id, "start": at, "end": at + len(alt["value"])}]
             reviewed, = [v for v in page["values"] if v["id"] == value["id"]]
             assert reviewed["correction"]["decision"]["value"] == decision["value"]
             assert reviewed["correction"]["revision"] == edit["revision"] and page["feedbackVersion"] == edit["feedbackVersion"]

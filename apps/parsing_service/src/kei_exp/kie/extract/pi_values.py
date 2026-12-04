@@ -1,16 +1,18 @@
 """Schema indexing, anchor-only materialization, and recursive assembly for Pi Article extraction."""
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import math
 from typing import Any
 
+from kei_exp.kie.blocks import Span
 from kei_exp.kie.extract import calculation
 from kei_exp.kie.extract.assembly import link_json
 from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.grounding import parse_number_readings, parse_supported_date
-from kei_exp.kie.extract.locate import SIGNS, _bounded, _whole_number, normalise
+from kei_exp.kie.extract.locate import SIGNS, BlockText, _bounded, _whole_number, locate, normalise
 from kei_exp.kie.extract.schema import EvidencePolicy, Node, Schema, evidence_policy, typed
 from kei_exp.kie.extract.source_batch import source_link
 from kei_exp.kie.extract.source_tools import SourceTools
@@ -220,14 +222,9 @@ def materialize_from_span(
     if kind in {"verbatim-string", "string"} and leaf_node.allowed_values is None:
         if not typed(raw, leaf_node):
             raise ValueError("selected text is empty")
-        if explicit_value is None or explicit_value == raw:
+        if kind == "verbatim-string" or explicit_value is None or explicit_value == raw:
             return raw, True
-        equivalent = normalise(raw).text == normalise(explicit_value).text
-        if kind == "verbatim-string":
-            if not equivalent:
-                raise ValueError("proposed value differs from its canonical text")
-            return raw, True
-        return explicit_value, equivalent
+        return explicit_value, normalise(raw).text == normalise(explicit_value).text
 
     if kind == "string" and leaf_node.allowed_values is not None:
         choices = leaf_node.allowed_values
@@ -242,8 +239,12 @@ def materialize_from_span(
 
     if kind in {"integer", "number"}:
         readings, unambiguous = parse_number_readings(raw)
-        if not whole or not _whole_number(text, start, end, raw.startswith(tuple(SIGNS + "+"))):
-            if explicit_value is not None and not readings:
+        intact = _whole_number(text, start, end, raw.startswith(tuple(SIGNS + "+")))
+        if not whole or not intact:
+            # A number next to a unit can support an explicit reading, without claiming a unit conversion.
+            unit_suffix = (len(selected["spans"]) == 1 and text[end:end + 1].isalpha()
+                           and _bounded(text[:end], start, end))
+            if explicit_value is not None and (not readings or intact and unit_suffix and Decimal(repr(explicit_value)) in readings):
                 return explicit_value, False
             raise ValueError("the selection is a fragment of a printed value")
         if explicit_value is not None:
@@ -293,7 +294,7 @@ def evaluate_operands(
         if selected.get("cell") is not None:
             cell = next(cell for cell in passage.table.cells if cell.cell_id == selected["cell"])
             text, base = cell.text, cell.start
-        value = calculation.operand_value(text, span["start"] - base, span["end"] - base)
+        value = calculation.operand_value(text, span["start"] - base, span["end"] - base, allow_grouped=True)
         operands.append((span, value))
     if operands[0][0] == operands[1][0]:
         raise ValueError("the operands repeat the same printing")
@@ -311,20 +312,11 @@ def build_span_link(
 ) -> dict:
     """Build a Link dict conforming to `evidenceSchema` (`packages/extraction/src/kei-evidence.ts`)."""
     raw = "\n".join(selected["raw"])
-    link = source_link(
-        name_path,
-        {**selected, "value": raw, "cell": cell},
-        source_tools,
-        raw=True,
-        allow_table_fragment=True,
-    )
     literal = raw == (str(value).lower() if isinstance(value, bool) else str(value))
-    if not verbatim or (not literal and len(selected["spans"]) > 1):
-        # A contextual interpretation is not a printing. Multi-span Article locations require a literal.
-        link = replace(link, verbatim=False, location=None, context=tuple(selected["spans"]))
-    elif not literal:
-        link = replace(link, verbatim=False)
-    return link_json(link)
+    contextual = not verbatim or (not literal and len(selected["spans"]) > 1)
+    link = source_link(name_path, {**selected, "value": raw, "cell": cell}, source_tools,
+                       raw=True, allow_table_fragment=True, contextual=contextual)
+    return link_json(replace(link, verbatim=link.verbatim and literal))
 
 
 def build_derived_link(
@@ -351,6 +343,144 @@ def _candidate_location(candidate: dict) -> tuple[tuple[str, ...], tuple[str | i
     schema_path = tuple(candidate.get("schemaPath") or (candidate["fieldId"],))
     occurrences = tuple(candidate.get("occurrences") or ())
     return schema_path, occurrences
+
+
+def _intersect(left, right):
+    return any(s == t and a < d and c < b for s, a, b in left for t, c, d in right)
+
+
+class OccurrenceEvidence:
+    """Compare canonical printings at one leaf and justify shared evidence at the first differing list level."""
+
+    def __init__(self, evidence, anchors, index, committed, staged):
+        self.evidence = evidence
+        self.anchors = anchors
+        self.index = index
+        self.by_leaf = defaultdict(list)
+        self.by_row = defaultdict(lambda: defaultdict(list))
+        self.printings = {}
+        for claim in committed:
+            path, keys = _candidate_location(claim)
+            if keys and claim.get("sourceRef"):
+                self.by_leaf[path].append(claim)
+        for claim in (*committed, *staged):
+            path, keys = _candidate_location(claim)
+            link = claim.get("evidence") or {}
+            if keys and link.get("location") and claim.get("sourceRef"):
+                self.by_row[keys][path].append(claim)
+
+    def _printing(self, claim):
+        if claim["id"] not in self.printings:
+            spans = tuple((s["segment"], s["start"], s["end"]) for s in claim["sourceRef"]["spans"])
+            literal = False
+            if claim.get("anchor") and isinstance(claim["value"], str):
+                # A wider selection may contain the same word, or two selections may overlap only in their margins.
+                parts = [(seg, self.evidence.by_id(seg).text, Span(segment_id=seg, start=a, end=b))
+                         for seg, a, b in spans]
+                block = BlockText.of(parts)
+                if block.text == claim["value"]:
+                    literal = True
+                else:
+                    found = locate(block, claim["value"])
+                    if len(found) == 1:
+                        spans = tuple((s.segment_id, s.start, s.end) for s in found[0])
+                        literal = True
+            self.printings[claim["id"]] = spans, literal
+        return self.printings[claim["id"]]
+
+    def _same_printing(self, left, right):
+        if not any(a["segment"] == b["segment"] and a["start"] < b["end"] and b["start"] < a["end"]
+                   for a in left["sourceRef"]["spans"] for b in right["sourceRef"]["spans"]):
+            return False
+        a, a_literal = self._printing(left)
+        b, b_literal = self._printing(right)
+        if a == b:
+            return True
+        if a_literal and b_literal or scalar_key(left["value"]) != scalar_key(right["value"]):
+            return False
+        # A common operand or premise alone cannot identify two composite readings.
+        return len(a) == len(b) == 1 and _intersect(a, b)
+
+    def _cell(self, ref):
+        if not ref or len(ref["spans"]) != 1:
+            return None
+        span, = ref["spans"]
+        passage = self.evidence.by_id(span["segment"])
+        if passage.table:
+            for cell in passage.table.cells:
+                if cell.start <= span["start"] and span["end"] <= cell.end:
+                    return cell
+        return None
+
+    def _table_rows(self, shared, left, right):
+        header = self._cell(shared)
+        if not header or not left or not right:
+            return False
+        segment = shared["spans"][0]["segment"]
+        if any(len(ref["spans"]) != 1 or ref["spans"][0]["segment"] != segment for ref in (left, right)):
+            return False
+        rows = [self._cell(ref) for ref in (left, right)]
+        if any(not cell or cell.rowspan != 1 or cell.role in {"column_header", "row_section"} for cell in rows):
+            return False
+        first, last = sorted(cell.row for cell in rows)
+        return first < last and (
+            header.role in {"column_header", "row_section"} and header.row < first
+            or header.row <= first and last < header.row + header.rowspan
+        )
+
+    def _whole_label(self, spans):
+        first, start, _ = spans[0]
+        last, _, end = spans[-1]
+        opening = self.evidence.by_id(first).text
+        closing = self.evidence.by_id(last).text
+        return _bounded(opening, start, len(opening)) and _bounded(closing, 0, end)
+
+    def _distinct_rows(self, path, level, left, right):
+        _, keys = _candidate_location(left)
+        _, other = _candidate_location(right)
+        row, other_row = keys[:level + 1], other[:level + 1]
+        shared = left["sourceRef"]
+        if self._table_rows(shared, self.anchors.get(keys[level]), self.anchors.get(other[level])):
+            return True
+        # Require a printed sibling of the same schema leaf in BOTH rows, at exactly this list nesting level.
+        list_depth = self.index.by_id_path[path].array_depths[level] + 1
+        left_fields = self.by_row.get(row, {})
+        right_fields = self.by_row.get(other_row, {})
+        support = self._printing(left)[0] + self._printing(right)[0]
+        for field in left_fields.keys() & right_fields.keys():
+            if field == path or field[:list_depth] != path[:list_depth]:
+                continue
+            left_claims, right_claims = left_fields[field], right_fields[field]
+            for a in left_claims:
+                a_spans = self._printing(a)[0]
+                if _intersect(a_spans, support) or any(_intersect(a_spans, self._printing(b)[0]) for b in right_claims):
+                    continue
+                for b in right_claims:
+                    b_spans = self._printing(b)[0]
+                    if _intersect(b_spans, support) or any(_intersect(b_spans, self._printing(c)[0]) for c in left_claims):
+                        continue
+                    if self._cell(shared) is None:
+                        # Two arbitrary fragments of one printed word cannot establish two prose rows.
+                        if self._whole_label(a_spans) and self._whole_label(b_spans):
+                            return True
+                    elif self._table_rows(shared, a["sourceRef"], b["sourceRef"]):
+                        return True
+        return False
+
+    def admit(self, candidate):
+        path, keys = _candidate_location(candidate)
+        if not keys or not candidate.get("sourceRef"):
+            return
+        previous = self.by_leaf[path]
+        for other in previous:
+            _, other_keys = _candidate_location(other)
+            if keys == other_keys or not self._same_printing(candidate, other):
+                continue
+            level = next(i for i, (a, b) in enumerate(zip(keys, other_keys)) if a != b)
+            if not self._distinct_rows(path, level, candidate, other):
+                raise ValueError("This printing already belongs to another occurrence. Reuse its key, select another "
+                                 "printing, or identify both rows with distinct row evidence.")
+        previous.append(candidate)
 
 
 def register_occurrence(order, target, keys):
@@ -461,9 +591,13 @@ def assemble_proposals(
             group = alternatives.setdefault(scalar_key(value), {"value": value, "segments": {}})
             group["segments"].update(dict.fromkeys(candidate["readIn"]))
             all_segments.update(candidate["readIn"])
-            if top_node.value_source is None and candidate.get("evidence"):
-                links.append({**candidate["evidence"], "path": ["records", 0, *name_path]})
         readings = [{"value": alt["value"], "segments": list(alt["segments"])} for alt in alternatives.values()]
+        for candidate in items:
+            if top_node.value_source is None and candidate.get("evidence"):
+                link = {**candidate["evidence"], "path": ["records", 0, *name_path]}
+                if len(readings) > 1:
+                    link["alternativeValue"] = candidate["value"]
+                links.append(link)
         places[place] = "saved" if len(readings) == 1 else "disagreement"
         if len(readings) == 1:
             return readings[0]["value"], True, all_segments

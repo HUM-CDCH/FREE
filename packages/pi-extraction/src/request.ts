@@ -3,6 +3,7 @@ import {
   getCurrentTools,
   type Model,
   type TranscriptContext,
+  type Tool,
 } from '@earendil-works/pi-ai'
 
 // Pi's published converter takes a resolved compatibility profile. Freeze it
@@ -40,18 +41,20 @@ export function chatRequest(
   model: Model<string>,
   context: TranscriptContext,
   maxTokens: number,
+  admittedTools: Tool[],
 ) {
   const localModel: Model<'openai-completions'> = {
     ...model,
     api: 'openai-completions',
     compat,
   }
-  const tools = getCurrentTools(context.messages).map(
-    ({ name, description, parameters }) => ({
+  const active = new Set(getCurrentTools(context.messages).map((tool) => tool.name))
+  const tools = admittedTools
+    .filter((tool) => active.has(tool.name))
+    .map(({ name, description, parameters }) => ({
       type: 'function',
       function: { name, description, parameters },
-    }),
-  )
+    }))
   // The admitted endpoint accepts text-only chat. Keep the model-visible text
   // verbatim when Pi represents it as adjacent OpenAI text content parts.
   const messages = convertMessages(localModel, context, compat).map(

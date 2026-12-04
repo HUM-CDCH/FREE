@@ -20,19 +20,29 @@ Use plain ungrouped signed integers or decimals. Do not infer operands, count me
 Difference means left minus right; ratio means left divided by right. Return null if either operand is uncertain."""
 
 
-def operand_value(text: str, start: int, end: int) -> Fraction:
+def operand_value(text: str, start: int, end: int, *, allow_grouped=False) -> Fraction:
     """Read an unscaled, unambiguous whole number at its canonical passage or cell offsets."""
     number = text[start:end]
-    if len(number) > 64 or not re.fullmatch(r"[+\-−]?[0-9]+(?:[.,][0-9]+)?", number):
-        raise ValueError("expected an ungrouped decimal operand")
-    if re.fullmatch(r"[+\-−]?[0-9]{1,3}[.,][0-9]{3}", number):
-        raise ValueError("ambiguous decimal or thousands separator")
+    if not number or len(number) > 64:
+        raise ValueError("expected a whole decimal operand")
+    if allow_grouped:
+        from kei_exp.kie.extract.grounding import parse_number_readings
+        readings, unique = parse_number_readings(number)
+        if not unique:
+            raise ValueError("ambiguous decimal or invalid grouped operand")
+        value = Fraction(next(iter(readings)))
+    else:
+        if not re.fullmatch(r"[+\-−]?[0-9]+(?:[.,][0-9]+)?", number):
+            raise ValueError("expected an ungrouped decimal operand")
+        if re.fullmatch(r"[+\-−]?[0-9]{1,3}[.,][0-9]{3}", number):
+            raise ValueError("ambiguous decimal or thousands separator")
+        value = Fraction(number.replace("−", "-").replace(",", "."))
     if not _bounded(text, start, end) or not _whole_number(text, start, end, number[0] in "+-−"):
         raise ValueError("operand is part of another number")
     before, after = _before(text, start), _after(text, end)
     if after >= 0 and (text[after] in "%‰" or (before >= 0 and text[before] == "(" and text[after] == ")")):
         raise ValueError("ambiguous sign or scaled operand")
-    return Fraction(number.replace("−", "-").replace(",", "."))
+    return value
 
 
 def select(reply, ids, tools):

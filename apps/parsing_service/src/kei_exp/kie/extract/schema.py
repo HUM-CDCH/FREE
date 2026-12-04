@@ -260,12 +260,21 @@ def _conform_field(value: Any, node: Node, path=(), disputed=frozenset()) -> Any
     if node.type == "array":
         if not isinstance(value, list):
             return None
+        # A reviewed array index and its evidence address the original occurrence, including preceding empty slots.
+        fixed = any(p[:len(path)] == path and len(p) > len(path) and isinstance(p[len(path)], int) for p in disputed)
         if node.item_type is not None:
-            kept = [item for i, item in enumerate(value)
-                    if (*path, i) in disputed or (item is not None and not (isinstance(item, str) and not item.strip()))]
+            kept = [item if item is not None and (not isinstance(item, str) or item.strip()) else None for item in value]
+            if not fixed:
+                kept = [item for item in kept if item is not None]
         else:
-            kept = [{child.name: _conform_field(item.get(child.name), child, (*path, i, child.name), disputed)
-                     for child in node.children or ()} for i, item in enumerate(value) if isinstance(item, dict)]
+            kept = []
+            for i, item in enumerate(value):
+                if not isinstance(item, dict):
+                    if not fixed:
+                        continue
+                    item = {}
+                kept.append({child.name: _conform_field(item.get(child.name), child, (*path, i, child.name), disputed)
+                             for child in node.children or ()})
         return kept or None
     if node.type == "object":
         return ({child.name: _conform_field(value.get(child.name), child, (*path, child.name), disputed)

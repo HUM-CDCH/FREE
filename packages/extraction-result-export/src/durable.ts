@@ -1,6 +1,6 @@
-import type { SchemaNode } from "extraction/schema";
+import { schemaPathNames, type SchemaNode } from "extraction/schema";
 import type { DurableValue } from "extraction/durable-contract";
-import { filledIn, originPages, partName, reviewedValue } from "extraction/value-disagreement";
+import { alternativeSources, filledIn, originPages, partName, reviewedLinks, reviewedValue } from "extraction/value-disagreement";
 import { buildExportTable, formatExportPath, type CellValue, type ExportChoices, type Table } from "./table.js";
 
 /**
@@ -17,8 +17,9 @@ export interface DurableExportValue {
   readonly modelValue: unknown;
   readonly processing: "saved" | "absent" | "unprocessed" | "failed";
   readonly grounding: "grounded" | "ungrounded" | "provisional";
-  readonly links?: readonly { readonly evidenceAnchorId: string; readonly resultPath?: readonly (string | number)[] }[];
+  readonly links?: readonly { readonly evidenceAnchorId: string; readonly alternativeValue?: unknown; readonly resultPath?: readonly (string | number)[] }[];
   readonly disagreement?: DurableValue["disagreement"];
+  readonly evidence?: DurableValue["evidence"];
   readonly approvedCells?: readonly (readonly (string | number)[])[];
   readonly editedCells?: readonly { readonly path: readonly (string | number)[]; readonly value: string | number | boolean }[];
   readonly correction?: {
@@ -229,7 +230,7 @@ const evidenceWords = (value: DurableExportValue): string => {
     return value.correction.decision.evidence?.length
       ? "Correction Evidence linked" : "No correction Evidence linked";
   }
-  if (value.disagreement) return "Not checked";
+  if (value.disagreement) return reviewedLinks(value).some(link => link.alternativeValue !== undefined) ? "Source evidence linked" : "Not checked";
   const edited = value.editedCells?.map(edit => edit.path) ?? [];
   if (value.links?.some(link => !edited.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))) return "Evidence linked";
   return value.grounding === "provisional" ? "Evidence still being checked" : "No Evidence linked";
@@ -249,7 +250,8 @@ export function buildDurableDisagreementsTable(values: readonly DurableExportVal
     return value.disagreement?.flatMap(entry=>entry.alternatives.map(alternative=>({
       Record:ordinal===null?DOCUMENT_RECORD:ordinal+1, Field:registry.column(value.node).name,
       Part:partName(value.node,entry.path), Value:scalarCell(alternative.value), "Read in":originPages(alternative.segments),
-      Evidence:"Not checked", Review:decisionWords(value),
+      Evidence: alternativeSources(value.evidence, [...value.path, ...(schemaPathNames(value.node, entry.path) ?? [])], alternative.value).evidence?.length
+        ? "Source evidence linked" : "Not checked", Review:decisionWords(value),
     })))??[];
   })};
 }
@@ -290,7 +292,7 @@ export function buildDurableEvidenceTable(values: readonly DurableExportValue[],
       const editedPaths = value.editedCells?.map(edit => edit.path) ?? [];
       const anchors = decision?.action === "EDITED"
         ? correctionEvidence.map(evidence => evidence.anchorId).join(", ") || null
-        : value.links?.filter(link => !editedPaths.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))
+        : reviewedLinks(value).filter(link => !editedPaths.some(path => link.resultPath !== undefined && samePath(link.resultPath, path)))
           .map(link => link.evidenceAnchorId).join(", ") || null;
       const rows: Record<string, CellValue>[] = [{
         Record: record,

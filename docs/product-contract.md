@@ -286,9 +286,9 @@ sheet, and JSON lists each disagreement beside `records` and `document` in a
 was read. The array is omitted when there are no Value Disagreements. Each entry's
 `record` is a zero-based index into `records` or `null` for `document`. In that
 object, `field` is the exported property name and `path` gives the sequence of
-JSON property names relative to that field. For example, `["a.b"]` addresses the
+JSON property names and zero-based list indices relative to that field. For example, `["a.b"]` addresses the
 literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
-addresses the entire field value. `part` is a dotted display label. An internal
+addresses the entire field value. For a list of objects, `[0, "name"]` addresses the first item’s name. When an Article binds a canonical location or cited context to one alternative, Review and JSON export retain its source intervals with that reading. `part` is a dotted display label. An internal
 path that cannot be resolved against the producing schema fails the JSON export.
 Typed columns and JSON fields stay typed. Individually approved and edited table cells appear on the XLSX `Evidence` sheet alongside their parent field rows, including fields with a Value Disagreement (unless the whole parent field is edited or rejected). A manually edited cell retains its extracted anchors in the extracted-evidence column. Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
 

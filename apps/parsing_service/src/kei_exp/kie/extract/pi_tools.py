@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -11,6 +11,7 @@ from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.durable import canonical, digest
 from kei_exp.kie.extract.pi_strings import require_storable
 from kei_exp.kie.extract.pi_values import (
+    OccurrenceEvidence,
     SchemaIndex,
     assemble_proposals,
     build_derived_link,
@@ -59,15 +60,15 @@ class ProposeItem(Arguments):
     path: list[str | int] | None = Field(default=None, min_length=1)
     occurrence: str | int | list[str | int] | None = None
     value: str | int | float | bool | None = None
-    anchor: str | None = Field(default=None, min_length=1)
+    anchor: Annotated[str, Field(min_length=1)] | SelectSpan | None = None
     segment: str | None = Field(default=None, min_length=1)
     operands: list[str] | None = Field(default=None, min_length=2, max_length=2)
     premises: list[str] | None = Field(default=None, min_length=1)
     ungroundedReason: str | None = Field(default=None, min_length=1)
 
 
-class Propose(ProposeItem):
-    items: list[ProposeItem] | None = Field(default=None, min_length=1, max_length=64)
+class Propose(Arguments):
+    items: list[ProposeItem] = Field(min_length=1, max_length=64)
 
 
 class Status(Outline):
@@ -75,6 +76,7 @@ class Status(Outline):
 
 
 class Finish(Arguments):
+    outcome: Literal["complete", "partial", "failed"] = "complete"
     absentFields: list[str | list[str | int]] = Field(default_factory=list)
     completeLists: list[list[str | int]] = Field(default_factory=list)
 
@@ -84,16 +86,13 @@ TOOLS = {
     "search": (Search, "Find text. Read the indicated segments before proposing a value."),
     "read": (Read, "Read consecutive segments and cells. Follow next. Offsets count Unicode code points."),
     "select_span": (SelectSpan, "Anchor read text by first/last segment, cell, text, prefix/suffix, or code-point offsets."),
-    "propose": (Propose, "Save scalar or batch items by field/path and occurrence; omit value for anchor-only, pass operands/premises when derived."),
+    "propose": (Propose, "Save items together. For literals, pass a select_span object or saved anchor ID and omit value."),
     "status": (Status, "Fields and coverage. Pass field for its paths and outcomes."),
-    "finish": (Finish, "After all reads, finish alone. Name absent fields and every list (even empty) by status path."),
+    "finish": (Finish, "Finish alone. For complete, read all, name absent fields and close every list by path. If unable to finish, use partial with saved candidates or failed without any."),
 }
 
 
 MAX_READ_BYTES = 8192
-_SINGLE_PROPOSE_KEYS = (
-    "field", "path", "occurrence", "value", "anchor", "segment", "operands", "premises", "ungroundedReason",
-)
 
 
 def _compact_schema(schema_dict: dict) -> dict:
@@ -146,13 +145,18 @@ class RejectedBatchItem(ValueError):
 
 def tool_failure(error):
     # A rejected batch committed nothing. Only its invalid members underwent a failed assessment.
+    message = str(error)
     indexes = []
     if isinstance(error, RejectedBatchItem):
         indexes = [error.index]
     elif isinstance(error, ValidationError):
-        indexes = sorted({loc[1] for failure in error.errors(include_input=False) if
+        failures = error.errors(include_input=False, include_context=False, include_url=False)
+        message = "; ".join(f"{'.'.join(map(str, f['loc']))}: {f['msg']}" for f in failures)
+        if any(f["type"] == "string_too_long" and f["loc"][-1:] in (("prefix",), ("suffix",)) for f in failures):
+            message += ". Copy a short unique boundary from read. For a table value use its cell ID."
+        indexes = sorted({loc[1] for failure in failures if
                           len(loc := failure["loc"]) > 1 and loc[0] == "items" and type(loc[1]) is int})
-    return {"ok": False, "error": str(error), **({"failedItems": indexes} if indexes else {})}
+    return {"ok": False, "error": message, **({"failedItems": indexes} if indexes else {})}
 
 
 def tool_feedback(name, record, allowance):
@@ -168,7 +172,7 @@ def tool_feedback(name, record, allowance):
             return compact if read_wire_size(compact) <= allowance else {"saved": len(value["candidates"])}
         return {"candidate": {"id": value["candidate"]["id"]}}
     if name == "finish":
-        return {"finished": True}
+        return {"attemptOutcome": value["outcome"]} if "outcome" in value else {"finished": True}
     return value  # read, search, outline and status enforce their limit before the receipt is produced.
 
 
@@ -230,6 +234,7 @@ class ArticlePiTools:
         self.candidates: dict[str, dict] = {}
         self.occurrence_order = {}
         self.finished = False
+        self.had_failed_proposal = False
         self.failed_proposals: set[tuple[str | int, ...]] = set()
         self.assessment: dict = {}
 
@@ -244,9 +249,12 @@ class ArticlePiTools:
                 raise ValueError(
                     'Copy a segment ID from read.parts[].segment into first and, if needed, last. '
                     'For one segment use select_span({"first":"<segment ID>","text":"<exact printed text>"}). '
-                    'For a string field you can directly propose({"field":"<field ID>","segment":"<segment ID>",'
-                    '"value":"<exact printed text>"}).')
-        args = TOOLS[name][0].model_validate(arguments).model_dump(exclude_none=True)
+                    'For a string field you can directly propose({"items":[{"field":"<field ID>","segment":"<segment ID>",'
+                    '"value":"<exact printed text>"}]}).')
+        model = TOOLS[name][0]
+        if name == "propose" and isinstance(arguments, dict) and "items" not in arguments:
+            model = ProposeItem  # previously admitted single-item calls
+        args = model.model_validate(arguments).model_dump(exclude_none=True)
         if name == "read":
             result = self._read(args, read_bytes)
         elif name in {"outline", "search"}:
@@ -267,8 +275,6 @@ class ArticlePiTools:
             status[key] = status[key][cursor:]
             result = self._page(status, key, cursor, read_bytes)
         else:
-            if self._next_unread() is not None or self.source_incomplete:
-                raise ValueError("source coverage is incomplete")
             result = self._finish(args)
         result.update(self.source_ref)
         require_storable(result)
@@ -304,7 +310,7 @@ class ArticlePiTools:
                 register_occurrence(self.occurrence_order, self.index.by_id_path[path], tuple(candidate.get("occurrences", ())))
         elif name == "finish":
             self.finished = result["finished"]
-            self.assessment = {key: result[key] for key in ("absentFields", "completeLists", "failedProposals") if key in result}
+            self.assessment = {key: result[key] for key in ("outcome", "nextUnread", "absentFields", "completeLists", "failedProposals", "failedPlaces") if key in result}
 
     def _page(self, result, key, start, allowance):
         rows = result[key]
@@ -415,28 +421,6 @@ class ArticlePiTools:
             raise ValueError("read the source before proposing an ungrounded reading")
         return read_in
 
-    def _check_occurrence(self, target, occurrences, reference, staged):
-        # A fresh key alone cannot create a second occurrence of the same printing.
-        # Distinct parent items may share a header, as may independently identified rows.
-        claims = (*self.candidates.values(), *staged.values())
-        for other in claims:
-            keys = tuple(other.get("occurrences", ()))
-            path = tuple(other.get("schemaPath", (other["fieldId"],)))
-            if (path != target.schema_path or keys == occurrences or not other.get("sourceRef")
-                    or other["sourceRef"]["spans"] != reference["spans"]):
-                continue
-            level = next(i for i, (left, right) in enumerate(zip(keys, occurrences)) if left != right)
-            if keys[level] in self.anchors and occurrences[level] in self.anchors:
-                continue
-            list_path = target.schema_path[:target.array_depths[level] + 1]
-            row = occurrences[:level + 1]
-            if any(tuple(c.get("occurrences", ()))[:len(row)] == row
-                   and tuple(c.get("schemaPath", ()))[:len(list_path)] == list_path
-                   and c.get("sourceRef") and c["sourceRef"]["spans"] != reference["spans"] for c in claims):
-                continue
-            raise ValueError("This printing already belongs to another occurrence. Reuse its key, "
-                             "select the other printing, or use distinct row anchors as occurrence keys.")
-
     def _build_candidate(self, item: dict, capture: str, staged: dict[str, dict], order) -> tuple[dict, bool]:
         """Validate and construct one candidate without mutating `self`. Returns `(candidate, is_new)`."""
         target, occurrences = self.index.resolve_target(
@@ -477,7 +461,8 @@ class ArticlePiTools:
                 selected = self._select_segment_literal(segment, value)
                 anchor = selected["anchor"]
             elif anchor:
-                selected = self._require_anchor(anchor)
+                selected = self._select(anchor) if isinstance(anchor, dict) else self._require_anchor(anchor)
+                anchor = selected["anchor"]
             if selected:
                 cell = _resolve_cell(self.evidence, selected)
                 literal = keep_evidence and target.policy != "derived"
@@ -499,9 +484,6 @@ class ArticlePiTools:
                 link = build_derived_link(live_name_path, spans, self.evidence)
         read_in = (list(dict.fromkeys(span["segment"] for span in reference["spans"]))
                    if reference else self._require_read_segments())
-
-        if occurrences and reference:
-            self._check_occurrence(target, occurrences, reference, staged)
 
         if len(target.schema_path) == 1 and not occurrences and not operands and not premises:
             identity = digest([self.evidence.digest, target.top_node.id, value, anchor])
@@ -537,12 +519,7 @@ class ArticlePiTools:
         if not capture:
             raise ValueError("propose requires its producing capture")
         batch = "items" in args
-        if batch:
-            if any(key in args for key in _SINGLE_PROPOSE_KEYS):
-                raise ValueError("pass either items for a batch or one proposal's fields, not both")
-            raw_items = args["items"]
-        else:
-            raw_items = [args]
+        raw_items = args["items"] if batch else [args]
 
         staged: dict[str, dict] = {}
         built: list[tuple[dict, bool]] = []
@@ -556,6 +533,18 @@ class ArticlePiTools:
                 raise
             staged[candidate["id"]] = candidate
             built.append((candidate, is_new))
+
+        if any(is_new and candidate.get("occurrences") for candidate, is_new in built):
+            # All prospective sibling values can identify rows, including a later item in this atomic batch.
+            checks = OccurrenceEvidence(self.evidence, self.anchors, self.index, self.candidates.values(), staged.values())
+            for index, (candidate, is_new) in enumerate(built):
+                if is_new:
+                    try:
+                        checks.admit(candidate)
+                    except ValueError as error:
+                        if batch:
+                            raise RejectedBatchItem(index, error) from error
+                        raise
 
         if self.run_dir is not None:
             links = [candidate["evidence"] for candidate, is_new in built if is_new and candidate["evidence"] is not None]
@@ -580,7 +569,10 @@ class ArticlePiTools:
 
     def observe_failure(self, name, arguments, result):
         # Failed receipts have no value effects. Keep their addressable targets visible across replay.
-        if name != "propose" or not isinstance(arguments, dict):
+        if name != "propose":
+            return
+        self.had_failed_proposal = True
+        if not isinstance(arguments, dict):
             return
         batch = arguments.get("items")
         items = [arguments] if batch is None else []
@@ -603,12 +595,26 @@ class ArticlePiTools:
 
     def _places(self):
         places = assemble_proposals(self.schema, self.candidates.values())["places"]
-        for path in sorted(self.failed_proposals, key=canonical):
-            if places.get(path, "unprocessed") == "unprocessed":
+        for path in self.failed_proposals:
+            if places.get(path) == "unprocessed":
                 places[path] = "failed"
         return places
 
     def _finish(self, args):
+        outcome = args.pop("outcome")
+        failed = [list(path) for path in sorted(self.failed_proposals, key=canonical)]
+        if outcome != "complete":
+            if args["absentFields"] or args["completeLists"]:
+                raise ValueError("an incomplete attempt cannot declare absences or close lists")
+            if (outcome == "partial") != bool(self.candidates):
+                raise ValueError("use partial when candidates were saved, or failed when none were saved")
+            failed_places = [list(path) for path, state in self._places().items() if state == "failed"]
+            return {"finished": True, "outcome": outcome, "nextUnread": self._next_unread(),
+                    "failedProposals": failed, "failedPlaces": failed_places}
+        if self._next_unread() is not None or self.source_incomplete:
+            raise ValueError("source coverage is incomplete")
+        if self.had_failed_proposal and not self.candidates:
+            raise ValueError("all proposals failed; retry them or finish with outcome failed")
         places = self._places()
         missing = {path for path, state in places.items() if state in ("unprocessed", "failed")}
         lists = {path for path, state in places.items() if state == "list"}
@@ -622,7 +628,6 @@ class ArticlePiTools:
         closed = {tuple(path) for path in args["completeLists"]}
         if missing - absent or closed != lists - absent or len(closed) != len(args["completeLists"]):
             raise ValueError("account for each field and close each list; use status(field) to inspect outstanding paths")
-        failed = [list(path) for path in places if places[path] == "failed"]
         return {"finished": True, **args, **({"failedProposals": failed} if failed else {})}
 
     def _status(self, field=None):
@@ -666,14 +671,20 @@ class ArticlePiTools:
         if not self.finished:
             raise ValueError("no accepted finish")
         compiled = assemble_proposals(self.schema, self.candidates.values(), source_name=self.evidence.source_name)
+        complete = "outcome" not in self.assessment
+        fields = compiled["fields"]
+        if not complete:
+            # The retained compiler distinguishes an unanswered field from a declared absence by its presence.
+            produced = compiled["record_field_ids"] | compiled["document_field_ids"]
+            fields = {node.name: fields[node.name] for node in self.schema.nodes if node.id in produced}
         return {
             "strategy": "article",
-            "records": [compiled["fields"]],
+            "records": [fields],
             "evidence": compiled["links"],
             "disagreements": compiled["disagreements"],
             "unverified": [node.name for node in self.schema.document_nodes],
             "piCandidates": list(self.candidates.values()),
-            "completeness": {"processing": True, **self.assessment},
+            "completeness": {"processing": complete, **self.assessment},
             "complete": False,
             **(
                 {"articleItemSegments": [[list(path), sorted(segs)] for path, segs in compiled["item_segments"].items()]}

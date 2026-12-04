@@ -292,6 +292,17 @@ def test_incomplete_source_is_rejected_before_loading_pi_or_starting_inference(m
         pi_bridge.plan_article(None, source, selection)
 
 
+def test_oversize_selector_has_a_compact_validation_receipt():
+    from kei_exp.kie.extract.pi_tools import tool_failure
+
+    passage, = passages(["One readable passage"])
+    domain = ArticlePiTools(evidence([passage]), schema())
+    with pytest.raises(ValueError) as error:
+        domain.execute("select_span", {"first": passage.id, "prefix": "x" * 428})
+    failure = tool_failure(error.value)
+    assert "96 characters" in failure["error"] and "cell ID" in failure["error"] and "xxxx" not in failure["error"]
+
+
 @pytest.mark.slow
 def test_select_span_repairs_a_literal_in_first_on_the_next_pi_wire(monkeypatch):
     from types import SimpleNamespace
@@ -311,7 +322,7 @@ def test_select_span_repairs_a_literal_in_first_on_the_next_pi_wire(monkeypatch)
         elif turn == 1:
             correction = json.loads(request["messages"][-1]["content"])["error"]
             assert "read.parts[].segment" in correction and '"text":"<exact printed text>"' in correction
-            assert 'propose({"field"' in correction and literal not in correction
+            assert 'propose({"items"' in correction and literal not in correction
             assert not domain.anchors
             args = {"first": read["segment"], "text": literal}
         else:
@@ -333,3 +344,103 @@ def test_select_span_repairs_a_literal_in_first_on_the_next_pi_wire(monkeypatch)
     monkeypatch.setattr(pi_bridge, "prepare_turn", prepare)
     result = pi_bridge.drive_session(None, domain, journal, start, {"entries": [], "turn": 0})
     assert result["pending"] == ["verified"]
+
+
+@pytest.mark.parametrize("outcome", ["complete", "partial"])
+def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwriting_saved_values(outcome):
+    item, = passages(["Observed"])
+    tree = schema({"id": "tags", "name": "tags", "type": "array", "itemType": "string"})
+    tools = ArticlePiTools(evidence([item]), tree)
+    read = {"segment": item.id}
+    tools.execute("read", read)
+    good = {"field": "tags", "occurrence": "one", "value": "Observed", **read}
+    tools.execute("propose", good, capture_id="proposal")
+    for occurrence in ("one", "row-typo"):
+        args = {"field": "tags", "occurrence": occurrence, "anchor": "unknown"}
+        with pytest.raises(ValueError) as failure:
+            tools.execute("propose", args, capture_id="rejected")
+        tools.observe_failure("propose", args, {"ok": False, "error": str(failure.value)})
+    places = tools.execute("status", {"field": "tags"})["places"]
+    assert {tuple(p["path"]): p["state"] for p in places} == {("tags",): "list", ("tags", "one"): "saved"}
+    if outcome == "partial":
+        with pytest.raises(ValueError, match="cannot declare"):
+            tools.execute("finish", {"outcome": "partial", "completeLists": [["tags"]]})
+    finish = {"outcome": outcome, **({"completeLists": [["tags"]]} if outcome == "complete" else {})}
+    receipt = tools.execute("finish", finish)
+    assert receipt["failedProposals"] == [["tags", "one"], ["tags", "row-typo"]]
+    artifact = tools.artifact()
+    if outcome == "partial":
+        assert receipt["failedPlaces"] == []
+    assert artifact["records"] == [{"tags": ["Observed"]}]
+    assert artifact["completeness"]["processing"] == (outcome == "complete")
+
+
+def test_failed_proposals_do_not_confirm_absence_even_after_a_complete_read():
+    item, = passages(["Printed title"])
+    tools = ArticlePiTools(evidence([item]), schema())
+    tools.observe_failure("propose", {"field": "t", "anchor": "unknown"}, {"ok": False, "error": "unknown anchor"})
+    with pytest.raises(ValueError, match="use partial"):
+        tools.execute("finish", {"outcome": "partial"})
+    with pytest.raises(ValueError, match="cannot declare"):
+        tools.execute("finish", {"outcome": "failed", "absentFields": ["t"]})
+    tools.execute("read", {"segment": item.id})
+    with pytest.raises(ValueError, match="all proposals failed"):
+        tools.execute("finish", {"absentFields": ["t"]})
+    tools.execute("finish", {"outcome": "failed"})
+    result = tools.artifact()
+    assert result["records"] == [{}]
+    assert result["completeness"] == {"processing": False, "outcome": "failed", "nextUnread": None,
+                                     "failedProposals": [["t"]], "failedPlaces": [["t"]]}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("crash", ["after_receipt", "after_checkpoint"])
+def test_failed_finish_recovers_at_its_sdk_boundary_before_another_ordinal(monkeypatch, crash):
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import pi_bridge
+
+    source = evidence(passages(["Printed title"]))
+    domain = ArticlePiTools(source, schema())
+    lease = SimpleNamespace(attempt="first-attempt")
+    saved = {"entries": [], "turn": 0}
+    receipts, visits = [], []
+    start = {"type": "start", "instructions": "Extract.", "prompt": "Begin.",
+             "model": {"id": "test", "contextWindow": 32768, "maxTokens": 256},
+             "tools": domain.definitions, "sessionId": "attempt-finish"}
+    call = {"id": "finish", "type": "function", "function": {"name": "finish", "arguments": '{"outcome":"failed"}'}}
+    response = {"created": 1, "model": "test", "choices": [{"finish_reason": "tool_calls",
+                "message": {"role": "assistant", "tool_calls": [call]}}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}}
+    fault = crash
+
+    def prepare(_lease, turn, request, *, purpose):
+        visits.append((turn, purpose))
+        assert turn == 0
+        return {"capture": "capture", "response": response}
+
+    def apply(capture, name, call_id, args, execute):
+        nonlocal fault
+        if not receipts:
+            receipts.append(execute())
+            if fault == "after_receipt":
+                fault = None
+                raise InterruptedError
+        return receipts[0]
+
+    def checkpoint(entries, turn):
+        nonlocal fault
+        saved.update(entries=entries, turn=turn)
+        if fault == "after_checkpoint" and entries[-1].get("message", {}).get("role") == "toolResult":
+            fault = None
+            raise InterruptedError
+
+    monkeypatch.setattr(pi_bridge, "prepare_turn", prepare)
+    journal = SimpleNamespace(apply_tool=apply, checkpoint=checkpoint)
+    with pytest.raises(InterruptedError):
+        pi_bridge.drive_session(lease, domain, journal, dict(start), saved)
+    restored = ArticlePiTools(source, schema())
+    restored.restore("finish", {"outcome": "failed"}, receipts[0]["value"])
+    result = pi_bridge.drive_session(lease, restored, journal, dict(start), saved)
+    assert result["result"]["completeness"]["outcome"] == "failed"
+    assert saved["entries"][-1]["message"]["details"] == {"attemptId": lease.attempt, "finished": False}
+    assert saved["turn"] == 1 and visits == [(0, "turn")] * (2 if crash == "after_receipt" else 1)

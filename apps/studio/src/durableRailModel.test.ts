@@ -333,12 +333,34 @@ it('shows what a record\'s call has written so far in its placeholders, never as
   expect(model.counts).toMatchObject({toCheck:0,required:0})
 })
 
+it('keeps other table cells reviewable and locates only the chosen reading',()=> {
+  const root = ['records',0,'finds']
+  const cell = [...root,0,'label']
+  const saved = value({fieldId:'finds',path:root,node:{id:'finds',name:'finds',type:'array',children:[{id:'label',name:'label',type:'string'}]},
+    modelValue:[{label:null},{label:'vase'}],disagreement:[{path:['0','label'],alternatives:[
+      {value:'jar',segments:['p1_s0']},{value:'bowl',segments:['p1_s1']}]}],
+    links:['jar','bowl'].map((alternativeValue,index)=>({resultPath:cell,alternativeValue,evidenceAnchorId:`a_p1_s${index}`,verbatim:true}))})
+  const parts = (item:RetainedValue) => durableRailModel({values:[item]} as DurablePage,null).records[0]!.rows[0]!.parts!
+  expect(parts(saved).map(p=>[p.value,p.cell,p.disagreement])).toEqual([['vase',true,undefined]])
+  const chosen = {...saved,correction:{decision:{action:'APPROVED',choices:[{path:['0','label'],value:'bowl'}],
+    value:[{label:'bowl'},{label:'vase'}]}} as RetainedValue['correction']}
+  expect(parts(chosen)[0]!.link?.evidenceAnchorId).toBe('a_p1_s1')
+})
+
 it('keeps disagreements to check with their readings, and shows a chosen reading as approved',()=> {
   const saved=value({modelValue:null,disagreement:[{path:[],alternatives:[{value:false,segments:['p3_s0']},{value:true,segments:['p3_s0']}]}]})
   const row=durableRailRow(saved,null)
   expect(row.kind).toBe('to-check')
   expect(row.chip?.text).toBe('different readings')
   expect(row.disagreement).toEqual([{part:'',path:[],alternatives:[{value:false,pages:'p. 3'},{value:true,pages:'p. 3'}]}])
+  const context = [{segment:'p3_s0',start:16,end:20}]
+  const producer = {path:saved.path,segment:'p3_s0',page:3,bbox_pt:null,verbatim:false,linked_by:'model' as const,
+    alternativeValue:false,context}
+  const origins = durableRailRow({...saved,evidence:[{anchorId:'a_p3_s0',occurrenceIds:[],producer}]},null)
+  expect(origins.disagreement![0]!.alternatives).toEqual([
+    {value:false,pages:'p. 3',evidence:[{anchorId:'a_p3_s0',kind:'context',spans:context}]},
+    {value:true,pages:'p. 3'},
+  ])
   expect(rowText(row)).toBe('false or true')
   const approved={...saved,correction:{decision:{action:'APPROVED',value:false,choices:[{path:[],value:false}]}} as RetainedValue['correction']}
   const chosen=durableRailRow(approved,null)

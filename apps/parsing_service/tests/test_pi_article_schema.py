@@ -36,6 +36,13 @@ def test_anchor_only_verbatim_multi_segment_skips_furniture_and_stays_compact():
     candidate = receipt["candidate"]
     expected = p1.text + "\n" + p2.text
     assert candidate["value"] == expected
+    inline = tools.execute("propose", {"items": [{"field": "desc", "anchor": {
+        "first": p1.id, "last": p2.id, "prefix": "Amphora neck", "suffix": "stamped handle."}}]}, capture_id="inline")
+    assert inline["candidates"] == [candidate]
+    # The canonical selection is authoritative even when the optional transcription contains a typo.
+    corrected = tools.execute("propose", {"field": "desc", "anchor": anchor, "value": "Amphroa"},
+                              capture_id="typo")["candidate"]
+    assert corrected["id"] == candidate["id"] and corrected["value"] == expected
     assert candidate["evidence"]["verbatim"] is True
     assert candidate["evidence"]["location"] == {
         "raw": expected,
@@ -120,6 +127,20 @@ def test_anchor_only_number_normalization_and_disambiguation():
     frag = tools.execute("select_span", {"first": p.id, "text": "18", "start": p.text.index("18.5")})["anchor"]
     with pytest.raises(ValueError, match="fragment"):
         tools.execute("propose", {"field": "bad_int", "anchor": frag}, capture_id="num-5")
+
+
+def test_explicit_measurement_with_attached_unit_and_unambiguous_grouped_calculation():
+    p, = passages(["Depth 12m. Initial 1,250.5 m, final 800.0 m."])
+    tools = ArticlePiTools(evidence([p]), schema(
+        {"id": "depth", "name": "depth", "type": "integer"},
+        {"id": "delta", "name": "delta", "type": "number", "evidencePolicy": "derived", "calculation": "difference"}))
+    _read_all(tools)
+    depth = tools.execute("propose", {"items": [{"field": "depth", "value": 12,
+                          "anchor": {"first": p.id, "text": "12"}}]}, capture_id="measured")["candidates"][0]
+    assert depth["value"] == 12 and depth["evidence"]["context"] and "location" not in depth["evidence"]
+    anchors = [tools.execute("select_span", {"first": p.id, "text": printed})["anchor"] for printed in ("1,250.5", "800.0")]
+    delta = tools.execute("propose", {"items": [{"field": "delta", "operands": anchors}]}, capture_id="computed")
+    assert delta["candidates"][0]["value"] == 450.5
 
 
 def test_anchor_only_date_normalization_and_validation():
@@ -209,7 +230,7 @@ def test_batch_propose_is_atomic_idempotent_and_compacts_feedback():
         }, capture_id="atomic-fail")
     assert tools.candidates == {}
 
-    with pytest.raises(ValueError, match="not both"):
+    with pytest.raises(ValueError, match="Extra inputs"):
         tools.execute("propose", {"field": "a", "anchor": a_alpha, "items": [{"field": "a", "anchor": a_alpha}]}, capture_id="mixed")
 
     ok = tools.execute("propose", {
