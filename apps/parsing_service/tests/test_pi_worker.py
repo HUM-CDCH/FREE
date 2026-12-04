@@ -1,4 +1,4 @@
-"""Native workers have one journal writer, bounded local pipes and redacted protocol faults."""
+"""Native workers have one journal writer, lossless local pipes and redacted protocol faults."""
 import subprocess
 import sys
 
@@ -8,15 +8,15 @@ from kei_exp.kie.extract.pi_runtime import exchange, worker
 
 
 @pytest.mark.parametrize("body,outgoing", [
-    ("sys.stdout.write('{');sys.stdout.flush();time.sleep(10)", "start"),
-    ("time.sleep(10)", "z" * 200_000),
-], ids=["partial-stdout", "unread-stdin"])
-def test_worker_deadline_kills_and_unblocks_both_protocol_pipes(body, outgoing):
-    with subprocess.Popen([sys.executable, "-c", "import sys,time;" + body], text=True,
+    ("sys.stdout.write('{');sys.stdout.flush()", "start"),
+    ("sys.exit(0)", "z" * 200_000),
+], ids=["closed-partial-stdout", "closed-stdin"])
+def test_closed_protocol_pipes_fail_the_attempt(body, outgoing):
+    with subprocess.Popen([sys.executable, "-c", "import sys;" + body], text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-        with pytest.raises(TimeoutError, match="complete protocol frame"):
-            exchange(process, {"value": outgoing}, timeout=0.25)
-        assert process.wait(timeout=2) != 0
+        with pytest.raises(RuntimeError, match="complete protocol frame"):
+            exchange(process, {"value": outgoing})
+        process.wait(timeout=2)
 
 
 @pytest.mark.parametrize("frame,fault", [

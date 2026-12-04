@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -59,12 +59,11 @@ class SelectSpan(Arguments):
 
 class ProposeItem(Arguments):
     path: list[str | int] = Field(min_length=1)
-    occurrenceSources: list[str] | None = None
+    occurrenceSources: list[SelectSpan] | None = None
     value: str | int | float | bool | None = None
-    anchor: Annotated[str, Field(min_length=1)] | SelectSpan | None = None
-    segment: str | None = Field(default=None, min_length=1)
-    operands: list[str] | None = Field(default=None, min_length=2, max_length=2)
-    premises: list[str] | None = Field(default=None, min_length=1)
+    anchor: SelectSpan | None = None
+    operands: list[SelectSpan] | None = Field(default=None, min_length=2, max_length=2)
+    premises: list[SelectSpan] | None = Field(default=None, min_length=1)
     ungroundedReason: str | None = Field(default=None, min_length=1)
 
 
@@ -86,8 +85,7 @@ TOOLS = {
     "outline": (Outline, "List canonical landmarks and page starts."),
     "search": (Search, "Find text. Read the indicated segments before proposing a value."),
     "read": (Read, "Read consecutive segments and cells. Follow next. Offsets count Unicode code points."),
-    "select_span": (SelectSpan, "Anchor read text by first/last segment, cell, text, prefix/suffix, or code-point offsets."),
-    "propose": (Propose, "Save items at schema-ID paths with zero-based list positions. For literals pass an anchor and omit value. occurrenceSources can identify enclosing list rows sharing a value."),
+    "propose": (Propose, "Save items at schema-ID paths with zero-based list positions. Select read text inline by first/last segment, cell, text, prefix/suffix or code-point offsets. For literals pass anchor and omit value. occurrenceSources identifies enclosing list rows sharing a value."),
     "status": (Status, "Fields and coverage. Pass field for its paths and outcomes."),
     "finish": (Finish, "Finish alone. For complete, read all, name absent fields and close every list by path. If unable to finish, use partial with saved candidates or failed without any."),
 }
@@ -120,14 +118,11 @@ def tool_failure(error):
 
 
 def tool_feedback(name, record):
-    """Keep the complete receipt durable; avoid echoing large mutations or validation errors into the next turn."""
+    """Return compact model feedback; canonical domain progress is saved separately."""
     value = record["value"] if record["ok"] else {"error": record["error"]}
     if not record["ok"]:
         return value
-    if name == "select_span":
-        return {"anchor": value["anchor"]}
     if name == "propose":
-        # No tool takes a candidate digest. Only a selected anchor is a reusable model-facing handle.
         return {"saved": len(value["candidates"])}
     if name == "finish":
         if "outcome" in value:
@@ -179,7 +174,6 @@ class ArticlePiTools:
         }
         self.read_ends: dict[str, int] = {}
         self.cell_cursors: dict[tuple[str, int], int] = {}
-        self.anchors: dict[str, dict] = {}
         self.candidates: dict[str, dict] = {}
         self.occurrence_order = {}
         self.finished = False
@@ -200,8 +194,6 @@ class ArticlePiTools:
             result = self.source.call({"op": "grep" if name == "search" else name, **args})
             if "error" in result:
                 raise ValueError(result["error"])
-        elif name == "select_span":
-            result = self._select(args)
         elif name == "propose":
             result = self._propose(args, attempt_id)
             if self.index.filename_ids:
@@ -228,7 +220,7 @@ class ArticlePiTools:
         return {"sourceRef": self.source_ref, "schemaDigest": digest(self.schema.model_dump()),
                 "readEnds": self.read_ends,
                 "cellCursors": [[segment, offset, cursor] for (segment, offset), cursor in self.cell_cursors.items()],
-                "anchors": self.anchors, "candidates": list(self.candidates.values()),
+                "candidates": list(self.candidates.values()),
                 "refusals": [[list(path), [list(pair) for pair in sorted(pending, key=canonical)]] for path, pending in self.refusals.items()],
                 "finished": self.finished, "assessment": self.assessment}
 
@@ -237,7 +229,6 @@ class ArticlePiTools:
             raise ValueError("progress does not belong to this Source Representation and schema")
         self.read_ends = dict(state["readEnds"])
         self.cell_cursors = {(segment, offset): cursor for segment, offset, cursor in state["cellCursors"]}
-        self.anchors = dict(state["anchors"])
         self.candidates = {candidate["id"]: candidate for candidate in state["candidates"]}
         self.occurrence_order = {}
         for candidate in self.candidates.values():
@@ -267,8 +258,6 @@ class ArticlePiTools:
                 else:
                     self.cell_cursors.pop(key, None)
                     self.read_ends[segment] = part["end"]
-        elif name == "select_span":
-            self.anchors[result["anchor"]] = result
         elif name == "propose":
             items = result["candidates"]
             submitted = set()
@@ -316,15 +305,6 @@ class ArticlePiTools:
         identity = digest([self.evidence.generation, self.evidence.digest, result["spans"], cell])
         return {"anchor": identity, "spans": result["spans"], "raw": result["raw"], "cell": cell}
 
-    def _select_segment_literal(self, segment: str, value: str) -> dict:
-        return self._select({"first": segment, "text": value})
-
-    def _require_anchor(self, anchor_id: str) -> dict:
-        selected = self.anchors.get(anchor_id)
-        if selected is None:
-            raise ValueError("unknown anchor in this selection")
-        return selected
-
     def _require_read_segments(self) -> list[str]:
         read_in = [segment for segment, end in self.read_ends.items() if end > 0]
         if not read_in:
@@ -335,14 +315,13 @@ class ArticlePiTools:
         """Validate and construct one candidate without mutating `self`. Returns `(candidate, is_new)`."""
         target, occurrences = self.index.resolve_target(item["path"])
         live_name_path = register_occurrence(order, target, occurrences)
-        occurrence_sources = [self._require_anchor(key) for key in item.get("occurrenceSources", ())]
+        occurrence_sources = [self._select(selector) for selector in item.get("occurrenceSources", ())]
         if occurrence_sources and len(occurrence_sources) != len(occurrences):
             raise ValueError("occurrenceSources must identify every enclosing list occurrence")
         value = item.get("value")
         anchor = item.get("anchor")
-        segment = item.get("segment")
         operands = item.get("operands")
-        premises = item.get("premises")
+        premises = [self._select(selector) for selector in item.get("premises", ())]
         reason = item.get("ungroundedReason")
         reason = reason if reason and reason.strip() else None
 
@@ -353,26 +332,22 @@ class ArticlePiTools:
         if operands is not None or target.leaf_node.calculation is not None:
             if target.leaf_node.calculation is None:
                 raise ValueError("operands require a declared calculation")
-            if operands is None or any(x is not None for x in (anchor, segment, reason)):
+            if operands is None or any(x is not None for x in (anchor, reason)):
                 raise ValueError("calculated fields require two operand anchors")
-            left, right = (self._require_anchor(key) for key in operands)
+            left, right = (self._select(selector) for selector in operands)
+            operands = [left["anchor"], right["anchor"]]
             computed, context = evaluate_operands(target.leaf_node, left, right, self.evidence)
             if value is not None and (not typed(value, target.leaf_node) or scalar_key(value) != scalar_key(computed)):
                 raise ValueError("proposed value differs from its calculated operands")
             value = computed
         else:
-            refs = sum(bool(ref) for ref in (anchor, segment, premises, reason))
+            refs = sum(bool(ref) for ref in (anchor, premises, reason))
             if refs > 1 or (keep_evidence and not refs):
-                raise ValueError("provide one anchor, segment, premises, or reason for ungrounded evidence")
+                raise ValueError("provide one anchor, premises, or reason for ungrounded evidence")
             if premises and keep_evidence and target.policy != "derived":
                 raise ValueError("premises are allowed only on derived or unverified fields")
-            if segment:
-                if not isinstance(value, str):
-                    raise ValueError("use select_span for typed non-string values")
-                selected = self._select_segment_literal(segment, value)
-                anchor = selected["anchor"]
-            elif anchor:
-                selected = self._select(anchor) if isinstance(anchor, dict) else self._require_anchor(anchor)
+            if anchor:
+                selected = self._select(anchor)
                 anchor = selected["anchor"]
             if selected:
                 cell = _resolve_cell(self.evidence, selected)
@@ -387,7 +362,8 @@ class ArticlePiTools:
         if not typed(value, target.leaf_node):
             raise ValueError("proposal does not fit its schema field")
         if premises:
-            context.extend(span for key in premises for span in self._require_anchor(key)["spans"])
+            context.extend(span for selected in premises for span in selected["spans"])
+        premises = [selected["anchor"] for selected in premises] or None
         if context:
             spans = _dedupe_spans(context)
             reference = {**self.source_ref, "spans": spans, "cell": None}
@@ -602,7 +578,6 @@ class ArticlePiTools:
             "evidence": compiled["links"],
             "disagreements": compiled["disagreements"],
             "unverified": [node.name for node in self.schema.document_nodes],
-            "piCandidates": list(self.candidates.values()),
             "completeness": {"processing": complete, **self.assessment},
             "complete": False,
             **(

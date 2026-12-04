@@ -26,12 +26,12 @@ def test_anchor_only_verbatim_multi_segment_skips_furniture_and_stays_compact():
     header = replace(header, label="PageHeader")
     tools = ArticlePiTools(evidence([p1, header, p2]), schema({"id": "desc", "name": "description", "type": "verbatim-string"}))
     _read_all(tools)
-    anchor = tools.execute("select_span", {
+    anchor = {
         "first": "p1_s0",
         "last": "p2_s1",
         "prefix": "Amphora neck",
         "suffix": "stamped handle.",
-    })["anchor"]
+    }
     receipt = _propose(tools, {"field": "desc", "anchor": anchor}, capture_id="cap-1")
     candidate = receipt["candidates"][0]
     expected = p1.text + "\n" + p2.text
@@ -73,8 +73,8 @@ def test_anchor_only_table_cell_and_partial_boundaries():
         {"id": "cell_part", "name": "cell_part", "type": "verbatim-string"},
     ))
     _read_all(tools)
-    a1 = tools.execute("select_span", {"first": table.id, "cell": "r2_c0"})["anchor"]
-    a2 = tools.execute("select_span", {"first": table.id, "cell": "r0_c0", "prefix": "Gro", "suffix": "α"})["anchor"]
+    a1 = {"first": table.id, "cell": "r2_c0"}
+    a2 = {"first": table.id, "cell": "r0_c0", "prefix": "Gro", "suffix": "α"}
     batch = _propose(tools, {
         "items": [
             {"field": "cell_full", "anchor": a1},
@@ -98,7 +98,7 @@ def test_anchor_only_number_normalization_and_disambiguation():
     ))
     _read_all(tools)
     anchors = {
-        key: tools.execute("select_span", {"first": p.id, "text": literal, **({"start": start} if start is not None else {})})["anchor"]
+        key: {"first": p.id, "text": literal, **({"start": start} if start is not None else {})}
         for key, literal, start in [
             ("ratio", "1,25", None), ("signed", "−42", None), ("fixed", "18.00", None),
             ("grouped", "1,000.5", None), ("ambig", "1,000", p.text.index("1,000;")), ("bad_date", "12.3.1937", None),
@@ -125,7 +125,7 @@ def test_anchor_only_number_normalization_and_disambiguation():
         _propose(tools, {"field": "bad_int", "anchor": anchors["bad_date"]}, capture_id="num-3")
     with pytest.raises(ValueError, match="not an integer"):
         _propose(tools, {"field": "bad_int", "anchor": anchors["ratio"]}, capture_id="num-4")
-    frag = tools.execute("select_span", {"first": p.id, "text": "18", "start": p.text.index("18.5")})["anchor"]
+    frag = {"first": p.id, "text": "18", "start": p.text.index("18.5")}
     with pytest.raises(ValueError, match="fragment"):
         _propose(tools, {"field": "bad_int", "anchor": frag}, capture_id="num-5")
 
@@ -135,7 +135,7 @@ def test_printed_magnitude_with_scale_or_accounting_sign_is_contextual(printing)
     p, = passages([f"Value {printing}."])
     tools = ArticlePiTools(evidence([p]), schema({"id": "amount", "name": "amount", "type": "number"}))
     _read_all(tools)
-    anchor = tools.execute("select_span", {"first": p.id, "text": "12"})["anchor"]
+    anchor = {"first": p.id, "text": "12"}
     for proposal in ({}, {"value": 12}):
         candidate = _propose(tools, {"field": "amount", "anchor": anchor, **proposal},
                                   capture_id="materialize")["candidates"][0]
@@ -154,7 +154,7 @@ def test_explicit_measurement_with_attached_unit_and_unambiguous_grouped_calcula
         depth = _propose(tools, {"items": [{"field": "depth", **args,
                               "anchor": {"first": p.id, "text": "12"}}]}, capture_id="measured")["candidates"][0]
         assert depth["value"] == 12 and depth["evidence"]["context"] and "location" not in depth["evidence"]
-    anchors = [tools.execute("select_span", {"first": p.id, "text": printed})["anchor"] for printed in ("1,250.5", "800.0")]
+    anchors = [{"first": p.id, "text": printed} for printed in ("1,250.5", "800.0")]
     delta = _propose(tools, {"items": [{"field": "delta", "operands": anchors}]}, capture_id="computed")
     assert delta["candidates"][0]["value"] == 450.5
 
@@ -180,7 +180,7 @@ def test_anchor_only_date_normalization_and_validation():
     ))
     _read_all(tools)
     anchors = {
-        key: tools.execute("select_span", {"first": p.id, "text": literal})["anchor"]
+        key: {"first": p.id, "text": literal}
         for key, literal in [
             ("iso", "2024-03-08"), ("it", "8 marzo 2024"), ("us", "March 8, 2024"),
             ("bad", "2024-02-30"), ("slash", "03/08/2024"),
@@ -215,9 +215,9 @@ def test_boolean_and_enum_with_supporting_non_verbatim_and_multi_span_evidence()
         {"id": "flag", "name": "flag", "type": "boolean"},
     ))
     _read_all(tools)
-    a_status = tools.execute("select_span", {"first": p1.id, "text": "Open"})["anchor"]
-    a_multi = tools.execute("select_span", {"first": p1.id, "last": p2.id, "prefix": "Open to", "suffix": "visitors."})["anchor"]
-    a_true = tools.execute("select_span", {"first": p2.id, "text": "true"})["anchor"]
+    a_status = {"first": p1.id, "text": "Open"}
+    a_multi = {"first": p1.id, "last": p2.id, "prefix": "Open to", "suffix": "visitors."}
+    a_true = {"first": p2.id, "text": "true"}
 
     batch = _propose(tools, {
         "items": [
@@ -246,7 +246,7 @@ def test_batch_propose_is_atomic_idempotent_and_compacts_feedback():
         {"id": "b", "name": "b", "type": "integer"},
     ))
     _read_all(tools)
-    a_alpha = tools.execute("select_span", {"first": p.id, "text": "Alpha"})["anchor"]
+    a_alpha = {"first": p.id, "text": "Alpha"}
     with pytest.raises(ValueError, match="schema field"):
         _propose(tools, {
             "items": [
@@ -316,22 +316,22 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
     tools = ArticlePiTools(evidence([p1, p2]), full_schema)
     _read_all(tools)
 
-    a_ada = tools.execute("select_span", {"first": p1.id, "text": "Ada", "start": p1.text.index("Ada")})["anchor"]
-    a_ada2 = tools.execute("select_span", {"first": p2.id, "text": "Ada Lovelace"})["anchor"]
-    a_tag = tools.execute("select_span", {"first": p1.id, "text": "ceramic", "start": p1.text.index("ceramic")})["anchor"]
-    a_tag2 = tools.execute("select_span", {"first": p1.id, "text": "ceramic", "start": p1.text.rindex("ceramic")})["anchor"]
+    a_ada = {"first": p1.id, "text": "Ada", "start": p1.text.index("Ada")}
+    a_ada2 = {"first": p2.id, "text": "Ada Lovelace"}
+    a_tag = {"first": p1.id, "text": "ceramic", "start": p1.text.index("ceramic")}
+    a_tag2 = {"first": p1.id, "text": "ceramic", "start": p1.text.rindex("ceramic")}
     with pytest.raises(ValueError, match="another occurrence"):
         _propose(tools, {"items": [
             {"field": "tags", "occurrence": "a", "anchor": a_tag},
             {"field": "tags", "occurrence": "b", "anchor": a_tag},
         ]}, capture_id="same-print")
     assert not tools.candidates
-    a_site_a = tools.execute("select_span", {"first": p1.id, "text": "Site A"})["anchor"]
-    a_site_b = tools.execute("select_span", {"first": p1.id, "text": "Site B"})["anchor"]
-    a_depth = tools.execute("select_span", {"first": p1.id, "text": "10"})["anchor"]
-    a_red = tools.execute("select_span", {"first": p1.id, "text": "red"})["anchor"]
-    a_blue = tools.execute("select_span", {"first": p1.id, "text": "blue"})["anchor"]
-    a_extra = tools.execute("select_span", {"first": p2.id, "text": "extra"})["anchor"]
+    a_site_a = {"first": p1.id, "text": "Site A"}
+    a_site_b = {"first": p1.id, "text": "Site B"}
+    a_depth = {"first": p1.id, "text": "10"}
+    a_red = {"first": p1.id, "text": "red"}
+    a_blue = {"first": p1.id, "text": "blue"}
+    a_extra = {"first": p2.id, "text": "extra"}
 
     # Ambiguous leaf ID requires path.
     with pytest.raises(ValueError, match="schema field"):
@@ -412,9 +412,9 @@ def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_afte
     read = tools.execute("read", {"segment": p.id})
     site = {"field": "name", "occurrence": "row-a", "segment": p.id, "value": "Ostia"}
     proposal = _propose(tools, site, capture_id="first")
-    failed = {"field": "depth", "occurrence": "row-a", "anchor": "unknown"}
-    batch = {"items": [failed, {"field": "tags", "occurrence": "unused", "anchor": "unknown"}]}
-    with pytest.raises(ValueError, match="unknown anchor") as exc:
+    failed = {"field": "depth", "occurrence": "row-a", "anchor": {"first": p.id, "text": "not printed"}}
+    batch = {"items": [failed, {"field": "tags", "occurrence": "unused", "anchor": {"first": p.id, "text": "not printed"}}]}
+    with pytest.raises(ValueError, match="absent or ambiguous") as exc:
         _propose(tools, batch, capture_id="second")
     refusal = tool_failure(exc.value)
     assert refusal["failedItems"] == [0]
@@ -437,9 +437,7 @@ def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_afte
             tools.execute("finish", {"absentFields": absent_fields, "completeLists": lists})
     with pytest.raises(ValueError, match="unresolved failed proposals"):
         tools.execute("finish", {"absentFields": absent, "completeLists": complete})
-    select = {"first": p.id, "text": "12"}
-    anchor = tools.execute("select_span", select)
-    correction = {**failed, "anchor": anchor["anchor"]}
+    correction = {**failed, "anchor": {"first": p.id, "text": "12"}}
     corrected = _propose(tools, correction, capture_id="repair")
     args = {"absentFields": [], "completeLists": complete}
     receipt = tools.execute("finish", args)
@@ -447,7 +445,6 @@ def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_afte
     restored.restore("read", {"segment": p.id}, read)
     restored.restore("propose", site, proposal)
     _observe_failure(restored, "propose", batch, refusal)
-    restored.restore("select_span", select, anchor)
     restored.restore("propose", correction, corrected)
     restored.restore("finish", args, receipt)
     result = restored.artifact()
@@ -463,7 +460,7 @@ def test_shared_evidence_can_describe_distinct_identified_rows_and_survives_repl
     ]})
     tools = ArticlePiTools(evidence([passage]), spec)
     read = tools.execute("read", {"segment": passage.id})
-    shared, first, second = [tools.execute("select_span", {"first": passage.id, "text": text})["anchor"]
+    shared, first, second = [{"first": passage.id, "text": text}
                              for text in ("North", "jar", "bowl")]
     args = {"items": [{"path": ["rows", key, field], "anchor": anchor}
                       for key, field, anchor in [(0, "name", first), (1, "name", second),
@@ -511,14 +508,14 @@ def test_derived_calculations_synthesis_unverified_and_value_source():
     tools = ArticlePiTools(src, s)
     _read_all(tools)
 
-    a20 = tools.execute("select_span", {"first": p.id, "text": "20"})["anchor"]
-    a25 = tools.execute("select_span", {"first": p.id, "text": "25"})["anchor"]
-    a1 = tools.execute("select_span", {"first": p.id, "text": "1", "start": p.text.index("1 over")})["anchor"]
-    a3 = tools.execute("select_span", {"first": p.id, "text": "3", "start": p.text.index("3,")})["anchor"]
-    a1000 = tools.execute("select_span", {"first": p.id, "text": "1,000"})["anchor"]
-    a50 = tools.execute("select_span", {"first": p.id, "text": "50"})["anchor"]
-    a5 = tools.execute("select_span", {"first": p.id, "text": "5", "start": p.text.index("(5)") + 1})["anchor"]
-    a_title = tools.execute("select_span", {"first": p.id, "text": "Bronze Age"})["anchor"]
+    a20 = {"first": p.id, "text": "20"}
+    a25 = {"first": p.id, "text": "25"}
+    a1 = {"first": p.id, "text": "1", "start": p.text.index("1 over")}
+    a3 = {"first": p.id, "text": "3", "start": p.text.index("3,")}
+    a1000 = {"first": p.id, "text": "1,000"}
+    a50 = {"first": p.id, "text": "50"}
+    a5 = {"first": p.id, "text": "5", "start": p.text.index("(5)") + 1}
+    a_title = {"first": p.id, "text": "Bronze Age"}
 
     # Manual propose for source-filename is refused.
     with pytest.raises(ValueError, match="schema field"):
@@ -612,7 +609,8 @@ def test_tool_definitions_expose_the_single_proposal_protocol():
         assert parameters["additionalProperties"] is False
     item = definitions["propose"]["$defs"]["ProposeItem"]
     assert item["required"] == ["path"]
-    assert "field" not in item["properties"] and "occurrence" not in item["properties"]
+    assert not {"field", "occurrence", "segment"} & item["properties"].keys()
+    assert "select_span" not in definitions
 
 
 
@@ -629,7 +627,7 @@ def test_single_anchor_derived_synthesis_and_nonverbatim_document_or_unverified(
     })
     tools = ArticlePiTools(evidence([p]), s)
     _read_all(tools)
-    anchor = tools.execute("select_span", {"first": p.id, "text": "two burning layers"})["anchor"]
+    anchor = {"first": p.id, "text": "two burning layers"}
 
     batch = _propose(tools, {
         "items": [
@@ -701,22 +699,22 @@ def test_full_article_schema_compiles_for_typescript_contract_and_deterministic_
     tools = ArticlePiTools(src, schema_obj)
     _read_all(tools)
 
-    a_desc = tools.execute("select_span", {"first": p1.id, "last": p2.id, "prefix": "Long description", "suffix": "continuation."})["anchor"]
-    a_date = tools.execute("select_span", {"first": p1.id, "text": "8 marzo 2024"})["anchor"]
-    a_weight = tools.execute("select_span", {"first": p1.id, "text": "1,25"})["anchor"]
-    a_c1 = tools.execute("select_span", {"first": p1.id, "text": "12"})["anchor"]
-    a_c2 = tools.execute("select_span", {"first": p1.id, "text": "14"})["anchor"]
-    a_bool = tools.execute("select_span", {"first": p1.id, "text": "TRUE"})["anchor"]
-    a_mat = tools.execute("select_span", {"first": p1.id, "text": "Ceramic"})["anchor"]
-    a_site = tools.execute("select_span", {"first": p1.id, "text": "Ostia"})["anchor"]
-    a_ins_a = tools.execute("select_span", {"first": p1.id, "text": "Inspector A"})["anchor"]
-    a_ins_b = tools.execute("select_span", {"first": p2.id, "text": "Inspector B"})["anchor"]
-    a_tag = tools.execute("select_span", {"first": p1.id, "text": "clay"})["anchor"]
-    a_jar = tools.execute("select_span", {"first": p2.id, "text": "Jar-1"})["anchor"]
-    a_rim = tools.execute("select_span", {"first": p2.id, "text": "rim", "start": p2.text.index("subtag rim") + len("subtag ")})["anchor"]
-    a_20 = tools.execute("select_span", {"first": p1.id, "text": "20", "start": p1.text.index("Opening 20") + len("Opening ")})["anchor"]
-    a_25 = tools.execute("select_span", {"first": p1.id, "text": "25", "start": p1.text.index("closing 25") + len("closing ")})["anchor"]
-    a_doc = tools.execute("select_span", {"first": p2.id, "text": "Vessel is completely preserved."})["anchor"]
+    a_desc = {"first": p1.id, "last": p2.id, "prefix": "Long description", "suffix": "continuation."}
+    a_date = {"first": p1.id, "text": "8 marzo 2024"}
+    a_weight = {"first": p1.id, "text": "1,25"}
+    a_c1 = {"first": p1.id, "text": "12"}
+    a_c2 = {"first": p1.id, "text": "14"}
+    a_bool = {"first": p1.id, "text": "TRUE"}
+    a_mat = {"first": p1.id, "text": "Ceramic"}
+    a_site = {"first": p1.id, "text": "Ostia"}
+    a_ins_a = {"first": p1.id, "text": "Inspector A"}
+    a_ins_b = {"first": p2.id, "text": "Inspector B"}
+    a_tag = {"first": p1.id, "text": "clay"}
+    a_jar = {"first": p2.id, "text": "Jar-1"}
+    a_rim = {"first": p2.id, "text": "rim", "start": p2.text.index("subtag rim") + len("subtag ")}
+    a_20 = {"first": p1.id, "text": "20", "start": p1.text.index("Opening 20") + len("Opening ")}
+    a_25 = {"first": p1.id, "text": "25", "start": p1.text.index("closing 25") + len("closing ")}
+    a_doc = {"first": p2.id, "text": "Vessel is completely preserved."}
 
     _propose(tools, {
         "items": [

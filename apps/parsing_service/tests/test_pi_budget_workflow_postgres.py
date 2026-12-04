@@ -38,7 +38,8 @@ def test_failed_attempt_keeps_snapshot_and_selection_on_app_retry(database, coor
     read = [("read", "read", {"segment": segment})]
     proposal = [("proposal", "propose", {"items": [{"path": ["tags", 0], "anchor": {"first": segment, "text": "Observed"}}]})]
     # Pi rejects the value type before execute(); its event still records the addressed failed places in FREE.
-    invalid = [(key, "propose", {"items": [{"path": path, "value": {}, "anchor": "unknown"}]})
+    invalid = [(key, "propose", {"items": [{"path": path, "value": {},
+                "anchor": {"first": segment, "text": "Observed"}}]})
                for key, path in [("invalid", ["missing"]), ("invalid-child", ["group", "child"])]]
     incomplete = [("attempt-end", "finish", {"outcome": outcome})]
     if outcome == "partial":

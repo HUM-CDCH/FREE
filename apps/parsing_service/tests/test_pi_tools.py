@@ -25,6 +25,8 @@ def _proposal_args(tools, args):
     items = []
     for given in args.get("items", [args]):
         item = dict(given)
+        if "segment" in item:
+            item["anchor"] = {"first": item.pop("segment"), "text": item["value"]}
         field, explicit = item.pop("field", None), item.pop("occurrence", None)
         keys = list(explicit) if isinstance(explicit, list) else [] if explicit is None else [explicit]
         if field is not None:
@@ -52,12 +54,13 @@ def _proposal_args(tools, args):
             node = tools.index.nodes.get(tuple(source_path[:depth + 1]))
             if node and node.type == "array" and keys:
                 key = keys.pop(0)
+                row_key = json.dumps(key, sort_keys=True) if isinstance(key, dict) else key
                 rows = positions.setdefault((tuple(source_path[:depth + 1]), tuple(parents)), {})
-                position = key if type(key) is int else rows.setdefault(key, max(rows.values(), default=-1) + 1)
+                position = key if type(key) is int else rows.setdefault(row_key, max(rows.values(), default=-1) + 1)
                 rows.setdefault(position, position)
                 path.append(position)
                 parents.append(position)
-                if key in tools.anchors:
+                if isinstance(key, dict):
                     references.append(key)
         item["path"] = path
         if references:
@@ -91,9 +94,9 @@ def test_commit_replay_keeps_one_candidate_its_producer_and_code_point_offsets()
 
     call("read", {"segment": item.id})
     with pytest.raises(ValueError, match="ambiguous"):
-        call("select_span", {"first": item.id, "text": "e\u0301"})
+        call("propose", {"field": "t", "anchor": {"first": item.id, "text": "e\u0301"}})
     at = text.rindex("e\u0301")
-    anchor = call("select_span", {"first": item.id, "text": "e\u0301", "start": at})["anchor"]
+    anchor = {"first": item.id, "text": "e\u0301", "start": at}
     candidate = call("propose", {"field": "t", "anchor": anchor, "value": "e\u0301"})["candidates"][0]
     assert candidate["producingAttempt"] == "capture-3"
     recovered = ArticlePiTools(source, schema())
@@ -103,7 +106,7 @@ def test_commit_replay_keeps_one_candidate_its_producer_and_code_point_offsets()
     assert duplicate["candidates"][0] == candidate
     recovered.execute("finish", {})
     result = recovered.artifact()
-    assert result["records"] == [{"title": "e\u0301"}] and result["piCandidates"] == [candidate]
+    assert result["records"] == [{"title": "e\u0301"}] and recovered.dump_state()["candidates"] == [candidate]
     assert result["evidence"][0]["location"] == {"raw": "e\u0301", "spans": [{"segment": item.id, "start": at, "end": at+2}]}
     with pytest.raises(ValueError, match="Source Representation"):
         ArticlePiTools(replace(source, digest="other"), schema()).restore(*committed[0])
@@ -121,7 +124,7 @@ def test_normalized_printings_and_contextual_readings_retain_the_selected_span(k
     item, = passages([f"Find: {raw}."])
     tools = ArticlePiTools(evidence([item]), schema({"id": "f", "name": "find", "type": kind}))
     tools.execute("read", {"segment": item.id})
-    anchor = tools.execute("select_span", {"first": item.id, "text": raw})["anchor"]
+    anchor = {"first": item.id, "text": raw}
     args = {"field": "f", "anchor": anchor}
     if proposed is not None:
         args["value"] = proposed
@@ -140,9 +143,9 @@ def test_normalized_multispan_string_preserves_context_in_canonical_order():
     first, last = passages(["Cedar", "Bay"])
     tools = ArticlePiTools(evidence([first, last]), schema())
     _read_all(tools)
-    anchor = tools.execute("select_span", {
+    anchor = {
         "first": first.id, "last": last.id, "prefix": "Cedar", "suffix": "Bay",
-    })["anchor"]
+    }
     candidate = _propose(tools, {"field": "t", "anchor": anchor, "value": "Cedar Bay"},
                               capture_id="reading")["candidates"][0]
     assert candidate["value"] == "Cedar Bay"
@@ -158,7 +161,7 @@ def test_processing_requires_reading_all_windows_and_explicit_field_outcomes():
         tools.execute("read", {"segment": item.id, "offset": 1})
     read = tools.execute("read", {"segment": item.id})
     with pytest.raises(ValueError, match="read all"):
-        tools.execute("select_span", {"first": item.id, "start": 4800, "end": 4810})
+        _propose(tools, {"field": "t", "anchor": {"first": item.id, "start": 4800, "end": 4810}})
     with pytest.raises(ValueError, match="coverage"):
         tools.execute("finish", {"absentFields": [["t"]]})
     _read_all(tools)
@@ -188,7 +191,7 @@ def test_ungrounded_typed_values_survive_and_alternatives_have_no_winner():
     assert result["records"] == [{"year": None}]
     assert result["disagreements"] == [{"path": ["year"], "names": ["year"], "alternatives": [
         {"value": 1827, "segments":["p1_s0"]}, {"value":1828, "segments":["p1_s0"]}]}]
-    assert not result["evidence"] and len(result["piCandidates"]) == 2
+    assert not result["evidence"] and len(tools.dump_state()["candidates"]) == 2
 
 
 def test_pilot_rejects_non_document_scope_and_duplicate_nested_ids():
@@ -222,12 +225,12 @@ def test_cross_page_verbatim_and_cell_without_geometry_keep_canonical_spans():
                                           {"id": "n", "name": "n", "type": "integer"}))
     for segment in (a, b, table):
         tools.execute("read", {"segment": segment.id})
-    anchor = tools.execute("select_span", {"first": a.id, "last": b.id})["anchor"]
+    anchor = {"first": a.id, "last": b.id}
     value = _propose(tools, {"field": "word", "anchor": anchor, "value": "well-\nknown"}, capture_id="a")
     assert [s["segment"] for s in value["candidates"][0]["sourceRef"]["spans"]] == [a.id, b.id]
     first = proposal_values(assemble_proposals(tools.schema, tools.candidates.values()), scope="document")
     assert first["field_ids"] == {"word"} and first["complete"] is False
-    anchor = tools.execute("select_span", {"first": table.id, "cell": "r2_c0", "text": "37"})["anchor"]
+    anchor = {"first": table.id, "cell": "r2_c0", "text": "37"}
     value = _propose(tools, {"field": "n", "value": 37, "anchor": anchor}, capture_id="b")
     assert value["candidates"][0]["sourceRef"]["cell"] == "r2_c0"
     assert value["candidates"][0]["evidence"]["precision"] == "segment"
@@ -242,17 +245,17 @@ def test_noncell_table_text_publishes_segment_evidence(with_grid, quote):
     tools = ArticlePiTools(evidence([passage]), schema())
     tools.execute("read", {"segment": passage.id})
     with pytest.raises(ValueError, match="cell must belong|unknown or ambiguous cell"):
-        tools.execute("select_span", {"first": passage.id, "cell": "invented", "text": quote})
+        _propose(tools, {"field": "t", "anchor": {"first": passage.id, "cell": "invented", "text": quote}})
     if with_grid:
         with pytest.raises(ValueError, match="name that cell"):
-            tools.execute("select_span", {"first": passage.id, "text": "37"})
+            _propose(tools, {"field": "t", "anchor": {"first": passage.id, "text": "37"}})
 
     selection = tools.source.extract(passage.id, text=quote)
     with pytest.raises(ValueError, match="cell-aware verifier"):
         source_link(("title",), selection, tools.source, raw=True)
     with pytest.raises(ValueError, match="canonical text"):
         source_link(("title",), {**selection, "raw": ["invented"]}, tools.source, raw=True, allow_table_fragment=True)
-    anchor = tools.execute("select_span", {"first": passage.id, "text": quote})["anchor"]
+    anchor = {"first": passage.id, "text": quote}
     candidate = _propose(tools, {"field": "t", "anchor": anchor, "value": quote},
                               capture_id="caption")["candidates"][0]
     tools.execute("finish", {})
@@ -352,7 +355,7 @@ def test_oversize_selector_has_a_compact_validation_receipt():
     passage, = passages(["One readable passage"])
     domain = ArticlePiTools(evidence([passage]), schema())
     with pytest.raises(ValueError) as error:
-        domain.execute("select_span", {"first": passage.id, "prefix": "x" * 428})
+        _propose(domain, {"field": "t", "anchor": {"first": passage.id, "prefix": "x" * 428}})
     failure = tool_failure(error.value)
     assert "96 characters" in failure["error"] and "cell ID" in failure["error"] and "xxxx" not in failure["error"]
 

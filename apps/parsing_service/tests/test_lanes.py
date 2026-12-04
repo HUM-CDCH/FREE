@@ -50,6 +50,7 @@ def lanes(kei, monkeypatch):
     deleteRuns' first status read (kei-gc)."""
     gate = kei_helper.Gate()
     monkeypatch.setattr(runtime, "loaded_model", lambda url: (True, "fake/model"))
+    monkeypatch.setattr(durable_extract, "run_pi_attempt", lambda *_: None)
     monkeypatch.setattr(durable_extract, "plan_next", lambda extraction, attempt: gate() or {"boundary": True})
     monkeypatch.setattr(durable_extract, "acknowledge", lambda extraction, attempt, complete, failure: "PAUSED")
     still_converting = gc._still_converting

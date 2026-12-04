@@ -9,7 +9,6 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Timer
 from time import monotonic, sleep
 from uuid import UUID
 
@@ -26,8 +25,8 @@ INSTRUCTIONS = (
     "Respond with FREE tool calls. Follow read.next to the end. "
     "Before reading on, save all readings found in propose.items. Use canonical field IDs and zero-based "
     "list indices in path; identify literal source spans with short selectors. "
-    "Preserve conflicting readings and distinct printings. The latest free-current-guidance message "
-    "supersedes earlier researcher examples; examples never supply target facts or anchors. End with finish alone."
+    "Preserve conflicting readings and distinct printings. Current researcher examples are guidance, "
+    "never target facts or anchors. End with finish alone."
 )
 
 
@@ -74,32 +73,18 @@ def worker(session, can_start, *, lock_timeout=30):
                     pass
 
 
-def exchange(process, reply, *, timeout=60):
-    """Bound broken local pipes; the native provider owns inference timeouts and retry."""
-    expired = Event()
-
-    def kill():
-        expired.set()
-        process.kill()
-
+def exchange(process, reply):
+    """Native provider hooks own idle timeouts; a progressing turn has no total deadline."""
     require_storable(reply)
-    watchdog = Timer(timeout, kill)
-    watchdog.start()
+    frame = encode(reply).replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
     try:
-        frame = encode(reply).replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
-        try:
-            process.stdin.write(frame + "\n")
-            process.stdin.flush()
-            line = process.stdout.readline()
-        except (BrokenPipeError, ConnectionResetError):
-            line = ""
-        except UnicodeDecodeError:
-            raise RuntimeError("Pi worker emitted invalid UTF-8") from None
-    finally:
-        watchdog.cancel()
-        watchdog.join()
-    if expired.is_set():
-        raise TimeoutError("Pi worker timed out waiting for a complete protocol frame")
+        process.stdin.write(frame + "\n")
+        process.stdin.flush()
+        line = process.stdout.readline()
+    except (BrokenPipeError, ConnectionResetError):
+        line = ""
+    except UnicodeDecodeError:
+        raise RuntimeError("Pi worker emitted invalid UTF-8") from None
     if not line or not line.endswith("\n"):
         raise RuntimeError("Pi worker closed before a complete protocol frame")
     try:
@@ -170,7 +155,8 @@ def run_article(lease, evidence, selection, *, run_dir):
         domain.import_proposals(lease.call("pi_session", "proposals", {}))
 
     def progress():
-        return {"attemptId": lease.attempt, "sourceName": evidence.source_name, "state": domain.dump_state()}
+        return {"runtime": "pi-native-session-v2", "attemptId": lease.attempt,
+                "sourceName": evidence.source_name, "state": domain.dump_state()}
 
     def publish():
         publish_pi_proposals(lease, domain.schema, domain.candidates.values(),
@@ -198,7 +184,7 @@ def run_article(lease, evidence, selection, *, run_dir):
             return None
         while True:
             # Native retry/compaction can make several calls before the next tool or turn boundary.
-            message = exchange(process, reply, timeout=max(60, provider["timeout"] * 6 + 30))
+            message = exchange(process, reply)
             kind = message["type"]
             if kind == "done":
                 if message.get("stopReason") == "boundary":

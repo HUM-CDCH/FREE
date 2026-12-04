@@ -96,6 +96,11 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
     executionMode: 'sequential',
     async execute(toolCallId, args) {
       if (failure) throw failure
+      if (tool.name === 'finish') {
+        const assistant = session.messages.findLast((message) => message.role === 'assistant')
+        if (assistant?.content.filter((part) => part.type === 'toolCall').length !== 1)
+          throw new Error('Call finish alone in a separate turn after all other tools have completed.')
+      }
       try {
         // A native validation failure must reach FREE before a later finish in this batch.
         await flushRejected()
@@ -128,6 +133,42 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
       cacheWarming: 'off',
     }),
   })
+  // Pi's HTTP timeout ends at response headers; native hooks cover stream idleness,
+  // including compaction, without imposing a deadline on a progressing response.
+  const nativeStream = session.agent.streamFunction
+  session.agent.streamFunction = async (target, context, options) => {
+    let idle: ReturnType<typeof setTimeout> | undefined
+    const progress = () => {
+      clearTimeout(idle)
+      idle = setTimeout(() => {
+        failure = new Error('Model stream timed out waiting for the next piece')
+        void session.abort()
+      }, model.timeoutMs)
+    }
+    const response = await nativeStream(target, context, {
+      ...options,
+      onResponse: (reply, target) => {
+        progress()
+        return options?.onResponse?.(reply, target)
+      },
+      onProviderStreamEvent: (data, target) => {
+        progress()
+        return options?.onProviderStreamEvent?.(data, target)
+      },
+    })
+    void response.result().then(() => clearTimeout(idle))
+    return response
+  }
+  // Current examples are request context, never journal entries or compaction input.
+  let guidance = initial.guidance
+  const transformContext = session.agent.transformContext
+  session.agent.transformContext = async (messages, signal) => {
+    const context = await transformContext?.(messages, signal) ?? messages
+    return guidance ? [...context, {
+      role: 'custom', customType: 'free-current-guidance', content: guidance,
+      display: false, timestamp: Date.now(),
+    }] : context
+  }
   session.subscribe((event) => {
     if (event.type === 'message_end' && event.message.role === 'assistant')
       lastStop = event.message.stopReason
@@ -140,16 +181,6 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
       })
     }
   })
-  let guidance: string | undefined
-  const updateGuidance = async (next?: string) => {
-    if (next === undefined || next === guidance) return
-    await session.sendCustomMessage({
-      customType: 'free-current-guidance',
-      content: next || 'No current researcher guidance.',
-      display: false,
-    }, { triggerTurn: false })
-    guidance = next
-  }
   const finishTurn = session.agent.finishTurn
   session.agent.finishTurn = async (turn, signal) => {
     try {
@@ -161,19 +192,20 @@ export async function run(start: Start, exchange: Exchange): Promise<string> {
       stopped = control.stop
       if (finished || stopped) {
         session.setAutoRetryEnabled(false)
+        session.setAutoCompactionEnabled(false)
         return { action: 'end' }
       }
-      await updateGuidance(control.guidance)
+      if (control.guidance !== undefined) guidance = control.guidance
       return decision || undefined
     } catch (error) {
       session.setAutoRetryEnabled(false)
+      session.setAutoCompactionEnabled(false)
       throw error
     }
   }
   try {
     // Pi restores history and repairs orphan tool calls; FREE supplies saved work
     // in the prompt/tools and deduplicates application values, not HTTP requests.
-    await updateGuidance(initial.guidance)
     await session.prompt(start.prompt, { expandPromptTemplates: false })
     await session.waitForIdle()
     if (failure) throw failure

@@ -1,4 +1,6 @@
 """A list occurrence identifies one printing or a row with verifiable independent evidence."""
+from dataclasses import replace
+
 import pytest
 
 from kei_exp.kie.extract.pi_tools import ArticlePiTools, tool_failure
@@ -24,7 +26,7 @@ def session(source, *nodes):
 
 
 def select(tools, passage, **fields):
-    return tools.execute("select_span", {"first": passage.id, **fields})["anchor"]
+    return {"first": passage.id, **fields}
 
 
 def propose(tools, *items):
@@ -163,14 +165,17 @@ def test_conflicting_readings_of_one_printed_token_stay_at_one_list_occurrence(k
     assert tools.artifact()["records"] == [{"values": [None]}]
 
 
-def test_another_printing_of_an_identical_prose_label_alone_cannot_identify_two_rows_sharing_a_value():
-    p, = passages(["North. Site P. Site P."])
-    tools = session([p], array("rows", string("name"), string("sector")))
-    head = select(tools, p, text="North")
-    a = select(tools, p, text="Site P", start=p.text.index("Site"))
-    b = select(tools, p, text="Site P", start=p.text.rindex("Site"))
-    with pytest.raises(ValueError, match="another occurrence"):
-        propose(tools, item("sector", 0, head), item("sector", 1, head), item("name", 0, a), item("name", 1, b))
+def test_distinct_printings_preserve_equal_rows_with_a_shared_contextual_year():
+    heading, first, second = passages(["Year: 2024", "Roma", "Roma"])
+    first, second = replace(first, label="ListItem"), replace(second, label="ListItem")
+    tools = session([heading, first, second], array("rows", string("place"),
+                    {"id": "year", "name": "year", "type": "integer"}))
+    year = select(tools, heading, text="2024")
+    a, b = select(tools, first, text="Roma"), select(tools, second, text="Roma")
+    propose(tools, item("place", 0, a), item("year", 0, year, occurrenceSources=[a]),
+            item("place", 1, b), item("year", 1, year, occurrenceSources=[b]))
+    tools.execute("finish", {"completeLists": [["rows"]]})
+    assert tools.artifact()["records"] == [{"rows": [{"place": "Roma", "year": 2024}, {"place": "Roma", "year": 2024}]}]
 
 
 @pytest.mark.parametrize("kind,text,values", [
@@ -289,16 +294,16 @@ def test_finish_distinguishes_numeric_schema_ids_from_numeric_occurrence_positio
                                     "completeLists": [["rows"], ["rows", 0, "tags"]]})["finished"]
 
 
-@pytest.mark.parametrize("failure", ["unknown-anchor", "same-saved-printing", "other-reading-of-same-printing"])
+@pytest.mark.parametrize("failure", ["missing-selector", "same-saved-printing", "other-reading-of-same-printing"])
 def test_failed_new_occurrence_in_populated_list_survives_replay_without_inventing_a_row(failure):
     p, = passages(["North 03/08/2024 South"])
     tree = array("tags")
     tools = session([p], tree)
     read = tools.execute("read", {"segment": p.id})
-    shared = tools.execute("select_span", {"first": p.id, "text": "03/08/2024"})
-    prior_args = item("tags", 0, shared["anchor"], value="2024-03-08")
+    shared = {"first": p.id, "text": "03/08/2024"}
+    prior_args = item("tags", 0, shared, value="2024-03-08")
     prior = propose(tools, prior_args)
-    anchor = "absent-anchor" if failure == "unknown-anchor" else shared["anchor"]
+    anchor = {"first": p.id, "text": "absent"} if failure == "missing-selector" else shared
     value = "2024-08-03" if failure == "other-reading-of-same-printing" else "2024-03-08"
     args = {"items": [item("tags", 1, anchor, value=value)]}
     with pytest.raises(ValueError) as err:
@@ -307,7 +312,6 @@ def test_failed_new_occurrence_in_populated_list_survives_replay_without_inventi
     _observe_failure(tools, "propose", args, refusal)
     restored = ArticlePiTools(evidence([p]), schema(tree))
     restored.restore("read", {}, read)
-    restored.restore("select_span", {}, shared)
     restored.restore("propose", {}, prior)
     _observe_failure(restored, "propose", args, refusal)
     for domain in (tools, restored):
@@ -368,13 +372,13 @@ def test_repairing_rejected_reading_at_its_original_key_completes_after_replay()
     tree = {**array("dates"), "itemType": "date"}
     tools = session([p], tree)
     read = tools.execute("read", {"segment": p.id})
-    narrow = tools.execute("select_span", {"first": p.id, "text": "03/08/24"})
-    wide = tools.execute("select_span", {"first": p.id, "text": " 03/08/24 "})
-    saved = propose(tools, item("dates", 0, narrow["anchor"], value="2024-03-08"))
-    args = {"items": [item("dates", 1, wide["anchor"], value="2024-08-03")]}
+    narrow = {"first": p.id, "text": "03/08/24"}
+    wide = {"first": p.id, "text": " 03/08/24 "}
+    saved = propose(tools, item("dates", 0, narrow, value="2024-03-08"))
+    args = {"items": [item("dates", 1, wide, value="2024-08-03")]}
     refusal = refuse(tools, args)
     restored = ArticlePiTools(evidence([p]), schema(tree))
-    for op, record in [("read", read), ("select_span", narrow), ("select_span", wide), ("propose", saved)]:
+    for op, record in [("read", read), ("propose", saved)]:
         restored.restore(op, {}, record)
     _observe_failure(restored, "propose", args, refusal)
     for domain in (tools, restored):
@@ -385,7 +389,7 @@ def test_repairing_rejected_reading_at_its_original_key_completes_after_replay()
         propose(domain, item("dates", 0, select(domain, p, text="2024-08-03")))
         with pytest.raises(ValueError, match="unresolved failed"):
             domain.execute("finish", {"completeLists": [["dates"]]})
-        propose(domain, item("dates", 0, narrow["anchor"], value="2024-08-03"))
+        propose(domain, item("dates", 0, narrow, value="2024-08-03"))
         assert domain.execute("finish", {"completeLists": [["dates"]]})["finished"]
         result = domain.artifact()
         assert result["records"] == [{"dates": [None]}] and len(result["disagreements"]) == 1

@@ -481,8 +481,7 @@ class OccurrenceEvidence:
                         continue
                     if self._cell(shared) is None:
                         # Two arbitrary fragments of one printed word cannot establish two prose rows.
-                        if (scalar_key(a["value"]) != scalar_key(b["value"])
-                                and self._whole_label(a, a_spans) and self._whole_label(b, b_spans)):
+                        if self._whole_label(a, a_spans) and self._whole_label(b, b_spans):
                             return True
                     elif self._table_rows(shared, a["sourceRef"], b["sourceRef"]):
                         return True

@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const tools = ['propose', 'finish'].map((name) => ({
   name,
@@ -33,9 +34,29 @@ async function fixture(t) {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const data = (choices, more = {}) => res.write('data: ' + JSON.stringify({
+      id: 'response-' + requests.length,
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'local',
+      choices,
+      ...more,
+    }) + '\n\n')
     const request = {
       body,
-      answer(calls = [], text = 'Done', usage = {}) {
+      beginStream() {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.flushHeaders()
+        return {
+          piece(text) { data([{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }]) },
+          end() {
+            data([{ index: 0, delta: {}, finish_reason: 'stop' }])
+            data([], { usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } })
+            res.end('data: [DONE]\n\n')
+          },
+        }
+      },
+      answer(calls = [], text = 'Done', usage = {}, finishReason = calls.length ? 'tool_calls' : 'stop') {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         const delta = calls.length
           ? { role: 'assistant', tool_calls: calls.map((c, index) => ({
@@ -43,22 +64,14 @@ async function fixture(t) {
               function: { name: c.name, arguments: JSON.stringify(c.args) },
             })) }
           : { role: 'assistant', content: text }
-        const data = (choices, more = {}) => res.write('data: ' + JSON.stringify({
-          id: 'response-' + requests.length,
-          object: 'chat.completion.chunk',
-          created: 1,
-          model: 'local',
-          choices,
-          ...more,
-        }) + '\n\n')
         data([{ index: 0, delta, finish_reason: null }])
-        data([{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }])
+        data([{ index: 0, delta: {}, finish_reason: finishReason }])
         data([], { usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, ...usage } })
         res.end('data: [DONE]\n\n')
       },
-      error(status) {
+      error(status, message = 'temporary unavailable') {
         res.writeHead(status, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: { message: 'temporary unavailable', type: 'api_error' } }))
+        res.end(JSON.stringify({ error: { message, type: 'api_error' } }))
       },
     }
     requests.push(request)
@@ -157,13 +170,14 @@ test('native provider keeps one session across turns and exposes only FREE tools
   await w.boundary(false, '')
   const next = await f.request()
   assert.deepEqual(next.body.messages.filter((m) => m.role === 'tool').map((m) => m.content), ['canonical first', 'canonical second'])
-  assert.match(JSON.stringify(next.body.messages), /No current researcher guidance/)
+  assert.equal(JSON.stringify(next.body.messages).includes('Current example'), false)
   next.answer([call('finish', 'finish')])
   w.reply(await w.read('tool'), feedback('saved', true))
   await w.boundary()
   await w.done('finish')
   assert.equal(f.requests.length, 2)
   assert.equal((await f.journal()).filter((e) => e.message?.role === 'assistant').length, 2)
+  assert.equal(JSON.stringify(await f.journal()).includes('Current example'), false)
 })
 
 test('a pending control intent starts no inference', { timeout: 10000 }, async (t) => {
@@ -258,15 +272,16 @@ test('a same-batch finish sees native proposal rejection before it can declare a
   assert.equal(rejection.toolCallId, 'invalid')
   assert.equal(rejection.error, 'Pi rejected tool arguments')
   w.reply(rejection, feedback('Proposal failed.'))
-  const prematureFinish = await w.read('tool')
-  assert.equal(prematureFinish.name, 'finish')
-  w.reply(prematureFinish, feedback('Repair the failed proposal before declaring completeness.'))
   await w.boundary()
-  ;(await f.request()).answer([call('propose', 'repaired'), call('finish', 'done')])
+  const next = await f.request()
+  assert.match(next.body.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'too-early').content, /finish alone/i)
+  next.answer([call('propose', 'repaired')])
   const repair = await w.read('tool')
   assert.equal(repair.toolCallId, 'repaired')
   assert.equal(repair.error, undefined)
   w.reply(repair, feedback('Saved and repaired.'))
+  await w.boundary()
+  ;(await f.request()).answer([call('finish', 'done')])
   w.reply(await w.read('tool'), feedback('Complete.', true))
   await w.boundary()
   await w.done('finish')
@@ -306,9 +321,145 @@ test('Pause after a transient provider failure prevents native retry', { timeout
   assert.equal(f.requests.length, 1)
 })
 
+for (const terminal of ['context overflow', 'length', 'finish']) {
+  test((terminal === 'finish' ? 'accepted finish' : 'Pause after ' + terminal) + ' prevents native post-run compaction and recovery', { timeout: 15000 }, async (t) => {
+    const f = await fixture(t)
+    const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256 } })
+    await w.boundary()
+    ;(await f.request()).answer([call('propose', 'saved')])
+    w.reply(await w.read('tool'), feedback('Saved the field. '.repeat(200)))
+    await w.boundary()
+    const response = await f.request()
+    if (terminal === 'context overflow') response.error(400, 'context_length_exceeded')
+    else {
+      response.answer(terminal === 'finish' ? [call('finish', 'finished')] : [], 'Truncated',
+        { prompt_tokens: 1900, total_tokens: 1910 }, terminal === 'finish' ? 'tool_calls' : 'length')
+      if (terminal === 'finish') w.reply(await w.read('tool'), feedback('Complete.', true))
+    }
+    await w.boundary(terminal !== 'finish')
+    assert.equal(await Promise.race([
+      w.done(terminal === 'finish' ? 'finish' : 'boundary').then(() => 'done'),
+      f.request().then(() => 'unexpected inference'),
+    ]), 'done')
+    assert.equal(f.requests.length, 2)
+    assert.equal((await f.journal()).filter((e) => e.type === 'compaction').length, 0)
+  })
+}
+
+for (const finishFirst of [true, false]) {
+  test('finish in a mixed batch is refused while the proposal is saved: finish ' + (finishFirst ? 'first' : 'last'), { timeout: 15000 }, async (t) => {
+    const f = await fixture(t)
+    const w = worker(t, f)
+    await w.boundary()
+    const batch = [call('finish', 'premature'), call('propose', 'reading')]
+    ;(await f.request()).answer(finishFirst ? batch : batch.reverse())
+    const proposal = await w.read('tool')
+    assert.equal(proposal.name, 'propose')
+    assert.equal(proposal.toolCallId, 'reading')
+    w.reply(proposal, feedback('Canonical reading saved.'))
+    await w.boundary()
+    const repair = await f.request()
+    const results = repair.body.messages.filter((m) => m.role === 'tool')
+    assert.match(results.find((m) => m.tool_call_id === 'premature').content, /finish alone/i)
+    assert.equal(results.find((m) => m.tool_call_id === 'reading').content, 'Canonical reading saved.')
+    repair.answer([call('finish', 'alone')])
+    const accepted = await w.read('tool')
+    assert.equal(accepted.toolCallId, 'alone')
+    w.reply(accepted, feedback('Complete.', true))
+    await w.boundary()
+    await w.done('finish')
+    assert.equal(f.requests.length, 2)
+  })
+}
+
+test('malformed finish remains a repairable native tool error', { timeout: 15000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+  await w.boundary()
+  ;(await f.request()).answer([call('finish', 'invalid', {})])
+  await w.boundary()
+  const repair = await f.request()
+  assert.match(repair.body.messages.find((m) => m.role === 'tool').content, /valid|required|value/i)
+  repair.answer([call('finish', 'corrected')])
+  w.reply(await w.read('tool'), feedback('Complete.', true))
+  await w.boundary()
+  await w.done('finish')
+})
+
+for (const stage of ['chat', 'compaction']) {
+  test('a stalled ' + stage + ' stream times out after headers while waiting for the next piece', { timeout: 15000 }, async (t) => {
+    const f = await fixture(t)
+    const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256, timeoutMs: 500 } })
+    await w.boundary()
+    if (stage === 'compaction') {
+      ;(await f.request()).answer([call('propose', 'first')])
+      w.reply(await w.read('tool'), feedback('Saved the field. '.repeat(200)))
+      await w.boundary()
+      ;(await f.request()).answer([call('propose', 'second')], '', { prompt_tokens: 1900, total_tokens: 1910 })
+      w.reply(await w.read('tool'), feedback('Saved.'))
+      await w.boundary()
+    }
+    const pending = await f.request()
+    if (stage === 'compaction') assert.equal(pending.body.tools?.length ?? 0, 0)
+    pending.beginStream()
+    const error = await Promise.race([
+      w.read('error'),
+      delay(2000).then(() => ({ error: 'The provider remained idle without timing out.' })),
+    ])
+    assert.match(error.error, /timed out.*next.*piece/i)
+    assert.deepEqual(await w.closed, [1, null])
+  })
+}
+
+test('a healthy stream can run longer than the per-piece timeout', { timeout: 15000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f, { model: { ...f.start.model, timeoutMs: 500 } })
+  await w.boundary()
+  const stream = (await f.request()).beginStream()
+  for (let piece = 0; piece < 5; piece++) {
+    await delay(200)
+    stream.piece('Progress. ')
+  }
+  stream.end()
+  await w.boundary()
+  await w.done('stop')
+})
+
+test('withdrawn guidance stays absent after session reopen and native compaction', { timeout: 20000 }, async (t) => {
+  const f = await fixture(t)
+  const options = { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256 } }
+  const original = worker(t, f, options)
+  await original.boundary(false, 'WITHDRAWN_REFERENCE_EXAMPLE')
+  const first = await f.request()
+  assert.match(JSON.stringify(first.body.messages), /WITHDRAWN_REFERENCE_EXAMPLE/)
+  first.answer([call('propose', 'first')])
+  original.reply(await original.read('tool'), feedback('Saved the field. '.repeat(200)))
+  await original.boundary(true)
+  await original.done('boundary')
+
+  const resumed = worker(t, f, options)
+  await resumed.boundary(false, '')
+  const next = await f.request()
+  assert.equal(JSON.stringify(next.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
+  next.answer([call('propose', 'second')], '', { prompt_tokens: 1900, total_tokens: 1910 })
+  resumed.reply(await resumed.read('tool'), feedback('Saved.'))
+  await resumed.boundary()
+  const summary = await f.request()
+  assert.equal(summary.body.tools?.length ?? 0, 0)
+  assert.equal(JSON.stringify(summary.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
+  summary.answer([], 'Both fields are saved.')
+  const finish = await f.request()
+  assert.equal(JSON.stringify(finish.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
+  finish.answer([call('finish', 'finish')])
+  resumed.reply(await resumed.read('tool'), feedback('Complete.', true))
+  await resumed.boundary()
+  await resumed.done('finish')
+  assert.equal(JSON.stringify(await f.journal()).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
+})
+
 test('native compaction preserves a persistent session and continues its tool loop', { timeout: 20000 }, async (t) => {
   const f = await fixture(t)
-  const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256 } })
+  const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256, timeoutMs: 500 } })
   await w.boundary()
   ;(await f.request()).answer([call('propose', 'first')])
   w.reply(await w.read('tool'), feedback('Saved the first field. '.repeat(160)))
@@ -318,7 +469,12 @@ test('native compaction preserves a persistent session and continues its tool lo
   await w.boundary()
   const summary = await f.request()
   assert.equal(summary.body.tools?.length ?? 0, 0)
-  summary.answer([], 'Both fields are saved. Continue with finish.')
+  const stream = summary.beginStream()
+  for (let piece = 0; piece < 5; piece++) {
+    await delay(200)
+    stream.piece('Both fields are saved. ')
+  }
+  stream.end()
   ;(await f.request()).answer([call('finish', 'finish')])
   w.reply(await w.read('tool'), feedback('saved', true))
   await w.boundary()

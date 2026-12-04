@@ -171,7 +171,7 @@ def test_reference_publication_records_one_changed_leaf_on_a_confirmed_provision
     pi = ArticlePiTools(evidence([p]), schema(node))
     pi.execute("read", {"segment":p.id})
     for field, printed in [("identifier","F1"), ("date","first"), ("date","other"), ("material","clay")]:
-        pi.execute("propose", {"field":field, "occurrence":0, "value":printed, "segment":p.id}, capture_id=printed)
+        pi.execute("propose", {"items": [{"path": ["rows", 0, field], "value": printed, "anchor": {"first": p.id, "text": printed}}]}, attempt_id=printed)
     pi.execute("finish", {"outcome":"partial"})
     retained.publish_final(lease, pi.artifact())
     prior = list(lease.publications.values())[-1]

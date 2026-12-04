@@ -39,11 +39,16 @@ claims completion. A proposal refused by Pi's native argument validator reaches
 FREE before a later finish in the same tool batch, so it cannot become a false
 absence. Latest compatible researcher guidance comes from the existing correction
 history through one restricted routine; a later withdrawn correction stops being
-current guidance. Examples never provide target facts or target Evidence.
+current guidance. The native context hook injects current examples for a request;
+they never enter the journal or compaction. Provider hooks enforce inactivity
+timeouts for chat and compaction without imposing a total turn deadline. Examples
+never provide target facts or target Evidence.
 
 ## FREE's remaining domain responsibility
 
-The model submits a batch of paths containing field IDs and numeric list positions.
+The model submits a batch of paths containing field IDs and numeric list positions,
+with inline canonical span selectors. There is no separate anchor tool or persisted
+handle registry. Equal row labels at distinct printings retain their multiplicity.
 FREE materializes canonical spans, derives literal typed values where possible,
 checks calculations, preserves competing readings and distinct list occurrences,
 and assembles the JSON through its retained-value and export primitives. A numeric
@@ -67,9 +72,12 @@ existing production execution path; the DBOS patch marker preserves their old st
 order during recovery. Changing those product methods is a separate verified
 replacement, not a consequence of deleting the Pi prototype.
 
-Version 1 Pi selections remain readable. Previously committed proposal receipts
+Version 1 Pi selections remain readable. Further inference uses native session v2,
+identified by `piProgress.runtime` in the snapshot; retired version 1 resource and
+budget fields describe the old admission, not a new inference attestation. Previously committed proposal receipts
 can be imported through the existing restricted routine and shared publisher;
-they retain historical capture provenance. Old transcripts, captures, applied
+they retain historical capture provenance. The forward migration makes that routine
+read-only; drain retired experimental Pi workers before applying it. Old transcripts, captures, applied
 migrations, snapshots and corrections are not deleted or rewritten. New version 2
 selections record only the SDK and serving context needed by the native session.
 No compatibility execution of the retired experimental HTTP broker is retained.

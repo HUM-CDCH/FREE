@@ -46,7 +46,7 @@ def test_pilot_registers_the_actual_pdf_and_exports_the_grounded_field(database,
         passage = next(p for p in run.passages if p.text.strip())
         tools.execute('read', {'segment': passage.id})
         reading = passage.text[:12]
-        anchor = tools.execute('select_span', {'first': passage.id, 'start': 0, 'end': len(reading)})['anchor']
+        anchor = {'first': passage.id, 'start': 0, 'end': len(reading)}
         candidate, = tools.execute('propose', {'items': [{'path': ['t'], 'value': reading, 'anchor': anchor}]},
                                    attempt_id=lease.attempt)['candidates']
         while cursor := tools.execute('status', {})['nextUnread']:
@@ -91,7 +91,7 @@ def test_coarse_typed_values_survive_review_and_export(database, coordination_da
         tools = ArticlePiTools(source, Schema.model_validate(tree))
         tools.execute('read', {'segment': passage.id})
         for key, literal, typed in [('flag', 'true', True), ('count', '7', 7)]:
-            anchor = tools.execute('select_span', {'first': passage.id, 'text': literal})['anchor']
+            anchor = {'first': passage.id, 'text': literal}
             tools.execute('propose', {'items': [{'path': [key], 'value': typed, 'anchor': anchor}]},
                           attempt_id=lease.attempt)
         tools.execute('finish', {})
@@ -184,21 +184,21 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
         tools.execute('read', {'segment': p1.id})
         tools.execute('read', {'segment': p2.id})
 
-        a_summary = tools.execute('select_span', {'first': p1.id, 'last': p2.id, 'prefix': 'Long description', 'suffix': 'continuation.'})['anchor']
-        a_kind = tools.execute('select_span', {'first': p1.id, 'text': 'Amphora'})['anchor']
-        a_date = tools.execute('select_span', {'first': p1.id, 'text': '8 marzo 2024'})['anchor']
-        a_12 = tools.execute('select_span', {'first': p1.id, 'text': '12'})['anchor']
-        a_14 = tools.execute('select_span', {'first': p1.id, 'text': '14'})['anchor']
-        a_weight = tools.execute('select_span', {'first': p1.id, 'text': '1,25'})['anchor']
-        a_intact = tools.execute('select_span', {'first': p2.id, 'text': 'completely preserved'})['anchor']
-        a_site = tools.execute('select_span', {'first': p1.id, 'text': 'Ostia'})['anchor']
-        a_insp_a = tools.execute('select_span', {'first': p1.id, 'text': 'Inspector A'})['anchor']
-        a_insp_b = tools.execute('select_span', {'first': p2.id, 'text': 'Inspector B'})['anchor']
-        a_tag = tools.execute('select_span', {'first': p1.id, 'text': 'clay'})['anchor']
-        a_jar = tools.execute('select_span', {'first': p2.id, 'text': 'Jar-1'})['anchor']
-        a_rim = tools.execute('select_span', {'first': p2.id, 'text': 'rim'})['anchor']
-        a_20 = tools.execute('select_span', {'first': p1.id, 'text': '20', 'start': p1.text.index('Opening 20') + len('Opening ')})['anchor']
-        a_25 = tools.execute('select_span', {'first': p1.id, 'text': '25', 'start': p1.text.index('closing 25') + len('closing ')})['anchor']
+        a_summary = {'first': p1.id, 'last': p2.id, 'prefix': 'Long description', 'suffix': 'continuation.'}
+        a_kind = {'first': p1.id, 'text': 'Amphora'}
+        a_date = {'first': p1.id, 'text': '8 marzo 2024'}
+        a_12 = {'first': p1.id, 'text': '12'}
+        a_14 = {'first': p1.id, 'text': '14'}
+        a_weight = {'first': p1.id, 'text': '1,25'}
+        a_intact = {'first': p2.id, 'text': 'completely preserved'}
+        a_site = {'first': p1.id, 'text': 'Ostia'}
+        a_insp_a = {'first': p1.id, 'text': 'Inspector A'}
+        a_insp_b = {'first': p2.id, 'text': 'Inspector B'}
+        a_tag = {'first': p1.id, 'text': 'clay'}
+        a_jar = {'first': p2.id, 'text': 'Jar-1'}
+        a_rim = {'first': p2.id, 'text': 'rim'}
+        a_20 = {'first': p1.id, 'text': '20', 'start': p1.text.index('Opening 20') + len('Opening ')}
+        a_25 = {'first': p1.id, 'text': '25', 'start': p1.text.index('closing 25') + len('closing ')}
 
         batch_args = {
             'items': [

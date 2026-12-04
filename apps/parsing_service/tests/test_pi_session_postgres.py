@@ -95,6 +95,10 @@ def test_worker_reads_legacy_receipts_only_with_the_authorized_lease(admitted, c
     _, pool, lease, _ = admitted
     with pytest.raises(psycopg.errors.SerializationFailure):
         pool.call("pi_session", lease.extraction, lease.attempt, lease.epoch + 1, "proposals", {})
+    for action in ("planned_turn", "load", "checkpoint", "lookup", "tool"):
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="only historical proposals can be read"):
+            lease.call("pi_session", action, {})
+    assert lease.call("pi_session", "proposals", {}) == []
     with psycopg.connect(coordination_database) as worker:
         row = worker.execute("""
             SELECT pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,

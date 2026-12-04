@@ -582,12 +582,12 @@ def publish_final(lease, result):
     document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "document"}
     filename_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "source-filename"}
     record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
-    incomplete_pi = "piCandidates" in result and not processing_complete(result)
+    incomplete = result.get("completeness", {}).get("processing") is False
     completed_document_values = []
     document_fields = records[0] if records else result.get("document_values")
     if document_fields is not None:
         complete_ids = filename_ids
-        if document_ids and (incomplete_pi or not document_complete(result)):
+        if document_ids and (incomplete or not document_complete(result)):
             compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False,
                           disagreements=result.get("disagreements", ()))
         else:
@@ -617,11 +617,11 @@ def publish_final(lease, result):
             raise ValueError("record has no canonical source scope")
         if result["strategy"] == "catalog":
             fields = _reviewable_scalars(fields, record_nodes, result.get("proposed", []), index)
-        compile_scope(fields, scope, complete=not incomplete_pi, record=index, links=result.get("evidence", []),
+        compile_scope(fields, scope, complete=not incomplete, record=index, links=result.get("evidence", []),
                       field_ids=record_ids, disagreements=result.get("disagreements", ()),
                       item_segments=item_segments, republished_ids=republished_ids)
     values = list(values_by_id.values())
-    if incomplete_pi:
+    if incomplete:
         # A composite with saved siblings stays reviewable; diagnostics identify its failed leaves.
         failed = {path[0] for path in result["completeness"].get("failedPlaces", ())}
         for value in values:

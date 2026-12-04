@@ -64,7 +64,7 @@ def test_printed_readings_keep_the_json_type_and_coarse_context_order(monkeypatc
     for key, literal, value in [('flag', 'true', True), ('count', '7', 7), ('ratio', '1,5', 1.5),
                                 ('label', 'true 7 1,5\nriver bank', 'true 7 1,5\nriver bank')]:
         args = {'first': first.id, 'last': second.id} if key == 'label' else {'first': first.id, 'text': literal}
-        anchor = domain.execute('select_span', args)['anchor']
+        anchor = args
         candidate = domain.execute('propose', {'items': [{'path': [key], 'anchor': anchor, 'value': value}]}, attempt_id='attempt')['candidates'][0]
         assert 'location' not in candidate['evidence'] and candidate['evidence']['precision'] == 'input'
         candidates.append(candidate)

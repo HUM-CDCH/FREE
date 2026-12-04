@@ -109,7 +109,7 @@ def test_restart_after_commit_reuses_canonical_values_without_an_inference_recei
     scripted(monkeypatch, [propose(identity=20), tool("finish", {}, 21), {"type": "done", "stopReason": "finish"}], replies)
     result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
     assert result["records"] == [{"title": "A title"}]
-    assert len(result["piCandidates"]) == 1
+    assert len(result["piProgress"]["state"]["candidates"]) == 1
     assert lease.latest["values"] == first
     assert "capture_unit" not in lease.calls and "commit_output" not in lease.calls
 
@@ -164,7 +164,7 @@ def test_native_rejected_proposal_is_saved_before_finish_and_cannot_become_absen
     result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
     assert result["completeness"]["processing"] is False
     assert result["piProgress"]["state"]["refusals"]
-    assert not result["piCandidates"]
+    assert not result["piProgress"]["state"]["candidates"]
 
 
 def test_flush_repairs_the_second_scope_after_a_saved_state_without_source_files(monkeypatch):
