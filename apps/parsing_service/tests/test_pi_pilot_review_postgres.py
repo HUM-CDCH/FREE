@@ -215,8 +215,10 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
                 {'path': ['meta', 'inspector'], 'anchor': a_insp_a},
                 {'path': ['meta', 'inspector'], 'anchor': a_insp_b},
                 {'field': 'tags', 'occurrence': 0, 'anchor': a_tag},
-                {'field': 'tags', 'occurrence': 1, 'anchor': a_tag},
+                {'field': 'tags', 'occurrence': 0, 'anchor': a_rim},
+                {'field': 'tags', 'occurrence': 1, 'anchor': a_jar},
                 {'path': ['finds', 'f1', 'label'], 'anchor': a_jar},
+                {'path': ['finds', 'f1', 'label'], 'anchor': a_site},
                 {'path': ['finds', 'f1', 'subtags', 0], 'anchor': a_rim},
                 {'field': 'delta', 'operands': [a_25, a_20]},
                 {'field': 'synthesis', 'value': 'Delta is +5 units.', 'premises': [a_20, a_25]},
@@ -238,7 +240,7 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
         publish_pi_proposals(lease, tools.schema, tools.candidates.values(), source_name=source.source_name)
         flush_pi_proposals(lease)
 
-        tools.execute('finish', {})
+        tools.execute('finish', {'completeLists': [['tags'], ['finds'], ['finds', 'f1', 'subtags']]})
         publish_final(lease, tools.artifact())
 
         page = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
@@ -253,15 +255,25 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
             'weight': 1.25,
             'intact': True,
             'meta': {'site': 'Ostia', 'inspector': None},
-            'tags': ['clay', 'clay'],
-            'finds': [{'label': 'Jar-1', 'subtags': ['rim']}],
+            'tags': [None, 'Jar-1'],
+            'finds': [{'label': None, 'subtags': ['rim']}],
             'delta': 5,
             'synthesis': 'Delta is +5 units.',
             'curator_note': 'Unverified field note.',
         }]
         disagreements = {(d['record'], d['field'], d['part']) for d in page['exported']['disagreements']}
-        assert disagreements == {(None, 'doc_label', ''), (0, 'count', ''), (0, 'meta', 'inspector')}
+        assert disagreements == {(None, 'doc_label', ''), (0, 'count', ''), (0, 'meta', 'inspector'),
+                                 (0, 'tags', '0'), (0, 'finds', '0.label')}
 
+        disputed = next(v for v in page['values'] if v['fieldId'] == 'tags')
+        assert [e['producer']['path'] for e in disputed['evidence']].count(['records', 0, 'tags', 0]) == 2
+        app_fixture(
+            database, 'edit', owner=fixture['owner'], extraction=ids['extraction'],
+            valueId=disputed['id'], decision={'expectedRevision': 0, 'snapshotVersion': page['snapshotVersion'],
+            'action': 'APPROVED', 'choices': [{'path': ['0'], 'value': 'rim'}], 'evidence': [], 'included': True},
+        )
+        chosen = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
+        assert chosen['exported']['records'][0]['tags'] == ['rim', 'Jar-1']
         # Manual Review edit updates the deterministic JSON export without any LLM call.
         curator_val = next(v for v in page['values'] if v['fieldId'] == 'curator_note')
         app_fixture(

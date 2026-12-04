@@ -103,32 +103,49 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
     return earlier
 
 
-def _at(node, value, path):
-    """The value at a disagreeing place, by child IDs through objects."""
-    for child_id in path:
-        node = next(child for child in node["children"] if child["id"] == child_id)
-        value = value.get(node["name"]) if isinstance(value, dict) else None
-    return value
+def _reading_path(node, path):
+    names = []
+    for step in path:
+        if node["type"] == "array":
+            names.append(int(step))
+            node = {"type": "object", "children": node["children"]} if "children" in node else {"type": node["itemType"]}
+        else:
+            node = next(child for child in node["children"] if child["id"] == step)
+            names.append(node["name"])
+    return tuple(names)
 
 
 def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh_subtrees=None,
             matched_subtrees=None, historical_segments=frozenset(), item_segments=None):
-    """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
-    it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
-    value."""
+    """Retain historical disagreements. An appended or reordered item takes its published index."""
     held = {tuple(entry["path"]): [a["value"] for a in entry["alternatives"]] for entry in carried}
     conflicts, kept = [], []
-    for entry in fresh:
-        place = tuple(entry["path"])
-        previous = None if place in held else _at(node, earlier, entry["path"])
-        if place not in held and previous is None:
-            kept.append(entry)
-        else:
-            conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
-                          for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
+    fresh_subtrees = [] if fresh_subtrees is None else fresh_subtrees
+    matched_subtrees = [] if matched_subtrees is None else matched_subtrees
     value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, fresh_subtrees=fresh_subtrees,
                                matched_subtrees=matched_subtrees, historical_segments=historical_segments,
                                item_segments=item_segments)
+    destinations = dict([*fresh_subtrees, *matched_subtrees])
+    for entry in fresh:
+        path = tuple(entry["path"])
+        names = _reading_path(node, path)
+        if any(isinstance(step, int) for step in names):
+            prefix = next((names[:n] for n in range(len(names), -1, -1) if names[:n] in destinations), None)
+            if prefix is None:
+                continue
+            names = (*destinations[prefix], *names[len(prefix):])
+            path = tuple(str(name) if isinstance(name, int) else step for name, step in zip(names, path))
+        previous = earlier
+        for name in names:
+            if isinstance(name, int):
+                previous = previous[name] if isinstance(previous, list) and name < len(previous) else None
+            else:
+                previous = previous.get(name) if isinstance(previous, dict) else None
+        if path not in held and previous is None:
+            kept.append({**entry, "path": list(path)})
+        else:
+            conflicts += [{"path": list(path), "historical": previous, "proposed": a["value"]}
+                          for a in entry["alternatives"] if a["value"] not in held.get(path, [previous])]
     return value, [*carried, *kept], conflicts
 
 
@@ -184,7 +201,7 @@ def _adopted_evidence(old, node, record, links, fresh, matched):
     unique = {}
     for entry in [*historical, *added]:
         producer = entry["producer"]
-        key = (entry["anchorId"], tuple(producer["path"]), producer.get("segment"), producer.get("cell"))
+        key = (entry["anchorId"], tuple(producer["path"]), canonical(producer.get("location") or producer.get("context")))
         unique.setdefault(key, entry)
     return list(unique.values())
 
@@ -211,7 +228,7 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
     raw = selection["schemaTree"]
     schema = Schema.model_validate(raw)
     produced = set(fields)
-    fields = conform(fields, schema.nodes)
+    fields = conform(fields, schema.nodes, disputed={tuple(d.get("names", ())) for d in disagreements})
     source_revision = state["source"]["sourceRevisionId"]
     record_id = record_identity(source_revision, scope)
     old_snapshot = historical.get("snapshot") or {}

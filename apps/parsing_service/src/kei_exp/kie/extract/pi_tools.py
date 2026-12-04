@@ -1,10 +1,11 @@
 """Experimental Pi tools over the pinned Article Evidence. Python owns all text coordinates."""
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from kei_exp.kie.extract.contexts import scalar_key
 from kei_exp.kie.extract.durable import canonical, digest
@@ -16,8 +17,9 @@ from kei_exp.kie.extract.pi_values import (
     build_span_link,
     evaluate_operands,
     materialize_from_span,
+    register_occurrence,
 )
-from kei_exp.kie.extract.schema import Node, Schema, typed
+from kei_exp.kie.extract.schema import Schema, typed
 from kei_exp.kie.extract.source_batch import ANCHOR_LIMIT
 from kei_exp.kie.extract.source_tools import SourceTools
 from kei_exp.kie.passages import Evidence
@@ -68,8 +70,13 @@ class Propose(ProposeItem):
     items: list[ProposeItem] | None = Field(default=None, min_length=1, max_length=64)
 
 
+class Status(Outline):
+    field: str | None = None
+
+
 class Finish(Arguments):
-    absentFields: list[str] = Field(default_factory=list)
+    absentFields: list[str | list[str | int]] = Field(default_factory=list)
+    completeLists: list[list[str | int]] = Field(default_factory=list)
 
 
 TOOLS = {
@@ -78,8 +85,8 @@ TOOLS = {
     "read": (Read, "Read consecutive segments and cells. Follow next. Offsets count Unicode code points."),
     "select_span": (SelectSpan, "Anchor read text by first/last segment, cell, text, prefix/suffix, or code-point offsets."),
     "propose": (Propose, "Save scalar or batch items by field/path and occurrence; omit value for anchor-only, pass operands/premises when derived."),
-    "status": (Outline, "Page through fields, proposals and the next unread interval."),
-    "finish": (Finish, "After reading and assessing the entire source, finish alone. List explicitly absent field IDs."),
+    "status": (Status, "Fields and coverage. Pass field for its paths and outcomes."),
+    "finish": (Finish, "After all reads, finish alone. Name absent fields and every list (even empty) by status path."),
 }
 
 
@@ -131,13 +138,28 @@ def read_wire_size(value):
     return len(canonical(canonical(value)).encode("utf-8"))
 
 
+class RejectedBatchItem(ValueError):
+    def __init__(self, index, error):
+        super().__init__(f"items[{index}]: {error}")
+        self.index = index
+
+
+def tool_failure(error):
+    # A rejected batch committed nothing. Only its invalid members underwent a failed assessment.
+    indexes = []
+    if isinstance(error, RejectedBatchItem):
+        indexes = [error.index]
+    elif isinstance(error, ValidationError):
+        indexes = sorted({loc[1] for failure in error.errors(include_input=False) if
+                          len(loc := failure["loc"]) > 1 and loc[0] == "items" and type(loc[1]) is int})
+    return {"ok": False, "error": str(error), **({"failedItems": indexes} if indexes else {})}
+
+
 def tool_feedback(name, record, allowance):
     """Keep the complete receipt durable; avoid echoing large mutations or validation errors into the next turn."""
     value = record["value"] if record["ok"] else {"error": record["error"]}
-    if read_wire_size(value) <= allowance:
-        return value
     if not record["ok"]:
-        return {"error": "Tool failed; retry this call alone with corrected arguments."}
+        return value if read_wire_size(value) <= allowance else {"error": "Retry alone with corrected arguments."}
     if name == "select_span":
         return {"anchor": value["anchor"]}
     if name == "propose":
@@ -176,35 +198,6 @@ def _dedupe_spans(spans_list: list[dict]) -> list[dict]:
     return seen
 
 
-def _compact_node_status(node: Node, proposals: list[Any] | None = None) -> dict:
-    entry: dict[str, Any] = {"id": node.id, "name": node.name, "type": node.type}
-    if node.instruction_description:
-        entry["description"] = node.instruction_description
-    if node.allowed_values is not None:
-        entry["allowedValues"] = node.allowed_values
-    if node.evidence_policy is not None:
-        entry["evidencePolicy"] = node.evidence_policy
-    if node.calculation is not None:
-        entry["calculation"] = node.calculation
-    if node.value_source is not None:
-        entry["valueSource"] = node.value_source
-    if node.item_type is not None:
-        entry["itemType"] = node.item_type
-    if node.children is not None:
-        entry["children"] = [_compact_node_status(child) for child in node.children]
-    if proposals is not None:
-        entry["proposals"] = proposals
-    return entry
-
-
-def _strip_descriptions(entry: Any) -> Any:
-    if isinstance(entry, dict):
-        return {k: _strip_descriptions(v) for k, v in entry.items() if k != "description"}
-    if isinstance(entry, list):
-        return [_strip_descriptions(item) for item in entry]
-    return entry
-
-
 class ArticlePiTools:
     """One generation and schema. Rebuild local state in ledger order with restore before another turn."""
 
@@ -217,7 +210,6 @@ class ArticlePiTools:
         self.index = SchemaIndex(schema)
         self.run_dir = run_dir
         self.schema = schema
-        self.nodes = self.index.nodes
         self.evidence = evidence
         self.source_incomplete = bool(
             any(p.text.strip() for p in evidence.withheld)
@@ -236,7 +228,10 @@ class ArticlePiTools:
         self.cell_cursors: dict[tuple[str, int], int] = {}
         self.anchors: dict[str, dict] = {}
         self.candidates: dict[str, dict] = {}
+        self.occurrence_order = {}
         self.finished = False
+        self.failed_proposals: set[tuple[str | int, ...]] = set()
+        self.assessment: dict = {}
 
     def execute(self, name: str, arguments: dict, *, capture_id: str | None = None, read_bytes: int = MAX_READ_BYTES) -> dict:
         if self.finished:
@@ -264,22 +259,17 @@ class ArticlePiTools:
         elif name == "propose":
             result = self._propose(args, capture_id)
         elif name == "status":
-            status = self._status()
+            status = self._status(args.get("field"))
+            key = "places" if "places" in status else "fields"
             cursor = args["cursor"]
-            if cursor > len(status["fields"]):
+            if cursor > len(status[key]):
                 raise ValueError("cursor exceeds status")
-            status["fields"] = status["fields"][cursor:]
-            result = self._page(status, "fields", cursor, read_bytes)
+            status[key] = status[key][cursor:]
+            result = self._page(status, key, cursor, read_bytes)
         else:
-            status = self._status()
-            if status["nextUnread"] is not None or status["sourceIncomplete"]:
+            if self._next_unread() is not None or self.source_incomplete:
                 raise ValueError("source coverage is incomplete")
-            produced = {c["fieldId"] for c in self.candidates.values()}
-            missing = {fid for fid in self.index.top_extractable_ids if fid not in produced}
-            absent = args["absentFields"]
-            if len(set(absent)) != len(absent) or missing != set(absent):
-                raise ValueError("account for each field with a proposal or one explicit absent field ID")
-            result = {"finished": True, "absentFields": absent}
+            result = self._finish(args)
         result.update(self.source_ref)
         require_storable(result)
         self.restore(name, arguments, result)
@@ -310,8 +300,11 @@ class ArticlePiTools:
             items = result["candidates"] if "candidates" in result else [result["candidate"]]
             for candidate in items:
                 self.candidates.setdefault(candidate["id"], candidate)
+                path = tuple(candidate.get("schemaPath") or [candidate["fieldId"]])
+                register_occurrence(self.occurrence_order, self.index.by_id_path[path], tuple(candidate.get("occurrences", ())))
         elif name == "finish":
             self.finished = result["finished"]
+            self.assessment = {key: result[key] for key in ("absentFields", "completeLists", "failedProposals") if key in result}
 
     def _page(self, result, key, start, allowance):
         rows = result[key]
@@ -331,15 +324,15 @@ class ArticlePiTools:
                 brief.pop("preview", None)
             elif key == "entries":
                 brief.pop("title", None)
-            else:
-                brief["proposalCount"] = len(brief.pop("proposals"))
+            elif key == "fields":
+                brief.pop("coverage", None)
             page = {**result, key: [brief], "nextCursor": start + 1 if len(rows) > 1 else result.get("nextCursor")}
             if read_wire_size({**self.source_ref, **page}) <= allowance:
                 return page
             if key == "fields":
-                minimal = {**result, key: [_strip_descriptions(brief)], "nextCursor": page.get("nextCursor")}
-                if read_wire_size({**self.source_ref, **minimal}) <= allowance:
-                    return minimal
+                brief.pop("description", None)
+                if read_wire_size({**self.source_ref, **page}) <= allowance:
+                    return page
         raise ValueError("tool result exceeds its share of this batch; call it alone with a narrower query or schema")
 
     def _read(self, args, read_bytes):
@@ -410,31 +403,6 @@ class ArticlePiTools:
             hint = f" Matching read segments: {', '.join(places)}." if places else ""
             raise ValueError(f"{error}. Check the selected segment or use search.{hint}") from error
 
-    def _live_name_path(self, target, occurrences: tuple[str | int, ...], staged: dict[str, dict]) -> tuple[str | int, ...]:
-        if not occurrences:
-            return target.name_path
-        array_positions = set(target.array_depths)
-        name_path: list[str | int] = []
-        occ_pos = 0
-        for depth, (node_id, name) in enumerate(zip(target.schema_path, target.name_path)):
-            name_path.append(name)
-            if depth in array_positions:
-                prefix = target.schema_path[:depth + 1]
-                parent_occ = occurrences[:occ_pos]
-                target_occ = occurrences[occ_pos]
-                seen: list[str | int] = []
-                for existing in (*self.candidates.values(), *staged.values()):
-                    c_path = tuple(existing.get("schemaPath") or (existing["fieldId"],))
-                    c_occ = tuple(existing.get("occurrences") or ())
-                    if len(c_path) >= len(prefix) and c_path[:len(prefix)] == prefix and c_occ[:occ_pos] == parent_occ:
-                        key = c_occ[occ_pos]
-                        if key not in seen:
-                            seen.append(key)
-                idx = seen.index(target_occ) if target_occ in seen else len(seen)
-                name_path.append(idx)
-                occ_pos += 1
-        return tuple(name_path)
-
     def _require_anchor(self, anchor_id: str) -> dict:
         selected = self.anchors.get(anchor_id)
         if selected is None:
@@ -447,12 +415,34 @@ class ArticlePiTools:
             raise ValueError("read the source before proposing an ungrounded reading")
         return read_in
 
-    def _build_candidate(self, item: dict, capture: str, staged: dict[str, dict]) -> tuple[dict, bool]:
+    def _check_occurrence(self, target, occurrences, reference, staged):
+        # A fresh key alone cannot create a second occurrence of the same printing.
+        # Distinct parent items may share a header, as may independently identified rows.
+        claims = (*self.candidates.values(), *staged.values())
+        for other in claims:
+            keys = tuple(other.get("occurrences", ()))
+            path = tuple(other.get("schemaPath", (other["fieldId"],)))
+            if (path != target.schema_path or keys == occurrences or not other.get("sourceRef")
+                    or other["sourceRef"]["spans"] != reference["spans"]):
+                continue
+            level = next(i for i, (left, right) in enumerate(zip(keys, occurrences)) if left != right)
+            if keys[level] in self.anchors and occurrences[level] in self.anchors:
+                continue
+            list_path = target.schema_path[:target.array_depths[level] + 1]
+            row = occurrences[:level + 1]
+            if any(tuple(c.get("occurrences", ()))[:len(row)] == row
+                   and tuple(c.get("schemaPath", ()))[:len(list_path)] == list_path
+                   and c.get("sourceRef") and c["sourceRef"]["spans"] != reference["spans"] for c in claims):
+                continue
+            raise ValueError("This printing already belongs to another occurrence. Reuse its key, "
+                             "select the other printing, or use distinct row anchors as occurrence keys.")
+
+    def _build_candidate(self, item: dict, capture: str, staged: dict[str, dict], order) -> tuple[dict, bool]:
         """Validate and construct one candidate without mutating `self`. Returns `(candidate, is_new)`."""
         target, occurrences = self.index.resolve_target(
             item.get("field"), item.get("path"), item.get("occurrence")
         )
-        live_name_path = self._live_name_path(target, occurrences, staged)
+        live_name_path = register_occurrence(order, target, occurrences)
         value = item.get("value")
         anchor = item.get("anchor")
         segment = item.get("segment")
@@ -461,147 +451,57 @@ class ArticlePiTools:
         reason = item.get("ungroundedReason")
         reason = reason if reason and reason.strip() else None
 
-        link: dict | None = None
-        reference: dict | None = None
-
-        if target.leaf_node.calculation is not None:
-            if operands is None or len(operands) != 2:
+        link = reference = None
+        keep_evidence = target.value_source != "document" and target.policy != "unverified"
+        selected = None
+        context = []
+        if operands is not None or target.leaf_node.calculation is not None:
+            if target.leaf_node.calculation is None:
+                raise ValueError("operands require a declared calculation")
+            if operands is None or any(x is not None for x in (anchor, segment, reason)):
                 raise ValueError("calculated fields require two operand anchors")
-            if any(x is not None for x in (anchor, segment, reason)):
-                raise ValueError("calculated fields take operands and optional premises, not anchor, segment, or ungroundedReason")
-            left_sel = self._require_anchor(operands[0])
-            right_sel = self._require_anchor(operands[1])
-            computed, operand_spans = evaluate_operands(target.leaf_node, left_sel, right_sel, self.evidence)
+            left, right = (self._require_anchor(key) for key in operands)
+            computed, context = evaluate_operands(target.leaf_node, left, right, self.evidence)
             if value is not None and (not typed(value, target.leaf_node) or scalar_key(value) != scalar_key(computed)):
                 raise ValueError("proposed value differs from its calculated operands")
             value = computed
-            extra_spans = [span for pid in (premises or []) for span in self._require_anchor(pid)["spans"]]
-            context_spans = _dedupe_spans([*operand_spans, *extra_spans])
-            link = build_derived_link(live_name_path, context_spans, self.evidence)
-            reference = {
-                "generation": self.evidence.generation,
-                "sourceDigest": self.evidence.digest,
-                "spans": context_spans,
-                "cell": None,
-                "offsetUnit": "unicode-code-point",
-            }
-            read_in = list(dict.fromkeys(span["segment"] for span in context_spans))
-        elif operands is not None:
-            raise ValueError("operands are allowed only on fields with a declared calculation")
-        elif target.value_source == "document" or target.policy == "unverified":
-            if sum(bool(x) for x in (anchor, segment, premises)) > 1:
-                raise ValueError("provide at most one source reference")
-            if anchor:
-                selected = self._require_anchor(anchor)
-                cell = _resolve_cell(self.evidence, selected)
-                if value is None:
-                    value, _ = materialize_from_span(target.leaf_node, selected, self.evidence, cell, None)
-                elif not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                reference = _reference_from_selected(self.evidence, selected)
-                read_in = list(dict.fromkeys(span["segment"] for span in reference["spans"]))
-            elif segment:
-                if not isinstance(value, str):
-                    raise ValueError("use select_span for typed non-string values")
-                if not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                selected = self._select_segment_literal(segment, value)
-                anchor = selected["anchor"]
-                reference = _reference_from_selected(self.evidence, selected)
-                read_in = list(dict.fromkeys(span["segment"] for span in reference["spans"]))
-            else:
-                if value is None or not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                if premises:
-                    spans = _dedupe_spans([span for pid in premises for span in self._require_anchor(pid)["spans"]])
-                    reference = {
-                        "generation": self.evidence.generation,
-                        "sourceDigest": self.evidence.digest,
-                        "spans": spans,
-                        "cell": None,
-                        "offsetUnit": "unicode-code-point",
-                    }
-                    read_in = list(dict.fromkeys(span["segment"] for span in spans))
-                else:
-                    read_in = self._require_read_segments()
-        elif target.policy == "derived":
-            if sum(bool(ref) for ref in (anchor, segment, premises, reason)) != 1:
-                raise ValueError("provide one anchor, premises, segment, or ungroundedReason")
-            if premises:
-                if value is None or not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                context_spans = _dedupe_spans([span for pid in premises for span in self._require_anchor(pid)["spans"]])
-                link = build_derived_link(live_name_path, context_spans, self.evidence)
-                reference = {
-                    "generation": self.evidence.generation,
-                    "sourceDigest": self.evidence.digest,
-                    "spans": context_spans,
-                    "cell": None,
-                    "offsetUnit": "unicode-code-point",
-                }
-                read_in = list(dict.fromkeys(span["segment"] for span in context_spans))
-            elif anchor:
-                selected = self._require_anchor(anchor)
-                cell = _resolve_cell(self.evidence, selected)
-                if value is None:
-                    value, _ = materialize_from_span(target.leaf_node, selected, self.evidence, cell, None)
-                elif not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                link = build_derived_link(live_name_path, selected["spans"], self.evidence)
-                reference = _reference_from_selected(self.evidence, selected)
-                read_in = list(dict.fromkeys(span["segment"] for span in reference["spans"]))
-            elif segment:
-                if not isinstance(value, str):
-                    raise ValueError("use select_span for typed non-string values")
-                if not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                selected = self._select_segment_literal(segment, value)
-                anchor = selected["anchor"]
-                link = build_derived_link(live_name_path, selected["spans"], self.evidence)
-                reference = _reference_from_selected(self.evidence, selected)
-                read_in = list(dict.fromkeys(span["segment"] for span in reference["spans"]))
-            else:
-                if value is None or not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                read_in = self._require_read_segments()
         else:
-            if premises is not None:
+            refs = sum(bool(ref) for ref in (anchor, segment, premises, reason))
+            if refs > 1 or (keep_evidence and not refs):
+                raise ValueError("provide one anchor, segment, premises, or reason for ungrounded evidence")
+            if premises and keep_evidence and target.policy != "derived":
                 raise ValueError("premises are allowed only on derived or unverified fields")
-            if sum(bool(ref) for ref in (anchor, segment, reason)) != 1:
-                raise ValueError("provide one anchor, one segment for a literal, or a reason for ungrounded evidence")
             if segment:
                 if not isinstance(value, str):
                     raise ValueError("use select_span for typed non-string values")
-                if not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
                 selected = self._select_segment_literal(segment, value)
                 anchor = selected["anchor"]
-                cell = _resolve_cell(self.evidence, selected)
-                link = build_span_link(live_name_path, selected, self.source, cell, verbatim=True)
-                reference = _reference_from_selected(self.evidence, selected)
-                read_in = list(dict.fromkeys(span["segment"] for span in reference["spans"]))
             elif anchor:
                 selected = self._require_anchor(anchor)
+            if selected:
                 cell = _resolve_cell(self.evidence, selected)
-                value, is_verbatim = materialize_from_span(target.leaf_node, selected, self.evidence, cell, value)
-                link = build_span_link(live_name_path, selected, self.source, cell, verbatim=is_verbatim)
+                literal = keep_evidence and target.policy != "derived"
+                if literal or value is None:
+                    value, equivalent = materialize_from_span(target.leaf_node, selected, self.evidence, cell, value)
+                if literal:
+                    link = build_span_link(live_name_path, selected, self.source, cell, verbatim=equivalent, value=value)
+                elif keep_evidence:
+                    link = build_derived_link(live_name_path, selected["spans"], self.evidence)
                 reference = _reference_from_selected(self.evidence, selected)
-                read_in = list(dict.fromkeys(span["segment"] for span in reference["spans"]))
-            else:
-                if value is None or not typed(value, target.leaf_node):
-                    raise ValueError("proposal does not fit its schema field")
-                read_in = self._require_read_segments()
+        if not typed(value, target.leaf_node):
+            raise ValueError("proposal does not fit its schema field")
+        if premises:
+            context.extend(span for key in premises for span in self._require_anchor(key)["spans"])
+        if context:
+            spans = _dedupe_spans(context)
+            reference = {**self.source_ref, "spans": spans, "cell": None}
+            if keep_evidence:
+                link = build_derived_link(live_name_path, spans, self.evidence)
+        read_in = (list(dict.fromkeys(span["segment"] for span in reference["spans"]))
+                   if reference else self._require_read_segments())
 
-        if occurrences:
-            for existing in (*self.candidates.values(), *staged.values()):
-                c_path = tuple(existing.get("schemaPath") or (existing["fieldId"],))
-                c_occ = tuple(existing.get("occurrences") or ())
-                if c_path == target.schema_path and c_occ == occurrences:
-                    if scalar_key(existing["value"]) != scalar_key(value):
-                        raise ValueError(
-                            "conflicting value already proposed for this array occurrence; "
-                            "use a distinct occurrence key for another item"
-                        )
+        if occurrences and reference:
+            self._check_occurrence(target, occurrences, reference, staged)
 
         if len(target.schema_path) == 1 and not occurrences and not operands and not premises:
             identity = digest([self.evidence.digest, target.top_node.id, value, anchor])
@@ -646,8 +546,14 @@ class ArticlePiTools:
 
         staged: dict[str, dict] = {}
         built: list[tuple[dict, bool]] = []
-        for item in raw_items:
-            candidate, is_new = self._build_candidate(item, capture, staged)
+        order = {key: items.copy() for key, items in self.occurrence_order.items()}
+        for index, item in enumerate(raw_items):
+            try:
+                candidate, is_new = self._build_candidate(item, capture, staged, order)
+            except ValueError as error:
+                if batch:
+                    raise RejectedBatchItem(index, error) from error
+                raise
             staged[candidate["id"]] = candidate
             built.append((candidate, is_new))
 
@@ -660,7 +566,7 @@ class ArticlePiTools:
         results = [candidate for candidate, _ in built]
         return {"candidates": results} if batch else {"candidate": results[0]}
 
-    def _status(self):
+    def _next_unread(self):
         next_read = next(
             ({"segment": p.id, "offset": self.read_ends.get(p.id, 0)}
              for p in self.evidence.passages if self.read_ends.get(p.id, 0) < len(p.text)),
@@ -670,24 +576,79 @@ class ArticlePiTools:
             cell = self.cell_cursors.get((next_read["segment"], next_read["offset"]))
             if cell:
                 next_read["cellCursor"] = cell
-        fields = [
-            _compact_node_status(
-                self.nodes[fid],
-                proposals=[
-                    c["value"] if len(c.get("schemaPath") or (c["fieldId"],)) == 1 and not c.get("occurrences")
-                    else {
-                        "path": c.get("schemaPath", [c["fieldId"]]),
-                        **({"occurrence": c["occurrences"]} if c.get("occurrences") else {}),
-                        "value": c["value"],
-                    }
-                    for c in self.candidates.values() if c["fieldId"] == fid
-                ],
-            )
-            for fid in self.index.top_extractable_ids
-        ]
+        return next_read
+
+    def observe_failure(self, name, arguments, result):
+        # Failed receipts have no value effects. Keep their addressable targets visible across replay.
+        if name != "propose" or not isinstance(arguments, dict):
+            return
+        batch = arguments.get("items")
+        items = [arguments] if batch is None else []
+        if isinstance(batch, list):
+            items = [batch[index] for index in result.get("failedItems", ()) if 0 <= index < len(batch)]
+        for item in items:
+            if not isinstance(item, dict) or ("path" in item and not isinstance(item["path"], list)):
+                continue
+            try:
+                target, occurrences = self.index.resolve_target(item.get("field"), item.get("path"), item.get("occurrence"))
+            except (TypeError, ValueError):
+                continue
+            keys = iter(occurrences)
+            path = []
+            for depth, node_id in enumerate(target.schema_path):
+                path.append(node_id)
+                if depth in target.array_depths:
+                    path.append(next(keys))
+            self.failed_proposals.add(tuple(path))
+
+    def _places(self):
+        places = assemble_proposals(self.schema, self.candidates.values())["places"]
+        for path in sorted(self.failed_proposals, key=canonical):
+            if places.get(path, "unprocessed") == "unprocessed":
+                places[path] = "failed"
+        return places
+
+    def _finish(self, args):
+        places = self._places()
+        missing = {path for path, state in places.items() if state in ("unprocessed", "failed")}
+        lists = {path for path, state in places.items() if state == "list"}
+        absent = set()
+        for field in args["absentFields"]:
+            prefix = (field,) if isinstance(field, str) else tuple(field)
+            covered = {path for path in places if path[:len(prefix)] == prefix}
+            if not prefix or not covered or covered - (missing | lists) or covered & absent:
+                raise ValueError("absentFields must name distinct absent fields or subtrees")
+            absent.update(covered)
+        closed = {tuple(path) for path in args["completeLists"]}
+        if missing - absent or closed != lists - absent or len(closed) != len(args["completeLists"]):
+            raise ValueError("account for each field and close each list; use status(field) to inspect outstanding paths")
+        failed = [list(path) for path in places if places[path] == "failed"]
+        return {"finished": True, **args, **({"failedProposals": failed} if failed else {})}
+
+    def _status(self, field=None):
+        places = self._places()
+        if field is not None:
+            if (field,) not in self.index.nodes:
+                raise ValueError("use an extractable top-level field ID")
+            return {"places": [{"path": list(path), "state": state} for path, state in places.items() if path[0] == field]}
+        counts = defaultdict(Counter)
+        for path, state in places.items():
+            counts[path[0]][state] += 1
+        # SchemaIndex visits every node once in schema order. Page on these stable boundaries even
+        # when a single object has more children than the entire tool feedback allowance.
+        fields = []
+        for path, node in self.index.nodes.items():
+            entry = node.model_dump(by_alias=True, exclude_none=True, exclude={"children", "description", "description_source"})
+            if node.instruction_description:
+                entry["description"] = node.instruction_description
+            if len(path) > 1:
+                entry["parent"] = list(path[:-1])
+            else:
+                entry["coverage"] = dict(counts[node.id])
+            fields.append(entry)
         status: dict[str, Any] = {
             "record": self.schema.record_description,
-            "nextUnread": next_read,
+            "nextUnread": self._next_unread(),
             "sourceIncomplete": self.source_incomplete,
             "fields": fields,
         }
@@ -699,7 +660,7 @@ class ArticlePiTools:
         return status
 
     def provisional_values(self):
-        return proposal_values(self.schema, self.candidates.values())
+        return proposal_values(assemble_proposals(self.schema, self.candidates.values()), scope="document")
 
     def artifact(self):
         if not self.finished:
@@ -712,7 +673,7 @@ class ArticlePiTools:
             "disagreements": compiled["disagreements"],
             "unverified": [node.name for node in self.schema.document_nodes],
             "piCandidates": list(self.candidates.values()),
-            "completeness": {"processing": True},
+            "completeness": {"processing": True, **self.assessment},
             "complete": False,
             **(
                 {"articleItemSegments": [[list(path), sorted(segs)] for path, segs in compiled["item_segments"].items()]}
@@ -722,9 +683,7 @@ class ArticlePiTools:
         }
 
 
-def proposal_values(schema: Schema, candidates, *, scope: str = "document", source_name: str | None = None) -> dict:
-    """Compile the same provisional projection from a live session or from its committed proposals alone."""
-    compiled = assemble_proposals(schema, candidates, source_name=source_name)
+def proposal_values(compiled, *, scope: str) -> dict:
     if scope == "document-fields":
         return {
             "scope": "document-fields",

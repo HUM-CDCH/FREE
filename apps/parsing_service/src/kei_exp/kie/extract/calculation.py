@@ -20,6 +20,21 @@ Use plain ungrouped signed integers or decimals. Do not infer operands, count me
 Difference means left minus right; ratio means left divided by right. Return null if either operand is uncertain."""
 
 
+def operand_value(text: str, start: int, end: int) -> Fraction:
+    """Read an unscaled, unambiguous whole number at its canonical passage or cell offsets."""
+    number = text[start:end]
+    if len(number) > 64 or not re.fullmatch(r"[+\-−]?[0-9]+(?:[.,][0-9]+)?", number):
+        raise ValueError("expected an ungrouped decimal operand")
+    if re.fullmatch(r"[+\-−]?[0-9]{1,3}[.,][0-9]{3}", number):
+        raise ValueError("ambiguous decimal or thousands separator")
+    if not _bounded(text, start, end) or not _whole_number(text, start, end, number[0] in "+-−"):
+        raise ValueError("operand is part of another number")
+    before, after = _before(text, start), _after(text, end)
+    if after >= 0 and (text[after] in "%‰" or (before >= 0 and text[before] == "(" and text[after] == ")")):
+        raise ValueError("ambiguous sign or scaled operand")
+    return Fraction(number.replace("−", "-").replace(",", "."))
+
+
 def select(reply, ids, tools):
     """Match both operands against canonical text, including boundaries outside each submitted quote."""
     operands, quotes = [], []
@@ -28,25 +43,17 @@ def select(reply, ids, tools):
         if not isinstance(part, dict) or type(part.get("source")) is not int or part["source"] not in ids:
             raise ValueError("operand source was not offered")
         number, quote = part.get("number"), part.get("quote")
-        if not isinstance(number, str) or len(number) > 64 or not re.fullmatch(r"[+\-−]?[0-9]+(?:[.,][0-9]+)?", number):
+        if not isinstance(number, str) or not number:
             raise ValueError("expected an ungrouped decimal operand")
-        if re.fullmatch(r"[+\-−]?[0-9]{1,3}[.,][0-9]{3}", number):
-            raise ValueError("ambiguous decimal or thousands separator")
         if not isinstance(quote, str) or not quote:
             raise ValueError("operand needs a printed quote")
         passage = tools.passages[part["source"] - 1]
         offset = boundary(passage.text, quote, None, 0)
         start = offset + boundary(quote, number, None, 0)
         end = start + len(number)
-        if not _bounded(passage.text, start, end) or not _whole_number(passage.text, start, end, number[0] in "+-−"):
-            raise ValueError("operand is part of another number")
-        before, after = _before(passage.text, start), _after(passage.text, end)
-        if after >= 0 and (passage.text[after] in "%‰" or
-                           (before >= 0 and passage.text[before] == "(" and passage.text[after] == ")")):
-            raise ValueError("ambiguous sign or scaled operand")
         quotes.append(" ".join(quote.casefold().split()))
         location = span(passage.id, start, end)
-        operands.append((location, Fraction(number.replace("−", "-").replace(",", "."))))
+        operands.append((location, operand_value(passage.text, start, end)))
     if operands[0][0] == operands[1][0]:
         raise ValueError("the operands repeat the same printing")
     if operands[0][1] == operands[1][1] and quotes[0] == quotes[1]:

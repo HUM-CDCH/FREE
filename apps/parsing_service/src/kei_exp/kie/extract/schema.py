@@ -247,26 +247,29 @@ def evidence_policy(nodes: Sequence[Node], path: Sequence[str | int]) -> Evidenc
     return policy
 
 
-def conform(value: Any, nodes: Sequence[Node]) -> dict:
+def conform(value: Any, nodes: Sequence[Node], *, disputed=frozenset()) -> dict:
     """A model's answer restricted to the schema: fields in schema order, unknown keys dropped, missing or
     empty values null, arrays and objects conformed the same way."""
     given = value if isinstance(value, dict) else {}
-    return {node.name: _conform_field(given.get(node.name), node) for node in nodes}
+    return {node.name: _conform_field(given.get(node.name), node, (node.name,), disputed) for node in nodes}
 
 
-def _conform_field(value: Any, node: Node) -> Any:
+def _conform_field(value: Any, node: Node, path=(), disputed=frozenset()) -> Any:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if node.type == "array":
         if not isinstance(value, list):
             return None
         if node.item_type is not None:
-            kept = [item for item in value if item is not None and not (isinstance(item, str) and not item.strip())]
+            kept = [item for i, item in enumerate(value)
+                    if (*path, i) in disputed or (item is not None and not (isinstance(item, str) and not item.strip()))]
         else:
-            kept = [conform(item, node.children or []) for item in value if isinstance(item, dict)]
+            kept = [{child.name: _conform_field(item.get(child.name), child, (*path, i, child.name), disputed)
+                     for child in node.children or ()} for i, item in enumerate(value) if isinstance(item, dict)]
         return kept or None
     if node.type == "object":
-        return conform(value, node.children or []) if isinstance(value, dict) else None
+        return ({child.name: _conform_field(value.get(child.name), child, (*path, child.name), disputed)
+                 for child in node.children or ()} if isinstance(value, dict) else None)
     return value
 
 

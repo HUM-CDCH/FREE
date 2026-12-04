@@ -15,7 +15,7 @@ from kei_exp.kie.extract.pi_compaction import needs_compaction, retained_tail_ne
 from kei_exp.kie.extract.pi_resources import local_resources
 from kei_exp.kie.extract.pi_session import PiSession
 from kei_exp.kie.extract.pi_strings import require_storable
-from kei_exp.kie.extract.pi_tools import ArticlePiTools, MAX_READ_BYTES, proposal_values, tool_feedback
+from kei_exp.kie.extract.pi_tools import ArticlePiTools, MAX_READ_BYTES, proposal_values, tool_failure, tool_feedback
 from kei_exp.kie.extract.pi_values import assemble_proposals
 from kei_exp.kie.extract.retained import publish_values
 from kei_exp.kie.extract.schema import Schema
@@ -113,27 +113,10 @@ def exchange(process, reply, *, timeout=60):
 def publish_pi_proposals(lease, schema: Schema, candidates, *, source_name: str | None = None):
     """Publish provisional record and document-level projections for committed Pi proposals."""
     compiled = assemble_proposals(schema, candidates, source_name=source_name)
-    if compiled["record_field_ids"]:
-        publish_values(
-            lease,
-            compiled["fields"],
-            "document",
-            links=compiled["links"],
-            complete=False,
-            field_ids=compiled["record_field_ids"],
-            disagreements=compiled["record_disagreements"],
-            item_segments=compiled["item_segments"],
-        )
-    if compiled["document_field_ids"]:
-        publish_values(
-            lease,
-            compiled["fields"],
-            "document-fields",
-            links=(),
-            complete=False,
-            field_ids=compiled["document_field_ids"],
-            disagreements=compiled["document_disagreements"],
-        )
+    for scope in ("document", "document-fields"):
+        projection = proposal_values(compiled, scope=scope)
+        if projection["field_ids"]:
+            publish_values(lease, **projection)
 
 
 def flush_pi_proposals(lease):
@@ -173,6 +156,8 @@ def plan_article(lease, evidence, selection, *, run_dir=None):
     for tool in saved["tools"]:
         if tool["result"]["ok"]:
             domain.restore(tool["name"], tool["args"], tool["result"]["value"])
+        else:
+            domain.observe_failure(tool["name"], tool["args"], tool["result"])
     provider = lease.state["effective"]["models"]["fields"]
     start = {"type": "start", "instructions": INSTRUCTIONS,
              "prompt": "Begin with read on the next unread segment. Initial Article status: " + encode(initial),
@@ -256,9 +241,11 @@ def drive_session(lease, domain, durable, start, saved, *, byte_budgeted=True):
                         try:
                             return {"ok": True, "value": domain.execute(name, args, capture_id=capture_id, read_bytes=read_bytes)}
                         except ValueError as error:
-                            return {"ok": False, "error": str(error)}
+                            return tool_failure(error)
 
                     record = durable.apply_tool(capture_id, name, message["toolCallId"], args, execute)
+                    if not record["ok"]:
+                        domain.observe_failure(name, args, record)
                     if name == "propose" and record["ok"]:
                         # publish_values addresses the complete provisional projection by content.
                         # Replay repairs a crash between the tool commit and snapshot publication.

@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 from kei_exp.kie.extract.durable import canonical
-from kei_exp.kie.extract.pi_tools import MAX_READ_BYTES, ArticlePiTools, read_wire_size, tool_feedback
+from kei_exp.kie.extract.pi_tools import MAX_READ_BYTES, ArticlePiTools, read_wire_size, tool_failure, tool_feedback
 from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.kie.passages import Passage
@@ -105,7 +105,7 @@ def test_anchor_only_number_normalization_and_disambiguation():
         ],
     }, capture_id="num-1")
     assert [c["value"] for c in res["candidates"]] == [1.25, -42, 18, 1000.5]
-    assert all(c["evidence"]["verbatim"] is True for c in res["candidates"])
+    assert all(c["evidence"]["verbatim"] is False and c["evidence"]["location"] for c in res["candidates"])
 
     with pytest.raises(ValueError, match="ambiguous"):
         tools.execute("propose", {"field": "ambig", "anchor": anchors["ambig"]}, capture_id="num-2")
@@ -148,7 +148,7 @@ def test_anchor_only_date_normalization_and_validation():
     }, capture_id="date-1")
     assert [c["value"] for c in batch["candidates"]] == ["2024-03-08", "2024-03-08", "2024-03-08"]
     assert batch["candidates"][1]["evidence"]["location"]["raw"] == "8 marzo 2024"
-    assert batch["candidates"][1]["evidence"]["verbatim"] is True
+    assert batch["candidates"][1]["evidence"]["verbatim"] is False
 
     with pytest.raises(ValueError, match="normalized"):
         tools.execute("propose", {"field": "d_bad", "anchor": anchors["bad"]}, capture_id="date-2")
@@ -272,6 +272,13 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
     a_ada = tools.execute("select_span", {"first": p1.id, "text": "Ada", "start": p1.text.index("Ada")})["anchor"]
     a_ada2 = tools.execute("select_span", {"first": p2.id, "text": "Ada Lovelace"})["anchor"]
     a_tag = tools.execute("select_span", {"first": p1.id, "text": "ceramic", "start": p1.text.index("ceramic")})["anchor"]
+    a_tag2 = tools.execute("select_span", {"first": p1.id, "text": "ceramic", "start": p1.text.rindex("ceramic")})["anchor"]
+    with pytest.raises(ValueError, match="another occurrence"):
+        tools.execute("propose", {"items": [
+            {"field": "tags", "occurrence": "a", "anchor": a_tag},
+            {"field": "tags", "occurrence": "b", "anchor": a_tag},
+        ]}, capture_id="same-print")
+    assert not tools.candidates
     a_site_a = tools.execute("select_span", {"first": p1.id, "text": "Site A"})["anchor"]
     a_site_b = tools.execute("select_span", {"first": p1.id, "text": "Site B"})["anchor"]
     a_depth = tools.execute("select_span", {"first": p1.id, "text": "10"})["anchor"]
@@ -294,7 +301,7 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
             {"path": ["meta", "author"], "anchor": a_ada},
             {"field": "author", "anchor": a_ada2},
             {"field": "tags", "occurrence": 0, "anchor": a_tag},
-            {"path": ["tags", 1], "anchor": a_tag},
+            {"path": ["tags", 1], "anchor": a_tag2},
             {"path": ["sites", "s1", "site_name"], "anchor": a_site_a},
             {"field": "depth", "occurrence": "s1", "anchor": a_depth},
             {"path": ["sites", "notes"], "occurrence": ["s1", 0], "anchor": a_red},
@@ -305,17 +312,21 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
         ],
     }, capture_id="nested-1")
 
-    # Conflicting value on same array occurrence is rejected.
-    with pytest.raises(ValueError, match="conflicting value"):
-        tools.execute("propose", {"path": ["sites", "s1", "site_name"], "anchor": a_site_b}, capture_id="nested-2")
+    # The second source offers an incompatible reading of the first row.
+    tools.execute("propose", {"path": ["sites", "s1", "site_name"], "anchor": a_extra}, capture_id="nested-2")
 
-    tools.execute("finish", {"absentFields": ["right_box"]})
+    with pytest.raises(ValueError, match="account for each field"):
+        tools.execute("finish", {"absentFields": ["right_box"]})
+    tools.execute("finish", {
+        "absentFields": [["meta", "empty_child"], ["sites", "s2", "depth"], "right_box"],
+        "completeLists": [["tags"], ["sites"], ["sites", "s1", "notes"], ["sites", "s2", "notes"]],
+    })
     artifact = tools.artifact()
     assert artifact["records"] == [{
         "meta": {"author": None, "empty_child": None},
         "tags": ["ceramic", "ceramic"],
         "sites": [
-            {"name": "Site A", "depth": 10, "notes": ["red", "extra"]},
+            {"name": None, "depth": 10, "notes": ["red", "extra"]},
             {"name": "Site B", "depth": None, "notes": ["blue"]},
         ],
         "left_box": {"label": "red"},
@@ -328,12 +339,102 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
             {"value": "Ada", "segments": [p1.id]},
             {"value": "Ada Lovelace", "segments": [p2.id]},
         ],
+    }, {
+        "path": ["sites", "0", "site_name"], "names": ["sites", 0, "name"],
+        "alternatives": [{"value": "Site A", "segments": [p1.id]}, {"value": "extra", "segments": [p2.id]}],
     }]
     link_paths = [link["path"] for link in artifact["evidence"]]
     assert ["records", 0, "tags", 0] in link_paths
     assert ["records", 0, "tags", 1] in link_paths
     assert ["records", 0, "sites", 0, "notes", 1] in link_paths
     assert ["records", 0, "left_box", "label"] in link_paths
+
+
+def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_after_restore():
+    p, = passages(["Ostia"])
+    source = evidence([p])
+    tree = Schema.model_validate({"recordScope": "document", "recordDescription": "Sites", "schemaNodes": [
+        {"id": "sites", "name": "sites", "type": "array", "children": [
+            {"id": "name", "name": "name", "type": "string"},
+            {"id": "notes", "name": "notes", "type": "array", "itemType": "string"},
+            {"id": "depth", "name": "depth", "type": "integer"},
+        ]},
+        {"id": "tags", "name": "tags", "type": "array", "itemType": "string"},
+    ]})
+    tools = ArticlePiTools(source, tree)
+    read = tools.execute("read", {"segment": p.id})
+    site = {"field": "name", "occurrence": "row-a", "segment": p.id, "value": "Ostia"}
+    proposal = tools.execute("propose", site, capture_id="first")
+    failed = {"field": "depth", "occurrence": "row-a", "anchor": "unknown"}
+    batch = {"items": [failed, {"field": "tags", "occurrence": "unused", "anchor": "unknown"}]}
+    with pytest.raises(ValueError, match="unknown anchor") as exc:
+        tools.execute("propose", batch, capture_id="second")
+    refusal = tool_failure(exc.value)
+    assert refusal["failedItems"] == [0]
+    tools.observe_failure("propose", batch, refusal)
+    tools.observe_failure("propose", {"path": {"invalid": 0}}, {"ok": False})
+    assert tools.execute("status", {"field": "tags"})["places"] == [{"path": ["tags"], "state": "list"}]
+    status = tools.execute("status", {"field": "sites"})
+    assert {tuple(row["path"]): row["state"] for row in status["places"]} == {
+        ("sites",): "list", ("sites", "row-a", "name"): "saved",
+        ("sites", "row-a", "notes"): "list", ("sites", "row-a", "depth"): "failed",
+    }
+    assert "Ostia" not in json.dumps(tools.execute("status", {}))
+    absent = [["sites", "row-a", "depth"]]
+    complete = [["sites"], ["sites", "row-a", "notes"], ["tags"]]
+    for absent_fields, lists in [
+        ([], complete), (absent, complete[:-1]), (absent, complete + [["tags"]]),
+        (absent, complete + [["sites", "unknown", "notes"]]), (["sites"], complete),
+    ]:
+        with pytest.raises(ValueError):
+            tools.execute("finish", {"absentFields": absent_fields, "completeLists": lists})
+    args = {"absentFields": absent, "completeLists": complete}
+    receipt = tools.execute("finish", args)
+    restored = ArticlePiTools(source, tree)
+    restored.restore("read", {"segment": p.id}, read)
+    restored.restore("propose", site, proposal)
+    restored.observe_failure("propose", batch, refusal)
+    restored.restore("finish", args, receipt)
+    result = restored.artifact()
+    assert result == tools.artifact()
+    assert result["records"] == [{"sites": [{"name": "Ostia", "notes": None, "depth": None}], "tags": None}]
+    assert result["completeness"] == {"processing": True, **args, "failedProposals": absent}
+
+
+def test_shared_evidence_can_describe_distinct_identified_rows_and_survives_replay():
+    passage, = passages(["Section North. First jar, second bowl."])
+    spec = schema({"id": "rows", "name": "rows", "type": "array", "children": [
+        {"id": "name", "name": "name", "type": "string"}, {"id": "section", "name": "section", "type": "string"},
+    ]})
+    tools = ArticlePiTools(evidence([passage]), spec)
+    read = tools.execute("read", {"segment": passage.id})
+    shared, first, second = [tools.execute("select_span", {"first": passage.id, "text": text})["anchor"]
+                             for text in ("North", "jar", "bowl")]
+    args = {"items": [{"path": ["rows", key, field], "anchor": anchor}
+                      for key, field, anchor in [(0, "name", first), (1, "name", second),
+                                                  (0, "section", shared), (1, "section", shared)]]}
+    receipt = tools.execute("propose", args, capture_id="rows")
+    restored = ArticlePiTools(evidence([passage]), spec)
+    restored.restore("read", {"segment": passage.id}, read)
+    restored.restore("propose", args, receipt)
+    restored.execute("finish", {"completeLists": [["rows"]]})
+    assert restored.artifact()["records"][0]["rows"] == [
+        {"name": "jar", "section": "North"}, {"name": "bowl", "section": "North"}]
+    assert [c["evidence"]["path"] for c in receipt["candidates"]][-2:] == [
+        ["records", 0, "rows", 0, "section"], ["records", 0, "rows", 1, "section"]]
+
+
+def test_adopting_a_disputed_list_appends_the_disagreement_at_its_new_index():
+    from kei_exp.kie.extract.retained import adopted
+
+    node = {"id": "rows", "name": "rows", "type": "array", "children": [
+        {"id": "label", "name": "name", "type": "string"}]}
+    alternatives = [{"value": "A", "segments": ["p1_s0"]}, {"value": "B", "segments": ["p1_s1"]}]
+    new = [{"path": ["0", "label"], "alternatives": alternatives}]
+    values, disputes, conflicts = adopted(node, [{"name": "old"}], [], [{"name": None}], new)
+    assert values == [{"name": "old"}, {"name": None}]
+    assert disputes == [{"path": ["1", "label"], "alternatives": alternatives}]
+    assert not conflicts
 
 
 def test_derived_calculations_synthesis_unverified_and_value_source():
@@ -424,6 +525,30 @@ def test_derived_calculations_synthesis_unverified_and_value_source():
         ["records", 0, "diff"],
         ["records", 0, "summary"],
     ]
+
+
+def test_status_pages_one_wide_object_at_8k_and_keeps_paths_and_field_guidance():
+    children = [{"id": f"f{i}", "name": f"quantity_{i}", "type": "string"} for i in range(90)]
+    children[-1].update(allowedValues=["large", "small"], description="Printed size class.")
+    root = {"id": "meta", "name": "metadata", "type": "object", "children": children}
+    source = evidence(passages(["Printed size class: large."]))
+    tools = ArticlePiTools(source, schema(root))
+    fields = []
+    cursor = 0
+    while True:
+        allowance = 2048 if cursor == 0 else 1024
+        page = tools.execute("status", {"cursor": cursor}, read_bytes=allowance)
+        assert read_wire_size(page) <= allowance
+        fields.extend(page["fields"])
+        if page.get("nextCursor") is None:
+            break
+        assert page["nextCursor"] == len(fields)
+        cursor = page["nextCursor"]
+    assert fields[0]["id"] == "meta" and fields[0]["coverage"] == {"unprocessed": 90}
+    assert [field["id"] for field in fields[1:]] == [child["id"] for child in children]
+    assert all(field["parent"] == ["meta"] for field in fields[1:])
+    assert fields[-1]["description"] == "Printed size class."
+    assert fields[-1]["allowedValues"] == ["large", "small"]
 
 
 def test_tool_definitions_fit_compact_wire_budget():
@@ -557,7 +682,10 @@ def test_full_article_schema_compiles_for_typescript_contract_and_deterministic_
             {"field": "doc_title", "anchor": a_doc},
         ],
     }, capture_id="full-1")
-    tools.execute("finish", {"absentFields": []})
+    tools.execute("finish", {
+        "absentFields": [["meta", "optional_note"]],
+        "completeLists": [["tags"], ["finds"], ["finds", 0, "subtags"]],
+    })
 
     result = {**tools.artifact(), "strategy": "article"}
     captured: list[dict] = []

@@ -45,8 +45,8 @@ export interface JsonDisagreement {
   readonly field: string;
   /** Dotted display label for the disagreeing place. */
   readonly part: string;
-  /** JSON property names relative to `field`, or `[]` for the whole field value. */
-  readonly path: readonly string[];
+  /** JSON property names and list indices relative to `field`, or `[]` for the whole field value. */
+  readonly path: readonly (string | number)[];
   readonly review: string;
   readonly alternatives: readonly JsonDisagreementAlternative[];
 }

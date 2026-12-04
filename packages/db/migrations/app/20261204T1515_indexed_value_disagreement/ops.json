@@ -1,0 +1,29 @@
+[
+  {
+    "id": "extraction-runtime.indexed-value-disagreement",
+    "invariantId": "extraction-runtime.indexed-value-disagreement",
+    "label": "Validate alternative readings inside a list occurrence",
+    "operationClass": "data",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "function",
+        "name": "valid_disagreement"
+      }
+    },
+    "precheck": [],
+    "execute": [
+      {
+        "description": "Resolve child IDs and list indices in the retained value",
+        "sql": "-- Alternatives carry readings, never a verification verdict. Fail closed on missing JSON members.\nCREATE OR REPLACE FUNCTION extraction_runtime.valid_disagreement(node jsonb, value jsonb, disagreement jsonb) RETURNS boolean\nLANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog\nAS $$\nDECLARE entry jsonb; leaf jsonb; at_value jsonb; child_id jsonb; child jsonb; alternative jsonb;\n  seen_paths jsonb := '[]'::jsonb;\nBEGIN\n  IF jsonb_typeof(disagreement) IS DISTINCT FROM 'array' THEN RETURN false; END IF;\n  IF jsonb_array_length(disagreement)=0 THEN RETURN false; END IF;\n  FOR entry IN SELECT * FROM jsonb_array_elements(disagreement) LOOP\n    IF jsonb_typeof(entry) IS DISTINCT FROM 'object' THEN RETURN false; END IF;\n    IF NOT (entry ?& ARRAY['path','alternatives']) OR entry-ARRAY['path','alternatives']<>'{}'::jsonb\n      OR jsonb_typeof(entry->'path') IS DISTINCT FROM 'array'\n      OR jsonb_typeof(entry->'alternatives') IS DISTINCT FROM 'array' THEN RETURN false; END IF;\n    IF EXISTS (SELECT FROM jsonb_array_elements(seen_paths) p WHERE p=entry->'path') THEN RETURN false; END IF;\n    seen_paths := seen_paths || jsonb_build_array(entry->'path');\n    leaf := node; at_value := value;\n    FOR child_id IN SELECT * FROM jsonb_array_elements(entry->'path') LOOP\n      IF leaf->>'type' = 'array' THEN\n        IF jsonb_typeof(at_value) IS DISTINCT FROM 'array' OR jsonb_typeof(child_id) IS DISTINCT FROM 'string'\n          OR (child_id #>> '{}') !~ '^(0|[1-9][0-9]{0,8})$' THEN RETURN false; END IF;\n        at_value := at_value->((child_id #>> '{}')::integer);\n        leaf := CASE WHEN leaf ? 'children' THEN jsonb_build_object('type','object','children',leaf->'children')\n                     ELSE jsonb_build_object('type',leaf->'itemType') END;\n        CONTINUE;\n      END IF;\n      IF jsonb_typeof(child_id) IS DISTINCT FROM 'string' OR leaf->>'type' IS DISTINCT FROM 'object'\n        OR jsonb_typeof(leaf->'children') IS DISTINCT FROM 'array'\n        OR jsonb_typeof(at_value) IS DISTINCT FROM 'object' THEN RETURN false; END IF;\n      SELECT n INTO child FROM jsonb_array_elements(leaf->'children') n WHERE n->'id'=child_id;\n      IF child IS NULL THEN RETURN false; END IF;\n      at_value := at_value->(child->>'name'); leaf := child;\n    END LOOP;\n    IF at_value IS DISTINCT FROM 'null'::jsonb OR jsonb_array_length(entry->'alternatives')<2\n      OR (SELECT count(DISTINCT a->'value') FROM jsonb_array_elements(entry->'alternatives') a)<>jsonb_array_length(entry->'alternatives')\n      THEN RETURN false; END IF;\n    FOR alternative IN SELECT * FROM jsonb_array_elements(entry->'alternatives') LOOP\n      IF jsonb_typeof(alternative) IS DISTINCT FROM 'object' THEN RETURN false; END IF;\n      IF NOT (alternative ?& ARRAY['value','segments']) OR alternative-ARRAY['value','segments']<>'{}'::jsonb\n        OR alternative->'value' IS NOT DISTINCT FROM 'null'::jsonb\n        OR NOT coalesce(extraction_runtime.valid_value(leaf,alternative->'value'),false)\n        OR jsonb_typeof(alternative->'segments') IS DISTINCT FROM 'array' THEN RETURN false; END IF;\n      IF jsonb_array_length(alternative->'segments')=0 OR EXISTS (SELECT FROM jsonb_array_elements(alternative->'segments') segment\n        WHERE jsonb_typeof(segment) IS DISTINCT FROM 'string' OR segment #>> '{}'='') THEN RETURN false; END IF;\n    END LOOP;\n  END LOOP;\n  RETURN true;\nEND $$;\n"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "Accept a dispute at an existing list index only",
+        "sql": "SELECT extraction_runtime.valid_disagreement('{\"type\":\"array\",\"itemType\":\"string\"}', '[null]',\n          '[{\"path\":[\"0\"],\"alternatives\":[{\"value\":\"A\",\"segments\":[\"s\"]},{\"value\":\"B\",\"segments\":[\"t\"]}]}]')\n          AND NOT extraction_runtime.valid_disagreement('{\"type\":\"array\",\"itemType\":\"string\"}', '[]',\n          '[{\"path\":[\"0\"],\"alternatives\":[{\"value\":\"A\",\"segments\":[\"s\"]},{\"value\":\"B\",\"segments\":[\"t\"]}]}]') AS ok"
+      }
+    ]
+  }
+]

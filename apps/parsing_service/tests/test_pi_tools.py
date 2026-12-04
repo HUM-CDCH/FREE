@@ -44,6 +44,48 @@ def test_commit_replay_keeps_one_candidate_its_producer_and_code_point_offsets()
         ArticlePiTools(replace(source, digest="other"), schema()).restore(*committed[0])
 
 
+@pytest.mark.parametrize(("kind", "raw", "proposed", "expected", "location"), [
+    ("number", "1.234", 1.234, 1.234, False),  # Both decimal and thousands readings are possible.
+    ("number", "about eighteen", 18, 18, False),
+    ("boolean", "TRUE", True, True, True),
+    ("date", "8 marzo 2024", None, "2024-03-08", True),
+    ("date", "03/08/2024", "2024-03-08", "2024-03-08", False),
+    ("string", "Amphora", "storage jar", "storage jar", False),
+])
+def test_normalized_printings_and_contextual_readings_retain_the_selected_span(kind, raw, proposed, expected, location):
+    item, = passages([f"Find: {raw}."])
+    tools = ArticlePiTools(evidence([item]), schema({"id": "f", "name": "find", "type": kind}))
+    tools.execute("read", {"segment": item.id})
+    anchor = tools.execute("select_span", {"first": item.id, "text": raw})["anchor"]
+    args = {"field": "f", "anchor": anchor}
+    if proposed is not None:
+        args["value"] = proposed
+    candidate = tools.execute("propose", args, capture_id="reading")["candidate"]
+    assert candidate["value"] == expected
+    link = candidate["evidence"]
+    assert not link["verbatim"] and link["linked_by"] == "model"
+    spans = candidate["sourceRef"]["spans"]
+    if location:
+        assert link["location"] == {"raw": raw, "spans": spans}
+    else:
+        assert "location" not in link and link["context"] == spans
+
+
+def test_normalized_multispan_string_preserves_context_in_canonical_order():
+    first, last = passages(["Cedar", "Bay"])
+    tools = ArticlePiTools(evidence([first, last]), schema())
+    tools.execute("read", {"segment": first.id})
+    anchor = tools.execute("select_span", {
+        "first": first.id, "last": last.id, "prefix": "Cedar", "suffix": "Bay",
+    })["anchor"]
+    candidate = tools.execute("propose", {"field": "t", "anchor": anchor, "value": "Cedar Bay"},
+                              capture_id="reading")["candidate"]
+    assert candidate["value"] == "Cedar Bay"
+    link = candidate["evidence"]
+    assert not link["verbatim"] and "location" not in link
+    assert [s["segment"] for s in link["context"]] == [first.id, last.id]
+
+
 def test_processing_requires_reading_all_windows_and_explicit_field_outcomes():
     item, = passages(["a" * 5600])
     tools = ArticlePiTools(evidence([item]), schema())
@@ -275,8 +317,9 @@ def test_select_span_repairs_a_literal_in_first_on_the_next_pi_wire(monkeypatch)
         else:
             assert turn == 2
             answer = json.loads(request["messages"][-1]["content"])
-            assert answer["raw"] == [literal] and answer["anchor"] in domain.anchors
-            assert answer["spans"] == [{"segment": passage.id, "start": 2, "end": 9}]
+            retained = domain.anchors[answer["anchor"]]
+            assert set(answer) == {"anchor"} and retained["raw"] == [literal]
+            assert retained["spans"] == [{"segment": passage.id, "start": 2, "end": 9}]
             return {"capture": "verified", "response": None}
         call = {"id": f"span-{turn}", "type": "function",
                 "function": {"name": "select_span", "arguments": json.dumps(args)}}
