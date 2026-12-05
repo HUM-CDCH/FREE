@@ -1,6 +1,6 @@
 # 0050. A native Pi session reads an Article
 
-Proposed for the experimental Article method, revised 2026-12-04.
+Status: Accepted — experimental Article method, revised 2026-12-04.
 
 ## Decision
 
@@ -39,7 +39,8 @@ claims completion. A proposal refused by Pi's native argument validator reaches
 FREE before a later finish in the same tool batch, so it cannot become a false
 absence. Latest compatible researcher guidance comes from the existing correction
 history through one restricted routine; a later withdrawn correction stops being
-current guidance. The native context hook injects current examples for a request;
+current guidance. The native `transformContext` hook injects current examples
+for a request, capped at `context // 4` bytes (one quarter of `contextTokens`);
 they never enter the journal or compaction. Provider hooks enforce inactivity
 timeouts for chat and compaction without imposing a total turn deadline. Examples
 never provide target facts or target Evidence.
@@ -72,12 +73,9 @@ existing production execution path; the DBOS patch marker preserves their old st
 order during recovery. Changing those product methods is a separate verified
 replacement, not a consequence of deleting the Pi prototype.
 
-Version 1 Pi selections remain readable. Further inference uses native session v2,
-identified by `piProgress.runtime` in the snapshot; retired version 1 resource and
-budget fields describe the old admission, not a new inference attestation. Previously committed proposal receipts
-can be imported through the existing restricted routine and shared publisher;
-they retain historical capture provenance. The forward migration makes that routine
-read-only; drain retired experimental Pi workers before applying it. Old transcripts, captures, applied
-migrations, snapshots and corrections are not deleted or rewritten. New version 2
-selections record only the SDK and serving context needed by the native session.
-No compatibility execution of the retired experimental HTTP broker is retained.
+Experimental Pi v1 (`pi_session`, `pi_turn_capture`, `legacy_proposals`, and
+`version: 1` pins) is retired with no compatibility shim: retired Pi v1 pins
+fail closed cleanly across contract validation and runtime dispatch. Pi Article
+selections use `version: 2`, recording only the SDK and serving context needed
+by the native session, with no compatibility execution of the retired
+experimental HTTP broker or proposal-import path.

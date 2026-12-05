@@ -72,9 +72,12 @@ progress with the existing result snapshots and publishes through the shared
 retained-value compiler. Inference may repeat after a crash; saved values and
 researcher decisions keep their application identities. The native pilot requires
 the locked Pi package, Node runtime and durable run storage with POSIX locks.
-See the [Pi Article pilot](experiments/pi_article/README.md) for admission and
-interruption/recovery verification, and [ADR 0050](../../docs/adr/0050-native-pi-article-session.md)
-for the execution boundary.
+See [`docs/product-contract.md`](../../docs/product-contract.md),
+`tests/test_pi_runtime_postgres.py` and `tests/test_pi_process_recovery.py` for
+admission and interruption/recovery verification, the
+[Pi Article pilot](experiments/pi_article/README.md) for the live smoke check,
+and [ADR 0050](../../docs/adr/0050-native-pi-article-session.md) for the
+execution boundary.
 
 A schema-constrained instruction-model record reply that loops on whitespace
 gets one separate durable recovery call with at most 16 whitespace characters

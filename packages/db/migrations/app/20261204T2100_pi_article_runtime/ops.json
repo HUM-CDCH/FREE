@@ -1,0 +1,33 @@
+[
+  {
+    "id": "extraction-runtime.pi-article-runtime",
+    "invariantId": "extraction-runtime.pi-article-runtime",
+    "label": "Validate indexed value disagreements and read authorized project guidance",
+    "operationClass": "data",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "function",
+        "name": "read_guidance"
+      }
+    },
+    "precheck": [],
+    "execute": [
+      {
+        "description": "Install indexed valid_disagreement and fenced read_guidance",
+        "sql": "-- Alternatives carry readings, never a verification verdict. Fail closed on missing JSON members.\nCREATE OR REPLACE FUNCTION extraction_runtime.valid_disagreement(node jsonb, value jsonb, disagreement jsonb) RETURNS boolean\nLANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog\nAS $$\nDECLARE entry jsonb; leaf jsonb; at_value jsonb; child_id jsonb; child jsonb; alternative jsonb;\n  seen_paths jsonb := '[]'::jsonb;\nBEGIN\n  IF jsonb_typeof(disagreement) IS DISTINCT FROM 'array' THEN RETURN false; END IF;\n  IF jsonb_array_length(disagreement)=0 THEN RETURN false; END IF;\n  FOR entry IN SELECT * FROM jsonb_array_elements(disagreement) LOOP\n    IF jsonb_typeof(entry) IS DISTINCT FROM 'object' THEN RETURN false; END IF;\n    IF NOT (entry ?& ARRAY['path','alternatives']) OR entry-ARRAY['path','alternatives']<>'{}'::jsonb\n      OR jsonb_typeof(entry->'path') IS DISTINCT FROM 'array'\n      OR jsonb_typeof(entry->'alternatives') IS DISTINCT FROM 'array' THEN RETURN false; END IF;\n    IF EXISTS (SELECT FROM jsonb_array_elements(seen_paths) p WHERE p=entry->'path') THEN RETURN false; END IF;\n    seen_paths := seen_paths || jsonb_build_array(entry->'path');\n    leaf := node; at_value := value;\n    FOR child_id IN SELECT * FROM jsonb_array_elements(entry->'path') LOOP\n      IF leaf->>'type' = 'array' THEN\n        IF jsonb_typeof(at_value) IS DISTINCT FROM 'array' OR jsonb_typeof(child_id) IS DISTINCT FROM 'string'\n          OR (child_id #>> '{}') !~ '^(0|[1-9][0-9]{0,8})$' THEN RETURN false; END IF;\n        at_value := at_value->((child_id #>> '{}')::integer);\n        leaf := CASE WHEN leaf ? 'children' THEN jsonb_build_object('type','object','children',leaf->'children')\n                     ELSE jsonb_build_object('type',leaf->'itemType') END;\n        CONTINUE;\n      END IF;\n      IF jsonb_typeof(child_id) IS DISTINCT FROM 'string' OR leaf->>'type' IS DISTINCT FROM 'object'\n        OR jsonb_typeof(leaf->'children') IS DISTINCT FROM 'array'\n        OR jsonb_typeof(at_value) IS DISTINCT FROM 'object' THEN RETURN false; END IF;\n      SELECT n INTO child FROM jsonb_array_elements(leaf->'children') n WHERE n->'id'=child_id;\n      IF child IS NULL THEN RETURN false; END IF;\n      at_value := at_value->(child->>'name'); leaf := child;\n    END LOOP;\n    IF at_value IS DISTINCT FROM 'null'::jsonb OR jsonb_array_length(entry->'alternatives')<2\n      OR (SELECT count(DISTINCT a->'value') FROM jsonb_array_elements(entry->'alternatives') a)<>jsonb_array_length(entry->'alternatives')\n      THEN RETURN false; END IF;\n    FOR alternative IN SELECT * FROM jsonb_array_elements(entry->'alternatives') LOOP\n      IF jsonb_typeof(alternative) IS DISTINCT FROM 'object' THEN RETURN false; END IF;\n      IF NOT (alternative ?& ARRAY['value','segments']) OR alternative-ARRAY['value','segments']<>'{}'::jsonb\n        OR alternative->'value' IS NOT DISTINCT FROM 'null'::jsonb\n        OR NOT coalesce(extraction_runtime.valid_value(leaf,alternative->'value'),false)\n        OR jsonb_typeof(alternative->'segments') IS DISTINCT FROM 'array' THEN RETURN false; END IF;\n      IF jsonb_array_length(alternative->'segments')=0 OR EXISTS (SELECT FROM jsonb_array_elements(alternative->'segments') segment\n        WHERE jsonb_typeof(segment) IS DISTINCT FROM 'string' OR segment #>> '{}'='') THEN RETURN false; END IF;\n    END LOOP;\n  END LOOP;\n  RETURN true;\nEND $$;\n\n-- The current Extraction fixes Project ownership; the worker cannot name another Project.\n-- One statement reads the latest corrections. No model request or transcript is duplicated here.\nCREATE OR REPLACE FUNCTION extraction_runtime.read_guidance(p_extraction uuid, p_attempt uuid, epoch integer)\nRETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog\nAS $$\nDECLARE h extraction_runtime.head;\nBEGIN\n  h := extraction_runtime.authorized(p_extraction, p_attempt, epoch);\n  RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id', active.id, 'candidate', active.candidate) ORDER BY active.\"feedbackVersion\" DESC, active.id), '[]'::jsonb)\n    FROM (\n      SELECT DISTINCT ON (r.\"extractionId\", r.\"valueId\") r.*\n      FROM extraction_runtime.correction r WHERE r.\"projectId\" = h.\"projectId\"\n      ORDER BY r.\"extractionId\", r.\"valueId\", r.revision DESC\n    ) active WHERE active.included);\nEND $$;\nALTER FUNCTION extraction_runtime.read_guidance(uuid,uuid,integer) OWNER TO free_extraction_runtime;\nREVOKE ALL ON FUNCTION extraction_runtime.read_guidance(uuid,uuid,integer) FROM PUBLIC;\n"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "Accept a dispute at an existing list index only",
+        "sql": "SELECT extraction_runtime.valid_disagreement('{\"type\":\"array\",\"itemType\":\"string\"}', '[null]',\n          '[{\"path\":[\"0\"],\"alternatives\":[{\"value\":\"A\",\"segments\":[\"p1_s0\"]},{\"value\":\"B\",\"segments\":[\"p1_s1\"]}]}]')\n          AND NOT extraction_runtime.valid_disagreement('{\"type\":\"array\",\"itemType\":\"string\"}', '[]',\n          '[{\"path\":[\"0\"],\"alternatives\":[{\"value\":\"A\",\"segments\":[\"p1_s0\"]},{\"value\":\"B\",\"segments\":[\"p1_s1\"]}]}]') AS ok"
+      },
+      {
+        "description": "read_guidance has the restricted owner, search_path, and no public entry point",
+        "sql": "SELECT EXISTS (SELECT FROM pg_proc p\n          WHERE p.oid = to_regprocedure('extraction_runtime.read_guidance(uuid,uuid,integer)')\n            AND p.proowner = 'free_extraction_runtime'::regrole AND p.prosecdef\n            AND p.proconfig = ARRAY['search_path=pg_catalog']\n            AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a\n                            WHERE a.grantee=0 AND a.privilege_type='EXECUTE')) AS ok"
+      }
+    ]
+  }
+]

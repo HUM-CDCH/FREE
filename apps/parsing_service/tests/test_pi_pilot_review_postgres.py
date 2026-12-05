@@ -6,8 +6,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from experiments.pi_article.pilot import admit, app_fixture, grounded_readings, review_export_counts
-from kei_exp.kie.extract.pi_runtime import publish_pi_proposals
+from tests.helpers.pi_app import admit, app_fixture, grounded_readings, review_export_counts
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
 from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
@@ -47,14 +46,13 @@ def test_pilot_registers_the_actual_pdf_and_exports_the_grounded_field(database,
         tools.execute('read', {'segment': passage.id})
         reading = passage.text[:12]
         anchor = {'first': passage.id, 'start': 0, 'end': len(reading)}
-        candidate, = tools.execute('propose', {'items': [{'path': ['t'], 'value': reading, 'anchor': anchor}]},
-                                   attempt_id=lease.attempt)['candidates']
+        candidate, = tools.execute('propose', {'items': [{'path': ['t'], 'value': reading, 'anchor': anchor}]})['candidates']
         while cursor := tools.execute('status', {})['nextUnread']:
             tools.execute('read', cursor)
         tools.execute('finish', {})
         publish_final(lease, tools.artifact())
         value, = lease.call('read_latest_snapshot')['values']
-        validated = grounded_readings(run, {lease.attempt}, [candidate], [value])
+        validated = grounded_readings(run, [candidate], [value])
         assert len(validated) == 1
         page = app_fixture(database, 'page', owner=ids['account'], extraction=ids['extraction'])
         reviewed, = page['values']
@@ -92,12 +90,11 @@ def test_coarse_typed_values_survive_review_and_export(database, coordination_da
         tools.execute('read', {'segment': passage.id})
         for key, literal, typed in [('flag', 'true', True), ('count', '7', 7)]:
             anchor = {'first': passage.id, 'text': literal}
-            tools.execute('propose', {'items': [{'path': [key], 'value': typed, 'anchor': anchor}]},
-                          attempt_id=lease.attempt)
+            tools.execute('propose', {'items': [{'path': [key], 'value': typed, 'anchor': anchor}]})
         tools.execute('finish', {})
         publish_final(lease, tools.artifact())
         retained = lease.call('read_latest_snapshot')['values']
-        verified = grounded_readings(source, {lease.attempt}, tools.candidates.values(), retained)
+        verified = grounded_readings(source, tools.candidates.values(), retained)
         assert len(verified) == 2
         owner = {**ids, 'account': fixture['owner']}
         page = app_fixture(database, 'page', owner=fixture['owner'], extraction=ids['extraction'])
@@ -225,10 +222,13 @@ def test_full_article_schema_flows_through_postgres_review_and_json_export(datab
                 {'path': ['doc_label'], 'value': 'Doc Heading B'},
             ],
         }
-        tools.execute('propose', batch_args, attempt_id=lease.attempt)
-        progress = {'attemptId': lease.attempt, 'sourceName': source.source_name, 'state': tools.dump_state()}
-        publish_pi_proposals(lease, tools.schema, tools.candidates.values(), source_name=source.source_name, progress=progress)
-        before_finish = lease.call('read_latest_snapshot')['values']
+        tools.execute('propose', batch_args)
+        progress = {'runtime': 'pi-native-session-v2', 'attemptId': lease.attempt, 'sourceName': source.source_name, 'state': tools.dump_state()}
+        publish_final(lease, {**tools.artifact(final=False), 'piProgress': progress}, final=False)
+        before_snap = lease.call('read_latest_snapshot')
+        assert 'finalizedAttempt' not in before_snap['coverage']
+        assert before_snap['coverage']['completedDocumentFields'] == {}
+        before_finish = before_snap['values']
         assert any(v['fieldId'] == 'source_file' and v['modelValue'] == source.source_name for v in before_finish)
 
         tools.execute('finish', {'completeLists': [['tags'], ['finds'], ['finds', 0, 'subtags']]})

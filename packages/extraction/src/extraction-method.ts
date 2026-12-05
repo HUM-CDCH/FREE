@@ -190,11 +190,7 @@ const piSettings = z.object({
   version: z.literal(2), sdk: z.literal('1.7.0'),
   contextTokens: z.number().int().min(1).max(999_999_999),
 }).strict()
-const piHistorySettings = z.object({
-  // Preserve old pilot provenance when reading saved results; it no longer
-  // authorizes a second inference client or exact-request replay.
-  pi: z.union([piSettings, piSettings.extend({ version: z.literal(1) }).passthrough()]),
-}).strict()
+const piHistorySettings = z.object({ pi: piSettings }).strict()
 export const historicalSettingsSchema = z.union([activeSettingsSchema, piHistorySettings])
 export type HistoricalSettings = z.output<typeof historicalSettingsSchema>
 

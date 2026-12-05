@@ -1,9 +1,0 @@
-{
-  "from": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
-  "to": "sha256:8f8ad591dba6bfb4c703b19a64eac7947598e53a8c6930b321c2c0ad786cf4f0",
-  "providedInvariants": [
-    "extraction-runtime.pi-current-guidance"
-  ],
-  "createdAt": "2026-12-04T20:04:56.721Z",
-  "migrationHash": "sha256:72219d26e1aeb44c91e50093d32685284f2b9f1deca4d1d1b7ec7bead2f88b36"
-}

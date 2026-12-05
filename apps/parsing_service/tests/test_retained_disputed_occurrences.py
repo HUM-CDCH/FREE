@@ -171,7 +171,7 @@ def test_reference_publication_records_one_changed_leaf_on_a_confirmed_provision
     pi = ArticlePiTools(evidence([p]), schema(node))
     pi.execute("read", {"segment":p.id})
     for field, printed in [("identifier","F1"), ("date","first"), ("date","other"), ("material","clay")]:
-        pi.execute("propose", {"items": [{"path": ["rows", 0, field], "value": printed, "anchor": {"first": p.id, "text": printed}}]}, attempt_id=printed)
+        pi.execute("propose", {"items": [{"path": ["rows", 0, field], "value": printed, "anchor": {"first": p.id, "text": printed}}]})
     pi.execute("finish", {"outcome":"partial"})
     retained.publish_final(lease, pi.artifact())
     prior = list(lease.publications.values())[-1]
@@ -194,7 +194,6 @@ def test_reference_publication_records_one_changed_leaf_on_a_confirmed_provision
 
 def test_undisputed_pi_intervals_share_the_existing_article_provisional_representation():
     from copy import deepcopy
-    from kei_exp.kie.extract.pi_runtime import publish_pi_proposals
     from tests.test_pi_occurrences import array, item, propose, select, session
     from tests.test_extract_stages import passages
 
@@ -205,14 +204,71 @@ def test_undisputed_pi_intervals_share_the_existing_article_provisional_represen
     tree = {"recordDescription": "Article list", "recordScope": "document", "schemaNodes": [NODE]}
     pi, reference = MemoryLease(tree), MemoryLease(tree)
     reference.state = deepcopy(pi.state)
-    publish_pi_proposals(pi, domain.schema, domain.candidates.values())
+    retained.publish_final(pi, domain.artifact(final=False), final=False)
     first, = pi.publications.values()
+    assert "finalizedAttempt" not in first["coverage"]
     old_links = [entry["producer"] for entry in first["values"][0]["evidence"]]
     assert [link["location"]["spans"][0]["start"] for link in old_links] == [0, 5]
-    retained.publish_values(reference, {"tags": ["clay"]}, "document", links=old_links)
-    assert reference.publications == pi.publications  # Same immutable input, publication ID, values and coverage.
+    ref_snap = retained.publish_values(reference, {"tags": ["clay"]}, "document", links=old_links)
+    assert first["values"] == ref_snap["values"]
     pi.historical = {"snapshot": {**first, "id": "pinned-cut"}}
     pi.state["selection"]["id"] = "reference-reread"
     new = retained.publish_values(pi, {"tags": ["clay"]}, "document", complete=True, links=old_links)
     assert [entry["producer"] for entry in new["values"][0]["evidence"]] == old_links[:1]
     assert len(first["values"][0]["evidence"]) == 2
+
+
+def test_match_item_preserves_carried_value_disagreement_across_reread():
+    earlier = [{"name": None, "code": "A-1"}, {"name": None, "code": "B-2"}]
+    old_choices = {("items", 0, "name"): {"clay", "rim"}, ("items", 1, "name"): {"base", "foot"}}
+    new_choices = {("items", 0, "name"): {"foot", "base"}}
+    empty_info = retained._spans_map(())
+    assert retained._match_item(
+        earlier, {"name": None, "code": "B-2"}, ("items", 0), ("items",),
+        dict.fromkeys(range(len(earlier))), old_choices, new_choices, empty_info, empty_info,
+    ) == 1
+    # Even without sibling witness fields, overlapping disagreement alternatives match the carried slot.
+    assert retained._match_item(
+        [None, None], None, ("tags", 0), ("tags",),
+        {0: 0, 1: 1}, {("tags", 0): {"clay", "rim"}, ("tags", 1): {"base", "foot"}},
+        {("tags", 0): {"foot", "base"}}, empty_info, empty_info,
+    ) == 1
+
+
+def test_reread_of_empty_dated_row_preserves_newly_discovered_date_disagreement():
+    from kei_exp.kie.extract.pi_tools import ArticlePiTools
+    from tests.test_extract_stages import evidence, passages
+    from tests.test_pi_tools import schema
+
+    node = {"id": "rows", "name": "rows", "type": "array", "children": [
+        {"id": "identifier", "name": "identifier", "type": "string"},
+        {"id": "date", "name": "date", "type": "date"},
+    ]}
+    lease = MemoryLease({"recordDescription": "Article", "recordScope": "document", "schemaNodes": [node]})
+    p, = passages(["F1 03/08/2024"])
+    anchor = {"first": p.id, "text": "F1"}
+    prior = retained.publish_values(
+        lease, {"rows": [{"identifier": "F1", "date": None}]}, "document",
+        links=[{"path": ["records", "0", "rows", "0", "identifier"], "segment": p.id,
+                "location": {"spans": [{"segment": p.id, "start": 0, "end": 2}]}}],
+        complete=False,
+    )
+    lease.historical = {"snapshot": {**prior, "id": "old-snapshot"}, "manifest": {"coverage": {"reprocessValueIds": []}}}
+    from uuid import uuid4
+    lease.state["selection"]["id"] = str(uuid4())
+    lease.state["generation"] = 2
+    pi = ArticlePiTools(evidence([p]), schema(node))
+    pi.execute("read", {"segment": p.id})
+    pi.execute("propose", {"items": [
+        {"path": ["rows", 0, "identifier"], "value": "F1", "anchor": anchor},
+        {"path": ["rows", 0, "date"], "value": "2024-03-08", "anchor": {"first": p.id, "text": "03/08/2024"}},
+        {"path": ["rows", 0, "date"], "value": "2024-08-03", "anchor": {"first": p.id, "text": "03/08/2024"}},
+    ]})
+    pi.execute("finish", {"completeLists": [["rows"]]})
+    retained.publish_final(lease, pi.artifact(), final=True)
+    fresh = list(lease.publications.values())[-1]
+    value, = fresh["values"]
+    assert value["modelValue"] == [{"identifier": "F1", "date": None}]
+    assert len(value["disagreement"]) == 1
+    assert value["disagreement"][0]["path"] == ["0", "date"]
+    assert [a["value"] for a in value["disagreement"][0]["alternatives"]] == ["2024-03-08", "2024-08-03"]

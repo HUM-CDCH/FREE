@@ -39,11 +39,11 @@ def test_anchor_only_verbatim_multi_segment_skips_furniture_and_stays_compact():
     inline = _propose(tools, {"items": [{"field": "desc", "anchor": {
         "first": p1.id, "last": p2.id, "prefix": "Amphora neck", "suffix": "stamped handle."}}]}, capture_id="inline")
     assert inline["candidates"] == [candidate]
-    # The canonical selection is authoritative even when the optional transcription contains a typo.
-    corrected = _propose(tools, {"field": "desc", "anchor": anchor, "value": expected.replace("Amphora", "Amphroa")},
-                              capture_id="typo")["candidates"][0]
-    assert corrected["id"] == candidate["id"] and corrected["value"] == expected
-    with pytest.raises(ValueError, match="supplied quote differs"):
+    # verbatim-string requires anchor alone without a differing value.
+    with pytest.raises(ValueError, match="anchor alone without a differing value"):
+        _propose(tools, {"field": "desc", "anchor": anchor, "value": expected.replace("Amphora", "Amphroa")},
+                 capture_id="typo")
+    with pytest.raises(ValueError, match="anchor alone without a differing value"):
         _propose(tools, {"field": "desc", "anchor": anchor, "value": "A painted bowl."}, capture_id="wrong-span")
     assert candidate["evidence"]["verbatim"] is True
     assert candidate["evidence"]["location"] == {
@@ -57,9 +57,7 @@ def test_anchor_only_verbatim_multi_segment_skips_furniture_and_stays_compact():
     assert feedback == {"saved": 1}
 
     restored = ArticlePiTools(evidence([p1, header, p2]), schema({"id": "desc", "name": "description", "type": "verbatim-string"}))
-    for seg in (p1, header, p2):
-        restored.execute("read", {"segment": seg.id})
-    restored.restore("propose", {"field": "desc", "anchor": anchor}, json.loads(json.dumps(receipt)))
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
     restored.execute("finish", {})
     assert restored.artifact()["records"] == [{"description": expected}]
 
@@ -121,9 +119,9 @@ def test_anchor_only_number_normalization_and_disambiguation():
     assert disambiguated["candidates"][0]["value"] == 1000
     assert disambiguated["candidates"][0]["evidence"]["verbatim"] is False
 
-    with pytest.raises(ValueError, match="not a valid number"):
+    with pytest.raises(ValueError, match="invalid or ambiguous"):
         _propose(tools, {"field": "bad_int", "anchor": anchors["bad_date"]}, capture_id="num-3")
-    with pytest.raises(ValueError, match="not an integer"):
+    with pytest.raises(ValueError, match="safe integer"):
         _propose(tools, {"field": "bad_int", "anchor": anchors["ratio"]}, capture_id="num-4")
     frag = {"first": p.id, "text": "18", "start": p.text.index("18.5")}
     with pytest.raises(ValueError, match="fragment"):
@@ -257,7 +255,7 @@ def test_batch_propose_is_atomic_idempotent_and_compacts_feedback():
     assert tools.candidates == {}
 
     with pytest.raises(ValueError, match="Extra inputs"):
-        tools.execute("propose", {"path": ["a"], "items": [{"path": ["a"], "anchor": a_alpha}]}, attempt_id="mixed")
+        tools.execute("propose", {"path": ["a"], "items": [{"path": ["a"], "anchor": a_alpha}]})
 
     ok = _propose(tools, {
         "items": [
@@ -341,7 +339,7 @@ def test_nested_objects_arrays_nested_arrays_duplicate_ids_and_disagreements():
     with pytest.raises(ValueError, match="scalar occurrence"):
         _propose(tools, {"field": "tags", "anchor": a_tag}, capture_id="no-occ")
     with pytest.raises(ValueError, match="schema fields"):
-        tools.execute("propose", {"items": [{"path": ["meta", "author", 0], "anchor": a_ada}]}, attempt_id="bad-occ")
+        tools.execute("propose", {"items": [{"path": ["meta", "author", 0], "anchor": a_ada}]})
 
     _propose(tools, {
         "items": [
@@ -413,7 +411,7 @@ def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_afte
     site = {"field": "name", "occurrence": "row-a", "segment": p.id, "value": "Ostia"}
     proposal = _propose(tools, site, capture_id="first")
     failed = {"field": "depth", "occurrence": "row-a", "anchor": {"first": p.id, "text": "not printed"}}
-    batch = {"items": [failed, {"field": "tags", "occurrence": "unused", "anchor": {"first": p.id, "text": "not printed"}}]}
+    batch = {"items": [failed]}
     with pytest.raises(ValueError, match="absent or ambiguous") as exc:
         _propose(tools, batch, capture_id="second")
     refusal = tool_failure(exc.value)
@@ -438,19 +436,15 @@ def test_finish_distinguishes_empty_lists_failed_receipts_and_unread_leaves_afte
     with pytest.raises(ValueError, match="unresolved failed proposals"):
         tools.execute("finish", {"absentFields": absent, "completeLists": complete})
     correction = {**failed, "anchor": {"first": p.id, "text": "12"}}
-    corrected = _propose(tools, correction, capture_id="repair")
+    _propose(tools, correction, capture_id="repair")
     args = {"absentFields": [], "completeLists": complete}
-    receipt = tools.execute("finish", args)
+    tools.execute("finish", args)
     restored = ArticlePiTools(source, tree)
-    restored.restore("read", {"segment": p.id}, read)
-    restored.restore("propose", site, proposal)
-    _observe_failure(restored, "propose", batch, refusal)
-    restored.restore("propose", correction, corrected)
-    restored.restore("finish", args, receipt)
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
     result = restored.artifact()
     assert result == tools.artifact()
     assert result["records"] == [{"sites": [{"name": "Ostia", "notes": None, "depth": 12}], "tags": None}]
-    assert result["completeness"] == {"processing": True, **args, "failedProposals": absent}
+    assert result["completeness"] == {"processing": True, **args}
 
 
 def test_shared_evidence_can_describe_distinct_identified_rows_and_survives_replay():
@@ -459,7 +453,7 @@ def test_shared_evidence_can_describe_distinct_identified_rows_and_survives_repl
         {"id": "name", "name": "name", "type": "string"}, {"id": "section", "name": "section", "type": "string"},
     ]})
     tools = ArticlePiTools(evidence([passage]), spec)
-    read = tools.execute("read", {"segment": passage.id})
+    tools.execute("read", {"segment": passage.id})
     shared, first, second = [{"first": passage.id, "text": text}
                              for text in ("North", "jar", "bowl")]
     args = {"items": [{"path": ["rows", key, field], "anchor": anchor}
@@ -467,8 +461,7 @@ def test_shared_evidence_can_describe_distinct_identified_rows_and_survives_repl
                                                   (0, "section", shared), (1, "section", shared)]]}
     receipt = _propose(tools, args, capture_id="rows")
     restored = ArticlePiTools(evidence([passage]), spec)
-    restored.restore("read", {"segment": passage.id}, read)
-    restored.restore("propose", args, receipt)
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
     restored.execute("finish", {"completeLists": [["rows"]]})
     assert restored.artifact()["records"][0]["rows"] == [
         {"name": "jar", "section": "North"}, {"name": "bowl", "section": "North"}]
@@ -800,11 +793,12 @@ const afterEditValues = exportValues.map((v) =>
 const editedJson = durableJsonResults(afterEditValues);
 console.log(JSON.stringify({ initialJson, editedJson }));
 """
+    import shutil
     proc = subprocess.run(
-        ["pnpm", "--filter", "extraction-result-export", "exec", "node", "--import", "tsx", "--input-type=module", "-e", ts_script, str(payload_file)],
+        [shutil.which("node") or "node", "--import", "tsx", "--input-type=module", "-e", ts_script, str(payload_file)],
         text=True,
         capture_output=True,
-        cwd=repo_root,
+        cwd=repo_root / "packages" / "extraction-result-export",
         check=False,
     )
     assert proc.returncode == 0, f"tsx failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}"

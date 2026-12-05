@@ -14,7 +14,7 @@ import psycopg
 import pytest
 from dbos import DBOSClient, WorkflowSerializationFormat
 
-from experiments.pi_article.pilot import app_fixture
+from tests.helpers.pi_app import app_fixture
 from tests.helpers.kei_worker import WorkerProcess
 from tests.test_durable_entry_reuse_postgres import seed, write_source
 from tests.test_durable_workflow_recovery import until

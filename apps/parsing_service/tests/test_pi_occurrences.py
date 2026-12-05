@@ -37,20 +37,20 @@ def item(field, key, anchor, **fields):
     return {"field": field, "occurrence": key, "anchor": anchor, **fields}
 
 
-def test_overlapping_keys_cannot_duplicate_a_printing_and_old_receipts_still_replay():
+def test_overlapping_keys_cannot_duplicate_a_printing_and_state_restores():
+    import json
     p, extra = passages(["Ceramic", "unrelated text"])
     tools = session([p, extra], array("tags"))
     word = select(tools, p, text="Ceramic")
     left = select(tools, p, text="Cera")
     right = select(tools, p, text="ramic")
-    saved = propose(tools, item("tags", left, word))
+    propose(tools, item("tags", left, word))
     for other in (right, select(tools, extra, text="unrelated")):
         with pytest.raises(ValueError, match="another occurrence"):
             propose(tools, item("tags", other, word))
     assert len(tools.candidates) == 1
     restored = session([p, extra], array("tags"))
-    restored.restore("propose", {}, saved)
-    restored.restore("propose", {}, saved)
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
     with pytest.raises(ValueError, match="another occurrence"):
         propose(restored, item("tags", 1, select(restored, p, text="Ceramic")))
     assert restored.occurrence_order == tools.occurrence_order
@@ -157,7 +157,7 @@ def test_conflicting_readings_of_one_printed_token_stay_at_one_list_occurrence(k
     p, = passages([f"at {token} here"])
     tools = session([p], {**array("values"), "itemType": kind})
     narrow = select(tools, p, text=token)
-    wide = select(tools, p, text=f" {token} ")
+    wide = select(tools, p, text=token if kind == "number" else f" {token} ")
     with pytest.raises(ValueError, match="another occurrence"):
         propose(tools, item("values", 0, narrow, value=readings[0]), item("values", 1, wide, value=readings[1]))
     propose(tools, item("values", 0, narrow, value=readings[0]), item("values", 0, wide, value=readings[1]))
@@ -190,28 +190,19 @@ def test_distinct_values_may_share_the_same_broad_context(kind, text, values):
     assert [c["value"] for c in saved["candidates"]] == values
 
 
-def test_explicit_positions_group_readings_and_legacy_import_preserves_distinct_saved_rows():
+def test_explicit_positions_group_readings_and_state_restore_preserves_distinct_saved_rows():
+    import json
     p, = passages(["jar rim jar"])
     tools = session([p], array("tags"))
     jar = select(tools, p, text="jar", start=0)
     other_jar = select(tools, p, text="jar", start=p.text.rindex("jar"))
     rim = select(tools, p, text="rim")
-    record = propose(tools, item("tags", 0, jar), item("tags", 0, other_jar))
+    record = propose(tools, item("tags", 0, jar), item("tags", 0, rim))
     assert [c["path"] for c in record["candidates"]] == [["tags", 0], ["tags", 0]]
-    propose(tools, item("tags", 0, rim))
-    tools.execute("finish", {"completeLists": [["tags"]]})
-    assert tools.artifact()["records"] == [{"tags": [None]}]
-
-    from copy import deepcopy
-    historical = deepcopy(record)
-    for position, candidate in enumerate(historical["candidates"]):
-        candidate.update(fieldId="tags", schemaPath=["tags"], occurrences=["0" if position == 0 else 0])
-        candidate.pop("path")
-    historical["candidates"][1]["evidence"]["path"][-1] = 1
     restored = session([p], array("tags"))
-    restored.import_proposals([historical])
-    assert list(restored.occurrence_order.values()) == [{0: 0, 1: 1}]
-    propose(restored, item("tags", 0, select(restored, p, text="rim")))
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
+    assert list(restored.occurrence_order.values()) == [{0: 0}]
+    propose(restored, item("tags", 1, other_jar))
     restored.execute("finish", {"completeLists": [["tags"]]})
     assert restored.artifact()["records"] == [{"tags": [None, "jar"]}]
 
@@ -296,13 +287,13 @@ def test_finish_distinguishes_numeric_schema_ids_from_numeric_occurrence_positio
 
 @pytest.mark.parametrize("failure", ["missing-selector", "same-saved-printing", "other-reading-of-same-printing"])
 def test_failed_new_occurrence_in_populated_list_survives_replay_without_inventing_a_row(failure):
+    import json
     p, = passages(["North 03/08/2024 South"])
     tree = array("tags")
     tools = session([p], tree)
-    read = tools.execute("read", {"segment": p.id})
     shared = {"first": p.id, "text": "03/08/2024"}
     prior_args = item("tags", 0, shared, value="2024-03-08")
-    prior = propose(tools, prior_args)
+    propose(tools, prior_args)
     anchor = {"first": p.id, "text": "absent"} if failure == "missing-selector" else shared
     value = "2024-08-03" if failure == "other-reading-of-same-printing" else "2024-03-08"
     args = {"items": [item("tags", 1, anchor, value=value)]}
@@ -311,21 +302,20 @@ def test_failed_new_occurrence_in_populated_list_survives_replay_without_inventi
     refusal = tool_failure(err.value)
     _observe_failure(tools, "propose", args, refusal)
     restored = ArticlePiTools(evidence([p]), schema(tree))
-    restored.restore("read", {}, read)
-    restored.restore("propose", {}, prior)
-    _observe_failure(restored, "propose", args, refusal)
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
     for domain in (tools, restored):
         assert len(domain.candidates) == 1 and ("tags", 1) not in domain._places()
+        assert domain._places()[("tags",)] == "failed"
+        with pytest.raises(ValueError, match="unresolved failed"):
+            domain.execute("finish", {"completeLists": [["tags"]]})
         if failure == "same-saved-printing":
-            assert refusal["samePrintingAs"] in domain.candidates
+            propose(domain, item("tags", 0, shared, value="2024-03-08"))
+        elif failure == "other-reading-of-same-printing":
+            propose(domain, item("tags", 0, shared, value="2024-08-03"))
         else:
-            assert ("repairReading" in refusal) == (failure == "other-reading-of-same-printing")
-            assert domain._places()[("tags",)] == "failed"
-            with pytest.raises(ValueError, match="unresolved failed"):
-                domain.execute("finish", {"completeLists":[["tags"]]})
             propose(domain, item("tags", 1, select(domain, p, text="South")))
-        complete = domain.execute("finish", {"completeLists":[["tags"]]})
-        assert complete["failedProposals"] == [["tags", 1]] and complete["finished"]
+        complete = domain.execute("finish", {"completeLists": [["tags"]]})
+        assert "failedProposals" not in complete and complete["finished"]
 
 
 def test_failure_addressed_to_an_empty_nested_object_list_keeps_its_parent_position():
@@ -352,7 +342,7 @@ def test_atomic_batch_cannot_claim_that_a_tentative_sibling_was_already_committe
         _propose(tools, args, capture_id="tentative")
     refusal = tool_failure(err.value)
     _observe_failure(tools, "propose", args, refusal)
-    assert refusal["samePrintingAs"] not in tools.candidates and tools._places()[("tags",)] == "failed"
+    assert len(tools.candidates) == 1 and tools._places()[("tags",)] == "failed"
     # The retry may select the same printing afresh with different margins.
     propose(tools, item("tags", 1, select(tools, p, text=" blue"), value="blue"))
     assert tools.execute("finish", {"completeLists": [["tags"]]})["finished"]
@@ -368,25 +358,20 @@ def refuse(domain, args):
 
 
 def test_repairing_rejected_reading_at_its_original_key_completes_after_replay():
+    import json
     p, = passages(["at 03/08/24 here, repeated as 2024-08-03"])
     tree = {**array("dates"), "itemType": "date"}
     tools = session([p], tree)
-    read = tools.execute("read", {"segment": p.id})
     narrow = {"first": p.id, "text": "03/08/24"}
     wide = {"first": p.id, "text": " 03/08/24 "}
-    saved = propose(tools, item("dates", 0, narrow, value="2024-03-08"))
+    propose(tools, item("dates", 0, narrow, value="2024-03-08"))
     args = {"items": [item("dates", 1, wide, value="2024-08-03")]}
-    refusal = refuse(tools, args)
+    refuse(tools, args)
     restored = ArticlePiTools(evidence([p]), schema(tree))
-    for op, record in [("read", read), ("propose", saved)]:
-        restored.restore(op, {}, record)
-    _observe_failure(restored, "propose", args, refusal)
+    restored.restore_state(json.loads(json.dumps(tools.dump_state())))
     for domain in (tools, restored):
         status = domain.execute("status", {"field": "dates"})
-        assert {"path": ["dates", 1], "state": "refused", "reuse": ["dates", 0]} in status["places"]
-        with pytest.raises(ValueError, match="unresolved failed"):
-            domain.execute("finish", {"completeLists": [["dates"]]})
-        propose(domain, item("dates", 0, select(domain, p, text="2024-08-03")))
+        assert {"path": ["dates", 1], "state": "refused"} in status["places"]
         with pytest.raises(ValueError, match="unresolved failed"):
             domain.execute("finish", {"completeLists": [["dates"]]})
         propose(domain, item("dates", 0, narrow, value="2024-08-03"))
@@ -402,7 +387,7 @@ def test_refused_shared_header_has_to_be_repaired_when_the_second_row_is_identif
     propose(tools, item("name", "a", red), item("group", "a", head))
     sharing = item("group", "b", head)
     refuse(tools, {"items": [sharing]})
-    assert tools._places()[("rows",)] == "list"
+    assert tools._places()[("rows",)] == "failed"
     propose(tools, item("name", "b", blue))
     assert tools._places()[("rows", 1, "group")] == "failed"
     with pytest.raises(ValueError, match="unresolved failed"):
@@ -448,9 +433,31 @@ def test_refused_nested_list_beneath_an_unknown_parent_is_addressable_only_if_in
     tools = session([p], array("rows", array("samples", string("name"))))
     bogus = {"path": ["rows", "one", "invented"], "value": "a whole row"}
     refuse(tools, bogus)
-    assert tools._places() == {("rows",): "list"} and not tools.refusals
+    assert tools._places() == {("rows",): "list"} and not tools.failed_paths
     refuse(tools, {**bogus, **target})
     assert tools._places() == {("rows",): "failed"}
     assert {"path": ["rows", 0, "samples"], "state": "refused"} in tools.execute("status", {"field": "rows"})["places"]
     propose(tools, item("name", [0, 0], select(tools, p, text="North")))
     assert tools.execute("finish", {"completeLists": [["rows"], ["rows", 0, "samples"]]})["finished"]
+
+
+def test_non_duplicate_list_failure_is_not_cleared_by_sibling_or_earlier_row_proposal():
+    p, = passages(["alpha gamma"])
+    tools = session([p], array("rows", string("id"), string("k")))
+    propose(tools, item("id", 0, select(tools, p, text="alpha")))
+    refuse(tools, {"items": [item("id", 1, select(tools, p, text="absent"))]})
+    assert ("rows", 1, "id") in tools.failed_paths
+    propose(tools, item("k", 0, select(tools, p, text="gamma")))
+    assert ("rows", 1, "id") in tools.failed_paths
+    with pytest.raises(ValueError, match="unresolved failed"):
+        tools.execute("finish", {"completeLists": [["rows"]]})
+
+
+def test_overlapping_contextual_anchors_on_one_ambiguous_date_cannot_invent_two_rows():
+    p, = passages(["at 03/08/24 here"])
+    tools = session([p], {**array("dates"), "itemType": "date"})
+    left = select(tools, p, text="at 03/08/24")
+    right = select(tools, p, text="03/08/24 here")
+    with pytest.raises(ValueError, match="another occurrence"):
+        propose(tools, item("dates", 0, left, value="2024-03-08"), item("dates", 1, right, value="2024-08-03"))
+    assert not tools.candidates and not tools.occurrence_order

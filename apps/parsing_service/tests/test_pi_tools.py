@@ -3,8 +3,8 @@ from dataclasses import replace
 
 import pytest
 
-from kei_exp.kie.extract.pi_tools import ArticlePiTools, proposal_values
-from kei_exp.kie.extract.pi_values import assemble_proposals
+from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
 from tests.test_extract_stages import evidence, passages
 
@@ -71,7 +71,7 @@ def _proposal_args(tools, args):
 
 def _propose(tools, args, *, capture_id="test"):
     arguments, positions = _proposal_args(tools, args)
-    result = tools.execute("propose", arguments, attempt_id=capture_id)
+    result = tools.execute("propose", arguments)
     tools.fixture_rows = positions
     return result
 
@@ -98,10 +98,9 @@ def test_commit_replay_keeps_one_candidate_its_producer_and_code_point_offsets()
     at = text.rindex("e\u0301")
     anchor = {"first": item.id, "text": "e\u0301", "start": at}
     candidate = call("propose", {"field": "t", "anchor": anchor, "value": "e\u0301"})["candidates"][0]
-    assert candidate["producingAttempt"] == "capture-3"
+    assert "producingAttempt" not in candidate and "generation" not in candidate
     recovered = ArticlePiTools(source, schema())
-    for name, args, result in committed:
-        recovered.restore(name, args, result)
+    recovered.restore_state(json.loads(json.dumps(live.dump_state())))
     duplicate = _propose(recovered, committed[-1][1], capture_id="replayed-call")
     assert duplicate["candidates"][0] == candidate
     recovered.execute("finish", {})
@@ -109,7 +108,7 @@ def test_commit_replay_keeps_one_candidate_its_producer_and_code_point_offsets()
     assert result["records"] == [{"title": "e\u0301"}] and recovered.dump_state()["candidates"] == [candidate]
     assert result["evidence"][0]["location"] == {"raw": "e\u0301", "spans": [{"segment": item.id, "start": at, "end": at+2}]}
     with pytest.raises(ValueError, match="Source Representation"):
-        ArticlePiTools(replace(source, digest="other"), schema()).restore(*committed[0])
+        ArticlePiTools(replace(source, digest="other"), schema()).restore_state(live.dump_state())
 
 
 @pytest.mark.parametrize(("kind", "raw", "proposed", "expected", "location"), [
@@ -228,8 +227,9 @@ def test_cross_page_verbatim_and_cell_without_geometry_keep_canonical_spans():
     anchor = {"first": a.id, "last": b.id}
     value = _propose(tools, {"field": "word", "anchor": anchor, "value": "well-\nknown"}, capture_id="a")
     assert [s["segment"] for s in value["candidates"][0]["sourceRef"]["spans"]] == [a.id, b.id]
-    first = proposal_values(assemble_proposals(tools.schema, tools.candidates.values()), scope="document")
-    assert first["field_ids"] == {"word"} and first["complete"] is False
+    mid_run = tools.artifact(final=False)
+    assert mid_run["records"] == [{"word": "well-\nknown"}]
+    assert mid_run["completeness"] == {"processing": False}
     anchor = {"first": table.id, "cell": "r2_c0", "text": "37"}
     value = _propose(tools, {"field": "n", "value": 37, "anchor": anchor}, capture_id="b")
     assert value["candidates"][0]["sourceRef"]["cell"] == "r2_c0"
@@ -301,7 +301,8 @@ def test_native_read_pages_cover_all_segments_and_status_resumes_after_replay():
         calls += 1
         assert sum(len(part["text"]) for part in result["parts"]) <= 4200
         seen.extend(part["segment"] for part in result["parts"])
-        recovered.restore("read", cursor, json.loads(json.dumps(result)))
+        recovered = ArticlePiTools(source, schema())
+        recovered.restore_state(json.loads(json.dumps(tools.dump_state())))
         cursor = result["next"]
         assert recovered.execute("status", {})["nextUnread"] == cursor
     assert calls == len(source.passages)
@@ -319,9 +320,10 @@ def test_direct_string_proposal_requires_one_read_literal_and_uses_code_points()
         _propose(tools, {**args, "value": "beta"}, capture_id="second")
     result = _propose(tools, args, capture_id="third")["candidates"][0]
     assert result["sourceRef"]["spans"] == [{"segment": "p1_s0", "start": 2, "end": 7}]
-    assert result["producingAttempt"] == "third"
+    assert result["value"] == "alpha"
 
 def test_provisional_and_final_snapshots_keep_the_pdf_value_mark_after_recovery(tmp_path):
+    from kei_exp.kie.extract.pi_values import assemble_proposals
     from tests.test_value_mark import assert_at, block, write_pdf
 
     lines = [(72, 100, "Amphora 4 of 12")]
@@ -329,11 +331,10 @@ def test_provisional_and_final_snapshots_keep_the_pdf_value_mark_after_recovery(
     passage = block(lines[0][2], lines)
     source = evidence([passage])
     live = ArticlePiTools(source, schema(), run_dir=tmp_path)
+    live.execute("read", {"segment": passage.id})
+    _propose(live, {"field": "t", "segment": passage.id, "value": "Amphora"}, capture_id="capture")
     recovered = ArticlePiTools(source, schema())
-    for name, args in [("read", {"segment": passage.id}),
-                       ("propose", {"field": "t", "segment": passage.id, "value": "Amphora"})]:
-        receipt = _propose(live, args, capture_id="capture") if name == "propose" else live.execute(name, args)
-        recovered.restore(name, args, json.loads(json.dumps(receipt)))
+    recovered.restore_state(json.loads(json.dumps(live.dump_state())))
     (link,) = assemble_proposals(recovered.schema, recovered.candidates.values())["links"]
     (box,) = link["value_boxes_pt"]
     assert_at(box, 72, 100, 0, 7)
@@ -370,7 +371,7 @@ def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwri
     read = {"segment": item.id}
     tools.execute("read", read)
     good = {"field": "tags", "occurrence": "one", "value": "Observed", **read}
-    _propose(tools, good, capture_id="proposal")
+    first = _propose(tools, good, capture_id="proposal")
     for occurrence in ("one", "row-typo"):
         args = {"field": "tags", "occurrence": occurrence, "anchor": "unknown"}
         with pytest.raises(ValueError) as failure:
@@ -381,16 +382,16 @@ def test_rejected_targets_are_diagnostic_without_creating_occurrences_or_overwri
         ("tags",): "failed", ("tags", 0): "saved", ("tags", 1): "refused"}
     with pytest.raises(ValueError, match="unresolved failed"):
         tools.execute("finish", {"completeLists": [["tags"]]})
-    again = _propose(tools, good, capture_id="same-saved-item")
-    assert again["candidates"][0]["producingAttempt"] == "proposal" and len(tools.candidates) == 1
     if outcome == "complete":
+        again = _propose(tools, good, capture_id="same-saved-item")
+        assert again["candidates"][0]["id"] == first["candidates"][0]["id"] and len(tools.candidates) == 1
         _propose(tools, {**good, "occurrence": "row-typo", "value": "confirmed"}, capture_id="repaired")
     else:
-        with pytest.raises(ValueError, match="cannot declare"):
+        with pytest.raises(ValueError, match="incomplete finish requires matching candidate presence"):
             tools.execute("finish", {"outcome": "partial", "completeLists": [["tags"]]})
     finish = {"outcome": outcome, **({"completeLists": [["tags"]]} if outcome == "complete" else {})}
     receipt = tools.execute("finish", finish)
-    assert receipt["failedProposals"] == [["tags", 0], ["tags", 1]]
+    assert receipt.get("failedProposals", []) == ([] if outcome == "complete" else [["tags", 0], ["tags", 1]])
     artifact = tools.artifact()
     if outcome == "partial":
         assert receipt["failedPlaces"] == [["tags"]]
@@ -402,9 +403,9 @@ def test_failed_proposals_do_not_confirm_absence_even_after_a_complete_read():
     item, = passages(["Printed title"])
     tools = ArticlePiTools(evidence([item]), schema())
     _observe_failure(tools, "propose", {"field": "t", "anchor": "unknown"}, {"ok": False, "error": "unknown anchor"})
-    with pytest.raises(ValueError, match="use partial"):
+    with pytest.raises(ValueError, match="incomplete finish requires matching candidate presence"):
         tools.execute("finish", {"outcome": "partial"})
-    with pytest.raises(ValueError, match="cannot declare"):
+    with pytest.raises(ValueError, match="incomplete finish requires matching candidate presence"):
         tools.execute("finish", {"outcome": "failed", "absentFields": [["t"]]})
     tools.execute("read", {"segment": item.id})
     with pytest.raises(ValueError, match="unresolved failed proposals"):
@@ -465,11 +466,11 @@ def test_domain_progress_restores_values_evidence_coverage_and_pending_refusals(
     original = ArticlePiTools(source, tree)
     original.execute("read", {"segment": source.passages[0].id})
     args = {"items": [{"path": ["a"], "anchor": {"first": source.passages[0].id, "text": "retained"}}]}
-    saved = original.execute("propose", args, attempt_id="attempt-1")
+    saved = original.execute("propose", args)
     invalid = {"items": [{"path": ["b"], "anchor": "unknown"}]}
     from kei_exp.kie.extract.pi_tools import tool_failure
     with pytest.raises(ValueError) as error:
-        original.execute("propose", invalid, attempt_id="attempt-1")
+        original.execute("propose", invalid)
     original.observe_failure("propose", invalid, tool_failure(error.value))
     original.execute("finish", {"outcome": "partial"})
     state = json.loads(json.dumps(original.dump_state()))
@@ -478,9 +479,9 @@ def test_domain_progress_restores_values_evidence_coverage_and_pending_refusals(
     assert restored.artifact() == original.artifact()
     assert restored.dump_state() == state
     restored.finished, restored.assessment = False, {}
-    repeated = restored.execute("propose", args, attempt_id="attempt-2")
+    repeated = restored.execute("propose", args)
     assert repeated["candidates"] == saved["candidates"]
-    assert repeated["candidates"][0]["producingAttempt"] == "attempt-1"
+    assert "producingAttempt" not in repeated["candidates"][0] and "generation" not in repeated["candidates"][0]
     _read_all(restored)
     with pytest.raises(ValueError, match="unresolved failed"):
         restored.execute("finish", {"absentFields": [["b"]]})
@@ -498,5 +499,106 @@ def test_domain_progress_restores_values_evidence_coverage_and_pending_refusals(
 def test_only_the_batched_canonical_path_protocol_is_admitted(args):
     tools = ArticlePiTools(evidence(), schema())
     with pytest.raises(ValueError):
-        tools.execute("propose", args, attempt_id="attempt")
+        tools.execute("propose", args)
     assert not tools.candidates
+
+
+def test_mid_run_propose_publishes_produced_fields_without_finalizing_or_marking_unproduced_absent():
+    from tests.test_durable_extraction import MemoryLease
+
+    p, = passages(["Amphora title"])
+    tree = {
+        "recordDescription": "Doc",
+        "recordScope": "document",
+        "schemaNodes": [
+            {"id": "t", "name": "title", "type": "string"},
+            {"id": "u", "name": "unproduced", "type": "string"},
+            {"id": "d", "name": "docNote", "type": "string", "valueSource": "document"},
+        ],
+    }
+    tools = ArticlePiTools(evidence([p]), Schema.model_validate(tree))
+    tools.execute("read", {"segment": p.id})
+    tools.execute("propose", {"items": [{"path": ["t"], "anchor": {"first": p.id, "text": "Amphora"}}]})
+    lease = MemoryLease(tree)
+    lease.call = lambda name, *args: (
+        [] if name == "stage_review_tokens" and pytest.fail("mid-run propose must not stage review tokens")
+        else MemoryLease.call(lease, name, *args)
+    )
+    progress = {"runtime": "pi-native-session-v2", "attemptId": lease.attempt, "sourceName": "s", "state": tools.dump_state()}
+    publish_final(lease, {**tools.artifact(final=False), "piProgress": progress}, final=False)
+    snap, = lease.publications.values()
+    assert "finalizedAttempt" not in snap["coverage"]
+    assert snap["coverage"]["completedDocumentFields"] == {}
+    assert snap["coverage"]["incomplete"] is True and snap["coverage"]["processingComplete"] is False
+    assert snap["coverage"]["diagnostics"]["piProgress"] == progress
+    saved, = snap["values"]
+    assert saved["fieldId"] == "t" and saved["modelValue"] == "Amphora" and saved["processing"] == "saved"
+    assert all(c["path"] and "producingAttempt" not in c and "generation" not in c
+               for c in snap["coverage"]["diagnostics"]["piProgress"]["state"]["candidates"])
+
+
+def test_phantom_list_index_refusal_clears_when_repairing_duplicate_onto_existing_index():
+    p, = passages(["at 03/08/2024 here"])
+    tools = ArticlePiTools(evidence([p]), schema({"id": "dates", "name": "dates", "type": "array", "itemType": "date"}))
+    tools.execute("read", {"segment": p.id})
+    narrow = {"first": p.id, "text": "03/08/2024"}
+    wide = {"first": p.id, "text": " 03/08/2024 "}
+    tools.execute("propose", {"items": [{"path": ["dates", 0], "anchor": narrow, "value": "2024-03-08"}]})
+    bad = {"items": [{"path": ["dates", 1], "anchor": wide, "value": "2024-08-03"}]}
+    from kei_exp.kie.extract.pi_tools import tool_failure
+    with pytest.raises(ValueError) as err:
+        tools.execute("propose", bad)
+    tools.observe_failure("propose", bad, tool_failure(err.value))
+    assert ("dates", 1) in tools.failed_paths
+    tools.execute("propose", {"items": [{"path": ["dates", 0], "anchor": wide, "value": "2024-08-03"}]})
+    assert not tools.failed_paths
+    assert tools.execute("finish", {"completeLists": [["dates"]]})["finished"]
+    result = tools.artifact()
+    assert result["records"] == [{"dates": [None]}] and len(result["disagreements"]) == 1
+
+
+def test_coarse_input_readings_preserve_typed_values_and_canonical_context_order():
+    first, second = passages(["true 7 1,5", "river bank"])
+    source = evidence([replace(first, extent="input"), second])
+    nodes = [{"id": key, "name": key, "type": kind} for key, kind in
+             [("flag", "boolean"), ("count", "integer"), ("ratio", "number"), ("label", "string")]]
+    domain = ArticlePiTools(source, schema(*nodes))
+    domain.execute("read", {"segment": first.id})
+    domain.execute("read", {"segment": second.id})
+    for key, literal, value in [("flag", "true", True), ("count", "7", 7), ("ratio", "1,5", 1.5),
+                                ("label", "true 7 1,5\nriver bank", "true 7 1,5\nriver bank")]:
+        anchor = {"first": first.id, "last": second.id} if key == "label" else {"first": first.id, "text": literal}
+        candidate = domain.execute("propose", {"items": [{"path": [key], "anchor": anchor, "value": value}]})["candidates"][0]
+        assert "location" not in candidate["evidence"] and candidate["evidence"]["precision"] == "input"
+        assert candidate["value"] == value and candidate["evidence"]["context"] == candidate["sourceRef"]["spans"]
+
+
+@pytest.mark.parametrize("fragment,value", [("1e", 100000), ("10/", 10), ("12-", 12)])
+def test_unparseable_numeric_fragment_cannot_bypass_via_explicit_value(fragment, value):
+    p, = passages(["sci 1e5, ratio 10/20, range 12-34"])
+    domain = ArticlePiTools(evidence([p]), schema({"id": "n", "name": "n", "type": "number"}))
+    domain.execute("read", {"segment": p.id})
+    idx = p.text.index(fragment)
+    with pytest.raises(ValueError, match="fragment of a printed value"):
+        domain.execute("propose", {"items": [{"path": ["n"], "anchor": {"first": p.id, "start": idx, "end": idx + len(fragment)}, "value": value}]})
+
+
+def test_batch_rollback_prevents_absent_fields_from_turning_valid_sibling_into_false_absence():
+    p, = passages(["Amphora"])
+    domain = ArticlePiTools(evidence([p]), schema(
+        {"id": "a", "name": "a", "type": "string"},
+        {"id": "b", "name": "b", "type": "string"},
+    ))
+    domain.execute("read", {"segment": p.id})
+    bad_batch = {"items": [
+        {"path": ["a"], "anchor": {"first": p.id, "text": "Amphora"}},
+        {"path": ["b"], "anchor": {"first": p.id, "text": "missing"}},
+    ]}
+    from kei_exp.kie.extract.pi_tools import tool_failure
+    with pytest.raises(ValueError):
+        domain.execute("propose", bad_batch)
+    domain.observe_failure("propose", bad_batch, tool_failure(ValueError("not found")))
+    assert not domain.candidates
+    assert ("a",) in domain.failed_paths and ("b",) in domain.failed_paths
+    with pytest.raises(ValueError, match="unresolved failed"):
+        domain.execute("finish", {"absentFields": [["a"], ["b"]]})

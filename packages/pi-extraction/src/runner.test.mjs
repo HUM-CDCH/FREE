@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 
 const tools = ['propose', 'finish'].map((name) => ({
   name,
@@ -112,7 +113,7 @@ async function* records(stream) {
 }
 
 function worker(t, fixture, overrides = {}) {
-  const child = spawn(process.execPath, [new URL('./runner.ts', import.meta.url).pathname], {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./session.ts', import.meta.url))], {
     cwd: fixture.directory,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
@@ -173,7 +174,6 @@ test('native provider keeps one session across turns and exposes only FREE tools
   assert.equal(JSON.stringify(next.body.messages).includes('Current example'), false)
   next.answer([call('finish', 'finish')])
   w.reply(await w.read('tool'), feedback('saved', true))
-  await w.boundary()
   await w.done('finish')
   assert.equal(f.requests.length, 2)
   assert.equal((await f.journal()).filter((e) => e.message?.role === 'assistant').length, 2)
@@ -232,7 +232,6 @@ for (const savedBeforeCrash of [false, true]) {
     await resumed.boundary()
     ;(await f.request()).answer([call('finish', 'finished')])
     resumed.reply(await resumed.read('tool'), feedback('saved', true))
-    await resumed.boundary()
     await resumed.done('finish')
     assert.equal(values.size, 1)
     assert.equal((await f.journal()).filter((e) => e.message?.role === 'user').length, 2)
@@ -283,7 +282,6 @@ test('a same-batch finish sees native proposal rejection before it can declare a
   await w.boundary()
   ;(await f.request()).answer([call('finish', 'done')])
   w.reply(await w.read('tool'), feedback('Complete.', true))
-  await w.boundary()
   await w.done('finish')
 })
 
@@ -306,7 +304,6 @@ test('native Pi retries a transient provider failure without a host inference pr
   await w.boundary()
   ;(await f.request()).answer([call('finish', 'finish')])
   w.reply(await w.read('tool'), feedback('saved', true))
-  await w.boundary()
   await w.done('finish')
   assert.equal(f.requests.length, 2)
 })
@@ -336,7 +333,7 @@ for (const terminal of ['context overflow', 'length', 'finish']) {
         { prompt_tokens: 1900, total_tokens: 1910 }, terminal === 'finish' ? 'tool_calls' : 'length')
       if (terminal === 'finish') w.reply(await w.read('tool'), feedback('Complete.', true))
     }
-    await w.boundary(terminal !== 'finish')
+    if (terminal !== 'finish') await w.boundary(true)
     assert.equal(await Promise.race([
       w.done(terminal === 'finish' ? 'finish' : 'boundary').then(() => 'done'),
       f.request().then(() => 'unexpected inference'),
@@ -366,7 +363,6 @@ for (const finishFirst of [true, false]) {
     const accepted = await w.read('tool')
     assert.equal(accepted.toolCallId, 'alone')
     w.reply(accepted, feedback('Complete.', true))
-    await w.boundary()
     await w.done('finish')
     assert.equal(f.requests.length, 2)
   })
@@ -382,7 +378,6 @@ test('malformed finish remains a repairable native tool error', { timeout: 15000
   assert.match(repair.body.messages.find((m) => m.role === 'tool').content, /valid|required|value/i)
   repair.answer([call('finish', 'corrected')])
   w.reply(await w.read('tool'), feedback('Complete.', true))
-  await w.boundary()
   await w.done('finish')
 })
 
@@ -452,7 +447,6 @@ test('withdrawn guidance stays absent after session reopen and native compaction
   assert.equal(JSON.stringify(finish.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
   finish.answer([call('finish', 'finish')])
   resumed.reply(await resumed.read('tool'), feedback('Complete.', true))
-  await resumed.boundary()
   await resumed.done('finish')
   assert.equal(JSON.stringify(await f.journal()).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
 })
@@ -477,7 +471,6 @@ test('native compaction preserves a persistent session and continues its tool lo
   stream.end()
   ;(await f.request()).answer([call('finish', 'finish')])
   w.reply(await w.read('tool'), feedback('saved', true))
-  await w.boundary()
   await w.done('finish')
   assert.equal((await f.journal()).filter((e) => e.type === 'compaction').length, 1)
 })
@@ -490,4 +483,19 @@ test('host EOF ends the worker during pending inference without leaving an orpha
   w.disconnect()
   assert.deepEqual(await w.closed, [1, null])
   assert.equal(f.requests.length, 1)
+})
+
+test('immediate EOF before start exits non-zero via the stdin disconnect guard', { timeout: 10000 }, async (t) => {
+  const f = await fixture(t)
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./session.ts', import.meta.url))], {
+    cwd: f.directory,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL') })
+  const closed = once(child, 'close')
+  const lines = records(child.stdout)
+  child.stdin.end()
+  const line = await lines.next()
+  assert.equal(line.done, true)
+  assert.deepEqual(await closed, [1, null])
 })

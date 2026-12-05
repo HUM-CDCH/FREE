@@ -6,8 +6,8 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
-from kei_exp.kie.extract import pi_runtime as runtime
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.workflows.coordination import CoordinationPool, Lease
 from tests.test_durable_entry_reuse_postgres import seed
@@ -16,6 +16,7 @@ from tests.test_extract_stages import evidence, passages
 pytestmark = pytest.mark.postgres
 TREE = {"recordDescription": "Article", "recordScope": "document", "schemaNodes": [
     {"id": "t", "name": "title", "type": "string"},
+    {"id": "u", "name": "unproduced", "type": "string"},
     {"id": "d", "name": "documentTitle", "type": "string", "valueSource": "document"},
 ]}
 
@@ -58,7 +59,7 @@ def test_current_guidance_scopes_latest_edits_and_rejects_stale_or_foreign_autho
             pool.close()
 
 
-def test_saved_scope_repairs_after_pause_without_losing_a_researcher_correction(database, coordination_database, monkeypatch):
+def test_mid_run_atomic_publication_survives_pause_without_finalizing_or_losing_corrections(database, coordination_database):
     ids = admitted(database)
     pool = CoordinationPool(coordination_database)
     try:
@@ -69,27 +70,27 @@ def test_saved_scope_repairs_after_pause_without_losing_a_researcher_correction(
             domain.execute("propose", {"items": [
                 {"path": ["t"], "value": "A", "ungroundedReason": "unlocated"},
                 {"path": ["d"], "value": "B", "ungroundedReason": "unlocated"},
-            ]}, attempt_id=lease.attempt)
-            progress = {"attemptId": lease.attempt, "sourceName": source.source_name, "state": domain.dump_state()}
-            original = runtime.publish_values
-
-            def interrupted(*args, **kwargs):
-                if kwargs.get("scope") == "document-fields":
-                    raise OSError("after first scope")
-                return original(*args, **kwargs)
-
-            monkeypatch.setattr(runtime, "publish_values", interrupted)
-            with pytest.raises(OSError):
-                runtime.publish_pi_proposals(lease, domain.schema, domain.candidates.values(), progress=progress)
+            ]})
+            progress = {"runtime": "pi-native-session-v2", "attemptId": lease.attempt,
+                        "sourceName": source.source_name, "state": domain.dump_state()}
+            payload = {**domain.artifact(final=False), "piProgress": progress}
+            publish_final(lease, payload, final=False)
             first = lease.call("read_latest_snapshot")
-            value, = first["values"]
-            correction(db, ids, "Researcher reading", 1, False, value_id=value["id"])
+            assert "finalizedAttempt" not in first["coverage"]
+            assert first["coverage"]["completedDocumentFields"] == {}
+            assert first["coverage"]["incomplete"] is True
+            assert {item["fieldId"]: (item["modelValue"], item["processing"]) for item in first["values"]} == {
+                "t": ("A", "saved"),
+                "d": ("B", "saved"),
+            }
+            assert db.execute("SELECT count(*) FROM extraction_runtime.\"reviewJob\"").fetchone()[0] == 0
+            title_val = next(item for item in first["values"] if item["fieldId"] == "t")
+            correction(db, ids, "Researcher reading", 1, False, value_id=title_val["id"])
             db.execute("UPDATE extraction_runtime.head SET intent='PAUSE' WHERE id=%s", (lease.extraction,))
-            monkeypatch.setattr(runtime, "publish_values", original)
-            runtime.flush_pi_proposals(lease)
-            repaired = lease.call("read_latest_snapshot")
-            assert {item["modelValue"] for item in repaired["values"]} == {"A", "B"}
-            assert repaired["coverage"]["diagnostics"]["piProgress"] == progress
+            publish_final(lease, payload, final=False)
+            replayed = lease.call("read_latest_snapshot")
+            assert replayed["id"] == first["id"]
+            assert replayed["coverage"]["diagnostics"]["piProgress"] == progress
             count = db.execute('SELECT count(*) FROM extraction_runtime.correction WHERE "extractionId"=%s',
                                (lease.extraction,)).fetchone()[0]
             assert count == 1

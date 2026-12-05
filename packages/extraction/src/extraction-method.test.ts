@@ -152,20 +152,21 @@ test('Catalog always pins unified defaults and refuses retired methods and prefe
   assert.equal(JSON.stringify(canonicalExtractionSettings(reordered)), JSON.stringify(canonicalExtractionSettings({ catalog: { unified: { overlap: 0, headings: true } } })))
 })
 
-test('Pi history preserves saved provenance while ordinary admission stays disabled', () => {
+test('Pi history accepts strict version 2 pins while ordinary admission and retired version 1 stay refused', () => {
   const settings = { pi: { version: 2, sdk: '1.7.0', contextTokens: 32768 } }
   assert.deepEqual(historicalSettings(settings, 'ARTICLE'), settings)
-  const legacy = { pi: { ...settings.pi, version: 1, tokenizer: 'ollama:qwen2.5:utf8-v1',
+  const retiredV1 = { pi: { ...settings.pi, version: 1 } }
+  const retiredExtras = { pi: { ...settings.pi, tokenizer: 'ollama:qwen2.5:utf8-v1',
     resources: { modelDigest: 'a'.repeat(64), runnerDigest: 'b'.repeat(64), nodeVersion: 'v24.17.0', serverVersion: '0.12.0' },
     maxAttempts: 4, maxTokens: 131072,
   } }
-  assert.deepEqual(historicalSettings(legacy, 'ARTICLE'), legacy)
-  for (const value of [settings, legacy]) {
-    assert.throws(() => historicalSettings(value, 'CATALOG'), ExtractionError)
-    assert.equal(canonicalIntent({models: null, settings: value}, 'ARTICLE'), null)
-    assert.throws(() => extractionMethod('ARTICLE', null, value), ExtractionError)
+  for (const value of [retiredV1, retiredExtras]) {
+    assert.throws(() => historicalSettings(value, 'ARTICLE'), ExtractionError)
   }
-  for (const delta of [{version: 3}, {sdk: 'unknown'}, {contextTokens: 0}, {contextTokens: true}, {resources: {}}]) {
+  assert.throws(() => historicalSettings(settings, 'CATALOG'), ExtractionError)
+  assert.equal(canonicalIntent({models: null, settings}, 'ARTICLE'), null)
+  assert.throws(() => extractionMethod('ARTICLE', null, settings), ExtractionError)
+  for (const delta of [{version: 1}, {version: 3}, {sdk: 'unknown'}, {contextTokens: 0}, {contextTokens: true}, {resources: {}}]) {
     assert.throws(() => historicalSettings({pi: {...settings.pi, ...delta}}, 'ARTICLE'), ExtractionError)
   }
 })

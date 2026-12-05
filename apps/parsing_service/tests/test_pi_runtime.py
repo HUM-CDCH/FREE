@@ -7,6 +7,7 @@ import pytest
 
 from kei_exp.kie.extract import pi_runtime as runtime
 from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
 from tests.test_extract_stages import evidence, passages
 
@@ -16,14 +17,14 @@ class Lease:
         self.extraction, self.attempt = str(uuid4()), str(uuid4())
         self.source = evidence(passages(["A title"]))
         self.selection = {"id": str(uuid4()), "schemaRevisionId": str(uuid4()),
-                          "method": {"pi": {"contextTokens": 8192}},
+                          "method": {"pi": {"version": 2, "sdk": "1.7.0", "contextTokens": 8192}},
                           "schemaTree": {"recordDescription": "Article", "recordScope": "document",
                                          "schemaNodes": [{"id": "t", "name": "title", "type": "string"}]}}
         self.state = {"selection": self.selection, "generation": 1,
                       "source": {"generation": "g1", "contentDigest": "d1", "sourceRevisionId": str(uuid4())},
                       "effective": {"models": {"fields": {"model": "fixture", "url": "http://127.0.0.1:1/v1/chat/completions",
                                                           "maxTokens": 256, "timeout": 1}}}}
-        self.snapshots, self.latest, self.intent, self.calls, self.receipts = {}, None, "RUN", [], []
+        self.snapshots, self.latest, self.intent, self.calls = {}, None, "RUN", []
 
     def call(self, operation, *args):
         self.calls.append(operation)
@@ -31,8 +32,6 @@ class Lease:
             return deepcopy(self.latest)
         if operation == "historical_coverage":
             return {"snapshot": None}
-        if operation == "pi_session":
-            return self.receipts
         if operation == "read_guidance":
             return []
         if operation == "heartbeat":
@@ -87,6 +86,7 @@ def test_native_session_saves_values_before_tool_ack_and_finishes_without_model_
     def after_proposal(reply):
         assert reply["id"] == 2
         assert lease.latest["values"][0]["modelValue"] == "A title"
+        assert "finalizedAttempt" not in lease.latest["coverage"]
         assert lease.latest["coverage"]["diagnostics"]["piProgress"]["state"]["candidates"]
         return tool("finish", {}, 3)
 
@@ -110,7 +110,8 @@ def test_restart_after_commit_reuses_canonical_values_without_an_inference_recei
     result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
     assert result["records"] == [{"title": "A title"}]
     assert len(result["piProgress"]["state"]["candidates"]) == 1
-    assert lease.latest["values"] == first
+    assert [{**v, "grounding": "provisional"} for v in lease.latest["values"]] == first
+    assert lease.latest["values"][0]["grounding"] == "ungrounded"
     assert "capture_unit" not in lease.calls and "commit_output" not in lease.calls
 
 
@@ -151,8 +152,9 @@ def test_native_rejected_proposal_is_saved_before_finish_and_cannot_become_absen
     rejected = {**propose(), "error": "Pi rejected tool arguments"}
 
     def finish(reply):
+        assert "finalizedAttempt" not in lease.latest["coverage"]
         state = lease.latest["coverage"]["diagnostics"]["piProgress"]["state"]
-        assert state["refusals"] and not state["candidates"]
+        assert state["failedPaths"] == [["t"]] and not state["candidates"]
         return tool("finish", {"absentFields": [["t"]]}, 3)
 
     def failed(reply):
@@ -163,50 +165,52 @@ def test_native_rejected_proposal_is_saved_before_finish_and_cannot_become_absen
                           {"type": "done", "stopReason": "finish"}], replies)
     result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
     assert result["completeness"]["processing"] is False
-    assert result["piProgress"]["state"]["refusals"]
+    assert result["piProgress"]["state"]["failedPaths"] == [["t"]]
     assert not result["piProgress"]["state"]["candidates"]
 
 
-def test_flush_repairs_the_second_scope_after_a_saved_state_without_source_files(monkeypatch):
+def test_mid_run_publish_saves_record_and_document_fields_atomically_without_finalizing():
     lease = Lease()
-    lease.selection["schemaTree"]["schemaNodes"].append({"id": "d", "name": "documentTitle", "type": "string", "valueSource": "document"})
+    lease.selection["schemaTree"]["schemaNodes"].extend([
+        {"id": "u", "name": "unproduced", "type": "string"},
+        {"id": "d", "name": "documentTitle", "type": "string", "valueSource": "document"},
+    ])
     domain = ArticlePiTools(lease.source, Schema.model_validate(lease.selection["schemaTree"]))
     domain.execute("read", {"segment": "p1_s0"})
     domain.execute("propose", {"items": [
         {"path": ["t"], "value": "A", "ungroundedReason": "unlocated"},
         {"path": ["d"], "value": "B", "ungroundedReason": "unlocated"},
-    ]}, attempt_id=lease.attempt)
-    progress = {"attemptId": lease.attempt, "sourceName": lease.source.source_name, "state": domain.dump_state()}
-    original = runtime.publish_values
-
-    def fail_second(*args, **kwargs):
-        if kwargs.get("scope") == "document-fields":
-            raise OSError("publication interrupted")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(runtime, "publish_values", fail_second)
-    with pytest.raises(OSError):
-        runtime.publish_pi_proposals(lease, domain.schema, domain.candidates.values(), progress=progress)
-    assert [value["modelValue"] for value in lease.latest["values"]] == ["A"]
-    monkeypatch.setattr(runtime, "publish_values", original)
-    runtime.flush_pi_proposals(lease)
-    assert {value["modelValue"] for value in lease.latest["values"]} == {"A", "B"}
+    ]})
+    progress = {"runtime": "pi-native-session-v2", "attemptId": lease.attempt,
+                "sourceName": lease.source.source_name, "state": domain.dump_state()}
+    publish_final(lease, {**domain.artifact(final=False), "piProgress": progress}, final=False)
+    assert lease.calls == ["historical_coverage", "publish_snapshot"]
+    assert "finalizedAttempt" not in lease.latest["coverage"]
+    assert lease.latest["coverage"]["completedDocumentFields"] == {}
+    assert lease.latest["coverage"]["incomplete"] is True
+    assert {v["fieldId"]: (v["modelValue"], v["processing"], v["grounding"]) for v in lease.latest["values"]} == {
+        "t": ("A", "saved", "provisional"),
+        "d": ("B", "saved", "provisional"),
+    }
 
 
-def test_flush_preserves_legacy_receipt_conflicts_without_loading_source_files():
+def test_post_finish_transport_failure_returns_committed_artifact(monkeypatch, tmp_path):
+    lease, replies = Lease(), []
+    scripted(monkeypatch, [
+        tool("read", {"segment": "p1_s0"}, 1),
+        propose(),
+        tool("finish", {}, 3),
+        OSError("worker pipe closed after finish"),
+    ], replies)
+    result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
+    assert result["records"] == [{"title": "A title"}]
+    assert result["completeness"]["processing"] is True
+    assert lease.latest["coverage"]["finalizedAttempt"]["attemptId"] == lease.attempt
+
+
+@pytest.mark.parametrize("bad", [{"version": 1}, {"sdk": "1.6.0"}])
+def test_retired_version_one_or_wrong_sdk_pin_is_refused(tmp_path, bad):
     lease = Lease()
-    domain = ArticlePiTools(lease.source, Schema.model_validate(lease.selection["schemaTree"]))
-    domain.execute("read", {"segment": "p1_s0"})
-    receipt = domain.execute("propose", {"items": [
-        {"path": ["t"], "value": "A", "ungroundedReason": "unlocated"},
-        {"path": ["t"], "value": "B", "ungroundedReason": "unlocated"},
-    ]}, attempt_id=lease.attempt)
-    for candidate in receipt["candidates"]:
-        candidate["schemaPath"] = candidate.pop("path")
-        candidate["fieldId"] = "t"
-        candidate["occurrences"] = []
-        candidate["producingCapture"] = candidate.pop("producingAttempt")
-    lease.receipts = [receipt]
-    runtime.flush_pi_proposals(lease)
-    saved, = lease.latest["values"]
-    assert {alternative["value"] for alternative in saved["disagreement"][0]["alternatives"]} == {"A", "B"}
+    lease.selection["method"]["pi"].update(bad)
+    with pytest.raises(ValueError, match="unsupported Pi Article selection"):
+        runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)

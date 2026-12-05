@@ -62,105 +62,88 @@ def _at(value, path):
     return value
 
 
-class _IndexedReadings:
-    """Compare the Alternatives of a list occurrence when its saved scalar is null."""
-    def __init__(self, node, disagreements, links):
-        self.choices = {}
-        self.regions = defaultdict(list)
-        self.owners = defaultdict(set)
-        self.arrays = set()
-        for entry in disagreements:
-            path = _reading_path(node, entry["path"])
-            for i, step in enumerate(path):
-                if isinstance(step, int):
-                    self.arrays.add(path[:i])
-            self.choices[path] = {_item_key(a["value"]): set(a.get("segments", ())) for a in entry["alternatives"]}
-        for link in links:
-            path = tuple(link["path"][3:])
-            key = _item_key(link["alternativeValue"]) if "alternativeValue" in link else None
-            spans = (link.get("location") or {}).get("spans") or link.get("context") or ()
-            regions = [(s["segment"], s["start"], s["end"]) for s in spans]
-            self.regions[path, key].extend(regions)
-            if regions and len(path) >= 2 and isinstance(path[-2], int) and (link.get("location") or link.get("verbatim")):
-                self.owners[path[:-2], path[-1], tuple(regions)].add(path[-2])
-
-    def leaves(self, item, path):
-        if isinstance(item, (list, dict)):
-            parts = item.items() if isinstance(item, dict) else enumerate(item)
-            return {leaf: values for step, value in parts for leaf, values in self.leaves(value, (*path, step)).items()}
-        return {path: self.choices.get(path, {_item_key(item): set()})}
-
-    def regions_for(self, path, key):
-        # Old links without alternativeValue still delimit the possible site of the historical printing.
-        return self.regions.get((path, key)) or self.regions.get((path, None), ())
-
-    def identifies(self, path, regions):
-        return self.owners.get((path[:-2], path[-1], tuple(regions))) == {path[-2]}
+def _leaf_choices(value, path, choices):
+    if isinstance(value, dict):
+        return {p: c for k, v in value.items() for p, c in _leaf_choices(v, (*path, k), choices).items()}
+    if isinstance(value, list):
+        return {p: c for i, v in enumerate(value) for p, c in _leaf_choices(v, (*path, i), choices).items()}
+    return {path: choices[path] if path in choices else ({_item_key(value)} if value is not None else set())}
 
 
-def _indexed_match(earlier, item, source, destination, remaining, indexed):
-    old, new = indexed
-    incoming = new.leaves(item, source)
-    best, best_score = None, None
-    for i in remaining:
+def _spans_map(links):
+    regions, owners = defaultdict(list), defaultdict(set)
+    for link in links:
+        path = tuple(link["path"][3:])
+        key = _item_key(link["alternativeValue"]) if "alternativeValue" in link else None
+        spans = (link.get("location") or {}).get("spans") or link.get("context") or ()
+        coords = [(s["segment"], s["start"], s["end"]) for s in spans]
+        regions[path, key].extend(coords)
+        if coords and len(path) >= 2 and isinstance(path[-2], int) and (link.get("location") or link.get("verbatim")):
+            owners[path[:-2], path[-1], tuple(coords)].add(path[-2])
+    return regions, owners
+
+
+def _match_item(earlier, item, source, destination, available, old_choices, new_choices, old_info, new_info):
+    old_spans, old_owners = old_info
+    new_spans, new_owners = new_info
+    incoming = _leaf_choices(item, source, new_choices)
+    best, best_score, tie = None, None, False
+    for i in available:
         target = (*destination, i)
         previous_item = earlier[i]
-        # A non-shared direct field printed at the very same coordinates can identify a row
-        # through a newly populated sibling, a conflicting alternative or a reordered nested list.
+        witnesses = 0
         if isinstance(item, dict) and isinstance(previous_item, dict):
-            witnesses = 0
             for field, value in item.items():
                 previous_value = previous_item.get(field)
                 p, q = (*target, field), (*source, field)
                 if (previous_value is None or value is None or isinstance(value, (list, dict))
-                        or p in old.choices or q in new.choices):
+                        or p in old_choices or q in new_choices):
                     continue
-                a = old.regions_for(p, _item_key(previous_value))
-                b = new.regions_for(q, _item_key(value))
-                if (_item_key(value) == _item_key(previous_value) and a and a == b
-                        and old.identifies(p, a) and new.identifies(q, b)):
+                key = _item_key(value)
+                if key != _item_key(previous_value):
+                    continue
+                a = old_spans.get((p, key)) or old_spans.get((p, None), ())
+                b = new_spans.get((q, key)) or new_spans.get((q, None), ())
+                if (a and a == b
+                        and old_owners.get((p[:-2], p[-1], tuple(a))) == {p[-2]}
+                        and new_owners.get((q[:-2], q[-1], tuple(b))) == {q[-2]}):
                     witnesses += 1
-            if witnesses:
-                score = (2, witnesses, 0, 0)
-                if best_score is None or score > best_score:
-                    best, best_score = i, score
-                elif score == best_score:
-                    best = None  # Conflicting witnesses identify no unique historical row.
-                continue
-        saved = old.leaves(previous_item, target)
-        if {path[len(target):] for path in saved} != {path[len(source):] for path in incoming}:
+        if witnesses:
+            score = (2, witnesses, 0)
+            if best_score is None or score > best_score:
+                best, best_score, tie = i, score, False
+            elif score == best_score:
+                tie = True
             continue
-        overlap = support = same_choices = 0
-        for path, choices in incoming.items():
-            previous = (*target, *path[len(source):])
-            historical = saved[previous]
-            common = choices.keys() & historical.keys()
-            compatible = []
+        saved = _leaf_choices(previous_item, target, old_choices)
+        matches = span_hits = disjoint = 0
+        for p, in_vals in incoming.items():
+            rel = p[len(source):]
+            q = (*target, *rel)
+            old_vals = saved.get(q, set())
+            if not in_vals or not old_vals:
+                continue
+            common = in_vals & old_vals
+            if not common:
+                if q not in old_choices and p not in new_choices and not any(isinstance(s, int) for s in rel):
+                    disjoint += 1
+                continue
+            matches += 1
             for key in common:
-                a, b = old.regions_for(previous, key), new.regions_for(path, key)
+                a = old_spans.get((q, key)) or old_spans.get((q, None), ())
+                b = new_spans.get((p, key)) or new_spans.get((p, None), ())
                 if a and b:
                     if any(s == t and x < v and u < y for s, x, y in a for t, u, v in b):
-                        compatible.append(2)
-                else:
-                    left = {s for s, _, _ in a} or historical[key]
-                    right = {s for s, _, _ in b} or choices[key]
-                    if previous in old.choices or path in new.choices:
-                        # Two independently recorded sets of alternatives can confirm a legacy slot.
-                        # A single equal value or segment cannot establish which occurrence was reread.
-                        if (len(choices) > 1 and choices == historical and left and right and left == right):
-                            compatible.append(1)
-                    elif not left or not right or not left.isdisjoint(right):
-                        compatible.append(int(bool(left and right)))
-            if not compatible:
-                break
-            overlap += len(compatible)
-            support += max(compatible)
-            same_choices += choices.keys() == historical.keys()
-        else:
-            score = (1, support, same_choices, overlap)
+                        span_hits += 1
+                    else:
+                        disjoint += 1
+        if matches and not disjoint:
+            score = (1 if span_hits else 0, span_hits, matches)
             if best_score is None or score > best_score:
-                best, best_score = i, score
-    return best
+                best, best_score, tie = i, score, False
+            elif score == best_score:
+                tie = True
+    return None if tie else best
 
 
 def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, reread: bool = False,
@@ -190,7 +173,10 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
     if node["type"] == "array":
         # A reread can account for each historical occurrence once, in any order.
         remaining = defaultdict(deque)
-        indexed_list = indexed and (destination in indexed[0].arrays or names in indexed[1].arrays)
+        indexed_list = bool(indexed and (
+            any(p[:len(destination)] == destination and len(p) > len(destination) and isinstance(p[len(destination)], int) for p in indexed[0])
+            or any(p[:len(names)] == names and len(p) > len(names) and isinstance(p[len(names)], int) for p in indexed[1])
+        ))
         available = dict.fromkeys(range(len(earlier))) if reread and indexed_list else {}
         if reread and not indexed_list:
             for index, item in enumerate(earlier):
@@ -201,7 +187,7 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
             segments = item_segments.get(source) if item_segments else None
             if reread and not (historical_segments and segments and segments.isdisjoint(historical_segments)):
                 if indexed_list:
-                    index = _indexed_match(earlier, item, source, destination, available, indexed)
+                    index = _match_item(earlier, item, source, destination, available, *indexed)
                     available.pop(index, None)
                 else:
                     matches = remaining.get(_item_key(item))
@@ -209,6 +195,8 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
                 if index is not None:
                     target = (*destination, index)
                     if indexed_list and isinstance(item, dict) and node.get("children"):
+                        if matched_subtrees is not None:
+                            matched_subtrees.append((source, target))
                         merged[index] = merge_contribution(
                             {"type": "object", "children": node["children"]}, earlier[index], item, conflicts, held,
                             (*path, str(index)), reread=True, fresh_subtrees=fresh_subtrees,
@@ -250,7 +238,9 @@ def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh
     matched_subtrees = [] if matched_subtrees is None else matched_subtrees
     indexed = None
     if reread and (carried or fresh):
-        indexed = (_IndexedReadings(node, carried, occurrence_links[0]), _IndexedReadings(node, fresh, occurrence_links[1]))
+        old_choices = {_reading_path(node, e["path"]): {_item_key(a["value"]) for a in e["alternatives"]} for e in carried}
+        new_choices = {_reading_path(node, e["path"]): {_item_key(a["value"]) for a in e["alternatives"]} for e in fresh}
+        indexed = (old_choices, new_choices, _spans_map(occurrence_links[0]), _spans_map(occurrence_links[1]))
     value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, fresh_subtrees=fresh_subtrees,
                                matched_subtrees=matched_subtrees, historical_segments=historical_segments,
                                item_segments=item_segments, indexed=indexed)
@@ -558,8 +548,8 @@ def _published_token_rows(signals, published_values):
     return rows
 
 
-def publish_final(lease, result):
-    """Publish all final readings, run diagnostics and attempt proof on one cut."""
+def publish_final(lease, result, *, final: bool = True):
+    """Publish readings, run diagnostics and attempt proof on one cut (`final=False` for mid-run progress)."""
     records = result["records"]
     metadata = {key: value for key, value in result.items()
                 if key not in ("records", "document_values", "reviewTokenSignals", "articleItemSegments")}
@@ -583,20 +573,27 @@ def publish_final(lease, result):
     filename_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "source-filename"}
     record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
     # Catalog's aggregate processing flag also includes undecided verification.
-    # An explicit partial/failed finish leaves the published scope provisional.
-    incomplete = result.get("completeness", {}).get("outcome") in ("partial", "failed")
+    # An explicit partial/failed finish or mid-run snapshot leaves the published scope provisional.
+    incomplete = not final or result.get("completeness", {}).get("outcome") in ("partial", "failed")
     completed_document_values = []
     document_fields = records[0] if records else result.get("document_values")
     if document_fields is not None:
-        complete_ids = filename_ids
-        if document_ids and (incomplete or not document_complete(result)):
-            compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False,
-                          disagreements=result.get("disagreements", ()))
+        if not final:
+            produced_doc = {node["id"] for node in raw_nodes if node["name"] in document_fields}
+            active_doc = (document_ids | filename_ids) & produced_doc
+            if active_doc:
+                compile_scope(document_fields, "document-fields", field_ids=active_doc, complete=False,
+                              disagreements=result.get("disagreements", ()))
         else:
-            complete_ids = filename_ids | document_ids
-        if complete_ids:
-            completed_document_values = compile_scope(document_fields, "document-fields", field_ids=complete_ids,
-                                                      disagreements=result.get("disagreements", ()))
+            complete_ids = filename_ids
+            if document_ids and (incomplete or not document_complete(result)):
+                compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False,
+                              disagreements=result.get("disagreements", ()))
+            else:
+                complete_ids = filename_ids | document_ids
+            if complete_ids:
+                completed_document_values = compile_scope(document_fields, "document-fields", field_ids=complete_ids,
+                                                          disagreements=result.get("disagreements", ()))
     # Record scopes were captured at the producer boundary.
     scopes = lease.state.get("recordScopes", {})
     if records and result["strategy"] == "catalog":
@@ -619,24 +616,31 @@ def publish_final(lease, result):
             raise ValueError("record has no canonical source scope")
         if result["strategy"] == "catalog":
             fields = _reviewable_scalars(fields, record_nodes, result.get("proposed", []), index)
-        compile_scope(fields, scope, complete=not incomplete, record=index, links=result.get("evidence", []),
-                      field_ids=record_ids, disagreements=result.get("disagreements", ()),
-                      item_segments=item_segments, republished_ids=republished_ids)
+        active_rec = record_ids & {node["id"] for node in raw_nodes if node["name"] in fields} if not final else record_ids
+        if active_rec:
+            compile_scope(fields, scope, complete=not incomplete, record=index, links=result.get("evidence", []),
+                          field_ids=active_rec, disagreements=result.get("disagreements", ()),
+                          item_segments=item_segments, republished_ids=republished_ids)
     values = list(values_by_id.values())
     if incomplete:
         # A composite with saved siblings stays reviewable; diagnostics identify its failed leaves.
-        failed = {path[0] for path in result["completeness"].get("failedPlaces", ())}
+        failed = {path[0] for path in result.get("completeness", {}).get("failedPlaces", ())}
         for value in values:
             if value["processing"] == "unprocessed" and value["fieldId"] in failed:
                 value["processing"] = "failed"
-    coverage = {"sourceGeneration": lease.state["source"]["generation"],
-                "finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],
-                                     "selectionId": selection["id"], "complete": bool(processing_complete(result))},
-                "completedScopes": {}, "historicalProposals": proposals,
-                "completedDocumentFields": {value["id"]: True for value in completed_document_values},
-                "diagnostics": metadata}
-    identity = str(uuid5(NAMESPACE_URL, canonical(["final-snapshot", selection["id"], values, coverage])))
-    if signals:
+    coverage = {
+        "sourceGeneration": lease.state["source"]["generation"],
+        **({"finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],
+                                 "selectionId": selection["id"], "complete": bool(processing_complete(result))}}
+           if final else {"primaryScope": "document", "recordScope": selection["schemaTree"].get("recordScope"),
+                          "processingComplete": False, "incomplete": True}),
+        "completedScopes": {},
+        "historicalProposals": proposals,
+        "completedDocumentFields": {value["id"]: True for value in completed_document_values},
+        "diagnostics": metadata,
+    }
+    identity = str(uuid5(NAMESPACE_URL, canonical(["final-snapshot" if final else "progress-snapshot", selection["id"], values, coverage])))
+    if final and signals:
         lease.call("stage_review_tokens", identity, _published_token_rows(signals, published_values))
     lease.call("publish_snapshot", identity, selection["id"], values, coverage)
 

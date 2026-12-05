@@ -163,6 +163,8 @@ def resolve_configuration(selected):
         keys = selected["method"]["models"]
         check(keys)
         provider, _ = provider_for(keys["fields"])
+        if provider["adapter"] != "instruct":
+            raise ValueError("Pi Article requires an HTTP instruction provider")
         return {"models": {"fields": provider, "reasoning": provider}, "planner": 1,
                 "options": {"strategy": "article", "models": keys},
                 "protocols": {"calls": 1, "source": selected["schemaTree"]["recordScope"]}}
@@ -224,19 +226,6 @@ def drop_stale_counts(extraction: str, attempt: str, attempts: list[calls.Call],
         tokens.forget(f"{extraction}/{attempt}")
         return True
     return False
-
-
-def save_capture_output(lease, capture, input_digest, output):
-    """Keep the returned response in this step while retrying a transient persistence failure."""
-    from time import sleep
-    for retry in range(3):
-        try:
-            return lease.call("commit_output", capture, input_digest, output)
-        except Exception:
-            if retry == 2:
-                lease.call("fail_call", capture)
-                raise RuntimeError("returned output could not be saved") from None
-            sleep(0.1 * (retry + 1))
 
 
 @DBOS.step(name="invokeExtractionCaptureV1")
@@ -320,7 +309,18 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             else:
                 lease.call("fail_call", capture)
                 return {"ok": False, "reason": type(error).__name__}
-        committed = save_capture_output(lease, capture, finalized["digest"], output)
+        # A transient commit failure retains the returned output in this native
+        # step and retries persistence. It must never present it as already saved.
+        from time import sleep
+        for retry in range(3):
+            try:
+                committed = lease.call("commit_output", capture, finalized["digest"], output)
+                break
+            except Exception:
+                if retry == 2:
+                    lease.call("fail_call", capture)
+                    raise RuntimeError("returned output could not be saved") from None
+                sleep(0.1 * (retry + 1))
         # The fenced commit owns failure policy. Recoverable replies let the
         # existing bounded planner split its window on the next replay.
         return {"ok": not failed_output(output) or bool(committed and committed.get("recoverable")), "capture": capture}
@@ -348,18 +348,19 @@ def planned_source(lease, planner):
 @DBOS.step(name="planExtractionCallsV1")
 def plan_next(extraction: str, attempt: str) -> dict:
     with Lease(coordinator(), extraction, attempt) as lease:
+        if "pi" in lease.state["selection"].get("method", {}):
+            return {"pi": True}
         if lease.state["intent"] != "RUN" and lease.call("resolve_selection",None) is None:
             return {"boundary": True}
-        method = effective(lease)
+        request, router = effective(lease)
         planner = CapturePlanner(lease)
+        router = Router(router.fields, router.reasoning, planner)
+        if isinstance(router.fields,GLiFormerFields):
+            router.fields.runtime=planner
         directory, evidence = planned_source(lease, planner)
+        if not evidence.passages:
+            return {"historicalOnly":True}
         try:
-            if not evidence.passages:
-                return {"historicalOnly":True}
-            request, router = method
-            router = Router(router.fields, router.reasoning, planner)
-            if isinstance(router.fields, GLiFormerFields):
-                router.fields.runtime = planner
             with tokens.counting(f"{extraction}/{attempt}"):  # each round replays the earlier rounds' counts
                 result = dispatch(directory, evidence, request, router, chunks=config.CATALOG_CHUNKS)
         except NeedsCall:
@@ -382,10 +383,17 @@ def run_pi_attempt(extraction: str, attempt: str) -> dict | None:
         try:
             if lease.state["intent"] != "RUN":
                 return {"complete": False, "failure": None}
-            from kei_exp.kie.extract.pi_method import validate_selection
             from kei_exp.kie.extract.pi_runtime import run_article
-            from kei_exp.kie.extract.retained import processing_complete, publish_final
-            validate_selection(selection, lease.state["generation"])
+            from kei_exp.kie.extract.retained import processing_complete
+            pin, options = selection["method"]["pi"], selection["resolved"]["options"]
+            models = selection["method"].get("models")
+            if (not isinstance(pin, dict) or set(pin) != {"version", "sdk", "contextTokens"}
+                    or type(pin.get("version")) is not int or pin["version"] != 2 or pin.get("sdk") != "1.7.0"
+                    or type(pin.get("contextTokens")) is not int or not 1 <= pin["contextTokens"] <= 999_999_999
+                    or selection["ordinal"] != 1 or lease.state["generation"] != 1
+                    or options.get("strategy") != "article" or selection["schemaTree"].get("recordScope") != "document"
+                    or models != {"fields": "instruct", "reasoning": "instruct"} or options.get("models") != models):
+                raise ValueError("unsupported Pi Article selection")
             effective(lease)
             source = lease.state["source"]
             directory = runs.directory_of(source["runId"])
@@ -399,10 +407,9 @@ def run_pi_attempt(extraction: str, attempt: str) -> dict | None:
             result = run_article(lease, evidence, selection, run_dir=directory)
             if result is None:
                 return {"complete": False, "failure": None}
-            publish_final(lease, result)
             complete = processing_complete(result)
             return {"complete": complete, "failure": None if complete else {"code": "incomplete_processing"}}
-        except Exception as error:
+        except (ValueError, KeyError, TypeError, RuntimeError) as error:
             return {"complete": False, "failure": {"code": type(error).__name__}}
 
 
@@ -413,11 +420,6 @@ def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | N
     if saved is not None:
         return saved
     with Lease(coordinator(), extraction, attempt) as lease:
-        if ((not complete or lease.state["intent"] != "RUN") and "pi" in lease.state["selection"].get("method", {})
-                and lease.call("resolve_selection", None) is not None):
-            # A stopped, paused or failed attempt must expose proposals committed before publication.
-            from kei_exp.kie.extract.pi_runtime import flush_pi_proposals
-            flush_pi_proposals(lease)
         return lease.call("acknowledge", complete, failure)
 
 
@@ -425,13 +427,9 @@ def acknowledge(extraction: str, attempt: str, complete: bool, failure: dict | N
 def settled(workflow_ids: list[str]) -> dict:
     """The listed call workflows that have ended, each with whether planning may go on after it: not after a call that
     failed (it paused the attempt) or a call workflow that did not return."""
-    outcomes = {}
-    for status in DBOS.list_workflows(workflow_ids=workflow_ids, load_input=False):
-        if status.status in ("PENDING", "ENQUEUED", "DELAYED"):
-            continue
-        result = status.output or {}
-        outcomes[status.workflow_id] = status.status == "SUCCESS" and bool(result.get("ok"))
-    return outcomes
+    return {status.workflow_id: status.status == "SUCCESS" and bool((status.output or {}).get("ok"))
+            for status in DBOS.list_workflows(workflow_ids=workflow_ids, load_input=False)
+            if status.status not in ("PENDING", "ENQUEUED", "DELAYED")}
 
 
 @DBOS.workflow(name="extractDurableV1", max_recovery_attempts=config.MAX_RECOVERY_ATTEMPTS,
@@ -440,12 +438,6 @@ def extract_workflow(request: dict) -> dict:
     if set(request) != {"protocol", "extraction_id", "attempt_id"} or request["protocol"] != 1:
         return {"ok": False, "reason": "invalid durable attempt"}
     extraction, attempt = request["extraction_id"], request["attempt_id"]
-    # Existing production histories keep exactly their old step order. New Pi attempts
-    # have one native session step, with no captured-inference child workflows.
-    if DBOS.patch("pi-native-session-v2"):
-        outcome = run_pi_attempt(extraction, attempt)
-        if outcome is not None:
-            return {"status": acknowledge(extraction, attempt, outcome["complete"], outcome["failure"])}
     # Each call runs as soon as it is planned, up to CATALOG_CHUNKS per role at once, and the attempt is planned again
     # as soon as one ends: a slow call holds up no other. Nothing is acknowledged while a call it started still runs,
     # so a Pause or a failure keeps every output already admitted.
@@ -459,8 +451,7 @@ def extract_workflow(request: dict) -> dict:
         ok = True
         for capture, (_, handle) in list(running.items()):
             if handle.workflow_id in outcomes:
-                outcome = outcomes[handle.workflow_id]
-                ok = ok and outcome is True
+                ok = ok and outcomes[handle.workflow_id]
                 ended.add(capture)
                 del running[capture]
         return ok
@@ -484,6 +475,10 @@ def extract_workflow(request: dict) -> dict:
         if work.get("historicalOnly"):
             publish_result(extraction, attempt, {"records": [], "completeness": {"processing": True}}, {})
             return {"status": acknowledge(extraction,attempt,True,None)}
+        if work.get("pi") and DBOS.patch("pi-native-session-v2"):
+            outcome = run_pi_attempt(extraction, attempt)
+            if outcome is not None:
+                return {"status": acknowledge(extraction, attempt, outcome["complete"], outcome["failure"])}
         if "result" in work:
             while running:
                 wait()
