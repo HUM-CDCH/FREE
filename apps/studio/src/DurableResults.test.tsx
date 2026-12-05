@@ -1485,7 +1485,7 @@ it('shows both unselected readings, offers no Approve, ignores A, and saves the 
   render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}}/>)
   fireEvent.click(await screen.findByRole('button',{name:/To check title Article title or Cited title/}))
   expect(screen.getByText('Different readings',{exact:true})).toBeVisible()
-  expect(screen.getAllByText('read in p. 3 · not checked')).toHaveLength(2)
+  expect(screen.getAllByText('read in p. 3 · semantic support not checked')).toHaveLength(2)
   expect(screen.queryByRole('button',{name:'Approve'})).toBeNull()
   expect(screen.getByRole('button',{name:'Edit'})).toBeVisible()
   expect(screen.getByRole('button',{name:'Reject'})).toBeVisible()

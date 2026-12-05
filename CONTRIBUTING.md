@@ -21,6 +21,20 @@
   when one exists; a stacked PR instead identifies its base, adjacent PRs, and
   merge order.
 
+## Independent agent reviews
+
+When a contributor requests independent reviews, give Codex and each named
+reviewer read access to the same task workspace. Pin the commit and diff base,
+and give each reviewer the same brief, local task documents, test results and
+operational evidence within the contributor's authorized scope. Record the
+workspace paths and input digests so each assessment can be traced to its
+inputs. Collect initial assessments independently.
+
+When the contributor authorizes external tools to read local material, name
+the tools and that authorization in the tool request, including the scope of
+the material being shared. Keep private review inputs in the shared review
+workspace. Publish only the outcomes appropriate for this public repository.
+
 ## Worktree lifecycle
 
 Use one worktree per active task and reuse it for follow-up work. Read-only

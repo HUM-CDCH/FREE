@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { stableJson } from 'db'
-import { schemaNodesToZod, schemaPathNames, isRecord, type SchemaNode } from './schema.js'
+import { schemaNodesToZod, schemaPathNames, resultPart, isRecord, type SchemaNode } from './schema.js'
 import { anchorText, type ParsedDocument } from './parsed-document.js'
 import type { DurableValue } from './durable-contract.js'
 
@@ -79,9 +79,12 @@ export function resolvedValue(value: DurableValue, choices: readonly {path: read
     if(!alternative || !names) return undefined
     if(!names.length) { resolved=alternative.value; continue }
     let parent=resolved
-    for(const name of names.slice(0,-1)) parent=isRecord(parent)?parent[name]:undefined
-    if(!isRecord(parent)) return undefined
-    parent[names.at(-1)!]=alternative.value
+    for(const name of names.slice(0,-1)) parent=resultPart(parent,name)
+    const key=names.at(-1)!
+    if(resultPart(parent,key)!==null) return undefined
+    if(typeof key==='number' && Array.isArray(parent)) parent[key]=alternative.value
+    else if(typeof key==='string' && isRecord(parent)) parent[key]=alternative.value
+    else return undefined
   }
   return resolved
 }

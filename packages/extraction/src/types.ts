@@ -1,5 +1,5 @@
 import type { ScalarFieldType as SchemaScalarFieldType } from './allowed-values.js'
-import type { ActiveSettings, ExtractionMethodIntent } from './extraction-method.js'
+import type { ExtractionMethodIntent, HistoricalSettings } from './extraction-method.js'
 import type { SchemaNode } from './schema.js'
 
 export type ExtractionStrategy = 'ARTICLE' | 'CATALOG'
@@ -17,6 +17,7 @@ export type ResultPath = readonly (string | number)[]
 export type EvidenceLink = Readonly<{
   resultPath: ResultPath
   evidenceAnchorId: string
+  alternativeValue?: string | number | boolean
   precision?: 'cell' | 'segment' | 'input'
   /** The value prints in the linked Evidence. Unified links may instead carry supporting Evidence,
    *  including for boolean values. Absent on a provisional mark Studio places itself (`provisionalMarks`). */
@@ -77,7 +78,7 @@ export type ExtractionAttemptSnapshot = Readonly<{
   /** The model choice admitted with this Extraction (`Extraction.requestedModels`). */
   requestedModels?: ExtractionModelChoice | null
   /** The method settings admitted with this Extraction (`Extraction.requestedSettings`). */
-  requestedSettings: ActiveSettings
+  requestedSettings: HistoricalSettings
   executionStatus: ExtractionExecutionStatus
   /** The latest finalization of any of its result/decision cuts; later work stays separate. */
   finalizedReview: FinalizedReview | null

@@ -66,6 +66,19 @@ and operators never edit lease timestamps. `deleteDurableHistoryV1` deletes a
 deleted graph's history only once every linked attempt and call is quiescent by
 this worker's boot clock; cancellation alone never proves that.
 
+The experimental Pi Article worker runs one native Pi session in a DBOS step.
+Pi owns its provider, journal, tool loop, retry and compaction. FREE saves domain
+progress with the existing result snapshots and publishes through the shared
+retained-value compiler. Inference may repeat after a crash; saved values and
+researcher decisions keep their application identities. The native pilot requires
+the locked Pi package, Node runtime and durable run storage with POSIX locks.
+See [`docs/product-contract.md`](../../docs/product-contract.md),
+`tests/test_pi_runtime_postgres.py` and `tests/test_pi_process_recovery.py` for
+admission and interruption/recovery verification, the
+[Pi Article pilot](experiments/pi_article/README.md) for the live smoke check,
+and [ADR 0050](../../docs/adr/0050-native-pi-article-session.md) for the
+execution boundary.
+
 A schema-constrained instruction-model record reply that loops on whitespace
 gets one separate durable recovery call with at most 16 whitespace characters
 between JSON tokens. A first call streaming for field preview is closed at 256

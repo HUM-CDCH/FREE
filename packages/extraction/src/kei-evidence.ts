@@ -30,6 +30,7 @@ const linkSchema = z.object({
 })
 /** Article locations cover the unique printing through the selected passage, in canonical reading order. */
 export const evidenceSchema = linkSchema.extend({
+  alternativeValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
   location: z.object({ spans: z.array(span.strict()).min(1), raw: z.string().min(1) }).strict().optional(),
 }).refine(link => {
   const spans = link.location?.spans
@@ -87,6 +88,7 @@ export function unifiedEvidenceLink(link: z.infer<typeof unifiedEvidenceSchema>,
 export function plainEvidenceLink(link: z.infer<typeof evidenceSchema>, evidenceAnchorId: string) {
   return {
     resultPath: link.path, evidenceAnchorId,
+    ...(link.alternativeValue !== undefined ? { alternativeValue: link.alternativeValue } : {}),
     ...(link.precision ? { precision: link.precision } : {}),
     verbatim: link.verbatim,
     ...(link.linked_by === 'lexical' ? { linkedBy: 'lexical' as const } : {}),

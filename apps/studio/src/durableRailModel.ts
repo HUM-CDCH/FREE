@@ -1,9 +1,9 @@
 import type { DurablePage } from 'extraction/durable-types'
 import { anchorText, type ParsedDocument } from 'extraction/parsed-document'
-import type { SchemaNode } from 'extraction/schema'
+import { schemaPathNames, type SchemaNode } from 'extraction/schema'
 import { tableCellReview } from 'extraction/table-cell-review'
 import type { EvidenceLink } from 'extraction/durable-types'
-import { filledIn, originPages, partName, reviewedValue } from 'extraction/value-disagreement'
+import { alternativeSources, filledIn, originPages, partName, reviewedLinks, reviewedValue } from 'extraction/value-disagreement'
 import { linkOrigin } from './linkOrigin'
 import type { DurableState } from './durableExtractionApi'
 import type { StatusLine } from './ResultsHeader'
@@ -54,7 +54,7 @@ function byKey<Item>(items: readonly Item[], key: (item: Item) => string) {
   for (const item of items) { const at = key(item), group = groups.get(at); if (group) group.push(item); else groups.set(at, [item]) }
   return groups
 }
-const linksByPath = indexed((links: RetainedValue['links']) => byKey(links, link => JSON.stringify(link.resultPath)))
+const linksByPath = indexed((links: readonly EvidenceLink[]) => byKey(links, link => JSON.stringify(link.resultPath)))
 const anchorsById = indexed((document: ParsedDocument) => byKey(document.evidence_index.anchors, anchor => anchor.anchor_id))
 type Check = NonNullable<RetainedValue['check']>
 const judgmentsByPath = indexed((check: Extract<Check, { protocol: 1 }>) => byKey(check.judgments, judgment => JSON.stringify(judgment.path)))
@@ -102,11 +102,11 @@ export function valueParts(value: RetainedValue): ValuePart[] {
   const json = (at: unknown) => JSON.stringify(at, (_, each) => each && typeof each === 'object' && !Array.isArray(each)
     ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => a < b ? -1 : 1)) : each)
   const same = (a: unknown, b: unknown) => a === b || json(a) === json(b)
-  const links = linksByPath(value.links)
+  const links = linksByPath(reviewedLinks(value))
   const part = (path: (string | number)[], name: string[], at: unknown, read: unknown, kept: boolean) => {
     const place = JSON.stringify(path)
     parts.push({key: partKey(value.id, path), path, name: name.join(' › '), value: at,
-      link: kept && same(at, read) ? links.get(place)?.[0] ?? null : null,
+      link: kept ? links.get(place)?.find(link => link.alternativeValue !== undefined ? link.alternativeValue === at : same(at, read)) ?? null : null,
       reviewable: cells.has(place), approved: cells.has(place) && (approvals.has(place) || edits.has(place)),
       ...(cells.has(place) && edits.has(place) ? {edited: true, extracted: read, readLink: links.get(place)?.[0] ?? null} : {})})
   }
@@ -171,13 +171,14 @@ export function valueEvidenceLink(value: RetainedValue): ReviewEvidenceLink | nu
   const decision = value.correction?.decision
   // A passage that printed a cell the researcher edited is not the reviewed value's Evidence.
   const edited = new Set(value.editedCells?.map(edit => JSON.stringify(edit.path)))
-  if (decision?.action !== 'EDITED') return value.links.find(link => !edited.has(JSON.stringify(link.resultPath))) ?? null
+  if (decision?.action !== 'EDITED') return reviewedLinks(value).find(link => !edited.has(JSON.stringify(link.resultPath))) ?? null
   const evidence = decision.evidence?.[0]
   return evidence ? {resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds} : null
 }
 
 function linkedModelValue(value: RetainedValue, link: EvidenceLink): unknown {
   if (!value.path.every((key, index) => link.resultPath[index] === key)) return undefined
+  if (link.alternativeValue !== undefined) return link.alternativeValue
   let leaf = value.modelValue
   for (const key of link.resultPath.slice(value.path.length)) {
     if (leaf === null || typeof leaf !== 'object' || !Object.hasOwn(leaf, key)) return undefined
@@ -198,12 +199,16 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
     ? anchor?.producer_observations.find(each => selectedIds.includes(each.occurrence_id))
     : anchor?.producer_observations[0]
   const page = observation?.page_number ?? null
-  const disagreement=value.disagreement?.map(entry=>({
-    part:partName(value.node,entry.path),path:entry.path,
-    alternatives:entry.alternatives.map(alternative=>({
-      value:alternative.value,pages:originPages(alternative.segments),
-    })),
-  }))
+  const disagreement=part ? undefined : value.disagreement?.map(entry=>{
+    const names = schemaPathNames(value.node, entry.path)
+    return {
+      part: partName(value.node,entry.path), path: entry.path,
+      alternatives: entry.alternatives.map(alternative=>({
+        value: alternative.value, pages: originPages(alternative.segments),
+        ...(names && alternativeSources(value.evidence, [...value.path, ...names], alternative.value)),
+      })),
+    }
+  })
   const filled = filledIn(value)
   const kind = filled ? 'edited' : value.processing !== 'saved' ? value.processing === 'absent' ? 'missing' : 'not-reviewable'
     : action === 'APPROVED' ? 'approved' : action === 'EDITED' ? 'edited' : action === 'REJECTED' ? 'rejected' : 'to-check'
@@ -258,9 +263,9 @@ export function durableRailModel(page: DurablePage, document: ParsedDocument | n
   const documentRows: RailRow[] = []
   for (const value of page.values) {
     const row = durableRailRow(value, document)
-    if ((row.kind === 'to-check' || row.kind === 'approved') && !row.disagreement) {
+    if (row.kind === 'to-check' || row.kind === 'approved') {
       const parts = valueParts(value).filter((part) => part.value != null && part.value !== '')
-      row.parts = parts.map((part) => ({
+      if (parts.length || !row.disagreement) row.parts = parts.map((part) => ({
         ...durableRailRow(value, document, part),
         key: part.key, name: part.name, resultPath: [...part.path], value: part.value, extracted: part.edited ? part.extracted : part.value,
         kind: part.reviewable ? (part.edited ? 'edited' : part.approved ? 'approved' : 'to-check') : row.kind,

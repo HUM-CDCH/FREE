@@ -135,7 +135,8 @@ _Avoid_: status, vote, review draft
 **Value Disagreement**:
 A saved value whose readings in separate parts of the source differ at one
 place, and that resolution did not settle: the field itself or a value nested
-in its objects, never inside a list. When an Article is read in parts, the model
+in its objects. In the experimental Pi Article reader, a disagreement can also
+address one leaf of a specific list occurrence. When an Article is read in parts, the model
 first settles each such place with a reading or none (ADR 0019); a place it
 leaves unsure, or that a failed resolution left, stays a Value Disagreement.
 FREE leaves that place empty and keeps each distinct reading as an alternative,
