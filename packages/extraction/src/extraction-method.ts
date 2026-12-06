@@ -197,7 +197,7 @@ export function sourceBatchReading(article: Readonly<Partial<Record<keyof Articl
 
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
-  if (strategy === 'CATALOG') return { unified: canonicalUnified(canonical.catalog?.unified) }
+  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 10 } }
   const article = canonical.article ?? REFERENCE_ARTICLE
   return { article: canonicalArticle({ ...article, reading: sourceBatchReading(article), document_overflow: 'batches' }) }
 }

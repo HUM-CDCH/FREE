@@ -102,6 +102,7 @@ RECORD_VERSION = 1  # the execution record's layout
 # 10: a list item with a known table row can use only quotes touching its row without crossing a sibling.
 # 11: instruction models select a verbatim field's exact source ranges in place of restating it.
 ENTRY_VERSION_WITHOUT_PIN = 9
+DEFAULT_ENTRY_VERSION = 10
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source

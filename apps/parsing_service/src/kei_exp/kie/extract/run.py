@@ -30,7 +30,7 @@ from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.method import REFERENCE, ArticleOptions
 from kei_exp.kie.extract.models import Router, as_router, chats_for
 from kei_exp.kie.extract.schema import RecordScope, Schema
-from kei_exp.kie.extract.unified import DEFAULTS_VERSION, ITEM, UnifiedOptions
+from kei_exp.kie.extract.unified import DEFAULT_ENTRY_VERSION, DEFAULTS_VERSION, ITEM, UnifiedOptions
 from kei_exp.kie.passages import Evidence, load
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ class Options(BaseModel):
         if self.article is not None and self.strategy != "article":
             raise ValueError("options.article applies to the article strategy only")
         if self.strategy == "catalog" and self.unified is None:
-            self.unified = UnifiedOptions(defaults=DEFAULTS_VERSION)
+            self.unified = UnifiedOptions(defaults=DEFAULTS_VERSION, entry_version=DEFAULT_ENTRY_VERSION)
         if self.strategy == "article" and self.article is None:
             if "article" in self.model_fields_set:
                 raise ValueError("options.article cannot be null")

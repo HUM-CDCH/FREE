@@ -128,7 +128,7 @@ def prepare(studio, args):
                 article.pop("reading", None)
             settings = {"article": article}
         else:
-            settings = {"unified": {"defaults": 12, **preferences.get("catalog", {}).get("unified", {})}}
+            settings = {"unified": {"defaults": 12, **preferences.get("catalog", {}).get("unified", {}), "entry_version": 10}}
         models = {key: value for key, value in config["extractionModels"].items() if value}
         method = {"models": models or None, "settings": settings}
     state = json.loads(args.state.read_text()) if args.state.exists() else None
