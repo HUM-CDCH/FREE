@@ -359,8 +359,8 @@ the support judgment is `unavailable` if there are Evidence links and
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted. New selections pin `entry_version: 11`. An explicit version 10 or an older selection
-  without an entry pin keeps its original reader and source checks.
+  version 12 is accepted. New selections omit `entry_version` and use the version 9 reader with source quotations.
+  Recorded selections with an explicit version 10 or 11 keep their original reader and source checks.
   With an instruction model in the fields role, version 11 asks for a source address instead of a generated
   value and quotation for `verbatim-string` leaves whose effective Evidence policy is `quoted`. This applies
   to record fields, nested lists and document metadata. Other adapters keep their own field-reading protocols.

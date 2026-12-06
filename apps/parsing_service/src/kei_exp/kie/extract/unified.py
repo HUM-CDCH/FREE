@@ -101,7 +101,7 @@ RECORD_VERSION = 1  # the execution record's layout
 # compares the value with the quote (`_links`). Before, the researcher was shown no source for it.
 # 10: a list item with a known table row can use only quotes touching its row without crossing a sibling.
 # 11: instruction models select a verbatim field's exact source ranges in place of restating it.
-ENTRY_VERSION = 11
+ENTRY_VERSION_WITHOUT_PIN = 9
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source
@@ -187,7 +187,7 @@ class UnifiedOptions(BaseModel):
     @classmethod
     def _recorded_entry_version(cls, version: int | None) -> int:
         if version is None:
-            raise ValueError("omit entry_version for a historical Catalog selection")
+            raise ValueError("omit entry_version to use Catalog entry version 9")
         return version
 
     def dumped(self) -> dict:
@@ -294,7 +294,7 @@ def _execution(evidence: Evidence, schema: Schema, options: UnifiedOptions, chat
             | ({"entry_reply": "reserve"} if native or options.output_tokens else {}),
             "models": chat.models,
             "prompt_version": PROMPT_VERSION, "discovery_version": discovery.VERSION,
-            "entry_version": options.entry_version or 9,
+            "entry_version": options.entry_version or ENTRY_VERSION_WITHOUT_PIN,
             "tokenizers": {role: {**counter.identity(), "context_tokens": counter.context_tokens}
                            for role, counter in counters.items()}}
 
