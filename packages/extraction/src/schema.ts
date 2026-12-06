@@ -358,18 +358,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export const parseExtractionSchema = parseSchemaDefinition
 
-/** Stored paths use child IDs at objects and canonical decimal indices at lists. */
-export function schemaPathNames(node: SchemaNode, ids: readonly string[]): (string | number)[] | undefined {
-  const names: (string | number)[] = []
+/** Resolve a Value Disagreement's child IDs, only through object fields. */
+export function schemaPathNames(node: SchemaNode, ids: readonly string[]): string[] | undefined {
+  const names: string[] = []
   for (const id of ids) {
-    if (node.type === 'array') {
-      const index = Number(id)
-      if (!Number.isSafeInteger(index) || index < 0 || String(index) !== id) return undefined
-      names.push(index)
-      node = node.children ? { ...node, type: 'object', children: node.children }
-        : { id: node.id, name: node.name, type: node.itemType! }
-      continue
-    }
     if (node.type !== 'object') return undefined
     const child = node.children?.find(each => each.id === id)
     if (!child) return undefined
@@ -377,10 +369,4 @@ export function schemaPathNames(node: SchemaNode, ids: readonly string[]): (stri
     node = child
   }
   return names
-}
-
-/** Read one own property of a schema-resolved object or one indexed list item. */
-export function resultPart(value: unknown, key: string | number): unknown {
-  if (typeof key === 'number') return Array.isArray(value) ? value[key] : undefined
-  return isRecord(value) && Object.hasOwn(value, key) ? value[key] : undefined
 }

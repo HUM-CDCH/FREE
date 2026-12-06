@@ -14,10 +14,12 @@ covers extraction stage ownership, method settings and the study tooling.
 ## Runtime
 
 Run the complete deployment with `pnpm dev` or `pnpm production` from the FREE
-root. Root Compose builds the API and the worker from this directory. The API
-listens on port 8001 inside the Compose network; Studio reaches it through
-`KEI_EXP_URL`. The API has no database: it serves the model listings and the
-files a run has published, and nothing else.
+root. Root Compose builds the API and the worker from the repository root using
+`apps/parsing_service/Dockerfile` (to package `packages/pi-extraction` and Node 24
+alongside Python), and `eval_watcher` from this directory. The API listens on port
+8001 inside the Compose network; Studio reaches it through `KEI_EXP_URL`. The API
+has no database: it serves the model listings and the files a run has published,
+and nothing else.
 
 The worker (`kei-worker worker`) is kei's DBOS application: name `kei`,
 application version `kei@1`, system schema `kei_dbos` in Studio's database
@@ -66,12 +68,19 @@ and operators never edit lease timestamps. `deleteDurableHistoryV1` deletes a
 deleted graph's history only once every linked attempt and call is quiescent by
 this worker's boot clock; cancellation alone never proves that.
 
-The experimental Pi Article worker runs one native Pi session in a DBOS step.
-Pi owns its provider, journal, tool loop, retry and compaction. FREE saves domain
-progress with the existing result snapshots and publishes through the shared
-retained-value compiler. Inference may repeat after a crash; saved values and
-researcher decisions keep their application identities. The native pilot requires
-the locked Pi package, Node runtime and durable run storage with POSIX locks.
+The experimental Pi Article worker (`version: 3` pin) runs one native Pi
+1.7.0 session in a DBOS step over an isolated `<tmp>/work` folder of packed
+page files (`pages-NNN-MMM.txt`) using Pi's confined `read`/`grep` tools and
+FREE's `save` tool. Pi owns its provider, fresh per-start `.jsonl` journal
+(`SessionManager.create` under `run_dir/.pi/`), tool loop, built-in retry, and
+32K compaction, using Node's fixed 300-second HTTP idle limit rather than
+`KEI_EXTRACT_TIMEOUT`. FREE compiles leaf values (`compile_record`), saves
+compacted domain state (`piProgress["state"]`) in PostgreSQL, and publishes
+through the shared retained-value compiler; Resume starts a fresh session seeded
+from PostgreSQL rather than reopening or `flock`-locking an earlier `.jsonl`
+journal. The native pilot requires Node 24, the locked
+`packages/pi-extraction` workspace package, `ripgrep` (`rg`) on `PATH` (with
+`PI_OFFLINE=1` preventing runtime downloads), and durable `KEI_RUNS` storage.
 See [`docs/product-contract.md`](../../docs/product-contract.md),
 `tests/test_pi_runtime_postgres.py` and `tests/test_pi_process_recovery.py` for
 admission and interruption/recovery verification, the
@@ -131,7 +140,7 @@ run would lose its result.
 | `KEI_EXTRACT_URL`, `KEI_EXTRACT_MODEL` | Extraction's instruction model server and the model it serves |
 | `KEI_NUEXTRACT_URL`, `KEI_NUEXTRACT_MODEL` | NuExtract template extractor server and model; unset, every call goes to the instruction model |
 | `KEI_GLIFORMER_URL` | Optional native GLiFormer service base URL; fields only, never selected by default. [Capabilities and deployment](model_servers/gliformer/README.md) |
-| `KEI_EXTRACT_TIMEOUT` | Timeout of one extraction model call, seconds; default 1800 |
+| `KEI_EXTRACT_TIMEOUT` | Timeout of one reference extraction model call, seconds; default 1800 (Pi Article uses Node's fixed 300 s HTTP idle limit plus Pi retries) |
 | `KEI_CATALOG_CHUNKS` | Worker only: how many Catalog entries a durable attempt runs at once, how many unified Catalog discovery windows it asks at once, and how many calls of each role it runs at once, 1 to 64; unset means 1 (the GPU overlay sets NuExtract's `--max-num-seqs`); a bad value stops the worker at boot |
 | `KEI_MAX_UPLOAD_BYTES`, `KEI_MAX_PAGES` | Limits `convert` enforces on a staged source; default 200 MiB and 2000 pages |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `FREE_TRACE_CAPTURE` | Worker only: Compose always exports model-call traces to Phoenix; content capture is optional ([development](../../docs/operations/local-development.md#model-call-traces-phoenix), [production](../../docs/operations/deployment.md#model-call-traces-phoenix)). Standalone processes trace only when an endpoint is set |

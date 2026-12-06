@@ -1,4 +1,4 @@
-"""Retired pi_session SQL is gone; native Pi v2 pins, valid_disagreement, and fenced read_guidance work."""
+"""Retired pi_session SQL is gone; native Pi v3 pins and fenced read_guidance work."""
 from inspect import unwrap
 from uuid import uuid4
 
@@ -12,7 +12,7 @@ from tests.test_durable_entry_reuse_postgres import seed
 pytestmark = pytest.mark.postgres
 MODEL = "qwen2.5:7b"
 MODELS = {"fields": "instruct", "reasoning": "instruct"}
-PIN = {"version": 2, "sdk": "1.7.0", "contextTokens": 8192}
+PIN = {"version": 3, "sdk": "1.7.0", "contextTokens": 8192}
 TREE = {"recordDescription": "An Article", "recordScope": "document", "schemaNodes": [{"name": "title", "id": "t", "type": "string"}]}
 
 
@@ -52,27 +52,8 @@ def test_retired_pi_session_routine_is_removed_and_read_guidance_is_fenced(admit
         assert row == ("free_extraction_runtime", True, ["search_path=pg_catalog"], True, False)
 
 
-def test_valid_disagreement_validates_indexed_list_and_object_paths_in_postgres(database, coordination_database):
-    with psycopg.connect(database, autocommit=True) as db:
-        ok = db.execute("""
-            SELECT extraction_runtime.valid_disagreement(
-              '{"type":"array","children":[{"id":"label","name":"label","type":"string"}]}',
-              '[{"label":null}]',
-              '[{"path":["0","label"],"alternatives":[{"value":"A","segments":["s"]},{"value":"B","segments":["t"]}]}]'
-            )
-        """).fetchone()[0]
-        bad = db.execute("""
-            SELECT extraction_runtime.valid_disagreement(
-              '{"type":"array","itemType":"string"}',
-              '[]',
-              '[{"path":["0"],"alternatives":[{"value":"A","segments":["s"]},{"value":"B","segments":["t"]}]}]'
-            )
-        """).fetchone()[0]
-        assert ok is True and bad is False
-
-
-@pytest.mark.parametrize("admitted", [{**PIN, "version": 1}], indirect=True)
-def test_retired_version_one_pin_is_refused_without_touching_snapshots(admitted, monkeypatch):
+@pytest.mark.parametrize("admitted", [{**PIN, "version": 1}, {**PIN, "version": 2}], indirect=True)
+def test_retired_pins_are_refused_without_touching_snapshots(admitted, monkeypatch):
     from kei_exp.workflows import durable_extract as worker
 
     db, pool, lease, _ = admitted

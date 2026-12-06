@@ -394,6 +394,12 @@ function assertOwnedParsingTopology(config, gpu, chunks) {
     // The worker asks for the model each server serves: vLLM's model id is the repo it was started with.
     assert.equal(services.extraction_model.command[0], services.parsing_worker.environment.KEI_EXTRACT_MODEL)
     assert.equal(services.nuextract_model.command[0], services.parsing_worker.environment.KEI_NUEXTRACT_MODEL)
+    // Pi Article requires OpenAI auto tool-calling with Qwen3's coder parser on both FP8 and NVFP4 extraction servers.
+    const extractCommand = services.extraction_model.command
+    assert.ok(extractCommand.includes('--enable-auto-tool-choice'), 'extraction_model enables auto tool choice')
+    const parserIndex = extractCommand.indexOf('--tool-call-parser')
+    assert.ok(parserIndex >= 0, 'extraction_model configures --tool-call-parser')
+    assert.equal(extractCommand[parserIndex + 1], 'qwen3_coder')
     // Surya sends as many OCR requests at once as the OCR server runs; unset, it guesses 32 from a GPU table and a
     // book leaves 28 waiting in vLLM, ahead of any small document's requests.
     const ocrSeqs = services.ocr_model.command[services.ocr_model.command.indexOf('--max-num-seqs') + 1]
@@ -446,13 +452,28 @@ test("development: the owned parsing stack runs on Studio's database and restart
   assert.equal(new URL(config.services.parsing_worker.environment.KEI_SYSTEM_DATABASE_URL).password, 'kei-development')
   for (const name of ['parsing_service', 'parsing_worker']) {
     const watch = config.services[name].develop.watch
-    const source = watch.find(({ action }) => action === 'sync+restart')
-    assert.ok(source.path.replaceAll('\\', '/').endsWith('/apps/parsing_service/src'))
+    const syncRestarts = watch.filter(({ action }) => action === 'sync+restart')
+    const source = syncRestarts.find(({ path }) => path.replaceAll('\\', '/').endsWith('/apps/parsing_service/src'))
+    assert.ok(source, `${name}: missing apps/parsing_service/src sync+restart rule`)
     assert.equal(source.target, '/app/src')
     assert.equal(source.initial_sync, true)
     assert.ok(!(source.ignore ?? []).includes('kei_exp/jobs/schema.py'))
-    for (const filename of ['pyproject.toml', 'uv.lock', 'Dockerfile'])
-      assert.ok(watch.some(({ action, path }) => action === 'rebuild' && path.endsWith(`/${filename}`)))
+    const piSource = syncRestarts.find(({ path }) => path.replaceAll('\\', '/').endsWith('/packages/pi-extraction/src'))
+    assert.ok(piSource, `${name}: missing packages/pi-extraction/src sync+restart rule`)
+    assert.equal(piSource.target, '/app/packages/pi-extraction/src')
+    assert.equal(piSource.initial_sync, true)
+    for (const suffix of [
+      '/apps/parsing_service/pyproject.toml',
+      '/apps/parsing_service/uv.lock',
+      '/apps/parsing_service/Dockerfile',
+      '/packages/pi-extraction/package.json',
+      '/pnpm-lock.yaml',
+      '/pnpm-workspace.yaml',
+    ])
+      assert.ok(
+        watch.some(({ action, path }) => action === 'rebuild' && path.replaceAll('\\', '/').endsWith(suffix)),
+        `${name}: missing rebuild rule for ${suffix}`,
+      )
   }
 })
 
@@ -775,12 +796,16 @@ test('image: the shared configuration manifest precedes Studio dependency instal
   const manifest = dockerfile.indexOf(
     'COPY packages/studio-configuration/package.json packages/studio-configuration/',
   )
+  const piManifest = dockerfile.indexOf(
+    'COPY packages/pi-extraction/package.json packages/pi-extraction/',
+  )
   const install = dockerfile.indexOf('pnpm install --frozen-lockfile')
   const source = dockerfile.indexOf('COPY . .')
   assert.ok(manifest >= 0, 'the image must copy the shared package manifest')
+  assert.ok(piManifest >= 0, 'the image must copy the pi-extraction package manifest')
   assert.ok(
-    manifest < install,
-    'the shared package manifest must invalidate the dependency layer',
+    manifest < install && piManifest < install,
+    'workspace package manifests must invalidate the dependency layer',
   )
   assert.ok(
     install < source,

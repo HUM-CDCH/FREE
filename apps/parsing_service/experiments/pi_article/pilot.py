@@ -25,7 +25,7 @@ def main(args) -> None:
 
     run_dir = args.run.resolve()
     evidence, schema = load(run_dir), json.loads(args.schema.read_bytes())
-    pin = {"version": 2, "sdk": "1.7.0", "contextTokens": args.context_tokens}
+    pin = {"version": 3, "sdk": "1.7.0", "contextTokens": args.context_tokens}
     models = {"fields": "instruct", "reasoning": "instruct"}
     method, resolved = {"models": models, "settings": {}, "pi": pin}, {"options": {"strategy": "article", "models": models}}
     ids = {k: str(uuid4()) for k in ("extraction", "project", "source", "selection", "attempt", "revision")}

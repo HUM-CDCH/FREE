@@ -1,9 +1,10 @@
-"""Native workers have one journal writer, lossless local pipes and redacted protocol faults."""
+"""Native workers have lossless local pipes, PI_OFFLINE=1, and redacted protocol faults."""
 import subprocess
 import sys
 
 import pytest
 
+from kei_exp.kie.extract import pi_runtime
 from kei_exp.kie.extract.pi_runtime import exchange, worker
 
 
@@ -36,14 +37,25 @@ def test_worker_protocol_failures_are_distinct_and_redacted(frame, fault):
     assert "PRIVATE CONTENT" not in str(failed.value)
 
 
-def test_same_session_has_one_writer_and_pause_does_not_wait_for_it(tmp_path):
-    session = tmp_path / "selection.jsonl"
-    with worker(session, lambda: True) as first:
-        with pytest.raises(TimeoutError, match="held by another worker"):
-            with worker(session, lambda: True, lock_timeout=0.1):
-                pytest.fail("a concurrent native session started")
-        with worker(session, lambda: False) as paused:
-            assert paused is None
-        assert first.poll() is None
-    with worker(session, lambda: True, lock_timeout=0.1) as recovered:
-        assert recovered.poll() is None
+def test_worker_sets_pi_offline_and_creates_no_lock_file(monkeypatch, tmp_path):
+    captured_env = {}
+    session_file = tmp_path / "session.ts"
+    session_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(pi_runtime, "SESSION", session_file)
+    monkeypatch.setattr(pi_runtime.shutil, "which", lambda name: sys.executable if name == "node" else None)
+
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd, *, cwd, env, **_kwargs):
+        captured_env.update(env)
+        return real_popen([sys.executable, "-c", "import sys; sys.exit(0)"],
+                          cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    monkeypatch.setattr(pi_runtime.subprocess, "Popen", fake_popen)
+    home = tmp_path / "agent"
+    home.mkdir()
+    with worker(tmp_path, home_dir=home):
+        pass
+    assert captured_env["PI_OFFLINE"] == "1"
+    assert captured_env["HOME"] == str(home)
+    assert not list(tmp_path.glob("*.lock"))

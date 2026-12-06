@@ -1,4 +1,3 @@
-import type { DisagreementSource } from 'extraction/value-disagreement'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
 
@@ -55,7 +54,7 @@ export type RailRow = {
   /** The run-time decision was not kept at settlement. */
   changed: boolean
   /** A Value Disagreement's readings at each place, none of them chosen by FREE. */
-  disagreement?: {part: string; path: string[]; alternatives: {value: unknown; pages: string | null; evidence?: DisagreementSource[]}[]}[]
+  disagreement?: {part: string; path: string[]; alternatives: {value: unknown; pages: string | null}[]}[]
   page: number | null
   /** Retained values can be reviewed without a model Evidence link. */
   retained?: { reviewable: boolean; attribution?: string

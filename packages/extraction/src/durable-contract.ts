@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { schemaNodeSchema, schemaPathNames, resultPart, isRecord } from './schema.js'
+import { schemaNodeSchema, schemaPathNames, isRecord } from './schema.js'
 import { evidenceAnchorIdOf, evidenceSchema, unifiedEvidenceSchema } from './kei-evidence.js'
 import { segmentPage } from './parsed-document.js'
 
@@ -88,8 +88,8 @@ export const durableValueSchema = z.object({
     if(value.processing!=='saved') issue('A Value Disagreement must be saved.')
     const names=schemaPathNames(value.node,entry.path)
     let at=value.modelValue
-    for(const name of names??[]) at=resultPart(at,name)
-    if(!names || at!==null) issue('A disagreeing place must be null and addressed by a schema path.')
+    for(const name of names??[]) at=isRecord(at)?at[name]:undefined
+    if(!names || at!==null) issue('A disagreeing place must be null and addressed by object child IDs.')
     if(value.disagreement!.some((other,i)=>i!==index &&
       entry.path.length<=other.path.length && entry.path.every((id,j)=>id===other.path[j])))
       issue('Disagreeing paths must be distinct and cannot overlap.')

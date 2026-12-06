@@ -223,16 +223,20 @@ transaction, or none of them. The Parsing Service's worker runs each attempt
 (`extractDurableV1`) on the Extraction's current pinned input selection and
 calls only the deployment's extraction models; Model Connections, Capability
 Routes and researchers' keys never reach it. An Extraction has no overall
-deadline; each chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
+deadline; each reference chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
 seconds for its reply, or for the next piece of a streamed discovery or structured field reply. During a streamed field call, Studio shows growing text and marks each completed field in a read-only preview. Review and export use published snapshots.
 
 The opt-in Pi Article experiment uses the same canonical source, retained-value,
-Review and export contracts. Pi owns its session and provider; DBOS owns recovery
-of the attempt step. A crash may repeat inference, while accepted application
-values and researcher decisions retain their identities. The native session
-journal lives with the durable source run. This experimental admission does not
-replace Studio's reference Article or Catalog methods. Its model derivations are
-readings for Review, not independent semantic verification
+Review and export contracts. Pi owns its session, workspace reading, provider,
+32K compaction, and built-in retries, using Node's fixed 300-second HTTP idle
+limit rather than `KEI_EXTRACT_TIMEOUT`; DBOS owns recovery of the attempt step.
+Each start creates a fresh session journal under the durable source run, while
+accepted application state and researcher decisions retain their identities in
+PostgreSQL without journal reopening, `flock` locking, or custom reading/propose/finish
+tools. Natural completion records unsaved fields as absent unless zero pages were
+opened and nothing was saved, which fails the attempt. This experimental admission
+does not replace Studio's reference Article or Catalog methods. Its model
+derivations are readings for Review, not independent semantic verification
 ([ADR 0050](adr/0050-native-pi-article-session.md)).
 
 A deployment may select the Codex CLI ([ADR 0021](adr/0021-deployment-owned-codex-extraction.md)) for both extraction roles using its own operator login, with no researcher
@@ -295,9 +299,9 @@ sheet, and JSON lists each disagreement beside `records` and `document` in a
 was read. The array is omitted when there are no Value Disagreements. Each entry's
 `record` is a zero-based index into `records` or `null` for `document`. In that
 object, `field` is the exported property name and `path` gives the sequence of
-JSON property names and zero-based list indices relative to that field. For example, `["a.b"]` addresses the
+JSON property names relative to that field. For example, `["a.b"]` addresses the
 literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
-addresses the entire field value. For a list of objects, `[0, "name"]` addresses the first item’s name. When an Article binds a canonical location or cited context to one alternative, Review and JSON export retain its source intervals with that reading. `part` is a dotted display label. An internal
+addresses the entire field value. `part` is a dotted display label. An internal
 path that cannot be resolved against the producing schema fails the JSON export.
 Typed columns and JSON fields stay typed. Individually approved and edited table cells appear on the XLSX `Evidence` sheet alongside their parent field rows, including fields with a Value Disagreement (unless the whole parent field is edited or rejected). A manually edited cell retains its extracted anchors in the extracted-evidence column. Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
 

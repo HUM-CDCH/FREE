@@ -1,5 +1,5 @@
 import { schemaPathNames, type SchemaNode } from "extraction/schema";
-import { alternativeSources, originPages, type DisagreementSource } from "extraction/value-disagreement";
+import { originPages } from "extraction/value-disagreement";
 import { createFieldRegistry, decisionWords, durableRecords, exportedValue, type DurableExportValue, type FieldRegistry } from "./durable.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -36,18 +36,17 @@ export function structuredValue(node: SchemaNode, value: unknown): unknown {
 export interface JsonDisagreementAlternative {
   readonly value: unknown;
   readonly readIn: string | null;
-  readonly evidence?: readonly DisagreementSource[];
 }
 
-/** One Value Disagreement on a field, object property or list element, paired with its review status and distinct readings. */
+/** One Value Disagreement on a field or nested object part, paired with its review status and distinct readings. */
 export interface JsonDisagreement {
   /** 0-based index into `records`, or `null` for a document-level (`document`) field. */
   readonly record: number | null;
   readonly field: string;
   /** Dotted display label for the disagreeing place. */
   readonly part: string;
-  /** JSON property names and list indices relative to `field`, or `[]` for the whole field value. */
-  readonly path: readonly (string | number)[];
+  /** JSON property names relative to `field`, or `[]` for the whole field value. */
+  readonly path: readonly string[];
   readonly review: string;
   readonly alternatives: readonly JsonDisagreementAlternative[];
 }
@@ -105,7 +104,6 @@ export function durableJsonResults(values: readonly DurableExportValue[], regist
           alternatives: entry.alternatives.map((alternative) => ({
             value: alternative.value,
             readIn: originPages(alternative.segments),
-            ...alternativeSources(value.evidence, [...value.path, ...path], alternative.value),
           })),
         };
       });

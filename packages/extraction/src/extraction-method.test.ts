@@ -152,21 +152,22 @@ test('Catalog always pins unified defaults and refuses retired methods and prefe
   assert.equal(JSON.stringify(canonicalExtractionSettings(reordered)), JSON.stringify(canonicalExtractionSettings({ catalog: { unified: { overlap: 0, headings: true } } })))
 })
 
-test('Pi history accepts strict version 2 pins while ordinary admission and retired version 1 stay refused', () => {
-  const settings = { pi: { version: 2, sdk: '1.7.0', contextTokens: 32768 } }
+test('Pi history accepts strict version 3 pins while ordinary admission and retired versions 1 and 2 stay refused', () => {
+  const settings = { pi: { version: 3, sdk: '1.7.0', contextTokens: 32768 } }
   assert.deepEqual(historicalSettings(settings, 'ARTICLE'), settings)
   const retiredV1 = { pi: { ...settings.pi, version: 1 } }
+  const retiredV2 = { pi: { ...settings.pi, version: 2 } }
   const retiredExtras = { pi: { ...settings.pi, tokenizer: 'ollama:qwen2.5:utf8-v1',
     resources: { modelDigest: 'a'.repeat(64), runnerDigest: 'b'.repeat(64), nodeVersion: 'v24.17.0', serverVersion: '0.12.0' },
     maxAttempts: 4, maxTokens: 131072,
   } }
-  for (const value of [retiredV1, retiredExtras]) {
+  for (const value of [retiredV1, retiredV2, retiredExtras]) {
     assert.throws(() => historicalSettings(value, 'ARTICLE'), ExtractionError)
   }
   assert.throws(() => historicalSettings(settings, 'CATALOG'), ExtractionError)
   assert.equal(canonicalIntent({models: null, settings}, 'ARTICLE'), null)
   assert.throws(() => extractionMethod('ARTICLE', null, settings), ExtractionError)
-  for (const delta of [{version: 1}, {version: 3}, {sdk: 'unknown'}, {contextTokens: 0}, {contextTokens: true}, {resources: {}}]) {
+  for (const delta of [{version: 1}, {version: 2}, {version: 4}, {sdk: 'unknown'}, {contextTokens: 0}, {contextTokens: true}, {resources: {}}]) {
     assert.throws(() => historicalSettings({pi: {...settings.pi, ...delta}}, 'ARTICLE'), ExtractionError)
   }
 })

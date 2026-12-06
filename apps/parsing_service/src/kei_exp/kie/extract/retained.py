@@ -53,132 +53,31 @@ def _item_key(value):
     return scalar_key(value)
 
 
-def _at(value, path):
-    for step in path:
-        if isinstance(step, int):
-            value = value[step] if isinstance(value, list) and step < len(value) else None
-        else:
-            value = value.get(step) if isinstance(value, dict) else None
-    return value
-
-
-def _leaf_choices(value, path, choices):
-    if isinstance(value, dict):
-        return {p: c for k, v in value.items() for p, c in _leaf_choices(v, (*path, k), choices).items()}
-    if isinstance(value, list):
-        return {p: c for i, v in enumerate(value) for p, c in _leaf_choices(v, (*path, i), choices).items()}
-    return {path: choices[path] if path in choices else ({_item_key(value)} if value is not None else set())}
-
-
-def _spans_map(links):
-    regions, owners = defaultdict(list), defaultdict(set)
-    for link in links:
-        path = tuple(link["path"][3:])
-        key = _item_key(link["alternativeValue"]) if "alternativeValue" in link else None
-        spans = (link.get("location") or {}).get("spans") or link.get("context") or ()
-        coords = [(s["segment"], s["start"], s["end"]) for s in spans]
-        regions[path, key].extend(coords)
-        if coords and len(path) >= 2 and isinstance(path[-2], int) and (link.get("location") or link.get("verbatim")):
-            owners[path[:-2], path[-1], tuple(coords)].add(path[-2])
-    return regions, owners
-
-
-def _match_item(earlier, item, source, destination, available, old_choices, new_choices, old_info, new_info):
-    old_spans, old_owners = old_info
-    new_spans, new_owners = new_info
-    incoming = _leaf_choices(item, source, new_choices)
-    best, best_score, tie = None, None, False
-    for i in available:
-        target = (*destination, i)
-        previous_item = earlier[i]
-        witnesses = 0
-        if isinstance(item, dict) and isinstance(previous_item, dict):
-            for field, value in item.items():
-                previous_value = previous_item.get(field)
-                p, q = (*target, field), (*source, field)
-                if (previous_value is None or value is None or isinstance(value, (list, dict))
-                        or p in old_choices or q in new_choices):
-                    continue
-                key = _item_key(value)
-                if key != _item_key(previous_value):
-                    continue
-                a = old_spans.get((p, key)) or old_spans.get((p, None), ())
-                b = new_spans.get((q, key)) or new_spans.get((q, None), ())
-                if (a and a == b
-                        and old_owners.get((p[:-2], p[-1], tuple(a))) == {p[-2]}
-                        and new_owners.get((q[:-2], q[-1], tuple(b))) == {q[-2]}):
-                    witnesses += 1
-        if witnesses:
-            score = (2, witnesses, 0)
-            if best_score is None or score > best_score:
-                best, best_score, tie = i, score, False
-            elif score == best_score:
-                tie = True
-            continue
-        saved = _leaf_choices(previous_item, target, old_choices)
-        matches = span_hits = disjoint = 0
-        for p, in_vals in incoming.items():
-            rel = p[len(source):]
-            q = (*target, *rel)
-            old_vals = saved.get(q, set())
-            if not in_vals or not old_vals:
-                continue
-            common = in_vals & old_vals
-            if not common:
-                if q not in old_choices and p not in new_choices and not any(isinstance(s, int) for s in rel):
-                    disjoint += 1
-                continue
-            matches += 1
-            for key in common:
-                a = old_spans.get((q, key)) or old_spans.get((q, None), ())
-                b = new_spans.get((p, key)) or new_spans.get((p, None), ())
-                if a and b:
-                    if any(s == t and x < v and u < y for s, x, y in a for t, u, v in b):
-                        span_hits += 1
-                    else:
-                        disjoint += 1
-        if matches and not disjoint:
-            score = (1 if span_hits else 0, span_hits, matches)
-            if best_score is None or score > best_score:
-                best, best_score, tie = i, score, False
-            elif score == best_score:
-                tie = True
-    return None if tie else best
-
-
 def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, reread: bool = False,
                        fresh_subtrees=None, matched_subtrees=None, historical_segments=frozenset(),
-                       item_segments=None, names=(), indexed=None, destination=()):
+                       item_segments=None, names=()):
     """Merge one adopted Article value. On request, record (reading path, published path) for each
     fresh or confirmed subtree. Only fresh subtrees supply token signals. Conflict paths use schema IDs."""
     if held and path in held:  # a carried Value Disagreement keeps its place empty
         if later is not None and later not in held[path]:
             conflicts.append({"path": list(path), "historical": None, "proposed": later})
-        elif matched_subtrees is not None and any(isinstance(step, int) for step in destination):
-            matched_subtrees.append((names, destination))
         return None
     if later is None:
         return earlier
     if earlier is None:
         if fresh_subtrees is not None:
-            fresh_subtrees.append((names, destination))
+            fresh_subtrees.append((names, names))
         return later
     if node["type"] == "object":
         return {child["name"]: merge_contribution(child, earlier.get(child["name"]), later.get(child["name"]),
                     conflicts, held, (*path, child["id"]), reread=reread,
                     fresh_subtrees=fresh_subtrees, matched_subtrees=matched_subtrees, names=(*names, child["name"]),
-                    historical_segments=historical_segments, item_segments=item_segments, indexed=indexed,
-                    destination=(*destination, child["name"]))
+                    historical_segments=historical_segments, item_segments=item_segments)
                 for child in node.get("children", [])}
     if node["type"] == "array":
         # A reread can account for each historical occurrence once, in any order.
         remaining = defaultdict(deque)
-        indexed_list = bool(indexed and (
-            any(p[:len(destination)] == destination and len(p) > len(destination) and isinstance(p[len(destination)], int) for p in indexed[0])
-            or any(p[:len(names)] == names and len(p) > len(names) and isinstance(p[len(names)], int) for p in indexed[1])
-        ))
-        available = dict.fromkeys(range(len(earlier))) if reread and indexed_list else {}
-        if reread and not indexed_list:
+        if reread:
             for index, item in enumerate(earlier):
                 remaining[_item_key(item)].append(index)
         merged = list(earlier)
@@ -186,81 +85,51 @@ def merge_contribution(node, earlier, later, conflicts, held=None, path=(), *, r
             source = (*names, i)
             segments = item_segments.get(source) if item_segments else None
             if reread and not (historical_segments and segments and segments.isdisjoint(historical_segments)):
-                if indexed_list:
-                    index = _match_item(earlier, item, source, destination, available, *indexed)
-                    available.pop(index, None)
-                else:
-                    matches = remaining.get(_item_key(item))
-                    index = matches.popleft() if matches else None
-                if index is not None:
-                    target = (*destination, index)
-                    if indexed_list and isinstance(item, dict) and node.get("children"):
-                        if matched_subtrees is not None:
-                            matched_subtrees.append((source, target))
-                        merged[index] = merge_contribution(
-                            {"type": "object", "children": node["children"]}, earlier[index], item, conflicts, held,
-                            (*path, str(index)), reread=True, fresh_subtrees=fresh_subtrees,
-                            matched_subtrees=matched_subtrees, historical_segments=historical_segments,
-                            item_segments=item_segments, names=source, indexed=indexed, destination=target)
-                    elif matched_subtrees is not None:
-                        matched_subtrees.append((source, target))
+                matches = remaining.get(_item_key(item))
+                if matches:
+                    index = matches.popleft()
+                    if matched_subtrees is not None:
+                        matched_subtrees.append((source, (*names, index)))
                     continue
             if fresh_subtrees is not None:
-                fresh_subtrees.append((source, (*destination, len(merged))))
+                fresh_subtrees.append((source, (*names, len(merged))))
             merged.append(item)
         return merged
     if later == earlier:
         if matched_subtrees is not None:
-            matched_subtrees.append((names, destination))
+            matched_subtrees.append((names, names))
         return earlier
     conflicts.append({"path":list(path),"historical":earlier,"proposed":later})
     return earlier
 
 
-def _reading_path(node, path):
-    names = []
-    for step in path:
-        if node["type"] == "array":
-            names.append(int(step))
-            node = {"type": "object", "children": node["children"]} if "children" in node else {"type": node["itemType"]}
-        else:
-            node = next(child for child in node["children"] if child["id"] == step)
-            names.append(node["name"])
-    return tuple(names)
+def _at(node, value, path):
+    """The value at a disagreeing place, by child IDs through objects."""
+    for child_id in path:
+        node = next(child for child in node["children"] if child["id"] == child_id)
+        value = value.get(node["name"]) if isinstance(value, dict) else None
+    return value
 
 
 def adopted(node, earlier, carried, later, fresh, *, reread: bool = False, fresh_subtrees=None,
-            matched_subtrees=None, historical_segments=frozenset(), item_segments=None, occurrence_links=((), ())):
-    """Retain historical disagreements. An appended or reordered item takes its published index."""
+            matched_subtrees=None, historical_segments=frozenset(), item_segments=None):
+    """An adopted document value, its disagreement and its historical proposals: a carried Value Disagreement stays as
+    it is until reprocessed and a fresh one fills only an empty place; any other new reading is proposed, as for any
+    value."""
     held = {tuple(entry["path"]): [a["value"] for a in entry["alternatives"]] for entry in carried}
-    conflicts, kept, incoming = [], [], []
-    fresh_subtrees = [] if fresh_subtrees is None else fresh_subtrees
-    matched_subtrees = [] if matched_subtrees is None else matched_subtrees
-    indexed = None
-    if reread and (carried or fresh):
-        old_choices = {_reading_path(node, e["path"]): {_item_key(a["value"]) for a in e["alternatives"]} for e in carried}
-        new_choices = {_reading_path(node, e["path"]): {_item_key(a["value"]) for a in e["alternatives"]} for e in fresh}
-        indexed = (old_choices, new_choices, _spans_map(occurrence_links[0]), _spans_map(occurrence_links[1]))
+    conflicts, kept = [], []
+    for entry in fresh:
+        place = tuple(entry["path"])
+        previous = None if place in held else _at(node, earlier, entry["path"])
+        if place not in held and previous is None:
+            kept.append(entry)
+        else:
+            conflicts += [{"path": entry["path"], "historical": previous, "proposed": a["value"]}
+                          for a in entry["alternatives"] if a["value"] not in held.get(place, [previous])]
     value = merge_contribution(node, earlier, later, conflicts, held, reread=reread, fresh_subtrees=fresh_subtrees,
                                matched_subtrees=matched_subtrees, historical_segments=historical_segments,
-                               item_segments=item_segments, indexed=indexed)
-    destinations = dict([*fresh_subtrees, *matched_subtrees])
-    for entry in fresh:
-        path = tuple(entry["path"])
-        names = _reading_path(node, path)
-        if any(isinstance(step, int) for step in names):
-            prefix = next((names[:n] for n in range(len(names), -1, -1) if names[:n] in destinations), None)
-            if prefix is None:
-                continue
-            names = (*destinations[prefix], *names[len(prefix):])
-            path = tuple(str(name) if isinstance(name, int) else step for name, step in zip(names, path))
-        previous = _at(earlier, names)
-        if path not in held and previous is None:
-            kept.append({**entry, "path": list(path)})
-        else:
-            incoming += [{"path": list(path), "historical": previous, "proposed": a["value"]}
-                          for a in entry["alternatives"] if a["value"] not in held.get(path, [previous])]
-    return value, [*carried, *kept], incoming + conflicts
+                               item_segments=item_segments)
+    return value, [*carried, *kept], conflicts
 
 
 def _adapt_evidence(old_node, node, old_evidence, record):
@@ -303,40 +172,19 @@ def _remap_adopted_links(links, record, node_name, subtrees):
     return entries
 
 
-def _adopted_evidence(old, node, record, links, fresh, matched, *, reading=None):
+def _adopted_evidence(old, node, record, links, fresh, matched):
     # A check of a partial Article root must see the adopted record attribution again.
     previous = [entry for entry in old.get("evidence", []) if not entry["producer"].get("partialRecord")]
     historical = _adapt_evidence(old["node"], node, previous, record)
     added = _remap_adopted_links(links, record, node["name"], fresh)
-    choices = {_reading_path(node, entry["path"]): [_item_key(a["value"]) for a in entry["alternatives"]]
-               for entry in old.get("disagreement", ())}
-    indexed = {path for path in choices if any(isinstance(i, int) for i in path)}
-    if matched:
+    if old["grounding"] == "provisional" and matched:
         covered = {tuple(entry["producer"]["path"]) for entry in historical}
-        for entry in _remap_adopted_links(links, record, node["name"], matched):
-            producer = entry["producer"]
-            path = tuple(producer["path"])
-            place = path[3:]
-            if place in indexed:
-                if "alternativeValue" not in producer:
-                    src, dst = next((src, dst) for src, dst in matched if place[:len(dst)] == dst)
-                    value = _at(reading, (*src, *place[len(dst):]))
-                    if _item_key(value) not in choices[place]:
-                        continue
-                    producer["alternativeValue"] = value
-                if _item_key(producer["alternativeValue"]) in choices[place]:
-                    added.append(entry)
-            elif old["grounding"] == "provisional" and path not in covered:
-                added.append(entry)
+        added.extend(entry for entry in _remap_adopted_links(links, record, node["name"], matched)
+                     if tuple(entry["producer"]["path"]) not in covered)
     unique = {}
     for entry in [*historical, *added]:
         producer = entry["producer"]
         key = (entry["anchorId"], tuple(producer["path"]), producer.get("segment"), producer.get("cell"))
-        support = producer.get("location") or producer.get("context")
-        if support and ("alternativeValue" in producer or tuple(producer["path"][3:]) in indexed):
-            key += (canonical(support),)
-        if "alternativeValue" in producer:
-            key += (canonical(producer["alternativeValue"]),)
         unique.setdefault(key, entry)
     return list(unique.values())
 
@@ -363,7 +211,7 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
     raw = selection["schemaTree"]
     schema = Schema.model_validate(raw)
     produced = set(fields)
-    fields = conform(fields, schema.nodes, disputed={tuple(d.get("names", ())) for d in disagreements})
+    fields = conform(fields, schema.nodes)
     source_revision = state["source"]["sourceRevisionId"]
     record_id = record_identity(source_revision, scope)
     old_snapshot = historical.get("snapshot") or {}
@@ -414,18 +262,11 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
                 if scope == "document":
                     fresh, matched = [], []
                     adopted_subtrees[node["id"]] = fresh
-                    reading = value
-                    occurrence_links = (), ()
-                    if reread and (old.get("disagreement") or disagreement):
-                        previous = _adapt_evidence(old["node"], node, old.get("evidence", ()), record)
-                        occurrence_links = ([entry["producer"] for entry in previous],
-                                            [link for link in links if tuple(link["path"][:3]) == ("records", record, node["name"])])
                     value, disagreement, conflicts = adopted(
                         node, adapt_value(old["node"], node, old["modelValue"]), old.get("disagreement", []),
                         value, disagreement, reread=reread, fresh_subtrees=fresh, matched_subtrees=matched,
-                        historical_segments=historical_segments, item_segments=reading_segments.get(node["name"]),
-                        occurrence_links=occurrence_links)
-                    evidence = _adopted_evidence(old, node, record, links, fresh, matched, reading=reading)
+                        historical_segments=historical_segments, item_segments=reading_segments.get(node["name"]))
+                    evidence = _adopted_evidence(old, node, record, links, fresh, matched)
                 if conflicts:
                     proposals[old["id"]] = {"selectionId":selection["id"],"historicalSnapshotId":old_snapshot["id"],"conflicts":conflicts}
                 if (not confirms_document and not confirms_article and value == old["modelValue"]
@@ -439,7 +280,7 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
         # grounded. A value published before the run completes stays
         # provisional even with its Evidence shown: adoption re-reads its record.
         grounded = bool(evidence) and node["type"] not in ("object", "array")
-        absent = complete or (scope != "document-fields" and node["name"] in produced)
+        absent = complete or (scope not in ("document", "document-fields") and node["name"] in produced)
         values.append({"id": digest([record_id, node["id"]]), "recordId": record_id, "fieldId": node["id"],
                        "path": ["records", record, node["name"]], "selectionId": selection["id"],
                        "schemaRevisionId": selection["schemaRevisionId"], "node": node, "modelValue": value,

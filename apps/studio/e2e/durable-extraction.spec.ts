@@ -1514,7 +1514,7 @@ test('Value Disagreements require explicit choices, survive reload, and export t
     await fixture.open();await openRailView(page,'Results')
     await page.getByRole('button',{name:/To check title Article title or Cited title/}).click()
     await expect(page.getByText('Different readings',{exact:true})).toBeVisible()
-    await expect(page.getByText('read in p. 3 · semantic support not checked')).toHaveCount(2)
+    await expect(page.getByText('read in p. 3 · not checked')).toHaveCount(2)
     await expect(page.getByRole('button',{name:'Approve',exact:true})).toHaveCount(0)
     const headers={Origin:new URL(page.url()).origin},root=`/api/extractions/${id}/durable`
     expect((await page.request.post(`${root}/finalize`,{headers,data:{snapshotVersion:1,feedbackVersion:0}})).status()).toBe(422)

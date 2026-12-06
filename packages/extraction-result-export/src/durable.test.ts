@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SchemaNode } from "extraction/schema";
-import { reviewedLinks } from "extraction/value-disagreement";
 import {
   buildDurableEvidenceTable,
-  buildDurableDisagreementsTable,
   buildDurableExportTable,
   conform,
   createFieldRegistry,
@@ -220,19 +218,6 @@ test('chosen values stay typed and exported with their review status',()=> {
     assert.equal(buildDurableEvidenceTable([decided]).rows[0]['Reviewed value'],action==='REJECTED'?null:1827);
   }
 });
-test('a historical unbound source stays in extracted evidence after a reading is chosen', () => {
-  const prior = disputed(year);
-  const [row] = buildDurableEvidenceTable([{
-    ...prior,
-    links: [{ resultPath: prior.path, evidenceAnchorId: "a_p3_s0" }, { evidenceAnchorId: "a_p9_s1" }],
-    correction: { decision: { action: "APPROVED", value: 1827, choices: [{ path: [], value: 1827 }] } },
-  }]).rows;
-  assert.equal(row["Reviewed value"], 1827);
-  assert.equal(row["Extracted evidence anchors"], "a_p3_s0, a_p9_s1");
-  assert.equal(row["Evidence anchors"], null);
-  assert.equal(row.Evidence, "Not checked");
-});
-
 test('generated review columns never overwrite actual field names, even across a batch registry',()=> {
   const values=[disputed(),saved(1,{id:'actual',name:'title (review)',type:'string'},'Actual field')];
   const table=buildDurableExportTable(values,root);
@@ -326,58 +311,4 @@ test("exports both individual decisions beside a chosen reading and keeps the or
     ["entry.finds.0.name", "Approved", "Ring", null, "a_p1_s1", "a_p1_s1"],
     ["entry.finds.0.count", "Edited", 2, 3, null, "a_p1_s2"],
   ]);
-});
-
-test("undecided and rejected readings retain extracted sources without receiving a reviewed anchor", () => {
-  const prior = disputed(year);
-  const links = [1827, 1828].map((alternativeValue, i) => ({
-    evidenceAnchorId: "a_p1_s" + i, resultPath: prior.path, alternativeValue,
-  }));
-  const evidence: DurableExportValue["evidence"] = links.map((link, i) => ({
-    anchorId: link.evidenceAnchorId, occurrenceIds: [],
-    producer: { path: [...prior.path], segment: "p1_s" + i, page: 1, bbox_pt: null, verbatim: true,
-      linked_by: "model", alternativeValue: link.alternativeValue,
-      location: { raw: String(link.alternativeValue), spans: [{ segment: "p1_s" + i, start: 0, end: 4 }] } },
-  }));
-  for (const correction of [null, decided("PENDING").correction, decided("REJECTED").correction]) {
-    const value: DurableExportValue = { ...prior, links, evidence, correction };
-    assert.deepEqual(reviewedLinks(value), []);
-    const [row] = buildDurableEvidenceTable([value]).rows;
-    assert.equal(row["Evidence anchors"], null);
-    assert.equal(row["Extracted evidence anchors"], "a_p1_s0, a_p1_s1");
-    assert.equal(row.Evidence, "Not checked");
-    const readings = buildDurableDisagreementsTable([value]).rows;
-    assert.deepEqual(readings.map(reading => [reading.Value, reading.Evidence]), [
-      [1827, "Source evidence linked"], [1828, "Source evidence linked"],
-    ]);
-  }
-  const chosen = { ...prior, links, evidence, correction: {
-    decision: { action: "APPROVED" as const, value: 1828, choices: [{ path: [], value: 1828 }] },
-  }};
-  assert.deepEqual(reviewedLinks(chosen), [links[1]]);
-  assert.equal(buildDurableEvidenceTable([chosen]).rows[0]["Evidence anchors"], "a_p1_s1");
-});
-
-test("a composite distinguishes evidence for a sibling from evidence for the chosen reading", () => {
-  const node: SchemaNode = { id: "entry", name: "entry", type: "object", children: [year, title] };
-  const path = ["records", 0, "entry"];
-  const yearPath = [...path, "year"], titlePath = [...path, "title"];
-  const earlier = { resultPath: yearPath, evidenceAnchorId: "a_p1_s0", alternativeValue: 1827 };
-  const sibling = { resultPath: titlePath, evidenceAnchorId: "a_p1_s1" };
-  const prior = saved(0, node, { year: null, title: "Record" }, {
-    links: [earlier, sibling],
-    disagreement: [{ path: ["year"], alternatives: [1827, 1828].map(value => ({ value, segments: ["p1_s0"] })) }],
-  });
-  const approve = (choice: number): DurableExportValue => ({ ...prior, correction: { decision: {
-    action: "APPROVED", choices: [{ path: ["year"], value: choice }], value: { title: "Record", year: choice },
-  }}});
-  for (const value of [prior, approve(1828)]) {
-    assert.deepEqual(reviewedLinks(value), [sibling]);
-    const [row] = buildDurableEvidenceTable([value]).rows;
-    assert.equal(row["Evidence anchors"], sibling.evidenceAnchorId);
-    assert.equal(row["Extracted evidence anchors"], "a_p1_s0, a_p1_s1");
-    assert.equal(row.Evidence, "Source evidence for other parts only");
-  }
-  assert.equal(buildDurableEvidenceTable([approve(1827)]).rows[0].Evidence, "Source evidence linked");
-  assert.deepEqual(reviewedLinks({ ...prior, ...decided("REJECTED") }), []);
 });

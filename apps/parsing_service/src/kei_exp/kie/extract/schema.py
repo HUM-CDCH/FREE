@@ -247,45 +247,26 @@ def evidence_policy(nodes: Sequence[Node], path: Sequence[str | int]) -> Evidenc
     return policy
 
 
-def conform(value: Any, nodes: Sequence[Node], *, disputed=frozenset()) -> dict:
+def conform(value: Any, nodes: Sequence[Node]) -> dict:
     """A model's answer restricted to the schema: fields in schema order, unknown keys dropped, missing or
     empty values null, arrays and objects conformed the same way."""
     given = value if isinstance(value, dict) else {}
-    return {node.name: _conform_field(given.get(node.name), node, (node.name,), disputed) for node in nodes}
+    return {node.name: _conform_field(given.get(node.name), node) for node in nodes}
 
 
-def _conform_field(value: Any, node: Node, path=(), disputed=frozenset()) -> Any:
+def _conform_field(value: Any, node: Node) -> Any:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if node.type == "array":
         if not isinstance(value, list):
             return None
-        # A reviewed array index and its evidence address the original occurrence, including preceding empty slots.
-        last_fixed = max((p[len(path)] for p in disputed if p[:len(path)] == path and len(p) > len(path)
-                          and isinstance(p[len(path)], int)), default=-1)
-        if last_fixed >= 0:
-            populated = (lambda v: isinstance(v, dict)) if node.item_type is None else (
-                lambda v: v is not None and (not isinstance(v, str) or v.strip()))
-            # Keep indices up to the last addressable occurrence. Trailing blanks have no review or evidence target.
-            last = max((i for i, member in enumerate(value) if populated(member)), default=-1)
-            value = value[:max(last, last_fixed) + 1]
         if node.item_type is not None:
-            kept = [item if item is not None and (not isinstance(item, str) or item.strip()) else None for item in value]
-            if last_fixed < 0:
-                kept = [item for item in kept if item is not None]
+            kept = [item for item in value if item is not None and not (isinstance(item, str) and not item.strip())]
         else:
-            kept = []
-            for i, item in enumerate(value):
-                if not isinstance(item, dict):
-                    if last_fixed < 0:
-                        continue
-                    item = {}
-                kept.append({child.name: _conform_field(item.get(child.name), child, (*path, i, child.name), disputed)
-                             for child in node.children or ()})
+            kept = [conform(item, node.children or []) for item in value if isinstance(item, dict)]
         return kept or None
     if node.type == "object":
-        return ({child.name: _conform_field(value.get(child.name), child, (*path, child.name), disputed)
-                 for child in node.children or ()} if isinstance(value, dict) else None)
+        return conform(value, node.children or []) if isinstance(value, dict) else None
     return value
 
 

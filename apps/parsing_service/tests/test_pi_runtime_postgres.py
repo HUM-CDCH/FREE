@@ -6,7 +6,7 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
-from kei_exp.kie.extract.pi_tools import ArticlePiTools
+from kei_exp.kie.extract.pi_values import compile_record
 from kei_exp.kie.extract.retained import publish_final
 from kei_exp.kie.extract.schema import Schema
 from kei_exp.workflows.coordination import CoordinationPool, Lease
@@ -24,7 +24,7 @@ TREE = {"recordDescription": "Article", "recordScope": "document", "schemaNodes"
 def admitted(database):
     ids = {name: str(uuid4()) for name in ("extraction", "project", "selection", "attempt", "revision", "source")}
     return seed(database, "fixture", ids=ids, strategy="ARTICLE", schema=TREE,
-                method={"pi": {"version": 2, "sdk": "1.7.0", "contextTokens": 8192}},
+                method={"pi": {"version": 3, "sdk": "1.7.0", "contextTokens": 8192}},
                 options={"strategy": "article"}, content_digest="d1")
 
 
@@ -65,15 +65,21 @@ def test_mid_run_atomic_publication_survives_pause_without_finalizing_or_losing_
     try:
         with Lease(pool, ids["extraction"], ids["attempt"]) as lease, psycopg.connect(database, autocommit=True) as db:
             source = replace(evidence(passages(["A title"])), generation=lease.state["source"]["generation"])
-            domain = ArticlePiTools(source, Schema.model_validate(TREE))
-            domain.execute("read", {"segment": "p1_s0"})
-            domain.execute("propose", {"items": [
-                {"path": ["t"], "value": "A", "ungroundedReason": "unlocated"},
-                {"path": ["d"], "value": "B", "ungroundedReason": "unlocated"},
-            ]})
-            progress = {"runtime": "pi-native-session-v2", "attemptId": lease.attempt,
-                        "sourceName": source.source_name, "state": domain.dump_state()}
-            payload = {**domain.artifact(final=False), "piProgress": progress}
+            schema = Schema.model_validate(TREE)
+            compiled = compile_record({"title": "A", "documentTitle": "B"}, schema, source)
+            produced = compiled.record_field_ids | compiled.document_field_ids
+            partial_fields = {n.name: compiled.fields[n.name] for n in schema.nodes if n.id in produced}
+            progress = {"runtime": "pi-native-session-v3", "attemptId": lease.attempt,
+                        "sourceName": source.source_name,
+                        "pagesOpened": [1], "totalPages": [1], "state": compiled.raw}
+            payload = {
+                "strategy": "article",
+                "records": [partial_fields],
+                "evidence": compiled.links,
+                "disagreements": [],
+                "completeness": {"processing": False},
+                "piProgress": progress,
+            }
             publish_final(lease, payload, final=False)
             first = lease.call("read_latest_snapshot")
             assert "finalizedAttempt" not in first["coverage"]

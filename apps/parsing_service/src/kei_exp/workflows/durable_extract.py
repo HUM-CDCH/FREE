@@ -388,7 +388,7 @@ def run_pi_attempt(extraction: str, attempt: str) -> dict | None:
             pin, options = selection["method"]["pi"], selection["resolved"]["options"]
             models = selection["method"].get("models")
             if (not isinstance(pin, dict) or set(pin) != {"version", "sdk", "contextTokens"}
-                    or type(pin.get("version")) is not int or pin["version"] != 2 or pin.get("sdk") != "1.7.0"
+                    or type(pin.get("version")) is not int or pin["version"] != 3 or pin.get("sdk") != "1.7.0"
                     or type(pin.get("contextTokens")) is not int or not 1 <= pin["contextTokens"] <= 999_999_999
                     or selection["ordinal"] != 1 or lease.state["generation"] != 1
                     or options.get("strategy") != "article" or selection["schemaTree"].get("recordScope") != "document"

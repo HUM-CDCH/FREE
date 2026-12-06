@@ -658,7 +658,20 @@ export function renderNginxLocations(template, values) {
 // include, operator notes) do not mark the inputs dirty.
 export const BUILD_REVISIONS = Object.freeze({
   FREE_REVISION_STUDIO: ['.'],
-  FREE_REVISION_PARSING: ['apps/parsing_service'],
+  FREE_REVISION_PARSING: [
+    'apps/parsing_service',
+    'packages/pi-extraction',
+    'pnpm-lock.yaml',
+    'pnpm-workspace.yaml',
+    'package.json',
+  ],
+})
+
+const SERVICE_BUILD_REVISIONS = Object.freeze({
+  studio: BUILD_REVISIONS.FREE_REVISION_STUDIO,
+  parsing_service: BUILD_REVISIONS.FREE_REVISION_PARSING,
+  parsing_worker: BUILD_REVISIONS.FREE_REVISION_PARSING,
+  eval_watcher: BUILD_REVISIONS.FREE_REVISION_PARSING,
 })
 
 export function buildRevision(paths, execute = run) {
@@ -670,15 +683,17 @@ export function buildRevision(paths, execute = run) {
   return `${commit.stdout.trim()}${dirty ? '-dirty' : ''}`
 }
 
-// Built services with their build inputs (context plus Dockerfile) as
-// checkout-relative paths, from `docker compose config --format json`.
+// Built services with their tracked build-revision inputs as checkout-relative
+// paths, from `docker compose config --format json`.
 export function builtServices(composeConfigJson, root = ROOT) {
   return Object.entries(JSON.parse(composeConfigJson).services)
     .filter(([, service]) => service.build)
     .map(([service, { build }]) => ({
       service,
-      paths: [build.context, ...(build.dockerfile ? [resolve(build.context, build.dockerfile)] : [])]
-        .map((path) => relative(root, resolve(root, path)) || '.'),
+      paths: SERVICE_BUILD_REVISIONS[service]
+        ? [...SERVICE_BUILD_REVISIONS[service]]
+        : [build.context, ...(build.dockerfile ? [resolve(build.context, build.dockerfile)] : [])]
+            .map((path) => relative(root, resolve(root, path)) || '.'),
     }))
 }
 

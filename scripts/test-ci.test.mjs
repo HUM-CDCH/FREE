@@ -246,7 +246,8 @@ describe('verify workflow', () => {
     for (const database of ['free_test_extraction', 'free_test_parsing'])
       assert.match(job('verify'), new RegExp(`createdb --username postgres ${database}$`, 'm'))
     // The durable lifecycle and recovery checks run their Python side in the worker image they name by default.
-    assert.match(job('verify'), /run: docker build --tag free-parsing_worker apps\/parsing_service$/m)
+    assert.match(job('verify'), /run: docker build --tag free-parsing_worker --file apps\/parsing_service\/Dockerfile \.$/m)
+    assert.match(job('verify'), /\bripgrep\b/m)
     assert.ok(job('verify').indexOf('free-parsing_worker') < job('verify').indexOf('pnpm test:ci'))
   })
 })

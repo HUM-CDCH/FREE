@@ -1,33 +1,46 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { computeCompactionSettings, confinePath, redactError } from './session.ts'
 
-const tools = ['propose', 'finish'].map((name) => ({
-  name,
-  description: name,
-  parameters: {
-    type: 'object',
-    properties: { value: { type: 'string' } },
-    required: ['value'],
-    additionalProperties: false,
-  },
-}))
-const feedback = (text, finished = false) => ({
-  content: [{ type: 'text', text }],
-  details: { finished },
-})
-const call = (name, id, args = { value: '𐀀é\u2028text' }) => ({ name, id, args })
+function hasRgBinary() {
+  const probe = spawnSync('rg', ['--version'], { stdio: 'ignore' })
+  return !probe.error && probe.status === 0
+}
 
-async function fixture(t) {
-  const directory = await mkdtemp(join(tmpdir(), 'free-pi-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+const HAS_RG = hasRgBinary()
+
+const call = (name, id, args) => ({ name, id, args })
+
+async function fixture(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'free-pi-v3-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  const workDir = join(root, 'work')
+  const agentDir = join(root, 'agent')
+  const runDir = join(root, 'run')
+  await mkdir(workDir, { recursive: true })
+  await mkdir(agentDir, { recursive: true })
+  await mkdir(runDir, { recursive: true })
+
+  await writeFile(
+    join(workDir, 'pages-001-002.txt'),
+    '@1 [page 1, Title] Study on Alpine Flora\n@2 [page 2, Text] Sample size was 42 specimens.\n',
+    'utf8',
+  )
+  await writeFile(
+    join(workDir, 'pages-003-004.txt'),
+    '@3 [page 3, Text] Author: Dr. Elena Rossi.\n@4 [page 4, Text] Keyword: 𐀀é\u2028text.\n',
+    'utf8',
+  )
+
   const waiting = []
   const queued = []
   const requests = []
@@ -35,39 +48,37 @@ async function fixture(t) {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-    const data = (choices, more = {}) => res.write('data: ' + JSON.stringify({
-      id: 'response-' + requests.length,
-      object: 'chat.completion.chunk',
-      created: 1,
-      model: 'local',
-      choices,
-      ...more,
-    }) + '\n\n')
+    const data = (choices, more = {}) =>
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            id: 'response-' + requests.length,
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: 'local',
+            choices,
+            ...more,
+          }) +
+          '\n\n',
+      )
     const request = {
       body,
-      beginStream() {
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
-        res.flushHeaders()
-        return {
-          piece(text) { data([{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }]) },
-          end() {
-            data([{ index: 0, delta: {}, finish_reason: 'stop' }])
-            data([], { usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } })
-            res.end('data: [DONE]\n\n')
-          },
-        }
-      },
-      answer(calls = [], text = 'Done', usage = {}, finishReason = calls.length ? 'tool_calls' : 'stop') {
+      answer(calls = [], text = 'Done.', usage = {}, finishReason = calls.length ? 'tool_calls' : 'stop') {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         const delta = calls.length
-          ? { role: 'assistant', tool_calls: calls.map((c, index) => ({
-              index, id: c.id, type: 'function',
-              function: { name: c.name, arguments: JSON.stringify(c.args) },
-            })) }
+          ? {
+              role: 'assistant',
+              tool_calls: calls.map((c, index) => ({
+                index,
+                id: c.id,
+                type: 'function',
+                function: { name: c.name, arguments: JSON.stringify(c.args) },
+              })),
+            }
           : { role: 'assistant', content: text }
         data([{ index: 0, delta, finish_reason: null }])
         data([{ index: 0, delta: {}, finish_reason: finishReason }])
-        data([], { usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, ...usage } })
+        data([], { usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135, ...usage } })
         res.end('data: [DONE]\n\n')
       },
       error(status, message = 'temporary unavailable') {
@@ -81,22 +92,52 @@ async function fixture(t) {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  t.after(() => { server.closeAllConnections(); server.close() })
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(() => resolve()))
+  })
+
+  const extractionId = options.extractionId ?? '11111111-1111-4111-8111-111111111111'
+  const selectionId = options.selectionId ?? '22222222-2222-4222-8222-222222222222'
   const start = {
     type: 'start',
-    instructions: 'Extract values with propose; call finish alone after all values are saved.',
-    prompt: 'Read the source. Saved values are authoritative; resume unfinished work.',
+    workDir,
+    agentDir,
+    runDir,
+    pageFiles: ['pages-001-002.txt', 'pages-003-004.txt'],
+    extractionId,
+    selectionId,
     model: {
-      id: 'local', baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
-      contextWindow: 65536, maxTokens: 512, timeoutMs: 2000,
+      id: 'local',
+      baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+      maxTokens: 4096,
+      contextTokens: 32768,
     },
-    tools,
-    sessionPath: join(directory, 'session', 'selection.jsonl'),
+    systemPrompt: options.systemPrompt ?? 'Extract all schema fields from pages-*.txt.',
+    userMessage: options.userMessage ?? 'Read the source files and save all schema fields you find.',
   }
+
   return {
-    directory, start, requests,
-    request: () => queued.length ? Promise.resolve(queued.shift()) : new Promise((resolve) => waiting.push(resolve)),
-    journal: async () => (await readFile(start.sessionPath, 'utf8')).trim().split('\n').map(JSON.parse),
+    root,
+    workDir,
+    agentDir,
+    runDir,
+    sessionDir: join(runDir, '.pi', extractionId, selectionId),
+    start,
+    requests,
+    request: () => (queued.length ? Promise.resolve(queued.shift()) : new Promise((resolve) => waiting.push(resolve))),
+    async journals() {
+      const files = (await readdir(join(runDir, '.pi', extractionId, selectionId))).filter((f) => f.endsWith('.jsonl'))
+      return Promise.all(
+        files.map(async (file) => ({
+          file,
+          entries: (await readFile(join(runDir, '.pi', extractionId, selectionId, file), 'utf8'))
+            .trim()
+            .split('\n')
+            .map(JSON.parse),
+        })),
+      )
+    },
   }
 }
 
@@ -112,390 +153,432 @@ async function* records(stream) {
   }
 }
 
-function worker(t, fixture, overrides = {}) {
+function worker(t, f, overrides = {}) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./session.ts', import.meta.url))], {
-    cwd: fixture.directory,
+    cwd: f.root,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   let stderr = ''
-  child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text })
+  child.stderr.setEncoding('utf8').on('data', (text) => {
+    stderr += text
+  })
   const closed = once(child, 'close')
-  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL') })
   const lines = records(child.stdout)
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill('SIGKILL')
+      await closed.catch(() => {})
+    }
+    child.stdin.destroy()
+    child.stdout.destroy()
+    child.stderr.destroy()
+    await lines.return?.().catch(() => {})
+  })
   const send = (payload) => child.stdin.write(JSON.stringify(payload) + '\n')
-  send({ ...fixture.start, ...overrides })
+  const startPayload = {
+    ...f.start,
+    ...overrides,
+    model: { ...f.start.model, ...(overrides.model ?? {}) },
+  }
+  send(startPayload)
   return {
     async read(type) {
       const line = await lines.next()
       assert.equal(line.done, false, 'unexpected worker exit: ' + stderr)
       const message = line.value
-      assert.equal(message.type, type, message.error)
+      assert.equal(message.type, type, message.error ?? JSON.stringify(message))
       return message
     },
-    reply(message, result) { send({ id: message.id, result }) },
-    fail(message) { send({ id: message.id, error: '429 Application write failed' }) },
-    async boundary(stop = false, guidance) { this.reply(await this.read('boundary'), { stop, guidance }) },
-    async done(reason) {
-      assert.equal((await this.read('done')).stopReason, reason)
+    reply(payload) {
+      send(payload)
+    },
+    async boundary(type = 'continue', includeId = true) {
+      const msg = await this.read('boundary')
+      send(includeId ? { type, id: msg.id } : { type })
+      return msg
+    },
+    async done(expectedReason) {
+      const msg = await this.read('done')
+      assert.equal(msg.stopReason, expectedReason)
       assert.deepEqual(await closed, [0, null], stderr)
+      return msg
     },
-    async kill() {
-      child.kill('SIGKILL')
-      assert.deepEqual(await closed, [null, 'SIGKILL'])
+    disconnect() {
+      child.stdin.end()
     },
-    disconnect() { child.stdin.end() },
     closed,
   }
 }
 
-test('native provider keeps one session across turns and exposes only FREE tools and instructions', { timeout: 20000 }, async (t) => {
+test('PI_OFFLINE=1 is set and compaction budget follows 32K SDK formula', () => {
+  assert.equal(process.env.PI_OFFLINE, '1')
+  assert.deepEqual(computeCompactionSettings(16384, 32768), {
+    maxTokens: 4096,
+    reserveTokens: 9216,
+    keepRecentTokens: 4096,
+  })
+  assert.deepEqual(computeCompactionSettings(2048, 32768), {
+    maxTokens: 2048,
+    reserveTokens: 7168,
+    keepRecentTokens: 4096,
+  })
+  assert.throws(() => computeCompactionSettings(0, 32768), /maxTokens/i)
+  assert.throws(() => computeCompactionSettings(4096, 4), /contextTokens/i)
+})
+
+test('confinePath rejects escapes, prefixes, backslashes, Unicode spaces, and symlinks', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'free-pi-confine-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const workDir = join(root, 'work')
+  const outsideDir = join(root, 'outside')
+  await mkdir(workDir, { recursive: true })
+  await mkdir(join(workDir, 'sub'), { recursive: true })
+  await mkdir(outsideDir, { recursive: true })
+  await writeFile(join(workDir, 'pages-001-002.txt'), 'ok\n', 'utf8')
+  await writeFile(join(outsideDir, 'secret.txt'), 'secret\n', 'utf8')
+  await writeFile(join(workDir, 'Capture d\u2019ecran.txt'), 'ok\n', 'utf8')
+
+  const realWorkDir = realpathSync(workDir)
+
+  assert.equal(confinePath('pages-001-002.txt', realWorkDir, { mustExist: true }), 'pages-001-002.txt')
+  assert.equal(confinePath('./pages-001-002.txt', realWorkDir, { mustExist: true }), 'pages-001-002.txt')
+  assert.equal(confinePath('.', realWorkDir, { allowDot: true, mustExist: true }), '.')
+
+  for (const badPath of [
+    '',
+    '   ',
+    ' pages-001-002.txt',
+    'pages-001-002.txt\0.txt',
+    'pages-001-002\u00A0.txt',
+    '@pages-001-002.txt',
+    '@/etc/passwd',
+    '~/secret.txt',
+    '~',
+    'file:///etc/passwd',
+    'FILE://localhost/etc/passwd',
+    'C:\\secret.txt',
+    'C:pages-001-002.txt',
+    'sub\\file.txt',
+    '/etc/passwd',
+    '../outside/secret.txt',
+    '../work/pages-001-002.txt',
+    'sub/../../outside/secret.txt',
+    '..',
+    'Capture d\'ecran.txt',
+  ]) {
+    assert.throws(() => confinePath(badPath, realWorkDir, { mustExist: true }), 'expected rejection for ' + badPath)
+  }
+
+  assert.throws(() => confinePath('.', realWorkDir), /file inside workspace/i)
+
+  // Directory symlink / junction pointing outside workspace
+  const dirLink = join(workDir, 'escape-dir')
+  await symlink(outsideDir, dirLink, process.platform === 'win32' ? 'junction' : 'dir')
+  assert.throws(() => confinePath('escape-dir/secret.txt', realWorkDir, { mustExist: true }), /symlink|outside/i)
+  assert.throws(() => confinePath('escape-dir/new.txt', realWorkDir), /symlink|outside/i)
+
+  // File symlink (if host permits unprivileged file symlinks)
+  let createdFileSymlink = false
+  try {
+    await symlink(join(workDir, 'pages-001-002.txt'), join(workDir, 'alias.txt'), 'file')
+    createdFileSymlink = true
+  } catch (err) {
+    if (err?.code !== 'EPERM') throw err
+  }
+  if (createdFileSymlink) {
+    assert.throws(() => confinePath('alias.txt', realWorkDir, { mustExist: true }), /symlink/i)
+  }
+})
+
+test('runner exposes only [read, grep, save], excludes bash/find/ls/write/edit, sends samplingParams/max_tokens, ignores workspace extensions/AGENTS.md, and tracks openedFiles', { timeout: 30000 }, async (t) => {
   const f = await fixture(t)
-  await mkdir(join(f.directory, '.pi', 'extensions'), { recursive: true })
-  await writeFile(join(f.directory, '.pi', 'extensions', 'untrusted.ts'), 'throw new Error("OPERATOR_ONLY");')
-  await writeFile(join(f.directory, 'AGENTS.md'), 'OPERATOR_ONLY instructions')
+  await mkdir(join(f.workDir, '.pi', 'extensions'), { recursive: true })
+  await writeFile(join(f.workDir, '.pi', 'extensions', 'untrusted.ts'), 'throw new Error("OPERATOR_ONLY");')
+  await writeFile(join(f.workDir, 'AGENTS.md'), 'OPERATOR_ONLY instructions')
+  await mkdir(join(f.agentDir, 'skills', 'bad'), { recursive: true })
+  await writeFile(join(f.agentDir, 'skills', 'bad', 'SKILL.md'), 'OPERATOR_ONLY skill')
+  await writeFile(join(f.workDir, 'notes.txt'), 'not a page file\n', 'utf8')
+
   const w = worker(t, f)
-  await w.boundary(false, 'Current example: a date is written day-month-year.')
   const first = await f.request()
   assert.equal(first.body.model, 'local')
-  assert.deepEqual(first.body.tools.map((tool) => tool.function.name), ['propose', 'finish'])
-  assert.equal(JSON.stringify(first.body).includes('OPERATOR_ONLY'), false)
-  assert.match(JSON.stringify(first.body.messages), /Current example/)
-  first.answer([call('propose', 'first'), call('propose', 'second')])
-  const firstTool = await w.read('tool')
-  assert.equal(firstTool.toolCallId, 'first')
-  assert.equal(firstTool.args.value, '𐀀é\u2028text')
-  w.reply(firstTool, feedback('canonical first'))
-  const secondTool = await w.read('tool')
-  assert.equal(secondTool.toolCallId, 'second')
-  w.reply(secondTool, feedback('canonical second'))
-  await w.boundary(false, '')
-  const next = await f.request()
-  assert.deepEqual(next.body.messages.filter((m) => m.role === 'tool').map((m) => m.content), ['canonical first', 'canonical second'])
-  assert.equal(JSON.stringify(next.body.messages).includes('Current example'), false)
-  next.answer([call('finish', 'finish')])
-  w.reply(await w.read('tool'), feedback('saved', true))
-  await w.done('finish')
-  assert.equal(f.requests.length, 2)
-  assert.equal((await f.journal()).filter((e) => e.message?.role === 'assistant').length, 2)
-  assert.equal(JSON.stringify(await f.journal()).includes('Current example'), false)
-})
-
-test('a pending control intent starts no inference', { timeout: 10000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f)
-  await w.boundary(true)
-  await w.done('boundary')
-  assert.equal(f.requests.length, 0)
-})
-
-test('Pause drains the admitted turn and every tool before preventing the next request', { timeout: 15000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f)
-  await w.boundary()
-  const request = await f.request()
-  // The host records Pause while inference is in progress, then lets it finish.
-  request.answer([call('propose', 'a'), call('propose', 'b')])
-  const saved = []
-  for (const id of ['a', 'b']) {
-    const operation = await w.read('tool')
-    saved.push(operation.toolCallId)
-    assert.equal(operation.toolCallId, id)
-    w.reply(operation, feedback('saved ' + id))
+  assert.deepEqual(
+    first.body.tools.map((tool) => tool.function.name),
+    ['read', 'grep', 'save'],
+  )
+  for (const forbidden of ['bash', 'find', 'ls', 'powershell', 'write', 'edit']) {
+    assert.equal(first.body.tools.some((tool) => tool.function.name === forbidden), false)
   }
-  await w.boundary(true)
-  await w.done('boundary')
-  assert.deepEqual(saved, ['a', 'b'])
-  assert.equal(f.requests.length, 1)
-  assert.equal((await f.journal()).filter((e) => e.message?.role === 'toolResult').length, 2)
+  assert.equal(first.body.temperature, 0)
+  assert.deepEqual(first.body.chat_template_kwargs, { enable_thinking: false })
+  assert.equal(first.body.parallel_tool_calls, false)
+  assert.equal(first.body.max_tokens, 4096)
+  assert.equal(first.body.max_completion_tokens, undefined)
+  assert.equal(JSON.stringify(first.body).includes('OPERATOR_ONLY'), false)
+  assert.equal(first.body.messages[0].role, 'system')
+  assert.equal(first.body.messages[0].content.includes('Extract all schema fields from pages-*.txt.'), true)
+
+  first.answer([
+    call('read', 'r1', { path: './pages-001-002.txt' }),
+    call('read', 'r-nonpage', { path: 'notes.txt' }),
+    call('read', 'r-bad', { path: '../outside.txt' }),
+    call('write', 'w-excluded', { path: 'tamper.txt', content: 'nope' }),
+    call('edit', 'e-excluded', { path: 'pages-001-002.txt', edits: [{ oldText: 'Study', newText: 'No' }] }),
+    call('save', 's1', { items: [{ path: 'title', value: 'Study on Alpine Flora', sources: ['@1'] }] }),
+  ])
+
+  const toolMsg = await w.read('tool')
+  assert.equal(toolMsg.name, 'save')
+  assert.deepEqual(toolMsg.args, {
+    items: [{ path: 'title', value: 'Study on Alpine Flora', sources: ['@1'] }],
+  })
+  w.reply({
+    type: 'tool_result',
+    id: toolMsg.id,
+    ok: true,
+    text: 'Saved title.',
+    details: { saved: ['title'] },
+  })
+
+  const b1 = await w.boundary('continue')
+  assert.equal(b1.turnIndex, 0)
+  assert.deepEqual(b1.openedFiles, ['pages-001-002.txt'])
+
+  const second = await f.request()
+  const toolMessages = second.body.messages.filter((m) => m.role === 'tool')
+  assert.match(toolMessages.find((m) => m.tool_call_id === 'r1').content, /Study on Alpine Flora/)
+  assert.match(toolMessages.find((m) => m.tool_call_id === 'r-bad').content, /escapes workspace/i)
+  assert.match(toolMessages.find((m) => m.tool_call_id === 'w-excluded').content, /not found|unknown|available/i)
+  assert.match(toolMessages.find((m) => m.tool_call_id === 'e-excluded').content, /not found|unknown|available/i)
+  assert.equal(toolMessages.find((m) => m.tool_call_id === 's1').content, 'Saved title.')
+
+  second.answer([
+    call('read', 'r2', { path: 'pages-003-004.txt' }),
+    call('save', 's2', { items: [{ path: 'keyword', value: '𐀀é\u2028text', sources: ['@4'] }] }),
+  ])
+  const toolMsg2 = await w.read('tool')
+  assert.equal(toolMsg2.args.items[0].value, '𐀀é\u2028text')
+  w.reply({ type: 'tool_result', id: toolMsg2.id, ok: true, text: 'Saved keyword.' })
+  await w.boundary('continue')
+
+  const third = await f.request()
+  third.answer([], 'All extracted.')
+  await w.boundary('continue')
+
+  const done = await w.done('stop')
+  assert.deepEqual(done.openedFiles, ['pages-001-002.txt', 'pages-003-004.txt'])
+
+  const journals = await f.journals()
+  assert.equal(journals.length, 1)
 })
 
-for (const savedBeforeCrash of [false, true]) {
-  test('native resume repairs an orphan tool call ' + (savedBeforeCrash ? 'after' : 'before') + ' application save', { timeout: 25000 }, async (t) => {
-    const f = await fixture(t)
-    const original = worker(t, f)
-    await original.boundary()
-    ;(await f.request()).answer([call('propose', 'interrupted')])
-    const pending = await original.read('tool')
-    const values = new Set(savedBeforeCrash ? [pending.args.value] : [])
-    await original.kill() // No tool result reaches the native Pi journal.
-    const resumed = worker(t, f)
-    await resumed.boundary()
-    const replay = await f.request()
-    assert.equal(replay.body.messages.at(-1).role, 'user')
-    const orphan = replay.body.messages.find((m) => m.tool_call_id === 'interrupted')
-    assert.match(orphan.content, /No result provided/)
-    replay.answer([call('propose', 'new-inference-id')])
-    const repeated = await resumed.read('tool')
-    assert.notEqual(repeated.toolCallId, pending.toolCallId)
-    values.add(repeated.args.value) // Application identity, not an inference ID.
-    resumed.reply(repeated, feedback('canonical saved value'))
-    await resumed.boundary()
-    ;(await f.request()).answer([call('finish', 'finished')])
-    resumed.reply(await resumed.read('tool'), feedback('saved', true))
-    await resumed.done('finish')
-    assert.equal(values.size, 1)
-    assert.equal((await f.journal()).filter((e) => e.message?.role === 'user').length, 2)
-  })
-}
+test('read rejects escaped paths (@, ~, file://, symlink) end-to-end without incrementing openedFiles', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const outsideFile = join(f.root, 'outside.txt')
+  await writeFile(outsideFile, 'TOP_SECRET_DATA', 'utf8')
+  const escapeDir = join(f.workDir, 'linked')
+  await symlink(f.root, escapeDir, process.platform === 'win32' ? 'junction' : 'dir')
 
-test('Pi refuses invalid arguments and reports the failed proposal before the next turn', { timeout: 15000 }, async (t) => {
+  const w = worker(t, f)
+  const first = await f.request()
+  first.answer([
+    call('read', 'r-at', { path: '@pages-001-002.txt' }),
+    call('read', 'r-tilde', { path: '~/secret.txt' }),
+    call('read', 'r-file', { path: 'file://' + outsideFile.replace(/\\/g, '/') }),
+    call('read', 'r-link', { path: 'linked/outside.txt' }),
+    call('read', 'r-bs', { path: 'sub\\file.txt' }),
+  ])
+
+  const b1 = await w.boundary('continue')
+  assert.deepEqual(b1.openedFiles, [])
+
+  const second = await f.request()
+  for (const m of second.body.messages.filter((msg) => msg.role === 'tool')) {
+    assert.equal(m.content.includes('TOP_SECRET_DATA'), false)
+  }
+  second.answer([], 'Done.')
+  await w.boundary('continue')
+  const done = await w.done('stop')
+  assert.deepEqual(done.openedFiles, [])
+})
+
+test('grep rejects escaped paths and either searches workDir or fails offline without downloading rg', { timeout: 30000 }, async (t) => {
   const f = await fixture(t)
   const w = worker(t, f)
-  await w.boundary()
-  ;(await f.request()).answer([
-    call('propose', 'bad', { missing: true }),
-    call('bash', 'unknown', { command: 'touch forbidden' }),
+  const first = await f.request()
+  first.answer([
+    call('grep', 'g-escape', { pattern: 'Alpine', path: '../outside' }),
+    call('grep', 'g-local', { pattern: 'Alpine' }),
   ])
-  const rejection = await w.read('tool')
-  assert.equal(rejection.name, 'propose')
-  assert.equal(rejection.error, 'Pi rejected tool arguments')
-  assert.deepEqual(rejection.args, { missing: true })
-  w.reply(rejection, feedback('Rejection saved; no value was published.'))
-  await w.boundary() // The unknown shell tool is never dispatched.
-  const next = await f.request()
-  const errors = next.body.messages.filter((m) => m.role === 'tool')
-  assert.equal(errors.length, 2)
-  assert.match(errors[0].content, /valid|required|value/i)
-  assert.match(errors[1].content, /not found|unknown|available/i)
-  next.answer([], 'No proposal was saved.')
-  await w.boundary()
+  await w.boundary('continue')
+  const second = await f.request()
+  const toolMsgs = second.body.messages.filter((m) => m.role === 'tool')
+  assert.match(toolMsgs.find((m) => m.tool_call_id === 'g-escape').content, /escapes workspace/i)
+  const localResult = toolMsgs.find((m) => m.tool_call_id === 'g-local').content
+  if (HAS_RG) {
+    assert.match(localResult, /pages-001-002\.txt:1:/)
+  } else {
+    assert.match(localResult, /ripgrep \(rg\) is not available/i)
+  }
+  second.answer([], 'Done.')
+  await w.boundary('continue')
   await w.done('stop')
 })
 
-test('a same-batch finish sees native proposal rejection before it can declare absence', { timeout: 15000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f)
-  await w.boundary()
-  ;(await f.request()).answer([call('propose', 'invalid', {}), call('finish', 'too-early')])
-  const rejection = await w.read('tool')
-  assert.equal(rejection.toolCallId, 'invalid')
-  assert.equal(rejection.error, 'Pi rejected tool arguments')
-  w.reply(rejection, feedback('Proposal failed.'))
-  await w.boundary()
-  const next = await f.request()
-  assert.match(next.body.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'too-early').content, /finish alone/i)
-  next.answer([call('propose', 'repaired')])
-  const repair = await w.read('tool')
-  assert.equal(repair.toolCallId, 'repaired')
-  assert.equal(repair.error, undefined)
-  w.reply(repair, feedback('Saved and repaired.'))
-  await w.boundary()
-  ;(await f.request()).answer([call('finish', 'done')])
-  w.reply(await w.read('tool'), feedback('Complete.', true))
-  await w.done('finish')
-})
-
-test('an application transport failure fails the attempt without another inference', { timeout: 15000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f)
-  await w.boundary()
-  ;(await f.request()).answer([call('propose', 'one')])
-  w.fail(await w.read('tool'))
-  assert.match((await w.read('error')).error, /Application write failed/)
-  assert.deepEqual(await w.closed, [1, null])
-  assert.equal(f.requests.length, 1)
-})
-
-test('native Pi retries a transient provider failure without a host inference protocol', { timeout: 20000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f)
-  await w.boundary()
-  ;(await f.request()).error(503)
-  await w.boundary()
-  ;(await f.request()).answer([call('finish', 'finish')])
-  w.reply(await w.read('tool'), feedback('saved', true))
-  await w.done('finish')
-  assert.equal(f.requests.length, 2)
-})
-
-test('Pause after a transient provider failure prevents native retry', { timeout: 15000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f)
-  await w.boundary()
-  ;(await f.request()).error(503)
-  await w.boundary(true)
-  await w.done('boundary')
-  assert.equal(f.requests.length, 1)
-})
-
-for (const terminal of ['context overflow', 'length', 'finish']) {
-  test((terminal === 'finish' ? 'accepted finish' : 'Pause after ' + terminal) + ' prevents native post-run compaction and recovery', { timeout: 15000 }, async (t) => {
-    const f = await fixture(t)
-    const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256 } })
-    await w.boundary()
-    ;(await f.request()).answer([call('propose', 'saved')])
-    w.reply(await w.read('tool'), feedback('Saved the field. '.repeat(200)))
-    await w.boundary()
-    const response = await f.request()
-    if (terminal === 'context overflow') response.error(400, 'context_length_exceeded')
-    else {
-      response.answer(terminal === 'finish' ? [call('finish', 'finished')] : [], 'Truncated',
-        { prompt_tokens: 1900, total_tokens: 1910 }, terminal === 'finish' ? 'tool_calls' : 'length')
-      if (terminal === 'finish') w.reply(await w.read('tool'), feedback('Complete.', true))
-    }
-    if (terminal !== 'finish') await w.boundary(true)
-    assert.equal(await Promise.race([
-      w.done(terminal === 'finish' ? 'finish' : 'boundary').then(() => 'done'),
-      f.request().then(() => 'unexpected inference'),
-    ]), 'done')
-    assert.equal(f.requests.length, 2)
-    assert.equal((await f.journal()).filter((e) => e.type === 'compaction').length, 0)
-  })
-}
-
-for (const finishFirst of [true, false]) {
-  test('finish in a mixed batch is refused while the proposal is saved: finish ' + (finishFirst ? 'first' : 'last'), { timeout: 15000 }, async (t) => {
+if (HAS_RG) {
+  test('grep execution finds matches inside workDir when rg is available', { timeout: 30000 }, async (t) => {
     const f = await fixture(t)
     const w = worker(t, f)
-    await w.boundary()
-    const batch = [call('finish', 'premature'), call('propose', 'reading')]
-    ;(await f.request()).answer(finishFirst ? batch : batch.reverse())
-    const proposal = await w.read('tool')
-    assert.equal(proposal.name, 'propose')
-    assert.equal(proposal.toolCallId, 'reading')
-    w.reply(proposal, feedback('Canonical reading saved.'))
-    await w.boundary()
-    const repair = await f.request()
-    const results = repair.body.messages.filter((m) => m.role === 'tool')
-    assert.match(results.find((m) => m.tool_call_id === 'premature').content, /finish alone/i)
-    assert.equal(results.find((m) => m.tool_call_id === 'reading').content, 'Canonical reading saved.')
-    repair.answer([call('finish', 'alone')])
-    const accepted = await w.read('tool')
-    assert.equal(accepted.toolCallId, 'alone')
-    w.reply(accepted, feedback('Complete.', true))
-    await w.done('finish')
-    assert.equal(f.requests.length, 2)
+    const first = await f.request()
+    first.answer([call('grep', 'g1', { pattern: 'Elena Rossi', path: 'pages-003-004.txt' })])
+    await w.boundary('continue')
+    const second = await f.request()
+    const grepMsg = second.body.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'g1')
+    assert.match(grepMsg.content, /Elena Rossi/)
+    second.answer([], 'Done.')
+    await w.boundary('continue')
+    await w.done('stop')
   })
+} else {
+  test.skip('grep execution finds matches inside workDir when rg is available (rg not installed on this host)', () => {})
 }
 
-test('malformed finish remains a repairable native tool error', { timeout: 15000 }, async (t) => {
+test('turn_end boundary stop aborts cleanly without duplicate boundary, stray compaction, or retry', { timeout: 30000 }, async (t) => {
   const f = await fixture(t)
   const w = worker(t, f)
-  await w.boundary()
-  ;(await f.request()).answer([call('finish', 'invalid', {})])
-  await w.boundary()
-  const repair = await f.request()
-  assert.match(repair.body.messages.find((m) => m.role === 'tool').content, /valid|required|value/i)
-  repair.answer([call('finish', 'corrected')])
-  w.reply(await w.read('tool'), feedback('Complete.', true))
-  await w.done('finish')
-})
-
-for (const stage of ['chat', 'compaction']) {
-  test('a stalled ' + stage + ' stream times out after headers while waiting for the next piece', { timeout: 15000 }, async (t) => {
-    const f = await fixture(t)
-    const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256, timeoutMs: 500 } })
-    await w.boundary()
-    if (stage === 'compaction') {
-      ;(await f.request()).answer([call('propose', 'first')])
-      w.reply(await w.read('tool'), feedback('Saved the field. '.repeat(200)))
-      await w.boundary()
-      ;(await f.request()).answer([call('propose', 'second')], '', { prompt_tokens: 1900, total_tokens: 1910 })
-      w.reply(await w.read('tool'), feedback('Saved.'))
-      await w.boundary()
-    }
-    const pending = await f.request()
-    if (stage === 'compaction') assert.equal(pending.body.tools?.length ?? 0, 0)
-    pending.beginStream()
-    const error = await Promise.race([
-      w.read('error'),
-      delay(2000).then(() => ({ error: 'The provider remained idle without timing out.' })),
-    ])
-    assert.match(error.error, /timed out.*next.*piece/i)
-    assert.deepEqual(await w.closed, [1, null])
-  })
-}
-
-test('a healthy stream can run longer than the per-piece timeout', { timeout: 15000 }, async (t) => {
-  const f = await fixture(t)
-  const w = worker(t, f, { model: { ...f.start.model, timeoutMs: 500 } })
-  await w.boundary()
-  const stream = (await f.request()).beginStream()
-  for (let piece = 0; piece < 5; piece++) {
-    await delay(200)
-    stream.piece('Progress. ')
-  }
-  stream.end()
-  await w.boundary()
-  await w.done('stop')
-})
-
-test('withdrawn guidance stays absent after session reopen and native compaction', { timeout: 20000 }, async (t) => {
-  const f = await fixture(t)
-  const options = { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256 } }
-  const original = worker(t, f, options)
-  await original.boundary(false, 'WITHDRAWN_REFERENCE_EXAMPLE')
   const first = await f.request()
-  assert.match(JSON.stringify(first.body.messages), /WITHDRAWN_REFERENCE_EXAMPLE/)
-  first.answer([call('propose', 'first')])
-  original.reply(await original.read('tool'), feedback('Saved the field. '.repeat(200)))
-  await original.boundary(true)
-  await original.done('boundary')
+  // High token usage above 32K threshold (32768 - 9216 = 23552) + pending tool call
+  first.answer(
+    [call('read', 'r1', { path: 'pages-001-002.txt' })],
+    '',
+    { prompt_tokens: 25000, completion_tokens: 100, total_tokens: 25100 },
+  )
 
-  const resumed = worker(t, f, options)
-  await resumed.boundary(false, '')
-  const next = await f.request()
-  assert.equal(JSON.stringify(next.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
-  next.answer([call('propose', 'second')], '', { prompt_tokens: 1900, total_tokens: 1910 })
-  resumed.reply(await resumed.read('tool'), feedback('Saved.'))
-  await resumed.boundary()
-  const summary = await f.request()
-  assert.equal(summary.body.tools?.length ?? 0, 0)
-  assert.equal(JSON.stringify(summary.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
-  summary.answer([], 'Both fields are saved.')
-  const finish = await f.request()
-  assert.equal(JSON.stringify(finish.body.messages).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
-  finish.answer([call('finish', 'finish')])
-  resumed.reply(await resumed.read('tool'), feedback('Complete.', true))
-  await resumed.done('finish')
-  assert.equal(JSON.stringify(await f.journal()).includes('WITHDRAWN_REFERENCE_EXAMPLE'), false)
+  // Reply with exact SPEC.md §3.3 boundary stop shape (without id)
+  const b1 = await w.boundary('stop', false)
+  assert.deepEqual(b1.openedFiles, ['pages-001-002.txt'])
+
+  const done = await Promise.race([
+    w.done('boundary'),
+    f.request().then(() => {
+      throw new Error('Unexpected inference/compaction request after boundary stop')
+    }),
+  ])
+  assert.deepEqual(done.openedFiles, ['pages-001-002.txt'])
+  assert.equal(f.requests.length, 1)
+  const journals = await f.journals()
+  assert.equal(journals[0].entries.filter((e) => e.type === 'compaction').length, 0)
 })
 
-test('native compaction preserves a persistent session and continues its tool loop', { timeout: 20000 }, async (t) => {
+test('Pause via boundary stop after 503 prevents Pi auto-retry', { timeout: 30000 }, async (t) => {
   const f = await fixture(t)
-  const w = worker(t, f, { model: { ...f.start.model, contextWindow: 2048, maxTokens: 256, timeoutMs: 500 } })
-  await w.boundary()
-  ;(await f.request()).answer([call('propose', 'first')])
-  w.reply(await w.read('tool'), feedback('Saved the first field. '.repeat(160)))
-  await w.boundary()
-  ;(await f.request()).answer([call('propose', 'second')], '', { prompt_tokens: 1900, total_tokens: 1910 })
-  w.reply(await w.read('tool'), feedback('Saved the second field.'))
-  await w.boundary()
-  const summary = await f.request()
-  assert.equal(summary.body.tools?.length ?? 0, 0)
-  const stream = summary.beginStream()
-  for (let piece = 0; piece < 5; piece++) {
-    await delay(200)
-    stream.piece('Both fields are saved. ')
-  }
-  stream.end()
-  ;(await f.request()).answer([call('finish', 'finish')])
-  w.reply(await w.read('tool'), feedback('saved', true))
-  await w.done('finish')
-  assert.equal((await f.journal()).filter((e) => e.type === 'compaction').length, 1)
+  const w = worker(t, f)
+  ;(await f.request()).error(503)
+  await w.boundary('stop')
+  const done = await Promise.race([
+    w.done('boundary'),
+    f.request().then(() => {
+      throw new Error('Unexpected retry request after boundary stop')
+    }),
+  ])
+  assert.deepEqual(done.openedFiles, [])
+  assert.equal(f.requests.length, 1)
 })
 
-test('host EOF ends the worker during pending inference without leaving an orphan session writer', { timeout: 15000 }, async (t) => {
+test('Pi retries transient 503 when boundary replies continue', { timeout: 30000 }, async (t) => {
   const f = await fixture(t)
-  const w = worker(t, f, { model: { ...f.start.model, timeoutMs: 20000 } })
-  await w.boundary()
-  await f.request() // Keep the provider pending longer than this test's entire deadline.
-  w.disconnect()
+  const w = worker(t, f)
+  ;(await f.request()).error(503)
+  await w.boundary('continue')
+  const retryReq = await f.request()
+  retryReq.answer([], 'Recovered.')
+  await w.boundary('continue')
+  await w.done('stop')
+  assert.equal(f.requests.length, 2)
+})
+
+test('32K compaction triggers above threshold and continues tool loop', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+
+  const first = await f.request()
+  first.answer([call('read', 'r1', { path: 'pages-001-002.txt' })])
+  await w.boundary('continue')
+
+  const second = await f.request()
+  second.answer(
+    [call('save', 's1', { items: [{ path: 'title', value: 'Study on Alpine Flora' }] })],
+    '',
+    { prompt_tokens: 25000, completion_tokens: 200, total_tokens: 25200 },
+  )
+  const toolMsg = await w.read('tool')
+  w.reply({ type: 'tool_result', id: toolMsg.id, ok: true, text: 'Saved title. '.repeat(1400) })
+  await w.boundary('continue')
+
+  const summaryReq = await f.request()
+  assert.equal(summaryReq.body.tools?.length ?? 0, 0)
+  summaryReq.answer([], 'Summary: read pages-001-002.txt and saved title.')
+
+  const afterCompaction = await f.request()
+  afterCompaction.answer([], 'Done.')
+  await w.boundary('continue')
+
+  await w.done('stop')
+  const journals = await f.journals()
+  assert.equal(journals[0].entries.filter((e) => e.type === 'compaction').length, 1)
+})
+
+test('save fatal ok:false tool_result fails the attempt without another inference', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+  ;(await f.request()).answer([call('save', 's1', { items: [{ path: 'title', value: 'X' }] })])
+  const toolMsg = await w.read('tool')
+  w.reply({ type: 'tool_result', id: toolMsg.id, ok: false, error: '429 Application write failed' })
+  const err = await w.read('error')
+  assert.match(err.error, /Application write failed/)
   assert.deepEqual(await w.closed, [1, null])
   assert.equal(f.requests.length, 1)
 })
 
-test('immediate EOF before start exits non-zero via the stdin disconnect guard', { timeout: 10000 }, async (t) => {
+test('SessionManager.create creates a fresh journal file per start under runDir/.pi/<extractionId>/<selectionId>/', { timeout: 30000 }, async (t) => {
   const f = await fixture(t)
+
+  const w1 = worker(t, f)
+  ;(await f.request()).answer([], 'First run.')
+  await w1.boundary('continue')
+  await w1.done('stop')
+
+  const w2 = worker(t, f)
+  ;(await f.request()).answer([], 'Second run.')
+  await w2.boundary('continue')
+  await w2.done('stop')
+
+  const journals = await f.journals()
+  assert.equal(journals.length, 2)
+})
+
+test('redactError strips control characters, lone surrogates, and truncates long messages', () => {
+  assert.equal(redactError(new Error('Line1\nLine2\0\ud800  ok')), 'Line1 Line2 ok')
+  assert.equal(redactError('x'.repeat(300)).length, 240)
+})
+
+test('host EOF during pending inference and before start exits non-zero', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+  await f.request()
+  w.disconnect()
+  assert.deepEqual(await w.closed, [1, null])
+
   const child = spawn(process.execPath, [fileURLToPath(new URL('./session.ts', import.meta.url))], {
-    cwd: f.directory,
+    cwd: f.root,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
-  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL') })
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill('SIGKILL')
+    }
+  })
   const closed = once(child, 'close')
-  const lines = records(child.stdout)
   child.stdin.end()
-  const line = await lines.next()
-  assert.equal(line.done, true)
   assert.deepEqual(await closed, [1, null])
 })

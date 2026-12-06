@@ -1,4 +1,4 @@
-"""The Pi pilot can enter only through an explicitly pinned version-2 initial Article selection."""
+"""The Pi pilot can enter only through an explicitly pinned version-3 initial Article selection."""
 from contextlib import nullcontext
 from inspect import unwrap
 from types import SimpleNamespace
@@ -13,7 +13,7 @@ def selection():
     models = {"fields": "instruct", "reasoning": "instruct"}
     return {"id": "selection", "ordinal": 1, "schemaTree": {"recordScope": "document"},
             "resolved": {"options": {"strategy": "article", "models": models}},
-            "method": {"models": models, "pi": {"version": 2, "sdk": "1.7.0", "contextTokens": 32768}}}
+            "method": {"models": models, "pi": {"version": 3, "sdk": "1.7.0", "contextTokens": 32768}}}
 
 
 def _run_with_selection(monkeypatch, selection, *, generation=1):
@@ -29,7 +29,7 @@ def _run_with_selection(monkeypatch, selection, *, generation=1):
 
 
 @pytest.mark.parametrize("bad_pin", [
-    None, {"version": 1}, {"version": 3}, {"sdk": "1.8.0"}, {"contextTokens": True},
+    None, {"version": 1}, {"version": 2}, {"version": 4}, {"sdk": "1.8.0"}, {"contextTokens": True},
     {"contextTokens": 0}, {"contextTokens": 1_000_000_000}, {"unknown": True},
 ])
 def test_invalid_or_retired_pi_pin_refused(monkeypatch, selection, bad_pin):
