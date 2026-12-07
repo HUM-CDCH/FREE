@@ -896,14 +896,26 @@ test('record attribution context never steals a precise value click, including a
       await openRailView(page,'Results')
       await page.getByRole('group',{name:'Document view'}).getByRole('button',{name:'Markdown',exact:true}).click()
       const view=page.getByLabel('Parsed Markdown'),year=view.getByRole('button',{name:'year: 1901',exact:true})
+      // Selecting a value isolates its marks; turning "Highlight everything" back on shows the other value's again.
+      const everything=page.getByRole('button',{name:'Highlight everything',exact:true})
+      const highlightEverything=async()=>{
+        await expect(everything).toHaveAttribute('aria-pressed','false')
+        await everything.click()
+        await expect(everything).toHaveAttribute('aria-pressed','true')
+      }
       await expect(year).toHaveText('1901')
       await year.click()
       await expect(page.getByRole('region',{name:'Review year',exact:true})).toBeVisible()
+      await highlightEverything()
       await view.getByRole('button',{name:'name: Book',exact:true}).click()
       await expect(page.getByRole('region',{name:'Review name',exact:true})).toBeVisible()
       await expect(view.getByTitle('Attribution context')).toHaveText(['Name: ', 'Year: '])
+      // Name's attribution context stays over year's line while year's precise mark shows again.
+      await highlightEverything()
+      await expect(view.getByTitle('Attribution context')).toHaveText(['Name: ', 'Year: '])
       await year.click()
       await expect(page.getByRole('region',{name:'Review year',exact:true})).toBeVisible()
+      await highlightEverything()
       await expect(view.getByRole('button')).toHaveCount(2)
     }
   } finally {await fixture.close()}
