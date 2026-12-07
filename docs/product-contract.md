@@ -34,6 +34,9 @@ FREE's normative product and safety contract is:
    value. Completed Article and Catalog extractions use the same two signals for Studio’s *Check first*
    order. One identifies a model reading with uncertain output tokens. The other
    identifies an unusual value among the same Field’s readings in this Extraction.
+   The token signal is calibrated for one instruction checkpoint only; it is
+   unavailable for readings by any other model, including the Qwen4 model of
+   `compose.qwen4.yaml`.
    Studio also identifies a scalar both techniques could not assess. A local
    model also compares a saved Catalog value with its linked Evidence and can
    abstain if the Evidence or model input is unavailable.

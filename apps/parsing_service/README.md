@@ -149,6 +149,11 @@ the supported instruction checkpoint, `nvidia/Qwen3.8-27B-NVFP4`. The first
 resolution of a selection pins this capability for replay. A selection resolved
 without it stays that way on recovery. Captures made without log probabilities
 are never backfilled.
+The DGX Spark instruction model of `compose.qwen4.yaml`,
+`Qwen/Qwen4-35B-A3B-FP8`, has no calibrated token threshold. Its captures
+request no log probabilities, so every token judgment of an extraction it
+served is `unavailable` (`no_capture`). The embedding signal and the Catalog
+support check still run.
 The token reason uses the mean negative log probability of the emitted tokens,
 weighting each token by the fraction of its UTF-8 bytes that belong to the exact
 scalar. Alternate tokens are retained for later comparisons. Missing or
