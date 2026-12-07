@@ -20,6 +20,7 @@ import {
 } from 'extraction'
 import { apiHandlerName } from '../server/api-dispatcher.js'
 import {
+  ARTIFACT_METADATA_RETRY_MS,
   CALIBRATION_TTL_MS,
   LIVE_QUEUE_TTL_MS,
   calibrateDuration,
@@ -1076,7 +1077,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     const beforeCompletion = await estimator.estimateLiveBatches([runningBatchSnapshot])
     expect(beforeCompletion.batchEstimates.get(BATCH)?.basis).toBe('fallback')
 
-    // Once member 1 completes, estimateLiveBatches invalidates the calibration cache immediately even at the same `now`.
+    // Once member 1 completes, estimateLiveBatches adds its calibration sample even at the same `now`.
     memberCompleted = true
     const afterCompletion = await estimator.estimateLiveBatches([
       {
@@ -2182,6 +2183,72 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     expect(readArtifactMetadata).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['missing', 'error'] as const)('backs off %s artifact metadata while keeping its timing sample usable', async (failure) => {
+    let currentNow = NOW
+    let artifactAvailable = false
+    const completedMeta = meta({ durableStatus: 'COMPLETED' })
+    const completedRow: WorkflowStatus = {
+      workflowID: completedMeta.workflowId,
+      status: 'SUCCESS',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 70_000,
+      dequeuedAt: NOW - 60_000,
+      completedAt: NOW,
+    }
+    const readArtifactMetadata = vi.fn(async (ref: string) => {
+      if (ref === REF_2) return { pageCount: 5, markdownBytes: 10_240 }
+      if (artifactAvailable) return { pageCount: 10, markdownBytes: 20_480 }
+      if (failure === 'error') throw new Error('artifact metadata unavailable')
+      return null
+    })
+    const readWorkflowMetadata = vi.fn(async () => new Map([[completedMeta.workflowId, completedMeta]]))
+    const estimator = createExtractionQueueEstimator({
+      kei: () => ({ listWorkflows: vi.fn(async (input: { status?: unknown }) => input.status === 'SUCCESS' ? [completedRow] : []) }),
+      readWorkflowMetadata,
+      readArtifactMetadata,
+      now: () => currentNow,
+    })
+    const req = {
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG' as const,
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOC_2, artifactReference: REF_2 }],
+    }
+    const artifactReads = () => readArtifactMetadata.mock.calls.filter(([ref]) => ref === REF_1).length
+
+    for (const offset of [0, 0, ARTIFACT_METADATA_RETRY_MS - 1]) {
+      currentNow = NOW + offset
+      expect(await estimator.estimatePreStart(req)).toMatchObject({ calibrationSource: 'trial', sampleCount: 1, estimatedMs: 60_000 })
+    }
+    expect(artifactReads()).toBe(1)
+
+    // Both history acquisition and the following enrichment pass share the failed read's cooldown.
+    currentNow = NOW + CALIBRATION_TTL_MS
+    await estimator.estimatePreStart(req)
+    expect(artifactReads()).toBe(2)
+    currentNow += ARTIFACT_METADATA_RETRY_MS - 1
+    await estimator.estimatePreStart(req)
+    expect(artifactReads()).toBe(2)
+
+    // Hits do not move expiry; simultaneous requests share the first retry at the boundary.
+    currentNow += 1
+    artifactAvailable = true
+    const recovered = await Promise.all([estimator.estimatePreStart(req), estimator.estimatePreStart(req)])
+    for (const estimate of recovered) {
+      expect(estimate).toMatchObject({ calibrationSource: 'trial', sampleCount: 1, estimatedMs: 31_500 })
+    }
+    expect(artifactReads()).toBe(3)
+    currentNow += CALIBRATION_TTL_MS
+    await estimator.estimatePreStart(req)
+    expect(artifactReads()).toBe(3)
+    expect(readWorkflowMetadata).toHaveBeenCalledTimes(1)
+  })
+
   it('recovers missing artifact dimensions in place without duplicating samples or dropping pilots outside the history window', async () => {
     const deferred = <T,>() => {
       let resolve!: (value: T) => void
@@ -2245,6 +2312,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     expect(readArtifactMetadata.mock.calls.filter(([ref]) => ref === REF_1)).toHaveLength(1)
 
     // Recovery via two concurrent requests shares one REF_1 artifact read and enriches in place (31.5s, sampleCount still 1).
+    currentNow += ARTIFACT_METADATA_RETRY_MS
     ref1Mode = 'deferred'
     dRef1 = deferred()
     const p1 = estimator.estimatePreStart(req)
@@ -2286,6 +2354,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       completedAt: NOW - 1_000 - i,
     }))
     let pilotRefAvailable = false
+    let pilotNow = NOW
     const listWorkflowsPilot = vi.fn(async (input: { status?: unknown; workflowIDs?: readonly string[] }) => {
       if (input.workflowIDs) return input.workflowIDs.includes(pilotMeta.workflowId) ? [pilotRow] : []
       if (input.status === 'SUCCESS') return unrelated100
@@ -2308,7 +2377,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
         if (ref === REF_2) return { pageCount: 5, markdownBytes: 10_240 }
         return pilotRefAvailable ? { pageCount: 10, markdownBytes: 20_480 } : null
       }),
-      now: () => NOW,
+      now: () => pilotNow,
     })
 
     await estimatorPilot.estimateLiveBatches([
@@ -2327,6 +2396,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     })
 
     pilotRefAvailable = true
+    pilotNow += ARTIFACT_METADATA_RETRY_MS
     expect(await estimatorPilot.estimatePreStart(req)).toMatchObject({
       calibrationSource: 'trial',
       sampleCount: 1,
@@ -2368,6 +2438,9 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       completedAt: NOW,
     }
     const readWorkflowMetadata = vi.fn(async () => new Map([[histMeta.workflowId, histMeta]]))
+    const readArtifactMetadata = vi.fn(async (ref: string) =>
+      ref === REF_1 ? null : { pageCount: 10, markdownBytes: 20_480 },
+    )
     const estimator = createExtractionQueueEstimator({
       kei: () => ({
         listWorkflows: vi.fn(async (input: { status?: unknown }) =>
@@ -2379,7 +2452,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
         return listing
       }),
       readWorkflowMetadata,
-      readArtifactMetadata: vi.fn(async () => ({ pageCount: 10, markdownBytes: 20_480 })),
+      readArtifactMetadata,
       now: () => currentNow,
     })
 
@@ -2400,7 +2473,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       estimatedMs: 60_000,
     })
 
-    // Call 2: listModels recovers -> sample profile is resolved in place to deployment repos without duplicating or re-reading workflow metadata.
+    // Model recovery is immediate even while the artifact remains unavailable and its retry is cooling down.
     listingAvailable = true
     expect(await estimator.estimatePreStart(defaultReq)).toMatchObject({
       calibrationSource: 'trial',
@@ -2408,6 +2481,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       estimatedMs: 60_000,
     })
     expect(readWorkflowMetadata).toHaveBeenCalledTimes(1)
+    expect(readArtifactMetadata.mock.calls.filter(([ref]) => ref === REF_1)).toHaveLength(1)
 
     // Different model choice falls back (confirming sample profile changed from 'default' to resolved nuextract/instruct).
     expect(

@@ -37,6 +37,8 @@ const MIN_PROJECT_SAMPLES = 2
 export const CALIBRATION_TTL_MS = 5 * 60 * 1000
 /** Short sharing window for global live queue reads across 2-second batch polls. */
 export const LIVE_QUEUE_TTL_MS = 2_000
+/** Retry unavailable artifact metadata after a short cooldown, shared across estimates. */
+export const ARTIFACT_METADATA_RETRY_MS = 30_000
 
 const EXTRACT_FLOOR_MS = 5_000
 const EXTRACT_OVERHEAD_MS = 3_000
@@ -521,7 +523,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
   type CalibrationRecord = CalibrationSampleRecord | Readonly<{ kind: 'excluded' }>
   type CalibrationOutcome = CalibrationRecord | Readonly<{ kind: 'retry' }>
 
-  const artifactCache = new Map<string, CanonicalPackageMetadata>()
+  const artifactCache = new Map<string, { metadata: CanonicalPackageMetadata | null; expiresAt: number }>()
   const artifactInFlight = new Map<string, Promise<CanonicalPackageMetadata | null>>()
   let modelListingCache: { at: number; listing: KeiExpModelListing } | null = null
   let modelListingInFlight: Promise<KeiExpModelListing | null> | null = null
@@ -567,18 +569,20 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
   }
 
   async function readCachedArtifactMetadata(artifactReference: string): Promise<CanonicalPackageMetadata | null> {
-    if (artifactCache.has(artifactReference)) return artifactCache.get(artifactReference)!
+    const cached = artifactCache.get(artifactReference)
+    if (cached && now() < cached.expiresAt) return cached.metadata
     let pending = artifactInFlight.get(artifactReference)
     if (!pending) {
       pending = readArtifactRaw(artifactReference)
+        .catch(() => null)
         .then((meta) => {
-          if (meta) {
-            touchBounded(artifactCache, artifactReference)
-            artifactCache.set(artifactReference, meta)
-          }
+          touchBounded(artifactCache, artifactReference)
+          artifactCache.set(artifactReference, {
+            metadata: meta,
+            expiresAt: meta === null ? now() + ARTIFACT_METADATA_RETRY_MS : Infinity,
+          })
           return meta
         })
-        .catch(() => null)
         .finally(() => {
           artifactInFlight.delete(artifactReference)
         })
