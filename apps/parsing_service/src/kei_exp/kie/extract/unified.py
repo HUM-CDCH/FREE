@@ -33,12 +33,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
@@ -54,18 +56,19 @@ from kei_exp.kie.extract import catalog_selections, discovery, gliformer, tokens
 from kei_exp.kie.extract.acceptance import typed_value
 from kei_exp.kie.extract.calls import MAX_WHITESPACE, Call, complete, looped
 from kei_exp.kie.extract.catalog_result import evidence_link, place, spans_json
-from kei_exp.kie.extract.contexts import assemble_document, printed_once_in
+from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS, assemble_document, printed_once_in
 from kei_exp.kie.extract.discovery import Window, occurrences, plan, ranges_json, split, text_of
 from kei_exp.kie.extract.durable import NeedsCall
-from kei_exp.kie.extract.locate import BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range, unspaced
+from kei_exp.kie.extract.grounding import running_footer_copies
+from kei_exp.kie.extract.locate import GAP, BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range, unspaced
 from kei_exp.kie.extract.llm import bounded
 from kei_exp.kie.extract.models import ROLE, Router, instruction_chat
 from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes
-from kei_exp.kie.extract.source_tools import SourceTools
+from kei_exp.kie.extract.source_tools import SourceTools, repeated_header_parts
 from kei_exp.kie.extract.stages import Issue, merge
 from kei_exp.kie.extract.tokens import counters_for
 from kei_exp.kie.extract.windows import Unit
-from kei_exp.kie.passages import Evidence
+from kei_exp.kie.passages import Evidence, Passage
 from kei_exp.pagefile import PageTable, TableCell
 
 EXTRACTION_VERSION = 3
@@ -101,8 +104,11 @@ RECORD_VERSION = 1  # the execution record's layout
 # compares the value with the quote (`_links`). Before, the researcher was shown no source for it.
 # 10: a list item with a known table row can use only quotes touching its row without crossing a sibling.
 # 11: instruction models select a verbatim field's exact source ranges in place of restating it.
+# 12: entry prompt notes blank-key cross-page table continuations when object lists span one; checker grounds aligned
+# cross-page continuations across non-empty trailing columns, folio/furniture, and repeated headers, and falls
+# back to a unique key cell when _item_text is missing or multi-cell.
 ENTRY_VERSION_WITHOUT_PIN = 9
-DEFAULT_ENTRY_VERSION = 10
+DEFAULT_ENTRY_VERSION = 12
 # How the document-level fields' windows are assembled, in the artifact and its fingerprint. 2: by
 # `contexts.assemble_document`, every list occurrence kept (1 was `reconcile_values`' exact union, which dropped equal
 # items, a single window's included). 3: an item two windows returned is joined only when their shared source
@@ -182,7 +188,7 @@ class UnifiedOptions(BaseModel):
     overlap: int | None = Field(default=None, ge=0, le=4)
     candidates: int | None = Field(default=None, ge=1, le=1024)
     headings: bool | None = None
-    entry_version: Literal[10, 11] | None = Field(default=None, exclude_if=lambda value: value is None)
+    entry_version: Literal[10, 11, 12] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("entry_version")
     @classmethod
@@ -427,9 +433,11 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     )
     selectable = (options.entry_version == 11 and instruction_chat(chat.fields)
                   and (catalog_selections.fields(schema.record_nodes) or catalog_selections.fields(schema.document_nodes)))
+    inferred_furniture = running_footer_copies(evidence.passages) | repeated_header_parts(evidence.passages)
     run = _Run(schema, budget, {passage.id: passage.text for passage in evidence.passages}, effective,
                {passage.id: passage.table for passage in evidence.passages if passage.table is not None},
-               found["entries"], entry_breaks=entry_breaks, source_tools=SourceTools(evidence) if selectable else None)
+               found["entries"], entry_breaks=entry_breaks, source_tools=SourceTools(evidence) if selectable else None,
+               passages=evidence.passages, withheld=evidence.withheld, inferred_furniture=inferred_furniture)
     passages = {passage.id: passage for passage in evidence.passages}
     pages = {passage.id: passage.page for passage in (*evidence.passages, *evidence.withheld)}
 
@@ -592,6 +600,47 @@ def _field_path(path: tuple) -> tuple:
     return tuple(step for step in path if isinstance(step, str))
 
 
+_FOLIO_RE = re.compile(r"\s*(?:(?:side|page|s\.|p\.)\s*)?\d{1,4}\s*", re.IGNORECASE)
+
+
+def _has_object_array(nodes: Sequence[Node]) -> bool:
+    """Whether `nodes` contains at least one object-array field (recursively)."""
+    return any(
+        (node.type == "array" and bool(node.children)) or (bool(node.children) and _has_object_array(node.children))
+        for node in nodes
+    )
+
+
+def _encloses(outer: Sequence[Span], inner: Sequence[Span]) -> bool:
+    """Canonical interval enclosure: every span in `inner` lies within some span in `outer`."""
+    return bool(inner) and all(
+        any(s.segment_id == q.segment_id and s.start <= q.start and q.end <= s.end for s in outer)
+        for q in inner
+    )
+
+
+def _pair_spans_key(spans: Sequence[Span]) -> tuple[tuple[str, int, int], ...]:
+    return tuple((s.segment_id, s.start, s.end) for s in spans)
+
+
+def _texts_from_view(view: BlockText, passages: Sequence[Passage]) -> dict[str, str]:
+    texts = {p.id: p.text for p in passages}
+    if texts:
+        return texts
+    reconstructed: dict[str, dict[int, str]] = {}
+    for idx, origin in enumerate(view.origins):
+        if origin is not None:
+            seg, off = origin
+            reconstructed.setdefault(seg, {})[off] = view.text[idx]
+    out: dict[str, str] = {}
+    for seg, chars in reconstructed.items():
+        if not chars:
+            continue
+        mx = max(chars)
+        out[seg] = "".join(chars.get(i, " ") for i in range(mx + 1))
+    return out
+
+
 class _Checker:
     """Check quotes and values against the source, allowing supplied context for scalars outside lists."""
 
@@ -599,13 +648,36 @@ class _Checker:
                  tables: dict[str, PageTable] | None = None, *, repair: bool = True, enclosing: bool = False,
                  context: BlockText | None = None, heading_context: bool = False,
                  fragments: tuple[tuple[int, int], ...] = (), table_row_grounding: bool = False,
-                 select=None, select_fields=frozenset()):
+                 select=None, select_fields=frozenset(), entry_version: int = ENTRY_VERSION_WITHOUT_PIN,
+                 passages: Sequence[Passage] = (), withheld: Sequence[Passage] = (),
+                 inferred_furniture: frozenset[str] = frozenset(), texts: Mapping[str, str] | None = None):
         self.view, self.shown, self.window, self.nodes = view, shown, window, nodes
         self.tables, self.repair, self.enclosing = tables or {}, repair, enclosing
         self.context, self.heading_context = context, heading_context
         self.fragments = fragments
         self.table_row_grounding = table_row_grounding
         self.select, self.select_fields = select, select_fields
+        self.entry_version = entry_version
+        self.passages = tuple(passages)
+        self.withheld = tuple(withheld)
+        self.inferred_furniture = inferred_furniture
+        self._texts = dict(texts) if texts is not None else _texts_from_view(view, self.passages)
+        self._passage_pos = {p.id: i for i, p in enumerate(self.passages)}
+        self._withheld_order = sorted((p.page, p.index) for p in self.withheld)
+        self._view_offsets: dict[str, set[int]] = {}
+        self._view_first_idx: dict[str, int] = {}
+        self._view_last_idx: dict[str, int] = {}
+        for idx, origin in enumerate(self.view.origins):
+            if origin is None:
+                continue
+            seg, off = origin
+            self._view_offsets.setdefault(seg, set()).add(off)
+            if seg not in self._view_first_idx:
+                self._view_first_idx[seg] = idx
+            self._view_last_idx[seg] = idx
+
+    def _is_v12(self) -> bool:
+        return self.entry_version == 12
 
     def _first_fragment_unique(self, candidates: list[list[Span]]) -> list[list[Span]]:
         """When a reconciled record spans non-contiguous fragments and `candidates` occurs multiple times,
@@ -669,7 +741,10 @@ class _Checker:
                             for each in self._field((*path, index, child.name), child, entry.get(child.name), inner,
                                                     spot)]
                 leaves = children(spot)
-                if item is None and spot is None:
+                has_table_row = spot is not None and bool(
+                    self._item_row([Span(segment_id=s, start=a, end=b) for s, a, b in spot])
+                )
+                if item is None and (spot is None or (self._is_v12() and not has_table_row)):
                     # Its own text not located, an item is the table row its values name. A value of the item (not of
                     # a list inside it) printed in one table place only, a single-row cell, names that row; others
                     # abstain. At least one must name a row, and all that do the same one.
@@ -690,6 +765,40 @@ class _Checker:
                         frag_rows = {k: v for k, v in rows.items() if row_fragment(k) == earliest_frag}
                         if len(frag_rows) == 1:
                             rows = frag_rows
+                    if self._is_v12() and len(rows) > 1:
+                        col0_rows: dict[tuple, list[list[Span]]] = {}
+                        for row_key, cells in rows.items():
+                            col0_cells = [
+                                spans for spans in cells
+                                if (cell := self._cell(spans)) is not None and cell.column == 0 and cell.rowspan == 1
+                            ]
+                            if col0_cells:
+                                col0_rows[row_key] = col0_cells
+                        if len(col0_rows) == 1:
+                            rows = col0_rows
+                        else:
+                            cont_rows: dict[tuple, list[list[Span]]] = {}
+                            for row_key, cells in rows.items():
+                                ordered = sorted(
+                                    ((cell, spans) for spans in cells if (cell := self._cell(spans)) is not None),
+                                    key=lambda pair: (pair[0].column, pair[1][0].start),
+                                )
+                                for cand_cell, cand_spans in ordered:
+                                    cont_ctx = self._continuation_context(cand_spans[0].segment_id, cand_cell)
+                                    if cont_ctx is None:
+                                        continue
+                                    pairs = cont_ctx[3]
+                                    if any(
+                                        not any(isinstance(step, int) for step in leaf.path[len(path) + 1:])
+                                        and isinstance(leaf.quote, str) and leaf.quote.strip()
+                                        and (not leaf.spans or tuple(self._item_row(leaf.spans)) != row_key)
+                                        and any(self._locate_in_pair(pv, tpv, leaf.quote) for _, _, pv, tpv in pairs)
+                                        for leaf in leaves
+                                    ):
+                                        cont_rows[row_key] = cells
+                                        break
+                            if len(cont_rows) == 1:
+                                rows = cont_rows
                     if len(rows) == 1:
                         # Its first cell: what the model quotes as an item's own text is mostly its number.
                         (cells,) = rows.values()
@@ -709,10 +818,198 @@ class _Checker:
         cell = self._cell(spans)
         return self._row(spans) if cell and cell.rowspan == 1 else []
 
+    def _cell_in_view(self, segment: str, cell: TableCell) -> bool:
+        offs = self._view_offsets.get(segment)
+        if not offs:
+            return False
+        text = self._texts.get(segment, "")
+        s, e = cell.start, cell.end
+        if e > len(text):
+            return False
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+        if s >= e:
+            return segment in self._view_offsets
+        return all(pos in offs for pos in range(s, e))
+
+    def _has_gap_between(self, seg_a: str, seg_b: str) -> bool:
+        last_a = self._view_last_idx.get(seg_a)
+        first_b = self._view_first_idx.get(seg_b)
+        if last_a is None or first_b is None or last_a >= first_b:
+            return True
+        return GAP in self.view.text[last_a:first_b]
+
+    def _next_table_segment(self, segment: str) -> str | None:
+        """Adjacent table passage on the next page, skipping only furniture and isolated page numbers."""
+        idx = self._passage_pos.get(segment)
+        if idx is None or segment not in self.tables:
+            return None
+        src = self.passages[idx]
+        page = src.page
+        table_src = self.tables[segment]
+
+        for cand in self.passages[idx + 1:]:
+            if cand.status != "ok" or cand.page < page or cand.page > page + 1:
+                return None
+            for wp, wi in self._withheld_order:
+                if (src.page, src.index) < (wp, wi) < (cand.page, cand.index):
+                    return None
+            is_skippable = (
+                cand.label in FURNITURE
+                or cand.id in self.inferred_furniture
+                or (
+                    cand.table is None
+                    and cand.label not in HEADINGS
+                    and cand.label not in ("Caption", "Footnote", "Table")
+                    and (not cand.text.strip() or bool(_FOLIO_RE.fullmatch(cand.text)))
+                )
+            )
+            if is_skippable:
+                continue
+            if cand.page != page + 1 or cand.table is None:
+                return None
+            following = cand.id
+            if following not in self.tables or following not in self._view_offsets:
+                return None
+            if self.tables[following].columns != table_src.columns or self._has_gap_between(segment, following):
+                return None
+            return following
+        return None
+
+    def _continuation_row(self, segment: str, following: str, item: TableCell) -> int | None:
+        """Continuation row index on `following` (skipping a repeated header) when its key cell is blank."""
+        table_prev = self.tables[segment]
+        table_next = self.tables[following]
+        prev_row0_cells = [c for c in table_prev.cells if c.row == 0]
+        row0_cells = [c for c in table_next.cells if c.row == 0]
+        prev_row0 = {c.column: normalise(c.text).text for c in prev_row0_cells}
+        next_row0_nonempty = [c for c in row0_cells if c.text.strip()]
+        repeated_header = (
+            any(c.role == "column_header" for c in prev_row0_cells)
+            and any(v for v in prev_row0.values())
+            and bool(next_row0_nonempty)
+            and all(normalise(c.text).text == prev_row0.get(c.column, "") for c in next_row0_nonempty)
+        )
+        cont_row_idx = 1 if repeated_header else 0
+        if cont_row_idx >= table_next.rows:
+            return None
+        key_cells = [
+            c for c in table_next.cells
+            if c.row == cont_row_idx and c.column == item.column and c.colspan == item.colspan
+        ]
+        if len(key_cells) != 1:
+            return None
+        key_cell = key_cells[0]
+        if key_cell.rowspan != 1 or key_cell.text.strip():
+            return None
+        return cont_row_idx
+
+    def has_crosspage_table_continuation(self) -> bool:
+        """Whether `view` contains an adjacent cross-page blank-key continuation row."""
+        if not self._is_v12():
+            return False
+        for seg in self._view_offsets:
+            table_prev = self.tables.get(seg)
+            if table_prev is None or table_prev.rows <= 0:
+                continue
+            following = self._next_table_segment(seg)
+            if following is None:
+                continue
+            last_row = table_prev.rows - 1
+            last_row_cells = sorted(
+                (c for c in table_prev.cells if c.row == last_row and c.rowspan == 1
+                 and c.text.strip() and self._cell_in_view(seg, c)),
+                key=lambda c: c.column,
+            )
+            if not last_row_cells:
+                continue
+            cont_row_idx = self._continuation_row(seg, following, last_row_cells[0])
+            if cont_row_idx is None:
+                continue
+            table_next = self.tables[following]
+            if any(
+                c.row == cont_row_idx and c.rowspan == 1 and c.start < c.end and self._cell_in_view(following, c)
+                for c in table_next.cells
+            ):
+                return True
+        return False
+
+    def _continuation_context(
+        self, segment: str, item_cell: TableCell | None
+    ) -> tuple[str, int, list[TableCell], list[tuple[TableCell, TableCell, BlockText, BlockText | None]]] | None:
+        """Build isolated continuation cells and 2-cell `BlockText` pairs for `item_cell` on `segment`'s last row."""
+        if not self._is_v12() or item_cell is None or item_cell.rowspan != 1 or segment not in self.tables:
+            return None
+        table_prev = self.tables[segment]
+        if item_cell.row != table_prev.rows - 1:
+            return None
+        following = self._next_table_segment(segment)
+        if following is None:
+            return None
+        cont_row_idx = self._continuation_row(segment, following, item_cell)
+        if cont_row_idx is None:
+            return None
+        table_next = self.tables[following]
+        cont_cells = [
+            c for c in table_next.cells
+            if c.row == cont_row_idx and c.rowspan == 1 and c.start < c.end and self._cell_in_view(following, c)
+        ]
+        if not cont_cells:
+            return None
+        prev_cells = [
+            c for c in table_prev.cells
+            if c.row <= item_cell.row < c.row + c.rowspan
+            and c.row + c.rowspan - 1 == item_cell.row
+            and c.start < c.end
+            and self._cell_in_view(segment, c)
+        ]
+        cont_by_col = {(c.column, c.colspan): c for c in cont_cells}
+        text_prev = self._texts.get(segment, "")
+        text_next = self._texts.get(following, "")
+        pairs: list[tuple[TableCell, TableCell, BlockText, BlockText | None]] = []
+        for cell_pN in prev_cells:
+            cell_pN1 = cont_by_col.get((cell_pN.column, cell_pN.colspan))
+            if cell_pN1 is None:
+                continue
+            pv = BlockText.of([
+                (segment, text_prev, Span(segment_id=segment, start=cell_pN.start, end=cell_pN.end)),
+                (following, text_next, Span(segment_id=following, start=cell_pN1.start, end=cell_pN1.end)),
+            ])
+            tpv: BlockText | None = None
+            if cell_pN.text[-1:].isalpha() and cell_pN1.text[:1].islower():
+                tight_text = text_prev[cell_pN.start:cell_pN.end] + text_next[cell_pN1.start:cell_pN1.end]
+                tight_origins = tuple((segment, off) for off in range(cell_pN.start, cell_pN.end)) + tuple(
+                    (following, off) for off in range(cell_pN1.start, cell_pN1.end)
+                )
+                tpv = BlockText(tight_text, tight_origins)
+            pairs.append((cell_pN, cell_pN1, pv, tpv))
+        return following, cont_row_idx, cont_cells, pairs
+
     def _item_support(self, spans: list[Span], segment: str, item: TableCell) -> bool:
         """A verbatim continuation may join the last row to an aligned cell with a blank key on the next page."""
+        following_v12: str | None = None
+        skipped: frozenset[str] = frozenset()
+        if (
+            self._is_v12()
+            and item.rowspan == 1
+            and segment in self.tables
+            and item.row == self.tables[segment].rows - 1
+        ):
+            following_v12 = self._next_table_segment(segment)
+            if following_v12 is not None:
+                i_seg = self._passage_pos.get(segment)
+                i_fol = self._passage_pos.get(following_v12)
+                if i_seg is not None and i_fol is not None and i_seg < i_fol:
+                    skipped = frozenset(p.id for p in self.passages[i_seg + 1 : i_fol])
+
         touched: dict[str, list[TableCell]] = {}
+        skipped_seen = False
         for span in spans:
+            if span.segment_id in skipped:
+                skipped_seen = True
+                continue
             if span.segment_id not in self.tables:
                 return False
             cells = sorted((cell for cell in self.tables[span.segment_id].cells
@@ -734,26 +1031,64 @@ class _Checker:
                     return False
             touched.setdefault(span.segment_id, []).extend(cells)
         local = touched.pop(segment, [])
-        if not local or any(not cell.row <= item.row < cell.row + cell.rowspan for cell in local):
+        if any(not cell.row <= item.row < cell.row + cell.rowspan for cell in local):
             return False
+        if not self._is_v12():
+            if not local:
+                return False
+            if not touched:
+                return True
+            if len(touched) != 1 or item.row != self.tables[segment].rows - 1:
+                return False
+            following, continuation = next(iter(touched.items()))
+            page = segment.partition("_")[0].removeprefix("p")
+            if not page.isdecimal() or not following.startswith(f"p{int(page) + 1}_"):
+                return False
+            if list(dict.fromkeys(span.segment_id for span in spans)) != [segment, following]:
+                return False
+            table = self.tables[following]
+            columns = {(cell.column, cell.colspan) for cell in local}
+            if (table.columns != self.tables[segment].columns or len(columns) != 1 or not continuation
+                    or any(cell.row != 0 or cell.rowspan != 1 or (cell.column, cell.colspan) not in columns
+                           for cell in continuation)):
+                return False
+            return any(cell.row == 0 and cell.column == item.column and cell.colspan == item.colspan
+                       and not cell.text.strip() for cell in table.cells)
         if not touched:
-            return True
-        if len(touched) != 1 or item.row != self.tables[segment].rows - 1:
+            return bool(local) and not skipped_seen
+        if len(touched) != 1 or item.rowspan != 1 or item.row != self.tables[segment].rows - 1:
             return False
         following, continuation = next(iter(touched.items()))
-        page = segment.partition("_")[0].removeprefix("p")
-        if not page.isdecimal() or not following.startswith(f"p{int(page) + 1}_"):
+        if following != following_v12:
             return False
-        if list(dict.fromkeys(span.segment_id for span in spans)) != [segment, following]:
+        cont_row_idx = self._continuation_row(segment, following, item)
+        if cont_row_idx is None:
             return False
-        table = self.tables[following]
-        columns = {(cell.column, cell.colspan) for cell in local}
-        if (table.columns != self.tables[segment].columns or len(columns) != 1 or not continuation
-                or any(cell.row != 0 or cell.rowspan != 1 or (cell.column, cell.colspan) not in columns
-                       for cell in continuation)):
+        if local:
+            cont_data = [cell for cell in continuation if cell.row == cont_row_idx]
+            if (
+                not cont_data
+                or any(cell.row != cont_row_idx and not (cont_row_idx == 1 and cell.row == 0) for cell in continuation)
+                or any(cell.rowspan != 1 for cell in cont_data)
+            ):
+                return False
+            if any(cell.row + cell.rowspan - 1 != item.row for cell in local):
+                return False
+            seg_order = list(dict.fromkeys(span.segment_id for span in spans))
+            if seg_order[0] != segment or seg_order[-1] != following or any(s not in skipped for s in seg_order[1:-1]):
+                return False
+            columns = {(cell.column, cell.colspan) for cell in local}
+            cont_cols = {(cell.column, cell.colspan) for cell in cont_data}
+            return len(cont_cols) == 1 and cont_cols.issubset(columns)
+        if skipped_seen or not continuation or any(cell.row != cont_row_idx or cell.rowspan != 1 for cell in continuation):
             return False
-        return any(cell.row == 0 and cell.column == item.column and cell.colspan == item.colspan
-                   and not cell.text.strip() for cell in table.cells)
+        prev_cols = {
+            (c.column, c.colspan)
+            for c in self.tables[segment].cells
+            if c.row <= item.row < c.row + c.rowspan and c.row + c.rowspan - 1 == item.row
+        }
+        cont_cols = {(cell.column, cell.colspan) for cell in continuation}
+        return len(cont_cols) == 1 and cont_cols.issubset(prev_cols)
 
     def _row(self, spans: list[Span]) -> list[tuple[int, int]]:
         """The view range of each cell of the table row whose cell holds the whole quote, from the parse's own cells;
@@ -790,6 +1125,49 @@ class _Checker:
         """The source text a repaired quote or value stores, as an exact one is compared (`locate.printed`)."""
         start, end = raw_range(self.view, spans)
         return printed(self.view.text[start:end])
+
+    def _near_in_pairs(
+        self,
+        pairs: Sequence[tuple[TableCell, TableCell, BlockText, BlockText | None]],
+        quote: str,
+    ) -> tuple[list[Span], str] | None:
+        norm_q = normalise(quote).text
+        length = len(norm_q)
+        if length < NEAR:
+            return None
+        bound = max(3, length // 50)
+        by_key: dict[tuple, tuple[list[Span], bool, float]] = {}
+        for _, _, pv, tpv in pairs:
+            for block, is_tight in ((pv, False), (tpv, True)):
+                if block is None:
+                    continue
+                for spans in nearly(block, quote, bound):
+                    k = _pair_spans_key(spans)
+                    sep = "" if is_tight else "\n"
+                    frag = printed(sep.join(self._texts[s.segment_id][s.start:s.end] for s in spans))
+                    score = SequenceMatcher(None, normalise(frag).text, norm_q).ratio()
+                    prev_entry = by_key.get(k)
+                    if prev_entry is None or score > prev_entry[2]:
+                        by_key[k] = (spans, is_tight, score)
+        if len(by_key) != 1:
+            return None
+        near, is_tight, _ = next(iter(by_key.values()))
+        sep = "" if is_tight else "\n"
+        repaired_text = printed(sep.join(self._texts[s.segment_id][s.start:s.end] for s in near))
+        return near, repaired_text
+
+    def _locate_in_pair(
+        self, pv: BlockText, tpv: BlockText | None, text: str, *, numeric: bool = False
+    ) -> list[list[Span]]:
+        found = list(located(pv, text, numeric=numeric))
+        if tpv is not None:
+            seen = {_pair_spans_key(s) for s in found}
+            for spans in located(tpv, text, numeric=numeric):
+                k = _pair_spans_key(spans)
+                if k not in seen:
+                    seen.add(k)
+                    found.append(spans)
+        return found
 
     def _scalar(self, path: tuple, node: Node, candidate: Any, item: tuple | None, anchor: tuple | None) -> _Found:
         if self.select and _field_path(path) in self.select_fields:
@@ -834,17 +1212,56 @@ class _Checker:
             segment = item_spans[0].segment_id
             return self._item_support(spans, segment, item_cell)
 
+        cont_ctx = (
+            self._continuation_context(item_spans[0].segment_id, item_cell)
+            if (self._is_v12() and item_cell is not None and item_spans)
+            else None
+        )
         policy = evidence_policy(self.nodes, _field_path(path))
         passage = isinstance(typed, bool) or node.allowed_values is not None or \
             policy == "derived"  # a passage may support it, unprinted
         free = self.repair and node.type in ("string", "verbatim-string") and not passage
-        row_quotes = []
-        quoted = []
+        row_quotes: list[list[Span]] = []
+        cont_quotes: list[list[Span]] = []
+        pair_quotes: list[list[Span]] = []
+        quoted: list[list[Span]] = []
         if found.quote and found.quote.strip():
             row_quotes = [spans for within in row for spans in self._places(quote, within)]
-            quoted = row_quotes or (self._places(quote, own) if own else []) or self._places(quote)
-            if not quoted and free and (near := (self._near(quote, own) if own else None) or self._near(quote)):
-                quoted, found.quote, found.repaired = [near], self._text(near), True
+            if self._is_v12() and not row_quotes and cont_ctx is not None:
+                following, _, cont_cells, pairs = cont_ctx
+                for c in cont_cells:
+                    try:
+                        within = raw_range(self.view, [Span(segment_id=following, start=c.start, end=c.end)])
+                    except IndexError:
+                        continue
+                    for spans in self._places(quote, within):
+                        if spans not in cont_quotes:
+                            cont_quotes.append(spans)
+                if not cont_quotes:
+                    seen_pq: set[tuple] = set()
+                    for _, _, pv, tpv in pairs:
+                        for spans in self._locate_in_pair(pv, tpv, quote):
+                            k = _pair_spans_key(spans)
+                            if k not in seen_pq:
+                                seen_pq.add(k)
+                                pair_quotes.append(spans)
+                quoted = (
+                    row_quotes
+                    or cont_quotes
+                    or pair_quotes
+                    or (self._places(quote, own) if own else [])
+                    or self._places(quote)
+                )
+            else:
+                quoted = row_quotes or (self._places(quote, own) if own else []) or self._places(quote)
+            if not quoted and free:
+                if own and (near := self._near(quote, own)):
+                    quoted, found.quote, found.repaired = [near], self._text(near), True
+                elif self._is_v12() and cont_ctx is not None and (pair_near := self._near_in_pairs(cont_ctx[3], quote)):
+                    near, repaired_text = pair_near
+                    quoted, found.quote, found.repaired = [near], repaired_text, True
+                elif near := self._near(quote):
+                    quoted, found.quote, found.repaired = [near], self._text(near), True
         if item_cell is not None and quoted and not row_quotes:
             quoted = [spans for spans in quoted if belongs(spans)]
             if not quoted:
@@ -856,7 +1273,8 @@ class _Checker:
                 # Context grounds printed literals only; an explicitly derived field may retain a supporting
                 # passage as a proposal. Disable repair so source metadata and near copies cannot become evidence.
                 inherited = _Checker(self.context, (0, len(self.context.text)), self.window, self.nodes,
-                                     self.tables, repair=False, heading_context=True)._scalar(
+                                     self.tables, repair=False, heading_context=True,
+                                     entry_version=self.entry_version)._scalar(
                                          path, node, candidate, item, anchor)
                 if inherited.support == "literal" or (policy == "derived" and inherited.support == "supporting"):
                     return inherited
@@ -865,27 +1283,56 @@ class _Checker:
         numeric = isinstance(typed, (int, float)) and not isinstance(typed, bool)
         literal: list[list[Span]] = []
         for spans in quoted:
-            for text in forms(typed):
-                literal += [each for each in self._places(text, raw_range(self.view, spans), numeric)
-                            if each not in literal and (bool(row_quotes) or belongs(each))]
+            if self._is_v12() and len(spans) > 1 and cont_ctx is not None and len({s.segment_id for s in spans}) > 1:
+                _, _, _, pairs = cont_ctx
+                for text in forms(typed):
+                    for _, _, pv, tpv in pairs:
+                        for each in self._locate_in_pair(pv, tpv, text, numeric=numeric):
+                            if _encloses(spans, each) and belongs(each) and each not in literal:
+                                literal.append(each)
+            else:
+                within = raw_range(self.view, spans)
+                for text in forms(typed):
+                    literal += [each for each in self._places(text, within, numeric)
+                                if each not in literal and (bool(row_quotes) or belongs(each))]
         # A quoted row identifier may locate a value in another cell. For a boolean, a neighbouring
         # field's true/false says nothing about the quoted field: keep its supporting passage.
         unique_quoted = self._first_fragment_unique(quoted)
         if not literal and len(unique_quoted) == 1 and not isinstance(typed, bool):
-            for within in (row if item_cell is not None else self._row(unique_quoted[0])):
+            row_ranges = row if item_cell is not None else self._row(unique_quoted[0])
+            if self._is_v12() and cont_ctx is not None and cont_quotes:
+                following, _, cont_cells, _ = cont_ctx
+                for c in cont_cells:
+                    try:
+                        row_ranges = [*row_ranges, raw_range(self.view, [Span(segment_id=following, start=c.start, end=c.end)])]
+                    except IndexError:
+                        continue
+            for within in row_ranges:
                 for text in forms(typed):
-                    literal += [each for each in self._places(text, within, numeric) if each not in literal]
+                    literal += [each for each in self._places(text, within, numeric)
+                                if each not in literal and (not self._is_v12() or item_cell is None or belongs(each))]
         if not literal and free and len(unique_quoted) == 1:
             # A page break can divide the printed value beyond its quoted cell. Locate the complete value in
             # contiguous source text, enclosing that quote; never infer or join a table continuation. A single pass
             # (`enclosing`) also takes a whole passage quoted by part of it: nothing reads that value again.
+            quote_spans = unique_quoted[0]
             for text in forms(typed):
                 for spans in self._places(text):
                     if (len(spans) < 2 and not self.enclosing) or not belongs(spans):
                         continue
-                    start, end = raw_range(self.view, spans)
-                    if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in unique_quoted)):
-                        literal.append(spans)
+                    if self._is_v12():
+                        if _encloses(spans, quote_spans):
+                            literal.append(spans)
+                    else:
+                        start, end = raw_range(self.view, spans)
+                        if any(start <= a and b <= end for a, b in (raw_range(self.view, quote) for quote in unique_quoted)):
+                            literal.append(spans)
+                if self._is_v12() and cont_ctx is not None:
+                    _, _, _, pairs = cont_ctx
+                    for _, _, pv, tpv in pairs:
+                        for spans in self._locate_in_pair(pv, tpv, text, numeric=numeric):
+                            if belongs(spans) and _encloses(spans, quote_spans) and spans not in literal:
+                                literal.append(spans)
         if literal:
             found.support, found.spans, found.alternatives = "literal", literal[0], literal[1:]
         elif passage:
@@ -928,6 +1375,12 @@ ENTRY = ("You extract structured data from one record of a source document. A re
 # Ask the entry call for complete values so a quote in the record can support a value without a second reading.
 SINGLE_PASS = ("\nGive each value complete: a descriptive field's whole passage across paragraphs or pages, without "
                "text of other fields.")
+CROSS_PAGE_TABLE_ROW_V12 = (
+    "\nWhen a table continues across a page break (even across a page number or header/footer), "
+    "a leading data row on the next page whose identifying column is blank continues the "
+    "preceding row: merge its continued cell text into that preceding row's item and "
+    "do not emit a separate list item with a null key."
+)
 # No request shows a candidate "to be judged" any more (the retired verification switch did), yet that sentence stays:
 # the value-only readings were measured with it, and without it one catalogue with child records lost right links
 # (21 November 2026, Qwen3.8-27B-NVFP4, the values of two field models: 115 against 118, and 101 against 106).
@@ -1108,7 +1561,9 @@ class _Work:
 class _Run:
     def __init__(self, schema: Schema, budget: _Budget, texts: dict[str, str], effective: dict,
                  tables: dict[str, PageTable] | None = None, entries: Sequence[dict] = (),
-                 *, entry_breaks: dict[str, frozenset[int]] | None = None, source_tools=None):
+                 *, entry_breaks: dict[str, frozenset[int]] | None = None, source_tools=None,
+                 passages: Sequence[Passage] = (), withheld: Sequence[Passage] = (),
+                 inferred_furniture: frozenset[str] = frozenset()):
         self.schema, self.budget, self.texts, self.effective = schema, budget, texts, effective
         self.tables = tables or {}
         self.nodes = schema.record_nodes
@@ -1117,6 +1572,9 @@ class _Run:
         self.entries = entries
         self.entry_breaks = entry_breaks or {}
         self.source_tools = source_tools
+        self.passages = tuple(passages)
+        self.withheld = tuple(withheld)
+        self.inferred_furniture = inferred_furniture
         self.source_label = catalog_selections.source_labels(source_tools) if source_tools else None
         self.select_fields = catalog_selections.fields(self.nodes) if source_tools else set()
         # Entry number -> (the earliest heading admitted for it, the entries sharing that heading in source order).
@@ -1239,14 +1697,26 @@ class _Run:
         system = (CHILD if parent else ENTRY).format(
             description=self.schema.record_description, notes=_notes(self.nodes))
         system += SINGLE_PASS + COMPLETE_TEXT_V9
+        entry_version = self.effective.get("entry_version", ENTRY_VERSION_WITHOUT_PIN)
         breaks = self.entry_breaks.get(entry["id"], frozenset()) if "id" in entry and self.entry_breaks else frozenset()
+        view = _view(units, self.texts, breaks=breaks)
+        if (
+            entry_version == 12
+            and _has_object_array(self.nodes)
+            and _Checker(
+                view, (0, len(view.text)), 0, self.nodes, self.tables,
+                entry_version=entry_version, passages=self.passages,
+                withheld=self.withheld, inferred_furniture=self.inferred_furniture,
+                texts=self.texts,
+            ).has_crosspage_table_continuation()
+        ):
+            system += CROSS_PAGE_TABLE_ROW_V12
         reply_schema = candidates_schema(self.nodes)
         if self.select_fields:
             catalog_selections.apply_schema(reply_schema, self.select_fields)
             system += "\n" + catalog_selections.READ
         replies = self._read("entry", number, units, system, reply_schema, "RECORD", heading, out,
                              parent=parent, breaks=breaks, label=self.source_label if self.select_fields else None)
-        view = _view(units, self.texts, breaks=breaks)
         fragments = _fragment_ranges(units, breaks)
         found: list[_Found] = []
         for index, (window, answer) in enumerate(replies):
@@ -1256,9 +1726,11 @@ class _Run:
                 context = _view(list(window.heading), self.texts) if heading_context and window.heading else None
                 found += _Checker(view, shown, index, self.nodes, self.tables, enclosing=True,
                                   context=context, heading_context=heading_context, fragments=fragments,
-                                  table_row_grounding=self.effective.get("entry_version") in (10, 11),
+                                  table_row_grounding=entry_version in (10, 11, 12),
                                   select=partial(catalog_selections.select, tools=self.source_tools, window=window)
-                                  if self.select_fields else None, select_fields=self.select_fields).reply(answer)
+                                  if self.select_fields else None, select_fields=self.select_fields,
+                                  entry_version=entry_version, passages=self.passages, withheld=self.withheld,
+                                  inferred_furniture=self.inferred_furniture, texts=self.texts).reply(answer)
         for each in found:
             if each.reason == "invalid_source_selection":
                 out.undecided += 1

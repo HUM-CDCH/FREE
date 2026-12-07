@@ -2439,3 +2439,558 @@ def test_unified_extract_reconciles_record_identity_and_isolates_repeated_fragme
             assert "Detail" not in section(full_user, "EARLIER TEXT")
         else:
             assert "Repeat of OBJ-001" not in section(full_user, "LATER TEXT")
+
+
+# --- entry_version 12: cross-page table row continuation & unique-key fallback -------------------------------------
+
+def _crosspage_photo88_fixture(*, midword: bool = False, furniture: tuple[Passage, ...] = (),
+                               withheld: tuple[Passage, ...] = (),
+                               header_rows_p2: list[tuple[list[str], str]] = (),
+                               p2_rowspan: int = 1, p2_colspan: int | None = None,
+                               p2_extra_col: bool = False, p2_key: str = ""):
+    if midword:
+        desc1, desc2 = "Oversigtsbillede af felt 111 mod vest.", ""
+        # Mid-word split: "vest" + "ligt" -> "vestligt"
+        p1_desc = "Oversigtsbillede af udgravningsfeltet fra nord"
+        p2_desc = "vest, A42"
+        dup_desc = "Oversigtsbillede af udgravningsfeltet fra nordvest, A42"
+    else:
+        p1_desc = "Oversigtsbillede af feltet set fra"
+        p2_desc = "nordøst, A42"
+        dup_desc = "Oversigtsbillede af feltet set fra nordøst, A42"
+    first = replace(
+        table_passage([
+            ["87", dup_desc, "N", "1/5", "2020"],
+            ["88", p1_desc, "NV", "2/5", "2020"],
+        ], "\t"),
+        id="p1_s1", index=1, page=1,
+    )
+    p2_rows: list[list[str]] = []
+    p2_roles: list[str | None] = []
+    for row_vals, role in header_rows_p2:
+        p2_rows.append(row_vals)
+        p2_roles.append(role)
+    cont_row = [p2_key, p2_desc, "", "", ""] + ([""] if p2_extra_col else [])
+    p2_rows.append(cont_row)
+    p2_roles.append("data")
+    p2_rows.append(["89", "Nærbillede af profil mod øst.", "Ø", "3/5", "2020"] + ([""] if p2_extra_col else []))
+    p2_roles.append("data")
+    second_raw = table_passage(p2_rows, "\t")
+    updated_cells = []
+    cont_idx = len(header_rows_p2)
+    for c in second_raw.table.cells:
+        role = p2_roles[c.row]
+        upd: dict[str, Any] = {"role": role}
+        if c.row == cont_idx and c.column == 1:
+            if p2_rowspan != 1:
+                upd["rowspan"] = p2_rowspan
+            if p2_colspan is not None:
+                upd["colspan"] = p2_colspan
+        updated_cells.append(c.model_copy(update=upd))
+    second = replace(
+        second_raw, id="p2_s0", index=0, page=2,
+        table=second_raw.table.model_copy(update={"cells": updated_cells}),
+    )
+    passages_list = [passage("p1_s0", "1. Utterslev Mose."), first, *furniture, second]
+    source = Evidence(
+        run_id="run-v12", generation="g1", digest="d-v12", source_name="kbm4412.pdf",
+        page_count=2, passages=tuple(passages_list), withheld=withheld,
+    )
+    return source, p1_desc, p2_desc, dup_desc
+
+
+@pytest.mark.parametrize("mode", ["full_quote", "first_quote", "tail_quote", "single_continuation_cell", "no_join_space"])
+def test_v12_recovers_crosspage_split_with_nonempty_trailing_cols_and_duplicate_prev_row(mode):
+    midword = mode == "no_join_space"
+    source, p1_desc, p2_desc, dup_desc = _crosspage_photo88_fixture(midword=midword)
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    def entry(record, user, reply_schema):
+        if mode == "full_quote":
+            val, quo = dup_desc, f"{p1_desc} {p2_desc}"
+        elif mode == "first_quote":
+            val, quo = dup_desc, p1_desc
+        elif mode == "tail_quote":
+            val, quo = dup_desc, p2_desc
+        elif mode == "single_continuation_cell":
+            val, quo = p2_desc, p2_desc
+        else:
+            val, quo = dup_desc, dup_desc
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(val, quo)}]}
+
+    result, _ = extract(source, Model(source, entry=entry), schema=schema, entry_version=12)
+    link = next(l for l in result["evidence"] if l["path"][-1] == "description")
+    assert link["support"] == "literal"
+    if mode == "single_continuation_cell":
+        assert [(s["segment"], s["start"], s["end"]) for s in link["spans"]] == [
+            ("p2_s0", source.passages[2].table.cells[1].start, source.passages[2].table.cells[1].end)
+        ]
+    else:
+        assert [s["segment"] for s in link["spans"]] == ["p1_s1", "p2_s0"]
+    # Never anchor to row 0 (photo 87) on page 1.
+    r0_c1 = source.passages[1].table.cells[1]
+    assert not any(s["segment"] == "p1_s1" and s["start"] < r0_c1.end for s in link["spans"])
+
+    if mode == "full_quote":
+        # v10 baseline fails with quote_outside_item_row on the exact same fixture.
+        res10, _ = extract(source, Model(source, entry=entry), schema=schema, entry_version=10)
+        assert not [l for l in res10["evidence"] if l["path"][-1] == "description"]
+        assert res10["proposed"][0]["reason"] == "quote_outside_item_row"
+
+
+def test_v12_skips_furniture_and_folio_but_blocks_intervening_prose_withheld_and_mismatch():
+    # Allowed: PageFooter + unlabelled folio "18".
+    folio = Passage(id="p1_s2", page=1, index=2, text="18", label="Text",
+                    bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    footer = Passage(id="p1_s3", page=1, index=3, text="KBM 4412", label="PageFooter",
+                     bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    source_ok, p1_desc, p2_desc, dup_desc = _crosspage_photo88_fixture(furniture=(folio, footer))
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    def entry(record, user, reply_schema):
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, f"{p1_desc} {p2_desc}")}]}
+
+    res_ok, _ = extract(source_ok, Model(source_ok, entry=entry), schema=schema, entry_version=12)
+    link = next(l for l in res_ok["evidence"] if l["path"][-1] == "description")
+    assert [s["segment"] for s in link["spans"]] == ["p1_s1", "p2_s0"]
+
+    # Blocked: intervening prose, withheld passage, column mismatch, rowspan > 1, colspan mismatch, non-blank key.
+    prose = Passage(id="p1_s2", page=1, index=2, text="Bemærkninger til fotoplanen.", label="Text",
+                    bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    wh = Passage(id="p1_s2", page=1, index=2, text="Withheld note", label="Text",
+                 bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block", status="withheld")
+    blocked_cases = [
+        _crosspage_photo88_fixture(furniture=(prose,))[0],
+        _crosspage_photo88_fixture(withheld=(wh,))[0],
+        _crosspage_photo88_fixture(p2_extra_col=True)[0],
+        _crosspage_photo88_fixture(p2_rowspan=2)[0],
+        _crosspage_photo88_fixture(p2_colspan=2)[0],
+        _crosspage_photo88_fixture(p2_key="88b")[0],
+    ]
+    for blocked_src in blocked_cases:
+        res_bad, _ = extract(blocked_src, Model(blocked_src, entry=entry), schema=schema, entry_version=12)
+        assert not [l for l in res_bad["evidence"] if l["path"][-1] == "description"]
+        assert res_bad["proposed"][0]["reason"] == "quote_outside_item_row"
+
+
+def test_v12_handles_repeated_header_rows_and_preserves_headerless_row0():
+    # Case 1: repeated header on p2 tagged column_header -> skipped, continuation at row 1.
+    header_p1 = table_passage([
+        ["Foto", "Beskrivelse", "Retning", "Dato", "År"],
+        ["87", "Oversigtsbillede af feltet set fra nordøst, A42", "N", "1/5", "2020"],
+        ["88", "Oversigtsbillede af feltet set fra", "NV", "2/5", "2020"],
+    ], "\t")
+    p1_cells = [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                for c in header_p1.table.cells]
+    p1 = replace(header_p1, id="p1_s1", index=1, page=1, table=header_p1.table.model_copy(update={"cells": p1_cells}))
+    header_p2 = table_passage([
+        ["Foto", "Beskrivelse", "Retning", "Dato", "År"],
+        ["", "nordøst, A42", "", "", ""],
+        ["89", "Nærbillede af profil.", "Ø", "3/5", "2020"],
+    ], "\t")
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    def entry(record, user, reply_schema):
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate("Oversigtsbillede af feltet set fra nordøst, A42",
+                                                   "Oversigtsbillede af feltet set fra nordøst, A42")}]}
+
+    for p2_row0_role in ("column_header", "data"):
+        p2_cells = [c.model_copy(update={"role": p2_row0_role if c.row == 0 else "data"})
+                    for c in header_p2.table.cells]
+        p2 = replace(header_p2, id="p2_s0", index=0, page=2, table=header_p2.table.model_copy(update={"cells": p2_cells}))
+        src = Evidence(run_id="r", generation="g", digest="d", source_name="h.pdf", page_count=2,
+                       passages=(passage("p1_s0", "1. Utterslev Mose."), p1, p2))
+        res, _ = extract(src, Model(src, entry=entry), schema=schema, entry_version=12)
+        link = next(l for l in res["evidence"] if l["path"][-1] == "description")
+        assert [s["segment"] for s in link["spans"]] == ["p1_s1", "p2_s0"]
+
+    # Case 2: headerless p1 whose row 0 accidentally equals p2's row 0 (both data) must NOT be skipped as header.
+    p1_no_hdr = replace(p1, table=p1.table.model_copy(update={
+        "cells": [c.model_copy(update={"role": "data"}) for c in p1.table.cells]
+    }))
+    p2_no_hdr = replace(header_p2, id="p2_s0", index=0, page=2, table=header_p2.table.model_copy(update={
+        "cells": [c.model_copy(update={"role": "data"}) for c in header_p2.table.cells]
+    }))
+    src_no_hdr = Evidence(run_id="r", generation="g", digest="d", source_name="nh.pdf", page_count=2,
+                          passages=(passage("p1_s0", "1. Utterslev Mose."), p1_no_hdr, p2_no_hdr))
+    res_no_hdr, _ = extract(src_no_hdr, Model(src_no_hdr, entry=entry), schema=schema, entry_version=12)
+    assert not [l for l in res_no_hdr["evidence"] if l["path"][-1] == "description"]
+    assert res_no_hdr["proposed"][0]["reason"] == "quote_outside_item_row"
+
+
+def test_v12_repairs_near_crosspage_quote_without_sibling_leakage():
+    source, p1_desc, p2_desc, dup_desc = _crosspage_photo88_fixture()
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+    # Two-character typo in long cross-page quote (>= NEAR=40 normalised chars).
+    typo_quote = f"{p1_desc} {p2_desc}".replace("Oversigtsbillede", "Oversigtsbilede").replace("nordøst", "nordost")
+
+    def entry(record, user, reply_schema):
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, typo_quote)}]}
+
+    result, _ = extract(source, Model(source, entry=entry), schema=schema, entry_version=12)
+    link = next(l for l in result["evidence"] if l["path"][-1] == "description")
+    assert [s["segment"] for s in link["spans"]] == ["p1_s1", "p2_s0"]
+    assert any(issue["code"] == "quote_repaired" for issue in result["issues"])
+
+
+def test_v12_unique_key_fallback_on_missing_or_multicell_item_text():
+    source, p1_desc, p2_desc, dup_desc = _crosspage_photo88_fixture()
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    # 1. Missing _item_text or multi-cell _item_text still anchors to photo 88 via unique col-0 key and links cross-page.
+    for item_text in (None, f"88\t{p1_desc}"):
+        def entry_ok(record, user, reply_schema, item_text=item_text):
+            return {"rows": [{"_item_text": item_text, "row_number": candidate("88", "88"),
+                              "description": candidate(dup_desc, f"{p1_desc} {p2_desc}")}]}
+
+        res, _ = extract(source, Model(source, entry=entry_ok), schema=schema, entry_version=12)
+        link = next(l for l in res["evidence"] if l["path"][-1] == "description")
+        assert [s["segment"] for s in link["spans"]] == ["p1_s1", "p2_s0"]
+
+    # 2. Stolen sibling quote (photo 89) with _item_text=None is still rejected as quote_outside_item_row.
+    def entry_stolen(record, user, reply_schema):
+        return {"rows": [{"_item_text": None, "row_number": candidate("88", "88"),
+                          "description": candidate("Nærbillede af profil mod øst.", "Nærbillede af profil mod øst.")}]}
+
+    res_stolen, _ = extract(source, Model(source, entry=entry_stolen), schema=schema, entry_version=12)
+    assert not [l for l in res_stolen["evidence"] if l["path"][-1] == "description"]
+    assert res_stolen["proposed"][0]["reason"] == "quote_outside_item_row"
+
+    # 3. Non-col-0 key (col 1) with active cross-page continuation on last row resolves via continuation disambiguation.
+    t1 = replace(table_passage([
+        ["x", "87", dup_desc, "N"],
+        ["y", "88", p1_desc, "NV"],
+    ], "\t"), id="p1_s1", index=1, page=1)
+    t2 = replace(table_passage([
+        ["", "", p2_desc, ""],
+        ["z", "89", "Nærbillede.", "Ø"],
+    ], "\t"), id="p2_s0", index=0, page=2)
+    src_col1 = Evidence(run_id="r", generation="g", digest="d", source_name="c1.pdf", page_count=2,
+                        passages=(passage("p1_s0", "1. Utterslev Mose."), t1, t2))
+
+    def entry_col1(record, user, reply_schema):
+        return {"rows": [{"_item_text": None, "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, f"{p1_desc} {p2_desc}")}]}
+
+    res_col1, _ = extract(src_col1, Model(src_col1, entry=entry_col1), schema=schema, entry_version=12)
+    link_col1 = next(l for l in res_col1["evidence"] if l["path"][-1] == "description")
+    assert [s["segment"] for s in link_col1["spans"]] == ["p1_s1", "p2_s0"]
+
+    # 4. Non-key conflicting columns (col 1 vs col 2) without col-0 key or continuation remain unanchored.
+    t_nonkey = replace(table_passage([["x", "Skull", "Alpha"], ["y", "Tibia", "Beta"]], "\t"),
+                       id="p1_s1", index=1, page=1)
+    src_nonkey = replace(evidence("1. Remains."), passages=(passage("p1_s0", "1. Remains."), t_nonkey))
+    schema_nk = {"recordDescription": "One entry.", "schemaNodes": [
+        {"id": "parts", "name": "parts", "type": "array", "children": [
+            {"id": "a", "name": "a", "type": "string"},
+            {"id": "b", "name": "b", "type": "string"}]}]}
+
+    def entry_nk(record, user, reply_schema):
+        return {"parts": [{"_item_text": None, "a": candidate("Skull", "Skull"),
+                           "b": candidate("Beta", "Beta")}]}
+
+    res_nk, _ = extract(src_nonkey, Model(src_nonkey, entry=entry_nk), schema=schema_nk, entry_version=12)
+    links_nk = [l for l in res_nk["evidence"] if l["path"][2] == "parts"]
+    assert [l["cell"] for l in links_nk] == ["r0_c1", "r1_c2"]
+    assert all(l["item"] is None for l in links_nk)
+
+
+def test_v12_prompt_clause_applies_only_to_v12_with_object_arrays_and_crosspage_continuation():
+    prose_source = evidence("1. Utterslev Mose. Foto 88.")
+    xpage_source, _, _, _ = _crosspage_photo88_fixture()
+    array_schema = {"recordDescription": "One register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"}]}]}
+    flat_schema = {"recordDescription": "One site.", "schemaNodes": [
+        {"id": "site", "name": "site", "type": "string"}]}
+
+    def entry_system(src, ver, schema):
+        settings = {"entry_version": ver} if ver is not None else {}
+        _, chat = extract(src, schema=schema, **settings)
+        entry_calls = [c for c in chat.calls if c["system"].startswith("You extract structured data")]
+        assert entry_calls
+        return entry_calls[0]["system"]
+
+    # 1. Single-page / prose-only entry stays byte-identical to v10 even under v12 + object array.
+    assert unified.CROSS_PAGE_TABLE_ROW_V12.strip() not in entry_system(prose_source, 12, array_schema)
+    assert entry_system(prose_source, 12, array_schema) == entry_system(prose_source, 10, array_schema)
+
+    # 2. Genuine blank-key cross-page continuation injects the clause only for v12 + object array.
+    for ver, schema, expected in (
+        (12, array_schema, True),
+        (12, flat_schema, False),
+        (10, array_schema, False),
+        (11, array_schema, False),
+        (None, array_schema, False),
+    ):
+        has_clause = unified.CROSS_PAGE_TABLE_ROW_V12.strip() in entry_system(xpage_source, ver, schema)
+        assert has_clause is expected
+
+    # 3. Non-blank row on page 2 or intervening prose must NOT inject the clause.
+    prose_blocker = Passage(id="p1_s2", page=1, index=2, text="Bemærkninger.", label="Text",
+                            bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    for blocked_src in (
+        _crosspage_photo88_fixture(p2_key="89")[0],
+        _crosspage_photo88_fixture(furniture=(prose_blocker,))[0],
+    ):
+        assert unified.CROSS_PAGE_TABLE_ROW_V12.strip() not in entry_system(blocked_src, 12, array_schema)
+
+    # 4. Folio + PageFooter furniture and repeated header + blank-key continuation still inject the clause.
+    folio = Passage(id="p1_s2", page=1, index=2, text="18", label="Text",
+                    bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    footer = Passage(id="p1_s3", page=1, index=3, text="KBM 4412", label="PageFooter",
+                     bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    folio_src, _, _, _ = _crosspage_photo88_fixture(furniture=(folio, footer))
+    assert unified.CROSS_PAGE_TABLE_ROW_V12.strip() in entry_system(folio_src, 12, array_schema)
+
+    p1_raw = table_passage([
+        ["Foto", "Beskrivelse", "Retning"],
+        ["88", "Oversigtsbillede af feltet set fra", "NV"],
+    ], "\t")
+    p1_hdr = replace(
+        p1_raw, id="p1_s1", index=1, page=1,
+        table=p1_raw.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                      for c in p1_raw.table.cells]
+        }),
+    )
+    p2_raw = table_passage([
+        ["Foto", "Beskrivelse", "Retning"],
+        ["", "nordøst, A42", ""],
+    ], "\t")
+    p2_hdr = replace(
+        p2_raw, id="p2_s0", index=0, page=2,
+        table=p2_raw.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                      for c in p2_raw.table.cells]
+        }),
+    )
+    repeated_hdr_src = Evidence(
+        run_id="r-hdr", generation="g1", digest="d-hdr", source_name="hdr.pdf", page_count=2,
+        passages=(passage("p1_s0", "1. Utterslev Mose."), p1_hdr, p2_hdr),
+    )
+    assert unified.CROSS_PAGE_TABLE_ROW_V12.strip() in entry_system(repeated_hdr_src, 12, array_schema)
+
+
+def test_v12_mislabeled_column_header_on_blank_key_continuation():
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    # 1. Docling labels p2 row 0 continuation cell as column_header while key cell r0_c0 is blank:
+    #    since it does NOT match p1's column_header row 0, it must still be linked as row 88's continuation.
+    p1_raw = table_passage([
+        ["Foto", "Beskrivelse", "Retning"],
+        ["87", "Oversigtsbillede af feltet set fra nordøst, A42", "N"],
+        ["88", "Oversigtsbillede af feltet set fra", "NV"],
+    ], "\t")
+    p1 = replace(
+        p1_raw, id="p1_s1", index=1, page=1,
+        table=p1_raw.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                      for c in p1_raw.table.cells]
+        }),
+    )
+    p2_raw = table_passage([
+        ["", "nordøst, A42", ""],
+        ["89", "Nærbillede af profil.", "Ø"],
+    ], "\t")
+    p2 = replace(
+        p2_raw, id="p2_s0", index=0, page=2,
+        table=p2_raw.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if (c.row == 0 and c.column == 1) else "data"})
+                      for c in p2_raw.table.cells]
+        }),
+    )
+    src = Evidence(run_id="r", generation="g", digest="d", source_name="mislabeled.pdf", page_count=2,
+                   passages=(passage("p1_s0", "1. Utterslev Mose."), p1, p2))
+
+    def entry_ok(record, user, reply_schema):
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate("Oversigtsbillede af feltet set fra nordøst, A42",
+                                                   "Oversigtsbillede af feltet set fra nordøst, A42")}]}
+
+    res, _ = extract(src, Model(src, entry=entry_ok), schema=schema, entry_version=12)
+    link = next(l for l in res["evidence"] if l["path"][-1] == "description")
+    assert [s["segment"] for s in link["spans"]] == ["p1_s1", "p2_s0"]
+
+    # 2. Docling mislabels a non-matching NEW row on p2 row 0 ("89") as column_header, followed by row 1
+    #    with a blank key ("part B of 89"): must NOT skip row 0 as header and must reject merging row 1 into 88.
+    p2_new_raw = table_passage([
+        ["89", "New item part A", "Ø"],
+        ["", "part B of 89", ""],
+    ], "\t")
+    p2_new = replace(
+        p2_new_raw, id="p2_s0", index=0, page=2,
+        table=p2_new_raw.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                      for c in p2_new_raw.table.cells]
+        }),
+    )
+    src_new = Evidence(run_id="r2", generation="g", digest="d", source_name="newrow.pdf", page_count=2,
+                       passages=(passage("p1_s0", "1. Utterslev Mose."), p1, p2_new))
+
+    def entry_bad(record, user, reply_schema):
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate("Oversigtsbillede af feltet set fra part B of 89",
+                                                   "part B of 89")}]}
+
+    res_bad, _ = extract(src_new, Model(src_new, entry=entry_bad), schema=schema, entry_version=12)
+    assert not [l for l in res_bad["evidence"] if l["path"][-1] == "description"]
+    assert res_bad["proposed"][0]["reason"] == "quote_outside_item_row"
+
+
+def test_v12_accepts_whole_row_plus_continuation_quote_and_anchors_aligned_cells():
+    first = replace(table_passage([["A-1", "Skull", ""], ["A-2", "Bone fragments,", ""]], "\t"), id="p1_s1", index=1, page=1)
+    second = replace(table_passage([["", "probably tibia", ""], ["A-3", "Iron nail", ""]], "\t"), id="p2_s0", index=0, page=2)
+    source = Evidence(run_id="r", generation="g", digest="d", source_name="whole_row.pdf", page_count=2,
+                      passages=(passage("p1_s0", "1. Remains."), first, second))
+    schema = {"recordDescription": "One entry.", "schemaNodes": [
+        {"id": "parts", "name": "parts", "type": "array", "children": [
+            {"id": "number", "name": "number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    # Whole row + continuation quote ("A-2\tBone fragments,\n\tprobably tibia") must anchor description strictly to r1_c1 + r0_c1.
+    def entry_whole_row(record, user, reply_schema):
+        return {"parts": [{"_item_text": "A-2", "number": candidate("A-2", "A-2"),
+                           "description": candidate("Bone fragments, probably tibia", "A-2\tBone fragments,\n\tprobably tibia")}]}
+
+    res, _ = extract(source, Model(source, entry=entry_whole_row), schema=schema, entry_version=12)
+    link = next(l for l in res["evidence"] if l["path"][-1] == "description")
+    r1_c1 = first.table.cells[4]
+    r0_c1 = second.table.cells[1]
+    assert [(s["segment"], s["start"], s["end"]) for s in link["spans"]] == [
+        ("p1_s1", r1_c1.start, r1_c1.end),
+        ("p2_s0", r0_c1.start, r0_c1.end),
+    ]
+
+    # Touching a sibling row (A-1) in the local segment or two distinct continuation columns is still rejected.
+    def entry_sibling(record, user, reply_schema):
+        return {"parts": [{"_item_text": "A-2", "number": candidate("A-2", "A-2"),
+                           "description": candidate("Skull\nA-2\tBone fragments,\n\tprobably tibia",
+                                                    "Skull\nA-2\tBone fragments,\n\tprobably tibia")}]}
+
+    res_sib, _ = extract(source, Model(source, entry=entry_sibling), schema=schema, entry_version=12)
+    assert not [l for l in res_sib["evidence"] if l["path"][-1] == "description"]
+    assert res_sib["proposed"][0]["reason"] == "quote_outside_item_row"
+
+
+def test_v12_verbatim_crosspage_quote_spanning_trailing_cols_folio_and_repeated_header():
+    schema = {"recordDescription": "One numbered photo register.", "schemaNodes": [
+        {"id": "rows", "name": "rows", "type": "array", "children": [
+            {"id": "row_number", "name": "row_number", "type": "string"},
+            {"id": "description", "name": "description", "type": "verbatim-string"}]}]}
+
+    # 1. Verbatim cross-page quote spans trailing columns + folio ("18") + PageFooter + blank-key continuation cell.
+    folio = Passage(id="p1_s2", page=1, index=2, text="18", label="Text",
+                    bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    footer = Passage(id="p1_s3", page=1, index=3, text="KBM 4412", label="PageFooter",
+                     bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    src_folio, p1_desc, p2_desc, dup_desc = _crosspage_photo88_fixture(furniture=(folio, footer))
+
+    def entry_folio(record, user, reply_schema):
+        quote = f"{p1_desc}\tNV\t2/5\t2020\n18\n\t{p2_desc}"
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, quote)}]}
+
+    res_folio, _ = extract(src_folio, Model(src_folio, entry=entry_folio), schema=schema, entry_version=12)
+    link_folio = next(l for l in res_folio["evidence"] if l["path"][-1] == "description")
+    p1_r1_c1 = src_folio.passages[1].table.cells[6]
+    p2_r0_c1 = src_folio.passages[4].table.cells[1]
+    assert [(s["segment"], s["start"], s["end"]) for s in link_folio["spans"]] == [
+        ("p1_s1", p1_r1_c1.start, p1_r1_c1.end),
+        ("p2_s0", p2_r0_c1.start, p2_r0_c1.end),
+    ]
+
+    # 2. Verbatim cross-page quote spans trailing columns + repeated column_header row 0 + row 1 continuation cell.
+    header_p1 = table_passage([
+        ["Foto", "Beskrivelse", "Retning"],
+        ["88", p1_desc, "NV"],
+    ], "\t")
+    p1_hdr = replace(
+        header_p1, id="p1_s1", index=1, page=1,
+        table=header_p1.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                      for c in header_p1.table.cells]
+        }),
+    )
+    header_p2 = table_passage([
+        ["Foto", "Beskrivelse", "Retning"],
+        ["", p2_desc, ""],
+        ["89", "Nærbillede.", "Ø"],
+    ], "\t")
+    p2_hdr = replace(
+        header_p2, id="p2_s0", index=0, page=2,
+        table=header_p2.table.model_copy(update={
+            "cells": [c.model_copy(update={"role": "column_header" if c.row == 0 else "data"})
+                      for c in header_p2.table.cells]
+        }),
+    )
+    src_hdr = Evidence(run_id="rh", generation="g1", digest="dh", source_name="hdr_q.pdf", page_count=2,
+                       passages=(passage("p1_s0", "1. Utterslev Mose."), p1_hdr, p2_hdr))
+
+    def entry_hdr(record, user, reply_schema):
+        quote = f"{p1_desc}\tNV\nFoto\tBeskrivelse\tRetning\n\t{p2_desc}"
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, quote)}]}
+
+    res_hdr, _ = extract(src_hdr, Model(src_hdr, entry=entry_hdr), schema=schema, entry_version=12)
+    link_hdr = next(l for l in res_hdr["evidence"] if l["path"][-1] == "description")
+    assert [(s["segment"], s["start"], s["end"]) for s in link_hdr["spans"]] == [
+        ("p1_s1", p1_hdr.table.cells[4].start, p1_hdr.table.cells[4].end),
+        ("p2_s0", p2_hdr.table.cells[4].start, p2_hdr.table.cells[4].end),
+    ]
+
+    # 3. Negative checks: local-only quote including trailing folio, intervening prose, or touching sibling row 89.
+    def entry_local_folio(record, user, reply_schema):
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(p1_desc, f"{p1_desc}\tNV\t2/5\t2020\n18")}]}
+
+    res_local_folio, _ = extract(src_folio, Model(src_folio, entry=entry_local_folio), schema=schema, entry_version=12)
+    assert not [l for l in res_local_folio["evidence"] if l["path"][-1] == "description"]
+    assert res_local_folio["proposed"][0]["reason"] == "quote_outside_item_row"
+
+    prose = Passage(id="p1_s2", page=1, index=2, text="Bemærkninger.", label="Text",
+                    bbox_pt=(0.0, 0.0, 1.0, 1.0), extent="block")
+    src_prose, _, _, _ = _crosspage_photo88_fixture(furniture=(prose,))
+
+    def entry_prose(record, user, reply_schema):
+        quote = f"{p1_desc}\tNV\t2/5\t2020\nBemærkninger.\n\t{p2_desc}"
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, quote)}]}
+
+    res_prose, _ = extract(src_prose, Model(src_prose, entry=entry_prose), schema=schema, entry_version=12)
+    assert not [l for l in res_prose["evidence"] if l["path"][-1] == "description"]
+    assert res_prose["proposed"][0]["reason"] == "quote_outside_item_row"
+
+    def entry_sib89(record, user, reply_schema):
+        quote = f"{p1_desc}\tNV\t2/5\t2020\n18\n\t{p2_desc}\t\t\t\n89\tNærbillede af profil mod øst."
+        return {"rows": [{"_item_text": "88", "row_number": candidate("88", "88"),
+                          "description": candidate(dup_desc, quote)}]}
+
+    res_sib89, _ = extract(src_folio, Model(src_folio, entry=entry_sib89), schema=schema, entry_version=12)
+    assert not [l for l in res_sib89["evidence"] if l["path"][-1] == "description"]
+    assert res_sib89["proposed"][0]["reason"] == "quote_outside_item_row"
+
+
+

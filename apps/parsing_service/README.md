@@ -359,8 +359,9 @@ the support judgment is `unavailable` if there are Evidence links and
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted. New selections pin `entry_version: 10` and request source quotations.
-  Recorded selections without an entry pin use version 9. An explicit version 11 keeps its original reader and source checks.
+  version 12 is accepted. New selections pin `entry_version: 12` and use the quoted reader with cross-page
+  aligned table-row continuation. Recorded selections without an entry pin use version 9. Explicit versions 10 and 11
+  keep their original reader and source checks.
   With an instruction model in the fields role, version 11 asks for a source address instead of a generated
   value and quotation for `verbatim-string` leaves whose effective Evidence policy is `quoted`. This applies
   to record fields, nested lists and document metadata. Other adapters keep their own field-reading protocols.
@@ -411,10 +412,12 @@ the support judgment is `unavailable` if there are Evidence links and
   Disagreeing accepted values go to arbitration with their source.
   Known limits: a heading value reaches this check only when the entry model quotes the heading, although the
   entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null.
-  For a list item located in a single table row, entry versions 10 and 11 check its direct fields against that row.
-  A quote located only in a sibling row leaves an ungrounded proposal. Merged cells belonging to the row can
-  supply Evidence. A verbatim value may continue from the last row into the first row of the next page's
-  aligned table when its identifying cell is blank and the value stays in the same column.
+  For a list item located in a single table row, entry versions 10, 11, and 12 check its direct fields against
+  that row. A quote located only in a sibling row leaves an ungrounded proposal. Merged cells belonging to the
+  row can supply Evidence. On versions 10 and 11, linear text lookup can bridge an aligned blank-key continuation
+  when trailing columns on the first page are empty; version 12 additionally checks aligned two-cell pairs across
+  non-empty trailing columns, page furniture or isolated page numbers, and repeated headers, and falls back to
+  a unique key cell when `_item_text` is absent or spans multiple cells.
   Items without a known table row and nested lists use record-wide lookup. The independent reading
   names no source: when it agrees, nothing tells a value it took from another record's text from one it read at
   the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
