@@ -41,7 +41,7 @@ _PAGE_FILE_RE = re.compile(r"pages-\d+-\d+\.txt")
 
 
 def _build_evidence() -> Evidence:
-    filler = "Background site stratigraphy filler line without target numbers.\n" * 100  # ~6.2 KB per page
+    filler = "Background site stratigraphy filler line without target numbers.\n" * 375  # ~24.4 KB/page (p2+p3 <= 48 KiB; total > 48 KiB -> p1 isolated + p2-3)
     items = (
         Passage(
             id="p1_s0",
@@ -56,7 +56,7 @@ def _build_evidence() -> Evidence:
             id="p1_s1",
             page=1,
             index=1,
-            text="Published in 1998. Total finds: 25 artifacts. Prior finds: 10 artifacts.",
+            text="Published in 1998. Total finds: 25 artifacts. Prior finds: 10 artifacts.\n" + ("Site survey preface.\n" * 30),
             label="Text",
             bbox_pt=(10.0, 40.0, 400.0, 60.0),
             extent="block",
@@ -336,7 +336,7 @@ def test_variant_a_save_incremental_partial_batch_and_evidence(
             for field_id in _FIELD_IDS:
                 assert field_id not in sys_text, f"schema UUID {field_id} leaked into system prompt"
             discovered_files[:] = sorted(set(_PAGE_FILE_RE.findall(sys_text)))
-            assert len(discovered_files) >= 2, f"expected multi-file ~10KB packing, got {discovered_files}"
+            assert len(discovered_files) >= 2, f"expected multi-file 48 KiB packing, got {discovered_files}"
             return {"tool_calls": [{"id": "c_read_1", "name": "read", "arguments": {"path": discovered_files[0]}}]}
 
         tool_msgs = _tool_messages(body)
@@ -479,7 +479,7 @@ def test_forced_pause_boundary_halts_without_stray_compaction_or_retry_and_resum
                         "arguments": {"items": [{"path": "authors[0].name", "value": "@3|Alice Jensen"}]},
                     },
                 ],
-                # Exceed 32K compaction trigger threshold (contextTokens - reserveTokens = 23552)
+                # Exceed 32K compaction trigger threshold (contextTokens - reserveTokens = 27648)
                 # to prove setAutoCompactionEnabled(false) prevents stray compaction before ctx.abort()
                 "usage": {"prompt_tokens": 28000, "completion_tokens": 500, "total_tokens": 28500},
             }

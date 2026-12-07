@@ -214,13 +214,18 @@ test('PI_OFFLINE=1 is set and compaction budget follows 32K SDK formula', () => 
   assert.equal(process.env.PI_OFFLINE, '1')
   assert.deepEqual(computeCompactionSettings(16384, 32768), {
     maxTokens: 4096,
-    reserveTokens: 9216,
+    reserveTokens: 5120,
     keepRecentTokens: 4096,
   })
   assert.deepEqual(computeCompactionSettings(2048, 32768), {
     maxTokens: 2048,
-    reserveTokens: 7168,
+    reserveTokens: 3072,
     keepRecentTokens: 4096,
+  })
+  assert.deepEqual(computeCompactionSettings(8192, 16), {
+    maxTokens: 2,
+    reserveTokens: 15,
+    keepRecentTokens: 2,
   })
   assert.throws(() => computeCompactionSettings(0, 32768), /maxTokens/i)
   assert.throws(() => computeCompactionSettings(4096, 4), /contextTokens/i)
@@ -447,11 +452,11 @@ test('turn_end boundary stop aborts cleanly without duplicate boundary, stray co
   const f = await fixture(t)
   const w = worker(t, f)
   const first = await f.request()
-  // High token usage above 32K threshold (32768 - 9216 = 23552) + pending tool call
+  // High token usage above 32K threshold (32768 - 5120 = 27648) + pending tool call
   first.answer(
     [call('read', 'r1', { path: 'pages-001-002.txt' })],
     '',
-    { prompt_tokens: 25000, completion_tokens: 100, total_tokens: 25100 },
+    { prompt_tokens: 28000, completion_tokens: 100, total_tokens: 28100 },
   )
 
   // Reply with exact SPEC.md §3.3 boundary stop shape (without id)
@@ -509,7 +514,7 @@ test('32K compaction triggers above threshold and continues tool loop', { timeou
   second.answer(
     [call('save', 's1', { items: [{ path: 'title', value: 'Study on Alpine Flora' }] })],
     '',
-    { prompt_tokens: 25000, completion_tokens: 200, total_tokens: 25200 },
+    { prompt_tokens: 28000, completion_tokens: 200, total_tokens: 28200 },
   )
   const toolMsg = await w.read('tool')
   w.reply({ type: 'tool_result', id: toolMsg.id, ok: true, text: 'Saved title. '.repeat(1400) })
@@ -581,4 +586,343 @@ test('host EOF during pending inference and before start exits non-zero', { time
   const closed = once(child, 'close')
   child.stdin.end()
   assert.deepEqual(await closed, [1, null])
+})
+
+
+test('save tool schema accepts append and range entries and done frame reports session telemetry', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+
+  const first = await f.request()
+  const saveTool = first.body.tools.find((tool) => tool.function.name === 'save')
+  assert.ok(saveTool)
+  const itemProps = saveTool.function.parameters.properties.items.items.properties
+  assert.ok(itemProps.append)
+  assert.ok(itemProps.range)
+  assert.deepEqual(itemProps.range.properties.from, { type: ['integer', 'string'] })
+  assert.equal(itemProps.range.properties.joins.items.properties.whole.type, 'boolean')
+  assert.match(itemProps.range.properties.joins.description, /through/)
+  assert.match(itemProps.range.properties.cuts.description, /before/)
+  assert.match(itemProps.range.properties.cuts.description, /URL\/DOI or continuation/)
+  assert.equal(JSON.stringify(saveTool.function.parameters).includes('oneOf'), false)
+  assert.deepEqual(saveTool.function.parameters.properties.items.items.required, ['path'])
+
+  first.answer(
+    [
+      call('save', 's-range', {
+        items: [
+          { path: 'tags', append: ['@1', '@2'] },
+          {
+            path: 'references',
+            range: {
+              from: 1,
+              to: 4,
+              field: 'citation',
+              joins: [{ block: 2, whole: true }, { block: '@3', through: 'end.' }],
+              cuts: [{ block: 4, before: 'Second' }],
+              exclude: ['@1'],
+              keepWhole: [4],
+              number: 'absent',
+              replace: false,
+            },
+          },
+        ],
+      }),
+    ],
+    '',
+    { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 },
+  )
+
+  const toolMsg = await w.read('tool')
+  assert.equal(toolMsg.name, 'save')
+  assert.deepEqual(toolMsg.args.items[0], { path: 'tags', append: ['@1', '@2'] })
+  assert.equal(toolMsg.args.items[1].range.from, 1)
+  assert.equal(toolMsg.args.items[1].range.to, 4)
+  w.reply({ type: 'tool_result', id: toolMsg.id, ok: true, text: 'references: 2 items' })
+  await w.boundary('continue')
+
+  const second = await f.request()
+  second.answer([], 'Done.', { prompt_tokens: 400, completion_tokens: 10, total_tokens: 410 })
+  await w.boundary('continue')
+
+  const done = await w.done('stop')
+  assert.deepEqual(done.telemetry, {
+    tokens: {
+      input: 700,
+      output: 50,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 750,
+    },
+    assistantMessages: 2,
+    toolCalls: 1,
+    compactions: 0,
+    retries: 0,
+  })
+})
+
+test('done frame telemetry counts retries and compactions accurately', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+
+  // Trigger 1 transient 503 retry (Pi emits a turn_end boundary before retrying)
+  ;(await f.request()).error(503, 'transient overload')
+  await w.boundary('continue')
+
+  const first = await f.request()
+  first.answer(
+    [call('read', 'r1', { path: 'pages-001-002.txt' })],
+    '',
+    { prompt_tokens: 200, completion_tokens: 30, total_tokens: 230 },
+  )
+  await w.boundary('continue')
+
+  // Exceed 32K compaction threshold (27648) with enough history to compact
+  const second = await f.request()
+  second.answer(
+    [call('save', 's1', { items: [{ path: 'title', value: '@1' }] })],
+    '',
+    { prompt_tokens: 28000, completion_tokens: 200, total_tokens: 28200 },
+  )
+  const toolMsg = await w.read('tool')
+  w.reply({ type: 'tool_result', id: toolMsg.id, ok: true, text: 'Saved title. '.repeat(1400) })
+  await w.boundary('continue')
+
+  // Pi's auto-compaction summarization call
+  const compactionReq = await f.request()
+  assert.equal(compactionReq.body.tools?.length ?? 0, 0)
+  compactionReq.answer([], 'Summary of pages-001-002.txt.', {
+    prompt_tokens: 1200,
+    completion_tokens: 80,
+    total_tokens: 1280,
+  })
+
+  // Turn after compaction finishes
+  const afterCompaction = await f.request()
+  afterCompaction.answer([], 'Done.', {
+    prompt_tokens: 500,
+    completion_tokens: 15,
+    total_tokens: 515,
+  })
+  await w.boundary('continue')
+
+  const done = await w.done('stop')
+  assert.equal(done.telemetry.retries, 1)
+  assert.equal(done.telemetry.compactions, 1)
+  assert.equal(done.telemetry.assistantMessages, 4)
+  assert.equal(done.telemetry.toolCalls, 2)
+  assert.equal(done.telemetry.tokens.input, 29900)
+  assert.equal(done.telemetry.tokens.output, 325)
+  assert.equal(done.telemetry.tokens.total, 30225)
+})
+
+test('repeat-tool loop guard steers once after 3 repeated identical read/grep calls without a save', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+
+  // Turn 0: initial read (offset omitted -> canonical offset 1)
+  const r0 = await f.request()
+  r0.answer([call('read', 'rd0', { path: 'pages-001-002.txt' })])
+  await w.boundary('continue')
+
+  // Turns 1..3: 3 repeated identical reads (including offset=1/0 canonical equivalence) with no save -> one-shot steer
+  const hasSteerMessage = (messages) =>
+    messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('repeated identical read/grep'))
+
+  const repeatArgs = [
+    { path: './pages-001-002.txt' },
+    { path: 'pages-001-002.txt', offset: 1 },
+    { path: 'pages-001-002.txt', offset: 0 },
+  ]
+  for (let i = 1; i <= 3; i++) {
+    const req = await f.request()
+    assert.equal(hasSteerMessage(req.body.messages), false, `steer must not fire before 3rd repeat (turn ${i})`)
+    req.answer([call('read', `rd${i}`, repeatArgs[i - 1])])
+    await w.boundary('continue')
+  }
+
+  // Turn 4: steering message is delivered; model finishes cleanly
+  const r4 = await f.request()
+  assert.equal(
+    hasSteerMessage(r4.body.messages),
+    true,
+    'expected one-shot steering reminder after 3 repeated identical reads',
+  )
+  r4.answer([], 'All present fields saved.')
+  await w.boundary('continue')
+
+  const done = await w.done('stop')
+  assert.equal(done.stopReason, 'stop')
+})
+
+test('repeat-tool loop guard resets on mutating save, ignores saved:0, catches cyclic repeats, and preserves Pause boundary stop', { timeout: 30000 }, async (t) => {
+  const hasSteerMessage = (messages) =>
+    messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('repeated identical read/grep'))
+
+  // 1) Mutating save resets counter; saved:0 does NOT reset; cyclic repeats (A, B, A, B, A) trigger steer
+  const f1 = await fixture(t)
+  const w1 = worker(t, f1)
+
+  ;(await f1.request()).answer([call('read', 'c0', { path: 'pages-001-002.txt' })])
+  await w1.boundary('continue')
+  ;(await f1.request()).answer([call('read', 'c1', { path: 'pages-001-002.txt' })]) // repeat 1
+  await w1.boundary('continue')
+  ;(await f1.request()).answer([call('read', 'c2', { path: 'pages-001-002.txt' })]) // repeat 2
+  await w1.boundary('continue')
+
+  // Mutating save resets seen calls & repeat count
+  ;(await f1.request()).answer([call('save', 's-ok', { items: [{ path: 'title', value: '@1' }] })])
+  const sOk = await w1.read('tool')
+  w1.reply({ type: 'tool_result', id: sOk.id, ok: true, text: 'saved: title', details: { saved: 1, failed: 0 } })
+  await w1.boundary('continue')
+
+  // Read A, Read B (both fresh after save), then non-mutating save (saved: 0) does NOT reset
+  const afterSave = await f1.request()
+  assert.equal(hasSteerMessage(afterSave.body.messages), false)
+  afterSave.answer([call('read', 'a1', { path: 'pages-001-002.txt' })])
+  await w1.boundary('continue')
+
+  ;(await f1.request()).answer([call('read', 'b1', { path: 'pages-003-004.txt' })])
+  await w1.boundary('continue')
+
+  ;(await f1.request()).answer([call('save', 's-zero', { items: [{ path: 'bad', value: 'x' }] })])
+  const sZero = await w1.read('tool')
+  w1.reply({ type: 'tool_result', id: sZero.id, ok: true, text: '[0] bad: ERROR', details: { saved: 0, failed: 1 } })
+  await w1.boundary('continue')
+
+  // Cyclic repeats: A (repeat 1), B (repeat 2), A (repeat 3 -> steer!)
+  ;(await f1.request()).answer([call('read', 'a2', { path: 'pages-001-002.txt' })])
+  await w1.boundary('continue')
+  ;(await f1.request()).answer([call('read', 'b2', { path: 'pages-003-004.txt' })])
+  await w1.boundary('continue')
+  const beforeSteer = await f1.request()
+  assert.equal(hasSteerMessage(beforeSteer.body.messages), false)
+  beforeSteer.answer([call('read', 'a3', { path: 'pages-001-002.txt' })])
+  await w1.boundary('continue')
+
+  const steered = await f1.request()
+  assert.equal(hasSteerMessage(steered.body.messages), true)
+  steered.answer([], 'Finished.')
+  await w1.boundary('continue')
+  await w1.done('stop')
+
+  // 2) Boundary stop on the 3rd repeat turn preserves Pause (stopReason='boundary') with zero extra LLM requests
+  const f2 = await fixture(t)
+  const w2 = worker(t, f2)
+  ;(await f2.request()).answer([call('read', 'p0', { path: 'pages-001-002.txt' })])
+  await w2.boundary('continue')
+  ;(await f2.request()).answer([call('read', 'p1', { path: 'pages-001-002.txt' })])
+  await w2.boundary('continue')
+  ;(await f2.request()).answer([call('read', 'p2', { path: 'pages-001-002.txt' })])
+  await w2.boundary('continue')
+  ;(await f2.request()).answer([call('read', 'p3', { path: 'pages-001-002.txt' })])
+  await w2.boundary('stop')
+
+  const donePause = await Promise.race([
+    w2.done('boundary'),
+    f2.request().then(() => {
+      throw new Error('Unexpected inference after Pause boundary stop on repeat turn')
+    }),
+  ])
+  assert.equal(donePause.stopReason, 'boundary')
+  assert.equal(f2.requests.length, 4)
+})
+
+test('repeat-tool loop guard steers on repeated identical failed save (saved: 0) calls and resets on mutating save', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t)
+  const w = worker(t, f)
+  const hasFailedSaveSteer = (messages) =>
+    messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('repeated the same failed save call'))
+
+  const badSaveArgsA = { items: [{ path: 'references', range: { from: 1, to: 4, joins: [{ block: 2, through: 'x' }], cuts: [{ block: 2, before: 'y' }] } }] }
+  const badSaveArgsReordered = { items: [{ range: { cuts: [{ before: 'y', block: 2 }], joins: [{ through: 'x', block: 2 }], to: 4, from: 1 }, path: 'references' }] }
+
+  // Turn 0 (initial failed save) + Turns 1..3 (3 repeated identical failed saves, including reordered JSON keys) -> steer!
+  for (let i = 0; i <= 3; i++) {
+    const req = await f.request()
+    assert.equal(hasFailedSaveSteer(req.body.messages), false, `steer must not fire before 3rd repeat (turn ${i})`)
+    req.answer([call('save', `fs${i}`, i % 2 === 0 ? badSaveArgsA : badSaveArgsReordered)])
+    const toolMsg = await w.read('tool')
+    w.reply({
+      type: 'tool_result',
+      id: toolMsg.id,
+      ok: true,
+      text: '[0] references: ERROR - cut on @2 has no text remaining after partial join.',
+      details: { saved: 0, failed: 1 },
+    })
+    await w.boundary('continue')
+  }
+
+  // Turn 4: failed-save steering message is delivered; model fixes save -> resets guard cleanly
+  const r4 = await f.request()
+  assert.equal(hasFailedSaveSteer(r4.body.messages), true, 'expected failed-save steering reminder after 3 identical failed saves')
+  r4.answer([call('save', 'fs-fixed', { items: [{ path: 'title', value: '@1' }] })])
+  const okTool = await w.read('tool')
+  w.reply({ type: 'tool_result', id: okTool.id, ok: true, text: 'saved: title', details: { saved: 1, failed: 0 } })
+  await w.boundary('continue')
+
+  // Subsequent single failed save after mutating save does NOT re-trigger steer
+  const r5 = await f.request()
+  r5.answer([call('save', 'fs-after-reset', badSaveArgsA)])
+  const afterReset = await w.read('tool')
+  w.reply({ type: 'tool_result', id: afterReset.id, ok: true, text: '[0] references: ERROR', details: { saved: 0, failed: 1 } })
+  await w.boundary('continue')
+
+  const r6 = await f.request()
+  assert.equal(
+    r6.body.messages.filter((m) => m.role === 'user' && JSON.stringify(m.content).includes('repeated the same failed save call')).length,
+    1,
+    'mutating save must reset failed-save repeat counter so a single later failure does not steer again',
+  )
+  r6.answer([], 'Done.')
+  await w.boundary('continue')
+  const done = await w.done('stop')
+  assert.equal(done.stopReason, 'stop')
+})
+
+test('repeat-tool loop guard steers on repeated identical no-op saves (changed:false) and repeated failed reads', { timeout: 30000 }, async (t) => {
+  // 1) Identical save overwrite with saved:1, changed:false does NOT reset repeat guard and steers after 3 repeats
+  const f1 = await fixture(t)
+  const w1 = worker(t, f1)
+  const hasFailedSaveSteer = (messages) =>
+    messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('repeated the same failed save call'))
+
+  const sameSave = { items: [{ path: 'title', value: '@1' }] }
+  for (let i = 0; i <= 3; i++) {
+    const req = await f1.request()
+    assert.equal(hasFailedSaveSteer(req.body.messages), false)
+    req.answer([call('save', `noop${i}`, sameSave)])
+    const toolMsg = await w1.read('tool')
+    w1.reply({
+      type: 'tool_result',
+      id: toolMsg.id,
+      ok: true,
+      text: '[0] title: saved',
+      details: { saved: 1, failed: 0, changed: false },
+    })
+    await w1.boundary('continue')
+  }
+  const steered1 = await f1.request()
+  assert.equal(hasFailedSaveSteer(steered1.body.messages), true)
+  steered1.answer([], 'Done.')
+  await w1.boundary('continue')
+  await w1.done('stop')
+
+  // 2) Repeated failed reads (missing file) also trigger repeat guard steer after 3 repeats
+  const f2 = await fixture(t)
+  const w2 = worker(t, f2)
+  const hasReadSteer = (messages) =>
+    messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('repeated identical read/grep'))
+
+  for (let i = 0; i <= 3; i++) {
+    const req = await f2.request()
+    assert.equal(hasReadSteer(req.body.messages), false)
+    req.answer([call('read', `miss${i}`, { path: 'pages-999-999.txt' })])
+    await w2.boundary('continue')
+  }
+  const steered2 = await f2.request()
+  assert.equal(hasReadSteer(steered2.body.messages), true)
+  steered2.answer([], 'Done.')
+  await w2.boundary('continue')
+  await w2.done('stop')
 })

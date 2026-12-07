@@ -40,9 +40,24 @@ export interface Start {
   userMessage: string
 }
 
+export interface SessionTelemetry {
+  tokens: {
+    input: number
+    output: number
+    cacheRead: number
+    cacheWrite: number
+    total: number
+  }
+  assistantMessages: number
+  toolCalls: number
+  compactions: number
+  retries: number
+}
+
 export interface RunResult {
   stopReason: string
   openedFiles: string[]
+  telemetry: SessionTelemetry
 }
 
 export type Exchange = (request: Record<string, unknown>) => Promise<Record<string, unknown>>
@@ -60,7 +75,7 @@ export function computeCompactionSettings(providerMaxTokens: number, contextToke
   }
   const eighth = Math.floor(contextTokens / 8)
   const maxTokens = Math.min(providerMaxTokens, eighth)
-  const reserveTokens = maxTokens + 4096 + 1024
+  const reserveTokens = Math.min(maxTokens + 1024, Math.max(0, contextTokens - 1))
   const keepRecentTokens = eighth
   return { maxTokens, reserveTokens, keepRecentTokens }
 }
@@ -177,6 +192,20 @@ function isAbortError(error: unknown): boolean {
   return error.name === 'AbortError' || /\babort(?:ed)?\b/i.test(error.message)
 }
 
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const obj = v as Record<string, unknown>
+      return Object.fromEntries(
+        Object.keys(obj)
+          .sort()
+          .map((k) => [k, obj[k]]),
+      )
+    }
+    return v
+  })
+}
+
 function validateStart(start: Start): void {
   if (!start || start.type !== 'start') {
     throw new Error('Invalid start frame')
@@ -262,27 +291,76 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
 
   const pageFilesSet = new Set(start.pageFiles)
   const openedFiles = new Set<string>()
+  const seenNonMutatingCalls = new Set<string>()
+  let repeatNonMutatingCount = 0
+  let repeatSteerSent = false
+  let turnHadNonMutatingRepeat = false
+  let lastRepeatKind: 'read_grep' | 'failed_save' | null = null
+  let lastMutatingToolCallId: string | null = null
   let boundaryStopped = false
   let fatalError: unknown
   let sessionRef: AgentSession | undefined
+
+  const resetRepeatGuard = () => {
+    seenNonMutatingCalls.clear()
+    repeatNonMutatingCount = 0
+    repeatSteerSent = false
+    turnHadNonMutatingRepeat = false
+    lastRepeatKind = null
+  }
+
+  const recordNonMutatingCall = (key: string, kind: 'read_grep' | 'failed_save' = 'read_grep') => {
+    if (seenNonMutatingCalls.has(key)) {
+      repeatNonMutatingCount += 1
+      turnHadNonMutatingRepeat = true
+      lastRepeatKind = kind
+    } else {
+      seenNonMutatingCalls.add(key)
+    }
+  }
+
+  const abortSession = (ctx: { abort: () => void }) => {
+    sessionRef?.clearQueue()
+    sessionRef?.setAutoCompactionEnabled(false)
+    sessionRef?.setAutoRetryEnabled(false)
+    ctx.abort()
+  }
 
   const extensionFactory: ExtensionFactory = (pi) => {
     const baseRead = createReadToolDefinition(realWorkDir)
     pi.registerTool({
       ...baseRead,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
-        const canonicalRelPath = confinePath(params.path, realWorkDir, { mustExist: true })
-        const result = await baseRead.execute(
-          toolCallId,
-          { ...params, path: canonicalRelPath },
-          signal,
-          onUpdate,
-          ctx,
-        )
-        if (pageFilesSet.has(canonicalRelPath)) {
-          openedFiles.add(canonicalRelPath)
+        let readCallKey = JSON.stringify(['read_err', params.path ?? '', params.offset ?? null, params.limit ?? null])
+        try {
+          const canonicalRelPath = confinePath(params.path, realWorkDir, { mustExist: true })
+          const offsetIsExact =
+            params.offset === undefined ||
+            (typeof params.offset === 'number' && Number.isInteger(params.offset))
+          const limitIsExact =
+            params.limit === undefined ||
+            (typeof params.limit === 'number' && Number.isInteger(params.limit) && params.limit >= 0)
+          const rangeCertain = offsetIsExact && limitIsExact
+          const effectiveOffset = rangeCertain ? (params.offset === undefined || params.offset <= 1 ? 1 : params.offset) : (params.offset ?? null)
+          const effectiveLimit = rangeCertain ? (params.limit === undefined ? null : params.limit) : (params.limit ?? null)
+          readCallKey = JSON.stringify(['read', canonicalRelPath, effectiveOffset, effectiveLimit])
+
+          const result = await baseRead.execute(
+            toolCallId,
+            { ...params, path: canonicalRelPath },
+            signal,
+            onUpdate,
+            ctx,
+          )
+          if (pageFilesSet.has(canonicalRelPath)) {
+            openedFiles.add(canonicalRelPath)
+          }
+          recordNonMutatingCall(readCallKey)
+          return result
+        } catch (error) {
+          recordNonMutatingCall(readCallKey)
+          throw error
         }
-        return result
       },
     })
 
@@ -290,22 +368,50 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
     pi.registerTool({
       ...baseGrep,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
-        validateGrepGlob(params.glob)
-        const rawPath = params.path === undefined ? '.' : params.path
-        const canonicalRelPath = confinePath(rawPath, realWorkDir, { allowDot: true, mustExist: true })
-        return baseGrep.execute(
-          toolCallId,
-          { ...params, path: canonicalRelPath },
-          signal,
-          onUpdate,
-          ctx,
-        )
+        let grepCallKey = JSON.stringify([
+          'grep_err',
+          params.path ?? '.',
+          params.pattern ?? '',
+          params.glob ?? null,
+          params.ignoreCase ?? null,
+          params.literal ?? null,
+          params.context ?? null,
+          params.limit ?? null,
+        ])
+        try {
+          validateGrepGlob(params.glob)
+          const rawPath = params.path === undefined ? '.' : params.path
+          const canonicalRelPath = confinePath(rawPath, realWorkDir, { allowDot: true, mustExist: true })
+          grepCallKey = JSON.stringify([
+            'grep',
+            canonicalRelPath,
+            params.pattern ?? '',
+            params.glob ?? null,
+            params.ignoreCase ?? null,
+            params.literal ?? null,
+            params.context ?? null,
+            params.limit ?? null,
+          ])
+          const result = await baseGrep.execute(
+            toolCallId,
+            { ...params, path: canonicalRelPath },
+            signal,
+            onUpdate,
+            ctx,
+          )
+          recordNonMutatingCall(grepCallKey)
+          return result
+        } catch (error) {
+          recordNonMutatingCall(grepCallKey)
+          throw error
+        }
       },
     })
 
+    const blockRefSchema = { type: ['integer', 'string'] }
+
     const saveParameters = {
       type: 'object',
-      additionalProperties: false,
       required: ['items'],
       properties: {
         items: {
@@ -313,14 +419,65 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
           minItems: 1,
           items: {
             type: 'object',
-            additionalProperties: false,
-            required: ['path', 'value'],
+            required: ['path'],
             properties: {
-              path: { type: 'string', minLength: 1 },
+              path: { type: 'string' },
               value: {},
-              sources: {
-                type: 'array',
-                items: { type: 'string', minLength: 1 },
+              sources: { type: 'array', items: { type: 'string' } },
+              append: { type: 'array', minItems: 1 },
+              range: {
+                type: 'object',
+                required: ['from', 'to'],
+                properties: {
+                  from: blockRefSchema,
+                  to: blockRefSchema,
+                  field: { type: 'string' },
+                  joins: {
+                    type: 'array',
+                    description:
+                      'Continuation blocks: {block} if block starts no new item; {block, through} if block starts with a tail then a new item; whole: true to confirm.',
+                    items: {
+                      type: 'object',
+                      required: ['block'],
+                      properties: {
+                        block: blockRefSchema,
+                        through: {
+                          type: 'string',
+                          description: 'Exact end of continuation tail.',
+                        },
+                        whole: {
+                          type: 'boolean',
+                          description: 'Confirm bare whole-block join.',
+                        },
+                      },
+                    },
+                  },
+                  cuts: {
+                    type: 'array',
+                    description:
+                      'Split merged items at before; never use cuts alone if prefix is a URL/DOI or continuation (use joins: [{block, through}]).',
+                    items: {
+                      type: 'object',
+                      required: ['block', 'before'],
+                      properties: {
+                        block: blockRefSchema,
+                        before: {
+                          type: 'string',
+                          description: 'Exact start of 2nd item.',
+                        },
+                      },
+                    },
+                  },
+                  exclude: { type: 'array', items: blockRefSchema },
+                  keepWhole: {
+                    type: 'array',
+                    items: blockRefSchema,
+                    description: 'Confirm blocks to keep unsplit if a split guard fires.',
+                  },
+                  number: { enum: ['absent', 'prefix'] },
+                  numberField: { type: 'string' },
+                  replace: { type: 'boolean' },
+                },
               },
             },
           },
@@ -331,10 +488,10 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
     pi.registerTool({
       name: 'save',
       label: 'save',
-      description: 'Save extracted field values or subtrees to the extraction record.',
+      description: 'Save extracted field values, subtrees, array appends, or block-range expansions to the extraction record.',
       parameters: saveParameters,
       executionMode: 'sequential',
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         if (fatalError) throw fatalError
         try {
           const reply = await exchange({
@@ -351,6 +508,20 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
           if (reply.ok !== true) {
             throw new Error('Invalid FREE tool_result ok flag')
           }
+          const details =
+            reply.details && typeof reply.details === 'object'
+              ? (reply.details as Record<string, unknown>)
+              : null
+          const mutated =
+            typeof details?.changed === 'boolean'
+              ? details.changed
+              : typeof details?.saved !== 'number' || details.saved > 0
+          if (mutated) {
+            resetRepeatGuard()
+            lastMutatingToolCallId = toolCallId
+          } else {
+            recordNonMutatingCall(JSON.stringify(['save', canonicalJson(params)]), 'failed_save')
+          }
           const text = typeof reply.text === 'string' ? reply.text : ''
           return {
             content: [{ type: 'text', text }],
@@ -358,15 +529,38 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
           }
         } catch (error) {
           fatalError = error
-          sessionRef?.setAutoCompactionEnabled(false)
-          sessionRef?.setAutoRetryEnabled(false)
-          ctx.abort()
+          abortSession(ctx)
           throw error
         }
       },
     })
 
     pi.on('turn_end', async (event, ctx) => {
+      if (event.outcome === 'completed' && Array.isArray(event.toolResults) && event.toolResults.length > 0) {
+        const assistantBlocks =
+          event.message && 'content' in event.message && Array.isArray(event.message.content)
+            ? event.message.content
+            : []
+        const toolCallArgsById = new Map<string, unknown>()
+        for (const block of assistantBlocks) {
+          if (block && typeof block === 'object' && block.type === 'toolCall' && typeof block.id === 'string') {
+            toolCallArgsById.set(block.id, block.arguments)
+          }
+        }
+        const startIdx = lastMutatingToolCallId
+          ? event.toolResults.findIndex((r) => r.toolCallId === lastMutatingToolCallId) + 1
+          : 0
+        for (const result of event.toolResults.slice(startIdx)) {
+          if (result.toolName === 'save' && result.isError === true) {
+            const rawArgs = typeof result.toolCallId === 'string' ? toolCallArgsById.get(result.toolCallId) : undefined
+            recordNonMutatingCall(JSON.stringify(['save_err', canonicalJson(rawArgs ?? null)]), 'failed_save')
+          }
+        }
+      }
+      lastMutatingToolCallId = null
+      const hadRepeatThisTurn = turnHadNonMutatingRepeat
+      turnHadNonMutatingRepeat = false
+
       if (boundaryStopped || fatalError) return
       try {
         const reply = await exchange({
@@ -376,17 +570,30 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
         })
         if (reply?.type === 'stop') {
           boundaryStopped = true
-          sessionRef?.setAutoCompactionEnabled(false)
-          sessionRef?.setAutoRetryEnabled(false)
-          ctx.abort()
-        } else if (reply?.type !== 'continue') {
+          abortSession(ctx)
+          return
+        }
+        if (reply?.type !== 'continue') {
           throw new Error('Invalid FREE boundary reply')
+        }
+        if (
+          hadRepeatThisTurn &&
+          repeatNonMutatingCount >= 3 &&
+          !repeatSteerSent &&
+          event.outcome === 'completed' &&
+          Array.isArray(event.toolResults) &&
+          event.toolResults.length > 0
+        ) {
+          repeatSteerSent = true
+          const steerText =
+            lastRepeatKind === 'failed_save'
+              ? 'You have repeated the same failed save call without saving new values. Read the last ERROR carefully, fix ONLY the failing argument (e.g. remove a conflicting joins entry), or finish now with a brief final message if no further valid edits remain.'
+              : 'You have repeated identical read/grep calls without saving new values. All workspace files are listed in the outline. Leave absent fields unsaved and finish now with a brief final message.'
+          await sessionRef?.steer(steerText, undefined, { source: 'extension' })
         }
       } catch (error) {
         fatalError = error
-        sessionRef?.setAutoCompactionEnabled(false)
-        sessionRef?.setAutoRetryEnabled(false)
-        ctx.abort()
+        abortSession(ctx)
       }
     })
   }
@@ -423,12 +630,29 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
 
   let lastStopReason: string | undefined
   let lastErrorMessage: string | undefined
+  let compactions = 0
+  let retries = 0
   session.subscribe((event) => {
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       lastStopReason = event.message.stopReason
       lastErrorMessage = event.message.errorMessage
+    } else if (event.type === 'compaction_end' && !event.aborted && event.result) {
+      compactions += 1
+    } else if (event.type === 'auto_retry_start' || event.type === 'summarization_retry_scheduled') {
+      retries += 1
     }
   })
+
+  const buildTelemetry = (): SessionTelemetry => {
+    const stats = session.getSessionStats()
+    return {
+      tokens: { ...stats.tokens },
+      assistantMessages: stats.assistantMessages,
+      toolCalls: stats.toolCalls,
+      compactions,
+      retries,
+    }
+  }
 
   try {
     try {
@@ -443,7 +667,7 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
       throw fatalError
     }
     if (boundaryStopped) {
-      return { stopReason: 'boundary', openedFiles: [...openedFiles] }
+      return { stopReason: 'boundary', openedFiles: [...openedFiles], telemetry: buildTelemetry() }
     }
     if (lastStopReason === 'error' || lastStopReason === 'aborted') {
       throw new Error(
@@ -456,6 +680,7 @@ export async function run(start: Start, exchange: Exchange): Promise<RunResult> 
     return {
       stopReason: lastStopReason ?? 'stop',
       openedFiles: [...openedFiles],
+      telemetry: buildTelemetry(),
     }
   } finally {
     await session.dispose()
@@ -494,7 +719,7 @@ async function main() {
       }
       return reply
     })
-    send({ type: 'done', stopReason: result.stopReason, openedFiles: result.openedFiles })
+    send({ type: 'done', ...result })
   } catch (error) {
     send({ type: 'error', error: redactError(error) })
     process.exitCode = 1

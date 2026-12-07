@@ -39,14 +39,24 @@ def test_require_storable_and_grammar_boundary_edges():
     )
     out = compile_record({
         "s": "@@1",
-        "v": "@@@foo",
+        "v": "@1|Alpha",
         "d": {"value": "@1"},
     }, s, src)
     assert not out.leaf_errors
     assert out.fields["s"] == "@1"
-    assert out.fields["v"] == "@@foo"
+    assert out.fields["v"] == "Alpha"
     assert out.fields["d"] == "@1"
-    assert out.links == []
+    assert len(out.links) == 1 and out.links[0]["path"] == ["records", 0, "v"]
+
+    for bad_verbatim in ("@@@foo", "Alpha", {"value": "Alpha"}, {"value": "Alpha!", "sources": ["@1"]}, {"value": "@1", "sources": ["@1"]}):
+        err_v = compile_record({"v": bad_verbatim}, s, src)
+        assert err_v.fields["v"] is None and len(err_v.leaf_errors) == 1
+
+    ok_sub_v = compile_record({"v": {"value": "Alpha", "sources": ["@1"]}}, s, src)
+    assert not ok_sub_v.leaf_errors
+    assert ok_sub_v.fields["v"] == "Alpha"
+    assert ok_sub_v.links[0]["verbatim"] is True
+    assert ok_sub_v.links[0]["location"]["spans"] == [{"segment": p1.id, "start": 0, "end": 5}]
 
     for bad_wrapped in (
         {"value": None},

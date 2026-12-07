@@ -335,3 +335,48 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
             with pdfium_lock:
                 document.close()
     return counts
+
+
+def _placement_key(link: dict) -> tuple:
+    loc = link.get("location")
+    if isinstance(loc, dict):
+        raw, spans = loc.get("raw"), loc.get("spans") or ()
+    else:
+        raw, spans = None, link.get("spans") or ()
+    return (
+        link.get("segment"),
+        link.get("cell"),
+        link.get("precision"),
+        link.get("support", "literal"),
+        raw,
+        tuple((s.get("segment"), s.get("start"), s.get("end")) for s in spans if isinstance(s, dict)),
+    )
+
+
+class ValueMarkPlacer:
+    """Places value marks across repeated checkpoints, caching only successful placements."""
+
+    def __init__(self, passages: Iterable[Passage], pdf: Path | None):
+        self._passages = list(passages)
+        self._pdf = pdf
+        self._placed: dict[tuple, list[list[float]]] = {}
+
+    def place(self, links: Iterable[dict]) -> Counter:
+        if self._pdf is None:
+            return Counter()
+        unplaced: list[tuple[dict, tuple]] = []
+        for link in links:
+            key = _placement_key(link)
+            cached = self._placed.get(key)
+            if cached is not None:
+                link["value_boxes_pt"] = [list(box) for box in cached]
+            else:
+                unplaced.append((link, key))
+        if not unplaced:
+            return Counter()
+        counts = place_links([link for link, _ in unplaced], self._passages, self._pdf)
+        for link, key in unplaced:
+            boxes = link.get("value_boxes_pt")
+            if boxes is not None:
+                self._placed[key] = [list(box) for box in boxes]
+        return counts

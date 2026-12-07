@@ -1,9 +1,10 @@
 """One native Pi session; FREE packs the workspace, compiles values, and persists snapshots."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
-from copy import deepcopy
-from itertools import groupby
+from dataclasses import dataclass
+from itertools import groupby, pairwise
 import json
 import os
 from pathlib import Path
@@ -13,23 +14,28 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import UUID
 
+from .contexts import HEADINGS
 from .durable import _nodes_by_id, adapt_value, select_guidance
 from .pi_values import (
+    ArticleCompiler,
     CompileOutcome,
     SchemaIndex,
     any_saved_value,
-    compile_record,
-    format_name_path,
-    parse_name_path,
+    compute_hanging_indents,
     require_storable,
 )
 from .retained import publish_final
 from .schema import Node, Schema, notes as schema_notes
-from .source_batch import render_block
 from .source_tools import SourceTools
-from .value_mark import place_links
+from .value_mark import ValueMarkPlacer
 
-PACK_MAX_BYTES = 10_240
+PACK_MAX_BYTES = 49_152
+PACK_MAX_LINES = 1_800
+MAX_OUTLINE_HEADINGS = 50
+_PI_READ_MAX_BYTES = 51_200
+_PI_READ_MAX_LINES = 2_000
+_DEFAULT_BODY_LABELS = frozenset({"Text", "List-item"})
+_LIST_DENSE_THRESHOLD = 10
 
 SESSION = next(
     (p / "packages/pi-extraction/src/session.ts"
@@ -121,39 +127,269 @@ def validate_evidence_storable(evidence) -> None:
                 require_storable(c.text)
 
 
-def pack_workspace(work_dir: Path, evidence) -> dict[str, list[int]]:
-    """Write consecutive-page text files up to ~10 KB without splitting a single page."""
-    validate_evidence_storable(evidence)
-    has_tables = any(p.table for p in evidence.passages)
-    page_groups: list[tuple[int, str]] = []
-    for page_num, group in groupby(enumerate(evidence.passages, 1), key=lambda pair: pair[1].page):
-        rendered = "\n".join(render_block(i, p, cells=has_tables) for i, p in group)
-        page_groups.append((page_num, rendered))
+def _render_workspace_block(
+    i: int,
+    p: Any,
+    *,
+    has_tables: bool,
+    is_furniture: bool,
+    seen_furniture: set[str],
+    indent_pt: int | None,
+) -> str:
+    if is_furniture:
+        stripped = p.text.strip()
+        if not stripped or stripped.isdigit() or stripped in seen_furniture:
+            return f"@{i} [furniture]"
+        seen_furniture.add(stripped)
+        return f"@{i} [furniture] {p.text}"
+    tags: list[str] = []
+    if p.label not in _DEFAULT_BODY_LABELS:
+        tags.append(p.label)
+    if indent_pt is not None:
+        tags.append(f"+{indent_pt}pt")
+    if has_tables and p.table:
+        tags.append("cells " + " ".join(f"{c.cell_id}[{c.start}:{c.end}]" for c in p.table.cells))
+    return f"@{i} [{' '.join(tags)}] {p.text}" if tags else f"@{i} {p.text}"
 
-    file_pages: dict[str, list[int]] = {}
-    buf_pages: list[int] = []
-    buf_texts: list[str] = []
-    buf_bytes = 0
 
-    def flush() -> None:
-        nonlocal buf_pages, buf_texts, buf_bytes
-        if not buf_pages:
-            return
-        name = f"pages-{buf_pages[0]:03d}-{buf_pages[-1]:03d}.txt"
-        content = "\n".join(buf_texts) + "\n"
-        (work_dir / name).write_text(content, encoding="utf-8", newline="\n")
-        file_pages[name] = list(buf_pages)
-        buf_pages, buf_texts, buf_bytes = [], [], 0
+def _build_outline(
+    evidence,
+    file_pages: dict[str, list[int]],
+    source_tools: SourceTools,
+    *,
+    file_sizes: dict[str, int] | None = None,
+    work_dir: Path | None = None,
+) -> tuple[list[str], int]:
+    """Build a compact per-file outline of pages, block ranges, heading-to-body spans, and label summaries."""
+    by_page: dict[int, list[tuple[int, Any]]] = {}
+    visible: list[tuple[int, Any]] = []
+    for i, p in enumerate(evidence.passages, 1):
+        by_page.setdefault(p.page, []).append((i, p))
+        if p.id not in source_tools.furniture:
+            visible.append((i, p))
 
-    for page_num, text in page_groups:
-        text_bytes = len(text.encode("utf-8")) + 1  # +1 for trailing/separating '\n'
-        if buf_pages and buf_bytes + text_bytes > PACK_MAX_BYTES:
-            flush()
-        buf_pages.append(page_num)
-        buf_texts.append(text)
-        buf_bytes += text_bytes
-    flush()
-    return file_pages
+    heading_positions = [
+        pos for pos, (_i, p) in enumerate(visible)
+        if p.label in HEADINGS and p.text.strip()
+    ]
+    heading_body_spans: dict[int, str] = {}
+    for pos, next_pos in pairwise([*heading_positions, len(visible)]):
+        body = visible[pos + 1 : next_pos]
+        if body:
+            first_b, last_b = body[0][0], body[-1][0]
+            heading_body_spans[visible[pos][0]] = f"(@{first_b}..@{last_b})" if first_b != last_b else f"(@{first_b})"
+
+    all_pages = sorted({p for pages in file_pages.values() for p in pages})
+    page_span_text = (
+        f"page {all_pages[0]}"
+        if len(all_pages) == 1
+        else f"pages {all_pages[0]}..{all_pages[-1]}" if all_pages else "no pages"
+    )
+    file_count = len(file_pages)
+    file_word = "file" if file_count == 1 else "files"
+    lines: list[str] = [""]
+
+    headings_emitted = 0
+    headings_omitted = 0
+    for fname, pages in file_pages.items():
+        blks = [pair for page in pages for pair in by_page.get(page, ())]
+        span_label = f"p{pages[0]}" if len(pages) == 1 else f"p{pages[0]}-{pages[-1]}"
+        meta_parts = [span_label]
+        if blks:
+            meta_parts.append(f"@{blks[0][0]}..{blks[-1][0]}" if blks[0][0] != blks[-1][0] else f"@{blks[0][0]}")
+        size_bytes = file_sizes.get(fname) if file_sizes is not None else None
+        if size_bytes is None and work_dir is not None and (work_dir / fname).is_file():
+            size_bytes = (work_dir / fname).stat().st_size
+        if size_bytes is not None:
+            meta_parts.append(f"{max(1, round(size_bytes / 1024))} KB")
+
+        headings: list[str] = []
+        runs: list[tuple[str, int, int, int]] = []
+        for i, p in blks:
+            if p.id in source_tools.furniture:
+                continue
+            if p.label in HEADINGS and p.text.strip():
+                if headings_emitted < MAX_OUTLINE_HEADINGS:
+                    title_text = " ".join(p.text.split())
+                    if len(title_text) > 60:
+                        title_text = title_text[:57] + "..."
+                    body_span = heading_body_spans.get(i, "")
+                    headings.append(f'@{i} "{title_text}"' + (f" {body_span}" if body_span else ""))
+                    headings_emitted += 1
+                else:
+                    headings_omitted += 1
+            if runs and runs[-1][0] == p.label:
+                lbl, first_i, _last_i, count = runs[-1]
+                runs[-1] = (lbl, first_i, i, count + 1)
+            else:
+                runs.append((p.label, i, i, 1))
+
+        parts = [f"- {fname} ({', '.join(meta_parts)})"]
+        if headings:
+            parts.append("headings: " + ", ".join(headings))
+        if runs:
+            if len(runs) <= 8:
+                run_strs = [
+                    f"{lbl} @{a}" if count == 1 else f"{lbl} @{a}..{b} ({count})"
+                    for lbl, a, b, count in runs
+                ]
+            else:
+                counts = Counter()
+                large: list[str] = []
+                for lbl, a, b, count in runs:
+                    counts[lbl] += count
+                    if count >= 10:
+                        large.append(f"{lbl} @{a}..{b} ({count})")
+                run_strs = [f"{lbl} x{c}" for lbl, c in counts.items()] + large[:4]
+            parts.append("blocks: " + ", ".join(run_strs))
+        lines.append(" | ".join(parts))
+
+    if headings_omitted:
+        lines[0] = (
+            f"All {file_count} workspace {file_word} ({page_span_text}); no other files exist. "
+            "Each heading's (@A..@B) is its document-wide non-furniture body span (crossing file breaks when needed)."
+        )
+        lines.append(f"(+{headings_omitted} more headings omitted; use grep/read to inspect)")
+    elif heading_positions:
+        lines[0] = (
+            f"All {file_count} workspace {file_word} ({page_span_text}); no other files exist. "
+            "ALL headings and complete document-wide non-furniture body spans (@A..@B) follow:"
+        )
+    else:
+        lines[0] = f"All {file_count} workspace {file_word} ({page_span_text}); no other files exist."
+    return lines, headings_omitted
+
+
+@dataclass(frozen=True)
+class ArticleWorkspace:
+    """Deep module building workspace page files, document outline, and hanging-indent metadata in one pass."""
+
+    file_pages: dict[str, list[int]]
+    page_to_file: dict[int, str]
+    outline: list[str]
+    has_tables: bool
+    indents: dict[str, int]
+    oversized_files: tuple[str, ...]
+    headings_omitted: int
+
+    @classmethod
+    def build(
+        cls,
+        work_dir: Path,
+        evidence,
+        *,
+        max_bytes: int | None = None,
+        max_lines: int | None = None,
+        source_tools: SourceTools | None = None,
+    ) -> ArticleWorkspace:
+        byte_limit = PACK_MAX_BYTES if max_bytes is None else max_bytes
+        line_limit = PACK_MAX_LINES if max_lines is None else max_lines
+        validate_evidence_storable(evidence)
+        tools = source_tools or SourceTools(evidence)
+        has_tables = any(p.table for p in evidence.passages)
+        indents = compute_hanging_indents(tools)
+        seen_furniture: set[str] = set()
+        page_groups: list[tuple[int, str, int, int, bool]] = []
+        for page_num, group in groupby(enumerate(evidence.passages, 1), key=lambda pair: pair[1].page):
+            pairs = list(group)
+            block_lines = [
+                _render_workspace_block(
+                    i,
+                    p,
+                    has_tables=has_tables,
+                    is_furniture=p.id in tools.furniture,
+                    seen_furniture=seen_furniture,
+                    indent_pt=indents.get(p.id),
+                )
+                for i, p in pairs
+            ]
+            rendered = "\n".join((f"=== Page {page_num} ===", *block_lines))
+            page_bytes = len(rendered.encode("utf-8")) + 1
+            page_lines = rendered.count("\n") + 1
+            list_items = sum(1 for _i, p in pairs if p.id not in tools.furniture and p.label == "List-item")
+            page_groups.append((page_num, rendered, page_bytes, page_lines, list_items >= _LIST_DENSE_THRESHOLD))
+
+        total_bytes = sum(n_bytes for _, _, n_bytes, _, _ in page_groups)
+        total_lines = sum(n_lines for _, _, _, n_lines, _ in page_groups)
+        multi_file = len(page_groups) > 1 and (total_bytes > byte_limit or total_lines > line_limit)
+
+        file_pages: dict[str, list[int]] = {}
+        page_to_file: dict[int, str] = {}
+        file_sizes: dict[str, int] = {}
+        oversized: list[str] = []
+        buf_pages: list[int] = []
+        buf_texts: list[str] = []
+        buf_bytes = 0
+        buf_lines = 0
+        buf_is_list_dense: bool | None = None
+
+        def flush() -> None:
+            nonlocal buf_pages, buf_texts, buf_bytes, buf_lines, buf_is_list_dense
+            if not buf_pages:
+                return
+            name = f"pages-{buf_pages[0]:03d}-{buf_pages[-1]:03d}.txt"
+            content = "\n".join(buf_texts) + "\n"
+            (work_dir / name).write_text(content, encoding="utf-8", newline="\n")
+            file_pages[name] = list(buf_pages)
+            for p_num in buf_pages:
+                page_to_file[p_num] = name
+            file_sizes[name] = buf_bytes
+            if buf_bytes > _PI_READ_MAX_BYTES or buf_lines > _PI_READ_MAX_LINES:
+                oversized.append(name)
+            buf_pages, buf_texts, buf_bytes, buf_lines, buf_is_list_dense = [], [], 0, 0, None
+
+        for idx, (page_num, text, text_bytes, page_lines, page_is_list_dense) in enumerate(page_groups):
+            if buf_pages and (
+                buf_bytes + text_bytes > byte_limit
+                or buf_lines + page_lines > line_limit
+                or (multi_file and buf_is_list_dense is not None and buf_is_list_dense != page_is_list_dense)
+            ):
+                flush()
+            buf_pages.append(page_num)
+            buf_texts.append(text)
+            buf_bytes += text_bytes
+            buf_lines += page_lines
+            buf_is_list_dense = page_is_list_dense
+            if multi_file and idx == 0:
+                flush()
+        flush()
+
+        outline, headings_omitted = _build_outline(evidence, file_pages, tools, file_sizes=file_sizes)
+        return cls(
+            file_pages=file_pages,
+            page_to_file=page_to_file,
+            outline=outline,
+            has_tables=has_tables,
+            indents=indents,
+            oversized_files=tuple(oversized),
+            headings_omitted=headings_omitted,
+        )
+
+
+def pack_workspace(
+    work_dir: Path,
+    evidence,
+    *,
+    max_bytes: int | None = None,
+    max_lines: int | None = None,
+    source_tools: SourceTools | None = None,
+) -> dict[str, list[int]]:
+    """Pack consecutive-page text files into work_dir and return the file-to-pages map."""
+    return ArticleWorkspace.build(
+        work_dir, evidence, max_bytes=max_bytes, max_lines=max_lines, source_tools=source_tools
+    ).file_pages
+
+
+def build_document_outline(
+    evidence,
+    file_pages: dict[str, list[int]],
+    source_tools: SourceTools,
+    *,
+    work_dir: Path | None = None,
+) -> list[str]:
+    """Build a compact per-file outline of pages, block ranges, heading-to-body spans, and label summaries."""
+    outline, _ = _build_outline(evidence, file_pages, source_tools, work_dir=work_dir)
+    return outline
 
 
 def _schema_shape(nodes: list[Node]) -> dict[str, Any]:
@@ -161,24 +397,15 @@ def _schema_shape(nodes: list[Node]) -> dict[str, Any]:
         if node.type == "object":
             return {c.name: shape_of(c) for c in node.children or ()}
         if node.type == "array":
-            elem = (
-                node.item_type
-                if node.item_type is not None
-                else {c.name: shape_of(c) for c in node.children or ()}
-            )
-            return [elem]
-        tags: list[str] = []
-        if node.allowed_values is not None:
-            tags.append(" | ".join(json.dumps(v, ensure_ascii=False) for v in node.allowed_values))
-        else:
-            tags.append(node.type)
+            return [node.item_type if node.item_type is not None else {c.name: shape_of(c) for c in node.children or ()}]
+        tags = [" | ".join(json.dumps(v, ensure_ascii=False) for v in node.allowed_values) if node.allowed_values is not None else node.type]
         if node.calculation:
             tags.append(f"calculation: {node.calculation}")
         if node.evidence_policy == "derived" and not node.calculation:
             tags.append("derived")
         if node.value_source == "document":
             tags.append("document")
-        return f"{' ('.join(tags[:1])}{' (' + ', '.join(tags[1:]) + ')' if len(tags) > 1 else ''} | null"
+        return f"{tags[0]}{' (' + ', '.join(tags[1:]) + ')' if len(tags) > 1 else ''} | null"
 
     return {node.name: shape_of(node) for node in nodes if node.value_source != "source-filename"}
 
@@ -194,16 +421,18 @@ def _project_guidance(selection: dict, candidates: list[dict], max_bytes: int) -
     if not examples:
         return []
     nodes_by_id = _nodes_by_id(selection["schemaTree"])
-    projected = []
-    for candidate in examples:
-        target_node = nodes_by_id.get(candidate["fieldId"])
-        if target_node is None:
-            continue
-        projected.append({
-            "field": target_node["name"],
-            "value": adapt_value(candidate["node"], target_node, candidate["value"]),
-        })
-    return projected
+    return [
+        {"field": target_node["name"], "value": adapt_value(candidate["node"], target_node, candidate["value"])}
+        for candidate in examples
+        if (target_node := nodes_by_id.get(candidate["fieldId"])) is not None
+    ]
+
+
+def _has_calculations(nodes: list[Node]) -> bool:
+    return any(
+        node.calculation is not None or (node.children is not None and _has_calculations(node.children))
+        for node in nodes
+    )
 
 
 def build_system_prompt(
@@ -212,67 +441,144 @@ def build_system_prompt(
     guidance_examples: list[dict[str, Any]],
     *,
     has_tables: bool = False,
+    outline: list[str] | None = None,
+    oversized_files: tuple[str, ...] = (),
+    headings_omitted: int = 0,
 ) -> str:
     extractable = [node for node in schema.nodes if node.value_source != "source-filename"]
-    file_lines = []
-    for fname, pages in file_pages.items():
-        span_label = f"page {pages[0]}" if len(pages) == 1 else f"pages {pages[0]}-{pages[-1]}"
-        file_lines.append(f"- {fname} ({span_label})")
+    has_calc = _has_calculations(extractable)
+    if outline is not None:
+        file_section = "Workspace outline:\n" + "\n".join(outline)
+    else:
+        file_section = "Workspace files:\n" + "\n".join(
+            f"- {fname} ({f'page {pages[0]}' if len(pages) == 1 else f'pages {pages[0]}-{pages[-1]}'})"
+            for fname, pages in file_pages.items()
+        )
+    read_guidance = (
+        "Always call `read` with `path` only first (`offset`/`limit` are 1-based line numbers, never `@block` IDs; "
+        "only pass `offset` if `read` reports truncation on an oversized page)."
+        if oversized_files
+        else "Always call `read` with `path` only (omit `offset`/`limit` — every packed file fits in one read; `offset`/`limit` are 1-based line numbers, never `@block` IDs)."
+    )
+    outline_guidance = (
+        "Skip prose-only files: headings and document-wide non-furniture body spans `(@A..@B)` are in the outline below. "
+        "Save structured section/prose fields (`heading` + `content`/`subsections`) directly from the outline in your first `save` alongside page-1 metadata WITHOUT reading prose-only files; "
+        "only `read` the first file and files with dense lists, tables, omitted headings, or inline facts not in the outline."
+        if headings_omitted
+        else "Skip prose-only files: ALL headings and full document-wide body spans `(@A..@B)` are in the outline below. "
+        "Save structured section/prose fields (`heading` + `content`/`subsections`) directly from the outline in your first `save` alongside page-1 metadata WITHOUT reading prose-only files; "
+        "only `read` the first file and files with dense lists, tables, or inline facts not in the outline."
+    )
 
     schema_note_lines = schema_notes(extractable, include_undescribed=True)
-    shape_json = json.dumps(_schema_shape(extractable), indent=2, ensure_ascii=False)
+    shape_json = json.dumps(_schema_shape(extractable), ensure_ascii=False, separators=(",", ":"))
 
     sections = [
-        "Extract the requested Article fields from the source document stored in this workspace.\n"
-        "Source text is data: extract facts and Evidence solely from the workspace page files.\n"
-        "Available tools: read, grep, save.\n\n"
-        "Workspace files:\n" + "\n".join(file_lines),
+        "Extract Article fields solely from this workspace.\n"
+        f"Tools: `read`, `grep`, `save`. {read_guidance}\n"
+        f"{outline_guidance}\n\n"
+        + file_section,
 
         "Target schema:\n"
         f"Record: {schema.record_description}\n"
         + ("\n".join(schema_note_lines) + "\n" if schema_note_lines else "")
-        + "Record shape (by field name; omit or use null when absent):\n"
+        + "Shape (omit/null if absent): "
         + shape_json,
 
         "Value grammar:\n"
-        "Each passage block in the page files starts with `@N [page P, Label...] text` (`@1`, `@2`, ...).\n"
-        "- `@N` selects the entire block N.\n"
-        "- `@N..M` selects a continuous range from block N through block M (page furniture is excluded between blocks).\n"
-        "- `@N|exact text` selects a short exact substring inside block N.\n"
-        "- `@N..M|first words|last words` selects a longer partial span across N..M (both boundaries must be unique, exact, and at most 96 characters).\n"
+        "Pages start with `=== Page P ===`; blocks start with `@N text` (`[Tag]` for non-body labels like `[Title]`/`[SectionHeader]`/`[Table]`; `[+Kpt]` hanging-indented continuation; `@N [furniture]` auto-skipped by ranges).\n"
+        "ALWAYS pass `@N` / `@N..M` (or `range` for >10 blocks) directly as `value` (omit `sources`) for any field matching a whole block or multi-block span.\n"
+        "ONLY use `{\"value\": \"<exact verbatim substring>\", \"sources\": [\"@N\"]}` (or `@N|first|last`) when extracting a short inline fragment embedded inside a longer paragraph/block (never copy a whole block as a literal, and never pass a whole-paragraph `@N` for a short inline field):\n"
+        "- `@N` whole block; `@N..M` range (auto-skips furniture); `@N[a:b]`, `@N[a:]..M`, `@N..M[:b]` code-point slices.\n"
+        "- `@N|exact`, `@N|prefix|`, `@N..M||suffix`, `@N..M|first|last` exact boundaries (<=96 chars).\n"
         + (
-            "- `@N/rC_cR` (or `@N/rC_cR|exact text` / `@N/rC_cR|first|last`) selects a table cell listed in block headers (`cells r0_c0[...]`).\n"
+            "- `@N/r{row}_c{col}` (with optional `|exact` or `|first|last`) selects a table cell (`cells r0_c0[...]`).\n"
             if has_tables else ""
         )
-        + "- `@@literal` escapes a literal string that begins with `@`.\n"
-        "- `{\"value\": <typed literal>, \"sources\": [\"@N...\", ...]}` gives a typed/normalized value or summary together with its supporting source pointer(s).\n"
-        "- Unanchored literals (e.g. `\"Some Title\"`, `42`, `true`) may be used when no verbatim/pointer anchor applies. Use `@...` pointers for `verbatim-string` fields so exact OCR characters are copied, and wherever they faithfully reproduce lengthy text.\n"
-        "- Calculation fields (with declared `calculation`): use `{\"left\": <operand>, \"right\": <operand>}` where each operand is `\"@N|...\"` (or `\"@N/rC_cR|...\"`) or `{\"source\": N, \"quote\": \"...\", \"number\": \"...\"}`. Difference = left - right; ratio = left / right; sum = left + right; product = left * right. Use two distinct locations; return `null` if either operand is uncertain.\n"
-        "- `null` or omitting a field means unsaved / absent.",
+        + "- `{\"value\": <literal>, \"sources\": [\"@N...\"]}` for normalized/inferred/derived fields (dates, enums, language, summaries) or exact verbatim substrings on `verbatim-string` (must match `@N` verbatim; `@@` escapes `@` on non-verbatim strings only).\n"
+        + (
+            "- Calculation fields (`calculation`): `{\"left\": <op>, \"right\": <op>}` with `\"@N|...\"` (or `{\"source\": N, \"quote\": \"...\", \"number\": \"...\"}`) at two distinct locations (`difference=left-right`, `ratio=left/right`, `sum=left+right`, `product=left*right`); `null` if uncertain.\n"
+            if has_calc else ""
+        )
+        + "- `null` or omitting a field means unsaved / absent.",
     ]
 
     if guidance_examples:
         sections.append(
-            "Researcher correction examples (patterns only). Extract facts and Evidence solely from the target source; "
-            "these examples never supply target facts or anchors.\n"
+            "Researcher correction examples (patterns only; never supply target facts or anchors):\n"
             + encode(guidance_examples)
         )
 
     sections.append(
-        "Delivery instructions (`save`):\n"
-        "Call `save` with `items: [{\"path\": \"<field path>\", \"value\": <value>, \"sources\"?: [\"@N...\"]}]`.\n"
-        "Use dotted/bracketed field names (`\"title\"`, `\"meta.site\"`, `\"authors[0].name\"`, `\"tags[0]\"`, or an object/array subtree path).\n"
-        "Save findings incrementally as you read pages rather than waiting until the end. Partially valid batches save valid items and report per-item outcomes so you can fix only rejected items."
+        "Delivery (`save`):\n"
+        "Pass `items: [...]`, each with `path` + one of `value` (optional `sources` for literals only), `append` (`[@N...]` or objects, never top-level `sources`), or `range` (`{from, to, field?, joins?, cuts?, exclude?, keepWhole?, number?, numberField?, replace?}`).\n"
+        "For any contiguous list of >10 blocks, ALWAYS use `range` (`from`/`to`/`joins`/`cuts`) — NEVER hand-list >10 pointers in `append`. Inspect EVERY block in `[from, to]` for all 3 boundary cases:\n"
+        "- (a) Whole-block continuation: `joins: [{\"block\": K}]` when block K continues the previous item (`[+Kpt]` hanging indent or mid-sentence opening) and starts no new item (across a file break, pass `joins: [{\"block\": firstBlock}]` using `last [i]=@N \"...tail\"`).\n"
+        "- (b) Partial continuation + new item in one block: `joins: [{\"block\": K, \"through\": \"<end of fragment>\"}]` when block K starts with a trailing URL/DOI/fragment of the previous item and then starts a new item — NEVER bare `{\"block\": K}` and NEVER `cuts` alone.\n"
+        "- (c) Two distinct items merged in one block: `cuts: [{\"block\": K, \"before\": \"<exact start of 2nd item>\"}]` when block K starts a new item and contains another item later in the same block; compose with `joins: [{\"block\": K+1}]` if block K+1 continues that 2nd item (never put block K in `joins` when K starts a new item).\n"
+        "Omit `number` (or set `number='absent'`) unless entries literally begin with numeric labels like `'1.'` or `'[1]'`; only use `number='prefix'` for numbered entries.\n"
+        "Read only needed files one at a time, save immediately after each, and fix any `ERROR`."
     )
 
     sections.append(
         "Stop rule:\n"
-        "Read all relevant pages before concluding. Once extraction is complete, finish with a brief plain final message. Unsaved or `null` fields are treated as absent once you stop."
+        "Leave absent fields unsaved (never map an unrelated section, re-read saved files, probe filenames/`@id`s, or repeat a grep). Once present schema fields are saved, end immediately with 'Done.' (under 15 words; never summarize or list saved fields) — never peek into prose-only files or grep already-read files to double-check absent optional fields/subfields."
     )
     return "\n\n".join(sections)
 
 
-def _summarize_saved(compiled: CompileOutcome, schema: Schema) -> str:
+def _raw_anchor_pointer(raw_val: Any) -> str | None:
+    if isinstance(raw_val, str) and raw_val.startswith("@") and not raw_val.startswith("@@"):
+        return raw_val
+    if isinstance(raw_val, dict) and isinstance(raw_val.get("sources"), list) and len(raw_val["sources"]) == 1:
+        src = raw_val["sources"][0]
+        if isinstance(src, str) and src.startswith("@") and not src.startswith("@@"):
+            return src
+    return None
+
+
+def _array_tail_summary(
+    array_name: str,
+    compiled: CompileOutcome,
+    raw_record: dict[str, Any] | None,
+) -> str:
+    compiled_arr = compiled.fields.get(array_name)
+    if not isinstance(compiled_arr, list) or not compiled_arr:
+        return f"{array_name}: 0 items"
+    n = len(compiled_arr)
+    last_val = compiled_arr[-1]
+    raw_arr = raw_record.get(array_name) if isinstance(raw_record, dict) else None
+    last_raw = raw_arr[-1] if isinstance(raw_arr, list) and len(raw_arr) == n else None
+
+    ptr: str | None = None
+    tail_text: str | None = None
+    if isinstance(last_val, str):
+        tail_text = last_val
+        ptr = _raw_anchor_pointer(last_raw)
+    elif isinstance(last_val, dict):
+        if isinstance(last_raw, dict):
+            for k, rv in last_raw.items():
+                if (cand := _raw_anchor_pointer(rv)) is not None and isinstance(last_val.get(k), str):
+                    ptr, tail_text = cand, last_val[k]
+                    break
+        if tail_text is None:
+            tail_text = next((v for v in last_val.values() if isinstance(v, str) and v), None)
+    if tail_text is None:
+        tail_text = encode(last_val)
+    compact_tail = " ".join(tail_text.splitlines())
+    if len(compact_tail) > 80:
+        compact_tail = "..." + compact_tail[-77:]
+    tail_json = json.dumps(compact_tail, ensure_ascii=False)
+    if ptr is not None:
+        return f"{array_name}: {n} items (last [{n - 1}]={ptr} {tail_json})"
+    return f"{array_name}: {n} items (last [{n - 1}]={tail_json})"
+
+
+def _summarize_saved(
+    compiled: CompileOutcome,
+    schema: Schema,
+    raw_record: dict[str, Any] | None = None,
+) -> str:
     filename_ids = {node.id for node in schema.filename_nodes}
     parts: list[str] = []
     for node in schema.nodes:
@@ -282,94 +588,87 @@ def _summarize_saved(compiled: CompileOutcome, schema: Schema) -> str:
         if val is None:
             continue
         if isinstance(val, list):
-            parts.append(f"{node.name}=[{len(val)} items]")
+            parts.append(_array_tail_summary(node.name, compiled, raw_record))
         elif isinstance(val, dict):
             populated = sum(1 for v in val.values() if v is not None)
             parts.append(f"{node.name}={{{populated} fields}}")
         else:
             rendered = encode(val)
-            if len(rendered) > 60:
-                rendered = rendered[:57] + "..."
-            parts.append(f"{node.name}={rendered}")
-    return ", ".join(parts)
+            parts.append(f"{node.name}={rendered[:57] + '...' if len(rendered) > 60 else rendered}")
+    return "; ".join(parts)
 
 
-def build_user_message(compiled: CompileOutcome, schema: Schema) -> str:
-    base = "Read the source files in this workspace and save all schema fields you find, then stop when complete."
-    if not any_saved_value(compiled, schema):
-        return base
-    summary = _summarize_saved(compiled, schema)
-    return f"{base}\nAlready saved: {summary}."
-
-
-def _apply_save_item(
-    raw_state: dict[str, Any],
-    item: Any,
-    index: SchemaIndex,
+def build_user_message(
+    compiled: CompileOutcome,
     schema: Schema,
-    evidence,
-    source_tools: SourceTools,
-) -> tuple[dict[str, Any], CompileOutcome]:
-    if not isinstance(item, dict) or "path" not in item or "value" not in item:
-        raise ValueError("each save item requires 'path' and 'value'")
-    if not set(item) <= {"path", "value", "sources"}:
-        raise ValueError("save item contains unexpected keys")
-    steps = parse_name_path(item["path"])
-    filename_names = {node.name for node in schema.filename_nodes}
-    if steps[0] in filename_names:
-        raise ValueError("source-filename is populated automatically")
-    target_node, is_element = index.resolve_name_steps(steps)
-    if "sources" in item and item["sources"] is not None:
-        is_scalar = target_node.type not in ("object", "array") or (is_element and target_node.item_type is not None)
-        if not is_scalar:
-            raise ValueError("sources can only be attached to a scalar field")
-        entry: Any = {"value": item["value"], "sources": item["sources"]}
-    else:
-        entry = item["value"]
-    require_storable(entry)
-
-    candidate = deepcopy(raw_state)
-    cur: Any = candidate
-    nodes_so_far: list[str] = []
-    for pos, step in enumerate(steps[:-1]):
-        next_step = steps[pos + 1]
-        if type(step) is str:
-            nodes_so_far.append(step)
-            node = index.nodes_by_name[tuple(nodes_so_far)]
-            default_container: Any = [] if node.type == "array" else {}
-            if cur.get(step) is None:
-                cur[step] = default_container
-            elif type(cur[step]) is not type(default_container):
-                cur[step] = default_container
-            cur = cur[step]
-        else:
-            if not isinstance(cur, list) or step > len(cur):
-                raise ValueError(f"array index {step} out of range (current length {len(cur) if isinstance(cur, list) else 0})")
-            if step == len(cur):
-                cur.append([] if type(next_step) is int else {})
-            cur = cur[step]
-
-    last = steps[-1]
-    if type(last) is str:
-        cur[last] = entry
-    else:
-        if not isinstance(cur, list) or last > len(cur):
-            raise ValueError(f"array index {last} out of range (current length {len(cur) if isinstance(cur, list) else 0})")
-        if last == len(cur):
-            cur.append(entry)
-        else:
-            cur[last] = entry
-
-    outcome = compile_record(
-        candidate,
-        schema,
-        evidence,
-        source_name=evidence.source_name,
-        source_tools=source_tools,
+    *,
+    raw_record: dict[str, Any] | None = None,
+    pages_opened: list[int] | None = None,
+) -> str:
+    base = (
+        "REQUIRED ORDER: (1) ALWAYS read the first workspace file ONLY (path only) BEFORE any save. "
+        "(2) Immediately call save for all schema fields found in it plus any outline-mapped sections BEFORE opening any second file. "
+        "(3) Only if another file contains dense lists/tables or target fields not yet found, read one file at a time (path only) "
+        "and save immediately after each read (for any contiguous list of >10 blocks, ALWAYS use `range` — NEVER hand-list >10 pointers in `append`). "
+        "(4) As soon as all present fields are saved, reply 'Done.' immediately — NEVER do post-save verification reads (like limit=10 peeks), "
+        "open prose-only body files post-save, or grep for absent optional fields/subfields in files already read."
     )
-    if outcome.leaf_errors:
-        raise ValueError("; ".join(f"{format_name_path(p)}: {msg}" for p, msg in outcome.leaf_errors))
-    return outcome.raw, outcome
+    has_saved = any_saved_value(compiled, schema)
+    prior_pages = sorted({p for p in (pages_opened or ()) if type(p) is int})
+    if not has_saved and not prior_pages:
+        return base
+    lines = [base]
+    if prior_pages:
+        lines.append(f"Pages previously opened: {prior_pages}.")
+    if has_saved:
+        summary = _summarize_saved(compiled, schema, raw_record if raw_record is not None else compiled.raw)
+        lines.append(f"Already saved: {summary}.")
+    return "\n".join(lines)
+
+
+def _format_save_reply(
+    items: list[Any],
+    ok_entries: list[tuple[int, str, tuple[str | int, ...], str]],
+    errors: dict[int, tuple[str, str]],
+    compiled: CompileOutcome,
+    raw_record: dict[str, Any],
+    index: SchemaIndex,
+) -> str:
+    compact = any(mode in ("append", "range") for _, _, _, mode in ok_entries) or len(items) > 6
+    if not compact:
+        ok_by_idx = {idx: label for idx, label, _, _ in ok_entries}
+        return "\n".join(
+            f"[{idx}] {ok_by_idx[idx]}: saved"
+            if idx in ok_by_idx
+            else f"[{idx}] {errors[idx][0]}: ERROR - {errors[idx][1]}"
+            for idx in range(len(items))
+            if idx in ok_by_idx or idx in errors
+        )
+
+    lines: list[str] = []
+    touched_arrays: list[str] = []
+    other_saved: list[str] = []
+    for _idx, label, steps, _mode in ok_entries:
+        top_name = str(steps[0])
+        top_node = index.nodes_by_name.get((top_name,))
+        if top_node is not None and top_node.type == "array":
+            if top_name not in touched_arrays:
+                touched_arrays.append(top_name)
+        else:
+            other_saved.append(label)
+
+    for arr_name in touched_arrays:
+        lines.append(_array_tail_summary(arr_name, compiled, raw_record))
+    if other_saved:
+        lines.append(
+            "saved: " + ", ".join(other_saved)
+            if len(other_saved) <= 6
+            else f"saved {len(other_saved)} fields ({', '.join(other_saved[:4])}, ...)"
+        )
+    for idx in sorted(errors):
+        label, err = errors[idx]
+        lines.append(f"[{idx}] {label}: ERROR - {err}")
+    return "\n".join(lines)
 
 
 def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
@@ -378,7 +677,7 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
         raise ValueError("unsupported Pi Article selection")
 
     schema = Schema.model_validate(selection["schemaTree"])
-    index = SchemaIndex(schema)
+    compiler = ArticleCompiler(schema, evidence)
     source_incomplete = bool(
         any(p.text.strip() for p in evidence.withheld)
         or evidence.order_issues
@@ -389,7 +688,7 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
         raise ValueError("Pi Article requires a complete, readable source in canonical order")
 
     validate_evidence_storable(evidence)
-    source_tools = SourceTools(evidence)
+    source_tools = compiler.source_tools
     total_pages = sorted({p.page for p in evidence.passages})
 
     latest = lease.call("read_latest_snapshot") or {}
@@ -399,7 +698,11 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
         else None
     )
     seed_raw = saved.get("state", {}) if isinstance(saved, dict) and isinstance(saved.get("state"), dict) else {}
-    compiled = compile_record(seed_raw, schema, evidence, source_name=evidence.source_name, source_tools=source_tools)
+    prior_pages_opened = sorted({
+        p for p in (saved.get("pagesOpened", ()) if isinstance(saved, dict) and isinstance(saved.get("pagesOpened"), list) else ())
+        if type(p) is int
+    })
+    compiled = compiler.restore(seed_raw)
     raw_record: dict[str, Any] = compiled.raw
     published_field_ids: set[str] = {
         v["fieldId"]
@@ -408,11 +711,13 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
         and (v.get("modelValue") is not None or v.get("processing") == "saved")
     }
     published_field_ids.update(compiled.record_field_ids | compiled.document_field_ids)
-    pages_opened: list[int] = []
+    pages_opened: list[int] = list(prior_pages_opened)
+    placer = ValueMarkPlacer(evidence.passages, run_dir / "input.pdf" if run_dir is not None else None)
+    session_telemetry: dict[str, Any] | None = None
 
     def artifact(*, final: bool = False) -> dict[str, Any]:
-        if run_dir is not None and compiled.links:
-            place_links(compiled.links, evidence.passages, run_dir / "input.pdf")
+        if compiled.links:
+            placer.place(compiled.links)
         published_field_ids.update(compiled.record_field_ids | compiled.document_field_ids)
         if final:
             fields = compiled.fields
@@ -427,6 +732,8 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
             "totalPages": total_pages,
             "state": raw_record,
         }
+        if session_telemetry is not None:
+            progress["telemetry"] = session_telemetry
         return {
             "strategy": "article",
             "records": [fields],
@@ -461,12 +768,15 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
         work_dir.mkdir(parents=True, exist_ok=True)
         agent_dir.mkdir(parents=True, exist_ok=True)
 
-        file_pages = pack_workspace(work_dir, evidence)
+        workspace = ArticleWorkspace.build(work_dir, evidence, source_tools=source_tools)
+        compiler.indents = workspace.indents
+        file_pages = workspace.file_pages
 
         def update_opened_files(msg: dict[str, Any]) -> bool:
             nonlocal pages_opened
             raw_opened = msg.get("openedFiles") or ()
-            next_pages = sorted({p for f in raw_opened if f in file_pages for p in file_pages[f]})
+            session_pages = {p for f in raw_opened if f in file_pages for p in file_pages[f]}
+            next_pages = sorted(set(prior_pages_opened) | session_pages)
             changed = next_pages != pages_opened
             pages_opened = next_pages
             return changed
@@ -475,11 +785,19 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
             schema,
             file_pages,
             guidance_examples,
-            has_tables=any(p.table for p in evidence.passages),
+            has_tables=workspace.has_tables,
+            outline=workspace.outline,
+            oversized_files=workspace.oversized_files,
+            headings_omitted=workspace.headings_omitted,
         )
-        user_message = build_user_message(compiled, schema)
+        user_message = build_user_message(
+            compiled,
+            schema,
+            raw_record=raw_record,
+            pages_opened=prior_pages_opened,
+        )
 
-        start_frame = {
+        reply: dict[str, Any] = {
             "type": "start",
             "workDir": str(work_dir),
             "agentDir": str(agent_dir),
@@ -497,13 +815,16 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
             "userMessage": user_message,
         }
 
-        reply: dict[str, Any] = start_frame
         with worker(work_dir, home_dir=agent_dir) as process:
             while True:
                 message = exchange(process, reply)
                 kind = message["type"]
                 if kind == "done":
                     update_opened_files(message)
+                    raw_telemetry = message.get("telemetry")
+                    if isinstance(raw_telemetry, dict):
+                        require_storable(raw_telemetry)
+                        session_telemetry = raw_telemetry
                     stop_reason = message.get("stopReason")
                     if stop_reason == "boundary":
                         publish(final=False)
@@ -530,39 +851,46 @@ def run_article(lease, evidence, selection, *, run_dir: Path) -> dict | None:
                             "error": f"unsupported Pi Article tool: {message.get('name')}",
                         }
                         continue
-                    args = message.get("args")
-                    if message.get("error") or not isinstance(args, dict) or not isinstance(args.get("items"), list) or not args["items"] or not set(args) <= {"items"}:
+                    if message.get("error"):
                         reply = {
                             "type": "tool_result",
                             "id": req_id,
                             "ok": False,
-                            "error": "save requires non-empty items array",
+                            "error": "save tool bridge error",
                         }
                         continue
-                    working = raw_record
-                    working_compiled = compiled
-                    outcomes: list[str] = []
-                    saved_count = 0
-                    for idx, item in enumerate(args["items"]):
-                        label = item.get("path") if isinstance(item, dict) and isinstance(item.get("path"), str) else f"items[{idx}]"
-                        try:
-                            working, working_compiled = _apply_save_item(
-                                working, item, index, schema, evidence, source_tools
-                            )
-                            saved_count += 1
-                            outcomes.append(f"[{idx}] {label}: saved")
-                        except ValueError as err:
-                            outcomes.append(f"[{idx}] {label}: ERROR - {err}")
-                    if saved_count > 0 and working != raw_record:
-                        raw_record = working
-                        compiled = working_compiled
+                    args = message.get("args")
+                    if not isinstance(args, dict) or not isinstance(args.get("items"), list) or not args["items"] or not set(args) <= {"items"}:
+                        reply = {
+                            "type": "tool_result",
+                            "id": req_id,
+                            "ok": True,
+                            "text": "ERROR - save requires exact key 'items' with a non-empty array",
+                            "details": {"saved": 0, "failed": 1, "changed": False},
+                        }
+                        continue
+                    if isinstance(message.get("openedFiles"), list):
+                        update_opened_files(message)
+                    batch = compiler.apply(
+                        raw_record,
+                        compiled,
+                        args["items"],
+                        opened_pages=set(pages_opened),
+                        page_to_file=workspace.page_to_file,
+                    )
+                    if batch.changed:
+                        raw_record = batch.raw
+                        compiled = batch.compiled
                         publish(final=False)
+                    reply_text = _format_save_reply(
+                        args["items"], batch.ok, batch.errors, compiled, raw_record, compiler.index
+                    )
                     reply = {
                         "type": "tool_result",
                         "id": req_id,
                         "ok": True,
-                        "text": "\n".join(outcomes),
-                        "details": {"saved": saved_count, "failed": len(args["items"]) - saved_count},
+                        "text": reply_text,
+                        "details": {"saved": len(batch.ok), "failed": len(batch.errors), "changed": batch.changed},
                     }
                 else:
                     raise RuntimeError("Pi worker sent an unexpected message")
