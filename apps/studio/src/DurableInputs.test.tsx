@@ -23,6 +23,7 @@ it.each([
   {strategy:'CATALOG',settings:{unified:{defaults: 12}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:10}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:11}}},
+  {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:12}}},
   {strategy:'ARTICLE',settings:{article:boundedArticle}},
   {strategy:'ARTICLE',settings:{article:{...boundedArticle,grounding:'spans'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,input_tokens:8192,output_tokens:1024,overlap:0,headings:false}}},

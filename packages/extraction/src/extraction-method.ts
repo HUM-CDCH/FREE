@@ -88,7 +88,7 @@ export type UnifiedCatalogPreference = z.output<typeof unifiedCatalogPreferenceS
  *  and the overrides, so it stays identifiable when every control is left to the defaults. */
 export const unifiedCatalogSettingsSchema = unifiedCatalogPreferenceSchema.extend({
   defaults: z.literal(UNIFIED_CATALOG_DEFAULTS_VERSION),
-  entry_version: z.union([z.literal(10), z.literal(11)]).optional(),
+  entry_version: z.union([z.literal(10), z.literal(11), z.literal(12)]).optional(),
 }).strict()
 export type UnifiedCatalogSettings = z.output<typeof unifiedCatalogSettingsSchema>
 /** Unified option order: saved, compared and sent unified settings keep it, so equal drafts serialize alike. */
@@ -197,7 +197,7 @@ export function sourceBatchReading(article: Readonly<Partial<Record<keyof Articl
 
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
-  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 10 } }
+  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 12 } }
   const article = canonical.article ?? REFERENCE_ARTICLE
   return { article: canonicalArticle({ ...article, reading: sourceBatchReading(article), document_overflow: 'batches' }) }
 }
