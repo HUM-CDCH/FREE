@@ -54,7 +54,7 @@ const FALLBACK_FLOOR_MS: Record<ExtractionStrategy, number> = {
   CATALOG: 20_000,
 }
 const MAX_METADATA_CACHE = 2_000
-const MAX_UNTRACKED_SETTLED_BATCHES = 3
+const MAX_SETTLED_BATCH_PROBES = 3
 
 const INACTIVE_DURABLE_STATUSES = new Set(['PAUSED', 'STOPPED', 'FAILED', 'COMPLETED'])
 const ACTIVE_MEMBER_STATUSES = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
@@ -487,6 +487,17 @@ export type ExtractionQueueDependencies = Readonly<{
   now?: () => number
 }>
 
+function touchBounded<K>(
+  collection: { size: number; has(k: K): boolean; delete(k: K): boolean; keys(): IterableIterator<K> },
+  key: K,
+): void {
+  if (collection.has(key)) collection.delete(key)
+  else if (collection.size >= MAX_METADATA_CACHE) {
+    const oldest = collection.keys().next().value
+    if (oldest !== undefined) collection.delete(oldest)
+  }
+}
+
 export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies) {
   const now = deps.now ?? Date.now
   const readWorkflowMetadata = deps.readWorkflowMetadata ?? readExtractionWorkflowMetadata
@@ -494,37 +505,48 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
   const readArtifactRaw =
     deps.readArtifactMetadata ?? ((ref: string) => canonicalPackageStore.readMetadata(ref))
 
-  type CalibrationCache = {
-    at: number
-    samplesByWorkflowId: Map<string, CalibrationSample>
-    observedWorkflowIds: Set<string>
-    observedCompletedExtractions: Set<string>
+  type LiveWorkflows = Awaited<ReturnType<ReturnType<ExtractionQueueDependencies['kei']>['listWorkflows']>>
+  type LiveQueueSnapshot = {
+    liveWorkflows: LiveWorkflows
+    metadataByWorkflowId: ReadonlyMap<string, ExtractionWorkflowMetadata>
   }
+  type CalibrationRecord =
+    | Readonly<{ kind: 'sample'; sample: CalibrationSample }>
+    | Readonly<{ kind: 'excluded' }>
+  type CalibrationOutcome = CalibrationRecord | Readonly<{ kind: 'retry' }>
 
   const artifactCache = new Map<string, CanonicalPackageMetadata>()
-  let modelListingCache: { at: number; listing: KeiExpModelListing | null } | null = null
-  let calibrationCache: CalibrationCache | null = null
-  let liveQueueCache: {
-    at: number
-    liveWorkflows: Awaited<ReturnType<ReturnType<ExtractionQueueDependencies['kei']>['listWorkflows']>>
-    metadataByWorkflowId: ReadonlyMap<string, ExtractionWorkflowMetadata>
-  } | null = null
-  let liveQueueInFlight: Promise<{
-    liveWorkflows: Awaited<ReturnType<ReturnType<ExtractionQueueDependencies['kei']>['listWorkflows']>>
-    metadataByWorkflowId: ReadonlyMap<string, ExtractionWorkflowMetadata>
-  }> | null = null
-  let trackedLiveWorkflowIds = new Set<string>()
-  const pendingDepartedWorkflowIds = new Set<string>()
-  const trackedActiveBatchIds = new Set<string>()
+  const artifactInFlight = new Map<string, Promise<CanonicalPackageMetadata | null>>()
+  let modelListingCache: { at: number; listing: KeiExpModelListing } | null = null
+  let modelListingInFlight: Promise<KeiExpModelListing | null> | null = null
+  const calibrationByWorkflowId = new Map<string, CalibrationRecord>()
+  const settledExtractions = new Set<string>()
+  const pendingWorkflowIds = new Set<string>()
+  const calibrationInFlight = new Map<string, Promise<void>>()
+  let historyAt: number | null = null
+  let historyInFlight: Promise<void> | null = null
+  let liveQueueCache: (LiveQueueSnapshot & { at: number }) | null = null
+  let liveQueueInFlight: Promise<LiveQueueSnapshot> | null = null
+  const batchMetadataInFlight = new Map<string, Promise<ReadonlyMap<string, ExtractionWorkflowMetadata>>>()
 
   async function readModelListing(): Promise<KeiExpModelListing | null> {
     if (!deps.listModels) return null
     if (modelListingCache && now() - modelListingCache.at < CALIBRATION_TTL_MS) {
       return modelListingCache.listing
     }
-    const listing = await deps.listModels().catch(() => null)
-    modelListingCache = { at: now(), listing }
-    return listing
+    if (!modelListingInFlight) {
+      modelListingInFlight = deps
+        .listModels()
+        .then((listing) => {
+          if (listing) modelListingCache = { at: now(), listing }
+          return listing
+        })
+        .catch(() => null)
+        .finally(() => {
+          modelListingInFlight = null
+        })
+    }
+    return modelListingInFlight
   }
 
   function normalizeMetaProfile(
@@ -540,15 +562,23 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
 
   async function readCachedArtifactMetadata(artifactReference: string): Promise<CanonicalPackageMetadata | null> {
     if (artifactCache.has(artifactReference)) return artifactCache.get(artifactReference)!
-    const meta = await readArtifactRaw(artifactReference).catch(() => null)
-    if (meta) {
-      if (artifactCache.size >= MAX_METADATA_CACHE) {
-        const oldest = artifactCache.keys().next().value
-        if (oldest !== undefined) artifactCache.delete(oldest)
-      }
-      artifactCache.set(artifactReference, meta)
+    let pending = artifactInFlight.get(artifactReference)
+    if (!pending) {
+      pending = readArtifactRaw(artifactReference)
+        .then((meta) => {
+          if (meta) {
+            touchBounded(artifactCache, artifactReference)
+            artifactCache.set(artifactReference, meta)
+          }
+          return meta
+        })
+        .catch(() => null)
+        .finally(() => {
+          artifactInFlight.delete(artifactReference)
+        })
+      artifactInFlight.set(artifactReference, pending)
     }
-    return meta
+    return pending
   }
 
   async function resolveArtifacts(references: Iterable<string>): Promise<Map<string, CanonicalPackageMetadata | null>> {
@@ -559,134 +589,240 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     return new Map(entries)
   }
 
-  async function ingestWorkflowTimings(
-    cache: CalibrationCache,
-    workflows: readonly WorkflowStatus[],
-    knownMeta: ReadonlyMap<string, ExtractionWorkflowMetadata>,
+  async function readBatchMetadataShared(
+    batchIds: readonly string[],
+  ): Promise<ReadonlyMap<string, ExtractionWorkflowMetadata>> {
+    const unique = [...new Set(batchIds)]
+    if (unique.length === 0) return new Map()
+    const requested = new Set(unique)
+    const waiting = new Set<Promise<ReadonlyMap<string, ExtractionWorkflowMetadata>>>()
+    const missing: string[] = []
+    for (const id of unique) {
+      const active = batchMetadataInFlight.get(id)
+      if (active) waiting.add(active)
+      else missing.push(id)
+    }
+    if (missing.length > 0) {
+      const fetchPromise = readBatchMetadata(missing).finally(() => {
+        for (const id of missing) batchMetadataInFlight.delete(id)
+      })
+      for (const id of missing) batchMetadataInFlight.set(id, fetchPromise)
+      waiting.add(fetchPromise)
+    }
+    const maps = await Promise.all(waiting)
+    const merged = new Map<string, ExtractionWorkflowMetadata>()
+    for (const map of maps) {
+      for (const [extractionId, meta] of map) {
+        if (!meta.batchExtractionId || requested.has(meta.batchExtractionId)) {
+          merged.set(extractionId, meta)
+        }
+      }
+    }
+    return merged
+  }
+
+  function currentSamples(): CalibrationSample[] {
+    const samples: CalibrationSample[] = []
+    for (const record of calibrationByWorkflowId.values()) {
+      if (record.kind === 'sample') samples.push(record.sample)
+    }
+    return samples
+  }
+
+  function publishCalibrationOutcome(
+    workflowId: string,
+    outcome: CalibrationOutcome,
+    extractionId?: string,
+  ): void {
+    if (outcome.kind === 'retry') {
+      touchBounded(pendingWorkflowIds, workflowId)
+      pendingWorkflowIds.add(workflowId)
+      return
+    }
+    touchBounded(calibrationByWorkflowId, workflowId)
+    calibrationByWorkflowId.set(workflowId, outcome)
+    pendingWorkflowIds.delete(workflowId)
+    if (extractionId) {
+      touchBounded(settledExtractions, extractionId)
+      settledExtractions.add(extractionId)
+    }
+    if (liveQueueCache?.liveWorkflows.some((wf) => wf.workflowID === workflowId)) {
+      liveQueueCache = { ...liveQueueCache, at: -Infinity }
+    }
+  }
+
+  async function acquireCalibration(input: {
+    workflows?: readonly WorkflowStatus[]
+    workflowIds?: readonly string[]
+    knownMeta?: ReadonlyMap<string, ExtractionWorkflowMetadata>
+    listing: KeiExpModelListing | null
+  }): Promise<void> {
+    const knownMeta = input.knownMeta ?? new Map<string, ExtractionWorkflowMetadata>()
+    const statusById = new Map<string, WorkflowStatus>()
+    for (const wf of input.workflows ?? []) statusById.set(wf.workflowID, wf)
+
+    const candidateIds = new Set<string>([
+      ...statusById.keys(),
+      ...(input.workflowIds ?? []),
+      ...knownMeta.keys(),
+    ])
+    if (candidateIds.size === 0) return
+
+    const waitPromises = new Set<Promise<void>>()
+    const claimedIds: string[] = []
+    const toFetchStatusIds: string[] = []
+
+    for (const id of candidateIds) {
+      const existing = calibrationByWorkflowId.get(id)
+      if (existing) {
+        touchBounded(calibrationByWorkflowId, id)
+        calibrationByWorkflowId.set(id, existing)
+        pendingWorkflowIds.delete(id)
+        const meta = knownMeta.get(id)
+        if (meta) {
+          touchBounded(settledExtractions, meta.extractionId)
+          settledExtractions.add(meta.extractionId)
+        }
+        continue
+      }
+      const inFlight = calibrationInFlight.get(id)
+      if (inFlight) {
+        waitPromises.add(inFlight)
+        continue
+      }
+      const meta = knownMeta.get(id)
+      if (meta && meta.attemptOutcome !== null && (meta.attemptOutcome !== 'COMPLETED' || meta.attemptCount !== 1)) {
+        publishCalibrationOutcome(id, { kind: 'excluded' }, meta.extractionId)
+        continue
+      }
+      claimedIds.push(id)
+      if (!statusById.has(id)) toFetchStatusIds.push(id)
+    }
+
+    if (claimedIds.length > 0) {
+      const run = (async () => {
+        if (toFetchStatusIds.length > 0) {
+          const rows = await deps.kei().listWorkflows({
+            workflowIDs: toFetchStatusIds,
+            loadInput: false,
+            loadOutput: false,
+          })
+          for (const wf of rows) statusById.set(wf.workflowID, wf)
+        }
+
+        const timed: { workflowId: string; ms: number }[] = []
+        for (const id of claimedIds) {
+          const wf = statusById.get(id)
+          const meta = knownMeta.get(id)
+          if (!wf || (wf.status !== 'SUCCESS' && wf.status !== 'PENDING' && wf.status !== 'ENQUEUED' && wf.status !== 'DELAYED')) {
+            publishCalibrationOutcome(id, { kind: 'excluded' }, meta?.extractionId)
+          } else if (wf.status !== 'SUCCESS') {
+            publishCalibrationOutcome(id, { kind: 'retry' })
+          } else {
+            const ended = wf.completedAt ?? wf.updatedAt
+            const ms = wf.dequeuedAt !== undefined && ended !== undefined ? ended - wf.dequeuedAt : 0
+            if (ms > 0) timed.push({ workflowId: id, ms })
+            else publishCalibrationOutcome(id, { kind: 'excluded' }, meta?.extractionId)
+          }
+        }
+        if (timed.length === 0) return
+
+        const unknownMetaIds = timed.map((item) => item.workflowId).filter((id) => !knownMeta.has(id))
+        const fetchedMeta =
+          unknownMetaIds.length > 0
+            ? await readWorkflowMetadata(unknownMetaIds)
+            : new Map<string, ExtractionWorkflowMetadata>()
+
+        const eligible: { workflowId: string; ms: number; meta: ExtractionWorkflowMetadata }[] = []
+        for (const item of timed) {
+          const rawMeta = knownMeta.get(item.workflowId) ?? fetchedMeta.get(item.workflowId)
+          if (!rawMeta) {
+            publishCalibrationOutcome(item.workflowId, { kind: 'excluded' })
+          } else if (rawMeta.attemptOutcome === null) {
+            publishCalibrationOutcome(item.workflowId, { kind: 'retry' })
+          } else if (rawMeta.attemptOutcome !== 'COMPLETED' || rawMeta.attemptCount !== 1) {
+            // Calibrate strictly on single-attempt completed extractions, never on paused/failed/stopped or resumed attempts.
+            publishCalibrationOutcome(item.workflowId, { kind: 'excluded' }, rawMeta.extractionId)
+          } else {
+            eligible.push({ workflowId: item.workflowId, ms: item.ms, meta: rawMeta })
+          }
+        }
+        if (eligible.length === 0) return
+
+        const artifacts = await resolveArtifacts(eligible.map((item) => item.meta.artifactReference))
+        for (const item of eligible) {
+          const meta = normalizeMetaProfile(item.meta, input.listing)
+          const pkg = artifacts.get(meta.artifactReference) ?? null
+          publishCalibrationOutcome(
+            item.workflowId,
+            {
+              kind: 'sample',
+              sample: {
+                batchExtractionId: meta.batchExtractionId,
+                projectContextId: meta.projectContextId,
+                schemaRevisionId: meta.schemaRevisionId,
+                strategy: meta.strategy,
+                modelProfile: meta.modelProfile,
+                ms: item.ms,
+                pageCount: pkg?.pageCount ?? null,
+                markdownBytes: pkg?.markdownBytes ?? null,
+              },
+            },
+            meta.extractionId,
+          )
+        }
+      })().finally(() => {
+        for (const id of claimedIds) calibrationInFlight.delete(id)
+      })
+
+      for (const id of claimedIds) calibrationInFlight.set(id, run)
+      waitPromises.add(run)
+    }
+
+    if (waitPromises.size > 0) await Promise.all(waitPromises)
+    for (const [id, meta] of knownMeta) {
+      if (calibrationByWorkflowId.has(id)) {
+        touchBounded(settledExtractions, meta.extractionId)
+        settledExtractions.add(meta.extractionId)
+      }
+    }
+  }
+
+  async function acquireBatchCompletions(
+    batchMeta: ReadonlyMap<string, ExtractionWorkflowMetadata>,
     listing: KeiExpModelListing | null,
   ): Promise<void> {
-    const timed: { workflowID: string; ms: number }[] = []
-    for (const wf of workflows) {
-      if (wf.status === 'PENDING' || wf.status === 'ENQUEUED' || wf.status === 'DELAYED') continue
-      cache.observedWorkflowIds.add(wf.workflowID)
-      if (wf.status !== 'SUCCESS') continue
-      const ended = wf.completedAt ?? wf.updatedAt
-      if (wf.dequeuedAt === undefined || ended === undefined) continue
-      const ms = ended - wf.dequeuedAt
-      if (ms > 0) timed.push({ workflowID: wf.workflowID, ms })
+    const completedMeta = new Map<string, ExtractionWorkflowMetadata>()
+    for (const meta of batchMeta.values()) {
+      if (meta.attemptOutcome !== null) completedMeta.set(meta.workflowId, meta)
     }
-    if (timed.length === 0) return
+    if (completedMeta.size === 0) return
+    await acquireCalibration({ knownMeta: completedMeta, listing })
+  }
 
-    const unknownIds = timed.map((item) => item.workflowID).filter((id) => !knownMeta.has(id))
-    const fetchedMeta = unknownIds.length > 0 ? await readWorkflowMetadata(unknownIds) : new Map<string, ExtractionWorkflowMetadata>()
-    const metaByWorkflow = new Map<string, ExtractionWorkflowMetadata>(fetchedMeta)
-    for (const [id, meta] of knownMeta) metaByWorkflow.set(id, meta)
-
-    const eligibleMeta: { workflowID: string; ms: number; meta: ExtractionWorkflowMetadata }[] = []
-    for (const item of timed) {
-      const rawMeta = metaByWorkflow.get(item.workflowID)
-      // Calibrate strictly on single-attempt completed extractions, never on paused/failed/stopped or resumed attempts.
-      if (!rawMeta || rawMeta.attemptOutcome !== 'COMPLETED' || rawMeta.attemptCount !== 1) continue
-      eligibleMeta.push({ workflowID: item.workflowID, ms: item.ms, meta: rawMeta })
-    }
-    if (eligibleMeta.length === 0) return
-
-    const artifacts = await resolveArtifacts(eligibleMeta.map((item) => item.meta.artifactReference))
-    for (const item of eligibleMeta) {
-      const meta = normalizeMetaProfile(item.meta, listing)
-      const pkg = artifacts.get(meta.artifactReference) ?? null
-      cache.samplesByWorkflowId.set(item.workflowID, {
-        batchExtractionId: meta.batchExtractionId,
-        projectContextId: meta.projectContextId,
-        schemaRevisionId: meta.schemaRevisionId,
-        strategy: meta.strategy,
-        modelProfile: meta.modelProfile,
-        ms: item.ms,
-        pageCount: pkg?.pageCount ?? null,
-        markdownBytes: pkg?.markdownBytes ?? null,
+  async function ensureCalibrationHistory(listing: KeiExpModelListing | null): Promise<void> {
+    if (historyAt !== null && now() - historyAt < CALIBRATION_TTL_MS) return
+    if (!historyInFlight) {
+      historyInFlight = (async () => {
+        const completed = await deps.kei().listWorkflows({
+          workflowName: KEI_EXTRACT_WORKFLOW,
+          status: 'SUCCESS',
+          queueName: [KEI_QUEUE.extract],
+          sortDesc: true,
+          limit: SAMPLE_SIZE,
+          loadInput: false,
+          loadOutput: false,
+        })
+        await acquireCalibration({ workflows: completed, listing })
+        historyAt = now()
+      })().finally(() => {
+        historyInFlight = null
       })
     }
+    return historyInFlight
   }
 
-  async function acquireCalibrationWorkflows(
-    cache: CalibrationCache,
-    workflowIds: readonly string[],
-    knownMeta: ReadonlyMap<string, ExtractionWorkflowMetadata>,
-    listing: KeiExpModelListing | null,
-  ): Promise<void> {
-    const missingIds = [...new Set(workflowIds)].filter((id) => !cache.observedWorkflowIds.has(id))
-    if (missingIds.length === 0) return
-    const rows = await deps.kei().listWorkflows({
-      workflowIDs: missingIds,
-      loadInput: false,
-      loadOutput: false,
-    })
-    await ingestWorkflowTimings(cache, rows, knownMeta, listing)
-    const returnedIds = new Set(rows.map((wf) => wf.workflowID))
-    for (const id of missingIds) {
-      if (!returnedIds.has(id)) cache.observedWorkflowIds.add(id)
-    }
-  }
-
-  async function observeBatchCompletions(
-    cache: CalibrationCache,
-    batchAttemptMeta: ReadonlyMap<string, ExtractionWorkflowMetadata>,
-    listing: KeiExpModelListing | null,
-  ): Promise<void> {
-    const completedWorkflowIds: string[] = []
-    const completedMetaByWorkflowId = new Map<string, ExtractionWorkflowMetadata>()
-    for (const meta of batchAttemptMeta.values()) {
-      if (meta.attemptOutcome === 'COMPLETED' && meta.attemptCount === 1) {
-        if (cache.observedWorkflowIds.has(meta.workflowId)) {
-          cache.observedCompletedExtractions.add(meta.extractionId)
-        } else {
-          completedWorkflowIds.push(meta.workflowId)
-          completedMetaByWorkflowId.set(meta.workflowId, meta)
-        }
-      } else if (meta.attemptOutcome !== null) {
-        cache.observedCompletedExtractions.add(meta.extractionId)
-      }
-    }
-    if (completedWorkflowIds.length === 0) return
-    await acquireCalibrationWorkflows(cache, completedWorkflowIds, completedMetaByWorkflowId, listing)
-    for (const meta of completedMetaByWorkflowId.values()) {
-      if (cache.observedWorkflowIds.has(meta.workflowId)) {
-        cache.observedCompletedExtractions.add(meta.extractionId)
-      }
-    }
-    if (
-      liveQueueCache &&
-      completedWorkflowIds.some((id) => liveQueueCache!.liveWorkflows.some((wf) => wf.workflowID === id))
-    ) {
-      liveQueueCache = null
-    }
-  }
-
-  async function ensureCalibrationCache(listing: KeiExpModelListing | null): Promise<CalibrationCache> {
-    if (calibrationCache && now() - calibrationCache.at < CALIBRATION_TTL_MS) {
-      return calibrationCache
-    }
-    const completed = await deps.kei().listWorkflows({
-      workflowName: KEI_EXTRACT_WORKFLOW,
-      status: 'SUCCESS',
-      queueName: [KEI_QUEUE.extract],
-      sortDesc: true,
-      limit: SAMPLE_SIZE,
-      loadInput: false,
-      loadOutput: false,
-    })
-    const cache: CalibrationCache = {
-      at: now(),
-      samplesByWorkflowId: new Map(),
-      observedWorkflowIds: new Set(),
-      observedCompletedExtractions: new Set(),
-    }
-    await ingestWorkflowTimings(cache, completed, new Map(), listing)
-    calibrationCache = cache
-    return cache
-  }
-
-  async function readBaseLiveQueue() {
+  async function readBaseLiveQueue(): Promise<LiveQueueSnapshot> {
     if (liveQueueCache && now() - liveQueueCache.at < LIVE_QUEUE_TTL_MS) {
       return {
         liveWorkflows: liveQueueCache.liveWorkflows,
@@ -702,13 +838,19 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
           loadInput: false,
           loadOutput: false,
         })
+        const metadataByWorkflowId =
+          liveWorkflows.length > 0
+            ? await readWorkflowMetadata(liveWorkflows.map((wf) => wf.workflowID))
+            : new Map<string, ExtractionWorkflowMetadata>()
         const currentLiveIds = new Set(liveWorkflows.map((wf) => wf.workflowID))
-        for (const id of trackedLiveWorkflowIds) {
-          if (!currentLiveIds.has(id)) pendingDepartedWorkflowIds.add(id)
+        for (const wf of liveQueueCache?.liveWorkflows ?? []) {
+          if (!currentLiveIds.has(wf.workflowID) && !calibrationByWorkflowId.has(wf.workflowID)) {
+            touchBounded(pendingWorkflowIds, wf.workflowID)
+            pendingWorkflowIds.add(wf.workflowID)
+          }
         }
-        trackedLiveWorkflowIds = currentLiveIds
-        const metadataByWorkflowId = await readWorkflowMetadata(liveWorkflows.map((wf) => wf.workflowID))
-        liveQueueCache = { at: now(), liveWorkflows, metadataByWorkflowId }
+        const staleFromRace = liveWorkflows.some((wf) => calibrationByWorkflowId.has(wf.workflowID))
+        liveQueueCache = { at: staleFromRace ? -Infinity : now(), liveWorkflows, metadataByWorkflowId }
         return { liveWorkflows, metadataByWorkflowId }
       })().finally(() => {
         liveQueueInFlight = null
@@ -719,23 +861,19 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
 
   async function readLiveQueueState(extraMetadata: readonly ExtractionWorkflowMetadata[] = []) {
     const listing = await readModelListing()
-    const [{ liveWorkflows, metadataByWorkflowId: baseMeta }, cache] = await Promise.all([
+    const [{ liveWorkflows, metadataByWorkflowId: baseMeta }] = await Promise.all([
       readBaseLiveQueue(),
-      ensureCalibrationCache(listing),
+      ensureCalibrationHistory(listing),
     ])
-    if (pendingDepartedWorkflowIds.size > 0) {
-      const departed = [...pendingDepartedWorkflowIds]
-      pendingDepartedWorkflowIds.clear()
-      await acquireCalibrationWorkflows(cache, departed, new Map(), listing)
+    if (pendingWorkflowIds.size > 0) {
+      await acquireCalibration({ workflowIds: [...pendingWorkflowIds], listing })
     }
     const metadataByWorkflowId = new Map<string, ExtractionWorkflowMetadata>()
     for (const [workflowId, meta] of baseMeta) {
       metadataByWorkflowId.set(workflowId, normalizeMetaProfile(meta, listing))
     }
     for (const meta of extraMetadata) {
-      if (!metadataByWorkflowId.has(meta.workflowId)) {
-        metadataByWorkflowId.set(meta.workflowId, normalizeMetaProfile(meta, listing))
-      }
+      metadataByWorkflowId.set(meta.workflowId, normalizeMetaProfile(meta, listing))
     }
     const artifactRefs = [
       ...[...metadataByWorkflowId.values()].map((m) => m.artifactReference),
@@ -743,8 +881,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     ]
     return {
       liveWorkflows,
-      cache,
-      samples: [...cache.samplesByWorkflowId.values()],
+      samples: currentSamples(),
       metadataByWorkflowId,
       artifactRefs,
       listing,
@@ -760,11 +897,6 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     schemaStabilised: boolean
     documents: readonly { sourceDocumentId: string; artifactReference: string }[]
   }): Promise<BatchExtractionEstimateResponse> {
-    const docArtifacts = await resolveArtifacts(input.documents.map((d) => d.artifactReference))
-    const totalPages = input.documents.reduce(
-      (sum, doc) => sum + (docArtifacts.get(doc.artifactReference)?.pageCount ?? 0),
-      0,
-    )
     const { liveWorkflows, samples, metadataByWorkflowId, artifactRefs, listing } = await readLiveQueueState()
     const resolvedProfile =
       input.requestedModels !== undefined && listing !== null
@@ -774,6 +906,10 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
       ...artifactRefs,
       ...input.documents.map((d) => d.artifactReference),
     ])
+    const totalPages = input.documents.reduce(
+      (sum, doc) => sum + (artifactMetaByRef.get(doc.artifactReference)?.pageCount ?? 0),
+      0,
+    )
     const candidates: CandidateDocument[] = input.documents.map((doc) => {
       const pkg = artifactMetaByRef.get(doc.artifactReference) ?? null
       return {
@@ -835,14 +971,13 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     const nowMs = now()
     if (targets.length === 0) return { nowMs, batchEstimates, memberEstimates }
 
-    const batchAttemptMeta = await readBatchMetadata(targets.map((target) => target.batchExtractionId))
-    for (const target of targets) trackedActiveBatchIds.add(target.batchExtractionId)
+    const batchAttemptMeta = await readBatchMetadataShared(targets.map((target) => target.batchExtractionId))
 
-    const { liveWorkflows, cache, metadataByWorkflowId, artifactRefs, listing } = await readLiveQueueState([
+    const { liveWorkflows, metadataByWorkflowId, artifactRefs, listing } = await readLiveQueueState([
       ...batchAttemptMeta.values(),
     ])
-    await observeBatchCompletions(cache, batchAttemptMeta, listing)
-    const samples = [...cache.samplesByWorkflowId.values()]
+    await acquireBatchCompletions(batchAttemptMeta, listing)
+    const samples = currentSamples()
     const artifactMetaByRef = await resolveArtifacts(artifactRefs)
     const membersByBatch = new Map<string, ExtractionWorkflowMetadata[]>()
     for (const rawMeta of batchAttemptMeta.values()) {
@@ -965,47 +1100,30 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     const activeBatches = batches.filter(
       (batch) => batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING',
     )
-    if (calibrationCache && now() - calibrationCache.at < CALIBRATION_TTL_MS) {
-      const cache = calibrationCache
-      const settledUnobserved = batches.filter(
+    const settledToProbe = batches
+      .filter(
         (batch) =>
           batch.executionStatus !== 'QUEUED' &&
           batch.executionStatus !== 'RUNNING' &&
           batch.members.some(
             (member) =>
               member.executionStatus === 'COMPLETED' &&
-              !cache.observedCompletedExtractions.has(member.extractionId),
+              !settledExtractions.has(member.extractionId),
           ),
       )
-      if (settledUnobserved.length > 0) {
-        const selected: BatchExtractionSnapshot[] = []
-        let untrackedCount = 0
-        for (const batch of settledUnobserved) {
-          if (trackedActiveBatchIds.has(batch.batchExtractionId)) {
-            selected.push(batch)
-          } else if (untrackedCount < MAX_UNTRACKED_SETTLED_BATCHES) {
-            selected.push(batch)
-            untrackedCount += 1
-          }
-        }
-        if (selected.length > 0) {
-          const [settledMeta, listing] = await Promise.all([
-            readBatchMetadata(selected.map((batch) => batch.batchExtractionId)),
-            readModelListing(),
-          ])
-          await observeBatchCompletions(cache, settledMeta, listing)
-          for (const batch of selected) {
-            for (const member of batch.members) {
-              if (member.executionStatus === 'COMPLETED' && !settledMeta.has(member.extractionId)) {
-                cache.observedCompletedExtractions.add(member.extractionId)
-              }
-            }
-            const allObserved = batch.members.every(
-              (member) =>
-                member.executionStatus !== 'COMPLETED' ||
-                cache.observedCompletedExtractions.has(member.extractionId),
-            )
-            if (allObserved) trackedActiveBatchIds.delete(batch.batchExtractionId)
+      .slice(0, MAX_SETTLED_BATCH_PROBES)
+
+    if (settledToProbe.length > 0) {
+      const [settledMeta, listing] = await Promise.all([
+        readBatchMetadataShared(settledToProbe.map((batch) => batch.batchExtractionId)),
+        readModelListing(),
+      ])
+      await acquireBatchCompletions(settledMeta, listing)
+      for (const batch of settledToProbe) {
+        for (const member of batch.members) {
+          if (member.executionStatus === 'COMPLETED' && !settledMeta.has(member.extractionId)) {
+            touchBounded(settledExtractions, member.extractionId)
+            settledExtractions.add(member.extractionId)
           }
         }
       }
@@ -1117,7 +1235,7 @@ export async function resolveBatchEstimateInput(input: {
   }
 }
 
-/** Process-wide shared estimator (5-minute calibration cache, bounded artifact metadata cache, 2-second live queue share). */
+/** Process-wide shared estimator (shared in-flight reads, 5-minute history TTL, bounded caches, 2-second live queue share). */
 export const extractionQueueEstimator = createExtractionQueueEstimator({
   kei: () => studioDbos().kei,
   listModels: () => keiExpClient.listModels(),
