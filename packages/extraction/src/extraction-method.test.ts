@@ -100,9 +100,9 @@ test('a Catalog Extraction pins the unified method', () => {
   const account = (catalog: unknown) => ({ extractionModels: {}, extractionSettings: { catalog } })
   const saved: ExtractionSettings = { catalog: { unified: { overlap: 0, headings: false } } }
   const method = activeMethod({ fields: 'nuextract' }, saved, 'CATALOG')
-  assert.deepEqual(method.settings, { unified: { defaults: 12, overlap: 0, headings: false, entry_version: 11 } })
+  assert.deepEqual(method.settings, { unified: { defaults: 12, overlap: 0, headings: false, entry_version: 10 } })
   assert.deepEqual(keiMethodOptions(extractionMethod('CATALOG', method.models, method.settings)), {
-    strategy: 'catalog', models: { fields: 'nuextract' }, unified: { defaults: 12, overlap: 0, headings: false, entry_version: 11 },
+    strategy: 'catalog', models: { fields: 'nuextract' }, unified: { defaults: 12, overlap: 0, headings: false, entry_version: 10 },
   })
   assert.deepEqual(activeSettings(saved, 'ARTICLE'), { article: REFERENCE_ARTICLE })
   assert.deepEqual(canonicalIntent({ models: null, settings: { unified: { headings: false, defaults: 12 } } }, 'CATALOG'),
@@ -110,7 +110,7 @@ test('a Catalog Extraction pins the unified method', () => {
   assert.equal(canonicalIntent({ models: null, settings: { unified: { defaults: 12 } } }, 'ARTICLE'), null)
   assert.deepEqual(storedSettings({ unified: { defaults: 12 } }, 'CATALOG'), { unified: { defaults: 12 } })
   const applied = canonicalExtractionSettings({ catalog: { unified: { overlap: 2 } } })
-  assert.deepEqual(accountMethod(account(applied.catalog), 'CATALOG').settings, { unified: { defaults: 12, overlap: 2, entry_version: 11 } })
+  assert.deepEqual(accountMethod(account(applied.catalog), 'CATALOG').settings, { unified: { defaults: 12, overlap: 2, entry_version: 10 } })
   // The retired verification switch is refused wherever it is read: saved preference, submitted or admitted method.
   for (const verification of [true, false]) {
     assert.throws(() => accountMethod(account({ unified: { verification, overlap: 0 } }), 'CATALOG'),
@@ -135,7 +135,7 @@ test('heading candidate overrides survive saved settings and pinned methods', ()
 
 
 test('Catalog always pins unified defaults and refuses retired methods and preferences', () => {
-  assert.deepEqual(activeMethod(null, {}, 'CATALOG'), { models: null, settings: { unified: { defaults: 12, entry_version: 11 } } })
+  assert.deepEqual(activeMethod(null, {}, 'CATALOG'), { models: null, settings: { unified: { defaults: 12, entry_version: 10 } } })
   assert.deepEqual(accountMethod(null, 'CATALOG'), activeMethod(null, {}, 'CATALOG'))
   for (const settings of [{ generic: null }, { recipe: null }]) {
     assert.equal(canonicalIntent({ models: null, settings }, 'CATALOG'), null)
@@ -144,7 +144,7 @@ test('Catalog always pins unified defaults and refuses retired methods and prefe
   }
   assert.throws(() => keiMethodOptions(extractionMethod('CATALOG', null, null)), ExtractionError)
   const method = activeMethod(null, { article: EXPLORE, catalog: { unified: { headings: true, overlap: 0 } } }, 'CATALOG')
-  assert.deepEqual(method.settings, { unified: { defaults: UNIFIED_CATALOG_DEFAULTS_VERSION, overlap: 0, headings: true, entry_version: 11 } })
+  assert.deepEqual(method.settings, { unified: { defaults: UNIFIED_CATALOG_DEFAULTS_VERSION, overlap: 0, headings: true, entry_version: 10 } })
   assert.deepEqual(keiMethodOptions(extractionMethod('CATALOG', null, method.settings)), { strategy: 'catalog', ...method.settings })
   assert.ok(gliformerIssues({ models: { fields: 'gliformer' }, settings: method.settings }, []).includes('headings must be Auto or off'))
   assert.equal(canonicalIntent(method, 'ARTICLE'), null)

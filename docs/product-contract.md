@@ -99,11 +99,12 @@ FREE's normative product and safety contract is:
    then FREE computes the exact result. Unavailable premises leave the value
    absent. Previously admitted Article methods retain their original reader. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
-   defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin
-   entry version 11. Instruction models may identify a quoted verbatim field by its source spans. The
-   service materializes the exact canonical slices, joined by LF across blocks. Earlier entry pins keep
-   their admitted reader. For direct fields of a list item with an identifiable table row, a quote confined
-   to a sibling row leaves the value as a proposal for review. Saved settings never edit an
+   defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin entry version 10
+   and request source quotations for populated fields. An existing selection without an entry pin keeps version 9,
+   and one pinned to version 11 keeps its admitted reader.
+   In version 11, instruction models may identify a quoted verbatim field by its source spans. The service
+   materializes the exact canonical slices, joined by LF across blocks. In versions 10 and 11, a direct field
+   of a list item with an identifiable table row stays a proposal if its quote lies in a sibling row. Saved settings never edit an
    Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The
    Model Configuration page supports Ollama, OpenAI, Anthropic, Google, vLLM
    and OpenAI-compatible connections. A researcher's API keys stay in their
