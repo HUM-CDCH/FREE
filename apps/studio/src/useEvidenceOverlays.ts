@@ -5,9 +5,10 @@ import {
   type ParsedDocument,
   type ParsedEvidenceAnchor,
 } from 'extraction/parsed-document'
-import type { EvidenceLink } from 'extraction/durable-types'
+import type { EvidenceLink, ValueBox } from 'extraction/durable-types'
 import {
   anchorOccurrences,
+  sameCanonicalSpans,
   sourceEvidenceLinks,
   type EvidenceOccurrence,
   type SourceEvidenceLink,
@@ -215,10 +216,10 @@ function appendDimming(pages: PageMap, parsedDocument: ParsedDocument, occurrenc
 function placedValueBoxes(
   parsedDocument: ParsedDocument,
   occurrences: readonly EvidenceOccurrence[],
-  boxes: NonNullable<EvidenceLink['valueBoxes']>,
+  boxes: readonly ValueBox[],
   pageNumber: number | null,
 ) {
-  const placed: { occurrence: EvidenceOccurrence; box: (typeof boxes)[number] }[] = []
+  const placed: { occurrence: EvidenceOccurrence; box: ValueBox }[] = []
   for (const box of boxes) {
     const occurrence = occurrences.find((candidate) => {
       if (pageNumber !== null && candidate.page_number !== pageNumber) return false
@@ -278,7 +279,15 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
     let located: LocatedEvidence | null = null, marks: PublishedMarks | null = null
     let snapshot = selection.snapshot()
     let blocks = new Map<string, Block>()
-    let values: { occurrence: EvidenceOccurrence; box: NonNullable<EvidenceLink['valueBoxes']>[number]; link: SourceEvidenceLink; key: string; anchorId: string }[] = []
+    let values: {
+      occurrence: EvidenceOccurrence
+      box: ValueBox
+      link: SourceEvidenceLink
+      key: string
+      anchorId: string
+      spans?: readonly TextSpan[]
+      occurrenceIndex?: number
+    }[] = []
     let dim: EvidenceOccurrence[] = []
     const markdownBytes = markdown === null ? null : new TextEncoder().encode(markdown)
     let records: { blocks: readonly RecordBlock[] | null; pieces: RecordPiece[] } = { blocks: null, pieces: [] }
@@ -381,43 +390,20 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
       }
       previous.forEach(element => element.remove())
       const previousValues = new Map(elements('.parsed-evidence-value').map(element => [element.dataset.valueMark!, element]))
-      const valueOccurrencesMap = new Map<number, MarkOccurrence | undefined>()
-      const groupsByKeyOcc = new Map<string, number[]>()
-      for (const [index, entry] of values.entries()) {
-        const groupKey = `${entry.key}\0${entry.occurrence.occurrence_id}`
-        const list = groupsByKeyOcc.get(groupKey) ?? []
-        list.push(index)
-        groupsByKeyOcc.set(groupKey, list)
-      }
-      for (const indices of groupsByKeyOcc.values()) {
-        const sample = values[indices[0]!]!
-        const forKeyAll = marks?.occurrences?.filter(occ => occ.key === sample.key) ?? []
-        const forKeyOnOcc = forKeyAll.filter(occ => occ.occurrenceId
-          ? occ.occurrenceId === sample.occurrence.occurrence_id
-          : occ.anchorId === sample.anchorId)
-        if (forKeyOnOcc.length <= 1) {
-          for (const idx of indices) valueOccurrencesMap.set(idx, forKeyOnOcc[0])
-          continue
-        }
-        const sorted = [...indices].sort((a, b) => {
-          const ba = values[a]!.box, bb = values[b]!.box
-          return Math.abs(ba.y0 - bb.y0) <= 4 ? ba.x0 - bb.x0 : ba.y0 - bb.y0
-        })
-        for (const [pos, idx] of sorted.entries()) {
-          const occPos = Math.min(Math.floor((pos * forKeyOnOcc.length) / sorted.length), forKeyOnOcc.length - 1)
-          valueOccurrencesMap.set(idx, forKeyOnOcc[occPos])
-        }
-      }
       const currentOccIndex = marks?.currentOccurrence ?? 0
-      for (const [index, { occurrence, box, link, key, anchorId }] of values.entries()) {
+      for (const [index, { occurrence, box, link, key, anchorId, spans: groupSpans, occurrenceIndex }] of values.entries()) {
         const page = pages.get(occurrence.page_number), meta = metadata.get(occurrence.page_number)
         if (!page || !meta) continue
         const id = `${occurrence.occurrence_id}|${key}|${index}`
         const mark = previousValues.get(id) ?? document.createElement('div'), info = marks?.describe.get(key)
         previousValues.delete(id)
         const forKeyAll = marks?.occurrences?.filter(occ => occ.key === key) ?? []
-        const matchedOcc = valueOccurrencesMap.get(index)
-        const spans = matchedOcc?.spans ?? link.targetSpans
+        const matchedOcc = forKeyAll.length < 2
+          ? forKeyAll[0]
+          : (groupSpans?.length ? forKeyAll.find(occ => sameCanonicalSpans(occ.spans, groupSpans)) : undefined)
+            ?? (occurrenceIndex !== undefined ? forKeyAll.find(occ => occ.index === occurrenceIndex) : undefined)
+            ?? forKeyAll.find(occ => occ.occurrenceId ? occ.occurrenceId === occurrence.occurrence_id : occ.anchorId === anchorId)
+        const spans = groupSpans ?? matchedOcc?.spans ?? link.targetSpans
         const selected = Boolean(marks?.selected && ownsMark(marks.selected, key))
         const current = selected && (forKeyAll.length < 2 || matchedOcc?.index === currentOccIndex)
         mark.dataset.valueMark = id
@@ -477,12 +463,26 @@ export function useEvidenceOverlays({ containerRef, viewer, parsedDocument, mark
           const segMatch = /^a_(p\d+_s\d+)/.exec(link.evidenceAnchorId)
           const segPage = segMatch ? segmentPage(segMatch[1]) : segmentPage(link.location?.textSpans[0]?.segment ?? link.grounding?.textSpans[0]?.segment)
           const pageNumber = segPage !== null && occurrences.some(each => each.page_number === segPage) ? segPage : occurrences[0]?.page_number ?? null
-          const matchingAltBoxes = link.alternativeBoxes
-            ?.filter(group => (anchor.anchor_id === `a_${group.segment}` || anchor.anchor_id.startsWith(`a_${group.segment}_`))
-              && (pageNumber === null || segmentPage(group.segment) === pageNumber))
-            .flatMap(group => group.boxes) ?? []
-          const candidateBoxes = [...(link.valueBoxes ?? []), ...matchingAltBoxes]
-          if (candidateBoxes.length) values.push(...placedValueBoxes(parsedDocument, occurrences, candidateBoxes, pageNumber).map(placed => ({ ...placed, link, key, anchorId: anchor.anchor_id })))
+          const primarySpans = link.location?.textSpans ?? (link.grounding?.support === 'literal' ? link.grounding.textSpans : undefined)
+          const boxGroups = link.placedBoxes ?? [
+            ...(link.valueBoxes?.length ? [{ occurrence: 0, spans: link.targetSpans ?? primarySpans, boxes: link.valueBoxes }] : []),
+            ...(link.alternativeBoxes?.filter(group => {
+              const targetId = group.cell ? `a_${group.segment}_${group.cell}` : `a_${group.segment}`
+              return (targetId === anchor.anchor_id || (!group.cell && anchor.anchor_id.startsWith(`a_${group.segment}_`)))
+                && (pageNumber === null || segmentPage(group.segment) === pageNumber)
+            }).map(group => ({ occurrence: group.occurrence, spans: group.spans, boxes: group.boxes })) ?? []),
+          ]
+          for (const group of boxGroups) {
+            if (!group.boxes.length) continue
+            values.push(...placedValueBoxes(parsedDocument, occurrences, group.boxes, pageNumber).map(placed => ({
+              ...placed,
+              link,
+              key,
+              anchorId: anchor.anchor_id,
+              spans: group.spans,
+              occurrenceIndex: group.occurrence,
+            })))
+          }
           for (const occurrence of occurrences) {
             const block = blocks.get(occurrence.occurrence_id) ?? { occurrence, anchorId: anchor.anchor_id, keys: [], resultPath: link.resultPath }
             if (link.contextOnly) block.focus = true

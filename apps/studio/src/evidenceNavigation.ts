@@ -5,13 +5,19 @@ import {
   type ProducerObservation,
   type TextProducerObservation,
 } from 'extraction/parsed-document'
-import type { EvidenceLink } from 'extraction/durable-types'
+import type { EvidenceLink, ValueBox } from 'extraction/durable-types'
 
 export type TextSpan = NonNullable<EvidenceLink['location']>['textSpans'][number]
 export type EvidenceOccurrence = TextProducerObservation | ProducerObservation
+export type PlacedBoxGroup = Readonly<{
+  occurrence?: number
+  spans?: readonly TextSpan[]
+  boxes: readonly ValueBox[]
+}>
 export type SourceEvidenceLink = EvidenceLink & {
   contextOnly?: true
   targetSpans?: readonly TextSpan[]
+  placedBoxes?: readonly PlacedBoxGroup[]
 }
 
 export type ValueOccurrence = Readonly<{
@@ -28,154 +34,112 @@ export function anchorOccurrences(anchor: ParsedEvidenceAnchor): EvidenceOccurre
   return anchor.producer_observations
 }
 
-function boxInsideOccurrence(
-  document: ParsedDocument,
-  occurrence: EvidenceOccurrence,
-  box: { x0: number; y0: number; x1: number; y1: number },
+export function sameCanonicalSpans(
+  a: readonly TextSpan[] | undefined,
+  b: readonly TextSpan[] | undefined,
 ): boolean {
-  const bbox = verifiedEvidenceBbox(document, occurrence)
-  return Boolean(bbox && box.x0 >= bbox.x0 - 2 && box.y0 >= bbox.y0 - 2 && box.x1 <= bbox.x1 + 2 && box.y1 <= bbox.y1 + 2)
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every((span, index) => span.segment === b[index]!.segment && span.start === b[index]!.start && span.end === b[index]!.end)
 }
 
-function tableCellsForSegment(document: ParsedDocument, segment: string) {
-  const block = document.content_stream.find(each => each.kind === 'table' && each.block_id === `b_${segment}`)
-  const table = block?.kind === 'table' ? document.tables.find(each => each.table_id === block.table_id) : undefined
-  const anchors = document.evidence_index.anchors.filter(anchor =>
-    anchor.kind === 'table_cell'
-    && (table ? anchor.logical_table_id === table.table_id : anchor.anchor_id.startsWith(`a_${segment}_`)))
-  const anchorsById = new Map(anchors.map(anchor => [anchor.anchor_id, anchor]))
-  const ranges: { anchorId: string; start: number; end: number; text: string }[] = []
-  if (table) {
-    const byRow = new Map<number, typeof table.cells[number][]>()
-    for (const cell of table.cells) {
-      const row = byRow.get(cell.row) ?? []
-      row.push(cell)
-      byRow.set(cell.row, row)
-    }
-    const rows = [...byRow.entries()].sort(([a], [b]) => a - b)
-    let cursor = 0
-    for (const [rowIdx, [, cells]] of rows.entries()) {
-      cells.sort((a, b) => a.column - b.column)
-      for (const [colIdx, cell] of cells.entries()) {
-        if (colIdx > 0) cursor += 1
-        const length = Array.from(cell.text).length
-        ranges.push({ anchorId: cell.evidence_anchor_id, start: cursor, end: cursor + length, text: cell.text })
-        cursor += length
-      }
-      if (rowIdx < rows.length - 1) cursor += 1
-    }
+function occurrenceGroupsOf(link: EvidenceLink): readonly (readonly TextSpan[])[] {
+  if (link.location) return [link.location.textSpans, ...(link.location.alternatives ?? [])]
+  if (link.grounding && (!('support' in link.grounding) || link.grounding.support === 'literal')) {
+    return [link.grounding.textSpans, ...(link.grounding.alternatives ?? [])]
   }
-  return { anchors, anchorsById, ranges }
+  return []
 }
 
-function resolveTableCellAnchor(
-  document: ParsedDocument,
+function anchorIdForOccurrencePart(
   link: EvidenceLink,
   segment: string,
-  start: number,
-  end: number,
-): string | null {
-  const { anchors, anchorsById, ranges } = tableCellsForSegment(document, segment)
-  if (!anchors.length) return null
-  if (ranges.length > 0) {
-    let delta = 0
-    const primary = ranges.find(each => each.anchorId === link.evidenceAnchorId)
-    const primarySpan = (link.location?.textSpans ?? link.grounding?.textSpans)?.find(each => each.segment === segment)
-    if (primary && primarySpan && !(primary.start <= primarySpan.start && primarySpan.end <= primary.end)) {
-      const raw = link.location?.raw ?? link.grounding?.raw
-      const inCell = raw ? primary.text.indexOf(raw) : -1
-      if (inCell >= 0) delta = primarySpan.start - (primary.start + Array.from(primary.text.slice(0, inCell)).length)
-    }
-    const matched = ranges.find(each => each.start + delta <= start && end <= each.end + delta)
-    if (matched && anchorsById.has(matched.anchorId)) return matched.anchorId
+  cell: string | undefined,
+  isPrimaryOccurrence: boolean,
+): string {
+  if (cell) return `a_${segment}_${cell}`
+  const segId = `a_${segment}`
+  if (isPrimaryOccurrence && (link.evidenceAnchorId === segId || link.evidenceAnchorId.startsWith(`${segId}_`))) {
+    return link.evidenceAnchorId
   }
-  const boxes = link.alternativeBoxes?.filter(group => group.segment === segment).flatMap(group => group.boxes) ?? []
-  for (const box of boxes) {
-    const owner = anchors.find(anchor => anchor.anchor_id !== link.evidenceAnchorId
-      && anchorOccurrences(anchor).some(occ => boxInsideOccurrence(document, occ, box)))
-    if (owner) return owner.anchor_id
-  }
-  return null
+  return segId
 }
 
-/** A continued or repeated value keeps its primary precision and locates its other source segments by their canonical anchors,
- *  preserving matching `alternativeBoxes` on each secondary segment (including sibling table cells). */
+/** A continued or repeated value keeps its primary precision and locates its other source anchors directly from
+ *  canonical spans and `alternativeBoxes` (including sibling table cells), preserving per-occurrence box groups. */
 export function sourceEvidenceLinks(
   link: EvidenceLink,
   anchors: Pick<ReadonlySet<string>, 'has'>,
-  document?: ParsedDocument | null,
 ): SourceEvidenceLink[] {
   const links: SourceEvidenceLink[] = [link]
+  if ((link as SourceEvidenceLink).contextOnly) return links
   if (link.precision === 'input' && !link.contextSpans?.length) return links
   if (link.precision !== 'input') {
-    const spanGroups = [
-      ...(link.location?.textSpans ? [link.location.textSpans] : []),
-      ...(link.location?.alternatives ?? []),
-      ...(link.grounding?.textSpans ? [link.grounding.textSpans] : []),
-      ...(link.grounding?.alternatives ?? []),
-    ]
-    for (const group of spanGroups) {
-      for (const span of group) {
-        const { segment, start, end } = span
-        const id = `a_${segment}`
-        const altBoxes = link.alternativeBoxes
-          ?.filter(alt => alt.segment === segment)
-          .flatMap(alt => alt.boxes)
-        if (link.evidenceAnchorId === id || link.evidenceAnchorId.startsWith(`${id}_`) || !anchors.has(id)) {
-          if (document && (link.evidenceAnchorId.startsWith(`${id}_`) || !anchors.has(id))) {
-            const cellId = resolveTableCellAnchor(document, link, segment, start, end)
-            if (cellId && cellId !== link.evidenceAnchorId && anchors.has(cellId)
-              && !links.some(each => each.evidenceAnchorId === cellId)) {
-              const cellAnchor = document.evidence_index.anchors.find(each => each.anchor_id === cellId)
-              const cellBoxes = cellAnchor && altBoxes?.length
-                ? altBoxes.filter(box => anchorOccurrences(cellAnchor).some(occ => boxInsideOccurrence(document, occ, box)))
-                : []
-              links.push({
-                ...link,
-                evidenceAnchorId: cellId,
-                precision: 'cell',
-                valueBoxes: cellBoxes.length ? cellBoxes : (altBoxes?.length && !cellAnchor ? altBoxes : undefined),
-                alternativeBoxes: undefined,
-                targetSpans: group,
-              })
-            }
-          }
-          continue
-        }
-        if (links.some(each => each.evidenceAnchorId === id)) continue
-        links.push({
-          ...link,
-          evidenceAnchorId: id,
-          precision: 'segment',
-          valueBoxes: altBoxes?.length ? altBoxes : undefined,
-          alternativeBoxes: undefined,
-        })
+    const occGroups = occurrenceGroupsOf(link)
+    const altBoxes = link.alternativeBoxes ?? []
+    const boxesByAnchor = new Map<string, PlacedBoxGroup[]>()
+    const addPlacedGroup = (anchorId: string, group: PlacedBoxGroup) => {
+      if (!group.boxes.length) return
+      const existing = boxesByAnchor.get(anchorId) ?? []
+      existing.push(group)
+      boxesByAnchor.set(anchorId, existing)
+    }
+
+    if (altBoxes.length > 0) {
+      if (link.valueBoxes?.length) {
+        addPlacedGroup(link.evidenceAnchorId, { occurrence: 0, spans: occGroups[0], boxes: link.valueBoxes })
+      }
+      for (const group of altBoxes) {
+        const occSpans = group.spans ?? (group.occurrence !== undefined ? occGroups[group.occurrence] : undefined)
+        const targetId = anchorIdForOccurrencePart(link, group.segment, group.cell, group.occurrence === 0)
+        addPlacedGroup(targetId, { occurrence: group.occurrence, spans: occSpans, boxes: group.boxes })
+      }
+      const primaryGroups = boxesByAnchor.get(link.evidenceAnchorId) ?? []
+      const primaryBoxes = primaryGroups.flatMap(group => group.boxes)
+      links[0] = {
+        ...link,
+        valueBoxes: primaryBoxes.length ? primaryBoxes : undefined,
+        alternativeBoxes: undefined,
+        ...(primaryGroups.length ? { placedBoxes: primaryGroups } : {}),
       }
     }
-    if (document && link.alternativeBoxes?.length) {
-      for (const altGroup of link.alternativeBoxes) {
-        const { anchors: cellAnchors } = tableCellsForSegment(document, altGroup.segment)
-        if (!cellAnchors.length) continue
-        const byCell = new Map<string, typeof altGroup.boxes[number][]>()
-        for (const box of altGroup.boxes) {
-          const owner = cellAnchors.find(anchor => anchor.anchor_id !== link.evidenceAnchorId
-            && anchorOccurrences(anchor).some(occ => boxInsideOccurrence(document, occ, box)))
-          if (!owner || !anchors.has(owner.anchor_id)) continue
-          const list = byCell.get(owner.anchor_id) ?? []
-          list.push(box)
-          byCell.set(owner.anchor_id, list)
-        }
-        for (const [cellId, boxes] of byCell) {
-          if (links.some(each => each.evidenceAnchorId === cellId)) continue
-          links.push({
-            ...link,
-            evidenceAnchorId: cellId,
-            precision: 'cell',
-            valueBoxes: boxes,
-            alternativeBoxes: undefined,
-          })
-        }
+
+    const firstSpansByAnchor = new Map<string, readonly TextSpan[]>()
+    for (const [occIndex, group] of occGroups.entries()) {
+      const matchingAlt = altBoxes.find(alt => alt.occurrence === occIndex || sameCanonicalSpans(alt.spans, group))
+      for (const span of group) {
+        const cell = span.cell ?? (matchingAlt?.segment === span.segment ? matchingAlt.cell : undefined)
+        const targetId = anchorIdForOccurrencePart(link, span.segment, cell, occIndex === 0)
+        if (!firstSpansByAnchor.has(targetId)) firstSpansByAnchor.set(targetId, group)
       }
+    }
+    for (const group of altBoxes) {
+      const targetId = anchorIdForOccurrencePart(link, group.segment, group.cell, group.occurrence === 0)
+      if (!firstSpansByAnchor.has(targetId)) {
+        const spans = group.spans ?? (group.occurrence !== undefined ? occGroups[group.occurrence] : undefined)
+        if (spans) firstSpansByAnchor.set(targetId, spans)
+      }
+    }
+
+    const secondaryIds = new Set<string>([
+      ...firstSpansByAnchor.keys(),
+      ...boxesByAnchor.keys(),
+    ])
+    for (const targetId of secondaryIds) {
+      if (targetId === link.evidenceAnchorId || !anchors.has(targetId)) continue
+      const groups = boxesByAnchor.get(targetId) ?? []
+      const boxes = groups.flatMap(group => group.boxes)
+      const isCell = /^a_p\d+_s\d+_r\d+_c\d+$/.test(targetId)
+      const targetSpans = firstSpansByAnchor.get(targetId)
+      links.push({
+        ...link,
+        evidenceAnchorId: targetId,
+        precision: isCell ? 'cell' : 'segment',
+        valueBoxes: boxes.length ? boxes : undefined,
+        alternativeBoxes: undefined,
+        ...(groups.length ? { placedBoxes: groups } : {}),
+        ...(targetSpans ? { targetSpans } : {}),
+      })
     }
   }
   for (const { segment } of link.contextSpans ?? []) {
@@ -190,6 +154,7 @@ export function sourceEvidenceLinks(
       precision: 'segment',
       valueBoxes: undefined,
       alternativeBoxes: undefined,
+      placedBoxes: undefined,
       location: undefined,
       grounding: undefined,
     })
@@ -239,31 +204,19 @@ export function valueOccurrences(
 
   for (const link of links) {
     if (link.precision === 'input' || (link as SourceEvidenceLink).contextOnly) continue
-    const expanded = sourceEvidenceLinks(link, anchorsById, document)
-    const occGroups = link.location
-      ? [link.location.textSpans, ...(link.location.alternatives ?? [])]
-      : link.grounding?.support === 'literal'
-        ? [link.grounding.textSpans, ...(link.grounding.alternatives ?? [])]
-        : []
+    const expanded = sourceEvidenceLinks(link, anchorsById)
+    const occGroups = occurrenceGroupsOf(link)
 
     if (occGroups.length > 0) {
       for (const [groupIndex, spans] of occGroups.entries()) {
         if (!spans.length) continue
         const first = spans[0]!
-        const segAnchorId = `a_${first.segment}`
-        let candidateId = link.evidenceAnchorId === segAnchorId
-          ? link.evidenceAnchorId
-          : anchorsById.has(segAnchorId)
-            ? segAnchorId
-            : groupIndex === 0
-              ? link.evidenceAnchorId
-              : segAnchorId
-        if (groupIndex === 0 && link.evidenceAnchorId.startsWith(`${segAnchorId}_`)) {
-          candidateId = link.evidenceAnchorId
-        } else if (groupIndex > 0 && (link.evidenceAnchorId.startsWith(`${segAnchorId}_`) || !anchorsById.has(segAnchorId))) {
-          candidateId = resolveTableCellAnchor(document, link, first.segment, first.start, first.end) ?? link.evidenceAnchorId
-        }
-        const anchor = anchorsById.get(candidateId)
+        const matchingAlt = link.alternativeBoxes?.find(alt =>
+          (alt.occurrence === groupIndex || sameCanonicalSpans(alt.spans, spans)) && alt.segment === first.segment)
+        const cell = first.cell ?? matchingAlt?.cell
+        let candidateId = anchorIdForOccurrencePart(link, first.segment, cell, groupIndex === 0)
+        if (!anchorsById.has(candidateId) && groupIndex === 0) candidateId = link.evidenceAnchorId
+        const anchor = anchorsById.get(candidateId) ?? (anchorsById.has(`a_${first.segment}`) ? anchorsById.get(`a_${first.segment}`) : undefined)
         if (!anchor) continue
         const occLink = expanded.find(each => each.evidenceAnchorId === anchor.anchor_id) ?? link
         const linkWithTarget: SourceEvidenceLink = { ...occLink, targetSpans: spans }

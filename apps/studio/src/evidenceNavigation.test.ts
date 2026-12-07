@@ -154,14 +154,14 @@ describe('source-document Evidence navigation', () => {
         precision: 'cell',
         raw: 'Paris',
         textSpans: [{ segment: 'p1_s1', start: 0, end: 5 }],
-        alternatives: [[{ segment: 'p1_s1', start: 11, end: 16 }]],
+        alternatives: [[{ segment: 'p1_s1', start: 11, end: 16, cell: 'r1_c0' }]],
         itemSpans: null,
       },
       valueBoxes: [primaryBox],
-      alternativeBoxes: [{ segment: 'p1_s1', boxes: [altBox] }],
+      alternativeBoxes: [{ segment: 'p1_s1', cell: 'r1_c0', occurrence: 1, spans: [{ segment: 'p1_s1', start: 11, end: 16 }], boxes: [altBox] }],
     }
 
-    const expanded = sourceEvidenceLinks(link, new Set(['a_p1_s1_r0_c0', 'a_p1_s1_r1_c0']), doc)
+    const expanded = sourceEvidenceLinks(link, new Set(['a_p1_s1_r0_c0', 'a_p1_s1_r1_c0']))
     expect(expanded).toHaveLength(2)
     expect(expanded[0]!.evidenceAnchorId).toBe('a_p1_s1_r0_c0')
     expect(expanded[0]!.valueBoxes).toEqual([primaryBox])

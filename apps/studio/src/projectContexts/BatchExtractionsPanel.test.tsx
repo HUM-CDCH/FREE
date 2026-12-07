@@ -678,6 +678,7 @@ describe('BatchExtractionsPanel', () => {
     view.rerender(<BatchExtractionsPanel {...props} sourceDocuments={documents} />)
 
     expect(await screen.findByText('2 selected')).toBeInTheDocument()
+    expect(screen.getByText(/Try your template on 2-3 documents first\./)).toBeVisible()
   })
 
   it('the workflow bar\'s "Next: Try template on a few documents" opens the pilot preparation, once the documents are there', async () => {
@@ -2874,50 +2875,5 @@ describe('Batch Extraction pre-start & live ETA UI', () => {
       await vi.advanceTimersByTimeAsync(75_000)
     })
     expect(screen.getByText('1 completed · 1 running').nextElementSibling).toHaveTextContent('· less than a minute left')
-  })
-
-  it('uses sentence break instead of em-dash in pilot preparation banner', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input)
-        if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
-        if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
-        if (url.startsWith('/api/extraction-schemas?')) {
-          return response({
-            extractionSchemas: [
-              {
-                extractionSchemaId: batch.extractionSchemaId,
-                name: 'Places',
-                createdAt: '2026-08-14T10:00:00.000Z',
-                currentRevision: {
-                  schemaRevisionId,
-                  revisionNumber: 1,
-                  origin: 'researcher-edit',
-                  createdAt: '2026-08-14T10:00:00.000Z',
-                },
-              },
-            ],
-          })
-        }
-        const chosen = chosenSchemaRead(url, chosenRevision())
-        if (chosen) return chosen
-        throw new Error(`Unexpected request: ${url}`)
-      }),
-    )
-    render(
-      <BatchExtractionsPanel
-        projectContextId={projectContextId}
-        sourceDocuments={documents}
-        openBatchExtractionId={null}
-        pilotSchemaRevisionId={schemaRevisionId}
-        onNavigate={() => {}}
-      />,
-    )
-    expect(
-      await screen.findByText(
-        "Try your template on 2-3 documents first. It's faster to catch a template issue now than after running the whole collection.",
-      ),
-    ).toBeVisible()
   })
 })

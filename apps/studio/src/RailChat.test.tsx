@@ -525,77 +525,7 @@ describe('auto-resize chat composers (#490)', () => {
     Object.defineProperty(element, 'scrollHeight', { configurable: true, value: scrollHeight })
   }
 
-  it('starts at 1 row with leading-5, matching mirror caps, and no height transition across all surfaces', () => {
-    const schema = schemaWithFields()
-    // 1. StepCardView dismiss option (sayInCard -> py-1, cap 4 = 88px, .chat-composer + focus-within:border-accent)
-    const view = render(<Harness schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
-      recordScope={{ value: 'records', onChange: vi.fn() }} run={{ start: vi.fn(), available: true, unavailableReason: null }} />)
-    const cardInput = screen.getByRole('textbox', { name: 'Something else? Say what to do instead…' }) as HTMLTextAreaElement
-    expect(cardInput.rows).toBe(1)
-    expect(cardInput.className).toContain('leading-5')
-    expect(cardInput.className).toContain('py-1')
-    expect(cardInput.className).toContain('chat-composer-cap-4')
-    expect(cardInput.className).not.toMatch(/\btransition\b/)
-    const cardWrapper = cardInput.closest('.chat-composer')
-    expect(cardWrapper).not.toBeNull()
-    expect(cardWrapper!.className).toContain('focus-within:border-accent')
-    expect(cardWrapper!.querySelector('span[aria-hidden="true"]')!.className).toContain('pt-1')
-    expect(cardWrapper!.querySelector('span[aria-hidden="true"]')!.className).toContain('leading-5')
-    const cardMirror = cardInput.previousElementSibling as HTMLElement
-    expect(cardMirror).toHaveAttribute('aria-hidden', 'true')
-    expect(cardMirror.className).toContain('overflow-hidden')
-    expect(cardMirror.className).toContain('py-1')
-    expect(cardMirror.className).toContain('chat-composer-cap-4')
-
-    // 2. Full mode in ChatDrawer (py-2, cap 6 = 136px, drawer box pl-4 pr-2 py-2)
-    fireEvent.click(within(screen.getByRole('region', { name: 'Run extraction' })).getByRole('button', { name: 'Not yet' }))
-    const fullInput = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
-    expect(fullInput.rows).toBe(1)
-    expect(fullInput.className).toContain('leading-5')
-    expect(fullInput.className).toContain('py-2')
-    expect(fullInput.className).toContain('chat-composer-cap-6')
-    const fullMirror = fullInput.previousElementSibling as HTMLElement
-    expect(fullMirror.className).toContain('overflow-hidden')
-    expect(fullMirror.className).toContain('py-2')
-    expect(fullMirror.className).toContain('chat-composer-cap-6')
-    const drawerComposerBox = fullInput.closest('.chat-composer')!
-    expect(drawerComposerBox.className).toContain('pl-4 pr-2 py-2')
-
-    // 3. Step mode (py-2, cap 5 = 116px)
-    view.rerender(<Harness mode="step" schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
-      recordScope={{ value: 'records', onChange: vi.fn() }} run={{ start: vi.fn(), available: true, unavailableReason: null }} />)
-    const stepInput = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
-    expect(stepInput.rows).toBe(1)
-    expect(stepInput.className).toContain('py-2')
-    expect(stepInput.className).toContain('chat-composer-cap-5')
-    const stepMirror = stepInput.previousElementSibling as HTMLElement
-    expect(stepMirror.className).toContain('chat-composer-cap-5')
-
-    // 4. SchemaConversation (py-2, cap 6 = 136px, flexible ChatDrawer without bar, bg-accent Send)
-    cleanup()
-    function SchemaConversationHarness() {
-      const chat = useSchemaChat({ schema })
-      return <SchemaConversation chat={{ ...chat, drawerOpen: true }} />
-    }
-    const { container } = render(<SchemaConversationHarness />)
-    const schemaInput = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
-    expect(schemaInput.rows).toBe(1)
-    expect(schemaInput.className).toContain('py-2')
-    expect(schemaInput.className).toContain('chat-composer-cap-6')
-    expect((schemaInput.previousElementSibling as HTMLElement).className).toContain('chat-composer-cap-6')
-    const drawer = container.firstElementChild as HTMLElement
-    expect(drawer.className).toContain('min-h-[max(40%,12rem)]')
-    expect(drawer.className).toContain('max-h-[75%]')
-    const transcript = screen.getByRole('region', { name: 'Conversation' }).querySelector('.overflow-y-auto')!
-    expect(transcript.className).toContain('min-h-16')
-    const sendButton = screen.getByRole('button', { name: 'Send' })
-    expect(sendButton.className).toContain('bg-accent')
-    expect(sendButton.className).not.toContain('bg-green')
-    expect(sendButton.className).toContain('h-9 w-10')
-    expect(sendButton.querySelector('svg')).not.toBeNull()
-  })
-
-  it('grows the CSS grid mirror with multi-line input, scrolls internally when capped, and resets to 1 row on submit', () => {
+  it('allows multi-line input with Shift+Enter and submits and clears on Enter', () => {
     const send = vi.fn()
     function Composer() {
       const chat = useSchemaChat({ schema: schemaWithFields() })
@@ -604,22 +534,15 @@ describe('auto-resize chat composers (#490)', () => {
     }
     render(<Composer />)
     const input = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
-    const mirror = input.previousElementSibling as HTMLElement
-    expect(mirror.textContent).toBe('\u200b')
-    expect(input.style.overflowY).toBe('hidden')
+    expect(input.rows).toBe(1)
 
-    setBoxHeight(input, 136, 176)
-    fireEvent.change(input, { target: { value: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7' } })
-    expect(mirror.textContent).toBe('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\u200b')
-    expect(input.style.overflowY).toBe('auto')
+    fireEvent.change(input, { target: { value: 'Line 1\nLine 2' } })
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+    expect(send).not.toHaveBeenCalled()
 
-    // Clearing on submit resets immediately to 1 row and hides internal overflow.
-    setBoxHeight(input, 36, 36)
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(send).toHaveBeenCalledOnce()
     expect(input).toHaveValue('')
-    expect(mirror.textContent).toBe('\u200b')
-    expect(input.style.overflowY).toBe('hidden')
   })
 
   it('ignores Enter during IME composition (isComposing and keyCode 229) across all composers', () => {

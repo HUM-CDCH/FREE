@@ -381,37 +381,35 @@ describe('Project Context routes', () => {
   it('enriches runningBatch with optional ETA when DBOS enrichment is provided and degrades gracefully on failure', async () => {
     const fixture = projectContextFixture()
     const [base] = await fixture.listProjectContexts()
+    const batchId = '00000000-0000-4000-8000-000000000099'
     const runningProject = {
       ...base!,
       summary: {
         ...base!.summary,
-        runningBatch: { completedMemberCount: 1, memberCount: 4 },
+        runningBatch: { batchExtractionId: batchId, completedMemberCount: 1, memberCount: 4 },
       },
     }
     const store = {
       ...fixture,
-      researcherAccountId: RESEARCHER_ACCOUNT_ID,
       listProjectContexts: vi.fn(async () => [runningProject]),
     }
 
-    const GET = createGetProjectContexts(
-      store,
-      undefined,
-      vi.fn(async () =>
-        new Map([
-          [
-            DEMO_PROJECT_ID,
-            {
-              estimatedCompletionAt: '2026-07-31T12:15:00.000Z',
-              estimateBasis: 'calibration' as const,
-            },
-          ],
-        ]),
-      ),
+    const enrich = vi.fn(async () =>
+      new Map([
+        [
+          DEMO_PROJECT_ID,
+          {
+            estimatedCompletionAt: '2026-07-31T12:15:00.000Z',
+            estimateBasis: 'calibration' as const,
+          },
+        ],
+      ]),
     )
+    const GET = createGetProjectContexts(store, undefined, enrich)
     const enriched = projectContextListResponseSchema.parse(
       await (await GET(new Request('http://test/api/project-contexts'))).json(),
     )
+    expect(enrich).toHaveBeenCalledWith([runningProject])
     expect(enriched.projectContexts[0]?.summary.runningBatch).toEqual({
       completedMemberCount: 1,
       memberCount: 4,
@@ -445,7 +443,7 @@ describe('Project Context routes', () => {
       estimateBasis: 'paused',
     })
 
-    // Graceful fallback when DBOS enrichment throws
+    // Graceful fallback when DBOS enrichment throws (internal batchExtractionId stays stripped)
     const GETFallback = createGetProjectContexts(
       store,
       undefined,

@@ -284,6 +284,7 @@ export function createResearcherApiHandlers(
         projectContextId,
         schemaRevisionId,
         strategy,
+        requestedModels: resolved.requestedModels,
         modelProfile: resolved.modelProfile,
         schemaStabilised: targets.schemaRevision.stabilised,
         documents: targets.documents,

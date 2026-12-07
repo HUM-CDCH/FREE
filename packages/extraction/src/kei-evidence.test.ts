@@ -104,8 +104,9 @@ test('location.alternatives preserves repeated occurrences, validates span order
 test('alternative_boxes_pt projects as alternativeBoxes and enforces the 64-box combined budget', () => {
   const box = [10, 20, 30, 40] as const
   const projectedBox = { x0: 10, y0: 20, x1: 30, y1: 40 }
-  const unified = { ...plain, support: 'literal' as const, spans: [span], alternatives: [[{ segment: 'p2_s0', start: 0, end: 4 }]], precision: 'segment' as const, raw: 'Book', item: null }
-  const altBoxes = [{ segment: 'p2_s0', boxes_pt: [box] }]
+  const altSpan = { segment: 'p2_s0', start: 0, end: 4, cell: 'r1_c0' }
+  const unified = { ...plain, support: 'literal' as const, spans: [span], alternatives: [[altSpan]], precision: 'segment' as const, raw: 'Book', item: null }
+  const altBoxes = [{ segment: 'p2_s0', cell: 'r1_c0', occurrence: 1, spans: [altSpan], boxes_pt: [box] }]
   for (const [schema, link, project] of [
     [evidenceSchema, plain, plainEvidenceLink],
     [unifiedEvidenceSchema, unified, unifiedEvidenceLink],
@@ -113,12 +114,20 @@ test('alternative_boxes_pt projects as alternativeBoxes and enforces the 64-box 
     const parse = (value: unknown) => schema.parse(value) as never
     assert.deepEqual(
       (project(parse({ ...link, alternative_boxes_pt: altBoxes }), 'a_p1_s0') as { alternativeBoxes?: unknown }).alternativeBoxes,
-      [{ segment: 'p2_s0', boxes: [projectedBox] }],
+      [{ segment: 'p2_s0', cell: 'r1_c0', occurrence: 1, spans: [altSpan], boxes: [projectedBox] }],
     )
     assert.equal('alternativeBoxes' in project(parse(link), 'a_p1_s0'), false)
     assert.equal(schema.safeParse({ ...link, value_boxes_pt: Array(32).fill(box), alternative_boxes_pt: [{ segment: 'p2_s0', boxes_pt: Array(32).fill(box) }] }).success, true)
     assert.equal(schema.safeParse({ ...link, value_boxes_pt: Array(33).fill(box), alternative_boxes_pt: [{ segment: 'p2_s0', boxes_pt: Array(32).fill(box) }] }).success, false)
-    for (const bad of [[], [{ segment: 'invented', boxes_pt: [box] }], [{ segment: 'p2_s0', boxes_pt: [] }], [{ segment: 'p2_s0', boxes_pt: [[1, 1, 1, 2]] }]]) {
+    for (const bad of [
+      [],
+      [{ segment: 'invented', boxes_pt: [box] }],
+      [{ segment: 'p2_s0', cell: 'bad', boxes_pt: [box] }],
+      [{ segment: 'p2_s0', occurrence: -1, boxes_pt: [box] }],
+      [{ segment: 'p2_s0', spans: [], boxes_pt: [box] }],
+      [{ segment: 'p2_s0', boxes_pt: [] }],
+      [{ segment: 'p2_s0', boxes_pt: [[1, 1, 1, 2]] }],
+    ]) {
       assert.equal(schema.safeParse({ ...link, alternative_boxes_pt: bad }).success, false, JSON.stringify(bad))
     }
   }

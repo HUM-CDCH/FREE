@@ -213,33 +213,6 @@ class Scan:
             return "not narrower than its block"
         return boxes
 
-    def place_occurrences(self, occurrences: Sequence[Sequence[tuple[int, int]]], *, limit: int = MARKS) \
-            -> tuple[list[list[Pixels]], str | None]:
-        """Places each occurrence independently (per-occurrence partial success) up to `limit` total marks."""
-        if self.refusal is not None:
-            return [], self.refusal
-        placed: list[list[Pixels]] = []
-        total = 0
-        area = 0
-        max_area = NARROWER * self.size[0] * self.size[1]
-        first_reason: str | None = None
-        for spans in occurrences:
-            found = self.place(list(spans))
-            if isinstance(found, str):
-                first_reason = first_reason or found
-                continue
-            occ_area = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in found)
-            if total + len(found) > limit:
-                first_reason = first_reason or "too many words"
-                continue
-            if area + occ_area >= max_area:
-                first_reason = first_reason or "not narrower than its block"
-                continue
-            placed.append(found)
-            total += len(found)
-            area += occ_area
-        return placed, (None if placed else (first_reason or "empty"))
-
 
 @cache
 def available() -> bool:

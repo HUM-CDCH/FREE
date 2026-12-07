@@ -5,12 +5,20 @@
 import { z } from 'zod'
 
 const path = z.array(z.union([z.string(), z.number().int().nonnegative()]))
-const span = z.object({ segment: z.string().regex(/^p\d+_s\d+$/), start: z.number().int().nonnegative(), end: z.number().int().positive() })
+const span = z.object({
+  segment: z.string().regex(/^p\d+_s\d+$/),
+  start: z.number().int().nonnegative(),
+  end: z.number().int().positive(),
+  cell: z.string().regex(/^r\d+_c\d+$/).optional(),
+})
 const finite = z.number().finite()
 /** A box in PDF points from the top-left of the displayed page, as `bbox_pt` is. */
 const valueBox = z.tuple([finite, finite, finite, finite]).refine(([x0, y0, x1, y1]) => x0 < x1 && y0 < y1, { message: 'a value box must have positive area' })
 const alternativeBoxGroup = z.object({
   segment: z.string().regex(/^p\d+_s\d+$/),
+  cell: z.string().regex(/^r\d+_c\d+$/).optional(),
+  occurrence: z.number().int().nonnegative().optional(),
+  spans: z.array(span.strict()).min(1).optional(),
   boxes_pt: z.array(valueBox).min(1).max(64),
 }).strict()
 const withinBoxBudget = (link: { value_boxes_pt?: unknown[]; alternative_boxes_pt?: { boxes_pt: unknown[] }[] }) =>
@@ -84,11 +92,14 @@ export const evidenceAnchorIdOf = (link: { segment: string; cell?: string | null
 
 const valueBoxes = (link: { value_boxes_pt?: [number, number, number, number][] }) =>
   link.value_boxes_pt ? { valueBoxes: link.value_boxes_pt.map(([x0, y0, x1, y1]) => ({ x0, y0, x1, y1 })) } : {}
-const alternativeBoxes = (link: { alternative_boxes_pt?: { segment: string; boxes_pt: [number, number, number, number][] }[] }) =>
+const alternativeBoxes = (link: { alternative_boxes_pt?: z.infer<typeof alternativeBoxGroup>[] }) =>
   link.alternative_boxes_pt
     ? {
         alternativeBoxes: link.alternative_boxes_pt.map(group => ({
           segment: group.segment,
+          ...(group.cell !== undefined ? { cell: group.cell } : {}),
+          ...(group.occurrence !== undefined ? { occurrence: group.occurrence } : {}),
+          ...(group.spans !== undefined ? { spans: group.spans } : {}),
           boxes: group.boxes_pt.map(([x0, y0, x1, y1]) => ({ x0, y0, x1, y1 })),
         })),
       }

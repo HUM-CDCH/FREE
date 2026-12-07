@@ -34,10 +34,20 @@ export type EvidenceLink = Readonly<{
    *  page (ADR 0031). Where to draw it only; Studio checks each lies inside its anchor before drawing. */
   valueBoxes?: readonly Readonly<{ x0: number; y0: number; x1: number; y1: number }>[]
   /** Where repeated or secondary-segment occurrences print on their pages (ADR 0031). */
-  alternativeBoxes?: readonly Readonly<{ segment: string; boxes: readonly Readonly<{ x0: number; y0: number; x1: number; y1: number }>[] }>[]
+  alternativeBoxes?: readonly AlternativeBoxGroup[]
 }>
 
-export type TextSpan = Readonly<{ segment: string; start: number; end: number }>
+export type TextSpan = Readonly<{ segment: string; start: number; end: number; cell?: string }>
+
+export type ValueBox = Readonly<{ x0: number; y0: number; x1: number; y1: number }>
+
+export type AlternativeBoxGroup = Readonly<{
+  segment: string
+  cell?: string
+  occurrence?: number
+  spans?: readonly TextSpan[]
+  boxes: readonly ValueBox[]
+}>
 
 /** Version 3 evidence: a separate verification request accepted the value (`verification`), or with a single pass only
  *  code located it (`lexical`); `literal` spans print the value itself, `supporting` spans are the passage that

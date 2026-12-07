@@ -934,7 +934,7 @@ test.describe('rail navigation', () => {
             phase: 'approve', currentSchemaRevisionId: CURRENT, schemaStabilised: false,
             currentSchemaRevisionReviewed: currentPilotReviewed, pendingExtractionSourceDocumentCount: seed.sourceDocuments.length,
             extractionCount: 1, extractedSourceDocumentCount: 1, reviewedSourceDocumentCount: 1,
-            runningBatch: running ? { completedMemberCount: 0, memberCount: 2 } : null,
+            runningBatch: running ? { batchExtractionId: '00000000-0000-4000-8000-0000000000b1', completedMemberCount: 0, memberCount: 2 } : null,
           },
         }]
       },

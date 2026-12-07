@@ -3391,14 +3391,15 @@ it('cycles same-segment table-cell alternativeBoxes and resolves same-block PDF 
   const tableLink:EvidenceLink={
     resultPath:['records',0,'place'],evidenceAnchorId:'a_p1_s1_r0_c0',precision:'cell',verbatim:true,
     grounding:{linkedBy:'verification',support:'literal',precision:'cell',raw:'Paris',
-      textSpans:[{segment:'p1_s1',start:0,end:5}],alternatives:[[{segment:'p1_s1',start:11,end:16}]],itemSpans:null},
+      textSpans:[{segment:'p1_s1',start:0,end:5}],alternatives:[[{segment:'p1_s1',start:11,end:16,cell:'r1_c0'}]],itemSpans:null},
     valueBoxes:[primaryBox],
-    alternativeBoxes:[{segment:'p1_s1',boxes:[altBox]}],
+    alternativeBoxes:[{segment:'p1_s1',cell:'r1_c0',occurrence:1,spans:[{segment:'p1_s1',start:11,end:16}],boxes:[altBox]}],
   }
   const textLink:EvidenceLink={
     resultPath:['records',0,'city'],evidenceAnchorId:'a_p1_s2',precision:'segment',verbatim:true,
     location:{textSpans:[{segment:'p1_s2',start:0,end:5}],alternatives:[[{segment:'p1_s2',start:10,end:15}]],raw:'Paris'},
-    valueBoxes:[primaryBox,altBox],
+    valueBoxes:[primaryBox],
+    alternativeBoxes:[{segment:'p1_s2',occurrence:1,spans:[{segment:'p1_s2',start:10,end:15}],boxes:[altBox]}],
   }
   const values=[
     {id:'place',recordId:'first',fieldId:'place',path:['records',0,'place'],selectionId:'original',schemaRevisionId:'schema',
@@ -3429,4 +3430,58 @@ it('cycles same-segment table-cell alternativeBoxes and resolves same-block PDF 
   act(()=>{selection.select('city',false,'extraction',['city'],{occurrenceId:'occ-text',anchorId:'a_p1_s2',textSpans:JSON.stringify(['p1_s2:10:15'])})})
   await waitFor(()=>expect(within(screen.getByRole('group',{name:'Occurrences in the document'})).getByText('2 of 2')).toBeVisible())
   expect(onEvidence).not.toHaveBeenCalled()
+})
+
+it('selects part and occurrence atomically when clicking an occurrence of a different part of a composite value',async()=>{
+  const document=decodeParsedDocument(rawDocument)
+  const baseBlock=document.content_stream.find(each=>'text' in each)!
+  const baseAnchor=document.evidence_index.anchors.find(each=>each.kind==='text'&&each.block_id===baseBlock.block_id)!
+  document.content_stream=[
+    {...baseBlock,block_id:'b_p1_s0',page_number:1,text:'Alpha here'} as never,
+    {...baseBlock,block_id:'b_p1_s1',page_number:1,text:'Beta one'} as never,
+    {...baseBlock,block_id:'b_p2_s0',page_number:2,text:'Beta two'} as never,
+  ]
+  document.pages=[
+    {...document.pages[0]!,page_number:1,ordered_content:['b_p1_s0','b_p1_s1']},
+    {...document.pages[0]!,page_number:2,ordered_content:['b_p2_s0']},
+  ]
+  document.evidence_index.anchors=[
+    {...baseAnchor,anchor_id:'a_p1_s0',block_id:'b_p1_s0',producer_observations:baseAnchor.producer_observations.map(o=>({...o,occurrence_id:'occ-a1',page_number:1}))} as never,
+    {...baseAnchor,anchor_id:'a_p1_s1',block_id:'b_p1_s1',producer_observations:baseAnchor.producer_observations.map(o=>({...o,occurrence_id:'occ-b1',page_number:1}))} as never,
+    {...baseAnchor,anchor_id:'a_p2_s0',block_id:'b_p2_s0',producer_observations:baseAnchor.producer_observations.map(o=>({...o,occurrence_id:'occ-b2',page_number:2}))} as never,
+  ]
+  const node={id:'pair',name:'pair',type:'object',children:[
+    {id:'partA',name:'partA',type:'string'},
+    {id:'partB',name:'partB',type:'string'},
+  ]}
+  const value={
+    id:'pair',recordId:'first',fieldId:'pair',path:['records',0,'pair'],selectionId:'original',schemaRevisionId:'schema',
+    node,modelValue:{partA:'Alpha',partB:'Beta'},evidence:[],
+    links:[
+      {resultPath:['records',0,'pair','partA'],evidenceAnchorId:'a_p1_s0',precision:'segment',verbatim:true,
+        location:{textSpans:[{segment:'p1_s0',start:0,end:5}],raw:'Alpha'}},
+      {resultPath:['records',0,'pair','partB'],evidenceAnchorId:'a_p1_s1',precision:'segment',verbatim:true,
+        location:{textSpans:[{segment:'p1_s1',start:0,end:4}],alternatives:[[{segment:'p2_s0',start:0,end:4}]],raw:'Beta'}},
+    ],
+    grounding:'grounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null,
+  }
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},values:[value],total:1,next:null,coverage:{}} as unknown as DurablePage
+  const state={extractionId:'extraction',projectId:'project',status:'COMPLETED',controlVersion:0,snapshotVersion:1,feedbackVersion:0,
+    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:[node]},resolved:{startPage:null}},pendingSelection:null,counts:{saved:1,inFlight:0},records:null,reading:[]}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const selection=createSelectionChannel()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={document} currentSchema={null} onEvidence={()=>{}} selection={selection}/>)
+
+  await screen.findByRole('button',{name:/To check pair/})
+  const partAKey=`pair#${JSON.stringify(['records',0,'pair','partA'])}`
+  const partBKey=`pair#${JSON.stringify(['records',0,'pair','partB'])}`
+
+  // Start with partA selected, then click occurrence 2 of partB directly from its mark.
+  act(()=>{selection.select(partAKey,false,'extraction',[partAKey],{occurrenceId:'occ-a1',anchorId:'a_p1_s0'})})
+  await waitFor(()=>expect(selection.snapshot().marks?.selected).toBe(partAKey))
+
+  act(()=>{selection.select(partBKey,false,'extraction',[partBKey],{occurrenceId:'occ-b2',anchorId:'a_p2_s0',textSpans:JSON.stringify(['p2_s0:0:4'])})})
+  await waitFor(()=>expect(selection.snapshot().marks?.selected).toBe(partBKey))
+  expect(within(screen.getByRole('group',{name:'Occurrences in the document'})).getByText('2 of 2')).toBeVisible()
+  expect(selection.snapshot().marks?.currentOccurrence).toBe(1)
 })

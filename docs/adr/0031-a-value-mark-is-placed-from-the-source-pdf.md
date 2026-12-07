@@ -61,9 +61,10 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
 
 - **Placed when linked, in the Parsing Service, from the run's own PDF.** Where a link names the value's printings as
   code-point spans (primary `location.spans` / `spans` and any `location.alternatives` / `alternatives`), the linker reads
-  the referenced pages of the run's `input.pdf` with pdfium and adds `value_boxes_pt` (for the link's primary anchor) and
-  optional `alternative_boxes_pt` (`[{segment, boxes_pt}]` for secondary segments or other cells), up to a combined
-  budget of 64 boxes: boxes in PDF points from the top-left of the displayed page, as `bbox_pt` is. The PDF is the
+  the referenced pages of the run's `input.pdf` with pdfium and adds `value_boxes_pt` (for the primary occurrence on
+  the link's primary anchor) and optional `alternative_boxes_pt` (`[{segment, cell?, occurrence, spans, boxes_pt}]`, one
+  group per occurrence and anchor for repeated occurrences or secondary segments/cells), up to a combined budget of 64
+  boxes: boxes in PDF points from the top-left of the displayed page, as `bbox_pt` is. The PDF is the
   run's immutable source, verified by digest when the run was prepared. Nothing read from it changes a value, a
   link's anchor, a span or a status: it only places printings that canonical text already located. This is the one
   exception to "Extraction reads canonical results only".
@@ -125,7 +126,8 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   seconds are left. The reason counted is then the page image's, under `scan:`, in place of the text layer's.
   Without Tesseract and its four language models installed nothing is read and nothing else changes.
 - **Checked again and drawn by Studio.** `EvidenceLink.valueBoxes` and `EvidenceLink.alternativeBoxes` carry the
-  boxes. Studio draws them for every placed occurrence, the active occurrence stronger, inside each anchor's mark, and
+  boxes along with each group's occurrence index, canonical spans, and optional cell ID. Studio draws them for every
+  placed occurrence directly from those groups, the active occurrence stronger, inside each anchor's mark, and
   only if a box lies inside its occurrence of the anchor. A block that holds a value mark recedes to a faint fill, so a
   page reads by its values without a selection. The anchor's mark stays the button and the accessible name; a value
   mark is a pointer shortcut that selects its own value and occurrence, not announced. A block whose every value has a value mark

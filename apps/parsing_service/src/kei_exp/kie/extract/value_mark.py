@@ -225,6 +225,9 @@ class _Part:
     ocr: bool
     is_cell: bool
     is_primary_anchor: bool
+    occurrence_index: int
+    cell_id: str | None
+    canonical_spans: list[dict]
     placed_boxes: list[list[float]] | None = None
     reason: str | None = None
     used_scan: bool = False
@@ -253,6 +256,7 @@ def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
     for occ_index, occ_spans in enumerate(raw_occurrences):
         if not occ_spans:
             continue
+        occ_canonical_spans = [{"segment": s["segment"], "start": s["start"], "end": s["end"]} for s in occ_spans]
         grouped: dict[tuple[str, str | None, bool], _Part] = {}
         valid = True
         for span in occ_spans:
@@ -299,7 +303,7 @@ def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
                 part = grouped.get(key)
                 if part is None:
                     part = _Part(seg_id, passage.page, cell.text, [], [cell.bbox_pt], passage.ocr, True,
-                                 is_primary_anchor)
+                                 is_primary_anchor, occ_index, cell.cell_id, occ_canonical_spans)
                     grouped[key] = part
                 part.spans.append((start - cell.start, end - cell.start))
             else:
@@ -307,7 +311,8 @@ def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
                 part = grouped.get(key)
                 if part is None:
                     part = _Part(seg_id, passage.page, passage.text, [],
-                                 list(passage.boxes_pt or (passage.bbox_pt,)), passage.ocr, False, is_primary_anchor)
+                                 list(passage.boxes_pt or (passage.bbox_pt,)), passage.ocr, False,
+                                 is_primary_anchor, occ_index, None, occ_canonical_spans)
                     grouped[key] = part
                 part.spans.append((start, end))
         if valid and grouped:
@@ -418,7 +423,7 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                     part.used_scan = used_scan
         for link, occurrences in todo_links:
             primary_boxes: list[list[float]] = []
-            alt_by_segment: dict[str, list[list[float]]] = {}
+            alt_groups: list[dict] = []
             total_boxes = 0
             any_scan = False
             first_reason: str | None = None
@@ -437,17 +442,23 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                 any_scan = any_scan or any(part.used_scan for part in occ)
                 for part in occ:
                     assert part.placed_boxes is not None
-                    if part.is_primary_anchor:
+                    if part.occurrence_index == 0 and part.is_primary_anchor:
                         primary_boxes.extend(part.placed_boxes)
                     else:
-                        alt_by_segment.setdefault(part.segment, []).extend(part.placed_boxes)
-            if primary_boxes or alt_by_segment:
+                        group: dict = {
+                            "segment": part.segment,
+                            "occurrence": part.occurrence_index,
+                            "spans": part.canonical_spans,
+                            "boxes_pt": part.placed_boxes,
+                        }
+                        if part.cell_id is not None:
+                            group["cell"] = part.cell_id
+                        alt_groups.append(group)
+            if primary_boxes or alt_groups:
                 if primary_boxes:
                     link["value_boxes_pt"] = primary_boxes
-                if alt_by_segment:
-                    link["alternative_boxes_pt"] = [
-                        {"segment": seg_id, "boxes_pt": boxes} for seg_id, boxes in alt_by_segment.items()
-                    ]
+                if alt_groups:
+                    link["alternative_boxes_pt"] = alt_groups
                 if any_scan:
                     counts["scan"] += 1
                 counts["placed"] += 1

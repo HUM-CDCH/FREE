@@ -568,13 +568,18 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     return matched.length?matched:[primary]
   }
   const reviewParts=useMemo(()=>review?valueParts(review.value):[],[review])
-  const [part,setPart]=useState<string|null>(null)
-  const [occurrenceIndex,setOccurrenceIndex]=useState(0)
+  const [{ part, occurrenceIndex }, setSelectionTarget] = useState<{ part: string | null; occurrenceIndex: number }>({ part: null, occurrenceIndex: 0 })
   const pendingOccurrence=useRef<{key:string;occurrenceId?:string;anchorId?:string;textSpans?:string}|null>(null)
   // The one place a part is chosen: what was typed for the cell left, in the review still open, is dropped for another cell.
   // Unpicking a cell, choosing a whole value, or anything chosen while other results than the review's are shown
   // (History) drops nothing.
-  const choosePart=useCallback((key:string|null)=>{if(part&&key&&part!==key&&review&&!review.foreign&&id)drafts.drop(draftScope(id,review.version),part);if(key!==part)setOccurrenceIndex(0);setPart(key)},[part,review,id,drafts])
+  const choosePart=useCallback((key:string|null,nextOccurrence?:number)=>{
+    if(part&&key&&part!==key&&review&&!review.foreign&&id)drafts.drop(draftScope(id,review.version),part)
+    setSelectionTarget(previous=>({
+      part:key,
+      occurrenceIndex:nextOccurrence!==undefined?nextOccurrence:(key!==previous.part?0:previous.occurrenceIndex),
+    }))
+  },[part,review,id,drafts])
   const [listAnchor,setListAnchor]=useState<string|null>(null)
   const chosenPart=part?reviewParts.find(each=>each.key===part):undefined
   const activeQueueKey=chosenPart?.key??review?.value.id??null
@@ -589,7 +594,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const stepOccurrence=(delta:-1|1)=>{
     if(activeOccurrences.length<2)return
     const next=(clampedOccurrenceIndex+delta+activeOccurrences.length)%activeOccurrences.length
-    setOccurrenceIndex(next)
+    setSelectionTarget(previous=>({...previous,occurrenceIndex:next}))
     const occ=activeOccurrences[next]
     if(occ)onEvidence(occ.anchorId,occ.occurrenceId?[occ.occurrenceId]:undefined,occ.link)
   }
@@ -613,33 +618,48 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     reviewId:review?.value.id}})
   // A chosen value shows in its record, whichever way the researcher last toggled it.
   const reveal=(record:string)=>setToggledRecords(previous=>{if(previous.get(record)!==false)return previous;const next=new Map(previous);next.delete(record);return next})
-  const selectValue=useCallback((key:string,fromMark=false)=> {
+  const selectValue=useCallback((key:string,fromMark=false,occurrenceTarget?:{occurrenceId?:string;anchorId?:string;textSpans?:string})=> {
     // Wait for our saved revision before opening another machine for this value; one the page does not hold is read.
     const valueId=markValueId(key)
     if(blocked.has(valueId))return
-    if(!fromMark)setOccurrenceIndex(0)
     selectionFromMark.current=fromMark&&focus?valueId:null
-    choosePart(key===valueId||key.endsWith('#correction')?null:key)
+    const partKey=key===valueId||key.endsWith('#correction')?null:key
     setListAnchor(key)
     const generation=++selectedGeneration.current
     const value=page?.values.find(each=>each.id===valueId)
     if(value)reveal(value.recordId)
-    if(value&&page)dispatch({type:'review-opened',value,version:page.snapshotVersion,feedbackVersion:page.feedbackVersion})
-    else if(page&&id)void durableRequest<DurablePage>(`${durableRoot(id)}/values/${encodeURIComponent(valueId)}?snapshotVersion=${page.snapshotVersion}&feedbackVersion=${page.feedbackVersion}${page.assessmentVersion===undefined?'':'&assessmentVersion='+page.assessmentVersion}`).then(result=> {
-      if(generation!==selectedGeneration.current)return
-      const [savedValue]=result.values
-      if(savedValue){
-        reveal(savedValue.recordId)
-        if(pendingOccurrence.current?.key===key){
-          const partKeySelected=key===valueId||key.endsWith('#correction')?null:key
-          const chosen=partKeySelected?valueParts(savedValue).find(each=>each.key===partKeySelected):undefined
-          const occs=valueOccurrences(document,linksForTarget(savedValue,chosen))
-          setOccurrenceIndex(matchValueOccurrence(occs,pendingOccurrence.current))
-          pendingOccurrence.current=null
-        }
-        dispatch({type:'review-opened',value:savedValue,version:result.snapshotVersion,feedbackVersion:result.feedbackVersion})
-      }else setError('That value is not saved in this snapshot.')
-    }).catch(error=>{if(generation===selectedGeneration.current)setError(error.message)})
+    if(value&&page){
+      let nextOccurrence=0
+      if(fromMark&&occurrenceTarget){
+        const chosen=partKey?valueParts(value).find(each=>each.key===partKey):undefined
+        const occs=valueOccurrences(document,linksForTarget(value,chosen))
+        nextOccurrence=matchValueOccurrence(occs,occurrenceTarget)
+      }
+      pendingOccurrence.current=null
+      choosePart(partKey,nextOccurrence)
+      dispatch({type:'review-opened',value,version:page.snapshotVersion,feedbackVersion:page.feedbackVersion})
+    }else if(page&&id){
+      pendingOccurrence.current=fromMark&&occurrenceTarget?{key,...occurrenceTarget}:null
+      choosePart(partKey,0)
+      void durableRequest<DurablePage>(`${durableRoot(id)}/values/${encodeURIComponent(valueId)}?snapshotVersion=${page.snapshotVersion}&feedbackVersion=${page.feedbackVersion}${page.assessmentVersion===undefined?'':'&assessmentVersion='+page.assessmentVersion}`).then(result=> {
+        if(generation!==selectedGeneration.current)return
+        const [savedValue]=result.values
+        if(savedValue){
+          reveal(savedValue.recordId)
+          if(pendingOccurrence.current?.key===key){
+            const chosen=partKey?valueParts(savedValue).find(each=>each.key===partKey):undefined
+            const occs=valueOccurrences(document,linksForTarget(savedValue,chosen))
+            const matched=matchValueOccurrence(occs,pendingOccurrence.current)
+            setSelectionTarget(previous=>({...previous,occurrenceIndex:matched}))
+            pendingOccurrence.current=null
+          }
+          dispatch({type:'review-opened',value:savedValue,version:result.snapshotVersion,feedbackVersion:result.feedbackVersion})
+        }else setError('That value is not saved in this snapshot.')
+      }).catch(error=>{if(generation===selectedGeneration.current)setError(error.message)})
+    }else{
+      pendingOccurrence.current=null
+      choosePart(partKey,0)
+    }
   },[page,id,focus,blocked,choosePart,document])
   // Choosing a value in the list, or opening a link to it, shows its Evidence on the source once: in one-by-one the
   // follow does when the value changes what it follows (also once a pending source arrives), else choose does. A
@@ -647,8 +667,6 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const choose=useCallback((key:string)=> {
     const valueId=markValueId(key)
     setPassageKeys(previous=>previous.includes(key)||previous.includes(valueId)?previous:[])
-    setOccurrenceIndex(0)
-    pendingOccurrence.current=null
     selectValue(key)
     // Match a chosen scalar to its own Evidence. Unlinked parts may not borrow another part's passage.
     const value=page?.values.find(each=>each.id===valueId)??(review?.value.id===valueId&&review.version===page?.snapshotVersion?review.value:undefined)
@@ -680,20 +698,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       const records=new Set(page.values.filter(value=>owners.has(value.id)).map(value=>value.recordId))
       setToggledRecords(previous=>{const next=new Map(previous);records.forEach(record=>next.set(record,true));return next})
       setFocus(false)
-      const targetValue=page.values.find(each=>each.id===valueId)??(review?.value.id===valueId?review.value:undefined)
-      const partKeySelected=request.key===valueId||request.key.endsWith('#correction')?null:request.key
-      const chosen=targetValue&&partKeySelected?valueParts(targetValue).find(each=>each.key===partKeySelected):undefined
-      if(targetValue){
-        pendingOccurrence.current=null
-        const occs=valueOccurrences(document,linksForTarget(targetValue,chosen))
-        setOccurrenceIndex(matchValueOccurrence(occs,request))
-      }else{
-        pendingOccurrence.current={key:request.key,occurrenceId:request.occurrenceId,anchorId:request.anchorId,textSpans:request.textSpans}
-        setOccurrenceIndex(0)
-      }
-      selectValue(request.key,true)
+      selectValue(request.key,true,request)
     }
-  },[request,id,page,railOpen,selection,choose,selectValue,review,document])
+  },[request,id,page,railOpen,selection,choose,selectValue])
   // Once the record and review are open, reveal the linked part or value in Results.
   // An explicit Evidence click moves the pane once.
   useEffect(()=>{
@@ -747,7 +754,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
           style:durableRailRow(value,document,{...edited,value:edited.extracted,link:edited.readLink??null,edited:false}).chip?.style??'neutral'})
         const key=(part??edited)?.key??value.id
         addRaw(key,link)
-        return sourceEvidenceLinks(link,anchors,document).map(each=>({key,link:each}))
+        return sourceEvidenceLinks(link,anchors).map(each=>({key,link:each}))
       }),
       ...own.map((evidence:{anchorId:string;occurrenceIds:string[]})=>{
         const correctionLink={resultPath:value.path,evidenceAnchorId:evidence.anchorId}
@@ -870,7 +877,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       // Another cut than the one shown: what was chosen or is being saved on that one does not follow it here.
       if(query.feedbackVersion!==undefined||next.snapshotVersion!==page.snapshotVersion){
         ++selectedGeneration.current
-        if(part||reviewParts.some(item=>item.reviewable)){dispatch({type:'review-closed'});setFocus(false);setPart(null)}
+        if(part||reviewParts.some(item=>item.reviewable)){dispatch({type:'review-closed'});setFocus(false);setSelectionTarget({part:null,occurrenceIndex:0})}
       }
       dispatch({type:'cut-opened',cut:query,page:next})
       return next
@@ -900,7 +907,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     void reader.refresh()
     if(next)selectValue(next)
   }
-  const closeReview=()=>{++selectedGeneration.current;pendingReveal.current=null;pendingOccurrence.current=null;setOccurrenceIndex(0);setPassageKeys([]);setSavingReview(null);dispatch({type:'review-closed'});setFocus(false)}
+  const closeReview=()=>{++selectedGeneration.current;pendingReveal.current=null;pendingOccurrence.current=null;setSelectionTarget(previous=>({...previous,occurrenceIndex:0}));setPassageKeys([]);setSavingReview(null);dispatch({type:'review-closed'});setFocus(false)}
   const showLatest=()=>{
     ++readGenerations.current.snapshot
     // A review opened on a decision cut goes with it (the reducer drops it).

@@ -1,5 +1,5 @@
 import type { ParsedContentBlock, ParsedDocument, TextEvidenceAnchor } from 'extraction/parsed-document'
-import type { TextSpan } from './evidenceNavigation'
+import { sameCanonicalSpans, sourceEvidenceLinks, type TextSpan } from './evidenceNavigation'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react'
 import { markLabel, describeMarks, dimmedAnchors, drawTick, markShown, type RailMarkState } from './useEvidenceOverlays'
 import { evidenceColorVars, ownsMark, sharedColor } from './durableRailModel'
@@ -14,12 +14,6 @@ type SavedLink = RailMarkState['savedLinks'][number]
 /** `focus`: inside the passage one-by-one dims around. */
 type MarkSpan = { start: number; end: number; anchorId: string; keys: string[]; contextKeys: string[]; focus: boolean; canonicalSpansByKey: ReadonlyMap<string, readonly TextSpan[]> }
 type TableProjection = { source: string; points: string[]; offsets: number[] }
-
-function sameCanonicalSpans(a: readonly TextSpan[] | undefined, b: readonly TextSpan[] | undefined): boolean {
-  if (a === b) return true
-  if (!a || !b || a.length !== b.length) return false
-  return a.every((span, index) => span.segment === b[index]!.segment && span.start === b[index]!.start && span.end === b[index]!.end)
-}
 
 function sameCanonicalMap(a: ReadonlyMap<string, readonly TextSpan[]>, b: ReadonlyMap<string, readonly TextSpan[]>): boolean {
   if (a.size !== b.size) return false
@@ -46,6 +40,9 @@ function valueMarks(anchor: Pick<TextEvidenceAnchor, 'anchor_id' | 'markdown_spa
   const encoder = new TextEncoder()
   const offset = (at: number) => anchor.markdown_span.start + (table && projection ? projection.offsets[at]!
     : encoder.encode(prefix + points!.slice(0, at).join('')).length)
+  const tableCell = table && anchor.anchor_id.startsWith(`a_${block.block_id.slice(2)}_`)
+    ? anchor.anchor_id.slice(`a_${block.block_id.slice(2)}_`.length)
+    : null
   const ranges = links.flatMap(({ key, link }) => {
     const located = link.contextOnly ? { textSpans: link.contextSpans ?? [], raw: '' } : link.location ?? (link.grounding && (!('support' in link.grounding) || link.grounding.support === 'literal')
       ? link.grounding : undefined)
@@ -55,8 +52,13 @@ function valueMarks(anchor: Pick<TextEvidenceAnchor, 'anchor_id' | 'markdown_spa
     const emitted: { start: number; end: number; key: string; contextOnly: true | undefined; focus: boolean; canonicalSpans?: readonly TextSpan[] }[] = []
     let matchedAny = false
     let fallbackAdded = false
-    for (const occSpans of occGroups) {
-      const spans = occSpans.filter(span => table ? `b_${span.segment}` === block.block_id : `a_${span.segment}` === anchor.anchor_id)
+    for (const [occIndex, occSpans] of occGroups.entries()) {
+      const spans = occSpans.filter(span => {
+        if (!table) return `a_${span.segment}` === anchor.anchor_id
+        if (`b_${span.segment}` !== block.block_id) return false
+        if (span.cell !== undefined) return span.cell === tableCell
+        return occIndex === 0 ? link.evidenceAnchorId === anchor.anchor_id : !occSpans.some(each => each.cell !== undefined)
+      })
       if (!spans.length) continue
       matchedAny = true
       const precise = points && spans.every(span => Number.isSafeInteger(span.start) && Number.isSafeInteger(span.end)
@@ -183,21 +185,12 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   }
   for (const saved of savedLinks ?? []) {
     if (saved.link.precision === 'input') continue
-    const primaryId = saved.link.evidenceAnchorId
-    addLinkForAnchor(primaryId, saved)
-    if (saved.link.contextOnly) continue
-    const allSpans = [
-      ...(saved.link.location?.textSpans ?? []),
-      ...(saved.link.location?.alternatives?.flat() ?? []),
-      ...(saved.link.grounding?.support === 'literal' ? saved.link.grounding.textSpans : []),
-      ...(saved.link.grounding?.support === 'literal' ? saved.link.grounding.alternatives.flat() : []),
-    ]
-    for (const { segment } of allSpans) {
-      const id = `a_${segment}`
-      if (primaryId === id || primaryId.startsWith(`${id}_`) || !anchorsById.has(id)) continue
-      const existing = linksByAnchor.get(id)
-      if (existing?.some(each => each.key === saved.key && !each.link.contextOnly)) continue
-      addLinkForAnchor(id, { ...saved, link: { ...saved.link, evidenceAnchorId: id, precision: 'segment', valueBoxes: undefined } })
+    const expandedLinks = sourceEvidenceLinks(saved.link, anchorsById)
+    addLinkForAnchor(saved.link.evidenceAnchorId, saved)
+    for (const expanded of expandedLinks.slice(1)) {
+      const existing = linksByAnchor.get(expanded.evidenceAnchorId)
+      if (existing?.some(each => each.key === saved.key && Boolean(each.link.contextOnly) === Boolean(expanded.contextOnly))) continue
+      addLinkForAnchor(expanded.evidenceAnchorId, { ...saved, link: expanded })
     }
   }
   const blocks = new Map((document?.content_stream ?? []).map(block => [block.block_id, block]))

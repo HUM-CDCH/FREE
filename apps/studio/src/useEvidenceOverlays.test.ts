@@ -914,7 +914,8 @@ describe('value marks', () => {
       evidenceAnchorId: 'a_p1_s1',
       precision: 'segment',
       location: { textSpans: [span1], alternatives: [[span2]], raw: 'Alpha' },
-      valueBoxes: [box1, box2],
+      valueBoxes: [box1],
+      alternativeBoxes: [{ segment: 'p1_s1', occurrence: 1, spans: [span2], boxes: [box2] }],
     }
     const onSelect = vi.fn()
     const marks: RailMarks = {
@@ -997,9 +998,9 @@ describe('value marks', () => {
       evidenceAnchorId: 'a_p1_s1_r0_c0',
       precision: 'cell',
       valueBoxes: [cellBox1],
-      alternativeBoxes: [{ segment: 'p1_s1', boxes: [cellBox2] }],
+      alternativeBoxes: [{ segment: 'p1_s1', cell: 'r1_c0', occurrence: 1, boxes: [cellBox2] }],
     }
-    const savedLinks = sourceEvidenceLinks(link, new Set(['a_p1_s1_r0_c0', 'a_p1_s1_r1_c0']), doc).map(each => ({ key, link: each }))
+    const savedLinks = sourceEvidenceLinks(link, new Set(['a_p1_s1_r0_c0', 'a_p1_s1_r1_c0'])).map(each => ({ key, link: each }))
     renderHook(() => usePublishedEvidence({
       containerRef: { current: container }, viewer: { scrollPageIntoView: vi.fn(), eventBus: { on: vi.fn(), off: vi.fn() } } as never,
       parsedDocument: doc, attempt: { extractionId: 'run' }, active: true,
@@ -1020,5 +1021,95 @@ describe('value marks', () => {
       ['a_p1_s1_r0_c0', true],
       ['a_p1_s1_r1_c0', false],
     ])
+  })
+
+  it.each([
+    {
+      name: 'occ 0 has 1 box, occ 1 has 2 boxes',
+      valueBoxes: [
+        { x0: bbox.x0 + 2, y0: bbox.y0 + 1, x1: bbox.x0 + 20, y1: bbox.y0 + 8 },
+      ],
+      altBoxes: [
+        { x0: bbox.x0 + 22, y0: bbox.y0 + 1, x1: bbox.x0 + 40, y1: bbox.y0 + 8 },
+        { x0: bbox.x0 + 2, y0: bbox.y0 + 10, x1: bbox.x0 + 20, y1: bbox.y0 + 17 },
+      ],
+      expectedSpans: [['p1_s1:0:5'], ['p1_s1:10:15'], ['p1_s1:10:15']],
+      expectedCurrentOnOcc0: [true, false, false],
+      expectedCurrentOnOcc1: [false, true, true],
+    },
+    {
+      name: 'occ 0 has 0 boxes (unplaceable), occ 1 has 1 box',
+      valueBoxes: undefined,
+      altBoxes: [
+        { x0: bbox.x0 + 22, y0: bbox.y0 + 1, x1: bbox.x0 + 40, y1: bbox.y0 + 8 },
+      ],
+      expectedSpans: [['p1_s1:10:15']],
+      expectedCurrentOnOcc0: [false],
+      expectedCurrentOnOcc1: [true],
+    },
+    {
+      name: 'occ 0 has 3 boxes, occ 1 has 1 box',
+      valueBoxes: [
+        { x0: bbox.x0 + 2, y0: bbox.y0 + 1, x1: bbox.x0 + 20, y1: bbox.y0 + 5 },
+        { x0: bbox.x0 + 2, y0: bbox.y0 + 6, x1: bbox.x0 + 20, y1: bbox.y0 + 10 },
+        { x0: bbox.x0 + 2, y0: bbox.y0 + 11, x1: bbox.x0 + 20, y1: bbox.y0 + 15 },
+      ],
+      altBoxes: [
+        { x0: bbox.x0 + 30, y0: bbox.y0 + 11, x1: bbox.x0 + 50, y1: bbox.y0 + 15 },
+      ],
+      expectedSpans: [['p1_s1:0:5'], ['p1_s1:0:5'], ['p1_s1:0:5'], ['p1_s1:10:15']],
+      expectedCurrentOnOcc0: [true, true, true, false],
+      expectedCurrentOnOcc1: [false, false, false, true],
+    },
+  ])('preserves exact per-occurrence box ownership when $name', async ({
+    valueBoxes,
+    altBoxes,
+    expectedSpans,
+    expectedCurrentOnOcc0,
+    expectedCurrentOnOcc1,
+  }) => {
+    const textAnchor = parsedDocument.evidence_index.anchors.find((each) => each.kind === 'text')!
+    const blockAnchor = { ...textAnchor, anchor_id: 'a_p1_s1' }
+    const doc = { ...parsedDocument, evidence_index: { anchors: [blockAnchor] } }
+    const container = document.createElement('div')
+    container.innerHTML = `<div class="page" data-page-number="${blockAnchor.producer_observations[0]!.page_number}"></div>`
+    document.body.append(container)
+    const span1 = { segment: 'p1_s1', start: 0, end: 5 }
+    const span2 = { segment: 'p1_s1', start: 10, end: 15 }
+    const link: EvidenceLink = {
+      resultPath: ['records', 0, 'title'],
+      evidenceAnchorId: 'a_p1_s1',
+      precision: 'segment',
+      location: { textSpans: [span1], alternatives: [[span2]], raw: 'Alpha' },
+      ...(valueBoxes ? { valueBoxes } : {}),
+      alternativeBoxes: [{ segment: 'p1_s1', occurrence: 1, spans: [span2], boxes: altBoxes }],
+    }
+    const savedLinks = sourceEvidenceLinks(link, new Set(['a_p1_s1'])).map(each => ({ key, link: each }))
+    const baseMarks: RailMarks = {
+      describe: new Map([[key, { name: 'title', value: 'Alpha', word: null, style: 'link' }]]),
+      selected: key,
+      onSelect: vi.fn(),
+      savedLinks,
+      occurrences: [
+        { key, index: 0, total: 2, anchorId: 'a_p1_s1', occurrenceId: blockAnchor.producer_observations[0]!.occurrence_id, spans: [span1] },
+        { key, index: 1, total: 2, anchorId: 'a_p1_s1', occurrenceId: blockAnchor.producer_observations[0]!.occurrence_id, spans: [span2] },
+      ],
+      currentOccurrence: 0,
+    }
+    const { rerender } = renderHook(({ marks }) => usePublishedEvidence({
+      containerRef: { current: container },
+      viewer: { scrollPageIntoView: vi.fn(), eventBus: { on: vi.fn(), off: vi.fn() } } as never,
+      parsedDocument: doc,
+      attempt: { extractionId: 'run' },
+      active: true,
+      marks,
+    }), { initialProps: { marks: baseMarks } })
+
+    const readMarks = () => [...container.querySelectorAll<HTMLElement>('.parsed-evidence-value')]
+    expect(readMarks().map(el => JSON.parse(el.dataset.textSpans!))).toEqual(expectedSpans)
+    expect(readMarks().map(el => el.classList.contains('current'))).toEqual(expectedCurrentOnOcc0)
+
+    await rerender({ marks: { ...baseMarks, currentOccurrence: 1 } })
+    expect(readMarks().map(el => el.classList.contains('current'))).toEqual(expectedCurrentOnOcc1)
   })
 })

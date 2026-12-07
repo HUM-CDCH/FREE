@@ -191,10 +191,16 @@ def test_a_value_printed_twice_in_canonical_text_places_all_occurrences(tmp_path
     }
     boxes, counts = marked(tmp_path, [lines], passage, link)
     assert counts == {"spans": 1, "placed": 1}
-    assert len(boxes) == 2
+    assert len(boxes) == 1
     assert_at(boxes[0], 72, 100, 7, 9)
-    assert_at(boxes[1], 72, 114, 7, 9)
-    assert "alternative_boxes_pt" not in link
+    assert link["alternative_boxes_pt"] == [{
+        "segment": "p1_s0",
+        "occurrence": 1,
+        "spans": [{"segment": "p1_s0", "start": second, "end": second + 2}],
+        "boxes_pt": link["alternative_boxes_pt"][0]["boxes_pt"],
+    }]
+    assert len(link["alternative_boxes_pt"][0]["boxes_pt"]) == 1
+    assert_at(link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 114, 7, 9)
 
 
 @pytest.mark.parametrize("text, value, start, end", [
@@ -515,10 +521,20 @@ def test_cross_page_alternatives_place_secondary_boxes_and_tolerate_unplaceable_
     assert len(partial_link["value_boxes_pt"]) == 1
     assert_at(partial_link["value_boxes_pt"][0], 72, 100, 13, 22)
     assert len(partial_link["alternative_boxes_pt"]) == 1
-    assert partial_link["alternative_boxes_pt"][0]["segment"] == "p2_s0"
+    assert partial_link["alternative_boxes_pt"][0] == {
+        "segment": "p2_s0",
+        "occurrence": 2,
+        "spans": [{"segment": "p2_s0", "start": 9, "end": 18}],
+        "boxes_pt": partial_link["alternative_boxes_pt"][0]["boxes_pt"],
+    }
     assert_at(partial_link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 100, 9, 18)
     assert "value_boxes_pt" not in p2_only_link
-    assert p2_only_link["alternative_boxes_pt"][0]["segment"] == "p2_s0"
+    assert p2_only_link["alternative_boxes_pt"][0] == {
+        "segment": "p2_s0",
+        "occurrence": 1,
+        "spans": [{"segment": "p2_s0", "start": 9, "end": 18}],
+        "boxes_pt": p2_only_link["alternative_boxes_pt"][0]["boxes_pt"],
+    }
     assert_at(p2_only_link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 100, 9, 18)
 
 
@@ -568,5 +584,56 @@ def test_cell_link_with_repeated_cell_alternatives_routes_other_cell_to_alternat
     assert place_links([link], [passage], pdf) == {"spans": 1, "placed": 1}
     assert len(link["value_boxes_pt"]) == 1
     assert_at(link["value_boxes_pt"][0], 72, 100, 7, 11)
-    assert link["alternative_boxes_pt"] == [{"segment": passage.id, "boxes_pt": link["alternative_boxes_pt"][0]["boxes_pt"]}]
+    assert link["alternative_boxes_pt"] == [{
+        "segment": passage.id,
+        "cell": "r1_c1",
+        "occurrence": 1,
+        "spans": [{"segment": passage.id, "start": 19, "end": 23}],
+        "boxes_pt": link["alternative_boxes_pt"][0]["boxes_pt"],
+    }]
     assert_at(link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 114, 7, 11)
+
+
+def test_uneven_and_partial_same_block_occurrences_preserve_occurrence_identity(tmp_path):
+    lines = [
+        (72, 100, "First: Cedar Bay."),
+        (72, 114, "Second wraps: Cedar"),
+        (72, 128, "Bay here."),
+    ]
+    text = "First: Cedar Bay. Second wraps: Cedar Bay here."
+    passage = block(text, lines, pid="p1_s0")
+    pdf = write_pdf(tmp_path / "input.pdf", [lines])
+    occ0 = [{"segment": "p1_s0", "start": 7, "end": 16}]
+    occ1 = [{"segment": "p1_s0", "start": 32, "end": 41}]
+    uneven = {
+        "path": ["records", 0, "site"], "segment": "p1_s0", "page": 1,
+        "bbox_pt": list(passage.bbox_pt), "verbatim": True, "linked_by": "model", "cell": None,
+        "precision": "segment",
+        "location": {"spans": occ0, "alternatives": [occ1], "raw": "Cedar Bay"},
+    }
+    # First occurrence unprinted, second occurrence wrapped onto two lines in the same block.
+    p_unprinted = block("Bogus! Second wraps: Cedar Bay here.", lines, pid="p1_s0")
+    unprinted_occ1 = [{"segment": "p1_s0", "start": p_unprinted.text.index("Cedar Bay"),
+                       "end": p_unprinted.text.index("Cedar Bay") + 9}]
+    partial = {
+        "path": ["records", 0, "site"], "segment": "p1_s0", "page": 1,
+        "bbox_pt": list(passage.bbox_pt), "verbatim": True, "linked_by": "model", "cell": None,
+        "precision": "segment",
+        "location": {
+            "spans": [{"segment": "p1_s0", "start": 0, "end": 6}],
+            "alternatives": [unprinted_occ1],
+            "raw": "Cedar Bay",
+        },
+    }
+    assert place_links([uneven], [passage], pdf) == {"spans": 1, "placed": 1}
+    assert len(uneven["value_boxes_pt"]) == 1
+    assert len(uneven["alternative_boxes_pt"]) == 1
+    assert uneven["alternative_boxes_pt"][0]["occurrence"] == 1
+    assert uneven["alternative_boxes_pt"][0]["spans"] == occ1
+    assert len(uneven["alternative_boxes_pt"][0]["boxes_pt"]) == 2
+
+    assert place_links([partial], [p_unprinted], pdf) == {"spans": 1, "placed": 1}
+    assert "value_boxes_pt" not in partial
+    assert partial["alternative_boxes_pt"][0]["occurrence"] == 1
+    assert partial["alternative_boxes_pt"][0]["spans"] == unprinted_occ1
+    assert len(partial["alternative_boxes_pt"][0]["boxes_pt"]) == 2

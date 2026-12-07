@@ -6,14 +6,13 @@ import { strToU8 } from 'fflate'
 import type { WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { KEI_EXTRACT_CONCURRENCY, KEI_PRIORITY, KEI_QUEUE } from 'extraction/kei-handoff'
-import type { ExtractionWorkflowMetadata } from 'extraction/durable'
+import { batchSelectionId, type ExtractionWorkflowMetadata } from 'extraction/durable'
 import { describe, expect, it, vi } from 'vitest'
 import type { ResearcherProjectStore } from 'db'
 import {
   createCanonicalPackageStore,
   packCanonicalPackage,
 } from '../../../packages/db/src/artifact-store.js'
-import { batchSelectionId } from '../../../packages/extraction/src/postgres-batches.js'
 import {
   ExtractionError,
   type BatchExtractionSnapshot,
@@ -22,8 +21,10 @@ import {
 import { apiHandlerName } from '../server/api-dispatcher.js'
 import {
   CALIBRATION_TTL_MS,
+  LIVE_QUEUE_TTL_MS,
   calibrateDuration,
   createExtractionQueueEstimator,
+  resolveModelProfile,
   simulateExtractionQueue,
   type CalibrationSample,
 } from './_extraction_queue.js'
@@ -325,10 +326,14 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     projectContextId: PROJECT,
     schemaRevisionId: REVISION,
     strategy: 'CATALOG',
+    requestedModels: null,
     modelProfile: 'default',
+    modelProfileResolved: true,
     artifactReference: REF_1,
     artifactSha256: REF_1,
     durableStatus: 'RUNNING',
+    attemptOutcome: 'COMPLETED',
+    attemptCount: 1,
     recordsFinal: false,
     totalRecords: null,
     completedCaptures: 0,
@@ -896,5 +901,286 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       }),
     )
     expect(missingRes.status).toBe(404)
+  })
+
+  it('excludes paused, failed, stopped, and resumed multi-attempt workflows from calibration', async () => {
+    const completed: WorkflowStatus[] = [
+      {
+        workflowID: 'kei-durable:paused:a1',
+        status: 'SUCCESS',
+        workflowName: 'extractDurableV1',
+        workflowClassName: '',
+        queueName: KEI_QUEUE.extract,
+        priority: KEI_PRIORITY.batch,
+        createdAt: NOW - 100_000,
+        dequeuedAt: NOW - 70_000,
+        completedAt: NOW - 10_000,
+      },
+      {
+        workflowID: 'kei-durable:failed:a1',
+        status: 'SUCCESS',
+        workflowName: 'extractDurableV1',
+        workflowClassName: '',
+        queueName: KEI_QUEUE.extract,
+        priority: KEI_PRIORITY.batch,
+        createdAt: NOW - 100_000,
+        dequeuedAt: NOW - 70_000,
+        completedAt: NOW - 10_000,
+      },
+      {
+        workflowID: 'kei-durable:stopped:a1',
+        status: 'SUCCESS',
+        workflowName: 'extractDurableV1',
+        workflowClassName: '',
+        queueName: KEI_QUEUE.extract,
+        priority: KEI_PRIORITY.batch,
+        createdAt: NOW - 100_000,
+        dequeuedAt: NOW - 70_000,
+        completedAt: NOW - 10_000,
+      },
+      {
+        workflowID: 'kei-durable:resumed:a2',
+        status: 'SUCCESS',
+        workflowName: 'extractDurableV1',
+        workflowClassName: '',
+        queueName: KEI_QUEUE.extract,
+        priority: KEI_PRIORITY.batch,
+        createdAt: NOW - 100_000,
+        dequeuedAt: NOW - 70_000,
+        completedAt: NOW - 10_000,
+      },
+    ]
+    const estimator = createExtractionQueueEstimator({
+      kei: () => ({
+        listWorkflows: vi.fn(async (input: { status?: unknown }) =>
+          input.status === 'SUCCESS' ? completed : [],
+        ),
+      }),
+      readWorkflowMetadata: vi.fn(async () =>
+        new Map<string, ExtractionWorkflowMetadata>([
+          ['kei-durable:paused:a1', meta({ workflowId: 'kei-durable:paused:a1', durableStatus: 'PAUSED', attemptOutcome: 'PAUSED' })],
+          ['kei-durable:failed:a1', meta({ workflowId: 'kei-durable:failed:a1', durableStatus: 'FAILED', attemptOutcome: 'FAILED' })],
+          ['kei-durable:stopped:a1', meta({ workflowId: 'kei-durable:stopped:a1', durableStatus: 'STOPPED', attemptOutcome: 'STOPPED' })],
+          ['kei-durable:resumed:a2', meta({ workflowId: 'kei-durable:resumed:a2', durableStatus: 'COMPLETED', attemptOutcome: 'COMPLETED', attemptCount: 2 })],
+        ]),
+      ),
+      readArtifactMetadata: vi.fn(async () => ({ pageCount: 2, markdownBytes: 4096 })),
+      now: () => NOW,
+    })
+
+    const estimate = await estimator.estimatePreStart({
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOCUMENT, artifactReference: REF_1 }],
+    })
+    expect(estimate.calibrationSource).toBe('fallback')
+    expect(estimate.sampleCount).toBe(0)
+  })
+
+  it('prioritizes same-batch completed members and invalidates stale calibration when a member completes', async () => {
+    const batchMemberCompleted = meta({
+      workflowId: 'kei-durable:member-1:a1',
+      extractionId: '51000000-0000-4000-8006-000000000001',
+      batchExtractionId: BATCH,
+      durableStatus: 'COMPLETED',
+      attemptOutcome: 'COMPLETED',
+      attemptCount: 1,
+    })
+    const batchMemberQueued = meta({
+      workflowId: 'kei-durable:member-2:a1',
+      extractionId: '51000000-0000-4000-8006-000000000002',
+      batchExtractionId: BATCH,
+      durableStatus: 'QUEUED',
+      attemptOutcome: null,
+      attemptCount: 1,
+    })
+    const olderProjectSample: CalibrationSample = {
+      batchExtractionId: '51000000-0000-4000-8005-000000000099',
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      ms: 120_000,
+      pageCount: 2,
+      markdownBytes: 4096,
+    }
+    const sameBatchSample: CalibrationSample = {
+      batchExtractionId: BATCH,
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      ms: 30_000,
+      pageCount: 2,
+      markdownBytes: 4096,
+    }
+    expect(
+      calibrateDuration([olderProjectSample, sameBatchSample], {
+        batchExtractionId: BATCH,
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        pageCount: 2,
+        markdownBytes: 4096,
+      }),
+    ).toEqual({ ms: 30_000, source: 'project', sampleCount: 1 })
+
+    let memberCompleted = false
+    const listWorkflows = vi.fn(async (input: { status?: unknown }) => {
+      if (input.status === 'SUCCESS') {
+        return memberCompleted
+          ? [
+              {
+                workflowID: batchMemberCompleted.workflowId,
+                status: 'SUCCESS' as const,
+                workflowName: 'extractDurableV1',
+                workflowClassName: '',
+                queueName: KEI_QUEUE.extract,
+                priority: KEI_PRIORITY.batch,
+                createdAt: NOW - 40_000,
+                dequeuedAt: NOW - 30_000,
+                completedAt: NOW - 10_000,
+              },
+            ]
+          : []
+      }
+      return []
+    })
+    const estimator = createExtractionQueueEstimator({
+      kei: () => ({ listWorkflows }),
+      readWorkflowMetadata: vi.fn(async () => new Map([[batchMemberCompleted.workflowId, batchMemberCompleted]])),
+      readBatchMetadata: vi.fn(async () =>
+        new Map([
+          [batchMemberQueued.extractionId, batchMemberQueued],
+          ...(memberCompleted ? [[batchMemberCompleted.extractionId, batchMemberCompleted] as const] : []),
+        ]),
+      ),
+      readArtifactMetadata: vi.fn(async () => ({ pageCount: 2, markdownBytes: 4096 })),
+      now: () => NOW,
+    })
+
+    const runningBatchSnapshot: BatchExtractionSnapshot = {
+      ...batch,
+      executionStatus: 'RUNNING',
+      members: [
+        { ...batch.members[0]!, extractionId: batchMemberCompleted.extractionId, executionStatus: 'QUEUED' },
+        { ...batch.members[0]!, extractionId: batchMemberQueued.extractionId, sourceDocumentId: DOC_2, executionStatus: 'QUEUED' },
+      ],
+    }
+    const beforeCompletion = await estimator.estimateLiveBatches([runningBatchSnapshot])
+    expect(beforeCompletion.batchEstimates.get(BATCH)?.basis).toBe('fallback')
+
+    // Once member 1 completes, estimateLiveBatches invalidates the calibration cache immediately even at the same `now`.
+    memberCompleted = true
+    const afterCompletion = await estimator.estimateLiveBatches([
+      {
+        ...runningBatchSnapshot,
+        members: [
+          { ...batch.members[0]!, extractionId: batchMemberCompleted.extractionId, executionStatus: 'COMPLETED', completed: true },
+          { ...batch.members[0]!, extractionId: batchMemberQueued.extractionId, sourceDocumentId: DOC_2, executionStatus: 'QUEUED' },
+        ],
+      },
+    ])
+    expect(afterCompletion.batchEstimates.get(BATCH)?.basis).toBe('calibration')
+    expect(afterCompletion.batchEstimates.get(BATCH)?.remainingMs).toBe(20_000)
+  })
+
+  it('resolves model profiles to deployment model checkpoints and shares live queue reads across enrichRunningBatches', async () => {
+    const listing = {
+      defaults: { fields: 'nuextract', reasoning: 'instruct' },
+      models: [
+        { key: 'nuextract', repo: 'numind/NuExtract3-FP8', roles: ['fields'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+        { key: 'instruct', repo: 'Qwen/Qwen4-35B-A3B-FP8', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+      ],
+    }
+    expect(resolveModelProfile(null, listing)).toBe('fields=numind/NuExtract3-FP8;reasoning=Qwen/Qwen4-35B-A3B-FP8')
+    expect(resolveModelProfile({ fields: 'nuextract', reasoning: 'instruct' }, listing)).toBe(
+      'fields=numind/NuExtract3-FP8;reasoning=Qwen/Qwen4-35B-A3B-FP8',
+    )
+    expect(resolveModelProfile({ fields: 'instruct' }, listing)).toBe(
+      'fields=Qwen/Qwen4-35B-A3B-FP8;reasoning=Qwen/Qwen4-35B-A3B-FP8',
+    )
+
+    let currentNow = NOW
+    const listWorkflows = vi.fn(async (input: { status?: unknown }) => {
+      if (input.status === 'SUCCESS') {
+        return [
+          {
+            workflowID: 'kei-durable:qwen4-hist:a1',
+            status: 'SUCCESS' as const,
+            workflowName: 'extractDurableV1',
+            workflowClassName: '',
+            queueName: KEI_QUEUE.extract,
+            priority: KEI_PRIORITY.batch,
+            createdAt: NOW - 100_000,
+            dequeuedAt: NOW - 55_000,
+            completedAt: NOW - 10_000,
+          },
+        ]
+      }
+      return []
+    })
+    const queuedMember = meta({
+      workflowId: 'kei-durable:live-m1:a1',
+      extractionId: '51000000-0000-4000-8006-000000000021',
+      batchExtractionId: BATCH,
+      durableStatus: 'QUEUED',
+      attemptOutcome: null,
+      requestedModels: null,
+      modelProfile: 'default',
+      modelProfileResolved: false,
+    })
+    const estimator = createExtractionQueueEstimator({
+      kei: () => ({ listWorkflows }),
+      listModels: vi.fn(async () => listing),
+      readWorkflowMetadata: vi.fn(async () =>
+        new Map([
+          [
+            'kei-durable:qwen4-hist:a1',
+            meta({
+              workflowId: 'kei-durable:qwen4-hist:a1',
+              modelProfile: 'fields=numind/NuExtract3-FP8;reasoning=Qwen/Qwen4-35B-A3B-FP8',
+              modelProfileResolved: true,
+              durableStatus: 'COMPLETED',
+              attemptOutcome: 'COMPLETED',
+            }),
+          ],
+        ]),
+      ),
+      readBatchMetadata: vi.fn(async () => new Map([[queuedMember.extractionId, queuedMember]])),
+      readArtifactMetadata: vi.fn(async () => ({ pageCount: 2, markdownBytes: 4096 })),
+      now: () => currentNow,
+    })
+
+    // First call reads DBOS live queue and uses resolved profile to match Qwen4 history (45s).
+    const homeEta = await estimator.enrichRunningBatches([
+      { projectContextId: PROJECT, summary: { runningBatch: { batchExtractionId: BATCH } } },
+    ])
+    expect(homeEta.get(PROJECT)).toEqual({
+      estimatedCompletionAt: new Date(NOW + 45_000).toISOString(),
+      estimateBasis: 'calibration',
+    })
+
+    // Second call within LIVE_QUEUE_TTL_MS reuses the global live DBOS queue read.
+    await estimator.estimateLiveBatches([
+      {
+        ...batch,
+        executionStatus: 'QUEUED',
+        members: [{ ...batch.members[0]!, extractionId: queuedMember.extractionId, executionStatus: 'QUEUED' }],
+      },
+    ])
+    const liveCallsBeforeExpiry = listWorkflows.mock.calls.filter(([arg]) => Array.isArray(arg.status)).length
+    expect(liveCallsBeforeExpiry).toBe(1)
+
+    currentNow += LIVE_QUEUE_TTL_MS
+    await estimator.enrichRunningBatches([
+      { projectContextId: PROJECT, summary: { runningBatch: { batchExtractionId: BATCH } } },
+    ])
+    const liveCallsAfterExpiry = listWorkflows.mock.calls.filter(([arg]) => Array.isArray(arg.status)).length
+    expect(liveCallsAfterExpiry).toBe(2)
   })
 })

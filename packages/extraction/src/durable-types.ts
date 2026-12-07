@@ -8,5 +8,5 @@ export type DurableRead = Omit<StoredRead, 'assessmentVersion' | 'assessmentAwai
 export type DurablePage = Omit<StoredPage, 'assessmentVersion' | 'next'> & AssessmentVersion & {
   next: (Omit<NonNullable<StoredPage['next']>, 'assessmentVersion'> & AssessmentVersion) | null
 }
-export type { EvidenceLink } from './types.js'
+export type { AlternativeBoxGroup, EvidenceLink, ValueBox } from './types.js'
 export type { SourceRange } from './durable-contract.js'

@@ -13,6 +13,7 @@ import { cellNode, tableCellReview, type CellEdit } from './table-cell-review.js
 import { correctionValueFits, fieldMeaning, adaptedCorrection, modelDigest, resolvedValue } from './durable-feedback.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
 import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
+import type { ExtractionModelChoice } from './types.js'
 
 export class DurableConflict extends Error {
   constructor(message = 'The Extraction changed. Reload to review the saved state.') { super(message) }
@@ -768,10 +769,14 @@ export type ExtractionWorkflowMetadata = Readonly<{
   projectContextId: string
   schemaRevisionId: string
   strategy: 'ARTICLE' | 'CATALOG'
+  requestedModels: ExtractionModelChoice | null
   modelProfile: string
+  modelProfileResolved: boolean
   artifactReference: string
   artifactSha256: string
   durableStatus: DurableStatus
+  attemptOutcome: 'COMPLETED' | 'PAUSED' | 'FAILED' | 'STOPPED' | null
+  attemptCount: number
   recordsFinal: boolean
   totalRecords: number | null
   completedCaptures: number
@@ -784,6 +789,27 @@ export function modelProfileKey(models: unknown): string {
   return `fields=${chosen.fields ?? ''};reasoning=${chosen.reasoning ?? ''}`
 }
 
+export function resolvedModelProfileKey(
+  resolvedModels: unknown,
+  requestedModels?: unknown,
+): { modelProfile: string; modelProfileResolved: boolean } {
+  if (resolvedModels && typeof resolvedModels === 'object' && !Array.isArray(resolvedModels)) {
+    const models = resolvedModels as { fields?: { model?: unknown }; reasoning?: { model?: unknown } }
+    const fieldsModel = typeof models.fields?.model === 'string' && models.fields.model ? models.fields.model : null
+    const reasoningModel = typeof models.reasoning?.model === 'string' && models.reasoning.model ? models.reasoning.model : null
+    if (fieldsModel && reasoningModel) {
+      return {
+        modelProfile: `fields=${fieldsModel};reasoning=${reasoningModel}`,
+        modelProfileResolved: true,
+      }
+    }
+  }
+  return {
+    modelProfile: modelProfileKey(requestedModels),
+    modelProfileResolved: false,
+  }
+}
+
 function toWorkflowMetadata(row: {
   workflowId: string
   extractionId: string
@@ -792,15 +818,27 @@ function toWorkflowMetadata(row: {
   schemaRevisionId: string
   strategy: string
   method: unknown
+  resolvedModels: unknown
   artifactReference: string
   artifactSha256: string
   intent: string
   acknowledgement: string
+  attemptOutcome: string | null
+  attemptCount: number
   totalRecords: number | null
   completedCaptures: number
   totalCaptures: number
 }): ExtractionWorkflowMetadata {
   const method = row.method as { models?: unknown } | null | undefined
+  const requestedModels = modelChoice(method?.models)
+  const { modelProfile, modelProfileResolved } = resolvedModelProfileKey(row.resolvedModels, requestedModels)
+  const attemptOutcome =
+    row.attemptOutcome === 'COMPLETED' ||
+    row.attemptOutcome === 'PAUSED' ||
+    row.attemptOutcome === 'FAILED' ||
+    row.attemptOutcome === 'STOPPED'
+      ? row.attemptOutcome
+      : null
   return {
     workflowId: row.workflowId,
     extractionId: row.extractionId,
@@ -808,13 +846,17 @@ function toWorkflowMetadata(row: {
     projectContextId: row.projectContextId,
     schemaRevisionId: row.schemaRevisionId,
     strategy: row.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE',
-    modelProfile: modelProfileKey(method?.models),
+    requestedModels,
+    modelProfile,
+    modelProfileResolved,
     artifactReference: row.artifactReference,
     artifactSha256: row.artifactSha256,
     durableStatus: durableStatus({
       intent: row.intent,
       acknowledgement: row.acknowledgement,
     } as DurableHead),
+    attemptOutcome,
+    attemptCount: row.attemptCount,
     recordsFinal: row.totalRecords !== null,
     totalRecords: row.totalRecords,
     completedCaptures: row.completedCaptures,
@@ -825,8 +867,12 @@ function toWorkflowMetadata(row: {
 const METADATA_SELECT = `
   SELECT a."workflowId", a."extractionId", e."batchExtractionId",
     h."projectId" AS "projectContextId", sel."schemaRevisionId", h.strategy,
-    sel.method, sr."artifactReference", sr."artifactSha256",
-    h.intent, h.acknowledgement,
+    sel.method, eff.configuration->'models' AS "resolvedModels",
+    sr."artifactReference", sr."artifactSha256",
+    h.intent, h.acknowledgement, a.outcome AS "attemptOutcome",
+    (SELECT count(*)::int
+       FROM extraction_runtime.attempt other
+       WHERE other."extractionId" = a."extractionId" AND other."selectionId" = a."selectionId") AS "attemptCount",
     (SELECT jsonb_array_length(p.manifest->'units')::int
        FROM extraction_runtime.plan p
        WHERE p."extractionId" = h.id AND p.stage = 'unified-records'
@@ -843,6 +889,7 @@ const METADATA_SELECT = `
   JOIN extraction_runtime.head h ON h.id = a."extractionId" AND NOT h.deleted
   JOIN public.extraction e ON e.id = h.id
   JOIN extraction_runtime.selection sel ON sel.id = a."selectionId"
+  LEFT JOIN extraction_runtime.effective eff ON eff.id = a."selectionId"
   JOIN public."sourceRepresentationRevision" sr ON sr.id = h."sourceRevisionId"`
 
 /** Reads free_studio metadata for kei-extract workflow IDs so Studio can join DBOS queue timings in Node memory. */

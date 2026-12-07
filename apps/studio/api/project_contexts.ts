@@ -41,7 +41,6 @@ type ProjectContextReadStore = Pick<
   >
 
 export type EnrichRunningBatches = (
-  researcherAccountId: string,
   projectContexts: Awaited<ReturnType<ResearcherProjectStore['listProjectContexts']>>,
 ) => Promise<
   ReadonlyMap<
@@ -145,24 +144,25 @@ export function createGetProjectContexts(
         })
         const enrichment =
           enrichRunningBatches &&
-          store.researcherAccountId &&
           rawProjectContexts.some((project) => project.summary.runningBatch !== null)
-            ? await enrichRunningBatches(store.researcherAccountId, rawProjectContexts).catch(() => null)
+            ? await enrichRunningBatches(rawProjectContexts).catch(() => null)
             : null
-        const projectContexts = enrichment
-          ? rawProjectContexts.map((project) => {
-              const running = project.summary.runningBatch
-              const eta = running && enrichment.get(project.projectContextId)
-              if (!running || !eta) return project
-              return {
-                ...project,
-                summary: {
-                  ...project.summary,
-                  runningBatch: { ...running, ...eta },
-                },
-              }
-            })
-          : rawProjectContexts
+        const projectContexts = rawProjectContexts.map((project) => {
+          const running = project.summary.runningBatch
+          if (!running) return project
+          const publicRunning = {
+            completedMemberCount: running.completedMemberCount,
+            memberCount: running.memberCount,
+          }
+          const eta = enrichment?.get(project.projectContextId)
+          return {
+            ...project,
+            summary: {
+              ...project.summary,
+              runningBatch: eta ? { ...publicRunning, ...eta } : publicRunning,
+            },
+          }
+        })
         return json({ projectContexts, recentActivity }, { headers: noStore })
       }
       const projectContext = await store

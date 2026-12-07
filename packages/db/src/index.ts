@@ -1,6 +1,7 @@
 export { canonicalPackageStore, studioDataRoot } from './artifact-store.js'
 export type {
   CanonicalPackageDescriptor,
+  CanonicalPackageMetadata,
   CanonicalPackageStore,
 } from './artifact-store.js'
 export {

@@ -110,8 +110,6 @@ def test_a_value_printed_twice_places_when_aligned_and_refuses_missing_or_extra_
         reds = [word for word in words if word.text == "red"]
         expected = [[(x0 - GROW_PX, y0 - GROW_PX, x1 + GROW_PX, y1 + GROW_PX)] for _, (x0, y0, x1, y1), _ in reds]
         assert [scan(text).place([span(text, "red", nth)]) for nth in (0, 1)] == expected
-        placed, reason = scan(text).place_occurrences([[span(text, "red", 0)], [span(text, "red", 1)]])
-        assert reason is None and placed == expected
     # Symmetric missing reading or extra reading in OCR remains refused as "read differently".
     sym_missing_text = "prologue abcdefgh red ijklmnop abcdefgh red ijklmnop epilogue"
     sym_missing_ocr = ["prologue abcdefgh red ijklmnop epilogue"]
@@ -404,23 +402,36 @@ def test_a_value_on_a_scan_with_no_text_layer_is_placed_from_the_page_image(tmp_
     (box,) = link["value_boxes_pt"]
     assert_at(box, 72, 142, 5, 9)
     assert all(isinstance(value, float) and round(value, 2) == value for value in box)
-    assert len(twice["value_boxes_pt"]) == 2
+    assert len(twice["value_boxes_pt"]) == 1
+    assert twice["alternative_boxes_pt"] == [{
+        "segment": passage.id,
+        "occurrence": 1,
+        "spans": twice["location"]["alternatives"][0],
+        "boxes_pt": twice["alternative_boxes_pt"][0]["boxes_pt"],
+    }]
+    assert len(twice["alternative_boxes_pt"][0]["boxes_pt"]) == 1
     assert "value_boxes_pt" not in late  # keeps its block's mark
     x0, y0, x1, y1 = around([(72, 100 + 14 * n, text) for n, text in enumerate(PARAGRAPH)])
     assert reader.crops == [(round(y1 * SCALE) - round(y0 * SCALE) + 2 * MARGIN_PX,
                              round(x1 * SCALE) - round(x0 * SCALE) + 2 * MARGIN_PX)]  # the block's crop, read once
 
 
-def test_scan_per_occurrence_partial_success_keeps_isolated_occurrences():
-    words = lay(["opening abcdefgh amber ijklmnop", "bridge qrstuvwx amber yzabcdef"])
-    text = "opening abcdefgh amber ijklmnop bridge qrstuvwx amber yzabcdef"
-    # First "amber" touches an adjacent tall bracket; second "amber" is cleanly isolated.
-    x0, y0, x1, y1 = words[3].box
-    words[3] = Word("ijklmnop", (words[2].box[2] - 2, y0, x1, y1), words[3].line)
-    placed, reason = scan(text, words=words).place_occurrences([[span(text, "amber", 0)], [span(text, "amber", 1)]])
-    assert reason is None
-    assert placed == [[(words[6].box[0] - GROW_PX, words[6].box[1] - GROW_PX,
-                         words[6].box[2] + GROW_PX, words[6].box[3] + GROW_PX)]]
+def test_scan_per_occurrence_partial_success_keeps_isolated_occurrences(tmp_path, reader):
+    pdf, passage, words = scan_run(tmp_path, ["opening abcdefgh amber ijklmnop", "bridge qrstuvwx amber yzabcdef"])
+    # First "amber" touches its following word; second "amber" is cleanly isolated.
+    amber_idx = next(i for i, word in enumerate(words) if word.text == "amber")
+    x0, y0, x1, y1 = words[amber_idx + 1].box
+    words[amber_idx + 1] = Word("ijklmnop", (words[amber_idx].box[2] - 2, y0, x1, y1), words[amber_idx + 1].line)
+    reader.words = words
+    link = located(passage, "amber")
+    second = passage.text.index("amber", passage.text.index("amber") + 1)
+    link["location"]["alternatives"] = [[{"segment": passage.id, "start": second, "end": second + 5}]]
+    assert place_links([link], [passage], pdf) == {"spans": 1, "placed": 1, "scan": 1}
+    assert "value_boxes_pt" not in link
+    assert len(link["alternative_boxes_pt"]) == 1
+    assert link["alternative_boxes_pt"][0]["occurrence"] == 1
+    assert link["alternative_boxes_pt"][0]["spans"] == link["location"]["alternatives"][0]
+    assert len(link["alternative_boxes_pt"][0]["boxes_pt"]) == 1
 
 
 def test_a_block_is_read_once_for_an_extractions_every_placement(tmp_path, reader):

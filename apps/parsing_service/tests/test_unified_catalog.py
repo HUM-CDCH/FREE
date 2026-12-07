@@ -3002,7 +3002,7 @@ def test_cell_precision_is_kept_when_repeated_occurrences_populate_alternatives(
     assert material["precision"] == "cell"
     assert material["cell"] == "r0_c1"
     assert material["alternatives"] == [[{"segment": "p1_s0", "start": table.text.rindex("Bronze"),
-                                          "end": table.text.rindex("Bronze") + len("Bronze")}]]
+                                          "end": table.text.rindex("Bronze") + len("Bronze"), "cell": "r1_c1"}]]
 
 
 

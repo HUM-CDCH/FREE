@@ -273,7 +273,7 @@ export type ProjectContextActivitySummary = {
   /** Some Source Document's latest Extraction on the Current Schema Revision is reviewed: it has been piloted. */
   currentSchemaRevisionReviewed: boolean
   lastActivityAt: Date
-  runningBatch: { completedMemberCount: number; memberCount: number } | null
+  runningBatch: { batchExtractionId: string; completedMemberCount: number; memberCount: number } | null
 }
 
 export type ProjectContextListItem = ProjectContextSummary & {
@@ -1800,6 +1800,7 @@ export function createResearcherProjectStore(
             currentSchemaRevisionReviewed: state.currentRevisionReviewed,
             lastActivityAt: state.lastActivityAt,
             runningBatch: state.runningBatch && {
+              batchExtractionId: state.runningBatch.id,
               completedMemberCount: state.runningBatch.completedMemberCount,
               memberCount: state.runningBatch.memberCount,
             },
@@ -3157,41 +3158,4 @@ export async function readBatchEstimateTargets(
       documents,
     }
   })
-}
-
-/** Identifies the newest unfinished Batch Extraction ID per owned Project Context (mirroring `listProjectContexts.runningBatch`). */
-export async function readRunningBatchIdsForProjects(
-  researcherAccountId: string,
-  projectContextIds: readonly string[],
-  database: Database = db,
-): Promise<ReadonlyMap<string, string>> {
-  const uniqueIds = [...new Set(projectContextIds)]
-  if (uniqueIds.length === 0) return new Map()
-  const owned = await database.orm.public.ProjectContext.where((project) => project.id.in(uniqueIds))
-    .where({ researcherAccountId })
-    .select('id')
-    .all()
-  if (owned.length === 0) return new Map()
-  const ownedIds = owned.map((row) => row.id)
-  const batches = await database.orm.public.BatchExtraction.where((batch) => batch.projectContextId.in(ownedIds))
-    .select('id', 'projectContextId', 'createdAt')
-    .all()
-  if (batches.length === 0) return new Map()
-  const members = await durableExtractionFacts(database, { batchIds: batches.map((batch) => batch.id) })
-  const finishedMembers = new Map<string, number>()
-  const totalMembers = new Map<string, number>()
-  for (const member of members) {
-    if (member.batchExtractionId === null) continue
-    totalMembers.set(member.batchExtractionId, (totalMembers.get(member.batchExtractionId) ?? 0) + 1)
-    if (member.finished) finishedMembers.set(member.batchExtractionId, (finishedMembers.get(member.batchExtractionId) ?? 0) + 1)
-  }
-  const newest = new Map<string, { id: string; createdAt: Date }>()
-  for (const batch of batches) {
-    const memberCount = totalMembers.get(batch.id) ?? 0
-    if (memberCount === 0 || (finishedMembers.get(batch.id) ?? 0) === memberCount) continue
-    const current = newest.get(batch.projectContextId)
-    if (!current || batch.createdAt > current.createdAt)
-      newest.set(batch.projectContextId, { id: batch.id, createdAt: batch.createdAt })
-  }
-  return new Map([...newest].map(([projectId, batch]) => [projectId, batch.id]))
 }
