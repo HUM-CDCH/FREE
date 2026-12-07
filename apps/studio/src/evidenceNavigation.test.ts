@@ -178,6 +178,51 @@ describe('source-document Evidence navigation', () => {
     ])
   })
 
+  it('keeps Article same-cell repetitions on the cell anchor in offset order when no alternativeBoxes exist', () => {
+    const doc = {
+      content_stream: [
+        { kind: 'table', block_id: 'b_p1_s1', table_id: 't_p1_s1', page_number: 1, parser: 'kei-exp' },
+      ],
+      pages: [{ page_number: 1, width_pt: 200, height_pt: 200, rotation: 0 }],
+      tables: [{
+        table_id: 't_p1_s1',
+        rows: 1,
+        cols: 1,
+        cells: [
+          { cell_id: 'r0_c0', row: 0, column: 0, text: 'Paris and Paris', evidence_anchor_id: 'a_p1_s1_r0_c0', bbox: { x0: 8, y0: 8, x1: 90, y1: 25 } },
+        ],
+      }],
+      evidence_index: {
+        anchors: [
+          { kind: 'text', anchor_id: 'a_p1_s1', block_id: 'b_p1_s1', markdown_span: { start: 0, end: 15 },
+            producer_observations: [{ occurrence_id: 'occ-table', page_number: 1, producer_ref: null, bbox: { x0: 8, y0: 8, x1: 90, y1: 25 } }] },
+          { kind: 'table_cell', anchor_id: 'a_p1_s1_r0_c0', logical_table_id: 't_p1_s1', cell_id: 'r0_c0', canonical_row: 0, canonical_column: 0,
+            producer_observations: [{ occurrence_id: 'occ-r0', page_number: 1, producer_ref: null, bbox: { x0: 8, y0: 8, x1: 90, y1: 25 } }] },
+        ],
+      },
+    } as unknown as ParsedDocument
+    const link: EvidenceLink = {
+      resultPath: ['records', 0, 'city'],
+      evidenceAnchorId: 'a_p1_s1_r0_c0',
+      precision: 'cell',
+      location: {
+        textSpans: [{ segment: 'p1_s1', start: 0, end: 5 }],
+        alternatives: [[{ segment: 'p1_s1', start: 10, end: 15, cell: 'r0_c0' }]],
+        raw: 'Paris',
+      },
+    }
+
+    const expanded = sourceEvidenceLinks(link, new Set(['a_p1_s1', 'a_p1_s1_r0_c0']))
+    expect(expanded).toHaveLength(1)
+    expect(expanded[0]!.evidenceAnchorId).toBe('a_p1_s1_r0_c0')
+
+    const occurrences = valueOccurrences(doc, [link])
+    expect(occurrences.map(o => [o.index, o.total, o.anchorId, o.spans![0]!.start])).toEqual([
+      [0, 2, 'a_p1_s1_r0_c0', 0],
+      [1, 2, 'a_p1_s1_r0_c0', 10],
+    ])
+  })
+
   it('opens attribution context without copying value highlights onto it', () => {
     const link = { resultPath: ['records', 0, 'country'], evidenceAnchorId: 'a_p1_s1', precision: 'segment' as const,
       contextSpans: [{ segment: 'p1_s0', start: 0, end: 12 }, { segment: 'p1_s0', start: 15, end: 20 }],

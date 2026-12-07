@@ -580,9 +580,13 @@ def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pa
     if not all(0 <= s < e <= len(text) for s, e in hits) or any(a[1] > b[0] for a, b in zip(hits, hits[1:])):
         return None
     start, end = hits[0]
+    cell_id = candidate.cell.cell_id if candidate.cell is not None and candidate.cell.bbox_pt is not None else None
     location: dict[str, Any] = {"spans": [{"segment": passage.id, "start": start, "end": end}], "raw": text[start:end]}
     if len(hits) > 1:
-        location["alternatives"] = [[{"segment": passage.id, "start": s, "end": e}] for s, e in hits[1:]]
+        location["alternatives"] = [
+            [{"segment": passage.id, "start": s, "end": e, **({"cell": cell_id} if cell_id is not None else {})}]
+            for s, e in hits[1:]
+        ]
     return location
 
 

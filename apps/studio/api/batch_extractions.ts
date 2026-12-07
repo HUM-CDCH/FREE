@@ -330,11 +330,8 @@ export function createResearcherApiHandlers(
     } catch (error) {
       unavailableUnlessNotFound(error, 'Project Context was not found.')
     }
-    const liveEstimates = batches.some(
-      (batch) => batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING',
-    )
-      ? await estimator.estimateLiveBatches(batches).catch(() => null)
-      : null
+    const liveEstimates =
+      batches.length > 0 ? await estimator.estimateLiveBatches(batches).catch(() => null) : null
     // Only a read that asks for it (`latest=1`) pays for each document's latest Extraction; the batch list stays cheap.
     const latest = url.searchParams.get('latest') === '1'
       ? await store.listLatestExtractions(projectContextId).catch((cause) => { throw persistenceUnavailable(cause) })
@@ -372,10 +369,7 @@ export function createResearcherApiHandlers(
     } catch (error) {
       unavailableUnlessNotFound(error, 'Batch Extraction was not found.')
     }
-    const liveEstimates =
-      batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING'
-        ? await estimator.estimateLiveBatches([batch]).catch(() => null)
-        : null
+    const liveEstimates = await estimator.estimateLiveBatches([batch]).catch(() => null)
     return json(
       batchExtractionResponseSchema.parse({
         batchExtraction: batchDto(

@@ -130,6 +130,35 @@ def test_a_value_repeated_outside_the_chosen_cell_is_located_in_that_cell():
         {"segment": "p1_s0", "start": 20, "end": 29}]
 
 
+def test_repeated_occurrences_in_same_cell_preserve_cell_identity_only_when_cell_has_bbox():
+    text = "City\nParis and Paris\n"
+    start = text.index("Paris and Paris")
+    end = start + len("Paris and Paris")
+    cell_with_box = TableCell(
+        cell_id="r1_c0", row=1, column=0, rowspan=1, colspan=1, role="data",
+        text="Paris and Paris", start=start, end=end, bbox_pt=(0.0, 0.0, 50.0, 10.0),
+    )
+    passage_with_box = replace(
+        passages([text])[0], label="Table",
+        table=PageTable(rows=2, columns=1, cells=[cell_with_box], producer="docling"),
+    )
+    assert _location(_Candidate(passage_with_box, cell_with_box), "Paris") == {
+        "spans": [{"segment": "p1_s0", "start": start, "end": start + 5}],
+        "alternatives": [[{"segment": "p1_s0", "start": start + 10, "end": start + 15, "cell": "r1_c0"}]],
+        "raw": "Paris",
+    }
+
+    cell_without_box = cell_with_box.model_copy(update={"bbox_pt": None})
+    passage_without_box = replace(
+        passage_with_box, table=PageTable(rows=2, columns=1, cells=[cell_without_box], producer="docling"),
+    )
+    assert _location(_Candidate(passage_without_box, cell_without_box), "Paris") == {
+        "spans": [{"segment": "p1_s0", "start": start, "end": start + 5}],
+        "alternatives": [[{"segment": "p1_s0", "start": start + 10, "end": start + 15}]],
+        "raw": "Paris",
+    }
+
+
 def test_a_canonical_span_bounds_the_search_but_the_passage_bounds_its_tokens():
     passage = passages(["Cedar Bay; Baylor 18; Cedar Bay 180"])[0]
     assert printed(SourceSpan(passage, 0, 9), "Cedar Bay") == "Cedar Bay"
