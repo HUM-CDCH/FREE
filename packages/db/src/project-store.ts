@@ -3073,3 +3073,125 @@ export function createInternalProjectWorkerStore(
     },
   }
 }
+
+export type BatchEstimateTargetDocument = Readonly<{
+  sourceDocumentId: string
+  sourceRepresentationRevisionId: string
+  artifactReference: string
+  artifactSha256: string
+}>
+
+export type BatchEstimateTargets =
+  | { status: 'missing_schema' | 'missing_document' }
+  | {
+      status: 'ok'
+      schemaRevision: {
+        schemaRevisionId: string
+        recordScope: RecordScope | null
+        stabilised: boolean
+      }
+      documents: readonly BatchEstimateTargetDocument[]
+    }
+
+/** Resolves an owned Project Context's target Schema Revision and current Source Representation Revisions for batch duration estimation. */
+export async function readBatchEstimateTargets(
+  researcherAccountId: string,
+  projectContextId: string,
+  schemaRevisionId: string,
+  sourceDocumentIds: readonly string[],
+  database: Database = db,
+): Promise<BatchEstimateTargets | null> {
+  return database.transaction(async (transaction) => {
+    const { orm } = transaction
+    if (!(await ownsProjectContext(orm, researcherAccountId, projectContextId))) return null
+    const schema = await ownedSchemaRevision(transaction, researcherAccountId, projectContextId, schemaRevisionId)
+    if (!schema) return { status: 'missing_schema' }
+    if (sourceDocumentIds.length === 0)
+      return {
+        status: 'ok',
+        schemaRevision: {
+          schemaRevisionId: schema.id,
+          recordScope: storedRecordScope(schema.recordScope),
+          stabilised: schema.stabilisedAt != null,
+        },
+        documents: [],
+      }
+    const ownedDocs = await orm.public.SourceDocument.where((doc) => doc.id.in([...sourceDocumentIds]))
+      .where({ projectContextId })
+      .select('id')
+      .all()
+    if (ownedDocs.length !== new Set(sourceDocumentIds).size) return { status: 'missing_document' }
+    const revisions = await orm.public.SourceRepresentationRevision.where((rev) =>
+      rev.sourceDocumentId.in([...sourceDocumentIds]),
+    )
+      .select('id', 'sourceDocumentId', 'revisionNumber', 'artifactReference', 'artifactSha256')
+      .all()
+    const currentByDoc = new Map<string, (typeof revisions)[number]>()
+    for (const rev of revisions) {
+      const existing = currentByDoc.get(rev.sourceDocumentId)
+      if (
+        !existing ||
+        rev.revisionNumber > existing.revisionNumber ||
+        (rev.revisionNumber === existing.revisionNumber && rev.id > existing.id)
+      )
+        currentByDoc.set(rev.sourceDocumentId, rev)
+    }
+    const documents: BatchEstimateTargetDocument[] = []
+    for (const sourceDocumentId of sourceDocumentIds) {
+      const rev = currentByDoc.get(sourceDocumentId)
+      if (!rev) return { status: 'missing_document' }
+      documents.push({
+        sourceDocumentId,
+        sourceRepresentationRevisionId: rev.id,
+        artifactReference: rev.artifactReference,
+        artifactSha256: rev.artifactSha256,
+      })
+    }
+    return {
+      status: 'ok',
+      schemaRevision: {
+        schemaRevisionId: schema.id,
+        recordScope: storedRecordScope(schema.recordScope),
+        stabilised: schema.stabilisedAt != null,
+      },
+      documents,
+    }
+  })
+}
+
+/** Identifies the newest unfinished Batch Extraction ID per owned Project Context (mirroring `listProjectContexts.runningBatch`). */
+export async function readRunningBatchIdsForProjects(
+  researcherAccountId: string,
+  projectContextIds: readonly string[],
+  database: Database = db,
+): Promise<ReadonlyMap<string, string>> {
+  const uniqueIds = [...new Set(projectContextIds)]
+  if (uniqueIds.length === 0) return new Map()
+  const owned = await database.orm.public.ProjectContext.where((project) => project.id.in(uniqueIds))
+    .where({ researcherAccountId })
+    .select('id')
+    .all()
+  if (owned.length === 0) return new Map()
+  const ownedIds = owned.map((row) => row.id)
+  const batches = await database.orm.public.BatchExtraction.where((batch) => batch.projectContextId.in(ownedIds))
+    .select('id', 'projectContextId', 'createdAt')
+    .all()
+  if (batches.length === 0) return new Map()
+  const members = await durableExtractionFacts(database, { batchIds: batches.map((batch) => batch.id) })
+  const finishedMembers = new Map<string, number>()
+  const totalMembers = new Map<string, number>()
+  for (const member of members) {
+    if (member.batchExtractionId === null) continue
+    totalMembers.set(member.batchExtractionId, (totalMembers.get(member.batchExtractionId) ?? 0) + 1)
+    if (member.finished) finishedMembers.set(member.batchExtractionId, (finishedMembers.get(member.batchExtractionId) ?? 0) + 1)
+  }
+  const newest = new Map<string, { id: string; createdAt: Date }>()
+  for (const batch of batches) {
+    const memberCount = totalMembers.get(batch.id) ?? 0
+    if (memberCount === 0 || (finishedMembers.get(batch.id) ?? 0) === memberCount) continue
+    const current = newest.get(batch.projectContextId)
+    if (!current || batch.createdAt > current.createdAt)
+      newest.set(batch.projectContextId, { id: batch.id, createdAt: batch.createdAt })
+  }
+  return new Map([...newest].map(([projectId, batch]) => [projectId, batch.id]))
+}

@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { link, lstat, mkdir, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, open, readdir, rename, rm, utimes, writeFile, type FileHandle } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import { inflateRawSync } from 'node:zlib'
 import envPaths from 'env-paths'
-import { strToU8, unzipSync, zipSync } from 'fflate'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import {
   DOCUMENT_VERSION, ENTRIES, PACKAGE_VERSION, READER_ROLE, sha256, validateEntries,
   type CanonicalArtifact, type Manifest, type PackageReadRequest,
@@ -17,6 +18,8 @@ const REFERENCE = /^[a-f0-9]{64}$/
 const PACKAGE_FILE = /^([a-f0-9]{64})\.zip$/
 /** What `save` (`.tmp`) and `remove` (`.deleting`) leave behind when interrupted: `<sha>.<uuid>.tmp|deleting`. */
 const LEFTOVER = /^([a-f0-9]{64})\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(tmp|deleting)$/
+/** Hard cap on uncompressed metadata JSON (`manifest.json` / `parsed_document.json`) to prevent zip-bomb inflation. */
+export const MAX_METADATA_UNCOMPRESSED_BYTES = 8 * 1024 * 1024
 
 export type CanonicalPackageDescriptor = {
   artifactReference: string
@@ -25,6 +28,10 @@ export type CanonicalPackageDescriptor = {
 export type CanonicalArtifactRead = {
   bytes: Uint8Array
   mediaType: string
+}
+export type CanonicalPackageMetadata = {
+  pageCount: number | null
+  markdownBytes: number | null
 }
 
 export type CanonicalPackageStore = {
@@ -40,6 +47,11 @@ export type CanonicalPackageStore = {
     descriptor: CanonicalPackageDescriptor,
     artifact: CanonicalArtifact,
   ): Promise<CanonicalArtifactRead>
+  /** Reads only `manifest.json` (`canonical.md` byte size) and `parsed_document.json` (`page_count`) from the ZIP
+   *  central directory without loading `canonical.md` or `source.pdf` bytes into memory. Returns null when missing. */
+  readMetadata(
+    referenceOrDescriptor: string | CanonicalPackageDescriptor,
+  ): Promise<CanonicalPackageMetadata | null>
   available(descriptor: CanonicalPackageDescriptor): Promise<boolean>
   /** Stored packages and their last modification, which a reuse refreshes. */
   list(): Promise<readonly { descriptor: CanonicalPackageDescriptor; modifiedMs: number }[]>
@@ -251,6 +263,133 @@ export function createCanonicalPackageStore(
     // profiling shows this prototype needs random-access package reads.
     const bytes = (await canonical(descriptor, artifact)) as Uint8Array
     return { bytes, mediaType: ENTRIES[artifact].mediaType }
+  }
+
+  async function readMetadataFromPath(path: string): Promise<CanonicalPackageMetadata> {
+    const info = await lstat(path)
+    if (!info.isFile() || info.isSymbolicLink())
+      throw new Error('Canonical package is unavailable.')
+    const fileSize = info.size
+    if (fileSize < 22) throw new Error('Canonical package is truncated.')
+    const handle: FileHandle = await open(path, 'r')
+    try {
+      const tailLen = Math.min(fileSize, 22 + 65_535)
+      const tail = Buffer.allocUnsafe(tailLen)
+      await handle.read(tail, 0, tailLen, fileSize - tailLen)
+      let eocd = -1
+      for (let i = tailLen - 22; i >= 0; i -= 1) {
+        if (tail.readUInt32LE(i) === 0x06054b50 && i + 22 + tail.readUInt16LE(i + 20) === tailLen) {
+          eocd = i
+          break
+        }
+      }
+      if (eocd < 0) throw new Error('Canonical package end-of-central-directory not found.')
+      const entryCount = tail.readUInt16LE(eocd + 10)
+      const cdSize = tail.readUInt32LE(eocd + 12)
+      const cdOffset = tail.readUInt32LE(eocd + 16)
+      if (cdOffset + cdSize > fileSize || cdSize > 16 * 1024 * 1024)
+        throw new Error('Canonical package central directory bounds are invalid.')
+      const cd = Buffer.allocUnsafe(cdSize)
+      await handle.read(cd, 0, cdSize, cdOffset)
+
+      const targets = new Map<
+        string,
+        { method: number; compressedSize: number; uncompressedSize: number; localHeaderOffset: number }
+      >()
+      let pos = 0
+      for (let i = 0; i < entryCount && pos + 46 <= cdSize; i += 1) {
+        if (cd.readUInt32LE(pos) !== 0x02014b50) throw new Error('Invalid ZIP central directory entry.')
+        const method = cd.readUInt16LE(pos + 10)
+        const compressedSize = cd.readUInt32LE(pos + 20)
+        const uncompressedSize = cd.readUInt32LE(pos + 24)
+        const nameLen = cd.readUInt16LE(pos + 28)
+        const extraLen = cd.readUInt16LE(pos + 30)
+        const commentLen = cd.readUInt16LE(pos + 32)
+        const localHeaderOffset = cd.readUInt32LE(pos + 42)
+        const name = cd.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+        if (name === 'manifest.json' || name === ENTRIES.source.path)
+          targets.set(name, { method, compressedSize, uncompressedSize, localHeaderOffset })
+        pos += 46 + nameLen + extraLen + commentLen
+      }
+
+      const readEntryJson = async (name: string): Promise<Record<string, unknown> | null> => {
+        const entry = targets.get(name)
+        if (!entry) return null
+        if (
+          entry.compressedSize > MAX_METADATA_UNCOMPRESSED_BYTES ||
+          entry.uncompressedSize > MAX_METADATA_UNCOMPRESSED_BYTES ||
+          entry.localHeaderOffset + 30 > fileSize
+        )
+          throw new Error(`Canonical package entry ${name} exceeds metadata bounds.`)
+        const lh = Buffer.allocUnsafe(30)
+        await handle.read(lh, 0, 30, entry.localHeaderOffset)
+        if (lh.readUInt32LE(0) !== 0x04034b50) throw new Error(`Invalid ZIP local header for ${name}.`)
+        const localUncompressedSize = lh.readUInt32LE(22)
+        if (localUncompressedSize > MAX_METADATA_UNCOMPRESSED_BYTES)
+          throw new Error(`Canonical package entry ${name} exceeds metadata bounds.`)
+        const dataOffset = entry.localHeaderOffset + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28)
+        if (dataOffset + entry.compressedSize > fileSize)
+          throw new Error(`Canonical package entry ${name} exceeds file size.`)
+        const raw = Buffer.allocUnsafe(entry.compressedSize)
+        await handle.read(raw, 0, entry.compressedSize, dataOffset)
+        const bytes =
+          entry.method === 0
+            ? raw
+            : entry.method === 8
+              ? inflateRawSync(raw, { maxOutputLength: MAX_METADATA_UNCOMPRESSED_BYTES })
+              : null
+        if (!bytes) throw new Error(`Unsupported ZIP compression method ${entry.method} for ${name}.`)
+        const parsed: unknown = JSON.parse(strFromU8(bytes))
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null
+      }
+
+      const manifest = await readEntryJson('manifest.json')
+      const source = await readEntryJson(ENTRIES.source.path)
+      const entries = Array.isArray(manifest?.entries) ? (manifest.entries as Array<Record<string, unknown>>) : []
+      const markdownEntry = entries.find((entry) => entry?.path === ENTRIES.markdown.path)
+      const markdownBytes =
+        typeof markdownEntry?.size === 'number' && Number.isFinite(markdownEntry.size) && markdownEntry.size >= 0
+          ? markdownEntry.size
+          : null
+      const topPageCount = source?.page_count
+      const nestedPageCount =
+        source?.document && typeof source.document === 'object' && !Array.isArray(source.document)
+          ? (source.document as Record<string, unknown>).page_count
+          : undefined
+      const pageCount =
+        typeof topPageCount === 'number' && Number.isInteger(topPageCount) && topPageCount > 0
+          ? topPageCount
+          : typeof nestedPageCount === 'number' && Number.isInteger(nestedPageCount) && nestedPageCount > 0
+            ? nestedPageCount
+            : null
+      return { pageCount, markdownBytes }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  async function readMetadata(
+    referenceOrDescriptor: string | CanonicalPackageDescriptor,
+  ): Promise<CanonicalPackageMetadata | null> {
+    const descriptor: CanonicalPackageDescriptor =
+      typeof referenceOrDescriptor === 'string'
+        ? { artifactReference: referenceOrDescriptor, artifactSha256: referenceOrDescriptor }
+        : referenceOrDescriptor
+    const path = packagePath(descriptor)
+    try {
+      return await readMetadataFromPath(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (!(await recover(descriptor))) return null
+      try {
+        return await readMetadataFromPath(path)
+      } catch (retryError) {
+        if ((retryError as NodeJS.ErrnoException).code === 'ENOENT') return null
+        throw retryError
+      }
+    }
   }
 
   async function available(
@@ -465,7 +604,7 @@ export function createCanonicalPackageStore(
     return true
   }
 
-  return { save, read, available, list, leftovers, removeLeftover, remove }
+  return { save, read, readMetadata, available, list, leftovers, removeLeftover, remove }
 }
 
 export const canonicalPackageStore = createCanonicalPackageStore()

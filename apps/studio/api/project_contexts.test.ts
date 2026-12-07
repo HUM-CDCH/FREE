@@ -377,4 +377,88 @@ describe('Project Context routes', () => {
       researcherAccountId: RESEARCHER_ACCOUNT_ID,
     })
   })
+
+  it('enriches runningBatch with optional ETA when DBOS enrichment is provided and degrades gracefully on failure', async () => {
+    const fixture = projectContextFixture()
+    const [base] = await fixture.listProjectContexts()
+    const runningProject = {
+      ...base!,
+      summary: {
+        ...base!.summary,
+        runningBatch: { completedMemberCount: 1, memberCount: 4 },
+      },
+    }
+    const store = {
+      ...fixture,
+      researcherAccountId: RESEARCHER_ACCOUNT_ID,
+      listProjectContexts: vi.fn(async () => [runningProject]),
+    }
+
+    const GET = createGetProjectContexts(
+      store,
+      undefined,
+      vi.fn(async () =>
+        new Map([
+          [
+            DEMO_PROJECT_ID,
+            {
+              estimatedCompletionAt: '2026-07-31T12:15:00.000Z',
+              estimateBasis: 'calibration' as const,
+            },
+          ],
+        ]),
+      ),
+    )
+    const enriched = projectContextListResponseSchema.parse(
+      await (await GET(new Request('http://test/api/project-contexts'))).json(),
+    )
+    expect(enriched.projectContexts[0]?.summary.runningBatch).toEqual({
+      completedMemberCount: 1,
+      memberCount: 4,
+      estimatedCompletionAt: '2026-07-31T12:15:00.000Z',
+      estimateBasis: 'calibration',
+    })
+
+    // Paused runningBatch reports null estimatedCompletionAt and 'paused' basis
+    const GETPaused = createGetProjectContexts(
+      store,
+      undefined,
+      vi.fn(async () =>
+        new Map([
+          [
+            DEMO_PROJECT_ID,
+            {
+              estimatedCompletionAt: null,
+              estimateBasis: 'paused' as const,
+            },
+          ],
+        ]),
+      ),
+    )
+    const paused = projectContextListResponseSchema.parse(
+      await (await GETPaused(new Request('http://test/api/project-contexts'))).json(),
+    )
+    expect(paused.projectContexts[0]?.summary.runningBatch).toEqual({
+      completedMemberCount: 1,
+      memberCount: 4,
+      estimatedCompletionAt: null,
+      estimateBasis: 'paused',
+    })
+
+    // Graceful fallback when DBOS enrichment throws
+    const GETFallback = createGetProjectContexts(
+      store,
+      undefined,
+      vi.fn(async () => {
+        throw new Error('DBOS unavailable')
+      }),
+    )
+    const fallback = projectContextListResponseSchema.parse(
+      await (await GETFallback(new Request('http://test/api/project-contexts'))).json(),
+    )
+    expect(fallback.projectContexts[0]?.summary.runningBatch).toEqual({
+      completedMemberCount: 1,
+      memberCount: 4,
+    })
+  })
 })

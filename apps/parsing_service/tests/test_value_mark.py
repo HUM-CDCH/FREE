@@ -166,11 +166,35 @@ def test_a_repeated_phrase_is_told_apart_by_growing_its_surroundings(tmp_path, n
     assert_at(boxes[0], 72, y, 25, 28)
 
 
-def test_a_value_printed_twice_with_the_same_surroundings_is_refused(tmp_path):
+def test_an_unanchored_repeated_pdf_printing_missing_from_canonical_text_is_refused(tmp_path):
     lines = [(72, 100, "Height 12 cm."), (72, 114, "Height 12 cm.")]
     passage = block("Height 12 cm.", lines)
     assert marked(tmp_path, [lines], passage, located(passage, "12")) == (None, {"spans": 1, "placed": 0,
-                                                                                 "printed twice": 1})
+                                                                                 "edge not anchored": 1})
+
+
+def test_a_value_printed_twice_in_canonical_text_places_all_occurrences(tmp_path):
+    lines = [(72, 100, "Height 12 cm."), (72, 114, "Height 12 cm.")]
+    text = "Height 12 cm. Height 12 cm."
+    passage = block(text, lines)
+    first = text.index("12")
+    second = text.index("12", first + 1)
+    link = {
+        "path": ["records", 0, "height"], "segment": "p1_s0", "page": 1,
+        "bbox_pt": list(passage.bbox_pt), "verbatim": True, "linked_by": "model", "cell": None,
+        "precision": "segment",
+        "location": {
+            "spans": [{"segment": "p1_s0", "start": first, "end": first + 2}],
+            "alternatives": [[{"segment": "p1_s0", "start": second, "end": second + 2}]],
+            "raw": "12",
+        },
+    }
+    boxes, counts = marked(tmp_path, [lines], passage, link)
+    assert counts == {"spans": 1, "placed": 1}
+    assert len(boxes) == 2
+    assert_at(boxes[0], 72, 100, 7, 9)
+    assert_at(boxes[1], 72, 114, 7, 9)
+    assert "alternative_boxes_pt" not in link
 
 
 @pytest.mark.parametrize("text, value, start, end", [
@@ -454,3 +478,95 @@ def test_unified_catalog_links_carry_their_value_marks_while_running_and_when_fi
     assert_marked(literal, evidence)
     assert_marked([link for link in result["evidence"] if link["support"] == "literal"], evidence)
     assert not any("value_boxes_pt" in link for link in producers if link["support"] != "literal")
+
+
+def test_cross_page_alternatives_place_secondary_boxes_and_tolerate_unplaceable_alternatives(tmp_path):
+    page1_lines = [(72, 100, "Survey site: Cedar Bay.")]
+    page2_lines = [(72, 100, "Again at Cedar Bay.")]
+    p1 = block("Survey site: Cedar Bay.", page1_lines, pid="p1_s0")
+    p1_missing = block("Unprinted phrase.", [(72, 200, "Something else entirely.")], pid="p1_s1")
+    p2 = block("Again at Cedar Bay.", page2_lines, pid="p2_s0")
+    pdf = write_pdf(tmp_path / "input.pdf", [page1_lines, page2_lines])
+    partial_link = {
+        "path": ["records", 0, "site"], "segment": "p1_s0", "page": 1,
+        "bbox_pt": list(p1.bbox_pt), "verbatim": True, "linked_by": "model", "cell": None,
+        "precision": "segment",
+        "location": {
+            "spans": [{"segment": "p1_s0", "start": 13, "end": 22}],
+            "alternatives": [
+                [{"segment": "p1_s1", "start": 0, "end": 9}],   # unplaceable: not printed on PDF
+                [{"segment": "p2_s0", "start": 9, "end": 18}],   # placeable on page 2
+            ],
+            "raw": "Cedar Bay",
+        },
+    }
+    p2_only_link = {
+        "path": ["records", 0, "site"], "segment": "p1_s1", "page": 1,
+        "bbox_pt": list(p1_missing.bbox_pt), "verbatim": True, "linked_by": "model", "cell": None,
+        "precision": "segment",
+        "location": {
+            "spans": [{"segment": "p1_s1", "start": 0, "end": 9}],
+            "alternatives": [[{"segment": "p2_s0", "start": 9, "end": 18}]],
+            "raw": "Unprinted",
+        },
+    }
+    counts = place_links([partial_link, p2_only_link], [p1, p1_missing, p2], pdf)
+    assert counts == {"spans": 2, "placed": 2}
+    assert len(partial_link["value_boxes_pt"]) == 1
+    assert_at(partial_link["value_boxes_pt"][0], 72, 100, 13, 22)
+    assert len(partial_link["alternative_boxes_pt"]) == 1
+    assert partial_link["alternative_boxes_pt"][0]["segment"] == "p2_s0"
+    assert_at(partial_link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 100, 9, 18)
+    assert "value_boxes_pt" not in p2_only_link
+    assert p2_only_link["alternative_boxes_pt"][0]["segment"] == "p2_s0"
+    assert_at(p2_only_link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 100, 9, 18)
+
+
+def test_combined_value_and_alternative_boxes_enforce_64_box_budget(tmp_path):
+    words = [f"w{n:02d}" for n in range(70)]
+    p1_lines = [(72, 100 + 14 * n, word) for n, word in enumerate(words[:35])]
+    p2_lines = [(72, 100 + 14 * n, word) for n, word in enumerate(words[35:])]
+    p1_text = " ".join(words[:35])
+    p2_text = " ".join(words[35:])
+    p1 = block(p1_text, p1_lines, pid="p1_s0")
+    p2 = block(p2_text, p2_lines, pid="p2_s0")
+    pdf = write_pdf(tmp_path / "input.pdf", [p1_lines, p2_lines])
+    link = {
+        "path": ["records", 0, "site"], "segment": "p1_s0", "page": 1,
+        "bbox_pt": list(p1.bbox_pt), "verbatim": True, "linked_by": "model", "cell": None,
+        "precision": "segment",
+        "location": {
+            "spans": [{"segment": "p1_s0", "start": 0, "end": len(p1_text)}],
+            "alternatives": [[{"segment": "p2_s0", "start": 0, "end": len(p2_text)}]],
+            "raw": p1_text,
+        },
+    }
+    counts = place_links([link], [p1, p2], pdf)
+    assert counts == {"spans": 1, "placed": 1}
+    assert len(link["value_boxes_pt"]) == 35
+    assert "alternative_boxes_pt" not in link  # 35 + 35 = 70 > 64, so the 35-box alternative is skipped
+
+
+def test_cell_link_with_repeated_cell_alternatives_routes_other_cell_to_alternative_boxes(tmp_path):
+    lines = [(72, 100, "Depth  1.20 m"), (72, 114, "Width  1.20 m")]
+    text = "Depth 1.20 m Width 1.20 m"
+    cells = [TableCell(cell_id=f"r{row}_c{column}", row=row, column=column, rowspan=1, colspan=1, role=None,
+                       text=text[start:end], start=start, end=end,
+                       bbox_pt=around([(72 + ADVANCE * first, y, text[start:end])]))
+             for row, y, spans in ((0, 100, ((0, 5, 0), (6, 12, 7))), (1, 114, ((13, 18, 0), (19, 25, 7))))
+             for column, (start, end, first) in enumerate(spans)]
+    table = PageTable(rows=2, columns=2, cells=cells, producer="test")
+    passage = block(text, lines, label="Table", table=table)
+    link = {
+        "path": ["records", 0, "depth"], "segment": passage.id, "page": 1,
+        "bbox_pt": list(cells[1].bbox_pt), "verbatim": True, "linked_by": "lexical", "cell": "r0_c1",
+        "precision": "cell", "support": "literal",
+        "spans": [{"segment": passage.id, "start": 6, "end": 10}],
+        "alternatives": [[{"segment": passage.id, "start": 19, "end": 23}]],
+    }
+    pdf = write_pdf(tmp_path / "input.pdf", [lines])
+    assert place_links([link], [passage], pdf) == {"spans": 1, "placed": 1}
+    assert len(link["value_boxes_pt"]) == 1
+    assert_at(link["value_boxes_pt"][0], 72, 100, 7, 11)
+    assert link["alternative_boxes_pt"] == [{"segment": passage.id, "boxes_pt": link["alternative_boxes_pt"][0]["boxes_pt"]}]
+    assert_at(link["alternative_boxes_pt"][0]["boxes_pt"][0], 72, 114, 7, 11)

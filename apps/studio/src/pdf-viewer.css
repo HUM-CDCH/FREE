@@ -264,7 +264,8 @@
 .evidence-mark.preview { border: 1px dashed var(--color-ev); background: var(--color-ev-ghost); }
 .evidence-mark.rule { border-bottom-style: dotted; }
 .evidence-mark.doubtful { border-bottom-style: dashed; }
-.evidence-mark.selected { background: color-mix(in srgb, var(--color-ev-soft) 70%, transparent); outline: 2px solid var(--color-accent); }
+.evidence-mark.selected { background: color-mix(in srgb, var(--color-ev-soft) 70%, transparent); outline: 1px solid var(--color-accent); }
+.evidence-mark.selected.current { outline: 2px solid var(--color-accent); }
 .evidence-mark:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
 /* A value under the pointer, here or on its Results row: its marks get the ev-soft fill and nothing else. The outline
    is the selected value's alone, so hover and selection never stack into a third look. */
@@ -305,7 +306,8 @@ button.evidence-mark[data-name].hovered:hover::after { content: attr(data-name);
 .pdf-viewer .evidence-value-mark { border-bottom: 2px solid var(--color-ev); background: color-mix(in srgb, var(--color-ev) 12%, var(--color-ev-soft)); cursor: pointer; mix-blend-mode: multiply; }
 .pdf-viewer .evidence-value-mark.rule { border-bottom-style: dotted; }
 .pdf-viewer .evidence-value-mark:is(.doubtful, .preview) { border-bottom-style: dashed; }
-.pdf-viewer .evidence-value-mark:is(.hovered, .selected) { background: color-mix(in srgb, var(--color-ev) 30%, var(--color-ev-soft)); }
+.pdf-viewer .evidence-value-mark.selected { background: color-mix(in srgb, var(--color-ev) 20%, var(--color-ev-soft)); }
+.pdf-viewer .evidence-value-mark:is(.hovered, .selected.current) { background: color-mix(in srgb, var(--color-ev) 30%, var(--color-ev-soft)); }
 .evidence-marks-off .evidence-value-mark:not(.selected) { display: none; }
 /* A Catalog record's block while its run goes on: drawn as an Evidence mark (it carries `evidence-mark` too, so the
    fill, the underline, the blend and the "Highlight everything" switch are the marks' own) in a light blue no field has,
@@ -330,7 +332,8 @@ span.record-block[data-record-label]::before { margin-right: 4px; }
 .evidence-overview { position: absolute; inset-block: 0; right: 0; z-index: 5; width: 6px; pointer-events: none; }
 .evidence-tick { position: absolute; inset-inline: 0; min-height: 3px; border-radius: 1px; background: var(--color-ev); opacity: 0.55; }
 .evidence-tick.hovered { opacity: 1; }
-.evidence-tick.selected { left: -4px; z-index: 1; background: var(--color-accent); opacity: 1; }
+.evidence-tick.selected { z-index: 1; background: var(--color-accent); opacity: 1; }
+.evidence-tick.selected.current { left: -4px; }
 .evidence-marks-off ~ .evidence-overview .evidence-tick:not(.selected) { display: none; }
 /* One-by-one in the Markdown: the text around the followed passage fades as the page's 45% veil fades it, marks and
    record blocks with it; the passage keeps its ink. An outline marks it, as on the page, when no selected mark does. */

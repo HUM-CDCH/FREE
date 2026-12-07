@@ -7,6 +7,7 @@ import { countTemplateFields } from '../shared/template'
 import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer from './ChatDrawer'
 import { DeleteDialog } from './ui'
+import AutoResizeTextarea from './ui/AutoResizeTextarea'
 import type { SchemaEditorController } from './currentSchemaRevision'
 import { RERUN_LABEL, confirmedOption, correctionStep, extractStep, rerunOfferStep, nextStep, reviewFollowing, type ChatOffer, type GuideInput, type ProjectGuideInput, type StepAction,
   type StepCard, type StepOption } from './chatGuide'
@@ -391,22 +392,34 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       <ClearGlyph /> Clear conversation
     </button>
   )
-  const composerClass = 'min-w-0 flex-1 resize-none bg-transparent font-sans text-secondary leading-relaxed text-ink outline-none placeholder:text-ink-faint disabled:opacity-50'
-  const sendClass = 'grid h-9 w-10 shrink-0 cursor-pointer place-items-center rounded-control bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40'
+  const buttonSize = sayInCard ? 'size-7 rounded-md' : 'h-9 w-10 rounded-control'
+  const sendClass = `grid ${buttonSize} shrink-0 cursor-pointer place-items-center bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40`
+  const stopClass = `grid ${buttonSize} shrink-0 cursor-pointer place-items-center bg-danger text-compact text-white outline-none hover:brightness-108`
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
   const composerHint = sayInCard && (preSchema || editable) ? sayOption!.label
     : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
       // With a result shown, a message may change its values as well as the template (ADR 0035).
       : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : 'The chat continues once the template is ready.'
-  const rows = mode === 'step' ? 1 : sayInCard ? 2 : 3
+  const maxLines = sayInCard ? 4 : mode === 'step' ? 5 : 6
+  const density = sayInCard ? 'compact' : 'default'
+  const handleComposerGrow = sayInCard ? () => {
+    composerRef.current?.scrollIntoView?.({ block: 'nearest' })
+  } : undefined
   const composer = preSchema ? (
     <>
-      <textarea ref={composerRef} className={composerClass} rows={rows} aria-label={composerHint} placeholder={composerHint} value={instructions.draft}
+      <AutoResizeTextarea ref={composerRef} maxLines={maxLines} density={density} className={sayInCard ? 'scroll-my-2' : ''}
+        aria-label={composerHint} placeholder={composerHint} value={instructions.draft}
         onChange={(event) => instructions.setDraft(event.target.value)}
-        onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); ask() } }} />
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+            event.preventDefault()
+            ask()
+          }
+        }}
+        onGrow={handleComposerGrow} />
       {chat.asking !== null ? (
-        <button type="button" className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-md bg-danger text-compact text-white outline-none hover:brightness-108"
-          onClick={chat.stopAsking} title="Stop and edit the message" aria-label="Stop the reply">■</button>
+        <button type="button" className={stopClass}
+          onClick={chat.stopAsking} title="Stop and edit the message" aria-label="Stop the reply"><StopGlyph /></button>
       ) : (
         <button type="button" aria-label="Send message" className={sendClass}
           disabled={!instructions.draft.trim()} onClick={ask}><SendGlyph /></button>
@@ -414,12 +427,19 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     </>
   ) : (
     <>
-      <textarea ref={composerRef} className={composerClass} rows={rows} aria-label={composerHint} placeholder={composerHint} value={chat.input} disabled={!editable || blocked}
+      <AutoResizeTextarea ref={composerRef} maxLines={maxLines} density={density} className={sayInCard ? 'scroll-my-2' : ''}
+        aria-label={composerHint} placeholder={composerHint} value={chat.input} disabled={!editable || blocked}
         onChange={(event) => chat.setInput(event.target.value)}
-        onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send() } }} />
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+            event.preventDefault()
+            send()
+          }
+        }}
+        onGrow={handleComposerGrow} />
       {chat.loading ? (
-        <button type="button" className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-md bg-danger text-compact text-white outline-none hover:brightness-108"
-          onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request">■</button>
+        <button type="button" className={stopClass}
+          onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request"><StopGlyph /></button>
       ) : (
         <button type="button" className={sendClass}
           aria-label="Send" disabled={!editable || !chat.input.trim() || blocked} onClick={send}><SendGlyph /></button>
@@ -576,7 +596,7 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
   // A few plain choices stand side by side, as the review's do; a step that also says something, or offers more, lists them.
   const inline = review || (!onFold && !dismiss && options.length <= 3 && options.every((option) => !option.hint))
   return (
-    <section aria-label={card.title} className={`mx-3.5 max-h-[60%] shrink-0 overflow-y-auto ${STEP_CARD} ${dismiss ? 'mt-2 mb-3' : 'my-2'}`}
+    <section aria-label={card.title} className={`mx-3.5 ${onFold ? 'max-h-[50dvh]' : 'max-h-[60%]'} shrink-0 overflow-y-auto ${STEP_CARD} ${dismiss ? 'mt-2 mb-3' : 'my-2'}`}
       onKeyDown={(event) => {
         // Typing goes to the field; only Esc still closes the step from there.
         if ((event.target as HTMLElement).matches('textarea, input') && event.key !== 'Escape') return
@@ -644,8 +664,8 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
             {options.map((option, index) => option.action === 'dismiss' ? (
               // The way past the step is the chat's composer itself, numbered as the card's last option.
               <div key={option.action}
-                className={`flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-ink-faint ${sayDisabled ? 'opacity-60' : ''}`}>
-                <span aria-hidden="true" className="w-3 shrink-0 self-start pt-0.5 font-mono text-compact font-semibold text-ink opacity-70">{index + 1}</span>
+                className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
+                <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
                 {composer}
               </div>
             ) : (

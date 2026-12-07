@@ -407,6 +407,34 @@ describe('nextStep in a project', () => {
     // An approved template's running batch is followed there too.
     expect(step({ summary: { ...approved, runningBatch: { completedMemberCount: 1, memberCount: 2 } } })?.options.map(({ action }) => action))
       .toEqual(['open-project'])
+    // Running-batch estimates extend the existing notice line without duplicating "Extraction running".
+    const now = Date.parse('2026-11-01T00:00:00.000Z')
+    expect(
+      guidedWorkflow(
+        summary({
+          runningBatch: {
+            completedMemberCount: 1,
+            memberCount: 3,
+            estimatedCompletionAt: new Date(now + 6 * 60_000).toISOString(),
+            estimateBasis: 'calibration',
+          },
+        }),
+        { nowMs: now },
+      ).waiting,
+    ).toBe('Extraction running · 1/3 · about 6 min left')
+    expect(
+      guidedWorkflow(
+        summary({
+          runningBatch: {
+            completedMemberCount: 1,
+            memberCount: 3,
+            estimatedCompletionAt: new Date(now + 6 * 60_000).toISOString(),
+            estimateBasis: 'paused',
+          },
+        }),
+        { nowMs: now },
+      ).waiting,
+    ).toBe('Extraction running · 1/3')
     // Its results are reviewed in the grid there, and a finished project is exported there.
     const reviewingBatch = summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0,
       extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 2 })

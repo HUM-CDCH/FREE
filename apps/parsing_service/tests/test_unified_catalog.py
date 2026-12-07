@@ -2993,4 +2993,16 @@ def test_v12_verbatim_crosspage_quote_spanning_trailing_cols_folio_and_repeated_
     assert res_sib89["proposed"][0]["reason"] == "quote_outside_item_row"
 
 
+def test_cell_precision_is_kept_when_repeated_occurrences_populate_alternatives():
+    table = printed_table([[("1. Adorf", 0, 0, 1), ("Material: Bronze", 0, 1, 1)],
+                           [("Note", 1, 0, 1), ("Material: Bronze", 1, 1, 1)]])
+    source = replace(evidence(table.text), passages=(table,))
+    result, _ = extract(source, Model(source, entry=keyed_to(("Adorf", "Adorf"), ("Bronze", "Material: Bronze"))))
+    (material,) = [link for link in result["evidence"] if link["path"][2] == "material"]
+    assert material["precision"] == "cell"
+    assert material["cell"] == "r0_c1"
+    assert material["alternatives"] == [[{"segment": "p1_s0", "start": table.text.rindex("Bronze"),
+                                          "end": table.text.rindex("Bronze") + len("Bronze")}]]
+
+
 

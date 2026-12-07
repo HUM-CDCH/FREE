@@ -4,7 +4,7 @@ import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { StrictMode, useEffect, useState, type ComponentProps } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { DurableCellReceipt, DurablePage } from 'extraction/durable-types'
+import type { DurableCellReceipt, DurablePage, EvidenceLink } from 'extraction/durable-types'
 import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
@@ -2189,7 +2189,7 @@ it('keeps the learned order of the live page until an opened cut replaces it',as
   // The plain value comes early among the four to check first, and the strip counts both clearly.
   await waitFor(()=>expect(leading()).toEqual(['Title a','Title b','Title c','Title e','Title d']))
   expect(screen.getByRole('button',{name:'Show in their place'}).parentElement).toHaveTextContent('4 to check first, plus 1 from the rest')
-  expect(within(screen.getByRole('region',{name:'Check first'})).getByText('From the rest of the document')).toBeVisible()
+  expect(within(screen.getByRole('region',{name:'Check first'})).getAllByRole('button')[3]).toHaveAccessibleName(/From the rest of the document/)
   fireEvent.click(await screen.findByRole('button',{name:'Open finalized review of results 1'}))
   expect(leading()).toEqual(['Title a','Title b','Title c','Title e','Title d'])
   // The saved cut shows its sequence as it was built.
@@ -3174,4 +3174,259 @@ it('shows in the open review what another view saved for its value, and goes on 
   vi.mocked(durableRequest).mockResolvedValue(cellReceipt([{path,state:'pending'}],{baseRevision:1,revision:2,baseFeedbackVersion:1,feedbackVersion:2}))
   fireEvent.click(screen.getByRole('button',{name:'Undo approval'}))
   await waitFor(()=>expect(durableRequest).toHaveBeenCalledWith(expect.stringMatching(/\/cells$/),{snapshotVersion:1,expectedRevision:1,path,approved:false}))
+})
+
+it('shows compact caveat pills only on dashed-amber Check first rows, never on source facts, samples, or Show in their place',async()=>{
+  const anchor='a1'
+  const link=(field:string,verbatim=true)=>([{resultPath:['records',0,field],evidenceAnchorId:anchor,verbatim}])
+  const make=(id:string,value:string,extra:Partial<DurablePage['values'][number]>={})=>({
+    ...reviewValue(id,value),fieldId:id,node:{id,name:id,type:'string' as const},path:['records',0,id],...extra,
+  }) as unknown as DurablePage['values'][number]
+  const check=(field:string,judgments:{technique:'token'|'embedding';status:'ok'|'unavailable';label:0|1|null}[],supportLabels?:(0|1|null)[])=>({
+    protocol:2 as const,
+    judgments:judgments.map(j=>({path:['records',0,field],...j})),
+    ...(supportLabels?{support:{protocol:1 as const,model:{},judgments:supportLabels.map(label=>({
+      path:['records',0,field],
+      status:(label===null?'unavailable':'ok') as 'ok'|'unavailable',
+      label,
+    }))}}:{}),
+  })
+  const values=[
+    make('src_missing','Missing val'),
+    make('src_inexact','Inexact val',{links:link('src_inexact',false)}),
+    make('src_diff','Diff val',{modelValue:null,disagreement:[{path:[],alternatives:[{value:'A',segments:['p1_s0']},{value:'B',segments:['p1_s0']}]}]}),
+    make('auto_unsupported','Auto val',{links:link('auto_unsupported'),check:check('auto_unsupported',[],[0])}),
+    make('auto_disagree','Disagree val',{links:link('auto_disagree'),check:check('auto_disagree',[],[0,1])}),
+    make('auto_token','Token val',{links:link('auto_token'),check:check('auto_token',[{technique:'token',status:'ok',label:0}])}),
+    make('auto_embed','Embed val',{links:link('auto_embed'),check:check('auto_embed',[{technique:'embedding',status:'ok',label:0}])}),
+    make('auto_nosignal','No signal val',{links:link('auto_nosignal'),check:check('auto_nosignal',[{technique:'token',status:'unavailable',label:null}])}),
+    make('auto_partial','Partial val',{links:link('auto_partial'),check:check('auto_partial',[{technique:'token',status:'unavailable',label:null}],[1])}),
+    make('ordinary_sample','Sample val',{links:link('ordinary_sample')}),
+  ]
+  vi.mocked(readDurable).mockResolvedValue({state:pausedState,page:{...reviewPage(),values,total:values.length}} as never)
+  render(<Results attempt={article} document={null} currentSchema={null} onEvidence={()=>{}}/>)
+
+  const checkFirst=await screen.findByRole('region',{name:'Check first'})
+  const firstScope=within(checkFirst)
+
+  // Solid-amber source-fact rows never carry a pill.
+  for(const label of ['Missing val','Inexact val','src diff'] as const) {
+    const btn=firstScope.getByRole('button',{name:new RegExp(label)})
+    const wrapper=btn.closest('[data-result-key]')
+    expect(wrapper).toHaveClass('border-l-stale','bg-stale-soft')
+    expect(wrapper).not.toHaveClass('[border-left-style:dashed]')
+    expect(btn.querySelector('.rounded-full')).toBeNull()
+  }
+
+  // Dashed-amber automatic-check rows carry their compact pill with stale or neutral tone.
+  const expectedPills:[string,string,'stale'|'neutral'][]=[
+    ['Auto val','auto-check','stale'],
+    ['Disagree val','checks differ','stale'],
+    ['Token val','uncertain reading','stale'],
+    ['Embed val','unusual value','stale'],
+    ['No signal val','no signal','neutral'],
+    ['Partial val','checks unavailable','neutral'],
+  ]
+  for(const [val,pillText,tone] of expectedPills) {
+    const btn=firstScope.getByRole('button',{name:new RegExp(val)})
+    expect(btn.closest('[data-result-key]')).toHaveClass('border-l-stale','[border-left-style:dashed]')
+    const pill=within(btn).getByText(pillText)
+    expect(pill).toHaveClass('text-overline')
+    if(tone==='stale') expect(pill).toHaveClass('bg-stale-soft','text-stale-ink')
+    else expect(pill).toHaveClass('bg-surface-muted','text-ink-muted')
+  }
+
+  // Early sample in Check first has plain left edge and no "from the rest" pill, while keeping aria-label.
+  const sampleBtn=firstScope.getByRole('button',{name:/Sample val.*From the rest of the document/})
+  expect(sampleBtn.closest('[data-result-key]')).toHaveClass('border-l-transparent')
+  expect(firstScope.queryByText('from the rest')).toBeNull()
+  expect(firstScope.queryByText('From the rest of the document')).toBeNull()
+
+  // Selecting a dashed-amber row hides its pill and displays the full sentence in its expansion.
+  fireEvent.click(firstScope.getByRole('button',{name:/Token val/}))
+  expect(firstScope.queryByText('uncertain reading')).toBeNull()
+  expect(firstScope.getByText('Uncertain model reading.')).toBeVisible()
+
+  // Switching to "Show in their place" removes all pills and dashed borders.
+  fireEvent.click(screen.getByRole('button',{name:'Show in their place'}))
+  expect(screen.queryByRole('region',{name:'Check first'})).toBeNull()
+  for(const [,pillText] of expectedPills) expect(screen.queryByText(pillText)).toBeNull()
+})
+
+it('marks repeated provisional previews (>= 3 code points) across anchors without attaching occurrence navigation',async()=>{
+  const document=decodeParsedDocument(rawDocument)
+  const baseBlock=document.content_stream.find(each=>'text' in each)!
+  const baseAnchor=document.evidence_index.anchors.find(each=>each.kind==='text'&&each.block_id===baseBlock.block_id)!
+  document.content_stream=[
+    {...baseBlock,block_id:'b0',page_number:1,text:'Repeated title and 42'} as never,
+    {...baseBlock,block_id:'b1',page_number:2,text:'Repeated title again'} as never,
+  ]
+  document.pages=[
+    document.pages[0]!,
+    {...document.pages[0]!,page_number:2,ordered_content:['b1']},
+  ]
+  document.evidence_index.anchors=[
+    {...baseAnchor,anchor_id:'a_p1_s0',block_id:'b0'} as never,
+    {...baseAnchor,anchor_id:'a_p2_s0',block_id:'b1',producer_observations:baseAnchor.producer_observations.map(o=>({...o,occurrence_id:'occ-2',page_number:2}))} as never,
+  ]
+  const values=[
+    {id:'long',recordId:'first',fieldId:'title',path:['records',0,'title'],selectionId:'original',schemaRevisionId:'schema',
+      node:{id:'title',name:'title',type:'string'},modelValue:'Repeated title',evidence:[],links:[],grounding:'provisional',processing:'saved',lineage:[],correction:null,historicalCorrection:null},
+    {id:'short',recordId:'first',fieldId:'code',path:['records',0,'code'],selectionId:'original',schemaRevisionId:'schema',
+      node:{id:'code',name:'code',type:'string'},modelValue:'42',evidence:[],links:[],grounding:'provisional',processing:'saved',lineage:[],correction:null,historicalCorrection:null},
+  ]
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0},values,total:2,next:null,coverage:{}} as unknown as DurablePage
+  const state={extractionId:'extraction',projectId:'project',status:'RUNNING',controlVersion:0,snapshotVersion:1,feedbackVersion:0,
+    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:values.map(v=>v.node)},resolved:{startPage:null}},pendingSelection:null,counts:{saved:2,inFlight:1},records:null,reading:[]}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const selection=createSelectionChannel()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={document} currentSchema={null} onEvidence={()=>{}} selection={selection}/>)
+
+  await waitFor(()=>expect(selection.snapshot().marks?.savedLinks).toHaveLength(2))
+  expect(selection.snapshot().marks!.savedLinks.map(s=>[s.key,s.link.evidenceAnchorId])).toEqual([
+    ['long','a_p1_s0'],
+    ['long','a_p2_s0'],
+  ])
+  expect(selection.snapshot().marks?.describe.get('short')?.style).not.toBe('preview')
+
+  // Opening the provisional value must not show [‹] n of N [›].
+  fireEvent.click(screen.getByRole('button',{name:/Repeated title/}))
+  expect(screen.queryByRole('group',{name:'Occurrences in the document'})).toBeNull()
+})
+
+it('cycles repeated saved occurrences in document order with wrapping, updates on sibling mark clicks, and keeps row chip constant',async()=>{
+  const document=decodeParsedDocument(rawDocument)
+  const baseBlock=document.content_stream.find(each=>'text' in each)!
+  const baseAnchor=document.evidence_index.anchors.find(each=>each.kind==='text'&&each.block_id===baseBlock.block_id)!
+  document.content_stream=[
+    {...baseBlock,block_id:'b_p1_s0',page_number:1,text:'Paris first'} as never,
+    {...baseBlock,block_id:'b_p3_s0',page_number:3,text:'Paris third'} as never,
+  ]
+  document.pages=[
+    {...document.pages[0]!,page_number:1,ordered_content:['b_p1_s0']},
+    {...document.pages[0]!,page_number:3,ordered_content:['b_p3_s0']},
+  ]
+  document.evidence_index.anchors=[
+    {...baseAnchor,anchor_id:'a_p1_s0',block_id:'b_p1_s0',producer_observations:baseAnchor.producer_observations.map(o=>({...o,occurrence_id:'occ-p1',page_number:1}))} as never,
+    {...baseAnchor,anchor_id:'a_p3_s0',block_id:'b_p3_s0',producer_observations:baseAnchor.producer_observations.map(o=>({...o,occurrence_id:'occ-p3',page_number:3}))} as never,
+  ]
+  const link:EvidenceLink={
+    resultPath:['records',0,'place'],evidenceAnchorId:'a_p1_s0',precision:'segment',verbatim:true,
+    location:{textSpans:[{segment:'p1_s0',start:0,end:5}],alternatives:[[{segment:'p3_s0',start:0,end:5}]],raw:'Paris'},
+  }
+  const value={id:'place',recordId:'first',fieldId:'place',path:['records',0,'place'],selectionId:'original',schemaRevisionId:'schema',
+    node:{id:'place',name:'place',type:'string'},modelValue:'Paris',evidence:[],links:[link],grounding:'grounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null}
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},values:[value],total:1,next:null,coverage:{}} as unknown as DurablePage
+  const state={extractionId:'extraction',projectId:'project',status:'COMPLETED',controlVersion:0,snapshotVersion:1,feedbackVersion:0,
+    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:[value.node]},resolved:{startPage:null}},pendingSelection:null,counts:{saved:1,inFlight:0},records:null,reading:[]}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const selection=createSelectionChannel(), onEvidence=vi.fn()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={document} currentSchema={null} onEvidence={onEvidence} selection={selection}/>)
+
+  const rowButton=await screen.findByRole('button',{name:/To check place Paris p\.1/})
+  // Never shown on closed row.
+  expect(screen.queryByRole('group',{name:'Occurrences in the document'})).toBeNull()
+
+  fireEvent.click(rowButton)
+  expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s0',['occ-p1'],expect.objectContaining({evidenceAnchorId:'a_p1_s0'}))
+  const nav=screen.getByRole('group',{name:'Occurrences in the document'})
+  expect(within(nav).getByText('1 of 2')).toBeVisible()
+  expect(selection.snapshot().marks?.currentOccurrence).toBe(0)
+
+  // Next -> 2 of 2, scrolls to p.3 while keeping row chip p.1 constant.
+  fireEvent.click(within(nav).getByRole('button',{name:'Next occurrence'}))
+  expect(within(nav).getByText('2 of 2')).toBeVisible()
+  expect(selection.snapshot().marks?.currentOccurrence).toBe(1)
+  expect(onEvidence).toHaveBeenLastCalledWith('a_p3_s0',['occ-p3'],expect.objectContaining({evidenceAnchorId:'a_p3_s0'}))
+  expect(screen.getByRole('button',{name:/To check place Paris p\.1/})).toBeVisible()
+
+  // Next wraps 2 -> 1.
+  fireEvent.click(within(nav).getByRole('button',{name:'Next occurrence'}))
+  expect(within(nav).getByText('1 of 2')).toBeVisible()
+  expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s0',['occ-p1'],expect.objectContaining({evidenceAnchorId:'a_p1_s0'}))
+
+  // Previous wraps 1 -> 2.
+  fireEvent.click(within(nav).getByRole('button',{name:'Previous occurrence'}))
+  expect(within(nav).getByText('2 of 2')).toBeVisible()
+
+  // Clicking a sibling mark updates n of N without scrolling.
+  onEvidence.mockClear()
+  act(()=>{selection.select('place',false,'extraction',['place'],{occurrenceId:'occ-p1',anchorId:'a_p1_s0'})})
+  await waitFor(()=>expect(within(nav).getByText('1 of 2')).toBeVisible())
+  expect(onEvidence).not.toHaveBeenCalled()
+})
+
+it('cycles same-segment table-cell alternativeBoxes and resolves same-block PDF value mark clicks by textSpans',async()=>{
+  const document=decodeParsedDocument(rawDocument)
+  const baseObs=document.evidence_index.anchors[0]!.producer_observations[0]!
+  const primaryBox={x0:10,y0:10,x1:40,y1:20}
+  const altBox={x0:10,y0:40,x1:40,y1:50}
+  document.content_stream=[
+    {kind:'table',block_id:'b_p1_s1',table_id:'t_p1_s1',page_number:1,parser:'kei-exp',bbox:{x0:5,y0:5,x1:150,y1:80},markdown_span:{start:0,end:22}} as never,
+    {kind:'paragraph',block_id:'b_p1_s2',page_number:1,parser:'kei-exp',bbox:{x0:5,y0:90,x1:150,y1:120},markdown_span:{start:24,end:39},text:'Paris and Paris'} as never,
+  ]
+  document.tables=[{
+    table_id:'t_p1_s1',rows:2,cols:2,
+    spans:[{page_number:1,producer_table_ref:null,page_local_row_start:0,page_local_row_end:1,page_local_col_count:2}],
+    parser_attribution:{content_parser:{parser:'kei-exp',version:null},structure_parser:{parser:'kei-exp',version:null},geometry_parser:null},
+    continuation:'page_local',
+    cells:[
+      {cell_id:'r0_c0',row:0,column:0,text:'Paris',role:null,rowspan:1,colspan:1,bbox:{x0:8,y0:8,x1:50,y1:25},evidence_anchor_id:'a_p1_s1_r0_c0'},
+      {cell_id:'r0_c1',row:0,column:1,text:'West',role:null,rowspan:1,colspan:1,bbox:{x0:60,y0:8,x1:110,y1:25},evidence_anchor_id:'a_p1_s1_r0_c1'},
+      {cell_id:'r1_c0',row:1,column:0,text:'Paris',role:null,rowspan:1,colspan:1,bbox:{x0:8,y0:38,x1:50,y1:55},evidence_anchor_id:'a_p1_s1_r1_c0'},
+      {cell_id:'r1_c1',row:1,column:1,text:'East',role:null,rowspan:1,colspan:1,bbox:{x0:60,y0:38,x1:110,y1:55},evidence_anchor_id:'a_p1_s1_r1_c1'},
+    ],
+  } as never]
+  document.evidence_index.anchors=[
+    {kind:'table_cell',anchor_id:'a_p1_s1_r0_c0',content_sha256:document.document.content_sha256,preprocess_id:document.preprocessing.preprocess_id,
+      logical_table_id:'t_p1_s1',cell_id:'r0_c0',canonical_row:0,canonical_column:0,
+      producer_observations:[{...baseObs,occurrence_id:'occ-r0',page_number:1,row_offset:0,column_offset:0,row_span:1,column_span:1,bbox:{x0:8,y0:8,x1:50,y1:25}}]} as never,
+    {kind:'table_cell',anchor_id:'a_p1_s1_r1_c0',content_sha256:document.document.content_sha256,preprocess_id:document.preprocessing.preprocess_id,
+      logical_table_id:'t_p1_s1',cell_id:'r1_c0',canonical_row:1,canonical_column:0,
+      producer_observations:[{...baseObs,occurrence_id:'occ-r1',page_number:1,row_offset:1,column_offset:0,row_span:1,column_span:1,bbox:{x0:8,y0:38,x1:50,y1:55}}]} as never,
+    {kind:'text',anchor_id:'a_p1_s2',content_sha256:document.document.content_sha256,preprocess_id:document.preprocessing.preprocess_id,
+      block_id:'b_p1_s2',markdown_span:{start:24,end:39},
+      producer_observations:[{...baseObs,occurrence_id:'occ-text',page_number:1,bbox:{x0:5,y0:90,x1:150,y1:120}}]} as never,
+  ]
+  const tableLink:EvidenceLink={
+    resultPath:['records',0,'place'],evidenceAnchorId:'a_p1_s1_r0_c0',precision:'cell',verbatim:true,
+    grounding:{linkedBy:'verification',support:'literal',precision:'cell',raw:'Paris',
+      textSpans:[{segment:'p1_s1',start:0,end:5}],alternatives:[[{segment:'p1_s1',start:11,end:16}]],itemSpans:null},
+    valueBoxes:[primaryBox],
+    alternativeBoxes:[{segment:'p1_s1',boxes:[altBox]}],
+  }
+  const textLink:EvidenceLink={
+    resultPath:['records',0,'city'],evidenceAnchorId:'a_p1_s2',precision:'segment',verbatim:true,
+    location:{textSpans:[{segment:'p1_s2',start:0,end:5}],alternatives:[[{segment:'p1_s2',start:10,end:15}]],raw:'Paris'},
+    valueBoxes:[primaryBox,altBox],
+  }
+  const values=[
+    {id:'place',recordId:'first',fieldId:'place',path:['records',0,'place'],selectionId:'original',schemaRevisionId:'schema',
+      node:{id:'place',name:'place',type:'string'},modelValue:'Paris',evidence:[],links:[tableLink],grounding:'grounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null},
+    {id:'city',recordId:'first',fieldId:'city',path:['records',0,'city'],selectionId:'original',schemaRevisionId:'schema',
+      node:{id:'city',name:'city',type:'string'},modelValue:'Paris',evidence:[],links:[textLink],grounding:'grounded',processing:'saved',lineage:[],correction:null,historicalCorrection:null},
+  ]
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0},values,total:2,next:null,coverage:{}} as unknown as DurablePage
+  const state={extractionId:'extraction',projectId:'project',status:'COMPLETED',controlVersion:0,snapshotVersion:1,feedbackVersion:0,
+    selection:{id:'original',ordinal:1,schemaTree:{schemaNodes:values.map(v=>v.node)},resolved:{startPage:null}},pendingSelection:null,counts:{saved:2,inFlight:0},records:null,reading:[]}
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const selection=createSelectionChannel(), onEvidence=vi.fn()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={document} currentSchema={null} onEvidence={onEvidence} selection={selection}/>)
+
+  await waitFor(()=>expect(selection.snapshot().marks?.savedLinks.some(s=>s.link.evidenceAnchorId==='a_p1_s1_r1_c0')).toBe(true))
+  const siblingLink=selection.snapshot().marks!.savedLinks.find(s=>s.link.evidenceAnchorId==='a_p1_s1_r1_c0')!
+  expect(siblingLink.link.valueBoxes).toEqual([altBox])
+
+  fireEvent.click(await screen.findByRole('button',{name:/To check place Paris/}))
+  const nav=screen.getByRole('group',{name:'Occurrences in the document'})
+  expect(within(nav).getByText('1 of 2')).toBeVisible()
+  fireEvent.click(within(nav).getByRole('button',{name:'Next occurrence'}))
+  expect(within(nav).getByText('2 of 2')).toBeVisible()
+  expect(onEvidence).toHaveBeenLastCalledWith('a_p1_s1_r1_c0',['occ-r1'],expect.objectContaining({evidenceAnchorId:'a_p1_s1_r1_c0'}))
+
+  // Clicking the 2nd value mark inside the same block selects 2 of 2 by textSpans.
+  onEvidence.mockClear()
+  act(()=>{selection.select('city',false,'extraction',['city'],{occurrenceId:'occ-text',anchorId:'a_p1_s2',textSpans:JSON.stringify(['p1_s2:10:15'])})})
+  await waitFor(()=>expect(within(screen.getByRole('group',{name:'Occurrences in the document'})).getByText('2 of 2')).toBeVisible())
+  expect(onEvidence).not.toHaveBeenCalled()
 })

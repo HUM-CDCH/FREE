@@ -12,6 +12,8 @@ export type PhaseProgressProps = {
   tone?: PhaseProgressTone
   /** Persisted member progress of an open Batch Extraction (`running` tone). */
   running?: { completedMemberCount: number; memberCount: number }
+  /** Optional live ETA fragment while running, e.g. "about 6 min left". */
+  runningEta?: string
   /** Small right-hand text, e.g. a `<time>` reading "12 Aug 2026". Running shows its count instead. */
   timestamp?: ReactNode
   className?: string
@@ -26,6 +28,7 @@ function PhaseProgress({
   phase,
   tone = 'progress',
   running,
+  runningEta,
   timestamp,
   className = '',
 }: PhaseProgressProps) {
@@ -54,7 +57,9 @@ function PhaseProgress({
 
   const label =
     tone === 'running'
-      ? 'Extraction running'
+      ? runningEta
+        ? `Extraction running · ${runningEta}`
+        : 'Extraction running'
       : tone === 'validated'
         ? 'Validated'
         : tone === 'stale'
@@ -78,7 +83,7 @@ function PhaseProgress({
       </div>
       <div className="flex items-baseline justify-between gap-2">
         <span
-          className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+          className={`inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold ${
             tone === 'running'
               ? 'text-accent'
               : tone === 'validated'
@@ -91,12 +96,13 @@ function PhaseProgress({
           {tone === 'running' && (
             <span
               aria-hidden="true"
-              className="size-1.5 rounded-full bg-accent"
+              className="size-1.5 shrink-0 rounded-full bg-accent"
             />
           )}
           {tone === 'validated' && (
             <svg
               aria-hidden="true"
+              className="shrink-0"
               width="10"
               height="10"
               viewBox="0 0 20 20"
@@ -111,15 +117,20 @@ function PhaseProgress({
               />
             </svg>
           )}
-          {label}
+          <span
+            className="truncate"
+            title={tone === 'running' && runningEta ? label : undefined}
+          >
+            {label}
+          </span>
         </span>
         {tone === 'running' && running ? (
-          <span className="font-mono text-[11.5px] text-ink-muted">
+          <span className="shrink-0 font-mono text-[11.5px] text-ink-muted">
             {running.completedMemberCount} / {running.memberCount}
           </span>
         ) : (
           timestamp && (
-            <span className="text-[11.5px] text-ink-faint">{timestamp}</span>
+            <span className="shrink-0 text-[11.5px] text-ink-faint">{timestamp}</span>
           )
         )}
       </div>

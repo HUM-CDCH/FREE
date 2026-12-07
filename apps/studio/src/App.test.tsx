@@ -1482,17 +1482,21 @@ describe('reopened Source Document workspace', () => {
         fireEvent.click(row.closest('section')!.querySelector('button[aria-expanded]')!)
         // The selection isolates its own marks; switching "Highlight everything" back on shows the others again.
         const highlightAll = screen.getByRole('button', { name: 'Highlight everything' })
+        expect(highlightAll.className).not.toMatch(/focus-visible:ring-/)
         expect(highlightAll).toHaveAttribute('aria-pressed', 'false')
-        expect(screen.queryByRole('button', { name: 'place: Paris' })).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: /^place: Paris/ })).not.toBeInTheDocument()
         fireEvent.click(highlightAll)
         expect(highlightAll).toHaveAttribute('aria-pressed', 'true')
         reveal.mockClear()
         // A value can have several marks. Clicking the later one must not jump the source back to its first.
-        fireEvent.click(screen.getAllByRole('button', { name: 'place: Paris' })[1]!)
+        fireEvent.click(screen.getByRole('button', { name: 'place: Paris, occurrence 2 of 2' }))
         await waitFor(() => expect(reveal).toHaveBeenCalled())
         const selectedRow = document.querySelector<HTMLElement>('[data-result-key="place"]')!
         expect(reveal).toHaveBeenCalledExactlyOnceWith(selectedRow.closest('.overflow-y-auto'), selectedRow)
         expect(selectedRow.querySelector('button')).toHaveFocus()
+        expect(within(screen.getByRole('group', { name: 'Occurrences in the document' })).getByText('2 of 2')).toBeVisible()
+        expect(screen.getByRole('button', { name: 'place: Paris, occurrence 2 of 2' })).toHaveAttribute('aria-current', 'true')
+        expect(screen.getByRole('button', { name: 'place: Paris, occurrence 1 of 2' })).not.toHaveAttribute('aria-current')
       }
       expect(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' })).toHaveAttribute('aria-pressed', 'true')
       // Markdown, as PDF, draws marks only while the rail is on Results.

@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setModelKeyAccount } from '../modelKeys/modelKeyHandoff'
 import { saveModelKey } from '../modelKeys/modelKeyStore'
 import {
-  createBatchSchemaSuggestion,
   applyBatchSchemaSuggestion,
+  createBatchSchemaSuggestion,
+  estimateBatchExtraction,
   retryBatchSchemaSuggestion,
 } from './batchExtractions'
 
@@ -89,5 +90,51 @@ describe('Batch Template Suggestion requests', () => {
     await applyBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId)
 
     expect(requests).toEqual([`POST /api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply`])
+  })
+
+  it('posts pre-start estimate requests and parses the response', async () => {
+    const schemaRevisionId = '51000000-0000-4000-8004-000000000001'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        if (init?.body) bodies.push(JSON.parse(String(init.body)))
+        return Response.json({
+          available: true,
+          estimatedMs: 12 * 60_000,
+          estimatedQueueWaitMs: 0,
+          calibrationSource: 'project',
+          sampleCount: 4,
+          documentCount: 1,
+          totalPages: 8,
+        })
+      }),
+    )
+
+    const estimate = await estimateBatchExtraction({
+      projectContextId,
+      schemaRevisionId,
+      sourceDocumentIds: [sourceDocumentId],
+      strategy: 'ARTICLE',
+    })
+
+    expect(requests).toEqual(['POST /api/batch-extractions/estimate'])
+    expect(bodies).toEqual([
+      {
+        projectContextId,
+        schemaRevisionId,
+        sourceDocumentIds: [sourceDocumentId],
+        strategy: 'ARTICLE',
+      },
+    ])
+    expect(estimate).toEqual({
+      available: true,
+      estimatedMs: 720_000,
+      estimatedQueueWaitMs: 0,
+      calibrationSource: 'project',
+      sampleCount: 4,
+      documentCount: 1,
+      totalPages: 8,
+    })
   })
 })

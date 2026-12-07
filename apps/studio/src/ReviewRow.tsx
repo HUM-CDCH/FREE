@@ -4,10 +4,10 @@ import type { SchemaNode } from 'extraction/schema'
 import { type ReviewAction, fieldWords, itemCount, rowText, stateLabel, reviewedValueSummary, supportNote, type RailRow } from './reviewVocabulary'
 import { assessmentNotes } from './reviewQueue'
 import {
-  ApprovedGlyph, ContestedGlyph, DoubtGlyph, EditedGlyph, EvidenceGlyph, MissingGlyph, NotReviewableGlyph,
-  RejectedGlyph, SpinnerGlyph, ToCheckGlyph, UndoGlyph,
+  ApprovedGlyph, ContestedGlyph, DoubtGlyph, EditedGlyph, EvidenceGlyph, MissingGlyph, NextGlyph, NotReviewableGlyph,
+  PreviousGlyph, RejectedGlyph, SpinnerGlyph, ToCheckGlyph, UndoGlyph,
 } from './ui/icons'
-import { Button } from './ui'
+import { Button, Pill } from './ui'
 import ReviewedValueEditor from './ui/ReviewedValueEditor'
 import ReviewedValueDisplay, { type PartPick } from './ui/ReviewedValueDisplay'
 import ProposedValueChange, { type ProposedChange } from './ProposedValueChange'
@@ -54,6 +54,40 @@ function ProgressRow({ row, onPreview }: { row: RailRow; onPreview?: (() => void
   )
 }
 
+export type OccurrenceControl = {
+  current: number
+  total: number
+  onPrevious: () => void
+  onNext: () => void
+}
+
+export function OccurrenceNav({ current, total, onPrevious, onNext }: OccurrenceControl) {
+  if (total < 2) return null
+  return (
+    <div role="group" aria-label="Occurrences in the document" className="-ml-2 inline-flex items-center">
+      <button
+        type="button"
+        aria-label="Previous occurrence"
+        onClick={onPrevious}
+        className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-control text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink"
+      >
+        <PreviousGlyph />
+      </button>
+      <span aria-live="polite" className="px-1 text-compact tabular-nums text-ink-muted">
+        {current} of {total}
+      </span>
+      <button
+        type="button"
+        aria-label="Next occurrence"
+        onClick={onNext}
+        className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-control text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink"
+      >
+        <NextGlyph />
+      </button>
+    </div>
+  )
+}
+
 export type ReviewRowProps = {
   row: RailRow
   selected: boolean
@@ -84,11 +118,13 @@ export type ReviewRowProps = {
   closable?: boolean
   /** The change the chat proposes to this value, shown in place of the value until saved or discarded (ADR 0035). */
   proposed?: ProposedChange | null
+  /** Cycling between repeated occurrences in the document when N >= 2. */
+  occurrence?: OccurrenceControl
 }
 
 /** One value, and when selected its expansion: one tinted surface, no card. */
 export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onPreview, canDecide, saved, editing, node,
-  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, closable = false, proposed = null }: ReviewRowProps) {
+  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, closable = false, proposed = null, occurrence }: ReviewRowProps) {
   if (row.kind === 'reading' || row.kind === 'checking' || row.kind === 'queued') return <ProgressRow row={row} onPreview={onPreview} />
   const expansionId = `expansion-${row.key}`
   const reviewable = row.retained?.reviewable ?? false
@@ -105,11 +141,20 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onP
       {row.link && <EvidenceGlyph />}{row.chip.text}
     </span>
   )
+  const caveatPill = !selected && row.caveatPill ? (
+    <Pill
+      size="overline"
+      tone={row.caveatPill.tone}
+      className="whitespace-nowrap @max-[290px]:col-span-2 @max-[290px]:col-start-2 @max-[290px]:row-start-2 @max-[290px]:mt-1 @max-[290px]:justify-self-start"
+    >
+      {row.caveatPill.text}
+    </Pill>
+  ) : null
   return (
-    <div className={`rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
+    <div className={`@container rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
       <button ref={rowRef} type="button" disabled={locked && !closable} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
         aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${!selected && earlySample ? ', From the rest of the document' : ''}${row.place ? `, ${row.place}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
-        className={`${grid} min-h-7.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-accent animate-fadeup`}>
+        className={`${grid} min-h-7.5 cursor-pointer outline-none animate-fadeup`}>
         <span className="flex h-4.5 items-center"><RowGlyph row={row} /><span className="sr-only">{stateLabel(row)}</span></span>
         <span className="min-w-0">
           {/* The colour key: a linked value's swatch is the colour of its marks on the page. The open row shows its
@@ -124,12 +169,15 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onP
           {proposed ? <ProposedValueChange node={node} change={proposed} /> : !(editing || selected && composite) && (
             <span className={`text-content font-medium text-ink [overflow-wrap:anywhere] ${selected ? 'block' : 'line-clamp-2'}`}>{composite ? reviewedValueSummary(node, row.value) : rowText(row)}</span>
           )}
-          {!selected && row.kind === 'to-check' && row.reason && <span className="flex items-start gap-1 text-compact text-stale-ink"><DoubtGlyph /><span>{row.reason}</span></span>}
-          {!selected && earlySample && <span className="block text-compact text-ink-muted">From the rest of the document</span>}
           {pinned && <span className="block text-compact text-ink-muted italic">outside the current filter</span>}
           {row.changed && <span className="block text-compact text-stale-ink">Changed since you checked it, please check again</span>}
         </span>
-        {chip}
+        {(chip || caveatPill) && (
+          <span className={`flex flex-col items-end gap-1 ${caveatPill ? '@max-[290px]:contents' : ''}`}>
+            {chip && (caveatPill ? <span className="@max-[290px]:col-start-3 @max-[290px]:row-start-1 @max-[290px]:justify-self-end">{chip}</span> : chip)}
+            {caveatPill}
+          </span>
+        )}
       </button>
       {selected && (
         <div id={expansionId} className="flex flex-col gap-2 pr-2 pb-2.5 pl-8.5">
@@ -164,6 +212,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onP
             </>
           )}
           {row.retained?.attribution && <p className="m-0 text-compact text-ink-muted">{row.retained.attribution}</p>}
+          {occurrence && <OccurrenceNav {...occurrence} />}
           {!editing && canDecide && row.kind === 'to-check' && row.disagreement && onChoose && <DisagreementChoice parts={row.disagreement} onChoose={onChoose}/>}
           {editing ? (
             <fieldset disabled={locked} className="m-0 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-0 p-0">

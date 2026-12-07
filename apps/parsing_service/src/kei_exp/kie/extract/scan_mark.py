@@ -3,9 +3,10 @@ a block the OCR model read, the block's crop of the rendered page is read once m
 where its words print. Canonical text stays the only text: the second reading never changes a value, a span or a
 link's anchor, and where the two readings disagree at the value the link keeps its block mark.
 
-A value is placed only where its letters occur once in each reading and every alignment of the two within one edit
-of the best maps it and its surroundings, unchanged, to the same words, and then on those words' own measured boxes:
-whole printed words, one box each. No box is interpolated, split or joined, and no occurrence is chosen by position.
+Each occurrence is placed only where widening its surroundings uniquely in the reading allows every alignment of the
+two readings within one edit of the best to map it and its surroundings, unchanged, to the same words, and then on
+those words' own measured boxes: whole printed words, one box each. No box is interpolated, split or joined, and no
+swapped or partial reading is chosen by position.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import threading
 import time
 from bisect import bisect_left
 from collections import OrderedDict
+from collections.abc import Sequence
 from functools import cache
 from itertools import accumulate, pairwise
 from typing import NamedTuple
@@ -102,11 +104,6 @@ def _spelled(texts: list[str]) -> tuple[str, list[int], list[int]]:
     return "".join(each), [end - len(one) for end, one in zip(ends, each)], ends
 
 
-def _twice(text: str, letters: str) -> bool:
-    """Whether `letters` occur in `text` more than once, overlapping included."""
-    return text.find(letters, text.find(letters) + 1) >= 0
-
-
 class Scan:
     """A block's canonical `text` beside the `words` a reader placed on its crop of `size` pixels."""
 
@@ -154,24 +151,25 @@ class Scan:
         return mapped[0]
 
     def _words(self, start: int, end: int) -> list[int] | str:
-        """The words that print `text[start:end]`, or why they are not known. The value's folded letters must occur
-        once in the text and once in the reading, inside a longer word and across words included: aligned text cannot
-        tell two printings of the same letters apart when the readers took the block in different orders, and a reader
-        that breaks words apart differently can make a word of either, so a value whose letters repeat is never chosen
-        by position."""
+        """The words that print `text[start:end]`, or why they are not known. Whole printed words only, matched
+        after widening `CONTEXT` until unique in `self.ocr` (or the whole reading) so repeated words align
+        unambiguously in reading order while swapped two-column or substring matches remain refused."""
         if not 0 <= start < end <= len(self.text):
             return "empty"
         lo, hi = bisect_left(self.owner, start), bisect_left(self.owner, end)
         if lo == hi:
             return "empty"
-        if _twice(self.seg, self.seg[lo:hi]):
-            return "printed twice"
-        left = max(0, lo - CONTEXT)
-        at = self._aligned(left, min(len(self.seg), hi + CONTEXT))
+        context = CONTEXT
+        while True:
+            left, right = max(0, lo - context), min(len(self.seg), hi + context)
+            needle = self.seg[left:right]
+            at = self.ocr.find(needle)
+            if (at < 0 or self.ocr.find(needle, at + 1) < 0) or (left == 0 and right == len(self.seg)):
+                break
+            context *= 2
+        at = self._aligned(left, right)
         if isinstance(at, str):
             return at
-        if _twice(self.ocr, self.seg[lo:hi]):
-            return "printed twice"
         first = at + lo - left
         last = first + hi - lo
         chosen = [index for index, (begin, finish) in enumerate(zip(self.starts, self.ends))
@@ -214,6 +212,33 @@ class Scan:
         if sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in boxes) >= NARROWER * width * height:
             return "not narrower than its block"
         return boxes
+
+    def place_occurrences(self, occurrences: Sequence[Sequence[tuple[int, int]]], *, limit: int = MARKS) \
+            -> tuple[list[list[Pixels]], str | None]:
+        """Places each occurrence independently (per-occurrence partial success) up to `limit` total marks."""
+        if self.refusal is not None:
+            return [], self.refusal
+        placed: list[list[Pixels]] = []
+        total = 0
+        area = 0
+        max_area = NARROWER * self.size[0] * self.size[1]
+        first_reason: str | None = None
+        for spans in occurrences:
+            found = self.place(list(spans))
+            if isinstance(found, str):
+                first_reason = first_reason or found
+                continue
+            occ_area = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in found)
+            if total + len(found) > limit:
+                first_reason = first_reason or "too many words"
+                continue
+            if area + occ_area >= max_area:
+                first_reason = first_reason or "not narrower than its block"
+                continue
+            placed.append(found)
+            total += len(found)
+            area += occ_area
+        return placed, (None if placed else (first_reason or "empty"))
 
 
 @cache

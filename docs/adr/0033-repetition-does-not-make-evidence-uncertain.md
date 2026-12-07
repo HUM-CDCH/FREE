@@ -1,6 +1,6 @@
 # Repetition does not make Evidence uncertain
 
-Status: accepted, 2026-11-11.
+Status: accepted, 2026-11-11 (amended 2026-12-07 for Issue #488).
 
 ## Context
 
@@ -36,9 +36,11 @@ types through type-only imports; it does not execute a second review-link
 validator. No dedicated reader
 or migration is introduced for the retired diagnostic.
 
-This supersedes the repetition-based hint retained by ADR 0029; it does not
-change how a printing is located or marked. Already saved correction examples
-and finalized captures remain immutable.
+This supersedes the repetition-based hint retained by ADR 0029. As amended 2026-12-07 (Issue #488), this principle
+also governs location, cell precision, and PDF/scan value-mark placement: repeated identical printings are located
+and marked across every occurrence (`location.alternatives`, `precision: "cell"` when primary cell geometry is clear,
+`value_boxes_pt`, and `alternative_boxes_pt`) without marking Evidence uncertain or downgrading precision. Already saved
+correction examples and finalized captures remain immutable.
 
 ## Consequences
 

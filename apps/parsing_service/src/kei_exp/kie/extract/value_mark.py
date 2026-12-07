@@ -21,6 +21,7 @@ import unicodedata
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +51,7 @@ TOKENS = 200          # at most this many tokens are judged per page, chosen eve
 JUDGED = 20           # a page is judged on at least this many tokens
 REGISTERED = 0.8      # share of judged tokens on ink that registers a page
 SCAN_SECONDS = 120    # what one call may spend reading page images for words (`scan_mark`)
+MAX_BOXES = 64        # combined value_boxes_pt + alternative_boxes_pt budget (Studio's contract)
 
 
 def folded(chars: Iterable[str]) -> tuple[str, list[int]]:
@@ -87,15 +89,20 @@ def _match(seg: str, seg_owner: list[int], hay: str, hay_owner: list[int], boxes
         at = hay.find(needle)
         if at < 0:
             return "not printed"
-        if hay.find(needle, at + 1) < 0:
+        if hay.find(needle, at + 1) < 0 or (left == 0 and right == len(seg)):
             break
-        if left == 0 and right == len(seg):
-            return "printed twice"
         context *= 2
-    if (lo - left < context and at != 0) or (right - hi < context and at + len(needle) != len(hay)):
-        return "edge not anchored"
-    first = at + lo - left
-    return _lines(boxes[index] for index in sorted({hay_owner[i] for i in range(first, first + hi - lo)}))
+    hits: list[int] = []
+    while at >= 0:
+        hits.append(at)
+        at = hay.find(needle, at + len(needle)) if left == 0 and right == len(seg) else -1
+    placed: list[Box] = []
+    for pos in hits:
+        if (lo - left < context and pos != 0) or (right - hi < context and pos + len(needle) != len(hay)):
+            continue
+        first = pos + lo - left
+        placed.extend(_lines(boxes[index] for index in sorted({hay_owner[i] for i in range(first, first + hi - lo)})))
+    return placed if placed else "edge not anchored"
 
 
 def _lines(boxes: Iterable[Box]) -> list[Box]:
@@ -208,33 +215,104 @@ def registration(characters: Sequence[tuple[str, Box]], image: np.ndarray, passa
     return None if sum(verdicts) >= REGISTERED * len(verdicts) else "page not registered"
 
 
-def _wanted(link: dict, passages: Mapping[str, Passage]) -> tuple[str, list[tuple[int, int]], list[Box], bool] | None:
-    """The text, the value's spans in it, the anchor's boxes and whether the OCR model read it, of a link a value mark
-    is placed for (ADR 0031, "Which links"), or None: a version 1 link's `location`, a version 2 link's `spans`, a
-    version 3 link's `spans` when its support is literal; each in the link's own segment; never an `input`-precision
-    link or a whole table. A cell link is placed in its cell's box from the cell's own text."""
+@dataclass
+class _Part:
+    segment: str
+    page: int
+    text: str
+    spans: list[tuple[int, int]]
+    anchors: list[Box]
+    ocr: bool
+    is_cell: bool
+    is_primary_anchor: bool
+    placed_boxes: list[list[float]] | None = None
+    reason: str | None = None
+    used_scan: bool = False
+
+
+def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
+    """Every occurrence (`spans` and `alternatives`) of a link a value mark is placed for (ADR 0031, "Which links"):
+    a version 1 link's `location`, a version 2 link's `spans` (and `alternatives` if present), a version 3 link's
+    `spans`/`alternatives` when its support is literal; never an `input`-precision link or a whole table."""
+    if link.get("precision") == "input":
+        return []
     if link.get("location"):
-        spans = link["location"]["spans"]
+        loc = link["location"]
+        raw_occurrences = [loc["spans"], *(loc.get("alternatives") or ())]
     elif link.get("support", "literal") == "literal":  # version 2 links name no support: every one prints its value
-        spans = link.get("spans")
+        primary = link.get("spans")
+        if not primary:
+            return []
+        raw_occurrences = [primary, *(link.get("alternatives") or ())]
     else:
-        return None
-    passage = passages.get(link["segment"])
-    if not spans or passage is None or link.get("precision") == "input" or passage.precision == "input" \
-            or any(span["segment"] != link["segment"] for span in spans):
-        return None
-    if link.get("cell"):
-        cell = next((each for each in passage.table.cells if each.cell_id == link["cell"]), None) \
-            if passage.table else None
-        if cell is None or cell.bbox_pt is None \
-                or not all(cell.start <= span["start"] < span["end"] <= cell.end for span in spans):
-            return None
-        return (cell.text, [(span["start"] - cell.start, span["end"] - cell.start) for span in spans], [cell.bbox_pt],
-                passage.ocr)
-    if passage.label == "Table" or passage.table is not None:
-        return None
-    return (passage.text, [(span["start"], span["end"]) for span in spans],
-            list(passage.boxes_pt or (passage.bbox_pt,)), passage.ocr)
+        return []
+
+    occurrences: list[list[_Part]] = []
+    link_segment = link["segment"]
+    link_cell = link.get("cell")
+    for occ_index, occ_spans in enumerate(raw_occurrences):
+        if not occ_spans:
+            continue
+        grouped: dict[tuple[str, str | None, bool], _Part] = {}
+        valid = True
+        for span in occ_spans:
+            seg_id = span["segment"]
+            passage = passages.get(seg_id)
+            if passage is None or passage.precision == "input":
+                valid = False
+                break
+            start, end = span["start"], span["end"]
+            if link_cell:
+                if occ_index == 0 and seg_id == link_segment:
+                    cell = next((each for each in passage.table.cells if each.cell_id == link_cell), None) \
+                        if passage.table else None
+                    if cell is None or cell.bbox_pt is None or not cell.start <= start <= end <= cell.end:
+                        valid = False
+                        break
+                    is_primary_anchor = True
+                elif passage.table:
+                    matching = [each for each in passage.table.cells
+                                if each.bbox_pt is not None and each.start <= start <= end <= each.end]
+                    if len(matching) != 1:
+                        valid = False
+                        break
+                    cell = matching[0]
+                    is_primary_anchor = seg_id == link_segment and cell.cell_id == link_cell
+                elif passage.label == "Table":
+                    valid = False
+                    break
+                else:
+                    if not 0 <= start <= end <= len(passage.text):
+                        valid = False
+                        break
+                    cell = None
+                    is_primary_anchor = False
+            else:
+                if passage.label == "Table" or passage.table is not None or not 0 <= start <= end <= len(passage.text):
+                    valid = False
+                    break
+                cell = None
+                is_primary_anchor = seg_id == link_segment
+
+            if cell is not None:
+                key = (seg_id, cell.cell_id, is_primary_anchor)
+                part = grouped.get(key)
+                if part is None:
+                    part = _Part(seg_id, passage.page, cell.text, [], [cell.bbox_pt], passage.ocr, True,
+                                 is_primary_anchor)
+                    grouped[key] = part
+                part.spans.append((start - cell.start, end - cell.start))
+            else:
+                key = (seg_id, None, is_primary_anchor)
+                part = grouped.get(key)
+                if part is None:
+                    part = _Part(seg_id, passage.page, passage.text, [],
+                                 list(passage.boxes_pt or (passage.bbox_pt,)), passage.ocr, False, is_primary_anchor)
+                    grouped[key] = part
+                part.spans.append((start, end))
+        if valid and grouped:
+            occurrences.append(list(grouped.values()))
+    return occurrences
 
 
 def place(wanted: tuple[str, list[tuple[int, int]], list[Box]], characters: Sequence[tuple[str, Box]]) \
@@ -274,11 +352,15 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
     deadline = time.monotonic() + SCAN_SECONDS if scan_mark.available() else None
     passages = list(passages)
     by_id = {passage.id: passage for passage in passages}
-    pages: dict[int, list[tuple[dict, tuple]]] = {}
+    todo_links: list[tuple[dict, list[list[_Part]]]] = []
+    pages: dict[int, list[_Part]] = {}
     for link in links:
-        if (wanted := _wanted(link, by_id)) is not None:
-            pages.setdefault(link["page"], []).append((link, wanted))
-    counts = Counter(spans=sum(map(len, pages.values())), placed=0)
+        if (occurrences := _wanted(link, by_id)):
+            todo_links.append((link, occurrences))
+            for occ in occurrences:
+                for part in occ:
+                    pages.setdefault(part.page, []).append(part)
+    counts = Counter(spans=len(todo_links), placed=0)
     document, length = None, 0
     try:
         if pages and pdf is not None:
@@ -294,21 +376,24 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                 if document is None or not 1 <= number <= length:
                     raise ValueError(number)
                 with pdfium_lock:
-                    read = page_characters(document, number, render=any(wanted[3] for _, wanted in todo))
+                    read = page_characters(document, number, render=any(part.ocr for part in todo))
             except Exception:
-                counts["pdf unreadable"] += len(todo)
+                for part in todo:
+                    part.reason = "pdf unreadable"
                 continue
             if read is None:
-                counts["rotated page"] += len(todo)
+                for part in todo:
+                    part.reason = "rotated page"
                 continue
             characters, image = read
             registered: str | None | bool = False  # False until the page is judged
             scan = None if deadline is None or image is None else scan_mark.Page(image, deadline)
-            for link, wanted in todo:
-                reason = boxes = place(wanted, characters)
+            for part in todo:
+                reason = boxes = place((part.text, part.spans, part.anchors), characters)
+                used_scan = False
                 if not isinstance(boxes, str):
                     reason = None
-                    if wanted[3]:
+                    if part.ocr:
                         if registered is False:
                             registered = registration(characters, image, [
                                 each for each in passages if each.page == number and each.ocr
@@ -316,20 +401,58 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                         reason = registered or next(
                             ("value box off the ink" for box in boxes if not on_ink(image, box, token=False)), None)
                 # A block of one box the OCR model read, not a cell: the only crops the page image was measured on.
-                if reason is not None and scan is not None and wanted[3] and len(wanted[2]) == 1 \
-                        and not link.get("cell"):
+                if reason is not None and scan is not None and part.ocr and len(part.anchors) == 1 \
+                        and not part.is_cell:
                     try:
-                        boxes = scan.place(wanted[0], wanted[1], wanted[2][0])
+                        boxes = scan.place(part.text, part.spans, part.anchors[0])
                     except Exception:  # as an unreadable PDF: no boxes, never a failed extraction
                         boxes = "error"
-                    if not isinstance(boxes, str) and not _inside(boxes, wanted[2]):
+                    if not isinstance(boxes, str) and not _inside(boxes, part.anchors):
                         boxes = "outside anchor"
                     reason = f"scan: {boxes}" if isinstance(boxes, str) else None
                     if reason is None:
-                        counts["scan"] += 1
+                        used_scan = True
+                part.reason = reason
                 if reason is None:
-                    link["value_boxes_pt"] = boxes
-                counts[reason or "placed"] += 1
+                    part.placed_boxes = boxes
+                    part.used_scan = used_scan
+        for link, occurrences in todo_links:
+            primary_boxes: list[list[float]] = []
+            alt_by_segment: dict[str, list[list[float]]] = {}
+            total_boxes = 0
+            any_scan = False
+            first_reason: str | None = None
+            for occ in occurrences:
+                if any(part.reason is not None for part in occ):
+                    part_reason = next(part.reason for part in occ if part.reason is not None)
+                    first_reason = first_reason or part_reason
+                    continue
+                n_boxes = sum(len(part.placed_boxes or ()) for part in occ)
+                if n_boxes == 0:
+                    continue
+                if total_boxes + n_boxes > MAX_BOXES:
+                    first_reason = first_reason or "too many boxes"
+                    continue
+                total_boxes += n_boxes
+                any_scan = any_scan or any(part.used_scan for part in occ)
+                for part in occ:
+                    assert part.placed_boxes is not None
+                    if part.is_primary_anchor:
+                        primary_boxes.extend(part.placed_boxes)
+                    else:
+                        alt_by_segment.setdefault(part.segment, []).extend(part.placed_boxes)
+            if primary_boxes or alt_by_segment:
+                if primary_boxes:
+                    link["value_boxes_pt"] = primary_boxes
+                if alt_by_segment:
+                    link["alternative_boxes_pt"] = [
+                        {"segment": seg_id, "boxes_pt": boxes} for seg_id, boxes in alt_by_segment.items()
+                    ]
+                if any_scan:
+                    counts["scan"] += 1
+                counts["placed"] += 1
+            else:
+                counts[first_reason or "not printed"] += 1
     finally:
         if document is not None:
             with pdfium_lock:

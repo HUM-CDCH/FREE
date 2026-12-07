@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { formatWait, liveIngestionLabel, parsingSummary } from './ingestionEstimate'
+import type { BatchExtraction } from '../../shared/batchExtraction.contract'
+import {
+  batchLiveRemainingMs,
+  formatWait,
+  liveBatchEstimateFragment,
+  liveIngestionLabel,
+  parsingSummary,
+  preStartEstimateLabel,
+  runningBatchEtaFragment,
+  runningBatchRemainingMs,
+} from './ingestionEstimate'
 
 const NOW = Date.parse('2026-10-19T12:00:00.000Z')
 const at = (ms: number) => new Date(NOW + ms).toISOString()
@@ -58,5 +68,178 @@ describe('parsingSummary', () => {
 
   it('admits an overdue set instead of counting down past zero', () => {
     expect(parsingSummary([live('parsing', { estimatedCompletionAt: at(-1) })], NOW)).toBe('Taking longer than estimated')
+  })
+})
+
+describe('preStartEstimateLabel', () => {
+  const base = {
+    available: true,
+    estimatedMs: 12 * 60_000,
+    estimatedQueueWaitMs: 0,
+    calibrationSource: 'project' as const,
+    sampleCount: 4,
+    documentCount: 3,
+    totalPages: 12,
+  }
+
+  it('formats clear and queued estimates, adding rough estimate only on fallback', () => {
+    expect(preStartEstimateLabel(base)).toBe('Takes about 12 min')
+    expect(preStartEstimateLabel({ ...base, calibrationSource: 'trial' })).toBe('Takes about 12 min')
+    expect(preStartEstimateLabel({ ...base, calibrationSource: 'global' })).toBe('Takes about 12 min')
+    expect(preStartEstimateLabel({ ...base, calibrationSource: 'fallback' })).toBe('Takes about 12 min · rough estimate')
+    expect(preStartEstimateLabel({ ...base, estimatedQueueWaitMs: 59_999 })).toBe('Takes about 12 min')
+    expect(preStartEstimateLabel({ ...base, estimatedMs: 17 * 60_000, estimatedQueueWaitMs: 60_000 })).toBe(
+      'Done in about 17 min, after work already queued',
+    )
+    expect(
+      preStartEstimateLabel({
+        ...base,
+        estimatedMs: 17 * 60_000,
+        estimatedQueueWaitMs: 90_000,
+        calibrationSource: 'fallback',
+      }),
+    ).toBe('Done in about 17 min, after work already queued · rough estimate')
+  })
+
+  it('returns null for unavailable, null, or replay estimates', () => {
+    expect(preStartEstimateLabel(null)).toBeNull()
+    expect(preStartEstimateLabel({ ...base, available: false, estimatedMs: null })).toBeNull()
+    expect(preStartEstimateLabel({ ...base, isReplay: true, estimatedMs: 0 })).toBeNull()
+  })
+})
+
+describe('batch live ETA helpers', () => {
+  const batchTemplate: BatchExtraction = {
+    batchExtractionId: '51000000-0000-4000-8007-000000000001',
+    projectContextId: '51000000-0000-4000-8000-000000000001',
+    schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+    extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+    extractionSchemaName: 'Places',
+    schemaRevisionNumber: 1,
+    strategy: 'ARTICLE',
+    executionStatus: 'RUNNING',
+    createdAt: at(-60_000),
+    trial: false,
+    members: [
+      {
+        extractionId: '51000000-0000-4000-8006-000000000001',
+        sourceDocumentId: '51000000-0000-4000-8001-000000000001',
+        sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000001',
+        executionStatus: 'RUNNING',
+        completed: false,
+        reviewable: false,
+        missingCount: 0,
+        currentReview: null,
+      },
+    ],
+  }
+
+  it('computes live remaining ms from computedAt and clamps at 0', () => {
+    const estimate = {
+      remainingMs: 6 * 60_000,
+      estimatedTotalMs: 7 * 60_000,
+      queueAheadCount: 0,
+      basis: 'calibration' as const,
+      computedAt: at(0),
+    }
+    expect(batchLiveRemainingMs(estimate, NOW + 60_000)).toBe(5 * 60_000)
+    expect(batchLiveRemainingMs(estimate, NOW + 10 * 60_000)).toBe(0)
+    expect(batchLiveRemainingMs({ ...estimate, basis: 'paused', remainingMs: null }, NOW)).toBeNull()
+  })
+
+  it('formats running, all-queued, fallback, overdue, and paused live batch fragments', () => {
+    expect(
+      liveBatchEstimateFragment(
+        {
+          ...batchTemplate,
+          estimate: {
+            remainingMs: 6 * 60_000,
+            estimatedTotalMs: 7 * 60_000,
+            queueAheadCount: 0,
+            basis: 'calibration',
+            computedAt: at(0),
+          },
+        },
+        NOW,
+      ),
+    ).toBe('about 6 min left')
+
+    expect(
+      liveBatchEstimateFragment(
+        {
+          ...batchTemplate,
+          executionStatus: 'QUEUED',
+          members: [{ ...batchTemplate.members[0]!, executionStatus: 'QUEUED' }],
+          estimate: {
+            remainingMs: 17 * 60_000,
+            estimatedTotalMs: 17 * 60_000,
+            queueAheadCount: 2,
+            basis: 'fallback',
+            computedAt: at(0),
+          },
+        },
+        NOW,
+      ),
+    ).toBe('done in about 17 min · rough estimate')
+
+    expect(
+      liveBatchEstimateFragment(
+        {
+          ...batchTemplate,
+          estimate: {
+            remainingMs: 30_000,
+            estimatedTotalMs: 60_000,
+            queueAheadCount: 0,
+            basis: 'fallback',
+            computedAt: at(-60_000),
+          },
+        },
+        NOW,
+      ),
+    ).toBe('taking longer than estimated')
+
+    expect(
+      liveBatchEstimateFragment(
+        {
+          ...batchTemplate,
+          members: [{ ...batchTemplate.members[0]!, executionStatus: 'PAUSED' }],
+          estimate: {
+            remainingMs: null,
+            estimatedTotalMs: null,
+            queueAheadCount: 0,
+            basis: 'paused',
+            computedAt: at(0),
+          },
+        },
+        NOW,
+      ),
+    ).toBeNull()
+  })
+
+  it('formats project runningBatch remaining ms and hides paused/absent estimates', () => {
+    expect(
+      runningBatchRemainingMs(
+        { completedMemberCount: 1, memberCount: 4, estimatedCompletionAt: at(6 * 60_000), estimateBasis: 'calibration' },
+        NOW,
+      ),
+    ).toBe(6 * 60_000)
+    expect(
+      runningBatchEtaFragment(
+        { completedMemberCount: 1, memberCount: 4, estimatedCompletionAt: at(6 * 60_000), estimateBasis: 'fallback' },
+        NOW,
+      ),
+    ).toBe('about 6 min left')
+    expect(
+      runningBatchEtaFragment(
+        { completedMemberCount: 1, memberCount: 4, estimatedCompletionAt: at(-5_000), estimateBasis: 'progress' },
+        NOW,
+      ),
+    ).toBe('taking longer than estimated')
+    expect(
+      runningBatchEtaFragment(
+        { completedMemberCount: 1, memberCount: 4, estimatedCompletionAt: at(6 * 60_000), estimateBasis: 'paused' },
+        NOW,
+      ),
+    ).toBeNull()
   })
 })

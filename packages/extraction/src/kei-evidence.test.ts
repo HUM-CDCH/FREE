@@ -67,3 +67,59 @@ test('value boxes project on every producer version as valueBoxes, and no key wh
     for (const value_boxes_pt of bad) assert.equal(schema.safeParse({ ...link, value_boxes_pt }).success, false, JSON.stringify(value_boxes_pt))
   }
 })
+
+test('location.alternatives preserves repeated occurrences, validates span order, and stays absent when omitted', () => {
+  const alt = { segment: 'p1_s0', start: 20, end: 24 }
+  const next = { segment: 'p2_s0', start: 0, end: 3 }
+  const located = evidenceSchema.parse({
+    ...plain,
+    location: { spans: [span], alternatives: [[alt], [alt, next]], raw: 'Book' },
+  })
+  assert.deepEqual(plainEvidenceLink(located, 'a_p1_s0').location, {
+    textSpans: [span],
+    alternatives: [[alt], [alt, next]],
+    raw: 'Book',
+  })
+  // Cell link may also carry location.alternatives even when location.spans is single-span.
+  const cellLocated = evidenceSchema.parse({
+    ...plain,
+    cell: 'r0_c0',
+    precision: 'cell',
+    location: { spans: [span], alternatives: [[alt]], raw: 'Book' },
+  })
+  assert.deepEqual(plainEvidenceLink(cellLocated, 'a_p1_s0_r0_c0').location?.alternatives, [[alt]])
+  const single = evidenceSchema.parse({ ...plain, location: { spans: [span], raw: 'Book' } })
+  assert.equal('alternatives' in (plainEvidenceLink(single, 'a_p1_s0').location ?? {}), false)
+  for (const alternatives of [
+    [], [[]], [[{ ...span, start: 8, end: 8 }]], [[{ ...span, segment: 'invented' }]], [[next, alt]], [[alt, alt]],
+  ]) {
+    assert.equal(
+      evidenceSchema.safeParse({ ...plain, location: { spans: [span], alternatives, raw: 'Book' } }).success,
+      false,
+      JSON.stringify(alternatives),
+    )
+  }
+})
+
+test('alternative_boxes_pt projects as alternativeBoxes and enforces the 64-box combined budget', () => {
+  const box = [10, 20, 30, 40] as const
+  const projectedBox = { x0: 10, y0: 20, x1: 30, y1: 40 }
+  const unified = { ...plain, support: 'literal' as const, spans: [span], alternatives: [[{ segment: 'p2_s0', start: 0, end: 4 }]], precision: 'segment' as const, raw: 'Book', item: null }
+  const altBoxes = [{ segment: 'p2_s0', boxes_pt: [box] }]
+  for (const [schema, link, project] of [
+    [evidenceSchema, plain, plainEvidenceLink],
+    [unifiedEvidenceSchema, unified, unifiedEvidenceLink],
+  ] as const) {
+    const parse = (value: unknown) => schema.parse(value) as never
+    assert.deepEqual(
+      (project(parse({ ...link, alternative_boxes_pt: altBoxes }), 'a_p1_s0') as { alternativeBoxes?: unknown }).alternativeBoxes,
+      [{ segment: 'p2_s0', boxes: [projectedBox] }],
+    )
+    assert.equal('alternativeBoxes' in project(parse(link), 'a_p1_s0'), false)
+    assert.equal(schema.safeParse({ ...link, value_boxes_pt: Array(32).fill(box), alternative_boxes_pt: [{ segment: 'p2_s0', boxes_pt: Array(32).fill(box) }] }).success, true)
+    assert.equal(schema.safeParse({ ...link, value_boxes_pt: Array(33).fill(box), alternative_boxes_pt: [{ segment: 'p2_s0', boxes_pt: Array(32).fill(box) }] }).success, false)
+    for (const bad of [[], [{ segment: 'invented', boxes_pt: [box] }], [{ segment: 'p2_s0', boxes_pt: [] }], [{ segment: 'p2_s0', boxes_pt: [[1, 1, 1, 2]] }]]) {
+      assert.equal(schema.safeParse({ ...link, alternative_boxes_pt: bad }).success, false, JSON.stringify(bad))
+    }
+  }
+})

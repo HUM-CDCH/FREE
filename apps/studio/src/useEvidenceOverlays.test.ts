@@ -781,13 +781,86 @@ describe('value marks', () => {
     expect(overview.children).toHaveLength(0)
   })
 
-  it('draws nothing for page-only precision, or when a box lies outside its anchor', async () => {
+  it('draws nothing for page-only precision, or when a box lies outside its anchor, keeping valid boxes on partial placement', async () => {
     expect(paint([inside], 'input').values()).toHaveLength(0)
     expect(paint(undefined).container.querySelector('.evidence-mark.valued')).toBeNull()
-    expect(paint([inside, { ...inside, x1: bbox.x1 + 3 }]).values()).toHaveLength(0)
+    expect(paint([inside, { ...inside, x1: bbox.x1 + 3 }]).values()).toHaveLength(1)
     expect(paint([{ ...inside, y0: bbox.y0 - 3 }]).values()).toHaveLength(0)
     // A box within 2pt of the anchor's edge still counts.
     expect(paint([{ ...inside, x1: bbox.x1 + 2 }]).values()).toHaveLength(1)
+  })
+
+  it('requires value boxes to match the anchor page and distinguishes current vs sibling occurrences', async () => {
+    const textAnchor = parsedDocument.evidence_index.anchors.find((each) => each.kind === 'text')!
+    const secondAnchor = {
+      ...textAnchor,
+      anchor_id: 'a_p2_s0',
+      producer_observations: textAnchor.producer_observations.map((occ) => ({
+        ...occ,
+        occurrence_id: 'occ-page-2',
+        page_number: 2,
+      })),
+    }
+    const multiPageDoc = {
+      ...parsedDocument,
+      evidence_index: { anchors: [{ ...textAnchor, anchor_id: 'a_p1_s0' }, secondAnchor] },
+    }
+    const container = document.createElement('div')
+    container.innerHTML = `<div class="page" data-page-number="1"></div><div class="page" data-page-number="2"></div>`
+    document.body.append(container)
+    const overview = document.createElement('div')
+    Object.defineProperty(container, 'scrollHeight', { value: 1000 })
+    const viewer = { scrollPageIntoView: vi.fn(), eventBus: { on: vi.fn(), off: vi.fn() } }
+    const marks: RailMarks = {
+      describe: new Map([[key, { name: 'title', value: 'Alpha', word: null, style: 'link' }]]),
+      selected: key,
+      onSelect: vi.fn(),
+      savedLinks: [
+        { key, link: { resultPath: ['records', 0, 'title'], evidenceAnchorId: 'a_p1_s0', precision: 'segment', valueBoxes: [inside] } },
+        { key, link: { resultPath: ['records', 0, 'title'], evidenceAnchorId: 'a_p2_s0', precision: 'segment', valueBoxes: [inside] } },
+      ],
+      occurrences: [
+        { key, index: 0, total: 2, anchorId: 'a_p1_s0', occurrenceId: anchor.producer_observations[0]!.occurrence_id },
+        { key, index: 1, total: 2, anchorId: 'a_p2_s0', occurrenceId: 'occ-page-2' },
+      ],
+      currentOccurrence: 0,
+    }
+    const { rerender } = renderHook(({ marks }) => usePublishedEvidence({
+      containerRef: { current: container }, viewer: viewer as never, parsedDocument: multiPageDoc,
+      attempt: { extractionId: 'run' }, active: true, marks, overviewRef: { current: overview },
+    }), { initialProps: { marks } })
+
+    const blocks = [...container.querySelectorAll<HTMLButtonElement>('button.evidence-mark')]
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0]!.classList.contains('selected')).toBe(true)
+    expect(blocks[0]!.classList.contains('current')).toBe(true)
+    expect(blocks[0]!.getAttribute('aria-current')).toBe('true')
+    expect(blocks[0]!.getAttribute('aria-label')).toBe('title: Alpha, occurrence 1 of 2')
+    expect(blocks[1]!.classList.contains('selected')).toBe(true)
+    expect(blocks[1]!.classList.contains('current')).toBe(false)
+    expect(blocks[1]!.getAttribute('aria-current')).toBeNull()
+    expect(blocks[1]!.getAttribute('aria-label')).toBe('title: Alpha, occurrence 2 of 2')
+
+    const ticks = [...overview.querySelectorAll<HTMLElement>('.evidence-tick')]
+    expect(ticks).toHaveLength(2)
+    expect(ticks[0]!.classList.contains('selected')).toBe(true)
+    expect(ticks[0]!.classList.contains('current')).toBe(true)
+    expect(ticks[1]!.classList.contains('selected')).toBe(true)
+    expect(ticks[1]!.classList.contains('current')).toBe(false)
+
+    // Value marks placed on both page 1 and page 2 independently.
+    const valueMarks = [...container.querySelectorAll<HTMLElement>('.parsed-evidence-value')]
+    expect(valueMarks.map((el) => el.dataset.occurrenceId)).toEqual([
+      anchor.producer_observations[0]!.occurrence_id,
+      'occ-page-2',
+    ])
+
+    await rerender({ marks: { ...marks, currentOccurrence: 1 } })
+    const updated = [...container.querySelectorAll<HTMLButtonElement>('button.evidence-mark')]
+    expect(updated[0]!.classList.contains('current')).toBe(false)
+    expect(updated[0]!.getAttribute('aria-current')).toBeNull()
+    expect(updated[1]!.classList.contains('current')).toBe(true)
+    expect(updated[1]!.getAttribute('aria-current')).toBe('true')
   })
 
   it('keeps the value mark, unselected, when the selection changes; removes it when the rail goes inactive or the hook unmounts', async () => {
@@ -821,5 +894,131 @@ describe('value marks', () => {
     act(() => result.current(anchor))
     expect((vi.mocked(container.scrollTo).mock.calls[0]![0] as ScrollToOptions).top).not.toBe(valueTop)
     rect.mockRestore()
+  })
+
+  it('distinguishes and navigates two PDF value marks inside the same Article block', async () => {
+    const textAnchor = parsedDocument.evidence_index.anchors.find((each) => each.kind === 'text')!
+    const blockAnchor = { ...textAnchor, anchor_id: 'a_p1_s1' }
+    const doc = { ...parsedDocument, evidence_index: { anchors: [blockAnchor] } }
+    const container = document.createElement('div')
+    container.innerHTML = `<div class="page" data-page-number="${blockAnchor.producer_observations[0]!.page_number}"></div>`
+    container.scrollTo = vi.fn()
+    document.body.append(container)
+    const viewer = { scrollPageIntoView: vi.fn(), eventBus: { on: vi.fn(), off: vi.fn() } }
+    const box1 = { x0: bbox.x0 + 2, y0: bbox.y0 + 1, x1: bbox.x0 + 20, y1: bbox.y0 + 8 }
+    const box2 = { x0: bbox.x0 + 30, y0: bbox.y0 + 1, x1: bbox.x0 + 50, y1: bbox.y0 + 8 }
+    const span1 = { segment: 'p1_s1', start: 0, end: 5 }
+    const span2 = { segment: 'p1_s1', start: 10, end: 15 }
+    const link: EvidenceLink = {
+      resultPath: ['records', 0, 'title'],
+      evidenceAnchorId: 'a_p1_s1',
+      precision: 'segment',
+      location: { textSpans: [span1], alternatives: [[span2]], raw: 'Alpha' },
+      valueBoxes: [box1, box2],
+    }
+    const onSelect = vi.fn()
+    const marks: RailMarks = {
+      describe: new Map([[key, { name: 'title', value: 'Alpha', word: null, style: 'link' }]]),
+      selected: key,
+      onSelect,
+      savedLinks: [{ key, link }],
+      occurrences: [
+        { key, index: 0, total: 2, anchorId: 'a_p1_s1', occurrenceId: blockAnchor.producer_observations[0]!.occurrence_id, spans: [span1] },
+        { key, index: 1, total: 2, anchorId: 'a_p1_s1', occurrenceId: blockAnchor.producer_observations[0]!.occurrence_id, spans: [span2] },
+      ],
+      currentOccurrence: 0,
+    }
+    const containerRef = { current: container }, viewerRef = { current: viewer as never }
+    const { result, rerender } = renderHook(({ marks }) => usePublishedEvidence({
+      containerRef, viewer: viewerRef.current, parsedDocument: doc,
+      attempt: { extractionId: 'run' }, active: true, marks,
+    }), { initialProps: { marks } })
+
+    const valueMarks = [...container.querySelectorAll<HTMLElement>('.parsed-evidence-value')]
+    expect(valueMarks).toHaveLength(2)
+    expect(valueMarks[0]!.dataset.valueAnchorId).toBe('a_p1_s1')
+    expect(valueMarks[0]!.dataset.textSpans).toBe(JSON.stringify(['p1_s1:0:5']))
+    expect(valueMarks[0]!.classList.contains('selected')).toBe(true)
+    expect(valueMarks[0]!.classList.contains('current')).toBe(true)
+    expect(valueMarks[1]!.dataset.valueAnchorId).toBe('a_p1_s1')
+    expect(valueMarks[1]!.dataset.textSpans).toBe(JSON.stringify(['p1_s1:10:15']))
+    expect(valueMarks[1]!.classList.contains('selected')).toBe(true)
+    expect(valueMarks[1]!.classList.contains('current')).toBe(false)
+
+    // Clicking the 2nd value mark passes it with its textSpans so Results selects 2 of 2.
+    valueMarks[1]!.click()
+    expect(onSelect).toHaveBeenCalledWith([key], valueMarks[1])
+
+    // Navigating via locate() with targetSpans for occurrence 2 scrolls to valueMarks[1], not valueMarks[0].
+    layOutOccurrence(container, doc, new DOMRect(10, 3000, 100, 40))
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === valueMarks[0]) return new DOMRect(10, 800, 20, 10)
+      if (this === valueMarks[1]) return new DOMRect(10, 1600, 20, 10)
+      return new DOMRect(0, 0, 500, 600)
+    })
+    act(() => result.current(blockAnchor, { ...link, targetSpans: [span2] } as EvidenceLink))
+    expect(container.scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 1305 }))
+    rectSpy.mockRestore()
+
+    await rerender({ marks: { ...marks, currentOccurrence: 1 } })
+    const updatedValues = [...container.querySelectorAll<HTMLElement>('.parsed-evidence-value')]
+    expect(updatedValues[0]).toBe(valueMarks[0])
+    expect(updatedValues[0]!.classList.contains('current')).toBe(false)
+    expect(updatedValues[1]!.classList.contains('current')).toBe(true)
+  })
+
+  it('draws same-segment table-cell alternativeBoxes on sibling cell marks', async () => {
+    const cellBox1 = { x0: 10, y0: 10, x1: 40, y1: 20 }
+    const cellBox2 = { x0: 10, y0: 40, x1: 40, y1: 50 }
+    const doc = {
+      ...parsedDocument,
+      evidence_index: {
+        anchors: [
+          {
+            kind: 'table_cell', anchor_id: 'a_p1_s1_r0_c0', content_sha256: parsedDocument.document.content_sha256,
+            preprocess_id: parsedDocument.preprocessing.preprocess_id, logical_table_id: 't_p1_s1', cell_id: 'r0_c0',
+            canonical_row: 0, canonical_column: 0,
+            producer_observations: [{ occurrence_id: 'occ-r0', page_number: 1, producer_ref: null, row_offset: 0, column_offset: 0, row_span: 1, column_span: 1, bbox: { x0: 8, y0: 8, x1: 50, y1: 25 } }],
+          },
+          {
+            kind: 'table_cell', anchor_id: 'a_p1_s1_r1_c0', content_sha256: parsedDocument.document.content_sha256,
+            preprocess_id: parsedDocument.preprocessing.preprocess_id, logical_table_id: 't_p1_s1', cell_id: 'r1_c0',
+            canonical_row: 1, canonical_column: 0,
+            producer_observations: [{ occurrence_id: 'occ-r1', page_number: 1, producer_ref: null, row_offset: 1, column_offset: 0, row_span: 1, column_span: 1, bbox: { x0: 8, y0: 38, x1: 50, y1: 55 } }],
+          },
+        ],
+      },
+    } as unknown as ReturnType<typeof decodeParsedDocument>
+    const container = document.createElement('div')
+    container.innerHTML = '<div class="page" data-page-number="1"></div>'
+    document.body.append(container)
+    const link: EvidenceLink = {
+      resultPath: ['records', 0, 'place'],
+      evidenceAnchorId: 'a_p1_s1_r0_c0',
+      precision: 'cell',
+      valueBoxes: [cellBox1],
+      alternativeBoxes: [{ segment: 'p1_s1', boxes: [cellBox2] }],
+    }
+    const savedLinks = sourceEvidenceLinks(link, new Set(['a_p1_s1_r0_c0', 'a_p1_s1_r1_c0']), doc).map(each => ({ key, link: each }))
+    renderHook(() => usePublishedEvidence({
+      containerRef: { current: container }, viewer: { scrollPageIntoView: vi.fn(), eventBus: { on: vi.fn(), off: vi.fn() } } as never,
+      parsedDocument: doc, attempt: { extractionId: 'run' }, active: true,
+      marks: {
+        describe: new Map([[key, { name: 'place', value: 'Paris', word: null, style: 'link' }]]),
+        selected: key,
+        onSelect: vi.fn(),
+        savedLinks,
+        occurrences: [
+          { key, index: 0, total: 2, anchorId: 'a_p1_s1_r0_c0', occurrenceId: 'occ-r0' },
+          { key, index: 1, total: 2, anchorId: 'a_p1_s1_r1_c0', occurrenceId: 'occ-r1' },
+        ],
+        currentOccurrence: 0,
+      },
+    }))
+    const valueMarks = [...container.querySelectorAll<HTMLElement>('.parsed-evidence-value')]
+    expect(valueMarks.map(el => [el.dataset.valueAnchorId, el.classList.contains('current')])).toEqual([
+      ['a_p1_s1_r0_c0', true],
+      ['a_p1_s1_r1_c0', false],
+    ])
   })
 })

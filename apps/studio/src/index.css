@@ -124,6 +124,12 @@
   box-shadow: none;
 }
 
+/* Auto-growing chat composers: 20px line height (leading-5) plus vertical padding (py-2 = 16px,
+   or py-1 = 8px in a step card). Applied to both the CSS grid mirror span and the textarea. */
+.chat-composer-cap-4 { max-height: 88px; }
+.chat-composer-cap-5 { max-height: 116px; }
+.chat-composer-cap-6 { max-height: 136px; }
+
 /* The routed content region is focused on navigation, and the shell clips
    anything drawn outside it — so this one ring goes inside. */
 #main-content:focus-visible {
@@ -152,6 +158,9 @@
 
 /* A short viewport (including browser zoom) keeps settings actions visible without an inner scroll area. */
 @media (max-height: 650px) {
+  .chat-composer-cap-4 { max-height: 68px; }
+  .chat-composer-cap-5,
+  .chat-composer-cap-6 { max-height: 76px; }
   .models-overview > :not(:last-child) { margin-bottom: 0.5rem; }
   .models-overview .model-step { padding: 0.5rem; }
   .model-step[data-editing="false"] .model-step-description { display: none; }

@@ -12,6 +12,7 @@ import {
 } from '../../shared/batchExtraction.contract'
 import { Button, Pill } from '../ui'
 import { memberStatus, type StatusTone } from './batchExtractionStatus'
+import { liveBatchEstimateFragment } from './ingestionEstimate'
 import { batchStoppable } from '../stopBatchExtraction'
 import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
@@ -33,13 +34,26 @@ function StatusDot() {
 }
 
 /** Bare dot-plus-label status text (the pill-less rendering). */
-function StatusLine({ tone, label }: { tone: StatusTone; label: string }) {
+function StatusLine({
+  tone,
+  label,
+  estimate = null,
+}: {
+  tone: StatusTone
+  label: string
+  estimate?: string | null
+}) {
   return (
     <span
-      className={`flex items-center gap-1.5 text-[11px] font-semibold ${statusInk[tone]}`}
+      className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-semibold ${statusInk[tone]}`}
     >
       <StatusDot />
-      {label}
+      <span>{label}</span>
+      {estimate && (
+        <span aria-live="off" className="text-compact font-normal text-ink-muted">
+          · {estimate}
+        </span>
+      )}
     </span>
   )
 }
@@ -176,9 +190,11 @@ function batchOutcome(batch: BatchExtraction, newest: ReadonlySet<string> | null
 
 export function BatchExtractionHistory({
   batches,
+  now,
   onOpen,
 }: {
   batches: readonly BatchExtraction[]
+  now?: number
   onOpen(batch: BatchExtraction): void
 }) {
   if (batches.length === 0)
@@ -226,7 +242,11 @@ export function BatchExtractionHistory({
               </span>
               {status.running ? (
                 <span className="w-full">
-                  <StatusLine tone={status.tone} label={status.label} />
+                  <StatusLine
+                    tone={status.tone}
+                    label={status.label}
+                    estimate={liveBatchEstimateFragment(batch, now)}
+                  />
                   {/* Same square-ended hard-stop track as PhaseProgress. */}
                   <span
                     aria-hidden="true"
@@ -257,6 +277,7 @@ export function BatchExtractionHistory({
 
 export function BatchExtractionMembers({
   batch,
+  now,
   pinnedSchemaFailure,
   hasSuccessfulResult,
   coverageMessage,
@@ -276,6 +297,7 @@ export function BatchExtractionMembers({
   newest = null,
 }: {
   batch: BatchExtraction
+  now?: number
   pinnedSchemaFailure: string | null
   hasSuccessfulResult: boolean
   /** The pinned Schema Revision's fields, for the export's Rows represent choices; empty while it is unread. */
@@ -312,7 +334,11 @@ export function BatchExtractionMembers({
           {batchSchemaLine(batch)} · {selectionLine(batch)}
         </p>
         <div className="flex shrink-0 flex-wrap items-center gap-3">
-          <StatusLine tone={status.tone} label={status.label} />
+          <StatusLine
+            tone={status.tone}
+            label={status.label}
+            estimate={status.running ? liveBatchEstimateFragment(batch, now) : null}
+          />
           {onStop && batchStoppable(batch) && (
             <Button size="sm" variant="danger" disabled={stopping} onClick={onStop}
               title="Stop every document still being extracted; finished ones keep their results">

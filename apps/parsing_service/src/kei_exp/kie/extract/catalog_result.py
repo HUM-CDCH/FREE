@@ -38,7 +38,7 @@ def evidence_link(path: tuple, spans: list[Span], alternatives: list[list[Span]]
     first = texts[spans[0].segment_id]
     cells = [cell for cell in first.table.cells if cell.bbox_pt is not None
              and all(span.segment_id == first.id and cell.start <= span.start < span.end <= cell.end
-                     for span in spans)] if first.table and not alternatives else []
+                     for span in spans)] if first.table else []
     cell = cells[0] if len(cells) == 1 else None
     return {"path": list(path), "segment": first.id, "page": first.page,
             "bbox_pt": list(cell.bbox_pt if cell else first.bbox_pt), "cell": cell.cell_id if cell else None,

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ProjectStatus, { type ProjectBatchActions } from './ProjectStatus'
 import type { ProjectContext } from './transport'
 
 vi.mock('../auth/authenticatedFetch', () => ({ authenticatedFetch: (...args: unknown[]) => fetch(...args as Parameters<typeof fetch>) }))
-afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 const summary = (overrides: Partial<ProjectContext['summary']> = {}): ProjectContext['summary'] => ({
   phase: 'pilot', extractionCount: 0, extractedSourceDocumentCount: 0, reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0,
@@ -64,5 +64,53 @@ describe('ProjectStatus', () => {
     render(<ProjectStatus summary={approved({ phase: 'review', schemaStabilised: false })} onContinue={vi.fn()} batch={actions()} />)
     expect(screen.getByText('Next in the chat: Re-approve template')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Continue in chat/ })).toBeInTheDocument()
+  })
+
+  it('appends live running-batch ETA on one line, ticks down, and omits it when paused or null', async () => {
+    vi.useFakeTimers()
+    const baseNow = Date.parse('2026-11-01T10:00:00.000Z')
+    vi.setSystemTime(baseNow)
+    const { rerender } = render(
+      <ProjectStatus
+        summary={approved({
+          runningBatch: {
+            completedMemberCount: 3,
+            memberCount: 8,
+            estimatedCompletionAt: new Date(baseNow + 2 * 60_000).toISOString(),
+            estimateBasis: 'fallback',
+          },
+        })}
+        onContinue={null}
+        batch={actions()}
+      />,
+    )
+    expect(screen.getByText('Extraction running · 3/8 · about 2 min left')).toBeInTheDocument()
+    expect(screen.getAllByText(/Extraction running/)).toHaveLength(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(75_000)
+    })
+    expect(screen.getByText('Extraction running · 3/8 · less than a minute left')).toBeInTheDocument()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(screen.getByText('Extraction running · 3/8 · taking longer than estimated')).toBeInTheDocument()
+
+    rerender(
+      <ProjectStatus
+        summary={approved({
+          runningBatch: {
+            completedMemberCount: 3,
+            memberCount: 8,
+            estimatedCompletionAt: null,
+            estimateBasis: 'paused',
+          },
+        })}
+        onContinue={null}
+        batch={actions()}
+      />,
+    )
+    expect(screen.getByText('Extraction running · 3/8')).toBeInTheDocument()
   })
 })

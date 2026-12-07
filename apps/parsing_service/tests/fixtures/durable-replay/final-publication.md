@@ -7,7 +7,7 @@ The references at `1d42c3c8` captured a sequence of final value publications fol
 | native-report | v1–2 | v3 document, v4 proof | v3 | 3 | `1598bd111d7270cd`³ |
 | article-small | v1–2 | v3 document, v4 proof | v3 | 4 | `8f4b2eb944601401`³ |
 | article-long | v1–2 | v3 document, v4 proof | v3 | 4 | `06b74fa2845ac39d`³ |
-| catalog-cross-page | v1–4 | v5 document fields, v6–8 one row per record, v9 proof | v5 | 21 | `ffbaa0aed60c776f`² |
+| catalog-cross-page | v1–4 | v5 document fields, v6–8 one row per record, v9 proof | v5 | 21 | `6e9881cfab03c5af`⁴ |
 | long-contradiction | v1–2 | v3 document, v4 proof | v3 | 4 | `84cc598cb5bb2ca2`³ |
 | scan | v1–5 | v6 document fields, v7–10 one row per record, v11 proof | v6 | 27 | `d23c6267969d2d7b`² |
 
@@ -16,6 +16,8 @@ The references at `1d42c3c8` captured a sequence of final value publications fol
 ² Replayed again on 2026-12-02 for unified Catalog entry version 9 (a kept proposal whose located quote does not print its value links that quote as supporting Evidence). The comparison below used the earlier final rows, `f95db42eacd0762d` and `e7096525f854fe9d`. In each Catalog case the new final row differs from the earlier one in `execution.entry_version` and in the six digests and the row identifier computed over it; no value and no Evidence link differs, since neither capture keeps such a proposal. One plan of the SQL history differs in the same version, its digest and its stage name. The live rows, the tape, the durable steps, the cuts and every export keep their bytes.
 
 ³ Replayed on 2026-12-02 for Article version 23. All four Article cases read one complete context. Their final rows change only the Article version, its fingerprint, the publication and snapshot digests, and the snapshot ID. Every live row, saved value, Evidence link, SQL history, cut and export retains its bytes.
+
+⁴ Replayed again on 2026-12-07 for issue #488 (multi-occurrence value boxes). `records[0].record_id` (`"OBJ-917241-001"`) now adds `alternative_boxes_pt` for its second occurrence on segment `p3_s1` across snapshots v1–v5 (changing the final row SHA-256 prefix from `ffbaa0aed60c776f`² to `6e9881cfab03c5af`). `history.json.gz`, `cuts.json`, every versioned export, and all other five cases retain their bytes.
 
 We reconstructed the expected final row from the old rows before comparing the replay bytes. In every case the entire `values` array, selection, extraction, completion proof and accumulated coverage match the old proof row. The new `coverage.diagnostics` equals the diagnostics on every old final value publication, down to the recorded calls and issues. We used those old values in publication order (document fields, then records, each in schema order) and the combined coverage to compute the UUID from `publish_final` and both SHA-256 digests from `publish_snapshot`. With the new version number, all six reconstructed rows matched the PostgreSQL output byte for byte. All six SQL histories also matched the original bytes.
 

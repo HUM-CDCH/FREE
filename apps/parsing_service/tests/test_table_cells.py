@@ -83,7 +83,8 @@ def test_catalog_links_use_only_spans_wholly_inside_one_cell():
     span = Span(segment_id=item.id, start=cell.start, end=cell.end)
     path = ('records', 0, 'entry_no')
     assert evidence_link(path, [span], [], {item.id: item})['cell'] == cell.cell_id
-    assert evidence_link(path, [span], [[span]], {item.id: item})['precision'] == 'segment'
+    repeated = evidence_link(path, [span], [[span]], {item.id: item})
+    assert repeated['precision'] == 'cell' and repeated['cell'] == cell.cell_id
     across = Span(segment_id=item.id, start=cell.start, end=item.table.cells[3].end)
     assert evidence_link(path, [across], [], {item.id: item})['cell'] is None
 

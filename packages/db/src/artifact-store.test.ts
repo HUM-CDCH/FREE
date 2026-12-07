@@ -7,10 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { Worker } from 'node:worker_threads'
-import { strToU8 } from 'fflate'
+import { strToU8, zipSync } from 'fflate'
 import {
   createCanonicalPackageStore,
   createWorkerLane,
+  MAX_METADATA_UNCOMPRESSED_BYTES,
   packCanonicalPackage,
 } from './artifact-store.js'
 
@@ -507,6 +508,34 @@ describe('package reader thread', () => {
     ), { maxWaiting: 8 })
     await assert.rejects(call('first'), { code: 'ERR_MODULE_NOT_FOUND' })
     assert.equal(await call('second'), 'second')
+  })
+
+  it('rejects oversized deflated metadata entries without unbounded inflation', async () => {
+    await withRoot(async (root) => {
+      const store = createCanonicalPackageStore(root)
+      const oversized = new Uint8Array(MAX_METADATA_UNCOMPRESSED_BYTES + 1024)
+      const zipped = zipSync(
+        {
+          'manifest.json': oversized,
+          'parsed_document.json': strToU8('{"page_count":1}'),
+        },
+        { level: 9 },
+      )
+      const refDeclared = 'a'.repeat(64)
+      await writeFile(join(root, `${refDeclared}.zip`), zipped)
+      await assert.rejects(store.readMetadata(refDeclared), /exceeds metadata bounds/)
+
+      // Spoof uncompressed size in both the central directory and local header to simulate a zip bomb.
+      const spoofed = Buffer.from(zipped)
+      const eocdPos = spoofed.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+      const cdOffset = spoofed.readUInt32LE(eocdPos + 16)
+      spoofed.writeUInt32LE(64, cdOffset + 24)
+      const localOffset = spoofed.readUInt32LE(cdOffset + 42)
+      spoofed.writeUInt32LE(64, localOffset + 22)
+      const refSpoofed = 'b'.repeat(64)
+      await writeFile(join(root, `${refSpoofed}.zip`), spoofed)
+      await assert.rejects(store.readMetadata(refSpoofed), /Cannot create a Buffer larger than|exceeded|maxOutputLength|length/i)
+    })
   })
 
   for (const evaluated of [false, true])

@@ -1,4 +1,5 @@
 import { phaseLabels, phaseOrder, type WorkflowPhase } from '../ui'
+import { runningBatchEtaFragment } from './ingestionEstimate'
 import type { ProjectContextActivitySummary } from './transport'
 
 export type GuidedStepStatus = 'done' | 'current' | 'upcoming'
@@ -41,7 +42,7 @@ const plural = (count: number, one: string, many = `${one}s`) =>
  */
 export function guidedWorkflow(
   summary: ProjectContextActivitySummary,
-  { sourcesInFlight = false }: { sourcesInFlight?: boolean } = {},
+  { sourcesInFlight = false, nowMs }: { sourcesInFlight?: boolean; nowMs?: number } = {},
 ): GuidedWorkflow {
   const position = phaseOrder.indexOf(summary.phase)
   const reached = (step: WorkflowPhase) => phaseOrder.indexOf(step) < position
@@ -121,8 +122,11 @@ export function guidedWorkflow(
   const owed = phaseOrder.find((step) => attention[step] !== null)
   const nextStep = owed ?? (complete ? null : summary.phase)
 
+  const runningEta = summary.runningBatch
+    ? runningBatchEtaFragment(summary.runningBatch, nowMs ?? Date.now())
+    : null
   const waiting = summary.runningBatch
-    ? `Extraction running · ${summary.runningBatch.completedMemberCount}/${summary.runningBatch.memberCount}`
+    ? `Extraction running · ${summary.runningBatch.completedMemberCount}/${summary.runningBatch.memberCount}${runningEta ? ` · ${runningEta}` : ''}`
     : nextStep === 'upload' && sourcesInFlight
       ? 'Parsing documents…'
       : null

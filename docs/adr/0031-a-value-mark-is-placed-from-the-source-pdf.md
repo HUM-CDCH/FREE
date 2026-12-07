@@ -1,6 +1,6 @@
 # 0031: A value mark is placed from the source PDF
 
-Date: 2026-11-10. Status: proposed; amends [0029](0029-article-evidence-locates-its-value.md) (Studio draws a
+Date: 2026-11-10 (amended 2026-12-07 for Issue #488). Status: proposed; amends [0029](0029-article-evidence-locates-its-value.md) (Studio draws a
 value mark; decides its open items "narrowing a mark to its value ... and the gate it must pass" and "narrowing
 inside a table cell") and the Parsing Service's rule that Extraction reads canonical results only (it also reads the
 run's own `input.pdf`, to place a box and for nothing else).
@@ -59,28 +59,34 @@ amendment.
 A **value mark** is where a value prints on the PDF page: one box per printed line, or per printed word where it is
 placed from the page image, inside its Evidence Anchor's box. The anchor's own mark is unchanged.
 
-- **Placed when linked, in the Parsing Service, from the run's own PDF.** Where a link names the value's printing as
-  code-point spans of its own segment, the linker reads the page of the run's `input.pdf` with pdfium and adds
-  `value_boxes_pt`: boxes in PDF points from the top-left of the displayed page, as `bbox_pt` is. The PDF is the
+- **Placed when linked, in the Parsing Service, from the run's own PDF.** Where a link names the value's printings as
+  code-point spans (primary `location.spans` / `spans` and any `location.alternatives` / `alternatives`), the linker reads
+  the referenced pages of the run's `input.pdf` with pdfium and adds `value_boxes_pt` (for the link's primary anchor) and
+  optional `alternative_boxes_pt` (`[{segment, boxes_pt}]` for secondary segments or other cells), up to a combined
+  budget of 64 boxes: boxes in PDF points from the top-left of the displayed page, as `bbox_pt` is. The PDF is the
   run's immutable source, verified by digest when the run was prepared. Nothing read from it changes a value, a
-  link's anchor, a span or a status: it only places a printing that canonical text already located. This is the one
+  link's anchor, a span or a status: it only places printings that canonical text already located. This is the one
   exception to "Extraction reads canonical results only".
-- **Which links.** A version 1 link's `location`; a version 2 link's `spans`; a version 3 link's `spans` when its
-  support is `literal`. Every span must lie in the link's own segment. A continued Article location uses the
-  anchor boxes for its spans. A cell link is placed inside its cell's box
-  from the cell's own text. Not placed: a `supporting` passage (it does not print the value), an `input`-precision
-  link (it has no box to draw in), a whole table, and anything on a rotated page. A table the OCR model read is
+- **Which links.** A version 1 link's `location` (`spans` and `alternatives`); a version 2 link's `spans` (and
+  `alternatives` if present); a version 3 link's `spans` and `alternatives` when its support is `literal`. Every
+  occurrence is evaluated independently (per-occurrence partial success: an unplaceable alternative does not discard
+  valid boxes placed for other occurrences, while multiple spans within a single occurrence remain placed together).
+  A continued Article location or cross-segment alternative uses each target segment's own anchor boxes for its spans.
+  A cell link is placed inside its cell's box from the cell's own text (and any alternative in another cell from that
+  cell's box into `alternative_boxes_pt`). Not placed: a `supporting` passage (it does not print the value), an
+  `input`-precision link (it has no box to draw in), a whole table, and anything on a rotated page. A table the OCR model read is
   always a whole table: only the PDF's own text yields cells (`transcription/native.py`).
-- **Only where the printing and its surroundings print once.** The characters whose middle lies in the anchor's box,
+- **Repeated printings and surroundings (amended 2026-12-07).** The characters whose middle lies in the anchor's box,
   within 1 pt (every box of a block printed in several places), are compared with the segment's text after both are folded: no
   white space, hyphens or NULs, since two readers break lines differently; ligatures unfolded; one quotation mark.
-  The value is placed only if its folded text with 8 folded characters on each side occurs exactly once among them.
-  If that occurs more than once, the surroundings are doubled until it is unique or they are the whole text. Where
-  the text ends before 8 characters, nothing else may print before, or after, under the box. No match, two matches
-  or an unanchored edge leaves the link without boxes. The match is never a search for the value alone.
+  The value is matched with 8 folded characters on each side, doubling surroundings until unique in the PDF window or
+  they reach the whole text. When a whole-text match still occurs more than once in the PDF window, each anchored match
+  is placed independently per occurrence rather than refused as `"printed twice"`. Where the text ends before 8
+  characters, nothing else may print before, or after, under the box. No match or an unanchored edge leaves that
+  occurrence without boxes. The match is never a search for the value alone.
 - **One box per printed line** where the PDF's characters place the value, from the boxes of the value's own
   characters (from the page image, below, one per printed word), and each must lie inside the anchor's
-  box within 2 pt, or none is written. A link with several spans gets boxes only if every span is placed.
+  box within 2 pt, or that occurrence gets none.
 - **Scanned pages first through a text layer the page image confirms.** A block the OCR model read is placed the same
   way when the PDF carries a text layer that prints the value and its surroundings as the model read them. The
   position is then the text layer's, and some scans carry one shifted against the image. So the page is rendered and
@@ -89,27 +95,28 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   each side edge. And each of the value's own boxes must lie on ink. A block counts as read from the PDF's own text
   only under the `native` or `hybrid` transcriber and with no crop; every other block is checked. A scan without a
   text layer, or a page with too few tokens to judge, is left to the page image.
-- **Scanned pages from the page image, where no text layer places the value** (amended 2026-11-10). A block the OCR
+- **Scanned pages from the page image, where no text layer places the value** (amended 2026-11-10, 2026-12-07). A block the OCR
   model read, of one box and not a table cell, that the rule above did not place is read once more, only for where
   its words print: its crop of the rendered page (the block's box and 2 pt around it, bordered in its own paper
   tone) goes to Tesseract, which returns words with their boxes. Canonical text stays the only text; the second
-  reading changes no value, span or anchor. Both readings are folded as above and aligned whole, and the value is
+  reading changes no value, span or anchor. Both readings are folded as above and aligned whole, and an occurrence is
   placed only if all of this holds:
-  - every alignment of the two readings within one edit of the best maps the value and 8 folded characters on each
-    side, unchanged, to the same characters of the second reading. A misreading away from the value is tolerated;
-    one at it, beside it, or that could be shifted onto it is not; a text edge must be an edge of the reading;
-  - the value is whole printed words in both readings, spelled alike character for character. A word's box says
+  - the folded occurrence with 8 folded characters on each side is widened (doubling context until unique in the second
+    reading or reaching the whole block), and every alignment of the two readings within one edit of the best maps that
+    slice, unchanged, to the same characters of the second reading. A misreading away from the value is tolerated;
+    one at it, beside it, missing/extra copies, swapped two-column reading order, or anything that could be shifted
+    onto it is not; a text edge must be an edge of the reading;
+  - the value is whole printed words in both readings, spelled alike character for character (preventing substring
+    matches such as `42` inside `a42b` or `red` inside `hundred`). A word's box says
     nothing of where a comma, a quotation mark, a hyphen at a line end or a syllable inside it ends, so a value
     that leaves any of them out keeps its block mark;
-  - the value's folded letters occur once in the text and once in the reading, inside a longer word and across
-    words included. Aligned text cannot tell two printings of the same letters apart when the two readers took
-    the block in different orders, and a reader that breaks words apart differently can make a whole word of
-    either, so a value whose letters repeat is never chosen by position;
+  - genuine repeated whole words that align unambiguously in reading order across both readings are each placed
+    independently (per-occurrence partial success, up to 64 marks total), rather than refused as `"printed twice"`;
   - the reading is in the order of its places: every word box lies in the crop, the words of a line overlap
     vertically, and the middles of the words rise along each line and of the lines down the crop. Each of the
     value's word boxes, grown by one pixel (a third of a point: Tesseract's boxes shave the outermost ink), lies
-    inside the crop and clear of every other word's box. A touch between two boxes refuses the values beside it,
-    not their block. Nothing here shows the block to be one column, which is why the letters must occur once.
+    inside the crop and clear of every other word's box. A touch between two boxes refuses only the occurrence beside it,
+    not its block or validly isolated sibling occurrences.
 
   The mark is those words' own measured boxes, one per printed word, never split, joined or interpolated, at most
   64, their areas together under nine tenths of the crop's, and inside the anchor's box within 2 pt. Anything else
@@ -117,15 +124,16 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   than 30 seconds (it is not tried again), and a block not yet read when less than 30 of a placement call's 120
   seconds are left. The reason counted is then the page image's, under `scan:`, in place of the text layer's.
   Without Tesseract and its four language models installed nothing is read and nothing else changes.
-- **Checked again and drawn by Studio.** `EvidenceLink.valueBoxes` carries the boxes. Studio draws them for every
-  placed value, the selected or hovered one stronger, inside the anchor's mark, and only if every box lies inside one
-  occurrence of the anchor; otherwise it draws none. A block that holds a value mark recedes to a faint fill, so a
+- **Checked again and drawn by Studio.** `EvidenceLink.valueBoxes` and `EvidenceLink.alternativeBoxes` carry the
+  boxes. Studio draws them for every placed occurrence, the active occurrence stronger, inside each anchor's mark, and
+  only if a box lies inside its occurrence of the anchor. A block that holds a value mark recedes to a faint fill, so a
   page reads by its values without a selection. The anchor's mark stays the button and the accessible name; a value
-  mark is a pointer shortcut that selects its own value, not announced. A block whose every value has a value mark
+  mark is a pointer shortcut that selects its own value and occurrence, not announced. A block whose every value has a value mark
   takes no pointer, so each value has one pointer target; the keyboard still reaches the block. Studio still locates
   nothing by text
   ([0005](0005-parsed-document-v2-canonical-content-stream.md)).
-- **Never shown to a model, written once.** The correction context strips the boxes as it strips `location`. The
+- **Never shown to a model, written once.** The correction context strips the boxes (`value_boxes_pt` and
+  `alternative_boxes_pt`) as it strips `location`. The
   field is optional and additive: links with and without it are read alike, and no method version or DBOS patch
   guards it, as for `location` in 0029.
 - **The gate.** Fast tests place values on PDFs generated in the test, whose positions the generator knows: a value

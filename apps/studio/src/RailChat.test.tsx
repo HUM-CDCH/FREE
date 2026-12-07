@@ -5,6 +5,7 @@ import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import RailChat, { type RailChatProps } from './RailChat'
+import SchemaConversation from './SchemaConversation'
 import { useSchemaChat, type HeardRequest } from './useSchemaChat'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
 import { createSchemaEditorController, type SchemaEditorController } from './currentSchemaRevision'
@@ -515,5 +516,255 @@ describe('changes to the results (ADR 0035)', () => {
     const blocked = screen.getByRole('region', { name: 'Run extraction again' })
     expect(within(blocked).getByText('Another extraction is running.')).toBeVisible()
     expect(within(blocked).getByRole('button', { name: /Re-run extraction/ })).toBeDisabled()
+  })
+})
+
+describe('auto-resize chat composers (#490)', () => {
+  function setBoxHeight(element: HTMLElement, clientHeight: number, scrollHeight = clientHeight) {
+    Object.defineProperty(element, 'clientHeight', { configurable: true, value: clientHeight })
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: scrollHeight })
+  }
+
+  it('starts at 1 row with leading-5, matching mirror caps, and no height transition across all surfaces', () => {
+    const schema = schemaWithFields()
+    // 1. StepCardView dismiss option (sayInCard -> py-1, cap 4 = 88px, .chat-composer + focus-within:border-accent)
+    const view = render(<Harness schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+      recordScope={{ value: 'records', onChange: vi.fn() }} run={{ start: vi.fn(), available: true, unavailableReason: null }} />)
+    const cardInput = screen.getByRole('textbox', { name: 'Something else? Say what to do instead…' }) as HTMLTextAreaElement
+    expect(cardInput.rows).toBe(1)
+    expect(cardInput.className).toContain('leading-5')
+    expect(cardInput.className).toContain('py-1')
+    expect(cardInput.className).toContain('chat-composer-cap-4')
+    expect(cardInput.className).not.toMatch(/\btransition\b/)
+    const cardWrapper = cardInput.closest('.chat-composer')
+    expect(cardWrapper).not.toBeNull()
+    expect(cardWrapper!.className).toContain('focus-within:border-accent')
+    expect(cardWrapper!.querySelector('span[aria-hidden="true"]')!.className).toContain('pt-1')
+    expect(cardWrapper!.querySelector('span[aria-hidden="true"]')!.className).toContain('leading-5')
+    const cardMirror = cardInput.previousElementSibling as HTMLElement
+    expect(cardMirror).toHaveAttribute('aria-hidden', 'true')
+    expect(cardMirror.className).toContain('overflow-hidden')
+    expect(cardMirror.className).toContain('py-1')
+    expect(cardMirror.className).toContain('chat-composer-cap-4')
+
+    // 2. Full mode in ChatDrawer (py-2, cap 6 = 136px, drawer box pl-4 pr-2 py-2)
+    fireEvent.click(within(screen.getByRole('region', { name: 'Run extraction' })).getByRole('button', { name: 'Not yet' }))
+    const fullInput = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
+    expect(fullInput.rows).toBe(1)
+    expect(fullInput.className).toContain('leading-5')
+    expect(fullInput.className).toContain('py-2')
+    expect(fullInput.className).toContain('chat-composer-cap-6')
+    const fullMirror = fullInput.previousElementSibling as HTMLElement
+    expect(fullMirror.className).toContain('overflow-hidden')
+    expect(fullMirror.className).toContain('py-2')
+    expect(fullMirror.className).toContain('chat-composer-cap-6')
+    const drawerComposerBox = fullInput.closest('.chat-composer')!
+    expect(drawerComposerBox.className).toContain('pl-4 pr-2 py-2')
+
+    // 3. Step mode (py-2, cap 5 = 116px)
+    view.rerender(<Harness mode="step" schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+      recordScope={{ value: 'records', onChange: vi.fn() }} run={{ start: vi.fn(), available: true, unavailableReason: null }} />)
+    const stepInput = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
+    expect(stepInput.rows).toBe(1)
+    expect(stepInput.className).toContain('py-2')
+    expect(stepInput.className).toContain('chat-composer-cap-5')
+    const stepMirror = stepInput.previousElementSibling as HTMLElement
+    expect(stepMirror.className).toContain('chat-composer-cap-5')
+
+    // 4. SchemaConversation (py-2, cap 6 = 136px, flexible ChatDrawer without bar, bg-accent Send)
+    cleanup()
+    function SchemaConversationHarness() {
+      const chat = useSchemaChat({ schema })
+      return <SchemaConversation chat={{ ...chat, drawerOpen: true }} />
+    }
+    const { container } = render(<SchemaConversationHarness />)
+    const schemaInput = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
+    expect(schemaInput.rows).toBe(1)
+    expect(schemaInput.className).toContain('py-2')
+    expect(schemaInput.className).toContain('chat-composer-cap-6')
+    expect((schemaInput.previousElementSibling as HTMLElement).className).toContain('chat-composer-cap-6')
+    const drawer = container.firstElementChild as HTMLElement
+    expect(drawer.className).toContain('min-h-[max(40%,12rem)]')
+    expect(drawer.className).toContain('max-h-[75%]')
+    const transcript = screen.getByRole('region', { name: 'Conversation' }).querySelector('.overflow-y-auto')!
+    expect(transcript.className).toContain('min-h-16')
+    const sendButton = screen.getByRole('button', { name: 'Send' })
+    expect(sendButton.className).toContain('bg-accent')
+    expect(sendButton.className).not.toContain('bg-green')
+    expect(sendButton.className).toContain('h-9 w-10')
+    expect(sendButton.querySelector('svg')).not.toBeNull()
+  })
+
+  it('grows the CSS grid mirror with multi-line input, scrolls internally when capped, and resets to 1 row on submit', () => {
+    const send = vi.fn()
+    function Composer() {
+      const chat = useSchemaChat({ schema: schemaWithFields() })
+      return <RailChat schema={schemaWithFields()} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+        chat={{ ...chat, send: async (...args) => { send(...args); chat.setInput('') } }} />
+    }
+    render(<Composer />)
+    const input = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
+    const mirror = input.previousElementSibling as HTMLElement
+    expect(mirror.textContent).toBe('\u200b')
+    expect(input.style.overflowY).toBe('hidden')
+
+    setBoxHeight(input, 136, 176)
+    fireEvent.change(input, { target: { value: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7' } })
+    expect(mirror.textContent).toBe('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\u200b')
+    expect(input.style.overflowY).toBe('auto')
+
+    // Clearing on submit resets immediately to 1 row and hides internal overflow.
+    setBoxHeight(input, 36, 36)
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(send).toHaveBeenCalledOnce()
+    expect(input).toHaveValue('')
+    expect(mirror.textContent).toBe('\u200b')
+    expect(input.style.overflowY).toBe('hidden')
+  })
+
+  it('ignores Enter during IME composition (isComposing and keyCode 229) across all composers', () => {
+    // 1. RailChat preSchema (in StepCardView and standalone)
+    const schema = createSchemaEditorController(testSchemaPersistence())
+    const view = render(<Harness schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()} onGenerate={vi.fn()} />)
+    const preInput = screen.getByRole('textbox')
+    fireEvent.change(preInput, { target: { value: 'Focus on names' } })
+    fireEvent.keyDown(preInput, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(preInput, { key: 'Enter', keyCode: 229 })
+    expect(preInput).toHaveValue('Focus on names')
+    fireEvent.keyDown(preInput, { key: 'Enter' })
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(screen.getByText('Focus on names')).toBeInTheDocument()
+
+    // 2. RailChat template editing
+    const send = vi.fn(async () => {})
+    function EditComposer() {
+      const chat = useSchemaChat({ schema: schemaWithFields() })
+      return <RailChat schema={schemaWithFields()} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+        chat={{ ...chat, send }} />
+    }
+    view.rerender(<EditComposer />)
+    const editInput = screen.getByPlaceholderText('Describe a change to the template…')
+    fireEvent.change(editInput, { target: { value: 'Add date' } })
+    fireEvent.keyDown(editInput, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(editInput, { key: 'Enter', keyCode: 229 })
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.keyDown(editInput, { key: 'Enter' })
+    expect(send).toHaveBeenCalledOnce()
+
+    // 3. SchemaConversation
+    send.mockClear()
+    function SchemaConv() {
+      const chat = useSchemaChat({ schema: schemaWithFields() })
+      return <SchemaConversation chat={{ ...chat, drawerOpen: true, send }} />
+    }
+    cleanup()
+    render(<SchemaConv />)
+    const convInput = screen.getByPlaceholderText('Describe a change to the template…')
+    fireEvent.change(convInput, { target: { value: 'Add place' } })
+    fireEvent.keyDown(convInput, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(convInput, { key: 'Enter', keyCode: 229 })
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.keyDown(convInput, { key: 'Enter' })
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it('gives Send and Stop matching dimensions and SVG glyphs in both StepCardView and ChatDrawer', () => {
+    const schema = schemaWithFields()
+    function Busy({ loading, inCard }: { loading: boolean; inCard: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return <RailChat schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+        recordScope={inCard ? { value: 'records', onChange: vi.fn() } : undefined}
+        run={inCard ? { start: vi.fn(), available: true, unavailableReason: null } : null}
+        chat={{ ...chat, loading }} />
+    }
+    // In StepCardView (sayInCard -> size-7)
+    const view = render(<Busy loading={false} inCard />)
+    const cardSend = screen.getByRole('button', { name: 'Send' })
+    expect(cardSend.className).toContain('size-7')
+    expect(cardSend.querySelector('svg')).not.toBeNull()
+    expect(cardSend.textContent).toBe('')
+    view.rerender(<Busy loading inCard />)
+    const cardStop = screen.getByRole('button', { name: 'Stop template edit request' })
+    expect(cardStop.className).toContain('size-7')
+    expect(cardStop.querySelector('svg')).not.toBeNull()
+    expect(cardStop.textContent).toBe('')
+
+    // In ChatDrawer (h-9 w-10)
+    view.rerender(<Busy loading={false} inCard={false} />)
+    const drawerSend = screen.getByRole('button', { name: 'Send' })
+    expect(drawerSend.className).toContain('h-9 w-10')
+    expect(drawerSend.querySelector('svg')).not.toBeNull()
+    expect(drawerSend.textContent).toBe('')
+    view.rerender(<Busy loading inCard={false} />)
+    const drawerStop = screen.getByRole('button', { name: 'Stop template edit request' })
+    expect(drawerStop.className).toContain('h-9 w-10')
+    expect(drawerStop.querySelector('svg')).not.toBeNull()
+    expect(drawerStop.textContent).toBe('')
+
+    // SchemaConversation Stop parity (h-9 w-10 + StopGlyph)
+    cleanup()
+    function BusySchemaConversation() {
+      const chat = useSchemaChat({ schema })
+      return <SchemaConversation chat={{ ...chat, drawerOpen: true, loading: true }} />
+    }
+    render(<BusySchemaConversation />)
+    const convStop = screen.getByRole('button', { name: 'Stop template edit request' })
+    expect(convStop.className).toContain('h-9 w-10')
+    expect(convStop.querySelector('svg')).not.toBeNull()
+    expect(convStop.textContent).toBe('')
+  })
+
+  it('keeps the transcript anchored to bottom within 24px on growth, preserves scrollTop when scrolled up, and calls scrollIntoView in StepCardView', () => {
+    const schema = schemaWithFields()
+    const view = render(<Harness schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()} />)
+    const transcript = screen.getByRole('region', { name: 'Conversation' }).querySelector('.overflow-y-auto') as HTMLElement
+    const input = screen.getByPlaceholderText('Describe a change to the template…') as HTMLTextAreaElement
+
+    // Establish initial 1-row height, then grow near bottom (within 24px -> anchors to bottom)
+    setBoxHeight(input, 36)
+    fireEvent.change(input, { target: { value: 'a' } })
+    Object.defineProperty(transcript, 'scrollHeight', { configurable: true, value: 500 })
+    Object.defineProperty(transcript, 'clientHeight', { configurable: true, value: 200 })
+    transcript.scrollTop = 285
+    setBoxHeight(input, 56)
+    fireEvent.change(input, { target: { value: 'a\nb' } })
+    expect(transcript.scrollTop).toBe(500)
+
+    // Scrolled up (> 24px from bottom -> preserves scrollTop)
+    transcript.scrollTop = 100
+    setBoxHeight(input, 76)
+    fireEvent.change(input, { target: { value: 'a\nb\nc' } })
+    expect(transcript.scrollTop).toBe(100)
+
+    // In StepCardView, calls scrollIntoView({ block: 'nearest' }) on growth
+    view.rerender(<Harness schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+      recordScope={{ value: 'records', onChange: vi.fn() }} run={{ start: vi.fn(), available: true, unavailableReason: null }} />)
+    const cardInput = screen.getByRole('textbox', { name: 'Something else? Say what to do instead…' }) as HTMLTextAreaElement
+    setBoxHeight(cardInput, 28)
+    fireEvent.change(cardInput, { target: { value: 'x' } })
+    const scrollIntoView = vi.fn()
+    cardInput.scrollIntoView = scrollIntoView
+    setBoxHeight(cardInput, 48)
+    fireEvent.change(cardInput, { target: { value: 'x\ny' } })
+    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' })
+  })
+
+  it('bounds an unfolded StepCardView with a viewport-relative max-height in step mode instead of an unresolved percentage', () => {
+    const schema = schemaWithFields()
+    const view = render(<Harness mode="full" schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+      recordScope={{ value: null, onChange: vi.fn() }} />)
+    const fullCard = screen.getByRole('region', { name: 'One record or many?' })
+    expect(fullCard.className).toContain('max-h-[60%]')
+    expect(fullCard.className).toContain('overflow-y-auto')
+    expect(fullCard.className).toContain('shrink-0')
+
+    view.rerender(<Harness mode="step" schema={schema} sourceDocumentName="letters.pdf" latest={null} onShowView={vi.fn()}
+      recordScope={{ value: null, onChange: vi.fn() }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Show the One record or many? step' }))
+    const stepCard = screen.getByRole('region', { name: 'One record or many?' })
+    expect(stepCard.className).toContain('max-h-[50dvh]')
+    expect(stepCard.className).not.toContain('max-h-[60%]')
+    expect(stepCard.className).toContain('overflow-y-auto')
+    expect(stepCard.className).toContain('shrink-0')
   })
 })

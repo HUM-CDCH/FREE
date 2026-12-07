@@ -41,7 +41,7 @@ def test_normalized_values_keep_the_raw_source_and_offsets(printed):
 
 @pytest.mark.parametrize(("printed", "value"), [
     ("03/08/2024", "2024-03-08"), ("8 marzo 24", "2024-03-08"), ("8 marzo 2025", "2024-03-08"),
-    ("2024-02-31", "2024-02-31"), ("8 marzo 2024; March 8, 2024", "2024-03-08"),
+    ("2024-02-31", "2024-02-31"),
     ("18 marzo 2024", "2024-03-08"), ("8 marzo 20240", "2024-03-08")])
 def test_unprovable_iso_dates_stay_ungrounded_even_when_the_verifier_chose_the_passage(printed, value):
     result = article(passages([printed + ". Amount 1,25."]), date=value)
@@ -49,6 +49,17 @@ def test_unprovable_iso_dates_stay_ungrounded_even_when_the_verifier_chose_the_p
     assert all(e["path"][-1] != "day" for e in result["evidence"])
     assert ["records", 0, "day"] in result["ungrounded"]
     assert any(i["code"] == "normalized_date_unlocated" and i["path"] == ["records", 0, "day"] for i in result["issues"])
+
+
+def test_repeated_supported_dates_locate_all_occurrences():
+    text = "8 marzo 2024; March 8, 2024. Amount 1,25."
+    result = article(passages([text]), date="2024-03-08")
+    link = next(e for e in result["evidence"] if e["path"][-1] == "day")
+    assert link["location"] == {
+        "spans": [{"segment": "p1_s0", "start": 0, "end": 12}],
+        "alternatives": [[{"segment": "p1_s0", "start": text.index("March 8, 2024"), "end": text.index("March 8, 2024") + len("March 8, 2024")}]],
+        "raw": "8 marzo 2024",
+    }
 
 
 def test_date_link_stays_in_the_verifiers_chosen_cell():

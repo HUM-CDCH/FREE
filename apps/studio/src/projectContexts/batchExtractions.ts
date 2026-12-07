@@ -1,8 +1,12 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import { ensureModelKeysSent } from '../modelKeys/modelKeyHandoff'
 import {
+  batchExtractionEstimateRequestSchema,
+  batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
   projectExtractionsResponseSchema,
+  type BatchExtractionEstimateRequest,
+  type BatchExtractionEstimateResponse,
 } from '../../shared/batchExtraction.contract'
 import {
   batchSchemaSuggestionErrorResponseSchema,
@@ -83,6 +87,24 @@ export async function listProjectExtractions(projectContextId: string, signal?: 
 /** The read's latest Extractions, as the chat takes them. */
 export const projectLatest = ({ latestExtractions, reviewedExtractions, newestExtractionIds }: Awaited<ReturnType<typeof listProjectExtractions>>) =>
   ({ extractions: latestExtractions, reviewed: reviewedExtractions, newest: newestExtractionIds })
+
+/** Pre-start wall-clock duration estimate for a candidate Batch Extraction selection. */
+export async function estimateBatchExtraction(
+  request: BatchExtractionEstimateRequest,
+  signal?: AbortSignal,
+): Promise<BatchExtractionEstimateResponse> {
+  return batchExtractionEstimateResponseSchema.parse(
+    await read('/api/batch-extractions/estimate', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify(batchExtractionEstimateRequestSchema.parse(request)),
+      signal,
+    }),
+  )
+}
 
 /**
  * Opens one Batch Extraction over the researcher's selection. The server owns

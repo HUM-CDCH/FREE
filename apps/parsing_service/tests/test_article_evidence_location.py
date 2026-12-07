@@ -46,8 +46,7 @@ def printed(candidate, value) -> str | None:
     (1, "1,000 m", None),                                      # a decimal and a thousands reading: ambiguous
     (18, "18.5mm", None), (18, "118, 185 and 3.18", None), (18, "eighteen", None), (True, "1 site", None),
     (5, "pH7.5 buffer", None), (5, "v1.5", None), (5, "A1.5", None), (3, "a2.3", None),  # a fraction glued to a word
-    (18, "18 then 18", None), (18, "18 then 18.0", None), (18, "18,0 or 18.00", None),
-    (18.0, "18 and 18,0", None), (18, "18 and 18.000", None),  # repeated printings: none is the value's
+    (18, "18 and 18.000", None),  # ambiguous thousands vs decimal reading: never located
     (1937, "12.3.1937 and 1937", None), (18, "18,20,22 and 18", None),  # a date or a list prints each part
     # A separator spaced by text extraction (`0 . 02`) leaves one number or several: each reading is printed there, and
     # none is located on it.
@@ -75,10 +74,29 @@ def test_a_number_is_located_only_at_its_one_unambiguous_printing(value, text, e
     assert printed(_Candidate(passages([text])[0]), value) == expected
 
 
-def test_a_string_is_located_only_where_it_is_printed_once():
+@pytest.mark.parametrize("value,text,expected", [
+    (18, "18 then 18", ["18", "18"]),
+    (18, "18 then 18.0", ["18", "18.0"]),
+    (18, "18,0 or 18.00", ["18,0", "18.00"]),
+    (18.0, "18 and 18,0", ["18", "18,0"]),
+])
+def test_repeated_unambiguous_numbers_locate_all_occurrences(value, text, expected):
+    location = _location(_Candidate(passages([text])[0]), value)
+    assert location is not None
+    all_spans = [*location["spans"], *sum(location["alternatives"], [])]
+    assert [text[s["start"]:s["end"]] for s in all_spans] == expected
+    assert location["raw"] == expected[0]
+
+
+def test_a_string_locates_all_clean_printings_and_refuses_substrings():
     assert _location(_Candidate(passages(["Survey site:  Cedar Bay"])[0]), "Cedar Bay") == {
         "spans": [{"segment": "p1_s0", "start": 14, "end": 23}], "raw": "Cedar Bay"}
-    assert printed(_Candidate(passages(["Cedar Bay, then cedar  bay"])[0]), "Cedar Bay") is None
+    repeated = _location(_Candidate(passages(["Cedar Bay, then cedar  bay"])[0]), "Cedar Bay")
+    assert repeated == {
+        "spans": [{"segment": "p1_s0", "start": 0, "end": 9}],
+        "alternatives": [[{"segment": "p1_s0", "start": 16, "end": 26}]],
+        "raw": "Cedar Bay",
+    }
     assert printed(_Candidate(passages(["Cedar Bayou"])[0]), "Cedar Bay") is None
 
 
@@ -146,14 +164,23 @@ def test_a_cell_without_a_box_links_its_segment_but_locates_the_value_in_the_cel
     assert links[0].location == {"spans": [{"segment": "p1_s0", "start": cell.start, "end": cell.end}], "raw": "37"}
 
 
-@pytest.mark.parametrize("text,quote,expected", [("Survey site: Cedar Bay north", "Survey site:", "Cedar Bay"),
-                                                   ("Site: Cedar Bay north, Cedar Bay south", "Cedar Bay south", None)])
-def test_a_quoted_link_is_located_from_its_value_never_its_quote(text, quote, expected):
+def test_a_quoted_link_is_located_from_its_value_never_its_quote():
     chat = CountingChat(lambda s, u, schema: {
-        claim: {"label": "E1", "quote": quote, "attribution": True} for claim in schema["properties"]})
-    links, _, issues = verify(passages([text]), {"site": "Cedar Bay"}, SCHEMA, chat, record=0, counter=WordCounter(),
-                              record_context="A", quoted=True)
-    assert not issues and (links[0].location and links[0].location["raw"]) == expected
+        claim: {"label": "E1", "quote": "Survey site:", "attribution": True} for claim in schema["properties"]})
+    links, _, issues = verify(passages(["Survey site: Cedar Bay north"]), {"site": "Cedar Bay"}, SCHEMA, chat,
+                               record=0, counter=WordCounter(), record_context="A", quoted=True)
+    assert not issues and links[0].location == {
+        "spans": [{"segment": "p1_s0", "start": 13, "end": 22}], "raw": "Cedar Bay"}
+    chat_rep = CountingChat(lambda s, u, schema: {
+        claim: {"label": "E1", "quote": "Cedar Bay south", "attribution": True} for claim in schema["properties"]})
+    text = "Site: Cedar Bay north, Cedar Bay south"
+    links_rep, _, issues_rep = verify(passages([text]), {"site": "Cedar Bay"}, SCHEMA, chat_rep,
+                                       record=0, counter=WordCounter(), record_context="A", quoted=True)
+    assert not issues_rep and links_rep[0].location == {
+        "spans": [{"segment": "p1_s0", "start": 6, "end": 15}],
+        "alternatives": [[{"segment": "p1_s0", "start": 23, "end": 32}]],
+        "raw": "Cedar Bay",
+    }
 
 
 def test_link_json_writes_the_shared_contract():

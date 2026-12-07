@@ -2,6 +2,8 @@ import { useEffect, useRef } from 'react'
 import ChatDrawer from './ChatDrawer'
 import { ChatLabel, ChatTranscript } from './SchemaChatParts'
 import { ProposalReviewBar } from './SchemaProposalReview'
+import AutoResizeTextarea from './ui/AutoResizeTextarea'
+import { SendGlyph, StopGlyph } from './ui/icons'
 import type { SchemaChat } from './useSchemaChat'
 
 export default function SchemaConversation({ chat }: { chat: SchemaChat }) {
@@ -24,16 +26,21 @@ export default function SchemaConversation({ chat }: { chat: SchemaChat }) {
           bar={pending ? <ProposalReviewBar proposal={pending} canApply={canApply} onApply={applyProposal} onDiscard={discardProposal} /> : undefined}
           composer={
             <>
-              <textarea className="min-w-0 flex-1 resize-none bg-transparent font-sans text-secondary leading-relaxed text-ink outline-none placeholder:text-ink-faint disabled:opacity-50" rows={3}
+              <AutoResizeTextarea maxLines={6}
                 placeholder="Describe a change to the template…" value={chat.input} disabled={chatBlocked}
                 onChange={(event) => chat.setInput(event.target.value)}
-                onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void chat.send(chat.input) } }} />
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                    event.preventDefault()
+                    void chat.send(chat.input)
+                  }
+                }} />
               {chatLoading ? (
-                <button type="button" className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-md bg-danger text-compact text-white outline-none hover:brightness-108"
-                  onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request">■</button>
+                <button type="button" className="grid h-9 w-10 shrink-0 cursor-pointer place-items-center rounded-control bg-danger text-compact text-white outline-none hover:brightness-108"
+                  onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request"><StopGlyph /></button>
               ) : (
-                <button type="button" className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-md bg-green text-compact text-white outline-none hover:brightness-108 disabled:opacity-40"
-                  aria-label="Send" disabled={!chat.input.trim() || chatBlocked} onClick={() => void chat.send(chat.input)}>↑</button>
+                <button type="button" className="grid h-9 w-10 shrink-0 cursor-pointer place-items-center rounded-control bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40"
+                  aria-label="Send" disabled={!chat.input.trim() || chatBlocked} onClick={() => void chat.send(chat.input)}><SendGlyph /></button>
               )}
             </>
           }>

@@ -3,12 +3,12 @@ import { randomUUID, createHash } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import type { z } from 'zod'
 import { pool as sharedPool, stableJson, withPoolClientTransaction } from 'db'
-import { extractionMethod, keiMethodOptions, canonicalIntent } from './extraction-method.js'
+import { extractionMethod, keiMethodOptions, canonicalIntent, modelChoice } from './extraction-method.js'
 import { parseExtractionSchema, type RecordScope, type SchemaNode } from './schema.js'
 import { keiRunOf } from './kei-handoff.js'
 import { durableAdoptSchema, durableCommandSchema, durableCorrectionSchema, durableHeadSchema,
   durableSelectionSchema, durableStatus, durableValueSchema, durableCellApprovalSchema, plannedRecords,
-  valueCheckSchema, type DurableHead, type DurableValue, type ResultPath } from './durable-contract.js'
+  valueCheckSchema, type DurableHead, type DurableStatus, type DurableValue, type ResultPath } from './durable-contract.js'
 import { cellNode, tableCellReview, type CellEdit } from './table-cell-review.js'
 import { correctionValueFits, fieldMeaning, adaptedCorrection, modelDigest, resolvedValue } from './durable-feedback.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
@@ -760,3 +760,115 @@ export async function collectDeletedDurableGraphs(statuses:(ids:readonly string[
 /** The successful write acknowledgement; its id names the correction, not the value. */
 export type DurableCellReceipt = Awaited<ReturnType<ReturnType<typeof createDurableRepository>['saveCellApproval']>>
 export type DurableCorrectionReceipt = Awaited<ReturnType<ReturnType<typeof createDurableRepository>['saveCorrection']>>
+
+export type ExtractionWorkflowMetadata = Readonly<{
+  workflowId: string
+  extractionId: string
+  batchExtractionId: string | null
+  projectContextId: string
+  schemaRevisionId: string
+  strategy: 'ARTICLE' | 'CATALOG'
+  modelProfile: string
+  artifactReference: string
+  artifactSha256: string
+  durableStatus: DurableStatus
+  recordsFinal: boolean
+  totalRecords: number | null
+  completedCaptures: number
+  totalCaptures: number
+}>
+
+export function modelProfileKey(models: unknown): string {
+  const chosen = modelChoice(models)
+  if (!chosen) return 'default'
+  return `fields=${chosen.fields ?? ''};reasoning=${chosen.reasoning ?? ''}`
+}
+
+function toWorkflowMetadata(row: {
+  workflowId: string
+  extractionId: string
+  batchExtractionId: string | null
+  projectContextId: string
+  schemaRevisionId: string
+  strategy: string
+  method: unknown
+  artifactReference: string
+  artifactSha256: string
+  intent: string
+  acknowledgement: string
+  totalRecords: number | null
+  completedCaptures: number
+  totalCaptures: number
+}): ExtractionWorkflowMetadata {
+  const method = row.method as { models?: unknown } | null | undefined
+  return {
+    workflowId: row.workflowId,
+    extractionId: row.extractionId,
+    batchExtractionId: row.batchExtractionId,
+    projectContextId: row.projectContextId,
+    schemaRevisionId: row.schemaRevisionId,
+    strategy: row.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE',
+    modelProfile: modelProfileKey(method?.models),
+    artifactReference: row.artifactReference,
+    artifactSha256: row.artifactSha256,
+    durableStatus: durableStatus({
+      intent: row.intent,
+      acknowledgement: row.acknowledgement,
+    } as DurableHead),
+    recordsFinal: row.totalRecords !== null,
+    totalRecords: row.totalRecords,
+    completedCaptures: row.completedCaptures,
+    totalCaptures: row.totalCaptures,
+  }
+}
+
+const METADATA_SELECT = `
+  SELECT a."workflowId", a."extractionId", e."batchExtractionId",
+    h."projectId" AS "projectContextId", sel."schemaRevisionId", h.strategy,
+    sel.method, sr."artifactReference", sr."artifactSha256",
+    h.intent, h.acknowledgement,
+    (SELECT jsonb_array_length(p.manifest->'units')::int
+       FROM extraction_runtime.plan p
+       WHERE p."extractionId" = h.id AND p.stage = 'unified-records'
+         AND p.manifest->>'selectionId' = h."selectionId"::text
+       ORDER BY p.generation DESC LIMIT 1) AS "totalRecords",
+    COALESCE((SELECT count(*) FILTER (WHERE o.id IS NOT NULL)::int
+       FROM extraction_runtime.capture c
+       LEFT JOIN extraction_runtime.checkpoint o ON o.id = c.id
+       WHERE c."extractionId" = h.id AND c."selectionId" = h."selectionId"), 0) AS "completedCaptures",
+    COALESCE((SELECT count(*)::int
+       FROM extraction_runtime.capture c
+       WHERE c."extractionId" = h.id AND c."selectionId" = h."selectionId"), 0) AS "totalCaptures"
+  FROM extraction_runtime.attempt a
+  JOIN extraction_runtime.head h ON h.id = a."extractionId" AND NOT h.deleted
+  JOIN public.extraction e ON e.id = h.id
+  JOIN extraction_runtime.selection sel ON sel.id = a."selectionId"
+  JOIN public."sourceRepresentationRevision" sr ON sr.id = h."sourceRevisionId"`
+
+/** Reads free_studio metadata for kei-extract workflow IDs so Studio can join DBOS queue timings in Node memory. */
+export async function readExtractionWorkflowMetadata(
+  workflowIds: readonly string[],
+  source: Pool = sharedPool,
+): Promise<ReadonlyMap<string, ExtractionWorkflowMetadata>> {
+  const unique = [...new Set(workflowIds)]
+  if (unique.length === 0) return new Map()
+  const { rows } = await source.query<Parameters<typeof toWorkflowMetadata>[0]>(
+    `${METADATA_SELECT} WHERE a."workflowId" = ANY($1::text[])`,
+    [unique],
+  )
+  return new Map(rows.map((row) => [row.workflowId, toWorkflowMetadata(row)]))
+}
+
+/** Reads active attempt metadata for every non-deleted member Extraction in the named Batch Extractions. */
+export async function readBatchAttemptMetadata(
+  batchExtractionIds: readonly string[],
+  source: Pool = sharedPool,
+): Promise<ReadonlyMap<string, ExtractionWorkflowMetadata>> {
+  const unique = [...new Set(batchExtractionIds)]
+  if (unique.length === 0) return new Map()
+  const { rows } = await source.query<Parameters<typeof toWorkflowMetadata>[0]>(
+    `${METADATA_SELECT} WHERE e."batchExtractionId" = ANY($1::uuid[]) AND h."attemptId" = a.id`,
+    [unique],
+  )
+  return new Map(rows.map((row) => [row.extractionId, toWorkflowMetadata(row)]))
+}

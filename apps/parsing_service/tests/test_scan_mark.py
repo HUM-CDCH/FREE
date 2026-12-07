@@ -101,40 +101,63 @@ def test_a_word_broken_at_a_line_end_is_placed_only_with_its_hyphen():
     assert scan(kept, lines).place([span(kept, "radio- carbon")]) == grown(lay(lines), "radio-", "carbon")
 
 
-@pytest.mark.parametrize("text, lines", [
-    ("prologue abcdefgh red ijklmnop bridge qrstuvwx red yzabcdef epilogue", None),  # other surroundings
-    ("prologue abcdefgh red ijklmnop bridge abcdefgh red ijklmnop epilogue", None),  # the same
-    ("prologue abcdefgh red ijklmnop bridge abcdefgh red ijklmnop epilogue",
-     ["prologue bridge abcdefgh red ijklmnop epilogue"]),  # one of them not read
-    ("prologue abcdefgh red ijklmnop epilogue",
-     ["prologue abcdefgh red ijklmnop abcdefgh red ijklmnop epilogue"]),  # one of them not in the text
-])
-def test_a_value_printed_twice_is_never_chosen_by_position(text, lines):
-    for nth in range(text.count(" red ")):
-        assert scan(text, lines).place([span(text, "red", nth)]) in ("printed twice", "read differently")
+def test_a_value_printed_twice_places_when_aligned_and_refuses_missing_or_extra_readings():
+    for text in (
+        "prologue abcdefgh red ijklmnop bridge qrstuvwx red yzabcdef epilogue",
+        "prologue abcdefgh red ijklmnop bridge abcdefgh red ijklmnop epilogue",
+    ):
+        words = lay([text])
+        reds = [word for word in words if word.text == "red"]
+        expected = [[(x0 - GROW_PX, y0 - GROW_PX, x1 + GROW_PX, y1 + GROW_PX)] for _, (x0, y0, x1, y1), _ in reds]
+        assert [scan(text).place([span(text, "red", nth)]) for nth in (0, 1)] == expected
+        placed, reason = scan(text).place_occurrences([[span(text, "red", 0)], [span(text, "red", 1)]])
+        assert reason is None and placed == expected
+    # Symmetric missing reading or extra reading in OCR remains refused as "read differently".
+    sym_missing_text = "prologue abcdefgh red ijklmnop abcdefgh red ijklmnop epilogue"
+    sym_missing_ocr = ["prologue abcdefgh red ijklmnop epilogue"]
+    assert [scan(sym_missing_text, sym_missing_ocr).place([span(sym_missing_text, "red", nth)]) for nth in (0, 1)] == [
+        "read differently", "read differently"]
+    # When context ("bridge") identifies which occurrence was dropped, the missing one is refused while the read one places.
+    missing_text = "prologue abcdefgh red ijklmnop bridge abcdefgh red ijklmnop epilogue"
+    missing_ocr = ["prologue bridge abcdefgh red ijklmnop epilogue"]
+    assert scan(missing_text, missing_ocr).place([span(missing_text, "red", 0)]) == "read differently"
+    assert scan(missing_text, missing_ocr).place([span(missing_text, "red", 1)]) == grown(lay(missing_ocr), "red")
+    extra_text = "prologue abcdefgh red ijklmnop epilogue"
+    extra_ocr = ["prologue abcdefgh red ijklmnop abcdefgh red ijklmnop epilogue"]
+    assert scan(extra_text, extra_ocr).place([span(extra_text, "red", 0)]) == "read differently"
 
 
-def test_two_printings_at_swapped_places_under_one_spelling_are_refused():
-    """Two columns in one box, the text by columns and the reader by rows, the second line of the first column and
-    the first of the second printing the same words: both readings are one string, so nothing in them tells the two
-    printings apart. Only a value printed once is placed."""
+def test_two_printings_in_swapped_columns_are_refused_while_aligned_repeats_place():
+    # Genuine repeated phrase in reading order places both occurrences.
     text = "left one aaaa abcdefgh amber ijklmnop abcdefgh amber ijklmnop right two bbbb"
     rows = ["left one aaaa abcdefgh amber ijklmnop", "abcdefgh amber ijklmnop right two bbbb"]
-    assert [scan(text, rows).place([span(text, "amber", nth)]) for nth in (0, 1)] == ["printed twice"] * 2
-    assert scan(text, rows).place([span(text, "one")]) == grown(lay(rows), "one")
+    words = lay(rows)
+    ambers = [(x0 - GROW_PX, y0 - GROW_PX, x1 + GROW_PX, y1 + GROW_PX) for w, (x0, y0, x1, y1), _ in words if w == "amber"]
+    assert [scan(text, rows).place([span(text, "amber", nth)]) for nth in (0, 1)] == [[ambers[0]], [ambers[1]]]
+    assert scan(text, rows).place([span(text, "one")]) == grown(words, "one")
+    # Two columns swapped in reading order: the surrounding context mismatches so both are refused.
+    col_text = "top1 abcdefgh amber ijklmnop bot1 top2 abcdefgh amber ijklmnop bot2"
+    swapped_rows = ["top2 abcdefgh amber ijklmnop bot2", "top1 abcdefgh amber ijklmnop bot1"]
+    assert [scan(col_text, swapped_rows).place([span(col_text, "amber", nth)]) for nth in (0, 1)] == [
+        "read differently", "read differently"]
 
 
-def test_the_same_letters_inside_a_longer_word_are_another_printing():
+def test_the_same_letters_inside_a_longer_word_keep_whole_word_safety():
     """Two columns in one box, the text by columns and the reader by rows. The right column prints `a42b`, which the
-    reader breaks into three words; the left prints `a 42 b`, which it runs into one. Both readings are one string
-    and each has `42` as a whole word once, at the other's place: only letters that occur once are safe."""
+    reader breaks into three words; the left prints `a 42 b`, which it runs into one. Whole-word boundary checking
+    still refuses placing the swapped `a42b` word, while clean whole-word occurrences place."""
     text = "L a 42 b a42b R"
-    words = [Word("L", (10, 20, 20, 40), (1, 1, 1, 1)), Word("a", (100, 20, 110, 40), (1, 1, 1, 1)),
-             Word("42", (113, 20, 133, 40), (1, 1, 1, 1)), Word("b", (136, 20, 146, 40), (1, 1, 1, 1)),
-             Word("a42b", (10, 70, 70, 90), (1, 1, 1, 2)), Word("R", (140, 70, 150, 90), (1, 1, 1, 2))]
-    assert Scan(text, words, (180, 110)).place([span(text, "42")]) == "printed twice"
+    swapped_words = [Word("L", (10, 20, 20, 40), (1, 1, 1, 1)), Word("a42b", (100, 20, 160, 40), (1, 1, 1, 1)),
+                     Word("a", (10, 70, 20, 90), (1, 1, 1, 2)), Word("42", (23, 70, 43, 90), (1, 1, 1, 2)),
+                     Word("b", (46, 70, 56, 90), (1, 1, 1, 2)), Word("R", (140, 70, 150, 90), (1, 1, 1, 2))]
+    assert Scan(text, swapped_words, (180, 110)).place([span(text, "42")]) == "not whole words"
+    aligned_words = [Word("L", (10, 20, 20, 40), (1, 1, 1, 1)), Word("a", (100, 20, 110, 40), (1, 1, 1, 1)),
+                     Word("42", (113, 20, 133, 40), (1, 1, 1, 1)), Word("b", (136, 20, 146, 40), (1, 1, 1, 1)),
+                     Word("a42b", (10, 70, 70, 90), (1, 1, 1, 2)), Word("R", (140, 70, 150, 90), (1, 1, 1, 2))]
+    assert Scan(text, aligned_words, (180, 110)).place([span(text, "42")]) == [(112, 19, 134, 41)]
     text = "opening hundred abcdefgh red ijklmnop closing"
-    assert scan(text).place([span(text, "red", 1)]) == "printed twice"
+    assert scan(text).place([span(text, "red", 0)]) == "not whole words"
+    assert scan(text).place([span(text, "red", 1)]) == grown(lay([text]), "red")
     assert scan(text).place([span(text, "hundred")]) == grown(lay([text]), "hundred")
 
 
@@ -372,15 +395,32 @@ def reader(monkeypatch):
 def test_a_value_on_a_scan_with_no_text_layer_is_placed_from_the_page_image(tmp_path, reader):
     pdf, passage, reader.words = scan_run(tmp_path, PARAGRAPH)
     link, late, twice = located(passage, "1962"), located(passage, "Ostia"), located(passage, "the")
+    # Also verify a multi-occurrence link on the scan places every occurrence.
+    first_the = passage.text.index(" the ") + 1
+    second_the = passage.text.index(" the ", first_the + 1) + 1
+    twice["location"]["alternatives"] = [[{"segment": passage.id, "start": second_the, "end": second_the + 3}]]
     assert place_links([link, late, twice], [passage], pdf) == {
-        "spans": 3, "placed": 1, "scan": 1, "scan: not whole words": 1, "scan: printed twice": 1}
+        "spans": 3, "placed": 2, "scan": 2, "scan: not whole words": 1}
     (box,) = link["value_boxes_pt"]
     assert_at(box, 72, 142, 5, 9)
     assert all(isinstance(value, float) and round(value, 2) == value for value in box)
-    assert "value_boxes_pt" not in late and "value_boxes_pt" not in twice  # they keep their block's mark
+    assert len(twice["value_boxes_pt"]) == 2
+    assert "value_boxes_pt" not in late  # keeps its block's mark
     x0, y0, x1, y1 = around([(72, 100 + 14 * n, text) for n, text in enumerate(PARAGRAPH)])
     assert reader.crops == [(round(y1 * SCALE) - round(y0 * SCALE) + 2 * MARGIN_PX,
                              round(x1 * SCALE) - round(x0 * SCALE) + 2 * MARGIN_PX)]  # the block's crop, read once
+
+
+def test_scan_per_occurrence_partial_success_keeps_isolated_occurrences():
+    words = lay(["opening abcdefgh amber ijklmnop", "bridge qrstuvwx amber yzabcdef"])
+    text = "opening abcdefgh amber ijklmnop bridge qrstuvwx amber yzabcdef"
+    # First "amber" touches an adjacent tall bracket; second "amber" is cleanly isolated.
+    x0, y0, x1, y1 = words[3].box
+    words[3] = Word("ijklmnop", (words[2].box[2] - 2, y0, x1, y1), words[3].line)
+    placed, reason = scan(text, words=words).place_occurrences([[span(text, "amber", 0)], [span(text, "amber", 1)]])
+    assert reason is None
+    assert placed == [[(words[6].box[0] - GROW_PX, words[6].box[1] - GROW_PX,
+                         words[6].box[2] + GROW_PX, words[6].box[3] + GROW_PX)]]
 
 
 def test_a_block_is_read_once_for_an_extractions_every_placement(tmp_path, reader):

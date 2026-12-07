@@ -7,6 +7,7 @@ import { assessmentNotes, checkFirst, forwardItems, reviewReason, type QueueItem
 import { type ReviewAction, fieldWords, rowText, stateLabel, reviewedValueSummary, type RailRow } from './reviewVocabulary'
 import { Button, Overline } from './ui'
 import { ReviewMoveLine } from './ReviewList'
+import { OccurrenceNav, type OccurrenceControl } from './ReviewRow'
 import { ApprovedGlyph, DoubtGlyph, EditedGlyph, EvidenceGlyph, RejectedGlyph, UndoGlyph } from './ui/icons'
 import ReviewedValueEditor from './ui/ReviewedValueEditor'
 import ReviewedValueDisplay, { type PartPick } from './ui/ReviewedValueDisplay'
@@ -19,7 +20,7 @@ const Kbd = ({ children }: { children: string }) =>
  * its Evidence, the decision and what comes next.
  */
 export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, blocked, current, part, recordLabel, editing, node,
-  headingRef, onDecide, onChoose, onEdit, onCancelEdit, onUndo, onNext, onPrevious, onGo, onTypedEdit, pick, order, notice, onKeep, canApproveWhole = true, canUndoWhole = true, locked = false }: {
+  headingRef, onDecide, onChoose, onEdit, onCancelEdit, onUndo, onNext, onPrevious, onGo, onTypedEdit, pick, order, notice, onKeep, canApproveWhole = true, canUndoWhole = true, locked = false, occurrence }: {
   article: boolean
   queue: readonly QueueItem[]
   /** Remaining unchecked top-level saved values, synchronized with the Results header. */
@@ -51,6 +52,8 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
   canUndoWhole?: boolean
   /** A decision is saving or the review is a saved one: decisions and moves wait, picking a part never does. */
   locked?: boolean
+  /** Cycling between repeated occurrences in the document when N >= 2. */
+  occurrence?: OccurrenceControl
 }) {
   const ownerDecided = current.kind !== 'to-check'
   const selectedDecided = part?.reviewable ? Boolean(part.approved) : ownerDecided
@@ -140,7 +143,14 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
         {current.kind === 'edited' && <p className="m-0 mt-1 text-secondary text-ink-muted [overflow-wrap:anywhere]">Original: <s>{rowText({value: current.extracted, disagreement: current.disagreement})}</s></p>}
       </div>
       {selectedDecided && !current.link && <p className="m-0 text-compact text-ink-muted">{current.kind === 'edited' ? 'No source linked.' : 'Source not found'}</p>}
-      {current.page !== null && <p className="m-0 flex items-center gap-1 text-compact font-semibold text-ink"><EvidenceGlyph />Page {current.page}</p>}
+      {occurrence && occurrence.total >= 2 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {current.page !== null && <p className="m-0 flex items-center gap-1 text-compact font-semibold text-ink"><EvidenceGlyph />Page {current.page}</p>}
+          <OccurrenceNav {...occurrence} />
+        </div>
+      ) : (
+        current.page !== null && <p className="m-0 flex items-center gap-1 text-compact font-semibold text-ink"><EvidenceGlyph />Page {current.page}</p>
+      )}
       <fieldset disabled={locked} className="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0">
         {!ownerDecided && !editing && current.disagreement && onChoose && <DisagreementChoice parts={current.disagreement} onChoose={onChoose}/>}
         {!ownerDecided && !editing && (

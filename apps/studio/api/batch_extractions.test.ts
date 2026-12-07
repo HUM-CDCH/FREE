@@ -1,13 +1,37 @@
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { strToU8 } from 'fflate'
+import type { WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import { KEI_EXTRACT_CONCURRENCY, KEI_PRIORITY, KEI_QUEUE } from 'extraction/kei-handoff'
+import type { ExtractionWorkflowMetadata } from 'extraction/durable'
 import { describe, expect, it, vi } from 'vitest'
 import type { ResearcherProjectStore } from 'db'
+import {
+  createCanonicalPackageStore,
+  packCanonicalPackage,
+} from '../../../packages/db/src/artifact-store.js'
+import { batchSelectionId } from '../../../packages/extraction/src/postgres-batches.js'
 import {
   ExtractionError,
   type BatchExtractionSnapshot,
   type ExtractionModule,
 } from 'extraction'
+import { apiHandlerName } from '../server/api-dispatcher.js'
+import {
+  CALIBRATION_TTL_MS,
+  calibrateDuration,
+  createExtractionQueueEstimator,
+  simulateExtractionQueue,
+  type CalibrationSample,
+} from './_extraction_queue.js'
 import { createResearcherApiHandlers } from './batch_extractions.js'
-import { batchExtractionResponseSchema } from '../shared/batchExtraction.contract.js'
+import {
+  batchExtractionEstimateResponseSchema,
+  batchExtractionResponseSchema,
+} from '../shared/batchExtraction.contract.js'
 
 const runtime = vi.hoisted(() => ({
   createResearcherExtractions: vi.fn(),
@@ -282,5 +306,595 @@ describe('/api/batch-extractions transport', () => {
     )
     expect(missing.status).toBe(404)
     expect(await missing.json()).toMatchObject({ error: { code: 'not_found' } })
+  })
+})
+
+describe('extraction queue calibration, 2-slot simulation, and /estimate', () => {
+  const NOW = Date.parse('2026-11-10T12:00:00.000Z')
+  const DOC_2 = '51000000-0000-4000-8001-000000000002'
+  const DOC_3 = '51000000-0000-4000-8001-000000000003'
+  const REF_1 = 'a'.repeat(64)
+  const REF_2 = 'b'.repeat(64)
+
+  const meta = (
+    overrides: Partial<ExtractionWorkflowMetadata> = {},
+  ): ExtractionWorkflowMetadata => ({
+    workflowId: 'kei-durable:ext-1:att-1',
+    extractionId: '51000000-0000-4000-8006-000000000001',
+    batchExtractionId: BATCH,
+    projectContextId: PROJECT,
+    schemaRevisionId: REVISION,
+    strategy: 'CATALOG',
+    modelProfile: 'default',
+    artifactReference: REF_1,
+    artifactSha256: REF_1,
+    durableStatus: 'RUNNING',
+    recordsFinal: false,
+    totalRecords: null,
+    completedCaptures: 0,
+    totalCaptures: 0,
+    ...overrides,
+  })
+
+  it('exports KEI_EXTRACT_CONCURRENCY = 2 matching parsing_service config and routes /estimate before :id', () => {
+    expect(KEI_EXTRACT_CONCURRENCY).toBe(2)
+    expect(apiHandlerName('/api/batch-extractions/estimate')).toBe('batch_extractions')
+  })
+
+  it('reads canonical package manifest size and page_count without reading markdown or pdf bytes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'free-extract-meta-'))
+    try {
+      const store = createCanonicalPackageStore(root)
+      const pdf = strToU8('%PDF-1.7\nfixture-bytes')
+      const pdfSha = createHash('sha256').update(pdf).digest('hex')
+      const markdown = '# Heading\n\nBody text in canonical markdown.\n'
+      const saved = await store.save(
+        packCanonicalPackage({
+          pdf,
+          document: {
+            schema_version: 'parsed_document.v2',
+            document: { content_sha256: pdfSha },
+            preprocessing: { preprocess_id: 'kei-exp:run-1:g1' },
+            page_count: 14,
+          },
+          markdown,
+        }),
+      )
+      const metadata = await store.readMetadata(saved.artifactReference)
+      expect(metadata).toEqual({
+        pageCount: 14,
+        markdownBytes: strToU8(markdown).byteLength,
+      })
+      expect(await store.readMetadata('f'.repeat(64))).toBeNull()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('calibrates duration in priority order: trial/exact -> project -> global (>=3) -> static fallback', () => {
+    const samples: CalibrationSample[] = [
+      {
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        ms: 63_000,
+        pageCount: 10,
+        markdownBytes: 10 * 1024,
+      },
+      {
+        projectContextId: PROJECT,
+        schemaRevisionId: '51000000-0000-4000-8004-000000000099',
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        ms: 123_000,
+        pageCount: 10,
+        markdownBytes: 10 * 1024,
+      },
+      {
+        projectContextId: '51000000-0000-4000-8000-000000000099',
+        schemaRevisionId: '51000000-0000-4000-8004-000000000099',
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        ms: 243_000,
+        pageCount: 10,
+        markdownBytes: 10 * 1024,
+      },
+    ]
+
+    const trial = calibrateDuration(samples, {
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      schemaStabilised: false,
+      pageCount: 5,
+      markdownBytes: 5 * 1024,
+    })
+    expect(trial).toEqual({ ms: 33_000, source: 'trial', sampleCount: 1 })
+
+    const projectMatch = calibrateDuration(samples, {
+      projectContextId: PROJECT,
+      schemaRevisionId: '51000000-0000-4000-8004-000000000088',
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      schemaStabilised: true,
+      pageCount: 5,
+      markdownBytes: 5 * 1024,
+    })
+    expect(projectMatch.source).toBe('project')
+    expect(projectMatch.sampleCount).toBe(2)
+
+    const globalMatch = calibrateDuration(samples, {
+      projectContextId: '51000000-0000-4000-8000-000000000777',
+      schemaRevisionId: '51000000-0000-4000-8004-000000000777',
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      pageCount: 5,
+      markdownBytes: 5 * 1024,
+    })
+    expect(globalMatch.source).toBe('global')
+    expect(globalMatch.sampleCount).toBe(3)
+
+    const fallback = calibrateDuration(samples.slice(0, 2), {
+      projectContextId: '51000000-0000-4000-8000-000000000777',
+      schemaRevisionId: '51000000-0000-4000-8004-000000000777',
+      strategy: 'ARTICLE',
+      modelProfile: 'default',
+      pageCount: 4,
+      markdownBytes: null,
+    })
+    expect(fallback).toEqual({ ms: 40_000, source: 'fallback', sampleCount: 0 })
+  })
+
+  it('simulates 2-slot kei-extract queue with interactive priority 1 ahead of batch 10, paused exclusions, and Catalog progress', () => {
+    const artifactMetaByRef = new Map([
+      [REF_1, { pageCount: 2, markdownBytes: 4096 }],
+      [REF_2, { pageCount: 2, markdownBytes: 4096 }],
+    ])
+    const samples: CalibrationSample[] = [
+      {
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        ms: 63_000,
+        pageCount: 2,
+        markdownBytes: 4096,
+      },
+      {
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        ms: 63_000,
+        pageCount: 2,
+        markdownBytes: 4096,
+      },
+      {
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        strategy: 'CATALOG',
+        modelProfile: 'default',
+        ms: 63_000,
+        pageCount: 2,
+        markdownBytes: 4096,
+      },
+    ]
+
+    const wfRunning1: WorkflowStatus = {
+      workflowID: 'kei-durable:run1:a1',
+      status: 'PENDING',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 40_000,
+      dequeuedAt: NOW - 30_000,
+    }
+    const wfRunning2: WorkflowStatus = {
+      workflowID: 'kei-durable:run2:a1',
+      status: 'PENDING',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 35_000,
+      dequeuedAt: NOW - 30_000,
+    }
+    const wfPaused: WorkflowStatus = {
+      workflowID: 'kei-durable:paused:a1',
+      status: 'ENQUEUED',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 25_000,
+    }
+    const wfBatchQueued: WorkflowStatus = {
+      workflowID: 'kei-durable:batchq:a1',
+      status: 'ENQUEUED',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 20_000,
+    }
+    const wfInteractiveQueued: WorkflowStatus = {
+      workflowID: 'kei-durable:interq:a1',
+      status: 'ENQUEUED',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      priority: KEI_PRIORITY.interactive,
+      createdAt: NOW - 5_000,
+    }
+
+    const metadataByWorkflowId = new Map<string, ExtractionWorkflowMetadata>([
+      [
+        wfRunning1.workflowID,
+        meta({
+          workflowId: wfRunning1.workflowID,
+          extractionId: '51000000-0000-4000-8006-000000000011',
+          recordsFinal: true,
+          totalRecords: 4,
+          completedCaptures: 2,
+          totalCaptures: 4,
+        }),
+      ],
+      [
+        wfRunning2.workflowID,
+        meta({
+          workflowId: wfRunning2.workflowID,
+          extractionId: '51000000-0000-4000-8006-000000000012',
+        }),
+      ],
+      [
+        wfPaused.workflowID,
+        meta({
+          workflowId: wfPaused.workflowID,
+          extractionId: '51000000-0000-4000-8006-000000000013',
+          durableStatus: 'PAUSED',
+        }),
+      ],
+      [
+        wfBatchQueued.workflowID,
+        meta({
+          workflowId: wfBatchQueued.workflowID,
+          extractionId: '51000000-0000-4000-8006-000000000014',
+        }),
+      ],
+      [
+        wfInteractiveQueued.workflowID,
+        meta({
+          workflowId: wfInteractiveQueued.workflowID,
+          extractionId: '51000000-0000-4000-8006-000000000015',
+        }),
+      ],
+    ])
+
+    const sim = simulateExtractionQueue({
+      nowMs: NOW,
+      liveWorkflows: [wfRunning1, wfRunning2, wfPaused, wfBatchQueued, wfInteractiveQueued],
+      metadataByWorkflowId,
+      samples,
+      artifactMetaByRef,
+      candidates: [
+        {
+          documentId: DOCUMENT,
+          projectContextId: PROJECT,
+          schemaRevisionId: REVISION,
+          strategy: 'CATALOG',
+          modelProfile: 'default',
+          schemaStabilised: false,
+          pageCount: 2,
+          markdownBytes: 4096,
+        },
+        {
+          documentId: DOC_2,
+          projectContextId: PROJECT,
+          schemaRevisionId: REVISION,
+          strategy: 'CATALOG',
+          modelProfile: 'default',
+          schemaStabilised: false,
+          pageCount: 2,
+          markdownBytes: 4096,
+        },
+      ],
+    })
+
+    // Running1 uses Catalog live progress (elapsed 30s, 2/4 captures -> 30s remaining, basis: 'progress')
+    expect(sim.byWorkflowId.get(wfRunning1.workflowID)?.basis).toBe('progress')
+    // Paused workflow is excluded from simulation
+    expect(sim.byWorkflowId.has(wfPaused.workflowID)).toBe(false)
+    // Interactive (priority 1, created later) goes ahead of Batch (priority 10)
+    expect(sim.byWorkflowId.get(wfInteractiveQueued.workflowID)?.queueAheadCount).toBe(0)
+    expect(sim.byWorkflowId.get(wfBatchQueued.workflowID)?.queueAheadCount).toBe(1)
+    // Candidate batch waits for the 2 queued workflows behind the 2 running slots
+    expect(sim.candidate?.estimatedQueueWaitMs).toBeGreaterThan(0)
+    expect(sim.candidate?.estimatedMs).toBeGreaterThan(sim.candidate!.estimatedQueueWaitMs)
+    expect(sim.candidate?.calibrationSource).toBe('trial')
+  })
+
+  it('reports remainingMs: 0 for an overdue running workflow so polling UIs can show "taking longer than estimated"', () => {
+    const artifactMetaByRef = new Map([[REF_1, { pageCount: 2, markdownBytes: 4096 }]])
+    const samples: CalibrationSample[] = [
+      {
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        strategy: 'ARTICLE',
+        modelProfile: 'default',
+        ms: 60_000,
+        pageCount: 2,
+        markdownBytes: 4096,
+      },
+    ]
+    const overdue: WorkflowStatus = {
+      workflowID: 'kei-durable:overdue:a1',
+      status: 'PENDING',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 120_000,
+      dequeuedAt: NOW - 90_000,
+    }
+    const sim = simulateExtractionQueue({
+      nowMs: NOW,
+      liveWorkflows: [overdue],
+      metadataByWorkflowId: new Map([
+        [
+          overdue.workflowID,
+          meta({
+            workflowId: overdue.workflowID,
+            strategy: 'ARTICLE',
+            extractionId: '51000000-0000-4000-8006-000000000099',
+          }),
+        ],
+      ]),
+      samples,
+      artifactMetaByRef,
+    })
+    expect(sim.byWorkflowId.get(overdue.workflowID)?.remainingMs).toBe(0)
+    expect(sim.byWorkflowId.get(overdue.workflowID)?.basis).toBe('calibration')
+  })
+
+  it('caches calibration for 5 minutes and never leaks filenames or document text', async () => {
+    let now = NOW
+    const completed: WorkflowStatus[] = [
+      {
+        workflowID: 'kei-durable:hist-1:att-1',
+        status: 'SUCCESS',
+        workflowName: 'extractDurableV1',
+        workflowClassName: '',
+        queueName: KEI_QUEUE.extract,
+        priority: KEI_PRIORITY.batch,
+        createdAt: NOW - 100_000,
+        dequeuedAt: NOW - 70_000,
+        completedAt: NOW - 10_000,
+      },
+    ]
+    const kei = {
+      listWorkflows: vi.fn(async (input: { status?: unknown }) =>
+        input.status === 'SUCCESS' ? completed : [],
+      ),
+    }
+    const readArtifactMetadata = vi.fn(async () => ({ pageCount: 3, markdownBytes: 6144 }))
+    const readWorkflowMetadata = vi.fn(async () =>
+      new Map<string, ExtractionWorkflowMetadata>([
+        ['kei-durable:hist-1:att-1', meta({ workflowId: 'kei-durable:hist-1:att-1' })],
+      ]),
+    )
+    const estimator = createExtractionQueueEstimator({
+      kei: () => kei as never,
+      readWorkflowMetadata,
+      readArtifactMetadata,
+      now: () => now,
+    })
+
+    const first = await estimator.estimatePreStart({
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOCUMENT, artifactReference: REF_1 }],
+    })
+    await estimator.estimatePreStart({
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOCUMENT, artifactReference: REF_1 }],
+    })
+
+    expect(first.calibrationSource).toBe('trial')
+    expect(first.totalPages).toBe(3)
+    expect(readArtifactMetadata).toHaveBeenCalledTimes(1)
+    expect(
+      kei.listWorkflows.mock.calls.filter(([arg]) => arg.status === 'SUCCESS'),
+    ).toHaveLength(1)
+
+    now += CALIBRATION_TTL_MS
+    await estimator.estimatePreStart({
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG',
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOCUMENT, artifactReference: REF_1 }],
+    })
+    expect(
+      kei.listWorkflows.mock.calls.filter(([arg]) => arg.status === 'SUCCESS'),
+    ).toHaveLength(2)
+  })
+
+  it('handles POST /api/batch-extractions/estimate including replay detection, force override, and paused live batches', async () => {
+    const estimator = {
+      estimatePreStart: vi.fn(async () => ({
+        available: true,
+        estimatedMs: 90_000,
+        estimatedQueueWaitMs: 30_000,
+        perDocumentMs: { [DOCUMENT]: 60_000 },
+        calibrationSource: 'project' as const,
+        sampleCount: 4,
+        documentCount: 1,
+        totalPages: 5,
+      })),
+      estimateLiveBatches: vi.fn(async () => ({
+        batchEstimates: new Map([
+          [
+            BATCH,
+            {
+              remainingMs: null,
+              estimatedTotalMs: null,
+              queueAheadCount: 0,
+              basis: 'paused' as const,
+              computedAt: '2026-11-10T12:00:00.000Z',
+            },
+          ],
+        ]),
+        memberEstimates: new Map(),
+      })),
+      countDocumentPages: vi.fn(async () => 5),
+    }
+
+    const pausedBatch: BatchExtractionSnapshot = {
+      ...batch,
+      executionStatus: 'RUNNING',
+      members: [{ ...batch.members[0]!, executionStatus: 'PAUSED' }],
+    }
+    const module = extractionModule({
+      readBatch: vi.fn(async () => pausedBatch),
+    })
+    runtime.createResearcherExtractions.mockReturnValue(module)
+
+    let replayedSelectionId: string | null = null
+    const handlers = createResearcherApiHandlers(
+      { researcherAccountId: ACCOUNT } as ResearcherProjectStore,
+      {
+        estimator,
+        configurations: { read: vi.fn(async () => null) },
+        readTargets: vi.fn(async () => ({
+          status: 'ok' as const,
+          schemaRevision: {
+            schemaRevisionId: REVISION,
+            recordScope: 'document' as const,
+            stabilised: true,
+          },
+          documents: [
+            {
+              sourceDocumentId: DOCUMENT,
+              sourceRepresentationRevisionId:
+                '51000000-0000-4000-8002-000000000001',
+              artifactReference: REF_1,
+              artifactSha256: REF_1,
+            },
+          ],
+        })),
+        selectionExists: vi.fn(async (_projectId, selId) => selId === replayedSelectionId),
+      },
+    )
+
+    const estimateReq = (body: unknown) =>
+      new Request('http://test/api/batch-extractions/estimate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+    // Invalid body -> 422
+    expect((await handlers.POST!(estimateReq({ projectContextId: 'bad' }))).status).toBe(422)
+
+    // Normal pre-start estimate (strategy omitted -> inferred from recordScope)
+    const freshRes = await handlers.POST!(
+      estimateReq({
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        sourceDocumentIds: [DOCUMENT],
+      }),
+    )
+    expect(freshRes.status).toBe(200)
+    expect(batchExtractionEstimateResponseSchema.parse(await freshRes.json())).toEqual({
+      available: true,
+      estimatedMs: 90_000,
+      estimatedQueueWaitMs: 30_000,
+      perDocumentMs: { [DOCUMENT]: 60_000 },
+      calibrationSource: 'project',
+      sampleCount: 4,
+      documentCount: 1,
+      totalPages: 5,
+    })
+
+    // Matching existing selectionId when !force -> replay with 0 ms
+    replayedSelectionId = batchSelectionId({
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [DOCUMENT],
+      method: { models: null, settings: { article: REFERENCE_ARTICLE } },
+    })
+    const replayRes = await handlers.POST!(
+      estimateReq({
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        sourceDocumentIds: [DOCUMENT],
+        strategy: 'ARTICLE',
+      }),
+    )
+    expect(replayRes.status).toBe(200)
+    expect(batchExtractionEstimateResponseSchema.parse(await replayRes.json())).toEqual({
+      available: true,
+      estimatedMs: 0,
+      estimatedQueueWaitMs: 0,
+      isReplay: true,
+      calibrationSource: 'replay',
+      sampleCount: 0,
+      documentCount: 1,
+      totalPages: 5,
+    })
+
+    // With force: true -> skips replay and returns fresh estimate
+    const forcedRes = await handlers.POST!(
+      estimateReq({
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        sourceDocumentIds: [DOCUMENT],
+        strategy: 'ARTICLE',
+        force: true,
+      }),
+    )
+    expect(forcedRes.status).toBe(200)
+    expect((await forcedRes.json()).isReplay).toBeUndefined()
+
+    // Live batch read includes paused basis when all unfinished members are PAUSED
+    const liveRead = batchExtractionResponseSchema.parse(
+      await (
+        await handlers.GET!(
+          new Request(
+            `http://test/api/batch-extractions/${BATCH}?projectContextId=${PROJECT}`,
+          ),
+        )
+      ).json(),
+    )
+    expect(liveRead.batchExtraction.estimate).toEqual({
+      remainingMs: null,
+      estimatedTotalMs: null,
+      queueAheadCount: 0,
+      basis: 'paused',
+      computedAt: '2026-11-10T12:00:00.000Z',
+    })
+
+    // Unknown projectContextId -> 404
+    const missingHandlers = createResearcherApiHandlers(
+      { researcherAccountId: ACCOUNT } as ResearcherProjectStore,
+      {
+        estimator,
+        readTargets: vi.fn(async () => null),
+      },
+    )
+    const missingRes = await missingHandlers.POST!(
+      estimateReq({
+        projectContextId: PROJECT,
+        schemaRevisionId: REVISION,
+        sourceDocumentIds: [DOC_3],
+      }),
+    )
+    expect(missingRes.status).toBe(404)
   })
 })

@@ -1,14 +1,23 @@
-import type { ResearcherProjectStore } from 'db'
+import {
+  db,
+  readBatchEstimateTargets,
+  type BatchEstimateTargets,
+  type ModelConfigurationStore,
+  type ResearcherProjectStore,
+} from 'db'
 import {
   ExtractionError,
   type BatchExtractionSnapshot,
   type ScheduleBatchResult,
 } from 'extraction'
 import {
+  batchExtractionEstimateRequestSchema,
+  batchExtractionEstimateResponseSchema,
   batchExtractionListResponseSchema,
   batchExtractionOpenResponseSchema,
   batchExtractionRequestSchema,
   batchExtractionResponseSchema,
+  type BatchExtractionLiveEstimate,
 } from '../shared/batchExtraction.contract.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
 import {
@@ -22,12 +31,38 @@ import {
   persistenceUnavailable,
 } from './_http.js'
 import { createResearcherExtractions } from './_extractions.js'
+import {
+  extractionQueueEstimator,
+  resolveBatchEstimateInput,
+  type ExtractionQueueEstimator,
+} from './_extraction_queue.js'
 import { methodRefusal } from './_method_refusals.js'
 
 const COLLECTION_ROUTE = '/api/batch-extractions'
+const ESTIMATE_ROUTE = '/api/batch-extractions/estimate'
 const ITEM_ROUTE = /^\/api\/batch-extractions\/([0-9a-f-]+)$/
 
-function batchDto(batch: BatchExtractionSnapshot) {
+export type BatchExtractionsDependencies = Readonly<{
+  estimator?: Pick<
+    ExtractionQueueEstimator,
+    'estimatePreStart' | 'estimateLiveBatches' | 'countDocumentPages'
+  >
+  configurations?: Pick<ModelConfigurationStore, 'read'>
+  readTargets?: (
+    researcherAccountId: string,
+    projectContextId: string,
+    schemaRevisionId: string,
+    sourceDocumentIds: readonly string[],
+  ) => Promise<BatchEstimateTargets | null>
+  selectionExists?: (projectContextId: string, selectionId: string) => Promise<boolean>
+}>
+
+function batchDto(
+  batch: BatchExtractionSnapshot,
+  batchEstimates?: ReadonlyMap<string, BatchExtractionLiveEstimate>,
+  memberEstimates?: ReadonlyMap<string, BatchExtractionLiveEstimate>,
+) {
+  const batchEstimate = batchEstimates?.get(batch.batchExtractionId)
   return {
     batchExtractionId: batch.batchExtractionId,
     projectContextId: batch.projectContextId,
@@ -39,16 +74,24 @@ function batchDto(batch: BatchExtractionSnapshot) {
     executionStatus: batch.executionStatus,
     createdAt: batch.createdAt.toISOString(),
     trial: batch.trial,
-    members: batch.members.map((member) => ({
-      extractionId: member.extractionId,
-      sourceDocumentId: member.sourceDocumentId,
-      sourceRepresentationRevisionId: member.sourceRepresentationRevisionId,
-      executionStatus: member.executionStatus,
-      reviewable: member.reviewable,
-      missingCount: member.missingCount,
-      completed: member.completed,
-      currentReview: member.currentReview && { ...member.currentReview, createdAt: member.currentReview.createdAt.toISOString() },
-    })),
+    members: batch.members.map((member) => {
+      const memberEstimate = memberEstimates?.get(member.extractionId)
+      return {
+        extractionId: member.extractionId,
+        sourceDocumentId: member.sourceDocumentId,
+        sourceRepresentationRevisionId: member.sourceRepresentationRevisionId,
+        executionStatus: member.executionStatus,
+        reviewable: member.reviewable,
+        missingCount: member.missingCount,
+        completed: member.completed,
+        currentReview: member.currentReview && {
+          ...member.currentReview,
+          createdAt: member.currentReview.createdAt.toISOString(),
+        },
+        ...(memberEstimate ? { estimate: memberEstimate } : {}),
+      }
+    }),
+    ...(batchEstimate ? { estimate: batchEstimate } : {}),
   }
 }
 
@@ -61,12 +104,31 @@ function unavailableUnlessNotFound(error: unknown, message: string): never {
 /** The HTTP boundary schedules durable work; it never waits for model execution. */
 export function createResearcherApiHandlers(
   store: ResearcherProjectStore,
+  dependencies: BatchExtractionsDependencies = {},
 ): Readonly<
   Record<string, (request: Request) => Response | Promise<Response>>
 > {
   const extractionModule = createResearcherExtractions(
     store.researcherAccountId,
   )
+  const estimator = dependencies.estimator ?? extractionQueueEstimator
+  const readTargets =
+    dependencies.readTargets ??
+    ((
+      researcherAccountId: string,
+      projectContextId: string,
+      schemaRevisionId: string,
+      sourceDocumentIds: readonly string[],
+    ) =>
+      readBatchEstimateTargets(
+        researcherAccountId,
+        projectContextId,
+        schemaRevisionId,
+        sourceDocumentIds,
+        db,
+      ))
+  const selectionExists = dependencies.selectionExists
+
   const open = async (request: Request) => {
     const parsed = batchExtractionRequestSchema.safeParse(
       await parseJsonRequest(request),
@@ -122,6 +184,130 @@ export function createResearcherApiHandlers(
     )
   }
 
+  const estimate = async (request: Request) => {
+    const parsed = batchExtractionEstimateRequestSchema.safeParse(
+      await parseJsonRequest(request),
+    )
+    if (!parsed.success)
+      throw new ApiError(422, 'invalid_request', 'The Batch Extraction estimate request is invalid.', {
+        details: boundedValidationDetails(
+          'request',
+          parsed.error.issues.map((issue) => ({
+            path: issue.path.map(String).join('.'),
+            message: issue.message,
+          })),
+        ),
+      })
+    const { projectContextId, schemaRevisionId, sourceDocumentIds, force } = parsed.data
+    const targets = await readTargets(
+      store.researcherAccountId,
+      projectContextId,
+      schemaRevisionId,
+      sourceDocumentIds,
+    ).catch((cause) => {
+      throw persistenceUnavailable(cause)
+    })
+    if (!targets) throw new ApiError(404, 'not_found', 'Project Context was not found.')
+    if (targets.status !== 'ok') {
+      throw new ApiError(
+        404,
+        'not_found',
+        targets.status === 'missing_schema' ? 'Schema Revision was not found.' : 'Source Document was not found.',
+      )
+    }
+
+    const strategy =
+      parsed.data.strategy ??
+      (targets.schemaRevision.recordScope === 'document'
+        ? 'ARTICLE'
+        : targets.schemaRevision.recordScope === 'records'
+          ? 'CATALOG'
+          : null)
+
+    if (strategy === null) {
+      const totalPages = await estimator
+        .countDocumentPages(targets.documents.map((doc) => doc.artifactReference))
+        .catch(() => 0)
+      return json(
+        batchExtractionEstimateResponseSchema.parse({
+          available: false,
+          estimatedMs: null,
+          estimatedQueueWaitMs: null,
+          calibrationSource: 'fallback',
+          sampleCount: 0,
+          documentCount: targets.documents.length,
+          totalPages,
+        }),
+        { headers: noStore },
+      )
+    }
+
+    let resolved: Awaited<ReturnType<typeof resolveBatchEstimateInput>>
+    try {
+      resolved = await resolveBatchEstimateInput({
+        researcherAccountId: store.researcherAccountId,
+        projectContextId,
+        schemaRevisionId,
+        strategy,
+        sourceDocumentIds,
+        force,
+        configurations: dependencies.configurations,
+        selectionExists,
+      })
+    } catch (error) {
+      const refused = methodRefusal(error)
+      if (refused) throw refused
+      throw error
+    }
+
+    if (resolved.replay) {
+      const totalPages = await estimator
+        .countDocumentPages(targets.documents.map((doc) => doc.artifactReference))
+        .catch(() => 0)
+      return json(
+        batchExtractionEstimateResponseSchema.parse({
+          available: true,
+          estimatedMs: 0,
+          estimatedQueueWaitMs: 0,
+          isReplay: true,
+          calibrationSource: 'replay',
+          sampleCount: 0,
+          documentCount: targets.documents.length,
+          totalPages,
+        }),
+        { headers: noStore },
+      )
+    }
+
+    const result = await estimator
+      .estimatePreStart({
+        projectContextId,
+        schemaRevisionId,
+        strategy,
+        modelProfile: resolved.modelProfile,
+        schemaStabilised: targets.schemaRevision.stabilised,
+        documents: targets.documents,
+      })
+      .catch(async () => {
+        const totalPages = await estimator
+          .countDocumentPages(targets.documents.map((doc) => doc.artifactReference))
+          .catch(() => 0)
+        return {
+          available: false,
+          estimatedMs: null,
+          estimatedQueueWaitMs: null,
+          calibrationSource: 'fallback' as const,
+          sampleCount: 0,
+          documentCount: targets.documents.length,
+          totalPages,
+        }
+      })
+
+    return json(batchExtractionEstimateResponseSchema.parse(result), {
+      headers: noStore,
+    })
+  }
+
   const dated = <T extends { createdAt: Date }>(extraction: T) => ({ ...extraction, createdAt: extraction.createdAt.toISOString() })
   const list = async (url: URL) => {
     const projectContextId = url.searchParams.get('projectContextId')
@@ -143,13 +329,20 @@ export function createResearcherApiHandlers(
     } catch (error) {
       unavailableUnlessNotFound(error, 'Project Context was not found.')
     }
+    const liveEstimates = batches.some(
+      (batch) => batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING',
+    )
+      ? await estimator.estimateLiveBatches(batches).catch(() => null)
+      : null
     // Only a read that asks for it (`latest=1`) pays for each document's latest Extraction; the batch list stays cheap.
     const latest = url.searchParams.get('latest') === '1'
       ? await store.listLatestExtractions(projectContextId).catch((cause) => { throw persistenceUnavailable(cause) })
       : null
     return json(
       batchExtractionListResponseSchema.parse({
-        batchExtractions: batches.map(batchDto),
+        batchExtractions: batches.map((batch) =>
+          batchDto(batch, liveEstimates?.batchEstimates, liveEstimates?.memberEstimates),
+        ),
         ...latest && { latestExtractions: latest.extractions.map(dated), reviewedExtractions: latest.reviewedExtractions.map(dated),
           newestExtractionIds: latest.newestExtractionIds },
       }),
@@ -178,8 +371,18 @@ export function createResearcherApiHandlers(
     } catch (error) {
       unavailableUnlessNotFound(error, 'Batch Extraction was not found.')
     }
+    const liveEstimates =
+      batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING'
+        ? await estimator.estimateLiveBatches([batch]).catch(() => null)
+        : null
     return json(
-      batchExtractionResponseSchema.parse({ batchExtraction: batchDto(batch) }),
+      batchExtractionResponseSchema.parse({
+        batchExtraction: batchDto(
+          batch,
+          liveEstimates?.batchEstimates,
+          liveEstimates?.memberEstimates,
+        ),
+      }),
       { headers: noStore },
     )
   }
@@ -187,6 +390,8 @@ export function createResearcherApiHandlers(
   const handle = async (request: Request): Promise<Response> => {
     try {
       const url = new URL(request.url)
+      if (request.method === 'POST' && url.pathname === ESTIMATE_ROUTE)
+        return await estimate(request)
       if (request.method === 'POST' && url.pathname === COLLECTION_ROUTE)
         return await open(request)
       if (request.method === 'GET' && url.pathname === COLLECTION_ROUTE)

@@ -263,7 +263,12 @@ function projectSummary(
     schemaStabilised: boolean
     currentSchemaRevisionReviewed: boolean
     lastActivityAt: string
-    runningBatch: { completedMemberCount: number; memberCount: number } | null
+    runningBatch: {
+      completedMemberCount: number
+      memberCount: number
+      estimatedCompletionAt?: string | null
+      estimateBasis?: 'progress' | 'calibration' | 'fallback' | 'paused'
+    } | null
   }> = {},
 ) {
   return {
@@ -631,6 +636,38 @@ describe('Studio home', () => {
     expect(drifted.getByText('Re-run needed')).toBeInTheDocument()
     // Every card carries the six-segment bar from the shared primitive.
     expect(drifted.getAllByTestId('phase-segment')).toHaveLength(6)
+
+    // Estimated running batch shows live ETA beside Extraction running without "rough estimate".
+    cleanup()
+    renderRoutes(
+      lifecycleFetch({
+        list: () =>
+          Response.json({
+            projectContexts: [
+              {
+                projectContextId: '51000000-0000-4000-8000-000000000199',
+                name: 'Estimated',
+                createdAt: project.createdAt,
+                sourceDocumentCount: 8,
+                summary: projectSummary({
+                  phase: 'batch',
+                  runningBatch: {
+                    completedMemberCount: 3,
+                    memberCount: 8,
+                    estimatedCompletionAt: new Date(Date.now() + 5.5 * 60_000).toISOString(),
+                    estimateBasis: 'fallback',
+                  },
+                }),
+              },
+            ],
+            recentActivity: [],
+          }),
+      }),
+    )
+    const estimated = within(await home().findByRole('button', { name: 'Estimated' }))
+    expect(estimated.getByText('Extraction running · about 6 min left')).toBeInTheDocument()
+    expect(estimated.getByText('3 / 8')).toBeInTheDocument()
+    expect(estimated.queryByText(/rough estimate/)).toBeNull()
   })
 
   it('lists persisted recent activity beside the cards, and nothing when empty', async () => {

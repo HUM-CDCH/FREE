@@ -410,7 +410,7 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
                     if claim in fallback:
                         retry.append(claim)
                     else:
-                        issues.append(Issue("normalized_date_unlocated", "no unique supported printing of the ISO date",
+                        issues.append(Issue("normalized_date_unlocated", "no unambiguous supported printing of the ISO date",
                                             record, path))
                     continue
                 links.append(_link(path, candidate, contains(candidate.text, value), "model", location, context))
@@ -527,22 +527,22 @@ def _date_printings(value: str) -> re.Pattern:
 
 
 def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pattern | None = None) -> dict | None:
-    """Where `value` is printed in the candidate chosen, when it is printed there exactly once: one span of its passage
-    and that span's raw text, else None. A number counts every printing of its value (`18`, `18.0`, `18,0`, `18.00`),
-    and its one printing must have no other reading (`1,000`); a string is found as `locate` finds it, a string of
-    digits only as a whole number (`18` never in `18.5`). The whole passage is searched, within the candidate's range,
-    so the text around that range still bounds a token. A whole table is never located: its text holds the caption,
-    which its box leaves out."""
+    """Where `value` is printed in the candidate chosen, when it prints cleanly one or more times: the first printing's
+    span and raw text, plus `alternatives` when printed `N >= 2` times, else None. A number counts every printing of its
+    value (`18`, `18.0`, `18,0`, `18.00`), and every printing must have no other reading (`1,000`); a string is found as
+    `locate` finds it, a string of digits only as a whole number (`18` never in `18.5`). The whole passage is searched,
+    within the candidate's range, so the text around that range still bounds a token. A whole table is never located:
+    its text holds the caption, which its box leaves out."""
     passage, text = candidate.passage, candidate.passage.text
     if candidate.cell is None and (passage.label == "Table" or passage.table is not None):
         return None
     low, high = ((candidate.start, candidate.end) if isinstance(candidate, SourceSpan) else
                  (candidate.cell.start, candidate.cell.end) if candidate.cell else (0, len(text)))
+    hits: list[tuple[int, int]] = []
     if calendar is not None:
-        dates = [match.span() for match in calendar.finditer(text, low, high) if _bounded(text, *match.span())]
-        if len(dates) != 1:
+        hits = [match.span() for match in calendar.finditer(text, low, high) if _bounded(text, *match.span())]
+        if not hits:
             return None
-        (start, end), = dates
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         target, found = Decimal(repr(value)), []
         for match in _NUMBER.finditer(text):
@@ -561,25 +561,29 @@ def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pa
             if low <= start and end <= high and target in readings:
                 found.append((start, end, len(readings) == 1 and len(parts) == 1 and not match["exponent"]
                               and _bounded(text, start, end) and _whole_number(text, start, end, signed)))
-        if len(found) != 1 or not found[0][2]:
+        if not found or not all(ok for _, _, ok in found):
             return None
-        start, end, _ = found[0]
+        hits = [(start, end) for start, end, _ in found]
     elif isinstance(value, str) and text:
         block = BlockText.of([(passage.id, text, Span(segment_id=passage.id, start=0, end=len(text)))])
         places = {(found[0].start, found[-1].end): found
                   for form in forms(value)
                   for found in locate(block, form, within=(low, high), numeric=bool(_NUMBER.fullmatch(value)))}
-        if len(places) != 1:
+        if not places:
             return None
-        [spans] = places.values()
-        if len(spans) != 1 or spans[0].segment_id != passage.id:
+        ordered = [places[key] for key in sorted(places)]
+        if not all(len(spans) == 1 and spans[0].segment_id == passage.id for spans in ordered):
             return None
-        start, end = spans[0].start, spans[0].end
+        hits = [(spans[0].start, spans[0].end) for spans in ordered]
     else:
         return None
-    if not 0 <= start < end <= len(text):
+    if not all(0 <= s < e <= len(text) for s, e in hits) or any(a[1] > b[0] for a, b in zip(hits, hits[1:])):
         return None
-    return {"spans": [{"segment": passage.id, "start": start, "end": end}], "raw": text[start:end]}
+    start, end = hits[0]
+    location: dict[str, Any] = {"spans": [{"segment": passage.id, "start": start, "end": end}], "raw": text[start:end]}
+    if len(hits) > 1:
+        location["alternatives"] = [[{"segment": passage.id, "start": s, "end": e}] for s, e in hits[1:]]
+    return location
 
 
 def running_footer_copies(passages: Sequence[Passage]) -> frozenset[str]:
@@ -648,23 +652,27 @@ def locate_continued_links(
             for link in links]
 
 
-def _proof_range(proof: dict, anchor: Passage) -> tuple[int, int] | None:
+def _proof_range(proof: dict, anchor: Passage) -> list[tuple[int, int]]:
     if proof["segment"] != anchor.id:
-        return None
+        return []
     if "span" in proof:
-        return proof["start"], proof["end"]
+        return [(proof["start"], proof["end"])]
     quote = proof["quote"]
+    if not quote:
+        return []
+    ranges: list[tuple[int, int]] = []
     start = anchor.text.find(quote)
-    if start < 0 or anchor.text.find(quote, start + 1) >= 0:
-        return None
-    return start, start + len(quote)
+    while start >= 0:
+        ranges.append((start, start + len(quote)))
+        start = anchor.text.find(quote, start + len(quote))
+    return ranges
 
 
 def _continued_link(
     link: Link, value: Any, passages: Sequence[Passage], position: int | None, scoped: Mapping[tuple, dict] | None,
     footer_copies: frozenset[str],
 ) -> Link:
-    """Refine the verifier's own anchor with the whole printing through it, if there is exactly one."""
+    """Refine the verifier's own anchor with the whole continued printing(s) through it."""
     if (link.verbatim or link.location is not None or link.linked_by != "model" or link.cell
             or link.precision != "segment" or position is None or not isinstance(value, str)
             or not value.strip() or _NUMBER.fullmatch(value)):
@@ -677,13 +685,12 @@ def _continued_link(
     anchor = passages[position]
     if not readable(anchor) or anchor.label in FURNITURE:
         return link
-    bounds = (0, len(anchor.text))
+    bounds = [(0, len(anchor.text))]
     if scoped is not None:
         proof = scoped.get(link.path)
-        bounds = _proof_range(proof, anchor) if proof else None
-        if bounds is None:
+        bounds = _proof_range(proof, anchor) if proof else []
+        if not bounds:
             return link
-    low, high = bounds
 
     needle_length = len(normalise(value).text)
 
@@ -711,19 +718,28 @@ def _continued_link(
         block = BlockText.of([(segment, body, Span(segment_id=segment, start=0, end=len(body)))
                               for segment, body in text.items()])
         matches = [spans for spans in locate(block, value)
-                   if any(span.segment_id == anchor.id and span.start < high and low < span.end for span in spans)]
+                   if any(span.segment_id == anchor.id and span.start < high and low < span.end
+                          for span in spans for low, high in bounds)]
         return matches, text
 
     matches, text = search(frozenset())
     if not matches and footer_copies and anchor.id not in footer_copies:
         matches, text = search(footer_copies)
-    if len(matches) != 1 or len(matches[0]) < 2:
+    if not matches or any(len(match) < 2 for match in matches):
+        return link
+    if any(s1.segment_id == s2.segment_id and s1.start < s2.end and s2.start < s1.end
+           for i, a in enumerate(matches) for b in matches[i + 1:] for s1 in a for s2 in b):
         return link
     spans = matches[0]
-    location = {
+    location: dict[str, Any] = {
         "spans": [{"segment": span.segment_id, "start": span.start, "end": span.end} for span in spans],
         "raw": "\n".join(text[span.segment_id][span.start:span.end] for span in spans),
     }
+    if len(matches) > 1:
+        location["alternatives"] = [
+            [{"segment": span.segment_id, "start": span.start, "end": span.end} for span in match]
+            for match in matches[1:]
+        ]
     return replace(link, verbatim=True, location=location)
 
 

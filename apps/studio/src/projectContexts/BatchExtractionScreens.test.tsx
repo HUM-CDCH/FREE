@@ -144,3 +144,113 @@ it('offers Stop while a member is still at work, and none once every member fini
   view.rerender(<BatchExtractionMembers batch={settled} {...props} onStop={onStop} />)
   expect(screen.queryByRole('button', { name: '■ Stop' })).not.toBeInTheDocument()
 })
+
+describe('live batch ETA display', () => {
+  const nowMs = Date.parse('2026-10-04T10:01:00.000Z')
+  const computedAt = '2026-10-04T10:01:00.000Z'
+  const liveBatch = (
+    statuses: BatchExtraction['members'][number]['executionStatus'][],
+    estimate: BatchExtraction['estimate'],
+  ): BatchExtraction => ({
+    ...batch,
+    executionStatus: 'RUNNING',
+    members: statuses.map((executionStatus, index) => ({
+      extractionId: `51000000-0000-4000-8006-${String(index + 1).padStart(12, '0')}`,
+      sourceDocumentId: `51000000-0000-4000-8001-${String(index + 1).padStart(12, '0')}`,
+      sourceRepresentationRevisionId: `51000000-0000-4000-8002-${String(index + 1).padStart(12, '0')}`,
+      executionStatus,
+      completed: executionStatus === 'COMPLETED',
+      reviewable: false,
+      missingCount: 0,
+      currentReview: null,
+      estimate: {
+        remainingMs: 120_000,
+        estimatedTotalMs: 180_000,
+        queueAheadCount: index,
+        basis: 'calibration',
+        computedAt,
+      },
+    })),
+    estimate,
+  })
+
+  it('keeps StatusLine label intact and renders live ETA in a sibling span aria-live="off" in History', () => {
+    const running = liveBatch(['COMPLETED', 'RUNNING'], {
+      remainingMs: 6 * 60_000,
+      estimatedTotalMs: 7 * 60_000,
+      queueAheadCount: 0,
+      basis: 'calibration',
+      computedAt,
+    })
+    const { rerender } = render(<BatchExtractionHistory batches={[running]} now={nowMs} onOpen={vi.fn()} />)
+    const label = screen.getByText('1 completed · 1 running')
+    expect(label.nextElementSibling).toHaveAttribute('aria-live', 'off')
+    expect(label.nextElementSibling).toHaveTextContent('· about 6 min left')
+
+    // All queued uses "done in ..." and fallback appends " · rough estimate".
+    const queuedFallback = liveBatch(['QUEUED', 'QUEUED'], {
+      remainingMs: 17 * 60_000,
+      estimatedTotalMs: 17 * 60_000,
+      queueAheadCount: 1,
+      basis: 'fallback',
+      computedAt,
+    })
+    rerender(<BatchExtractionHistory batches={[queuedFallback]} now={nowMs} onOpen={vi.fn()} />)
+    const queuedLabel = screen.getByText('2 queued')
+    expect(queuedLabel.nextElementSibling).toHaveAttribute('aria-live', 'off')
+    expect(queuedLabel.nextElementSibling).toHaveTextContent('· done in about 17 min · rough estimate')
+
+    // Overdue shows "taking longer than estimated".
+    rerender(<BatchExtractionHistory batches={[running]} now={nowMs + 7 * 60_000} onOpen={vi.fn()} />)
+    expect(screen.getByText('1 completed · 1 running').nextElementSibling).toHaveTextContent(
+      '· taking longer than estimated',
+    )
+
+    // Paused / null renders no estimate fragment.
+    const paused = liveBatch(['PAUSED', 'COMPLETED'], {
+      remainingMs: null,
+      estimatedTotalMs: null,
+      queueAheadCount: 0,
+      basis: 'paused',
+      computedAt,
+    })
+    rerender(<BatchExtractionHistory batches={[paused]} now={nowMs} onOpen={vi.fn()} />)
+    expect(screen.getByText('1 paused · 1 completed')).toBeVisible()
+    expect(screen.queryByText(/left|done in|taking longer|rough estimate/)).not.toBeInTheDocument()
+  })
+
+  it('shows the live ETA in BatchExtractionMembers header and keeps member rows free of estimates', () => {
+    const running = liveBatch(['QUEUED', 'RUNNING'], {
+      remainingMs: 4 * 60_000,
+      estimatedTotalMs: 5 * 60_000,
+      queueAheadCount: 0,
+      basis: 'fallback',
+      computedAt,
+    })
+    render(
+      <BatchExtractionMembers
+        batch={running}
+        now={nowMs}
+        pinnedSchemaFailure={null}
+        hasSuccessfulResult={false}
+        coverageMessage={null}
+        opening={false}
+        canRunAgain={false}
+        runAgainRefusal={null}
+        runAgainMethod={null}
+        documentName={(id) => id}
+        exportSchemaNodes={[]}
+        onExport={vi.fn()}
+        onRetrySchema={vi.fn()}
+        onRunAgain={vi.fn()}
+        onOpenGridReview={vi.fn()}
+        onOpenMember={vi.fn()}
+      />,
+    )
+    const label = screen.getByText('1 queued · 1 running')
+    expect(label.nextElementSibling).toHaveAttribute('aria-live', 'off')
+    expect(label.nextElementSibling).toHaveTextContent('· about 4 min left · rough estimate')
+    // One estimate per screen: member rows keep only StatusPill (no per-row "about 2 min left").
+    expect(screen.getAllByText(/about .* left/)).toHaveLength(1)
+  })
+})
