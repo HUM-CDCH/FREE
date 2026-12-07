@@ -283,7 +283,8 @@ extraction server; it loads the text model only. `KEI_NUEXTRACT_MODEL`
 (default `numind/NuExtract3-FP8`), `NUEXTRACT_MAX_MODEL_LEN` and
 `NUEXTRACT_KV_CACHE_BYTES` (default 4G) do the same for the NuExtract server.
 Each server loads a fixed Hugging Face commit of its model and runs no code
-from the model repository. `KEI_EXTRACT_REVISION` and `KEI_NUEXTRACT_REVISION`
+from the model repository, except the instruction server of
+`compose.qwen4.yaml` (below). `KEI_EXTRACT_REVISION` and `KEI_NUEXTRACT_REVISION`
 default to the commits of the default models: set the matching commit whenever
 you change `KEI_EXTRACT_MODEL` or `KEI_NUEXTRACT_MODEL`, since a commit of
 another repository does not exist and the server does not start.
@@ -291,7 +292,7 @@ another repository does not exist and the server does not start.
 server runs at once and, as the worker's `KEI_CATALOG_CHUNKS`, how many model
 calls a recipe or unified Catalog Extraction makes at once. Its reasoning
 calls, unified discovery among them, go to the extraction server, which runs 4
-at once, so a larger value queues them there. Keep it at 64 or below: a larger
+at once (2 under `compose.qwen4.yaml`), so a larger value queues them there. Keep it at 64 or below: a larger
 value stops the worker at boot, and its restart policy then restarts it in a
 loop. Leave room
 for every server's weights, the document-layout process, and the operating
@@ -321,7 +322,31 @@ tokens at once fill it, so vLLM preempts them and the first window takes more
 than twice as long. The launcher does not add this overlay. The overlay pins its
 own model, revision, context length and KV cache, so `KEI_EXTRACT_MODEL`,
 `KEI_EXTRACT_REVISION`, `EXTRACT_MAX_MODEL_LEN` and `EXTRACT_KV_CACHE_BYTES`
-do not apply under it.
+do not apply under it. It remains the tracked rollback from `compose.qwen4.yaml`.
+
+`compose.qwen4.yaml`, added after `compose.gpu.yaml` in place of
+`compose.nvfp4.yaml`, replaces the instruction model with
+`Qwen/Qwen4-35B-A3B-FP8`, a mixture of experts with about 3B active
+parameters, under the same service name. This is the DGX Spark deployment's
+reasoning server. It runs its own image, `vllm/vllm-openai:qwen4` pinned by
+digest, with vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), FP8 KV cache,
+multi-token prediction with three speculative tokens, at most 2 sequences at
+once and 0.62 of GPU memory. It parses OpenAI-compatible tool calls and
+reasoning with vLLM's `qwen4` parsers, as the Pi coding agent needs; thinking
+stays off by default. The server needs `--trust-remote-code`: the model
+repository supplies the Qwen4 tokenizer, chat encoding, processor and tool-call
+detector. That code is bounded by the pinned commit and image digest
+([ADR 0010](../adr/0010-serve-extraction-models-from-vllm.md)); review it again
+before changing either. The server keeps arrival-order scheduling, so the
+worker's `KEI_PRIORITY_URLS` names NuExtract only. The token review signal is
+calibrated for `nvidia/Qwen3.8-27B-NVFP4` only and is unavailable for
+extractions this model serves
+([review signals](../../apps/parsing_service/README.md#article-and-catalog-review-signals)).
+At temperature 0 its output is not reproducible run to run. As with the NVFP4
+overlay, the launcher does not add it, and the model, revision, context length
+and memory variables of `compose.gpu.yaml` do not apply under it. To roll back,
+start with `compose.nvfp4.yaml` in its place and recreate `extraction_model`,
+`parsing_service`, `parsing_worker` and `studio`.
 
 ### Sharing model servers between stacks
 

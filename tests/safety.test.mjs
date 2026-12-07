@@ -235,7 +235,7 @@ for (const nginx of ['host', 'container']) {
 test('production: the NVFP4 overlay replaces the instruction model and runs fewer calls at once', () => {
   const config = renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem'),
     ['-f', 'compose.gpu.yaml', '-f', 'compose.nvfp4.yaml'])
-  assertOwnedParsingTopology(config, true, '3')
+  assertOwnedParsingTopology(config, true, { chunks: '3' })
   const command = config.services.extraction_model.command
   assert.equal(command[0], 'nvidia/Qwen3.8-27B-NVFP4')
   assert.equal(command[command.indexOf('--kv-cache-memory-bytes') + 1], '8G')
@@ -243,6 +243,33 @@ test('production: the NVFP4 overlay replaces the instruction model and runs fewe
   assert.equal(config.services.parsing_service.environment.KEI_EXTRACT_MODEL, command[0])
   const evaluation = renderProductionCompose({ ...completeProductionEnvironment('/tmp/free-test-client.pem'), FREE_DEVELOPER_EVAL: '1' },
     ['-f', 'compose.gpu.yaml', '-f', 'compose.nvfp4.yaml'])
+  assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
+})
+
+test('production: the Qwen4 overlay replaces the instruction model, its image and its parsers', () => {
+  const overlays = ['-f', 'compose.gpu.yaml', '-f', 'compose.qwen4.yaml']
+  const config = renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem'), overlays)
+  const image = 'vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286'
+  assertOwnedParsingTopology(config, true, { instructImage: image, remoteCode: true, toolParser: 'qwen4' })
+  const server = config.services.extraction_model
+  const command = server.command
+  const flag = (name) => command[command.indexOf(name) + 1]
+  assert.equal(command[0], 'Qwen/Qwen4-35B-A3B-FP8')
+  assert.equal(flag('--revision'), '4d35041fcd017a5608bd83bb65388757919d029c')
+  assert.equal(flag('--reasoning-parser'), 'qwen4')
+  assert.equal(flag('--max-num-seqs'), '2')
+  assert.deepEqual(JSON.parse(flag('--default-chat-template-kwargs')), { enable_thinking: false })
+  assert.equal(JSON.parse(flag('--speculative-config')).method, 'mtp')
+  assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '1')
+  // The overlay keeps the GPU overlay's cache volume and no host path.
+  assert.deepEqual(server.volumes.map(({ type, source, target }) => [type, source, target]),
+    [['volume', 'parsing-models', '/models']])
+  assert.equal(command.includes('--scheduling-policy'), false)
+  assert.equal(config.services.parsing_worker.environment.KEI_PRIORITY_URLS,
+    'http://nuextract_model:8000/v1/chat/completions')
+  assert.equal(config.services.parsing_service.environment.KEI_EXTRACT_MODEL, command[0])
+  const evaluation = renderProductionCompose({ ...completeProductionEnvironment('/tmp/free-test-client.pem'), FREE_DEVELOPER_EVAL: '1' },
+    overlays)
   assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
 })
 
@@ -316,7 +343,9 @@ test('a stack can use another stack\'s model servers, which share nothing else w
   }
 })
 
-function assertOwnedParsingTopology(config, gpu, chunks) {
+// An instruction-server overlay may replace the instruction model's image, run its repository's code and parse its
+// tool calls (compose.qwen4.yaml); the OCR and NuExtract servers keep the shared image and run no repository code.
+function assertOwnedParsingTopology(config, gpu, { chunks, instructImage, remoteCode = false, toolParser } = {}) {
   const services = config.services
   assert.equal(services.studio.environment.KEI_EXP_URL, 'http://parsing_service:8001')
   // Host-run Model Connections still resolve from Studio, independently of parsing.
@@ -383,13 +412,19 @@ function assertOwnedParsingTopology(config, gpu, chunks) {
       assert.equal(server.restart, 'unless-stopped', name)
       assert.equal(server.ports, undefined, `${name} stays private`)
     }
-    for (const name of servers) assert.equal(services[name].image, services.ocr_model.image, name)
-    // Each server loads one immutable Hugging Face commit (vLLM loads the tokenizer and processor at the same one)
-    // and runs no code from the model repository.
+    assert.equal(services.nuextract_model.image, services.ocr_model.image)
+    assert.equal(services.extraction_model.image, instructImage ?? services.ocr_model.image)
+    // Each server loads one immutable Hugging Face commit (vLLM loads the tokenizer and processor at the same one).
+    // Only an instruction server that needs its repository's code runs it, bounded by that commit and its image digest.
     for (const name of servers) {
       const command = services[name].command
       assert.match(command[command.indexOf('--revision') + 1], /^[0-9a-f]{40}$/, name)
-      assert.ok(!command.includes('--trust-remote-code'), name)
+      assert.equal(command.includes('--trust-remote-code'), name === 'extraction_model' && remoteCode, name)
+    }
+    if (toolParser) {
+      const command = services.extraction_model.command
+      assert.ok(command.includes('--enable-auto-tool-choice'), 'extraction_model enables auto tool choice')
+      assert.equal(command[command.indexOf('--tool-call-parser') + 1], toolParser)
     }
     // The worker asks for the model each server serves: vLLM's model id is the repo it was started with.
     assert.equal(services.extraction_model.command[0], services.parsing_worker.environment.KEI_EXTRACT_MODEL)
@@ -415,10 +450,11 @@ function assertOwnedParsingTopology(config, gpu, chunks) {
       services[name].command[services[name].command.indexOf('--scheduling-policy') + 1] === 'priority')
     assert.deepEqual(services.parsing_worker.environment.KEI_PRIORITY_URLS.split(','),
       scheduled.map(name => `http://${name}:8000/v1/chat/completions`))
-    assert.equal(services.parsing_worker.environment.KEI_PRIORITY_URLS.split(',')[0],
-      services.parsing_worker.environment.KEI_NUEXTRACT_URL)
-    assert.equal(services.parsing_worker.environment.KEI_PRIORITY_URLS.split(',')[1],
-      services.parsing_worker.environment.KEI_EXTRACT_URL)
+    const priorityUrls = services.parsing_worker.environment.KEI_PRIORITY_URLS.split(',')
+    assert.equal(priorityUrls[0], services.parsing_worker.environment.KEI_NUEXTRACT_URL)
+    // An instruction server in arrival order (compose.qwen4.yaml) is not sent priorities.
+    if (scheduled.includes('extraction_model'))
+      assert.equal(priorityUrls[1], services.parsing_worker.environment.KEI_EXTRACT_URL)
     assert.equal(services.parsing_service.environment.KEI_PRIORITY_URLS, undefined)
     for (const name of ['nuextract_model', 'extraction_model'])
       assert.equal(services.studio.depends_on[name].condition, 'service_healthy', name)

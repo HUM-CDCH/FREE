@@ -2,7 +2,7 @@
 
 Date: 2026-09-23. Status: accepted; amends the model-server part of
 [0009](0009-own-parsing-and-extraction-service-in-free.md). Amended on
-2026-10-26 (NuExtract processor).
+2026-10-26 (NuExtract processor) and 2026-12-07 (Qwen4 repository code).
 
 ## Context
 
@@ -58,3 +58,19 @@ routings stay distinguishable.
 Commit `6e14b47f` removed `--trust-remote-code` from the NuExtract server.
 It uses the architecture, tokenizer and processor supplied by vLLM and
 Transformers. No code from the model repository runs.
+
+## Amendment (2026-12-07)
+
+The DGX Spark instruction server of `compose.qwen4.yaml` serves
+`Qwen/Qwen4-35B-A3B-FP8` with `--trust-remote-code`, the one exception to
+running no code from a model repository. The flag lets the server import the
+model's tokenizer, chat encoding, processor and tool-call detector from the
+repository: `tokenization_qwen4.py`, `encoding_qwen4.py`, `processing_qwen4.py`
+and `qwen4_detector.py`. The code
+that runs is bounded by the pinned commit
+(`4d35041fcd017a5608bd83bb65388757919d029c`) and by the image digest
+(`vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`);
+`tests/safety.test.mjs` admits the flag on this instruction server only.
+Changing either pin requires reviewing these files again. The OCR and NuExtract
+servers, and the NVFP4 rollback in `compose.nvfp4.yaml`, still run no
+repository code.
