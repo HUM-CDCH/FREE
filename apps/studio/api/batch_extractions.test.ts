@@ -2181,4 +2181,317 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     expect(readWorkflowMetadata.mock.calls[1]![0]).toEqual([newMeta.workflowId])
     expect(readArtifactMetadata).toHaveBeenCalledTimes(1)
   })
+
+  it('recovers missing artifact dimensions in place without duplicating samples or dropping pilots outside the history window', async () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+
+    // 1. Historical sample + concurrent recovery + TTL existing branch
+    let currentNow = NOW
+    const histMeta = meta({
+      workflowId: 'kei-durable:art-rec-hist:a1',
+      artifactReference: REF_1,
+      durableStatus: 'COMPLETED',
+      attemptOutcome: 'COMPLETED',
+    })
+    const histRow: WorkflowStatus = {
+      workflowID: histMeta.workflowId,
+      status: 'SUCCESS',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 70_000,
+      dequeuedAt: NOW - 60_000,
+      completedAt: NOW,
+    }
+    let ref1Mode: 'fail' | 'deferred' | 'ok' = 'fail'
+    let dRef1 = deferred<{ pageCount: number; markdownBytes: number } | null>()
+    const readArtifactMetadata = vi.fn(async (ref: string) => {
+      if (ref === REF_2) return { pageCount: 5, markdownBytes: 10_240 }
+      if (ref1Mode === 'fail') throw new Error('temporary artifact read failure')
+      if (ref1Mode === 'deferred') return dRef1.promise
+      return { pageCount: 10, markdownBytes: 20_480 }
+    })
+    const readWorkflowMetadata = vi.fn(async () => new Map([[histMeta.workflowId, histMeta]]))
+    const estimator = createExtractionQueueEstimator({
+      kei: () => ({
+        listWorkflows: vi.fn(async (input: { status?: unknown }) =>
+          input.status === 'SUCCESS' ? [histRow] : [],
+        ),
+      }),
+      readWorkflowMetadata,
+      readArtifactMetadata,
+      now: () => currentNow,
+    })
+
+    const req = {
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG' as const,
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOC_2, artifactReference: REF_2 }],
+    }
+
+    // Call 1: REF_1 fails -> raw duration (60s) is immediately usable.
+    const first = await estimator.estimatePreStart(req)
+    expect(first).toMatchObject({ calibrationSource: 'trial', sampleCount: 1, estimatedMs: 60_000 })
+    expect(readArtifactMetadata.mock.calls.filter(([ref]) => ref === REF_1)).toHaveLength(1)
+
+    // Recovery via two concurrent requests shares one REF_1 artifact read and enriches in place (31.5s, sampleCount still 1).
+    ref1Mode = 'deferred'
+    dRef1 = deferred()
+    const p1 = estimator.estimatePreStart(req)
+    const p2 = estimator.estimatePreStart(req)
+    dRef1.resolve({ pageCount: 10, markdownBytes: 20_480 })
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toMatchObject({ calibrationSource: 'trial', sampleCount: 1, estimatedMs: 31_500 })
+    expect(r2).toEqual(r1)
+    expect(readArtifactMetadata.mock.calls.filter(([ref]) => ref === REF_1)).toHaveLength(2)
+    expect(readWorkflowMetadata).toHaveBeenCalledTimes(1)
+
+    // After TTL renewal hits `existing`, dimensions are already complete -> no re-read and no duplicate sample.
+    ref1Mode = 'ok'
+    currentNow += CALIBRATION_TTL_MS
+    const afterTtl = await estimator.estimatePreStart(req)
+    expect(afterTtl).toMatchObject({ calibrationSource: 'trial', sampleCount: 1, estimatedMs: 31_500 })
+    expect(readArtifactMetadata.mock.calls.filter(([ref]) => ref === REF_1)).toHaveLength(2)
+    expect(readWorkflowMetadata).toHaveBeenCalledTimes(1)
+
+    // 2. Pilot outside the last 100 global workflows recovers missing artifact dimensions in place.
+    const pilotMeta = meta({
+      workflowId: 'kei-durable:art-rec-pilot:a1',
+      extractionId: '51000000-0000-4000-8006-000000000081',
+      batchExtractionId: BATCH,
+      artifactReference: REF_1,
+      durableStatus: 'COMPLETED',
+      attemptOutcome: 'COMPLETED',
+    })
+    const pilotRow: WorkflowStatus = { ...histRow, workflowID: pilotMeta.workflowId }
+    const unrelated100: WorkflowStatus[] = Array.from({ length: 100 }, (_, i) => ({
+      workflowID: `kei-durable:art-unrel-${i}:a1`,
+      status: 'SUCCESS',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 10_000 - i,
+      dequeuedAt: NOW - 5_000 - i,
+      completedAt: NOW - 1_000 - i,
+    }))
+    let pilotRefAvailable = false
+    const listWorkflowsPilot = vi.fn(async (input: { status?: unknown; workflowIDs?: readonly string[] }) => {
+      if (input.workflowIDs) return input.workflowIDs.includes(pilotMeta.workflowId) ? [pilotRow] : []
+      if (input.status === 'SUCCESS') return unrelated100
+      return []
+    })
+    const readBatchPilot = vi.fn(async () => new Map([[pilotMeta.extractionId, pilotMeta]]))
+    const estimatorPilot = createExtractionQueueEstimator({
+      kei: () => ({ listWorkflows: listWorkflowsPilot }),
+      readWorkflowMetadata: vi.fn(async (ids) => {
+        const out = new Map<string, ExtractionWorkflowMetadata>()
+        for (const id of ids) {
+          if (id.startsWith('kei-durable:art-unrel-')) {
+            out.set(id, meta({ workflowId: id, projectContextId: '51000000-0000-4000-8000-000000000999', schemaRevisionId: '51000000-0000-4000-8004-000000000999', strategy: 'ARTICLE' }))
+          }
+        }
+        return out
+      }),
+      readBatchMetadata: readBatchPilot,
+      readArtifactMetadata: vi.fn(async (ref) => {
+        if (ref === REF_2) return { pageCount: 5, markdownBytes: 10_240 }
+        return pilotRefAvailable ? { pageCount: 10, markdownBytes: 20_480 } : null
+      }),
+      now: () => NOW,
+    })
+
+    await estimatorPilot.estimateLiveBatches([
+      {
+        ...batch,
+        strategy: 'CATALOG',
+        executionStatus: 'COMPLETED',
+        trial: true,
+        members: [{ ...batch.members[0]!, extractionId: pilotMeta.extractionId, executionStatus: 'COMPLETED', completed: true }],
+      },
+    ])
+    expect(await estimatorPilot.estimatePreStart(req)).toMatchObject({
+      calibrationSource: 'trial',
+      sampleCount: 1,
+      estimatedMs: 60_000,
+    })
+
+    pilotRefAvailable = true
+    expect(await estimatorPilot.estimatePreStart(req)).toMatchObject({
+      calibrationSource: 'trial',
+      sampleCount: 1,
+      estimatedMs: 31_500,
+    })
+    expect(readBatchPilot).toHaveBeenCalledTimes(1)
+    expect(listWorkflowsPilot.mock.calls.filter(([arg]) => Array.isArray(arg.workflowIDs))).toHaveLength(1)
+  })
+
+  it('resolves previously unresolved sample model profiles in place when listModels recovers, including pilots outside the history window', async () => {
+    const listing = {
+      defaults: { fields: 'nuextract', reasoning: 'instruct' },
+      models: [
+        { key: 'nuextract', repo: 'numind/NuExtract3-FP8', roles: ['fields'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+        { key: 'instruct', repo: 'Qwen/Qwen4-35B-A3B-FP8', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+      ],
+    }
+
+    // 1. Historical sample + TTL existing branch
+    let currentNow = NOW
+    let listingAvailable = false
+    const histMeta = meta({
+      workflowId: 'kei-durable:ml-rec-hist:a1',
+      requestedModels: null,
+      modelProfile: 'default',
+      modelProfileResolved: false,
+      durableStatus: 'COMPLETED',
+      attemptOutcome: 'COMPLETED',
+    })
+    const histRow: WorkflowStatus = {
+      workflowID: histMeta.workflowId,
+      status: 'SUCCESS',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 70_000,
+      dequeuedAt: NOW - 60_000,
+      completedAt: NOW,
+    }
+    const readWorkflowMetadata = vi.fn(async () => new Map([[histMeta.workflowId, histMeta]]))
+    const estimator = createExtractionQueueEstimator({
+      kei: () => ({
+        listWorkflows: vi.fn(async (input: { status?: unknown }) =>
+          input.status === 'SUCCESS' ? [histRow] : [],
+        ),
+      }),
+      listModels: vi.fn(async () => {
+        if (!listingAvailable) throw new Error('temporary model listing outage')
+        return listing
+      }),
+      readWorkflowMetadata,
+      readArtifactMetadata: vi.fn(async () => ({ pageCount: 10, markdownBytes: 20_480 })),
+      now: () => currentNow,
+    })
+
+    const defaultReq = {
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'CATALOG' as const,
+      requestedModels: null,
+      modelProfile: 'default',
+      schemaStabilised: false,
+      documents: [{ sourceDocumentId: DOC_2, artifactReference: REF_2 }],
+    }
+
+    // Call 1: listModels fails -> raw sample stored with unresolved profile, still usable as 'default'.
+    expect(await estimator.estimatePreStart(defaultReq)).toMatchObject({
+      calibrationSource: 'trial',
+      sampleCount: 1,
+      estimatedMs: 60_000,
+    })
+
+    // Call 2: listModels recovers -> sample profile is resolved in place to deployment repos without duplicating or re-reading workflow metadata.
+    listingAvailable = true
+    expect(await estimator.estimatePreStart(defaultReq)).toMatchObject({
+      calibrationSource: 'trial',
+      sampleCount: 1,
+      estimatedMs: 60_000,
+    })
+    expect(readWorkflowMetadata).toHaveBeenCalledTimes(1)
+
+    // Different model choice falls back (confirming sample profile changed from 'default' to resolved nuextract/instruct).
+    expect(
+      await estimator.estimatePreStart({
+        ...defaultReq,
+        requestedModels: { fields: 'instruct' },
+      }),
+    ).toMatchObject({ calibrationSource: 'fallback', sampleCount: 0 })
+
+    // After TTL renewal hits `existing`, resolved sample remains calibrated with sampleCount: 1 and no extra metadata read.
+    currentNow += CALIBRATION_TTL_MS
+    expect(await estimator.estimatePreStart(defaultReq)).toMatchObject({
+      calibrationSource: 'trial',
+      sampleCount: 1,
+      estimatedMs: 60_000,
+    })
+    expect(readWorkflowMetadata).toHaveBeenCalledTimes(1)
+
+    // 2. Pilot outside the last 100 global workflows resolves its profile in place when listModels recovers.
+    const pilotMeta = meta({
+      workflowId: 'kei-durable:ml-rec-pilot:a1',
+      extractionId: '51000000-0000-4000-8006-000000000082',
+      batchExtractionId: BATCH,
+      requestedModels: null,
+      modelProfile: 'default',
+      modelProfileResolved: false,
+      durableStatus: 'COMPLETED',
+      attemptOutcome: 'COMPLETED',
+    })
+    const pilotRow: WorkflowStatus = { ...histRow, workflowID: pilotMeta.workflowId }
+    const unrelated100: WorkflowStatus[] = Array.from({ length: 100 }, (_, i) => ({
+      workflowID: `kei-durable:ml-unrel-${i}:a1`,
+      status: 'SUCCESS',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 10_000 - i,
+      dequeuedAt: NOW - 5_000 - i,
+      completedAt: NOW - 1_000 - i,
+    }))
+    let pilotListingAvailable = false
+    const listWorkflowsPilot = vi.fn(async (input: { status?: unknown; workflowIDs?: readonly string[] }) => {
+      if (input.workflowIDs) return input.workflowIDs.includes(pilotMeta.workflowId) ? [pilotRow] : []
+      if (input.status === 'SUCCESS') return unrelated100
+      return []
+    })
+    const readBatchPilot = vi.fn(async () => new Map([[pilotMeta.extractionId, pilotMeta]]))
+    const estimatorPilot = createExtractionQueueEstimator({
+      kei: () => ({ listWorkflows: listWorkflowsPilot }),
+      listModels: vi.fn(async () => {
+        if (!pilotListingAvailable) throw new Error('temporary model listing outage')
+        return listing
+      }),
+      readWorkflowMetadata: vi.fn(async (ids) => {
+        const out = new Map<string, ExtractionWorkflowMetadata>()
+        for (const id of ids) {
+          if (id.startsWith('kei-durable:ml-unrel-')) {
+            out.set(id, meta({ workflowId: id, projectContextId: '51000000-0000-4000-8000-000000000999', schemaRevisionId: '51000000-0000-4000-8004-000000000999', strategy: 'ARTICLE' }))
+          }
+        }
+        return out
+      }),
+      readBatchMetadata: readBatchPilot,
+      readArtifactMetadata: vi.fn(async () => ({ pageCount: 10, markdownBytes: 20_480 })),
+      now: () => NOW,
+    })
+
+    await estimatorPilot.estimateLiveBatches([
+      {
+        ...batch,
+        strategy: 'CATALOG',
+        executionStatus: 'COMPLETED',
+        trial: true,
+        members: [{ ...batch.members[0]!, extractionId: pilotMeta.extractionId, executionStatus: 'COMPLETED', completed: true }],
+      },
+    ])
+    pilotListingAvailable = true
+    expect(await estimatorPilot.estimatePreStart(defaultReq)).toMatchObject({
+      calibrationSource: 'trial',
+      sampleCount: 1,
+      estimatedMs: 60_000,
+    })
+    expect(readBatchPilot).toHaveBeenCalledTimes(1)
+    expect(listWorkflowsPilot.mock.calls.filter(([arg]) => Array.isArray(arg.workflowIDs))).toHaveLength(1)
+  })
 })

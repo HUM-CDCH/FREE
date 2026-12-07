@@ -510,9 +510,15 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     liveWorkflows: LiveWorkflows
     metadataByWorkflowId: ReadonlyMap<string, ExtractionWorkflowMetadata>
   }
-  type CalibrationRecord =
-    | Readonly<{ kind: 'sample'; sample: CalibrationSample }>
-    | Readonly<{ kind: 'excluded' }>
+  type CalibrationSampleRecord = Readonly<{
+    kind: 'sample'
+    sample: CalibrationSample
+    artifactReference: string
+    requestedModels: ExtractionModelChoice | null
+    profileResolved: boolean
+    dimensionsMissing: boolean
+  }>
+  type CalibrationRecord = CalibrationSampleRecord | Readonly<{ kind: 'excluded' }>
   type CalibrationOutcome = CalibrationRecord | Readonly<{ kind: 'retry' }>
 
   const artifactCache = new Map<string, CanonicalPackageMetadata>()
@@ -651,6 +657,99 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     }
   }
 
+  function needsEnrichment(
+    record: CalibrationRecord,
+    listing: KeiExpModelListing | null,
+    meta?: ExtractionWorkflowMetadata,
+  ): record is CalibrationSampleRecord {
+    if (record.kind !== 'sample') return false
+    if (record.dimensionsMissing) return true
+    if (!record.profileResolved && (listing !== null || Boolean(meta?.modelProfileResolved))) return true
+    return false
+  }
+
+  async function enrichIncompleteSamples(
+    workflowIds: Iterable<string>,
+    listing: KeiExpModelListing | null,
+    knownMeta?: ReadonlyMap<string, ExtractionWorkflowMetadata>,
+  ): Promise<void> {
+    const ids = [...workflowIds]
+    const waitPromises = new Set<Promise<void>>()
+    const needArtifacts: { workflowId: string; record: CalibrationSampleRecord; meta?: ExtractionWorkflowMetadata }[] = []
+
+    for (const id of ids) {
+      const record = calibrationByWorkflowId.get(id)
+      const meta = knownMeta?.get(id)
+      if (!record || !needsEnrichment(record, listing, meta)) continue
+
+      // Profile-only enrichment needs no I/O: update the same workflow entry in place immediately.
+      if (!record.dimensionsMissing) {
+        const modelProfile = meta?.modelProfileResolved
+          ? meta.modelProfile
+          : resolveModelProfile(record.requestedModels, listing)
+        publishCalibrationOutcome(
+          id,
+          {
+            ...record,
+            sample: { ...record.sample, modelProfile },
+            profileResolved: true,
+          },
+          meta?.extractionId,
+        )
+        continue
+      }
+
+      const inFlight = calibrationInFlight.get(id)
+      if (inFlight) {
+        waitPromises.add(inFlight)
+        continue
+      }
+      needArtifacts.push({ workflowId: id, record, meta })
+    }
+
+    if (needArtifacts.length > 0) {
+      const claimedIds = needArtifacts.map((item) => item.workflowId)
+      const run = (async () => {
+        const artifacts = await resolveArtifacts(needArtifacts.map((item) => item.record.artifactReference))
+        for (const item of needArtifacts) {
+          const current = calibrationByWorkflowId.get(item.workflowId)
+          if (!current || current.kind !== 'sample') continue
+          const pkg = artifacts.get(current.artifactReference) ?? null
+          const hasDims = pkg !== null && (pkg.pageCount !== null || pkg.markdownBytes !== null)
+          const resolveProfileNow =
+            !current.profileResolved && (listing !== null || Boolean(item.meta?.modelProfileResolved))
+          const modelProfile = resolveProfileNow
+            ? item.meta?.modelProfileResolved
+              ? item.meta.modelProfile
+              : resolveModelProfile(current.requestedModels, listing)
+            : current.sample.modelProfile
+          if (!hasDims && !resolveProfileNow) continue
+          publishCalibrationOutcome(
+            item.workflowId,
+            {
+              ...current,
+              sample: {
+                ...current.sample,
+                modelProfile,
+                pageCount: hasDims ? pkg.pageCount : current.sample.pageCount,
+                markdownBytes: hasDims ? pkg.markdownBytes : current.sample.markdownBytes,
+              },
+              profileResolved: current.profileResolved || resolveProfileNow,
+              dimensionsMissing: current.dimensionsMissing && !hasDims,
+            },
+            item.meta?.extractionId,
+          )
+        }
+      })().finally(() => {
+        for (const id of claimedIds) calibrationInFlight.delete(id)
+      })
+      for (const id of claimedIds) calibrationInFlight.set(id, run)
+      waitPromises.add(run)
+    }
+
+    if (waitPromises.size > 0) await Promise.all(waitPromises)
+  }
+
   async function acquireCalibration(input: {
     workflows?: readonly WorkflowStatus[]
     workflowIds?: readonly string[]
@@ -671,6 +770,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     const waitPromises = new Set<Promise<void>>()
     const claimedIds: string[] = []
     const toFetchStatusIds: string[] = []
+    const incompleteExistingIds: string[] = []
 
     for (const id of candidateIds) {
       const existing = calibrationByWorkflowId.get(id)
@@ -683,6 +783,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
           touchBounded(settledExtractions, meta.extractionId)
           settledExtractions.add(meta.extractionId)
         }
+        if (needsEnrichment(existing, input.listing, meta)) incompleteExistingIds.push(id)
         continue
       }
       const inFlight = calibrationInFlight.get(id)
@@ -753,6 +854,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
         for (const item of eligible) {
           const meta = normalizeMetaProfile(item.meta, input.listing)
           const pkg = artifacts.get(meta.artifactReference) ?? null
+          const hasDims = pkg !== null && (pkg.pageCount !== null || pkg.markdownBytes !== null)
           publishCalibrationOutcome(
             item.workflowId,
             {
@@ -767,6 +869,10 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
                 pageCount: pkg?.pageCount ?? null,
                 markdownBytes: pkg?.markdownBytes ?? null,
               },
+              artifactReference: meta.artifactReference,
+              requestedModels: item.meta.requestedModels,
+              profileResolved: item.meta.modelProfileResolved || input.listing !== null,
+              dimensionsMissing: !hasDims,
             },
             meta.extractionId,
           )
@@ -779,6 +885,9 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
       waitPromises.add(run)
     }
 
+    if (incompleteExistingIds.length > 0) {
+      waitPromises.add(enrichIncompleteSamples(incompleteExistingIds, input.listing, knownMeta))
+    }
     if (waitPromises.size > 0) await Promise.all(waitPromises)
     for (const [id, meta] of knownMeta) {
       if (calibrationByWorkflowId.has(id)) {
@@ -861,12 +970,16 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
 
   async function readLiveQueueState(extraMetadata: readonly ExtractionWorkflowMetadata[] = []) {
     const listing = await readModelListing()
+    const previouslySettledIds = [...calibrationByWorkflowId.keys()]
     const [{ liveWorkflows, metadataByWorkflowId: baseMeta }] = await Promise.all([
       readBaseLiveQueue(),
       ensureCalibrationHistory(listing),
     ])
     if (pendingWorkflowIds.size > 0) {
       await acquireCalibration({ workflowIds: [...pendingWorkflowIds], listing })
+    }
+    if (previouslySettledIds.length > 0) {
+      await enrichIncompleteSamples(previouslySettledIds, listing)
     }
     const metadataByWorkflowId = new Map<string, ExtractionWorkflowMetadata>()
     for (const [workflowId, meta] of baseMeta) {
