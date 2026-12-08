@@ -50,8 +50,10 @@
     "exceljs": "4.4.0",
     "extraction": "workspace:*",
     "extraction-result-export": "workspace:*",
+    "fflate": "0.8.3",
     "hono": "^4.13.7",
     "jsonrepair": "^3.15.0",
+    "normalize-text": "^2.6.0",
     "pdfjs-dist": "^6.5.438",
     "pg": "8.22.0",
     "pluralize": "^8.0.0",
@@ -61,8 +63,7 @@
     "studio-configuration": "workspace:*",
     "tailwindcss": "^4.3.0",
     "xstate": "^5.32.5",
-    "zod": "^4.4.3",
-    "fflate": "0.8.3"
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

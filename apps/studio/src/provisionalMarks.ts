@@ -1,3 +1,4 @@
+import { normalizeWhiteSpaces } from 'normalize-text'
 import { anchorText, type ParsedDocument } from 'extraction/parsed-document'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { RailRow } from './reviewVocabulary'
@@ -13,12 +14,25 @@ export type ProvisionalMark = {
   link: EvidenceLink
 }
 
+function normalizeForPreview(text: string): string {
+  const joined = text
+    .replaceAll('\u00ad', '')
+    .normalize('NFKC')
+    .replace(/-[^\S\n]*\n\s*(?=\p{Ll})/gu, '')
+  return normalizeWhiteSpaces(joined)
+    .replace(/(?<=\S)\s+(?=[.,;:!?)\]])/g, '')
+    .replace(/(?<=[([])\s+/g, '')
+}
+
 /** Display-only text matches while citations are checked. They never become saved Evidence or review decisions.
- * A value shorter than 3 code points, missing, partial-token or paraphrased has no preview; above that threshold,
- * every matching anchor (up to 64) is marked. */
+ * Matches normalize compatibility forms, line-break hyphenation, whitespace runs, and OCR punctuation spacing while
+ * preserving case and token boundaries. A value shorter than 3 code points (before or after normalization), missing,
+ * partial-token, or paraphrased has no preview; above that threshold, every matching anchor (up to 64) is marked
+ * with its original unnormalized value. */
 export function provisionalMarks(document: ParsedDocument) {
   const texts = document.evidence_index.anchors.flatMap(anchor => {
-    const text = anchorText(document, anchor)
+    const raw = anchorText(document, anchor)
+    const text = raw ? normalizeForPreview(raw) : ''
     return text ? [{anchorId: anchor.anchor_id, text}] : []
   })
   const matches = new Map<string, readonly string[]>()
@@ -46,7 +60,9 @@ export function provisionalMarks(document: ParsedDocument) {
     if (typeof value !== 'string') return []
     const trimmed = value.trim()
     if (Array.from(trimmed).length < 3) return []
-    return findAnchors(trimmed).map(anchorId => ({
+    const normalized = normalizeForPreview(trimmed)
+    if (Array.from(normalized).length < 3) return []
+    return findAnchors(normalized).map(anchorId => ({
       key, name, value, field, link: {resultPath: path, evidenceAnchorId: anchorId} satisfies EvidenceLink,
     }))
   }

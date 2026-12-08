@@ -1,9 +1,9 @@
 """Where a quoted value lies in a block's own text, as raw code-point spans of canonical segments (design §2, §8).
 
 A block's text is its primary spans in order, joined by one separator character that belongs to no segment. Matching
-runs on a normalised view — NFKC per grapheme cluster, case folded, whitespace collapsed, soft hyphens dropped, and a
-hyphen at a line or span break joined to a following lowercase letter — that keeps, for every normalised character,
-the raw range it came from. A match maps back to raw offsets and is split at separators, so a value that crosses
+runs on a case-folded NFKC view that collapses whitespace and removes OCR punctuation spacing and soft hyphens.
+A hyphen at a line or span break joins to a following lowercase letter. Each character keeps its original raw range.
+A match maps back to raw offsets and is split at separators, so a value that crosses
 segments is a list of spans and no span ever covers a separator. The normalised view is never evidence text.
 """
 from __future__ import annotations
@@ -13,6 +13,9 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import lru_cache
+
+from ftfy import fix_text
 
 from kei_exp.kie.blocks import Span
 
@@ -51,6 +54,13 @@ class _Normal:
     ranges: tuple[tuple[int, int], ...]          # per normalised character: its raw [start, end)
 
 
+@lru_cache(maxsize=4096)
+def _fold(cluster: str) -> str:
+    if cluster.isascii() and cluster.isprintable():
+        return cluster.casefold()
+    return fix_text(cluster, normalization="NFKC", uncurl_quotes=False).casefold()
+
+
 def normalise(text: str) -> _Normal:
     out: list[str] = []
     ranges: list[tuple[int, int]] = []
@@ -58,6 +68,12 @@ def normalise(text: str) -> _Normal:
     index = 0
     while index < len(text):
         end = index + 1
+        if text[index] == GAP:
+            out.append(GAP)
+            ranges.append((index, end))
+            breaks.append(False)
+            index = end
+            continue
         while end < len(text) and unicodedata.combining(text[end]):
             end += 1
         cluster = text[index:end]
@@ -72,7 +88,7 @@ def normalise(text: str) -> _Normal:
                 ranges.append((index, end))
                 breaks.append("\n" in cluster)
         else:
-            for char in unicodedata.normalize("NFKC", cluster).casefold():
+            for char in _fold(cluster):
                 out.append(char)
                 ranges.append((index, end))
                 breaks.append(False)
@@ -91,6 +107,14 @@ def normalise(text: str) -> _Normal:
                 and after < len(out) and text[ranges[after][0]].islower()):
             skip = 1
             continue
+        if char == " " and 0 < position < len(out) - 1:
+            previous, following = out[position - 1], out[position + 1]
+            # Keep "18 , 20" distinguishable from the list "18, 20" for whole-number matching.
+            spaced_comma = (following == "," and previous.isdigit() and position + 3 < len(out)
+                            and out[position + 2] == " " and out[position + 3].isdigit())
+            if ((previous != GAP and following in ".,;:!?)]" and not spaced_comma)
+                    or (previous in "([" and following != GAP)):
+                continue
         joined_text.append(char)
         joined_ranges.append(ranges[position])
     while joined_text and joined_text[-1] == " ":
@@ -227,6 +251,11 @@ def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = Non
     found = []
     for start in _occurrences(view.text, needle, numeric, spaced):
         end = start + len(needle)
+        if numeric and start >= 2 and view.text[start - 1] in ".,":
+            # "Depth .2" is a fraction even though removing its space makes it look like "Nr.2".
+            removed = block.text[view.ranges[start - 2][1]:view.ranges[start - 1][0]]
+            if any(char.isspace() for char in removed):
+                continue
         if (start > 0 and view.ranges[start - 1] == view.ranges[start]) or \
                 (end < len(view.text) and view.ranges[end] == view.ranges[end - 1]):
             continue  # part of what one source character expands to (`½` reads `1⁄2`) is not that character

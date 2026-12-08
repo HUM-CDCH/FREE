@@ -192,6 +192,23 @@ def source_link(path, selection, tools, *, raw=False):
                 context=tuple(spans) if raw and not measured and p.precision != "segment" else ())
 
 
+def pointer_end(first, last, bounds):
+    """Resolve an address suffix, or leave ordinary text anchors to SourceTools."""
+    match = POINTER.fullmatch(bounds)
+    if match:
+        start, end = int(match[1]), int(match[2] or match[1])
+        if end >= last and (start == first or (first == last and start == end)):
+            return end
+        raise ValueError("inconsistent source addresses")
+    pair = re.fullmatch(r"@(\d+)\|@(\d+)", bounds)
+    if pair:
+        start, end = map(int, pair.groups())
+        if start == first and (end == last or (first == last and end >= last)):
+            return end
+        raise ValueError("inconsistent source addresses")
+    return None
+
+
 def select_pointer(value, tools, row_ids, *, raw=False, offered=None):
     address, separator, bounds = value.partition("|")
     block, slash, cell_id = address.partition("/") if raw else (address, "", "")
@@ -199,12 +216,15 @@ def select_pointer(value, tools, row_ids, *, raw=False, offered=None):
     if not match:
         raise ValueError("unrecognized source selection")
     first, last = int(match[1]), int(match[2] or match[1])
-    if not 1 <= first <= last <= len(tools.passages) or any(i in row_ids for i in range(first, last + 1)):
-        raise ValueError("selection outside the offered body")
-    if offered is not None and (last - first + 1 > len(offered) or any(i not in offered for i in range(first, last + 1))):
-        raise ValueError("selection outside the offered window")
+
+    def check_range(end):
+        if not 1 <= first <= end <= len(tools.passages) or any(i in row_ids for i in range(first, end + 1)):
+            raise ValueError("selection outside the offered body")
+        if offered is not None and any(i not in offered for i in range(first, end + 1)):
+            raise ValueError("selection outside the offered window")
+
+    check_range(last)
     p = tools.passages[first - 1]
-    end_id = tools.passages[last - 1].id
     cell = None
     if slash:
         if first != last or p.table is None:
@@ -214,15 +234,21 @@ def select_pointer(value, tools, row_ids, *, raw=False, offered=None):
             raise ValueError("unknown source cell")
     options = {}
     if separator:
-        # A literal substring can itself contain a pipe.
-        prefix, ends, suffix = bounds.partition("|")
-        if not ends or (first == last and bounds in (cell.text if cell else p.text)):
+        # A literal substring can itself contain addresses and pipes.
+        if first == last and bounds in (cell.text if cell else p.text):
             options = {"text": bounds}
-        else:
-            options = {"prefix": prefix, "suffix": suffix}
+        elif bounds != address:
+            end = None if slash else pointer_end(first, last, bounds)
+            if end is None:
+                prefix, ends, suffix = bounds.partition("|")
+                options = {"prefix": prefix, "suffix": suffix} if ends else {"text": bounds}
+            else:
+                check_range(end)
+                last = end
         if raw and any(len(anchor) > ANCHOR_LIMIT for anchor in options.values()):
             raise ValueError("use short boundary anchors for a verbatim field")
-    selected = tools.extract(p.id, end_id, cell=cell_id or None, join="tight" if raw else "script", **options)
+    selected = tools.extract(p.id, tools.passages[last - 1].id, cell=cell_id or None,
+                             join="tight" if raw else "script", **options)
     if cell:
         selected["cell"] = cell
     if raw:
