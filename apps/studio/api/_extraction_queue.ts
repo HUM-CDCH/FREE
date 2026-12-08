@@ -47,10 +47,13 @@ const MAX_MS_PER_KB = 60_000
 const MIN_MS_PER_PAGE = 500
 const MAX_MS_PER_PAGE = 300_000
 const DEFAULT_UNKNOWN_PAGES = 5
-const DEFAULT_MS_PER_PAGE: Record<ExtractionStrategy, number> = {
-  ARTICLE: 10_000,
-  CATALOG: 20_000,
-}
+const BYTES_PER_TOKEN = 4
+const FALLBACK_TOKENS_PER_PAGE = 600
+const DEFAULT_TEMPLATE_TOKENS = 400
+const ARTICLE_WINDOW_TOKENS = 12_000
+const FALLBACK_MS_PER_WORK_UNIT = 10_000
+const MIN_MS_PER_WORK_UNIT = 500
+const MAX_MS_PER_WORK_UNIT = 300_000
 const FALLBACK_FLOOR_MS: Record<ExtractionStrategy, number> = {
   ARTICLE: 15_000,
   CATALOG: 20_000,
@@ -70,6 +73,7 @@ export type CalibrationSample = Readonly<{
   ms: number
   pageCount: number | null
   markdownBytes: number | null
+  schemaBytes?: number | null
 }>
 
 export type EstimateTarget = Readonly<{
@@ -81,6 +85,7 @@ export type EstimateTarget = Readonly<{
   schemaStabilised?: boolean
   pageCount: number | null
   markdownBytes: number | null
+  schemaBytes?: number | null
 }>
 
 export type CalibratedDuration = Readonly<{
@@ -140,18 +145,102 @@ function durationFromSamples(
   return Math.max(EXTRACT_FLOOR_MS, Math.round(median(samples.map((sample) => sample.ms))))
 }
 
+export function estimateDocTokens(
+  pageCount: number | null,
+  markdownBytes: number | null,
+): number {
+  if (markdownBytes !== null && markdownBytes > 0) {
+    return Math.max(1, Math.ceil(markdownBytes / BYTES_PER_TOKEN))
+  }
+  if (pageCount !== null && pageCount > 0) {
+    return pageCount * FALLBACK_TOKENS_PER_PAGE
+  }
+  return DEFAULT_UNKNOWN_PAGES * FALLBACK_TOKENS_PER_PAGE
+}
+
+export function estimateTemplateTokens(
+  schemaBytes: number | null | undefined,
+): number {
+  if (schemaBytes !== null && schemaBytes !== undefined && schemaBytes > 0) {
+    return Math.max(1, Math.ceil(schemaBytes / BYTES_PER_TOKEN))
+  }
+  return DEFAULT_TEMPLATE_TOKENS
+}
+
+/**
+ * Combines document size and template size into a dimensionless work estimate
+ * reflecting multi-window overhead for long Article runs.
+ */
+export function extractionWorkUnits(
+  strategy: ExtractionStrategy,
+  pageCount: number | null,
+  markdownBytes: number | null,
+  schemaBytes?: number | null,
+): number {
+  const docTokens = estimateDocTokens(pageCount, markdownBytes)
+  const docK = docTokens / 1_000
+  const tplK = estimateTemplateTokens(schemaBytes) / 1_000
+  if (strategy === 'ARTICLE') {
+    const windows = Math.max(1, Math.ceil(docTokens / ARTICLE_WINDOW_TOKENS))
+    const windowMultiplier = windows > 1 ? 1.5 : 1
+    return docK * (0.5 + tplK) * windowMultiplier + tplK * 2
+  }
+  return docK * (1 + tplK) + tplK * 3
+}
+
+function durationFromCrossSchemaSamples(
+  samples: readonly CalibrationSample[],
+  target: EstimateTarget,
+): number {
+  if (target.schemaBytes !== null && target.schemaBytes !== undefined && target.schemaBytes > 0) {
+    const withSchema = samples.filter(
+      (sample) =>
+        sample.schemaBytes !== null &&
+        sample.schemaBytes !== undefined &&
+        sample.schemaBytes > 0 &&
+        ((sample.markdownBytes !== null && sample.markdownBytes > 0) ||
+          (sample.pageCount !== null && sample.pageCount > 0)),
+    )
+    if (withSchema.length > 0) {
+      const targetWork = extractionWorkUnits(
+        target.strategy,
+        target.pageCount,
+        target.markdownBytes,
+        target.schemaBytes,
+      )
+      const msPerWork = clamp(
+        median(
+          withSchema.map(
+            (sample) =>
+              Math.max(0, sample.ms - EXTRACT_OVERHEAD_MS) /
+              extractionWorkUnits(
+                sample.strategy,
+                sample.pageCount,
+                sample.markdownBytes,
+                sample.schemaBytes,
+              ),
+          ),
+        ),
+        MIN_MS_PER_WORK_UNIT,
+        MAX_MS_PER_WORK_UNIT,
+      )
+      return Math.max(EXTRACT_FLOOR_MS, Math.round(EXTRACT_OVERHEAD_MS + msPerWork * targetWork))
+    }
+  }
+  return durationFromSamples(samples, target.pageCount, target.markdownBytes)
+}
+
 export function fallbackDurationMs(
   strategy: ExtractionStrategy,
   pageCount: number | null,
   markdownBytes: number | null,
+  schemaBytes?: number | null,
 ): number {
-  const pages =
-    pageCount !== null && pageCount > 0
-      ? pageCount
-      : markdownBytes !== null && markdownBytes > 0
-        ? Math.max(1, Math.round(markdownBytes / 2048))
-        : DEFAULT_UNKNOWN_PAGES
-  return Math.max(FALLBACK_FLOOR_MS[strategy], pages * DEFAULT_MS_PER_PAGE[strategy])
+  const work = extractionWorkUnits(strategy, pageCount, markdownBytes, schemaBytes)
+  return Math.max(
+    FALLBACK_FLOOR_MS[strategy],
+    Math.round(EXTRACT_OVERHEAD_MS + work * FALLBACK_MS_PER_WORK_UNIT),
+  )
 }
 
 /**
@@ -199,7 +288,7 @@ export function calibrateDuration(
   )
   if (project.length >= MIN_PROJECT_SAMPLES) {
     return {
-      ms: durationFromSamples(project, target.pageCount, target.markdownBytes),
+      ms: durationFromCrossSchemaSamples(project, target),
       source: 'project',
       sampleCount: project.length,
     }
@@ -209,13 +298,13 @@ export function calibrateDuration(
   )
   if (global.length >= MIN_GLOBAL_SAMPLES) {
     return {
-      ms: durationFromSamples(global, target.pageCount, target.markdownBytes),
+      ms: durationFromCrossSchemaSamples(global, target),
       source: 'global',
       sampleCount: global.length,
     }
   }
   return {
-    ms: fallbackDurationMs(target.strategy, target.pageCount, target.markdownBytes),
+    ms: fallbackDurationMs(target.strategy, target.pageCount, target.markdownBytes, target.schemaBytes),
     source: 'fallback',
     sampleCount: 0,
   }
@@ -233,6 +322,7 @@ export type SimulatedJob = Readonly<{
 
 export type CandidateDocument = Readonly<{
   documentId: string
+  artifactReference?: string
   projectContextId: string
   schemaRevisionId: string
   strategy: ExtractionStrategy
@@ -240,6 +330,7 @@ export type CandidateDocument = Readonly<{
   schemaStabilised?: boolean
   pageCount: number | null
   markdownBytes: number | null
+  schemaBytes?: number | null
 }>
 
 export type QueueSimulationResult = Readonly<{
@@ -331,6 +422,7 @@ export function simulateExtractionQueue(input: {
       modelProfile: meta.modelProfile,
       pageCount: pkg?.pageCount ?? null,
       markdownBytes: pkg?.markdownBytes ?? null,
+      schemaBytes: meta.schemaBytes ?? null,
     })
   }
 
@@ -376,10 +468,25 @@ export function simulateExtractionQueue(input: {
   }
 
   const runningFinishTimes: number[] = []
+  const runningObserved: Array<{
+    meta: ExtractionWorkflowMetadata
+    elapsed: number
+    docTokens: number
+    hasDocSize: boolean
+  }> = []
   for (const job of running) {
     const calibrated = calibrateForMeta(job.meta)
     const startedAt = job.dequeuedAt ?? job.createdAt
     const elapsed = Math.max(0, nowMs - startedAt)
+    if (job.meta && elapsed > 0) {
+      const pkg = artifactMetaByRef.get(job.meta.artifactReference) ?? null
+      runningObserved.push({
+        meta: job.meta,
+        elapsed,
+        docTokens: estimateDocTokens(pkg?.pageCount ?? null, pkg?.markdownBytes ?? null),
+        hasDocSize: (pkg?.markdownBytes ?? 0) > 0 || (pkg?.pageCount ?? 0) > 0,
+      })
+    }
     const { remainingMs, basis } = runningRemainingMs(nowMs, startedAt, calibrated.ms, calibrated.source, job.meta)
     const finishAt = nowMs + remainingMs
     runningFinishTimes.push(finishAt)
@@ -394,6 +501,44 @@ export function simulateExtractionQueue(input: {
     }
     byWorkflowId.set(job.workflowID, result)
     if (job.meta) byExtractionId.set(job.meta.extractionId, result)
+  }
+
+  /**
+   * Uses compatible in-flight `PENDING` workflows as an observed lower bound for pre-start candidates
+   * and queued members without altering an overdue running job's own `remainingMs: 0`.
+   */
+  const liveLowerBoundMs = (target: {
+    batchExtractionId?: string | null
+    projectContextId: string
+    schemaRevisionId: string
+    strategy: ExtractionStrategy
+    modelProfile: string
+    artifactReference?: string | null
+    pageCount: number | null
+    markdownBytes: number | null
+  }): number => {
+    let maxFloor = 0
+    for (const entry of runningObserved) {
+      if (entry.meta.strategy !== target.strategy || entry.meta.modelProfile !== target.modelProfile) continue
+      const sameBatch = Boolean(target.batchExtractionId && entry.meta.batchExtractionId === target.batchExtractionId)
+      const sameSchema =
+        entry.meta.projectContextId === target.projectContextId &&
+        entry.meta.schemaRevisionId === target.schemaRevisionId
+      if (!sameBatch && !sameSchema) continue
+      let floor = entry.elapsed
+      if (target.artifactReference && entry.meta.artifactReference === target.artifactReference) {
+        floor = entry.elapsed
+      } else if (entry.hasDocSize && ((target.markdownBytes ?? 0) > 0 || (target.pageCount ?? 0) > 0)) {
+        const scale = clamp(
+          estimateDocTokens(target.pageCount, target.markdownBytes) / entry.docTokens,
+          0.25,
+          4,
+        )
+        floor = Math.round(entry.elapsed * scale)
+      }
+      if (floor > maxFloor) maxFloor = floor
+    }
+    return maxFloor
   }
 
   runningFinishTimes.sort((a, b) => a - b)
@@ -420,7 +565,23 @@ export function simulateExtractionQueue(input: {
     const slotIdx = popEarliestSlot()
     const startAt = Math.max(nowMs, slots[slotIdx]!)
     const calibrated = calibrateForMeta(job.meta)
-    const finishAt = startAt + calibrated.ms
+    const pkg = job.meta ? (artifactMetaByRef.get(job.meta.artifactReference) ?? null) : null
+    const expectedMs = job.meta
+      ? Math.max(
+          calibrated.ms,
+          liveLowerBoundMs({
+            batchExtractionId: job.meta.batchExtractionId,
+            projectContextId: job.meta.projectContextId,
+            schemaRevisionId: job.meta.schemaRevisionId,
+            strategy: job.meta.strategy,
+            modelProfile: job.meta.modelProfile,
+            artifactReference: job.meta.artifactReference,
+            pageCount: pkg?.pageCount ?? null,
+            markdownBytes: pkg?.markdownBytes ?? null,
+          }),
+        )
+      : calibrated.ms
+    const finishAt = startAt + expectedMs
     slots[slotIdx] = finishAt
     const remainingMs = Math.max(0, Math.round(finishAt - nowMs))
     const result: SimulatedJob = {
@@ -453,7 +614,8 @@ export function simulateExtractionQueue(input: {
 
     for (const candidate of ordered) {
       const calibrated = calibrateDuration(samples, candidate)
-      perDocumentMs[candidate.documentId] = calibrated.ms
+      const durationMs = Math.max(calibrated.ms, liveLowerBoundMs(candidate))
+      perDocumentMs[candidate.documentId] = durationMs
       if (sourceRank[calibrated.source] > sourceRank[calibrationSource]) {
         calibrationSource = calibrated.source
         sampleCount = calibrated.sampleCount
@@ -463,7 +625,7 @@ export function simulateExtractionQueue(input: {
       const slotIdx = popEarliestSlot()
       const startAt = Math.max(nowMs, slots[slotIdx]!)
       firstStartAt = Math.min(firstStartAt, startAt)
-      const finishAt = startAt + calibrated.ms
+      const finishAt = startAt + durationMs
       slots[slotIdx] = finishAt
       lastFinishAt = Math.max(lastFinishAt, finishAt)
     }
@@ -872,6 +1034,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
                 ms: item.ms,
                 pageCount: pkg?.pageCount ?? null,
                 markdownBytes: pkg?.markdownBytes ?? null,
+                schemaBytes: meta.schemaBytes ?? null,
               },
               artifactReference: meta.artifactReference,
               requestedModels: item.meta.requestedModels,
@@ -1009,6 +1172,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
     projectContextId: string
     schemaRevisionId: string
     strategy: ExtractionStrategy
+    schemaBytes?: number | null
     modelProfile?: string
     requestedModels?: ExtractionModelChoice | null
     schemaStabilised: boolean
@@ -1031,6 +1195,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
       const pkg = artifactMetaByRef.get(doc.artifactReference) ?? null
       return {
         documentId: doc.sourceDocumentId,
+        artifactReference: doc.artifactReference,
         projectContextId: input.projectContextId,
         schemaRevisionId: input.schemaRevisionId,
         strategy: input.strategy,
@@ -1038,6 +1203,7 @@ export function createExtractionQueueEstimator(deps: ExtractionQueueDependencies
         schemaStabilised: input.schemaStabilised,
         pageCount: pkg?.pageCount ?? null,
         markdownBytes: pkg?.markdownBytes ?? null,
+        schemaBytes: input.schemaBytes ?? null,
       }
     })
     const sim = simulateExtractionQueue({

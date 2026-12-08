@@ -769,6 +769,7 @@ export type ExtractionWorkflowMetadata = Readonly<{
   projectContextId: string
   schemaRevisionId: string
   strategy: 'ARTICLE' | 'CATALOG'
+  schemaBytes?: number | null
   requestedModels: ExtractionModelChoice | null
   modelProfile: string
   modelProfileResolved: boolean
@@ -817,6 +818,7 @@ function toWorkflowMetadata(row: {
   projectContextId: string
   schemaRevisionId: string
   strategy: string
+  schemaBytes?: number | null
   method: unknown
   resolvedModels: unknown
   artifactReference: string
@@ -846,6 +848,7 @@ function toWorkflowMetadata(row: {
     projectContextId: row.projectContextId,
     schemaRevisionId: row.schemaRevisionId,
     strategy: row.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE',
+    schemaBytes: row.schemaBytes ?? null,
     requestedModels,
     modelProfile,
     modelProfileResolved,
@@ -867,6 +870,7 @@ function toWorkflowMetadata(row: {
 const METADATA_SELECT = `
   SELECT a."workflowId", a."extractionId", e."batchExtractionId",
     h."projectId" AS "projectContextId", sel."schemaRevisionId", h.strategy,
+    octet_length(sel."schemaTree"::text)::int AS "schemaBytes",
     sel.method, eff.configuration->'models' AS "resolvedModels",
     sr."artifactReference", sr."artifactSha256",
     h.intent, h.acknowledgement, a.outcome AS "attemptOutcome",
