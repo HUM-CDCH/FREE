@@ -1,8 +1,11 @@
 """Cold Article selections are attributed to their own source occurrences, including internal row boundaries."""
 from dataclasses import replace
 
+import pytest
+
 from kei_exp.kie.extract.schema import Schema
-from kei_exp.kie.extract.source_batch import read_source_batch
+from kei_exp.kie.extract.source_batch import archive_fields, read_source_batch, select_pointer
+from kei_exp.kie.extract.source_tools import SourceTools
 from tests.helpers.extraction import CountingChat, WordCounter
 from tests.test_extract_stages import evidence, passages
 
@@ -44,7 +47,6 @@ def test_batch_reads_real_source_and_preserves_two_locations_within_one_printed_
 
 def test_numbered_list_includes_shorter_runs_and_their_unlabelled_continuations():
     from kei_exp.kie.extract.source_batch import repeated_rows
-    from kei_exp.kie.extract.source_tools import SourceTools
 
     parts = [("SectionHeader", "Procedure"), ("List-item", "1. Assemble"), ("List-item", "2. Inspect"),
              ("SectionHeader", "Inventory"), ("List-item", "1. Woven"), ("Text", "basket."),
@@ -59,11 +61,62 @@ def test_numbered_list_includes_shorter_runs_and_their_unlabelled_continuations(
     assert repeated_rows(gap, SourceTools(gap)) == []
 
 
-def test_unoffered_address_refuses_the_whole_projection():
+@pytest.mark.parametrize(("pointer", "canonical"), [
+    ("@1|@1", "@1"), ("@1..3|@1..3", "@1..3"), ("@1|@3", "@1..3"),
+    ("@1|@1..3", "@1..3"), ("@1..2|@1..3", "@1..3"),
+    ("@1..3|@1|@3", "@1..3"), ("@1|@1|@3", "@1..3"),
+])
+def test_pointer_suffix_selects_same_text_and_spans_as_canonical_address(pointer, canonical):
+    tools = SourceTools(evidence(passages(["First", "Second", "Third"])))
+    assert select_pointer(pointer, tools, ()) == select_pointer(canonical, tools, ())
+
+
+def test_archived_batch_keeps_raw_text_and_evidence_for_duplicate_address():
+    schema = Schema.model_validate({"recordDescription": "Inventory", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "verbatim-string"}]})
+    title = "Sample  inventory ."
+    doc = evidence(passages([f"Body block {i}" for i in range(1, 28)] + [title]))
+    counter = WordCounter()
+    root, links, _, _, issues = read_source_batch(
+        doc, schema, CountingChat(lambda *_: {"title": "@28|@28"}),
+        {"fields": counter, "reasoning": counter}, archive=archive_fields(schema.record_nodes))
+    assert not issues and root == {"title": title}
+    link, = links
+    assert link.segment == doc.passages[27].id and link.verbatim
+
+
+def test_literal_address_and_pipe_take_precedence_in_block_or_cell():
+    from tests.test_extraction_rendering import table_passage
+
+    tools = SourceTools(evidence(passages(["Code @1|@2 assigned"])))
+    for literal in ("@1", "@1|@2"):
+        assert select_pointer("@1|" + literal, tools, ())["value"] == literal
+    table = table_passage()
+    cell = table.table.cells[0]
+    address = "@1/" + cell.cell_id
+    tools = SourceTools(evidence([table]))
+    selected = select_pointer(address + "|" + address, tools, (), raw=True)
+    assert selected["value"] == cell.text and selected["cell"] == cell
+
+
+@pytest.mark.parametrize(("pointer", "rows", "offered"), [
+    ("@99|@99", (), None), ("@1|@99", (), None), ("@1|@3", {2}, None),
+    ("@1|@3", (), {1, 3}), ("@3|@1", (), None), ("@1..3|@2", (), None),
+    ("@1..2|@2..3", (), None), ("@1..2|@1|@3", (), None),
+    ("@1..3|@1|Third", (), None), ("@1/r0_c1|@1/r0_c1", (), None),
+])
+def test_invalid_pointer_suffix_refuses_selection(pointer, rows, offered):
+    tools = SourceTools(evidence(passages(["First", "Second", "Third"])))
+    with pytest.raises(ValueError):
+        select_pointer(pointer, tools, rows, raw=True, offered=offered)
+
+
+@pytest.mark.parametrize("pointer", ["@17", "@99|@99"])
+def test_unoffered_address_refuses_the_whole_projection(pointer):
     doc = evidence(passages(["Printed ledger"]))
     counter = WordCounter()
     root, links, _, _, issues = read_source_batch(doc, SCHEMA,
-        CountingChat(lambda *_: {"title": "@17", "entries": None}), {"fields": counter, "reasoning": counter})
+        CountingChat(lambda *_: {"title": pointer, "entries": None}), {"fields": counter, "reasoning": counter})
     assert root is None and not links and issues[0].code == "source_batch_fallback"
 
 def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurrences():
@@ -128,6 +181,50 @@ def test_mixed_article_verifies_derived_premises_and_keeps_only_supported_occurr
     failed = [c for c in result["calls"] if not c["ok"]]
     assert len(failed) == 1 and failed[0]["recovered"] and failed[0]["stage"] == "arbitration"
     assert result["completion"]["processing"]
+
+
+def test_mixed_article_with_verbatim_duplicate_pointers_resolves_without_fallback():
+    import json
+    from kei_exp.kie.extract import run
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.models import Router
+
+    class Instruct(CountingChat, OpenAIChat):
+        pass
+
+    schema = {"recordDescription": "Operational report", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "verbatim-string"},
+        {"id": "g", "name": "groups", "type": "array", "evidencePolicy": "derived", "children": [
+            {"id": "a", "name": "area", "type": "string", "evidencePolicy": "quoted"},
+            {"id": "d", "name": "delta", "type": "integer", "description": "change in inventory"}]},
+        {"id": "s", "name": "summary", "type": "string", "evidencePolicy": "derived"}]}
+    doc = evidence(passages(["Annual inventory", "West", "Disclaimer. West previously held 20 items.", "West now holds 25 items. Notes follow.",
+                             "East", "East reports incompatible figures for the same date."]))
+    fields = Instruct(lambda system, user, spec: {
+        "title": "@1|@1",
+        "groups": [{"area": "@2|@2", "delta": {"value": 5, "sources": [3, 4]}},
+                   {"area": "@5", "delta": {"value": 8, "sources": [5, 6]}}],
+        "summary": {"value": "West gained five items", "sources": [3, 4]}})
+
+    def verify(system, user, output):
+        data = json.loads(user)
+        if "Compare two independently written answers" in system:
+            return {key: claim["proposed"].startswith("West") for key, claim in data["claims"].items()}
+        assert "Answer each field question independently" in system
+        read = {"groups": 5, "summary": "The West inventory increased by 5."}
+        return {key: {"basis": "West moved from 20 to 25", "value": read[claim["field"][0]], "sources": ["3.2", "4.1"]}
+                if claim["sources"] == [3, 4] else {"basis": "values conflict", "value": 99, "sources": ["5", "6"]}
+                for key, claim in data["claims"].items()}
+
+    reason = Instruct(verify)
+    result = run.dispatch(None, doc, run.ExtractRequest(schema=schema, options={"strategy": "article"}),
+                          Router(fields, reason), counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert result["records"] == [{"title": "Annual inventory", "groups": [{"area": "West", "delta": 5},
+        {"area": "East", "delta": None}], "summary": "West gained five items"}]
+    assert result["source_batch_version"] == 2
+    assert all(issue["code"] != "source_batch_fallback" for issue in result["issues"])
+    by_path = {tuple(link["path"][2:]): link for link in result["evidence"]}
+    assert by_path[("title",)]["verbatim"]
 
 
 def test_incomplete_source_falls_back_without_accepting_an_unchecked_derived_value():

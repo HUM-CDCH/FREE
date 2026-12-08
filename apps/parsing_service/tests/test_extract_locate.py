@@ -1,8 +1,8 @@
 """Locating a quoted value in a block's own text: normalised matching, raw code-point spans back (design §2).
 
 A block's text is its primary spans in order, joined by separators that belong to no segment. Matching is done on a
-normalised view (NFKC, case folded, whitespace collapsed, soft hyphens dropped, a line-end hyphen joined) that keeps
-a map to raw offsets, so every match comes back as spans of canonical segment text and never covers a separator.
+normalised view that folds case, collapses whitespace, removes OCR punctuation spacing and joins line-end hyphenation.
+Its map to raw offsets returns spans of canonical segment text and never covers a separator.
 """
 import json
 from pathlib import Path
@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from kei_exp.kie.blocks import Span
-from kei_exp.kie.extract.locate import BlockText, _bounded, forms, locate, nearly, printed
+from kei_exp.kie.extract.locate import GAP, BlockText, _bounded, forms, locate, nearly, normalise, printed
 
 TEXT = "9. Großenhain. Fdpl. Mühle. Mbl. 2457 (4335). FA: G. Groß-\nsteingrab mit ﬂacher Schale."
 SECOND = "Mus. Halle 12. Mbl. 2457 steht auch hier."
@@ -49,6 +49,29 @@ def test_a_ligature_matches_its_letters():
 def test_a_line_end_hyphen_is_joined_and_the_span_covers_the_raw_break():
     (found,) = locate(block(), "Großsteingrab")
     assert raw(found) == "Groß-\nsteingrab"
+
+
+def test_ocr_spacing_links_both_directions_and_keeps_raw_offsets():
+    ocr = "Measure\t  [  sample \n, age . ]"
+    clean = "Measure [sample, age.]"
+    assert found(clean, ocr) == [ocr]
+    assert found(ocr, clean) == [clean]
+    assert found("age", "age .") == ["age"]
+    assert found("Dr.Sample", "Dr. Sample") == []
+    view = normalise("age .")
+    assert view.text == "age."
+    assert view.ranges == ((0, 1), (1, 2), (2, 3), (4, 5))
+
+
+def test_a_gap_followed_by_a_combining_mark_keeps_its_own_range():
+    view = normalise("x" + GAP + "\u0301y")
+    assert view.text == "x" + GAP + "\u0301y"
+    assert view.ranges == ((0, 1), (1, 2), (2, 3), (3, 4))
+
+
+def test_ocr_commas_between_digits_keep_spaced_decimals_distinct_from_lists():
+    assert found(20, "18 , 20") == []
+    assert found(18, "18, 20") == ["18"]
 
 
 def test_repeated_text_comes_back_as_alternative_locations_never_one_value():
