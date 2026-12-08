@@ -658,4 +658,49 @@ describe('Issue #491 disposal barrier, prop sync, and focus hub integration', ()
       save: { status: 'saved' },
     })
   })
+
+  it('broadcasts reloadFromServer through subscribeProjectSchemaSync without triggering a self-sync loop', async () => {
+    const rev1 = revision(1, 'Initial.')
+    const rev2: import('../shared/schemaRevision.contract').SchemaRevision = {
+      ...revision(2, 'Reloaded.'),
+      origin: 'researcher-edit',
+      createdAt: '2026-08-01T12:00:00.000Z',
+      stabilisedAt: null,
+    }
+    vi.mocked(revisions.fetchCurrentSchemaHead).mockResolvedValue({
+      revision: rev2,
+      name: 'Reloaded Template',
+    })
+    const events: revisions.SchemaSyncEvent[] = []
+    const unsubscribe = revisions.subscribeProjectSchemaSync(PROJECT_ID, (event) => {
+      events.push(event)
+    })
+
+    const hook = renderHook(() => useDurableCurrentSchemaRevision(scope(rev1)))
+    try {
+      await act(async () => {
+        await hook.result.current.reloadFromServer()
+      })
+      await act(async () => {})
+
+      expect(revisions.fetchCurrentSchemaHead).toHaveBeenCalledTimes(1)
+      expect(events).toEqual([
+        {
+          projectContextId: PROJECT_ID,
+          kind: 'revision',
+          extractionSchemaId: SCHEMA_ID,
+          schemaRevisionId: rev2.schemaRevisionId,
+          revision: rev2,
+          name: 'Reloaded Template',
+        },
+      ])
+      expect(hook.result.current.snapshot()).toMatchObject({
+        extractableSchemaRevisionId: rev2.schemaRevisionId,
+        schemaName: 'Reloaded Template',
+        save: { status: 'saved' },
+      })
+    } finally {
+      unsubscribe()
+    }
+  })
 })

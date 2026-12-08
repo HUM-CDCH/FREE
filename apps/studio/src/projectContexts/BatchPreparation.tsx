@@ -122,6 +122,10 @@ export function BatchPreparation({
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(initialSelection))
   const [filter, setFilter] = useState('')
   const [schemas, setSchemas] = useState<{ value: ExtractionSchemas | null; failure: string | null }>({ value: null, failure: null })
+  const schemasRef = useRef<ExtractionSchemas | null>(null)
+  useEffect(() => {
+    schemasRef.current = schemas.value
+  }, [schemas.value])
   const [schemasReload, setSchemasReload] = useState(0)
   const [revisionReload, setRevisionReload] = useState(0)
   const schemasPendingRef = useRef(false)
@@ -146,6 +150,20 @@ export function BatchPreparation({
   useEffect(() => {
     return subscribeProjectSchemaSync(projectContextId, (event) => {
       if (event.kind === 'focus' && schemasPendingRef.current) return
+      if (event.kind === 'revision' && event.revision) {
+        const eventSchemaId =
+          event.extractionSchemaId ?? event.revision.extractionSchemaId
+        const matched = schemasRef.current?.find(
+          (schema) => schema.extractionSchemaId === eventSchemaId,
+        )
+        if (
+          matched?.currentRevision?.schemaRevisionId ===
+            event.revision.schemaRevisionId &&
+          (event.name === undefined || matched.name === event.name)
+        ) {
+          return
+        }
+      }
       refreshSchemasInPlace()
     })
   }, [projectContextId, refreshSchemasInPlace])
@@ -767,7 +785,6 @@ function PreparedTemplate({
       await schema.reloadFromServer()
       if (!mounted.current) return
       setRefusal(null)
-      onRefreshSchemas()
     } catch (error) {
       if (mounted.current) {
         setReloadError({

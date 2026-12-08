@@ -2991,6 +2991,103 @@ describe('Batch Extraction pre-start & live ETA UI', () => {
       expect(screen.getByRole('button', { name: 'Run 2 Source Documents' })).toBeEnabled()
     })
 
+    it('updates the Extraction Template dropdown immediately when SchemaPanel Reload Current Template Revision resolves a 409 conflict without focus sync', async () => {
+      let current = chosenRevision()
+      const rev2 = {
+        ...chosenRevision(),
+        origin: 'researcher-edit' as const,
+        schemaRevisionId: appendedRevisionId,
+        revisionNumber: 2,
+        recordDescription: 'Updated in other tab.',
+        schemaNodes: [{ id: 'place', name: 'place', type: 'string' as const }],
+      }
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url === '/api/schema-revisions' && init?.method === 'POST') {
+            current = rev2
+            return Response.json(
+              {
+                error: {
+                  code: 'revision_conflict',
+                  message: 'The Current Template Revision has changed.',
+                  details: { currentRevision: rev2 },
+                },
+              },
+              { status: 409 },
+            )
+          }
+          if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+          if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+          if (url.startsWith('/api/extraction-schemas?')) {
+            return response({
+              extractionSchemas: [
+                {
+                  extractionSchemaId: batch.extractionSchemaId,
+                  name: 'Places',
+                  createdAt: current.createdAt,
+                  currentRevision: {
+                    schemaRevisionId: current.schemaRevisionId,
+                    revisionNumber: current.revisionNumber,
+                    origin: current.origin,
+                    createdAt: current.createdAt,
+                  },
+                },
+              ],
+            })
+          }
+          if (url.startsWith(`/api/schema-revisions/${schemaRevisionId}?`)) return response({ revision: chosenRevision() })
+          if (url.startsWith(`/api/schema-revisions/${appendedRevisionId}?`)) return response({ revision: rev2 })
+          if (url.startsWith('/api/schema-revisions?')) {
+            return response({
+              revisions: [
+                {
+                  schemaRevisionId: current.schemaRevisionId,
+                  extractionSchemaId: current.extractionSchemaId,
+                  revisionNumber: current.revisionNumber,
+                  origin: current.origin,
+                  createdAt: current.createdAt,
+                  stabilisedAt: current.stabilisedAt,
+                  recordScope: current.recordScope,
+                  summary: current.recordDescription,
+                },
+              ],
+            })
+          }
+          throw new Error(`Unexpected request: ${url}`)
+        }),
+      )
+
+      renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
+      const fields = await screen.findByLabelText('Extraction Template fields')
+      await within(fields).findByText('One place record.')
+
+      const templateSelect = screen.getByLabelText('Extraction Template') as HTMLSelectElement
+      expect(templateSelect.selectedOptions[0]?.textContent).toBe('Places · Template Revision 1')
+
+      // Trigger an immediate save (record scope change) that hits 409 revision_conflict.
+      fireEvent.change(screen.getByLabelText('Batch extraction strategy'), {
+        target: { value: 'CATALOG' },
+      })
+
+      const bannerReloadBtn = await within(fields).findByRole('button', {
+        name: 'Reload Current Template Revision',
+      })
+      fireEvent.click(bannerReloadBtn)
+
+      await waitFor(() => {
+        expect(
+          within(fields).queryByRole('button', { name: 'Reload Current Template Revision' }),
+        ).not.toBeInTheDocument()
+      })
+      expect(await within(fields).findByText('Updated in other tab.')).toBeVisible()
+      await waitFor(() => {
+        expect(templateSelect.selectedOptions[0]?.textContent).toBe('Places · Template Revision 2')
+      })
+    })
+
     it('unlocks collection-scale Run immediately when the same revision is stabilised via schema sync', async () => {
       let current = chosenRevision()
       vi.stubGlobal(

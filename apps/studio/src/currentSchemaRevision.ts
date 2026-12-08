@@ -623,6 +623,10 @@ export function createSchemaEditorController(
     fetchCurrent?: (
       signal?: AbortSignal,
     ) => Promise<{ revision: ReconcilableServerRevision; name?: string | null } | null>
+    onServerHeadApplied?: (
+      head: { revision: ReconcilableServerRevision; name?: string | null } | null,
+      previousSchemaId: string | null,
+    ) => void
   } = {},
 ): SchemaEditorController {
   const historyLimit = options.historyLimit ?? 20
@@ -1030,9 +1034,23 @@ export function createSchemaEditorController(
     try {
       const fetched = await fetchFn(disposeAbort.signal)
       if (disposed) return 'noop'
-      return reconcileServerState(
+      const previousSchemaId = persistence.extractionSchemaId()
+      const outcome = reconcileServerState(
         fetched ? { ...fetched.revision, name: fetched.name } : null,
       )
+      if (outcome === 'adopted' && fetched !== null) {
+        options.onServerHeadApplied?.(
+          { revision: fetched.revision, name: fetched.name },
+          previousSchemaId,
+        )
+      } else if (
+        outcome === 'reset' &&
+        fetched === null &&
+        previousSchemaId !== null
+      ) {
+        options.onServerHeadApplied?.(null, previousSchemaId)
+      }
+      return outcome
     } catch (error) {
       if (disposed) return 'noop'
       throw error
@@ -1067,11 +1085,20 @@ export function createSchemaEditorController(
     if (!fetchFn) return reloadCurrentWith()
     const fetched = await fetchFn(disposeAbort.signal)
     if (disposed) return null
+    const previousSchemaId = persistence.extractionSchemaId()
     if (fetched === null) {
       reconcileServerState(null)
+      if (previousSchemaId !== null) {
+        options.onServerHeadApplied?.(null, previousSchemaId)
+      }
       return null
     }
-    return reloadCurrentWith(fetched.revision, fetched.name)
+    const reloaded = reloadCurrentWith(fetched.revision, fetched.name)
+    options.onServerHeadApplied?.(
+      { revision: fetched.revision, name: fetched.name },
+      previousSchemaId,
+    )
+    return reloaded
   }
   return {
     inputHandle() { return input ? activeHandle : null },
