@@ -12,6 +12,7 @@ import type { SchemaNode } from 'extraction/schema'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import * as paneScrolling from './scrollWithinPane'
 import type { ParsedDocument } from 'extraction/parsed-document'
+import { notifySchemaMutation } from './schemaRevisions'
 /** The chat's composer: its own hint, or the way past the step whose card carries it. */
 const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
 
@@ -3818,5 +3819,450 @@ describe('updated latest reviewed extraction', () => {
     openRailView('Results')
     expect(await screen.findByText(/Showing saved results 1/)).toBeVisible()
     expect(requests).toContain(finalizedCut(finalizedA.extractionId))
+  })
+})
+
+describe('Issue #491 hidden state recovery and self-healing sync in DocumentWorkspace', () => {
+  const schemaId = reopened.extractionSchema!.extractionSchemaId
+  const rev1Id = reopened.extractionSchema!.schemaRevisionId
+  const rev2Id = '51000000-0000-4000-8005-000000000092'
+  const rev2Revision = {
+    schemaRevisionId: rev2Id,
+    extractionSchemaId: schemaId,
+    revisionNumber: 2,
+    origin: 'researcher-edit' as const,
+    createdAt: '2026-08-10T00:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Updated place record.',
+    recordScope: 'document' as const,
+    schemaNodes: [{ id: 'place', name: 'city', type: 'string' as const }],
+  }
+  const rev2 = {
+    ...rev2Revision,
+    name: 'Places',
+    sourceCoverage: null,
+  }
+
+  it('auto-closes historicalPreview on sourceRepresentationId switch and clears projectError', async () => {
+    const historicalId = '51000000-0000-4000-8005-000000000019'
+    const nextSourceId = '51000000-0000-4000-8002-000000000099'
+    const here = '51000000-0000-4000-8001-000000000001'
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [
+            { schemaRevisionId: rev1Id, extractionSchemaId: schemaId, revisionNumber: 2, origin: 'suggestion', createdAt: '2026-08-09T10:01:00.000Z', recordScope: 'document', stabilisedAt: null, summary: 'Current' },
+            { schemaRevisionId: historicalId, extractionSchemaId: schemaId, revisionNumber: 1, origin: 'suggestion', createdAt: '2026-08-09T10:00:00.000Z', recordScope: 'document', stabilisedAt: null, summary: 'Older' },
+          ],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${historicalId}?`)) {
+        return Promise.resolve(Response.json({
+          revision: {
+            schemaRevisionId: historicalId,
+            extractionSchemaId: schemaId,
+            revisionNumber: 1,
+            origin: 'suggestion',
+            createdAt: '2026-08-09T10:00:00.000Z',
+            stabilisedAt: null,
+            recordDescription: 'Historical record.',
+            recordScope: 'document',
+            schemaNodes: [{ id: 'old', name: 'old_field', type: 'string' }],
+          },
+        }))
+      }
+      if (url.startsWith('/api/batch-extractions?')) {
+        return Promise.resolve(Response.json({ batchExtractions: [], latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }))
+      }
+      if (url === '/api/batch-extractions' && init?.method === 'POST') {
+        return Promise.resolve(Response.json({ error: { code: 'invalid_request', message: 'Batch error from doc 1.' } }, { status: 422 }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({ extractionSchemas: [{ extractionSchemaId: schemaId, name: 'Places', currentRevision: { ...reopened.extractionSchema!, stabilisedAt: null, origin: 'suggestion', createdAt: '2026-08-09T10:00:00.000Z' } }] }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    const project = {
+      summary: { phase: 'pilot' as const, extractionCount: 0, extractedSourceDocumentCount: 0, reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 2, currentSchemaRevisionId: rev1Id, schemaStabilised: false, currentSchemaRevisionReviewed: false, lastActivityAt: '2026-11-01T00:00:00.000Z', runningBatch: null },
+      documents: [{ id: here, name: 'Beretning.pdf' }, { id: '51000000-0000-4000-8001-000000000002', name: 'Two.pdf' }],
+      roundId: null,
+      refresh: vi.fn(),
+    }
+    const { rerender } = render(
+      <DocumentWorkspace
+        {...reopened}
+        extractionSchema={{ ...reopened.extractionSchema!, revisionNumber: 2 }}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={project}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+    // Trigger projectError on doc 1
+    fireEvent.click(screen.getByRole('button', { name: /Try on 2 documents/ }))
+    expect(await screen.findByText('Batch error from doc 1.')).toBeVisible()
+
+    // Open historical preview in Template view
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'History' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('menuitem', { name: 'History' }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
+    expect(await screen.findByText('old_field')).toBeVisible()
+
+    // Switch Source Document
+    rerender(
+      <DocumentWorkspace
+        {...reopened}
+        extractionSchema={{ ...reopened.extractionSchema!, revisionNumber: 2 }}
+        sourceRepresentationId={nextSourceId}
+        pdfUrl={`/sources/${nextSourceId}/pdf`}
+        markdownUrl={`/sources/${nextSourceId}/markdown`}
+        parsedDocumentUrl={`/sources/${nextSourceId}/source`}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={project}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    expect(screen.queryByText('old_field')).not.toBeInTheDocument()
+    expect(screen.queryByText('Batch error from doc 1.')).not.toBeInTheDocument()
+  })
+
+  it('shows Unfinished template edit · Open in tabBarSlot when collapsed and opens Template on click', async () => {
+    await renderReopened({ persistedExtraction: null })
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    expect(screen.getByText('You have an unfinished template edit.')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Unfinished template edit · Open' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTitle('Collapse panel'))
+    const openBtn = screen.getByRole('button', { name: 'Unfinished template edit · Open' })
+    expect(openBtn).toBeVisible()
+    fireEvent.click(openBtn)
+    expect(shownRailView()).toBe('Template')
+  })
+
+  it('recovers from 409 conflict via SchemaSaveStatus Reload and RightRail Reload latest template', async () => {
+    let headRevision: import('./schemaSaveCoordinator').ReconcilableServerRevision & { origin: 'suggestion' | 'researcher-edit' | 'model-edit'; createdAt: string } = {
+      ...reopened.extractionSchema!,
+      stabilisedAt: null,
+      origin: 'suggestion',
+      createdAt: '2026-08-09T10:00:00.000Z',
+    }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [{
+            schemaRevisionId: headRevision.schemaRevisionId,
+            extractionSchemaId: schemaId,
+            revisionNumber: headRevision.revisionNumber,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-10T00:00:00.000Z',
+            recordScope: headRevision.recordScope,
+            stabilisedAt: null,
+            summary: 'Head',
+          }],
+        }))
+      }
+      if (url === '/api/schema-revisions' && init?.method === 'POST') {
+        headRevision = { ...rev2 }
+        return Promise.resolve(Response.json({ error: { code: 'revision_conflict', message: 'Conflict', details: { currentRevision: rev2Revision } } }, { status: 409 }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({
+          extractionSchemas: [{
+            extractionSchemaId: schemaId,
+            name: 'Places',
+            createdAt: '2026-08-09T10:00:00.000Z',
+            currentRevision: {
+              schemaRevisionId: headRevision.schemaRevisionId,
+              revisionNumber: headRevision.revisionNumber,
+              origin: headRevision.origin,
+              createdAt: headRevision.createdAt,
+            },
+          }],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${rev2Id}?`)) {
+        return Promise.resolve(Response.json({ revision: rev2Revision }))
+      }
+      if (url.startsWith('/api/schema-revisions/51000000-0000-4000-8005-000000000093?')) {
+        return Promise.resolve(Response.json({
+          revision: {
+            ...rev2Revision,
+            schemaRevisionId: '51000000-0000-4000-8005-000000000093',
+            revisionNumber: 3,
+          },
+        }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Template')
+    fireEvent.change(screen.getByLabelText('Record scope'), { target: { value: 'records' } })
+    await waitFor(() => expect(screen.getAllByText('Not saved: the template changed elsewhere').length).toBeGreaterThan(0))
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toHaveAttribute('title', 'The template changed elsewhere. Reload it first.')
+
+    // Switch to chat: RightRail shows conflict banner with Reload latest template
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    expect(screen.getByText('The template changed in another tab or window.')).toBeVisible()
+    expect(screen.getAllByRole('button', { name: 'Reload latest template' }).length).toBeGreaterThan(0)
+
+    // Clicking Reload in tabBarSlot SchemaSaveStatus recovers from conflict
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(screen.queryByText('Not saved: the template changed elsewhere')).not.toBeInTheDocument())
+    const ready = await screen.findByRole('region', { name: 'Template ready' })
+    fireEvent.click(within(ready).getByRole('button', { name: /Continue/ }))
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
+  })
+
+  it('self-heals on 409 invalid_extraction_pins and 422 invalid_batch_selection, and uses live extractableSchemaRevisionId for approval', async () => {
+    const here = '51000000-0000-4000-8001-000000000001'
+    let serverHead: import('./schemaSaveCoordinator').ReconcilableServerRevision & { origin: 'suggestion' | 'researcher-edit' | 'model-edit'; createdAt: string } = {
+      ...reopened.extractionSchema!,
+      stabilisedAt: null,
+      origin: 'suggestion',
+      createdAt: '2026-08-09T10:00:00.000Z',
+    }
+    let batchRefusalMode: 'stale-schema' | 'deleted-doc' = 'stale-schema'
+    const approvePosts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [{
+            schemaRevisionId: serverHead.schemaRevisionId,
+            extractionSchemaId: schemaId,
+            revisionNumber: serverHead.revisionNumber,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-10T00:00:00.000Z',
+            recordScope: serverHead.recordScope,
+            stabilisedAt: null,
+            summary: 'Head',
+          }],
+        }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({
+          extractionSchemas: [{
+            extractionSchemaId: schemaId,
+            name: 'Places',
+            createdAt: '2026-08-09T10:00:00.000Z',
+            currentRevision: {
+              schemaRevisionId: serverHead.schemaRevisionId,
+              revisionNumber: serverHead.revisionNumber,
+              origin: serverHead.origin,
+              createdAt: serverHead.createdAt,
+            },
+          }],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${rev2Id}?`)) {
+        return Promise.resolve(Response.json({ revision: rev2Revision }))
+      }
+      if (url.startsWith('/api/schema-revisions/51000000-0000-4000-8005-000000000093?')) {
+        return Promise.resolve(Response.json({
+          revision: {
+            ...rev2Revision,
+            schemaRevisionId: '51000000-0000-4000-8005-000000000093',
+            revisionNumber: 3,
+          },
+        }))
+      }
+      if (url === '/api/extractions' && init?.method === 'POST') {
+        serverHead = { ...rev2 }
+        return Promise.resolve(Response.json({ error: { code: 'invalid_extraction_pins', message: 'Revision is not current.' } }, { status: 409 }))
+      }
+      if (url.startsWith('/api/batch-extractions?')) {
+        return Promise.resolve(Response.json({ batchExtractions: [], latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }))
+      }
+      if (url === '/api/batch-extractions' && init?.method === 'POST') {
+        if (batchRefusalMode === 'stale-schema') {
+          serverHead = { ...rev2, schemaRevisionId: '51000000-0000-4000-8005-000000000093', revisionNumber: 3 }
+        }
+        return Promise.resolve(Response.json({ error: { code: 'invalid_batch_selection', message: 'Selected documents are no longer available.' } }, { status: 422 }))
+      }
+      if (url === '/api/stabilise_schema_revision' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { schemaRevisionId: string }
+        approvePosts.push(body.schemaRevisionId)
+        return Promise.resolve(Response.json({ schemaRevisionId: body.schemaRevisionId, stabilisedAt: '2026-08-10T01:00:00.000Z' }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    const refresh = vi.fn()
+    const project = {
+      summary: { phase: 'pilot' as const, extractionCount: 0, extractedSourceDocumentCount: 0, reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 2, currentSchemaRevisionId: rev1Id, schemaStabilised: false, currentSchemaRevisionReviewed: false, lastActivityAt: '2026-11-01T00:00:00.000Z', runningBatch: null },
+      documents: [{ id: here, name: 'Beretning.pdf' }, { id: '51000000-0000-4000-8001-000000000002', name: 'Two.pdf' }],
+      roundId: null,
+      refresh,
+    }
+    const { rerender } = render(
+      <DocumentWorkspace
+        {...reopened}
+        extractionSchema={{ ...reopened.extractionSchema!, revisionNumber: 2 }}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={project}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+    // 1. 409 invalid_extraction_pins on single run syncs schema to rev2 and refreshes project
+    fireEvent.click(screen.getByRole('button', { name: /^Only this document/ }))
+    expect(await screen.findByText('Template updated to the latest revision. Run again.')).toBeVisible()
+    expect(refresh).toHaveBeenCalled()
+    const readyCard = await screen.findByRole('region', { name: 'Template ready' })
+    fireEvent.click(within(readyCard).getByRole('button', { name: /Continue/ }))
+
+    // 2. ApproveSchemaDialog uses live extractableSchemaRevisionId (rev2Id) over lagging summary.currentSchemaRevisionId (rev1Id)
+    rerender(
+      <DocumentWorkspace
+        {...reopened}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={{
+          ...project,
+          summary: { ...project.summary, phase: 'approve', currentSchemaRevisionId: rev1Id, currentSchemaRevisionReviewed: true },
+        }}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes' }))
+    const approveDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(approveDialog).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(approvePosts).toEqual([rev2Id]))
+
+    // 3. 422 invalid_batch_selection when schema already current ('noop') preserves server message
+    batchRefusalMode = 'deleted-doc'
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    rerender(
+      <DocumentWorkspace
+        {...reopened}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={{ ...project, summary: { ...project.summary, phase: 'pilot', currentSchemaRevisionId: rev2Id } }}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /Try on 2 documents/ }))
+    expect(await screen.findByText('Selected documents are no longer available.')).toBeVisible()
+
+    // 4. 422 invalid_batch_selection when schema updated elsewhere ('adopted') reports template sync
+    batchRefusalMode = 'stale-schema'
+    fireEvent.click(screen.getByRole('button', { name: /Try on 2 documents/ }))
+    expect(await screen.findByText('Template updated to the latest revision. Review it and start again.')).toBeVisible()
+  })
+
+  it('resets schemaName to null on external deletion so a subsequent import can auto-name', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) return Promise.resolve(Response.json({ revisions: [] }))
+      if (url.startsWith('/api/extraction-schemas?')) return Promise.resolve(Response.json({ extractionSchemas: [] }))
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    await renderReopened({ persistedExtraction: null })
+    openRailView('Template')
+    expect(screen.getByRole('heading', { name: 'Places' })).toBeInTheDocument()
+
+    act(() => {
+      notifySchemaMutation({ projectContextId: reopened.projectContextId, kind: 'deleted', extractionSchemaId: schemaId })
+    })
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Places' })).not.toBeInTheDocument())
+    expect(screen.getByRole('heading', { name: 'Beretning.pdf' })).toBeInTheDocument()
+  })
+
+  it('keeps the acknowledged rename when schema.sync() finishes while renameSchema is in flight', async () => {
+    const patchGate = Promise.withResolvers<Response>()
+    let headName = 'Places'
+    let headRevision = {
+      ...reopened.extractionSchema!,
+      stabilisedAt: null,
+      origin: 'suggestion' as 'suggestion' | 'researcher-edit',
+      createdAt: '2026-08-09T10:00:00.000Z',
+    }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [{
+            schemaRevisionId: headRevision.schemaRevisionId,
+            extractionSchemaId: schemaId,
+            revisionNumber: headRevision.revisionNumber,
+            origin: 'researcher-edit',
+            createdAt: headRevision.createdAt,
+            recordScope: headRevision.recordScope,
+            stabilisedAt: null,
+            summary: 'Head',
+          }],
+        }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({
+          extractionSchemas: [{
+            extractionSchemaId: schemaId,
+            name: headName,
+            createdAt: headRevision.createdAt,
+            currentRevision: {
+              schemaRevisionId: headRevision.schemaRevisionId,
+              revisionNumber: headRevision.revisionNumber,
+              origin: headRevision.origin,
+              createdAt: headRevision.createdAt,
+            },
+          }],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${rev2Id}?`)) {
+        return Promise.resolve(Response.json({ revision: rev2Revision }))
+      }
+      if (url === `/api/extraction-schemas/${schemaId}` && init?.method === 'PATCH') {
+        return patchGate.promise
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Rename template Places' }))
+    fireEvent.change(screen.getByLabelText('Template name for Places'), { target: { value: 'Updated Places' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
+
+    // Background sync completes with a newer revision while renameSchema is still in flight.
+    headName = 'Synced Earlier Name'
+    headRevision = { ...headRevision, ...rev2Revision, origin: 'researcher-edit', createdAt: '2026-08-10T00:00:00.000Z' }
+    act(() => {
+      notifySchemaMutation({ projectContextId: reopened.projectContextId, kind: 'revision', extractionSchemaId: schemaId, schemaRevisionId: rev2Id })
+    })
+    await waitFor(() => expect(screen.getByText('city')).toBeInTheDocument())
+
+    // Now rename PATCH resolves with 'Updated Places': UI must keep 'Updated Places', not revert to 'Synced Earlier Name'.
+    await act(async () => {
+      patchGate.resolve(Response.json({
+        extractionSchema: {
+          extractionSchemaId: schemaId,
+          name: 'Updated Places',
+          createdAt: '2026-08-09T10:00:00.000Z',
+        },
+      }))
+    })
+    expect(await screen.findByRole('heading', { name: 'Updated Places' })).toBeInTheDocument()
   })
 })

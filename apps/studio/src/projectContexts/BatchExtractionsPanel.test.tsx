@@ -14,6 +14,8 @@ import {
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PILOT_BATCH_SELECTION_LIMIT, type BatchExtractionMember } from '../../shared/batchExtraction.contract'
+import { notifySchemaMutation } from '../schemaRevisions'
+import { stabiliseSchemaRevision } from './schemaGovernance'
 import BatchExtractionsPanel from './BatchExtractionsPanel'
 import type { NavigableRoute } from '../projectNavigation'
 import {
@@ -2875,5 +2877,395 @@ describe('Batch Extraction pre-start & live ETA UI', () => {
       await vi.advanceTimersByTimeAsync(75_000)
     })
     expect(screen.getByText('1 completed · 1 running').nextElementSibling).toHaveTextContent('· less than a minute left')
+  })
+
+  describe('Milestone 2 schema revision synchronization & 422 recovery', () => {
+    const manyDocuments = Array.from(
+      { length: PILOT_BATCH_SELECTION_LIMIT + 1 },
+      (_, index) => ({
+        sourceDocumentId: `51000000-0000-4000-8001-${String(index + 1).padStart(12, '0')}`,
+        name: `Source ${String(index + 1).padStart(2, '0')}.pdf`,
+        pageCount: 1,
+      }),
+    )
+
+    it('reloads PreparedTemplate in-place on external revision without unmounting, surfaces conflict without duplicate alert, and handles reload failure cleanly', async () => {
+      let current = chosenRevision()
+      let failHeadRead = false
+      const rev2 = {
+        ...chosenRevision(),
+        origin: 'researcher-edit' as const,
+        schemaRevisionId: appendedRevisionId,
+        revisionNumber: 2,
+        recordDescription: 'Updated remotely.',
+        schemaNodes: [{ id: 'place', name: 'place', type: 'string' as const }],
+      }
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input)
+          if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+          if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+          if (url.startsWith('/api/extraction-schemas?')) {
+            if (failHeadRead) return Response.json({ error: { code: 'unavailable', message: 'Offline.' } }, { status: 503 })
+            return response({
+              extractionSchemas: [
+                {
+                  extractionSchemaId: batch.extractionSchemaId,
+                  name: 'Places',
+                  createdAt: current.createdAt,
+                  currentRevision: {
+                    schemaRevisionId: current.schemaRevisionId,
+                    revisionNumber: current.revisionNumber,
+                    origin: current.origin,
+                    createdAt: current.createdAt,
+                  },
+                },
+              ],
+            })
+          }
+          if (url.startsWith(`/api/schema-revisions/${schemaRevisionId}?`)) return response({ revision: chosenRevision() })
+          if (url.startsWith(`/api/schema-revisions/${appendedRevisionId}?`)) return response({ revision: rev2 })
+          if (url.startsWith('/api/schema-revisions?')) {
+            return response({
+              revisions: [
+                {
+                  schemaRevisionId: current.schemaRevisionId,
+                  extractionSchemaId: current.extractionSchemaId,
+                  revisionNumber: current.revisionNumber,
+                  origin: current.origin,
+                  createdAt: current.createdAt,
+                  stabilisedAt: current.stabilisedAt,
+                  recordScope: current.recordScope,
+                  summary: current.recordDescription,
+                },
+              ],
+            })
+          }
+          throw new Error(`Unexpected request: ${url}`)
+        }),
+      )
+
+      renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
+      const fields = await screen.findByLabelText('Extraction Template fields')
+      await within(fields).findByText('One place record.')
+
+      // Start an unsaved local edit inside PreparedTemplate (e.g. open field editor input).
+      fireEvent.click(within(fields).getByRole('button', { name: 'Edit place' }))
+      const nameInput = within(fields).getByPlaceholderText('field_name')
+      fireEvent.change(nameInput, { target: { value: 'local_unsaved_place' } })
+      fireEvent.click(within(fields).getByRole('button', { name: 'Save' }))
+
+      // External revision arrives: PreparedTemplate stays mounted in-place and surfaces conflict without duplicate role="alert".
+      current = rev2
+      act(() => {
+        notifySchemaMutation({
+          projectContextId,
+          kind: 'revision',
+          extractionSchemaId: batch.extractionSchemaId,
+          schemaRevisionId: appendedRevisionId,
+          revision: rev2,
+        })
+      })
+
+      const reloadBtn = await screen.findByRole('button', { name: 'Reload latest template' })
+      expect(reloadBtn).toBeVisible()
+      // PreparedTemplate was not unmounted (never cleared back to "Loading templates…").
+      expect(screen.getByLabelText('Extraction Template fields')).toBe(fields)
+      // Only SchemaPanel renders role="alert" for the conflict; RunBar's helper is non-alert.
+      expect(screen.getAllByRole('alert')).toHaveLength(1)
+      expect(screen.getByRole('button', { name: 'Run 2 Source Documents' })).toBeDisabled()
+
+      // If reloadFromServer() rejects, show error cleanly and keep button usable.
+      failHeadRead = true
+      fireEvent.click(reloadBtn)
+      expect(await screen.findByText(/Template Revision request failed|Offline\./)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Reload latest template' })).toBeEnabled()
+
+      // Once server responds, Reload latest template adopts rev 2 cleanly.
+      failHeadRead = false
+      fireEvent.click(screen.getByRole('button', { name: 'Reload latest template' }))
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Reload latest template' })).not.toBeInTheDocument())
+      expect(await within(fields).findByText('Updated remotely.')).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Run 2 Source Documents' })).toBeEnabled()
+    })
+
+    it('unlocks collection-scale Run immediately when the same revision is stabilised via schema sync', async () => {
+      let current = chosenRevision()
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url === '/api/stabilise_schema_revision' && init?.method === 'POST') {
+            current = { ...current, stabilisedAt: '2026-08-14T12:00:00.000Z' }
+            return response({ schemaRevisionId, stabilisedAt: current.stabilisedAt })
+          }
+          if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+          if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+          if (url.startsWith('/api/extraction-schemas?')) {
+            return response({
+              extractionSchemas: [
+                {
+                  extractionSchemaId: batch.extractionSchemaId,
+                  name: 'Places',
+                  createdAt: current.createdAt,
+                  currentRevision: {
+                    schemaRevisionId: current.schemaRevisionId,
+                    revisionNumber: current.revisionNumber,
+                    origin: current.origin,
+                    createdAt: current.createdAt,
+                  },
+                },
+              ],
+            })
+          }
+          if (url.startsWith(`/api/schema-revisions/${schemaRevisionId}?`)) return response({ revision: current })
+          if (url.startsWith('/api/schema-revisions?')) {
+            return response({
+              revisions: [
+                {
+                  schemaRevisionId: current.schemaRevisionId,
+                  extractionSchemaId: current.extractionSchemaId,
+                  revisionNumber: current.revisionNumber,
+                  origin: current.origin,
+                  createdAt: current.createdAt,
+                  stabilisedAt: current.stabilisedAt,
+                  recordScope: current.recordScope,
+                  summary: current.recordDescription,
+                },
+              ],
+            })
+          }
+          throw new Error(`Unexpected request: ${url}`)
+        }),
+      )
+
+      renderPanel(vi.fn(), null, manyDocuments)
+      fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
+      expect(await screen.findByText(/isn't approved for batch extraction yet/)).toBeVisible()
+      expect(screen.getByRole('button', { name: `Run ${manyDocuments.length} Source Documents` })).toBeDisabled()
+
+      await act(async () => {
+        await stabiliseSchemaRevision({ projectContextId, schemaRevisionId })
+      })
+
+      expect(await screen.findByText(/This template is approved for batch extraction/)).toBeVisible()
+      expect(screen.getByRole('button', { name: `Run ${manyDocuments.length} Source Documents` })).toBeEnabled()
+    })
+
+    it('reconciles 422 invalid_batch_selection in PreparedTemplate: updates stale template or preserves server message on batch_conflict', async () => {
+      let current = chosenRevision()
+      const rev2 = {
+        ...chosenRevision(),
+        schemaRevisionId: appendedRevisionId,
+        revisionNumber: 2,
+        recordDescription: 'Latest server revision.',
+      }
+      const posted: Array<Record<string, unknown>> = []
+      let mode: 'stale_pins' | 'deleted_doc' | 'ok' = 'stale_pins'
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+          if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+          if (url.startsWith('/api/extraction-schemas?')) {
+            return response({
+              extractionSchemas: [
+                {
+                  extractionSchemaId: batch.extractionSchemaId,
+                  name: 'Places',
+                  createdAt: current.createdAt,
+                  currentRevision: {
+                    schemaRevisionId: current.schemaRevisionId,
+                    revisionNumber: current.revisionNumber,
+                    origin: current.origin,
+                    createdAt: current.createdAt,
+                  },
+                },
+              ],
+            })
+          }
+          if (url.startsWith(`/api/schema-revisions/${schemaRevisionId}?`)) return response({ revision: chosenRevision() })
+          if (url.startsWith(`/api/schema-revisions/${appendedRevisionId}?`)) return response({ revision: rev2 })
+          if (url.startsWith('/api/schema-revisions?')) {
+            return response({
+              revisions: [
+                {
+                  schemaRevisionId: current.schemaRevisionId,
+                  extractionSchemaId: current.extractionSchemaId,
+                  revisionNumber: current.revisionNumber,
+                  origin: current.origin,
+                  createdAt: current.createdAt,
+                  stabilisedAt: current.stabilisedAt,
+                  recordScope: current.recordScope,
+                  summary: current.recordDescription,
+                },
+              ],
+            })
+          }
+          if (url === '/api/batch-extractions' && init?.method === 'POST') {
+            posted.push(JSON.parse(String(init.body)))
+            if (mode === 'stale_pins') {
+              current = rev2
+              mode = 'deleted_doc'
+              return Response.json(
+                {
+                  error: {
+                    code: 'invalid_batch_selection',
+                    message: 'Use the Current Schema Revision and Source Documents in this Project Context with a Source Representation.',
+                  },
+                },
+                { status: 422 },
+              )
+            }
+            if (mode === 'deleted_doc') {
+              mode = 'ok'
+              return Response.json(
+                {
+                  error: {
+                    code: 'invalid_batch_selection',
+                    message: 'A selected Source Document is no longer in this Project Context.',
+                  },
+                },
+                { status: 422 },
+              )
+            }
+            return response({ batchExtraction: { ...batch, schemaRevisionId: appendedRevisionId }, disposition: 'created' })
+          }
+          throw new Error(`Unexpected request: ${url}`)
+        }),
+      )
+
+      renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
+      await screen.findByText('One place record.')
+      fireEvent.click(await enabledRun('Run 2 Source Documents'))
+
+      // Stale schema pin -> schema.sync() adopts rev 2 and explains the template updated.
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'The template updated to the latest revision. Review it and run again.',
+      )
+      expect(await screen.findByText('Latest server revision.')).toBeVisible()
+
+      // Clicking Run again when schema IS current (noop) but a document was deleted preserves server's message.
+      fireEvent.click(await enabledRun('Run 2 Source Documents'))
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'A selected Source Document is no longer in this Project Context.',
+      )
+
+      // Retrying succeeds with rev 2.
+      fireEvent.click(await enabledRun('Run 2 Source Documents'))
+      await waitFor(() => expect(posted).toHaveLength(3))
+      expect(posted[0]).toMatchObject({ schemaRevisionId })
+      expect(posted[1]).toMatchObject({ schemaRevisionId: appendedRevisionId })
+      expect(posted[2]).toMatchObject({ schemaRevisionId: appendedRevisionId })
+    })
+
+    it('updates pinnedSchemaCurrent on 422 invalid_batch_selection and clears it on 404 or empty revisions in BatchExtractionsPanel', async () => {
+      let currentMode: 'rev1' | 'rev2' | 'deleted404' | 'empty' = 'rev1'
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [batch] })
+          if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+          if (url.startsWith(`/api/schema-revisions/${schemaRevisionId}?`)) return response({ revision: chosenRevision() })
+          if (url.startsWith('/api/schema-revisions?')) {
+            if (currentMode === 'deleted404') {
+              return Response.json({ error: { code: 'not_found', message: 'Not found' } }, { status: 404 })
+            }
+            if (currentMode === 'empty') {
+              return response({ revisions: [] })
+            }
+            const revId = currentMode === 'rev2' ? appendedRevisionId : schemaRevisionId
+            const revNum = currentMode === 'rev2' ? 2 : 1
+            return response({
+              revisions: [
+                {
+                  schemaRevisionId: revId,
+                  extractionSchemaId: batch.extractionSchemaId,
+                  revisionNumber: revNum,
+                  origin: 'researcher-edit',
+                  createdAt: '2026-08-14T10:01:00.000Z',
+                  recordScope: 'document',
+                  summary: 'place',
+                },
+              ],
+            })
+          }
+          if (url === '/api/batch-extractions' && init?.method === 'POST') {
+            currentMode = 'rev2'
+            return Response.json(
+              {
+                error: {
+                  code: 'invalid_batch_selection',
+                  message: 'Use the Current Schema Revision.',
+                },
+              },
+              { status: 422 },
+            )
+          }
+          throw new Error(`Unexpected request: ${url}`)
+        }),
+      )
+
+      renderPanel(vi.fn(), batchExtractionId)
+      const rerun = await screen.findByRole('button', { name: 'Run again' })
+      expect(rerun).toBeEnabled()
+
+      // Clicking Run again returns 422 -> re-fetches pinnedSchemaCurrent -> shows runAgainRefusal & disables Run again inline.
+      fireEvent.click(rerun)
+      expect(
+        await screen.findByText(/Template Revision 1 is no longer the current revision of Places/),
+      ).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Run again' })).toBeDisabled()
+
+      // When listSchemaRevisions 404s (deleted schema) on sync, pinnedSchemaCurrent clears to null.
+      currentMode = 'deleted404'
+      act(() => {
+        notifySchemaMutation({
+          projectContextId,
+          kind: 'deleted',
+          extractionSchemaId: batch.extractionSchemaId,
+        })
+      })
+      await waitFor(() =>
+        expect(
+          screen.queryByText(/Template Revision 1 is no longer the current revision of Places/),
+        ).not.toBeInTheDocument(),
+      )
+
+      // Set back to rev2, then empty [] also clears pinnedSchemaCurrent to null.
+      currentMode = 'rev2'
+      act(() => {
+        notifySchemaMutation({
+          projectContextId,
+          kind: 'revision',
+          extractionSchemaId: batch.extractionSchemaId,
+          schemaRevisionId: appendedRevisionId,
+        })
+      })
+      expect(
+        await screen.findByText(/Template Revision 1 is no longer the current revision of Places/),
+      ).toBeVisible()
+
+      currentMode = 'empty'
+      act(() => {
+        notifySchemaMutation({
+          projectContextId,
+          kind: 'revision',
+          extractionSchemaId: batch.extractionSchemaId,
+          schemaRevisionId,
+        })
+      })
+      await waitFor(() =>
+        expect(
+          screen.queryByText(/Template Revision 1 is no longer the current revision of Places/),
+        ).not.toBeInTheDocument(),
+      )
+    })
   })
 })

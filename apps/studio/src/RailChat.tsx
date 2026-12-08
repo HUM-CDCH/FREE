@@ -8,7 +8,7 @@ import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer from './ChatDrawer'
 import { DeleteDialog } from './ui'
 import AutoResizeTextarea from './ui/AutoResizeTextarea'
-import type { SchemaEditorController } from './currentSchemaRevision'
+import { templateRunBlocker, type SchemaEditorController } from './currentSchemaRevision'
 import { RERUN_LABEL, confirmedOption, correctionStep, extractStep, rerunOfferStep, nextStep, reviewFollowing, type ChatOffer, type GuideInput, type ProjectGuideInput, type StepAction,
   type StepCard, type StepOption } from './chatGuide'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
@@ -87,7 +87,12 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const pending = proposalReview.pending
   const preSchema = (snap.view === 'empty' || snap.view === 'failed') && !!onGenerate
   const ready = snap.view === 'editing'
-  const editable = ready && snap.historicalPreview === null
+  const editable =
+    ready &&
+    snap.historicalPreview === null &&
+    snap.previewingRevisionId === null &&
+    snap.save?.status !== 'conflict' &&
+    snap.input === null
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set())
   // Every generation adopted (the first, or one generated again over a template) holds the chat at Template ready until
   // the researcher goes on; generating again or leaving the template's editor ends it.
@@ -119,6 +124,14 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const [fileInput, setFileInput] = useState<HTMLInputElement | null>(null)
   // The last run's template against the current one, compared by content, not only by revision.
   const sameTemplate = useSameTemplateAsRun(schema, latest?.schemaRevisionId ?? null)
+
+  const rawBlocker = templateRunBlocker(snap)
+  const blocker =
+    rawBlocker &&
+    rawBlocker.kind !== 'no-template' &&
+    !(rawBlocker.kind === 'no-record-scope' && recordScope?.value !== null)
+      ? rawBlocker
+      : null
 
   const guide: GuideInput = {
     view: snap.view,
@@ -153,6 +166,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     resultsReady: resultsReady !== null && resultsReady === latest?.extractionId,
     dismissed,
     project: project ? { ...project.guide, moreDocuments: more.value, canUpload: !!project.addDocuments } : null,
+    blocker,
   }
   // Results offers to mark the review and go on to the next document: which one, as the review step has it.
   const following = project ? reviewFollowing(guide) : null
@@ -261,6 +275,17 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       approve: () => project?.approve(),
       'open-document': () => option.target && project?.open(option.target),
       'open-project': () => project?.openProject(),
+      'open-edit': () => onShowView('schema'),
+      'reload-template': () => {
+        void schema.reloadFromServer().catch((error: unknown) => {
+          chat.appendMessage(
+            error instanceof Error
+              ? error.message
+              : 'Could not reload the latest template.',
+          )
+        })
+      },
+      'close-preview': () => schema.closeHistoricalPreview(),
       dismiss: () => setDismissed((current) => new Set(current).add(card.key)),
     }
     act[option.action]()
@@ -396,10 +421,18 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const sendClass = `grid ${buttonSize} shrink-0 cursor-pointer place-items-center bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40`
   const stopClass = `grid ${buttonSize} shrink-0 cursor-pointer place-items-center bg-danger text-compact text-white outline-none hover:brightness-108`
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
+  const blockedComposerHint =
+    snap.historicalPreview !== null || snap.previewingRevisionId !== null
+      ? 'Close the historical preview in Template to continue editing in chat.'
+      : snap.save?.status === 'conflict'
+        ? 'Reload the latest template to continue editing in chat.'
+        : snap.input !== null
+          ? 'Save or cancel the open template edit to continue.'
+          : 'The chat continues once the template is ready.'
   const composerHint = sayInCard && (preSchema || editable) ? sayOption!.label
     : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
       // With a result shown, a message may change its values as well as the template (ADR 0035).
-      : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : 'The chat continues once the template is ready.'
+      : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
   const maxLines = sayInCard ? 4 : mode === 'step' ? 5 : 6
   const density = sayInCard ? 'compact' : 'default'
   const handleComposerGrow = sayInCard ? () => {
@@ -533,7 +566,18 @@ const pickable = (card: StepCard, count: number) => count > 0 && count <= (card.
  *  export, whose dialog opens over it). Every other choice moves the workflow on and returns to the conversation. */
 /** The choices that change nothing, so the conversation does not note them: setting a step aside, going on past a
  *  stop, opening a view or another document, and the export's dialog (the export itself is its own). */
-const UNNOTED: ReadonlySet<StepAction> = new Set<StepAction>(['dismiss', 'continue', 'review-schema', 'review', 'open-document', 'open-project', 'upload'])
+const UNNOTED: ReadonlySet<StepAction> = new Set<StepAction>([
+  'dismiss',
+  'continue',
+  'review-schema',
+  'review',
+  'open-document',
+  'open-project',
+  'upload',
+  'open-edit',
+  'reload-template',
+  'close-preview',
+])
 
 type MoreDocuments = 'ask' | 'adding'
 /** Whether the researcher is trying the template on more documents, kept for a project; `ask` when not, or storage is

@@ -14,6 +14,7 @@ import {
   listSchemaRevisions,
   createExtractionSchema,
   renameExtractionSchema,
+  subscribeProjectSchemaSync,
 } from '../schemaRevisions'
 import { SchemaImport, type SchemaImportTarget } from '../SchemaImport'
 import { defaultSchemaName } from '../schemaNames'
@@ -507,10 +508,17 @@ export default function ProjectContextPage({
   const [settledSchemaList, setSettledSchemaList] =
     useState<SchemaListState | null>(null)
   const [schemaRetry, setSchemaRetry] = useState(0)
+  const [schemaSyncVersion, setSchemaSyncVersion] = useState(0)
+  const [historySyncVersion, setHistorySyncVersion] = useState(0)
+  const schemaListPendingRef = useRef(false)
   const schemaRequestKey = `${projectContextId}:${schemaRetry}`
   const [expandedSchemaHistory, setExpandedSchemaHistory] = useState<
     ReadonlySet<string>
   >(new Set())
+  const expandedSchemaHistoryRef = useRef(expandedSchemaHistory)
+  useEffect(() => {
+    expandedSchemaHistoryRef.current = expandedSchemaHistory
+  }, [expandedSchemaHistory])
   const [schemaHistory, setSchemaHistory] = useState<
     Record<string, SchemaHistoryState>
   >({})
@@ -701,7 +709,52 @@ export default function ProjectContextPage({
 
   useEffect(() => {
     if (tab !== 'schemas') return
+    return subscribeProjectSchemaSync(projectContextId, (event) => {
+      if (event.kind === 'focus' && schemaListPendingRef.current) return
+      setSchemaSyncVersion((value) => value + 1)
+      setHistorySyncVersion((value) => value + 1)
+      setSchemaHistory((current) => {
+        const expanded = expandedSchemaHistoryRef.current
+        if (expanded.size === 0) {
+          return Object.keys(current).length === 0 ? current : {}
+        }
+        const next: Record<string, SchemaHistoryState> = {}
+        for (const id of expanded) {
+          if (current[id]) next[id] = current[id]
+        }
+        return next
+      })
+    })
+  }, [projectContextId, tab])
+
+  useEffect(() => {
+    if (tab !== 'schemas' || historySyncVersion === 0) return
+    const expandedIds = [...expandedSchemaHistory]
+    if (expandedIds.length === 0) return
     const controller = new AbortController()
+    for (const extractionSchemaId of expandedIds) {
+      void listSchemaRevisions(projectContextId, extractionSchemaId, undefined, controller.signal).then(
+        (revisions) => {
+          if (controller.signal.aborted) return
+          setSchemaHistory((current) => ({
+            ...current,
+            [extractionSchemaId]: { status: 'ready', revisions },
+          }))
+        },
+        () => {
+          // Keep existing visible history on transient error; deleted schemas disappear from schemaList.
+        },
+      )
+    }
+    return () => controller.abort()
+    // Only re-fetch expanded rows when a schema sync event fires; expanding a row is handled by toggleSchemaHistory.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectContextId, tab, historySyncVersion])
+
+  useEffect(() => {
+    if (tab !== 'schemas') return
+    const controller = new AbortController()
+    schemaListPendingRef.current = true
     listExtractionSchemas(projectContextId, undefined, controller.signal).then(
       (schemas) => {
         if (controller.signal.aborted) return
@@ -719,9 +772,11 @@ export default function ProjectContextPage({
           message: error instanceof Error ? error.message : 'Unknown error.',
         })
       },
-    )
+    ).finally(() => {
+      schemaListPendingRef.current = false
+    })
     return () => controller.abort()
-  }, [projectContextId, schemaRequestKey, tab])
+  }, [projectContextId, schemaRequestKey, schemaSyncVersion, tab])
 
   // A template from the uploaded spreadsheet is saved as an ordinary Extraction Schema by the request that builds it,
   // then listed and edited like any other.

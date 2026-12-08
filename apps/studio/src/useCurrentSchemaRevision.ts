@@ -2,12 +2,18 @@ import { useEffect, useRef, useState } from 'react'
 import { recordScopeSchema, schemaDefinitionSchema, type RecordScope } from 'extraction/schema'
 import {
   appendSchemaRevision,
+  beginPendingSchemaDisposal,
+  fetchCurrentSchemaHead,
   getSchemaRevision,
   initializeSchemaRevision,
   listSchemaRevisions,
-  listExtractionSchemas,
+  subscribeProjectSchemaSync,
+  type SchemaSyncEvent,
 } from './schemaRevisions'
-import type { AcknowledgedSchemaRevision } from './schemaSaveCoordinator'
+import type {
+  AcknowledgedSchemaRevision,
+  ReconcilableServerRevision,
+} from './schemaSaveCoordinator'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
 import {
   createSchemaEditorController,
@@ -27,23 +33,43 @@ import {
  */
 export function useSchemaEditorController(
   factory: () => SchemaEditorController,
+  projectContextId?: string,
 ): SchemaEditorController {
   const [controller] = useState(factory)
-  const pendingDisposal = useRef<{ cancelled: boolean } | null>(null)
+  const pendingDisposal = useRef<{
+    cancelled: boolean
+    token: ReturnType<typeof beginPendingSchemaDisposal> | null
+  } | null>(null)
   useEffect(() => {
     const scheduled = pendingDisposal.current
-    if (scheduled) scheduled.cancelled = true
+    if (scheduled) {
+      scheduled.cancelled = true
+      scheduled.token?.cancel()
+      pendingDisposal.current = null
+    }
     return () => {
-      const pending = { cancelled: false }
+      const token = projectContextId
+        ? beginPendingSchemaDisposal(projectContextId)
+        : null
+      const pending = { cancelled: false, token }
       pendingDisposal.current = pending
       // StrictMode replays setup after cleanup while retaining hook state.
       // Defer disposal one microtask so that replay can claim the controller;
       // a real unmount has no later setup and therefore disposes it.
       queueMicrotask(() => {
-        if (!pending.cancelled) controller.dispose()
+        if (pending.cancelled) return
+        pendingDisposal.current = null
+        let disposePromise: Promise<unknown> | null = null
+        try {
+          disposePromise =
+            (controller.dispose() as unknown as Promise<unknown> | null | undefined) ??
+            null
+        } finally {
+          token?.finish(disposePromise)
+        }
       })
     }
-  }, [controller])
+  }, [controller, projectContextId])
   return controller
 }
 
@@ -55,7 +81,10 @@ export type DurableSchemaScope = {
    * revision carries the source declaration it was saved with.
    */
   extractionSchema:
-    | (AcknowledgedSchemaRevision & { sourceCoverage?: SourceCoverage | null })
+    | (AcknowledgedSchemaRevision & {
+        sourceCoverage?: SourceCoverage | null
+        name?: string | null
+      })
     | null
   /**
    * Present in document workspaces so chat-driven edits resolve a full model
@@ -126,10 +155,14 @@ export function useDurableCurrentSchemaRevision(
         ),
       initialize: (definition, signal, sourceCoverage, recordScope) =>
         initializeSchemaRevision(scope.projectContextId, definition, sourceCoverage, signal, recordScope),
-      reconcileInitialization: async () => {
-        const latest = (await listExtractionSchemas(scope.projectContextId, 1))[0]
-        return latest?.currentRevision ? getSchemaRevision(scope.projectContextId, latest.extractionSchemaId, latest.currentRevision.schemaRevisionId) : null
-      },
+      reconcileInitialization: async () =>
+        (await fetchCurrentSchemaHead(scope.projectContextId))?.revision ?? null,
+      fetchCurrent: (signal) =>
+        fetchCurrentSchemaHead(
+          scope.projectContextId,
+          persistence.extractionSchemaId(),
+          signal,
+        ),
       listRevisions: (extractionSchemaId, limit, signal) =>
         listSchemaRevisions(scope.projectContextId, extractionSchemaId, limit, signal),
       getRevision: (extractionSchemaId, schemaRevisionId, signal) =>
@@ -158,6 +191,7 @@ export function useDurableCurrentSchemaRevision(
         : null,
       initialRevisionNumber: initial?.revisionNumber,
       initialExtractableRevisionId: initial?.schemaRevisionId ?? null,
+      initialSchemaName: initial?.name ?? null,
       initialSourceCoverage: initial?.sourceCoverage ?? null,
       onCommitMessage: scope.onCommitMessage,
     })
@@ -166,7 +200,119 @@ export function useDurableCurrentSchemaRevision(
       recoveredRecordScope.current = recovered.recordScope
     }
     return created
-  })
+  }, scope.projectContextId)
+
+  const prevExtractionSchemaRef = useRef(scope.extractionSchema)
+  useEffect(() => {
+    const prev = prevExtractionSchemaRef.current
+    const next = scope.extractionSchema
+    prevExtractionSchemaRef.current = next
+    if (next === null) {
+      if (prev !== null) {
+        controller.reconcileServerState(null)
+      }
+      return
+    }
+    if (
+      prev === null ||
+      prev.extractionSchemaId !== next.extractionSchemaId ||
+      prev.schemaRevisionId !== next.schemaRevisionId ||
+      prev.revisionNumber !== next.revisionNumber ||
+      prev.stabilisedAt !== next.stabilisedAt ||
+      prev.name !== next.name
+    ) {
+      controller.reconcileServerState(next, { allowSchemaSwitch: true })
+    }
+  }, [controller, scope.extractionSchema])
+
+  useEffect(() => {
+    let active = true
+    const handleSyncEvent = async (event: SchemaSyncEvent) => {
+      await controller.waitForInFlight()
+      if (!active) return
+      const openSchemaId = controller.snapshot().extractionSchemaId
+      if (event.kind === 'revision' && event.revision) {
+        const eventSchemaId =
+          event.extractionSchemaId ?? event.revision.extractionSchemaId
+        if (openSchemaId !== null && eventSchemaId !== openSchemaId) {
+          return
+        }
+        const ack = controller.snapshot().save?.acknowledged
+        if (
+          ack?.schemaRevisionId === event.revision.schemaRevisionId &&
+          (ack.stabilisedAt ?? null) === (event.revision.stabilisedAt ?? null)
+        ) {
+          return
+        }
+        controller.reconcileServerState(event.revision)
+        return
+      }
+      if (event.kind === 'created') {
+        const eventSchemaId =
+          event.extractionSchemaId ?? event.revision?.extractionSchemaId
+        if (
+          openSchemaId !== null &&
+          eventSchemaId !== undefined &&
+          eventSchemaId !== openSchemaId
+        ) {
+          return
+        }
+        if (event.revision) {
+          const incoming: ReconcilableServerRevision & { name?: string | null } =
+            event.name !== undefined
+              ? { ...event.revision, name: event.name }
+              : event.revision
+          const ack = controller.snapshot().save?.acknowledged
+          if (
+            ack?.schemaRevisionId === incoming.schemaRevisionId &&
+            (ack.stabilisedAt ?? null) === (incoming.stabilisedAt ?? null) &&
+            (incoming.name === undefined ||
+              controller.snapshot().schemaName === incoming.name)
+          ) {
+            return
+          }
+          controller.reconcileServerState(incoming)
+          return
+        }
+      }
+      if (event.kind === 'stabilised') {
+        if (
+          openSchemaId !== null &&
+          event.extractionSchemaId !== undefined &&
+          event.extractionSchemaId !== openSchemaId
+        ) {
+          return
+        }
+        if (event.schemaRevisionId) {
+          const ack = controller.snapshot().save?.acknowledged
+          if (
+            ack?.schemaRevisionId === event.schemaRevisionId &&
+            ack.stabilisedAt !== null &&
+            ack.stabilisedAt !== undefined
+          ) {
+            return
+          }
+        }
+      }
+      if (event.kind === 'deleted' && event.extractionSchemaId) {
+        if (openSchemaId === event.extractionSchemaId) {
+          controller.reconcileServerState(null)
+        }
+        return
+      }
+      await controller.sync()
+    }
+    const unsubscribe = subscribeProjectSchemaSync(
+      scope.projectContextId,
+      (event) => {
+        void handleSyncEvent(event).catch(() => {})
+      },
+    )
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [controller, scope.projectContextId])
 
   // An unsaved Article/Catalog choice comes back with its draft. A scope change saves at once and carries the
   // recovered draft, so both land in one revision.

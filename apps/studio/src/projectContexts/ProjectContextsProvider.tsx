@@ -30,6 +30,7 @@ import {
 } from './useProjectContexts'
 import type { SourceDocumentReprocessResponse } from '../../shared/sourceDocumentReprocess.contract'
 import { sourceDocumentFilenameFailure } from '../../shared/sourceDocumentFilename'
+import { subscribeProjectSchemaSync } from '../schemaRevisions'
 
 // Project Context IDs are unique across accounts, so one key serves every account in this browser profile.
 const PINNED_KEY = 'free.pinnedProjects.v1'
@@ -104,6 +105,8 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const branchesRef = useRef(branches)
   const generation = useRef(0)
   const branchGenerations = useRef<Record<string, number>>({})
+  const inFlightListReads = useRef(0)
+  const listRequestSeq = useRef(0)
   const reloadBranch = useRef<(projectContextId: string) => void>(() => {})
   const reloadList = useRef<() => void>(() => {})
   // Run once the next read of that branch settles (a superseded read re-issues itself first).
@@ -197,9 +200,11 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
 
   const readProjects = useCallback((controller: AbortController) => {
     const startedAt = generation.current
+    const requestSeq = ++listRequestSeq.current
+    inFlightListReads.current += 1
     void listProjectContexts(controller.signal).then(
       ({ projectContexts: recent, recentActivity: activity }) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || requestSeq !== listRequestSeq.current) return
         // Re-read after an acknowledged write: merging this older snapshot
         // would either revert a name or resurrect a deleted Project Context.
         if (startedAt !== generation.current) return reloadList.current()
@@ -217,11 +222,13 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         setListState({ status: 'ready' })
       },
       (error: unknown) => {
+        if (controller.signal.aborted || requestSeq !== listRequestSeq.current) return
         if (startedAt !== generation.current) return reloadList.current()
-        if (!controller.signal.aborted)
-          setListState({ status: 'error', failure: failure(error) })
+        setListState({ status: 'error', failure: failure(error) })
       },
-    )
+    ).finally(() => {
+      inFlightListReads.current = Math.max(0, inFlightListReads.current - 1)
+    })
   }, [])
 
   useEffect(() => {
@@ -242,6 +249,65 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const refreshProjects = useCallback(() => {
     readProjects(new AbortController())
   }, [readProjects])
+
+  useEffect(() => {
+    return subscribeProjectSchemaSync(null, (event) => {
+      if (event.kind === 'focus') {
+        if (inFlightListReads.current > 0) return
+        refreshProjects()
+        return
+      }
+      if (event.kind === 'revision' || event.kind === 'created') {
+        const nextRevisionId =
+          event.revision?.schemaRevisionId ?? event.schemaRevisionId ?? null
+        if (nextRevisionId !== null) {
+          const nextStabilised = Boolean(event.revision?.stabilisedAt)
+          setProjects((current) =>
+            current.map((project) =>
+              project.projectContextId === event.projectContextId
+                ? {
+                    ...project,
+                    summary: {
+                      ...project.summary,
+                      currentSchemaRevisionId: nextRevisionId,
+                      schemaStabilised: nextStabilised,
+                      currentSchemaRevisionReviewed: false,
+                    },
+                  }
+                : project,
+            ),
+          )
+        }
+        refreshProjects()
+        return
+      }
+      if (event.kind === 'stabilised') {
+        const targetRevisionId =
+          event.schemaRevisionId ?? event.revision?.schemaRevisionId ?? null
+        if (targetRevisionId !== null) {
+          setProjects((current) =>
+            current.map((project) =>
+              project.projectContextId === event.projectContextId &&
+              project.summary.currentSchemaRevisionId === targetRevisionId
+                ? {
+                    ...project,
+                    summary: {
+                      ...project.summary,
+                      schemaStabilised: true,
+                    },
+                  }
+                : project,
+            ),
+          )
+        }
+        refreshProjects()
+        return
+      }
+      if (event.kind === 'deleted') {
+        refreshProjects()
+      }
+    })
+  }, [refreshProjects])
 
   const setBranch = useCallback(
     (projectContextId: string, branch: ProjectBranch | null) => {

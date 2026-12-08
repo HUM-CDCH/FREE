@@ -2,7 +2,12 @@ import { stopBatchExtraction } from '../stopBatchExtraction'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExportChoices, ExportFormat } from 'extraction-result-export'
 import type { NavigableRoute } from '../projectNavigation'
-import { getSchemaRevision, listSchemaRevisions } from '../schemaRevisions'
+import {
+  getSchemaRevision,
+  listSchemaRevisions,
+  SchemaRevisionRequestError,
+  subscribeProjectSchemaSync,
+} from '../schemaRevisions'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
 import { Button } from '../ui'
 import {
@@ -280,13 +285,22 @@ export default function BatchExtractionsPanel({
     const refresh = () => {
       if (!pendingRefresh.current) setReload((value) => value + 1)
     }
-    window.addEventListener('focus', refresh)
     const interval = working ? window.setInterval(refresh, 2_000) : undefined
     return () => {
-      window.removeEventListener('focus', refresh)
       window.clearInterval(interval)
     }
   }, [working])
+
+  useEffect(() => {
+    return subscribeProjectSchemaSync(projectContextId, (event) => {
+      if (event.kind === 'focus') {
+        if (!pendingRefresh.current) setReload((value) => value + 1)
+      } else {
+        setReload((value) => value + 1)
+      }
+      setPinnedBatchSchemaReload((value) => value + 1)
+    })
+  }, [projectContextId])
 
   const batchList = batches.value ?? []
   const openBatch =
@@ -308,13 +322,17 @@ export default function BatchExtractionsPanel({
     pinnedBatchSchemaFailure?.schemaRevisionId === pinnedSchemaRevisionId
       ? pinnedBatchSchemaFailure.message
       : null
+  const currentPinnedSchemaCurrent =
+    pinnedSchemaCurrent?.extractionSchemaId === pinnedExtractionSchemaId
+      ? pinnedSchemaCurrent
+      : null
   // Run again repeats the batch on its own Schema Revision under its own strategy, which admission accepts only while
   // that revision is its schema's current one and its scope names the strategy. A revision a later save replaced, or
   // one left undeclared (it ran as both Article and Catalog), runs again only as a New Batch Extraction.
   const runAgainRefusal = !openBatch
     ? null
-    : pinnedSchemaCurrent?.extractionSchemaId === openBatch.extractionSchemaId &&
-        pinnedSchemaCurrent.schemaRevisionId !== openBatch.schemaRevisionId
+    : currentPinnedSchemaCurrent?.extractionSchemaId === openBatch.extractionSchemaId &&
+        currentPinnedSchemaCurrent.schemaRevisionId !== openBatch.schemaRevisionId
       ? `Template Revision ${openBatch.schemaRevisionNumber} is no longer the current revision of ${openBatch.extractionSchemaName}, so this Batch Extraction cannot run again. Start a New Batch Extraction with the template instead.`
       : currentPinnedBatchSchema &&
           currentPinnedBatchSchema.recordScope !== recordScopeOf(openBatch.strategy)
@@ -362,10 +380,19 @@ export default function BatchExtractionsPanel({
     const controller = new AbortController()
     listSchemaRevisions(projectContextId, pinnedExtractionSchemaId, 1, controller.signal).then(
       ([newest]) => {
-        if (!controller.signal.aborted && newest)
-          setPinnedSchemaCurrent({ extractionSchemaId: pinnedExtractionSchemaId, schemaRevisionId: newest.schemaRevisionId })
+        if (controller.signal.aborted) return
+        setPinnedSchemaCurrent(
+          newest
+            ? { extractionSchemaId: pinnedExtractionSchemaId, schemaRevisionId: newest.schemaRevisionId }
+            : null,
+        )
       },
-      () => {},
+      (error: unknown) => {
+        if (controller.signal.aborted) return
+        if (error instanceof SchemaRevisionRequestError && error.status === 404) {
+          setPinnedSchemaCurrent(null)
+        }
+      },
     )
     return () => controller.abort()
   }, [projectContextId, pinnedExtractionSchemaId, pinnedSchemaRevisionId, pinnedBatchSchemaReload])
@@ -438,6 +465,14 @@ export default function BatchExtractionsPanel({
       if (methodChanged(error)) setMethodConflict(error.message)
       else setRunFailure(failureText(error, 'The Batch Extraction could not be run again.'))
       setRunFailureCode(error instanceof BatchRequestError ? error.code ?? null : null)
+      if (
+        error instanceof BatchRequestError &&
+        error.status === 422 &&
+        error.code === 'invalid_batch_selection'
+      ) {
+        setPinnedBatchSchemaReload((value) => value + 1)
+        if (!pendingRefresh.current) setReload((value) => value + 1)
+      }
     } finally {
       opening.current = false
       setOpeningBatch(false)

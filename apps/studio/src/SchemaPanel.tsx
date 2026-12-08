@@ -412,6 +412,9 @@ function SchemaPanel({
   const [creatingFromHistory, setCreatingFromHistory] = useState(false)
   const [confirmingDeleteSchema, setConfirmingDeleteSchema] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
+  const [reloadingConflict, setReloadingConflict] = useState(false)
+  const reloadingConflictRef = useRef(false)
+  const [reloadConflictError, setReloadConflictError] = useState<string | null>(null)
 
 
   // ── refs for event handlers (avoid stale closures) ──
@@ -452,6 +455,7 @@ function SchemaPanel({
       setView('fields')
       setCollapsedIds(new Set())
       setHistoryError(null)
+      setReloadConflictError(null)
       setConfirmingDeleteSchema(false)
       setMoving(null)
       // A pending Undo belongs to the replaced draft: restoring into the new one would graft an old field onto it.
@@ -540,6 +544,25 @@ function SchemaPanel({
     } finally {
       creatingFromHistoryRef.current = false
       setCreatingFromHistory(false)
+    }
+  }
+
+  async function reloadConflict() {
+    if (reloadingConflictRef.current) return
+    reloadingConflictRef.current = true
+    setReloadingConflict(true)
+    setReloadConflictError(null)
+    try {
+      await schema.reloadFromServer()
+    } catch (error) {
+      setReloadConflictError(
+        error instanceof Error
+          ? error.message
+          : 'Could not reload the Current Template Revision.',
+      )
+    } finally {
+      reloadingConflictRef.current = false
+      setReloadingConflict(false)
     }
   }
 
@@ -1011,19 +1034,27 @@ function SchemaPanel({
           )}
           {snap.save?.status === 'conflict' && (
             <div
-              className="mb-2 flex items-center justify-between gap-3 rounded-md border border-danger/30 bg-danger-soft px-3 py-2"
+              className="mb-2 flex flex-col gap-1.5 rounded-md border border-danger/30 bg-danger-soft px-3 py-2"
               role="alert"
             >
-              <p className="text-compact text-danger">
-                The Current Template Revision changed elsewhere.
-              </p>
-              <button
-                className="min-h-6 shrink-0 cursor-pointer rounded-md border border-danger/40 bg-surface px-2 py-1 text-compact font-semibold text-danger outline-none hover:bg-danger-soft"
-                type="button"
-                onClick={() => schema.reloadCurrent()}
-              >
-                Reload Current Template Revision
-              </button>
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-compact text-danger">
+                  The Current Template Revision changed elsewhere.
+                </p>
+                <button
+                  className="min-h-6 shrink-0 cursor-pointer rounded-md border border-danger/40 bg-surface px-2 py-1 text-compact font-semibold text-danger outline-none hover:bg-danger-soft disabled:cursor-default disabled:opacity-50"
+                  type="button"
+                  disabled={reloadingConflict}
+                  onClick={() => void reloadConflict()}
+                >
+                  {reloadingConflict ? 'Reloading…' : 'Reload Current Template Revision'}
+                </button>
+              </div>
+              {reloadConflictError && (
+                <p className="text-compact text-danger [overflow-wrap:anywhere]">
+                  {reloadConflictError}
+                </p>
+              )}
             </div>
           )}
           {instructing ? (

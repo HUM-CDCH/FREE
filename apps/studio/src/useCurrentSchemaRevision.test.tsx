@@ -12,14 +12,17 @@ import {
 } from './auth/sessionRecovery'
 import * as revisions from './schemaRevisions'
 
-vi.mock('./schemaRevisions', async (importOriginal) => ({
-  // An unmounted workspace still starts its pending save, whose failure the save engine classifies.
-  SchemaRevisionConflictError: (await importOriginal<typeof import('./schemaRevisions')>()).SchemaRevisionConflictError,
-  appendSchemaRevision: vi.fn(),
-  getSchemaRevision: vi.fn(),
-  initializeSchemaRevision: vi.fn(),
-  listSchemaRevisions: vi.fn(async () => []),
-}))
+vi.mock('./schemaRevisions', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./schemaRevisions')>()
+  return {
+    ...actual,
+    appendSchemaRevision: vi.fn(),
+    getSchemaRevision: vi.fn(),
+    initializeSchemaRevision: vi.fn(),
+    listSchemaRevisions: vi.fn(async () => []),
+    fetchCurrentSchemaHead: vi.fn(async () => null),
+  }
+})
 
 const ACCOUNT_ID = '99999999-9999-4999-8999-999999999999'
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
@@ -56,6 +59,8 @@ beforeEach(() => {
   vi.mocked(revisions.initializeSchemaRevision).mockReset()
   vi.mocked(revisions.appendSchemaRevision).mockReset()
   vi.mocked(revisions.listSchemaRevisions).mockClear()
+  vi.mocked(revisions.fetchCurrentSchemaHead).mockReset()
+  vi.mocked(revisions.fetchCurrentSchemaHead).mockResolvedValue(null)
 })
 
 describe('durable template authentication recovery', () => {
@@ -325,4 +330,332 @@ it('keeps the incomplete-source warning while recovering, saving and reopening a
   const reopened = renderHook(() => useDurableCurrentSchemaRevision(scope(saved)))
   expect(reopened.result.current.snapshot().sourceCoverage).toEqual(sourceCoverage)
   reopened.unmount()
+})
+
+describe('Issue #491 disposal barrier, prop sync, and focus hub integration', () => {
+  const BARRIER_PROJECT_ID = '11111111-1111-4111-8111-111111111199'
+
+  it('awaitPendingSchemaWrites waits across the unmount microtask disposal barrier', async () => {
+    const writeGate = Promise.withResolvers<AcknowledgedSchemaRevision>()
+    vi.mocked(revisions.appendSchemaRevision).mockImplementationOnce(
+      () => revisions.trackSchemaWrite(BARRIER_PROJECT_ID, writeGate.promise) as never,
+    )
+
+    const { result, unmount } = renderHook(() =>
+      useDurableCurrentSchemaRevision({
+        ...scope(revision(1)),
+        projectContextId: BARRIER_PROJECT_ID,
+      }),
+    )
+    act(() =>
+      result.current.replaceDraft(
+        {
+          recordDescription: 'Pending unmount edit.',
+          schemaNodes: [{ id: 'year', name: 'year', type: 'integer' }],
+        },
+        'Edit',
+      ),
+    )
+
+    unmount()
+    let readDone = false
+    const readWait = revisions.awaitPendingSchemaWrites(BARRIER_PROJECT_ID).then(() => {
+      readDone = true
+    })
+
+    // Microtask runs dispose -> appendSchemaRevision -> tracked write; read still waits for writeGate.
+    await act(async () => {})
+    expect(revisions.appendSchemaRevision).toHaveBeenCalledTimes(1)
+    expect(readDone).toBe(false)
+
+    writeGate.resolve(revision(2, 'Pending unmount edit.'))
+    await readWait
+    expect(readDone).toBe(true)
+  })
+
+  it('cancels pending disposal on StrictMode-style synchronous remount without starting saves', async () => {
+    const initial = revision(1)
+    const { StrictMode } = await import('react')
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <StrictMode>{children}</StrictMode>
+    )
+    const hook = renderHook(
+      () =>
+        useDurableCurrentSchemaRevision({
+          ...scope(initial),
+          projectContextId: BARRIER_PROJECT_ID,
+        }),
+      { wrapper },
+    )
+    expect(revisions.appendSchemaRevision).not.toHaveBeenCalled()
+    await expect(
+      revisions.awaitPendingSchemaWrites(BARRIER_PROJECT_ID),
+    ).resolves.toBeUndefined()
+
+    // After StrictMode remount, a real edit and real unmount still flush through the write barrier.
+    const deferred = Promise.withResolvers<AcknowledgedSchemaRevision>()
+    vi.mocked(revisions.appendSchemaRevision).mockImplementationOnce(
+      () => revisions.trackSchemaWrite(BARRIER_PROJECT_ID, deferred.promise) as never,
+    )
+    act(() => {
+      hook.result.current.replaceDraft(
+        {
+          recordDescription: 'Edited after StrictMode remount.',
+          schemaNodes: [{ id: 'year', name: 'year', type: 'integer' }],
+        },
+        'Edit',
+      )
+    })
+    hook.unmount()
+    let barrierDone = false
+    const wait = revisions.awaitPendingSchemaWrites(BARRIER_PROJECT_ID).then(() => {
+      barrierDone = true
+    })
+    await act(async () => {})
+    expect(revisions.appendSchemaRevision).toHaveBeenCalledTimes(1)
+    expect(barrierDone).toBe(false)
+    deferred.resolve(revision(2, 'Edited after StrictMode remount.'))
+    await wait
+    expect(barrierDone).toBe(true)
+  })
+
+  it('holds awaitPendingSchemaWrites across unmount during in-flight setRecordScope and chained appendSchemaRevision', async () => {
+    const scopeSave = Promise.withResolvers<AcknowledgedSchemaRevision>()
+    const editSave = Promise.withResolvers<AcknowledgedSchemaRevision>()
+    vi.mocked(revisions.appendSchemaRevision)
+      .mockImplementationOnce(
+        () => revisions.trackSchemaWrite(BARRIER_PROJECT_ID, scopeSave.promise) as never,
+      )
+      .mockImplementationOnce(
+        () => revisions.trackSchemaWrite(BARRIER_PROJECT_ID, editSave.promise) as never,
+      )
+
+    const { result, unmount } = renderHook(() =>
+      useDurableCurrentSchemaRevision({
+        ...scope(revision(1)),
+        projectContextId: BARRIER_PROJECT_ID,
+      }),
+    )
+
+    act(() => {
+      result.current.setRecordScope('records')
+      result.current.replaceDraft(
+        {
+          recordDescription: 'Chained after scope.',
+          schemaNodes: [{ id: 'year', name: 'year', type: 'integer' }],
+        },
+        'Edit',
+      )
+    })
+    expect(revisions.appendSchemaRevision).toHaveBeenCalledTimes(1)
+
+    unmount()
+    let readReleased = false
+    const readWait = revisions.awaitPendingSchemaWrites(BARRIER_PROJECT_ID).then(() => {
+      readReleased = true
+    })
+    await act(async () => {})
+    expect(readReleased).toBe(false)
+
+    scopeSave.resolve({ ...revision(2), recordScope: 'records' })
+    await act(async () => {})
+    expect(revisions.appendSchemaRevision).toHaveBeenCalledTimes(2)
+    expect(readReleased).toBe(false)
+
+    editSave.resolve({ ...revision(3, 'Chained after scope.'), recordScope: 'records' })
+    await readWait
+    expect(readReleased).toBe(true)
+  })
+
+  it('reconciles meaningful extractionSchema prop transitions and ignores null -> null re-renders', () => {
+    const rev1 = { ...revision(1), name: 'Initial Template' }
+    const rev2 = { ...revision(2, 'Updated from reopen.'), name: 'Renamed Template' }
+    const hook = renderHook(
+      ({ initial }: { initial: (AcknowledgedSchemaRevision & { name?: string | null }) | null }) =>
+        useDurableCurrentSchemaRevision({
+          projectContextId: PROJECT_ID,
+          extractionSchema: initial,
+          sourceRepresentationId: '44444444-4444-4444-8444-444444444444',
+        }),
+      { initialProps: { initial: null as (AcknowledgedSchemaRevision & { name?: string | null }) | null } },
+    )
+
+    const initialDraftVersion = hook.result.current.snapshot().draftVersion
+    hook.rerender({ initial: null })
+    expect(hook.result.current.snapshot().draftVersion).toBe(initialDraftVersion)
+
+    hook.rerender({ initial: rev1 })
+    expect(hook.result.current.snapshot()).toMatchObject({
+      draft: {
+        recordDescription: rev1.recordDescription,
+        schemaNodes: rev1.schemaNodes,
+      },
+      schemaName: 'Initial Template',
+      extractableSchemaRevisionId: rev1.schemaRevisionId,
+    })
+
+    hook.rerender({ initial: rev2 })
+    expect(hook.result.current.snapshot()).toMatchObject({
+      draft: {
+        recordDescription: rev2.recordDescription,
+        schemaNodes: rev2.schemaNodes,
+      },
+      schemaName: 'Renamed Template',
+      extractableSchemaRevisionId: rev2.schemaRevisionId,
+    })
+
+    hook.rerender({ initial: null })
+    expect(hook.result.current.snapshot()).toMatchObject({
+      draft: null,
+      schemaName: null,
+      extractableSchemaRevisionId: null,
+    })
+  })
+
+  it('syncs on focus and stabilised mutation events via subscribeProjectSchemaSync', async () => {
+    const rev1 = revision(1)
+    const rev1Approved = {
+      ...rev1,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-08-01T12:00:00.000Z',
+      stabilisedAt: '2026-08-02T12:00:00.000Z',
+    }
+    vi.mocked(revisions.fetchCurrentSchemaHead).mockResolvedValue({
+      revision: rev1Approved,
+      name: 'Synced Template',
+    })
+
+    const hook = renderHook(() => useDurableCurrentSchemaRevision(scope(rev1)))
+    act(() => {
+      revisions.notifySchemaMutation({
+        projectContextId: PROJECT_ID,
+        kind: 'stabilised',
+        schemaRevisionId: rev1.schemaRevisionId,
+      })
+    })
+
+    await act(async () => {})
+    expect(revisions.fetchCurrentSchemaHead).toHaveBeenCalledWith(
+      PROJECT_ID,
+      SCHEMA_ID,
+      expect.any(AbortSignal),
+    )
+    expect(hook.result.current.snapshot().save?.acknowledged.stabilisedAt).toBe(
+      '2026-08-02T12:00:00.000Z',
+    )
+    expect(hook.result.current.snapshot().schemaName).toBe('Synced Template')
+  })
+
+  it('does not call fetchCurrentSchemaHead or wipe draft on own appendSchemaRevision or setRecordScope save', async () => {
+    const rev1 = revision(1)
+    vi.mocked(revisions.listSchemaRevisions).mockResolvedValue([])
+    vi.mocked(revisions.fetchCurrentSchemaHead).mockResolvedValue(null)
+    vi.mocked(revisions.appendSchemaRevision).mockImplementation(
+      async (_project, _schema, expected, def, _cov, _sig, recordScope) => {
+        const saved = {
+          ...revision(expected + 1, def.recordDescription),
+          origin: 'researcher-edit' as const,
+          createdAt: '2026-08-01T12:00:00.000Z',
+          stabilisedAt: null,
+          schemaNodes: def.schemaNodes,
+          recordScope: recordScope ?? 'document',
+        }
+        // Reproduce real schemaRevisions.ts emitting inside .then() before coordinator resumes.
+        revisions.notifySchemaMutation({
+          projectContextId: PROJECT_ID,
+          kind: 'revision',
+          extractionSchemaId: saved.extractionSchemaId,
+          schemaRevisionId: saved.schemaRevisionId,
+          revision: saved,
+        })
+        return saved
+      },
+    )
+
+    const hook = renderHook(() => useDurableCurrentSchemaRevision(scope(rev1)))
+    vi.mocked(revisions.listSchemaRevisions).mockClear()
+    vi.mocked(revisions.fetchCurrentSchemaHead).mockClear()
+
+    act(() => {
+      hook.result.current.setRecordScope('records')
+    })
+    await act(async () => {
+      await hook.result.current.flush()
+    })
+
+    expect(revisions.fetchCurrentSchemaHead).not.toHaveBeenCalled()
+    expect(
+      vi
+        .mocked(revisions.listSchemaRevisions)
+        .mock.calls.filter(([, , limit]) => limit === 1),
+    ).toHaveLength(0)
+    expect(hook.result.current.snapshot()).toMatchObject({
+      recordScope: 'records',
+      extractableSchemaRevisionId: revision(2).schemaRevisionId,
+      save: {
+        status: 'saved',
+        acknowledged: { revisionNumber: 2, recordScope: 'records' },
+      },
+    })
+    expect(hook.result.current.snapshot().draft).not.toBeNull()
+
+    act(() => {
+      hook.result.current.replaceDraft(
+        {
+          recordDescription: 'Updated locally.',
+          schemaNodes: [{ id: 'year', name: 'year', type: 'integer' }],
+        },
+        'Edit',
+      )
+    })
+    await act(async () => {
+      await hook.result.current.flush()
+    })
+
+    expect(revisions.fetchCurrentSchemaHead).not.toHaveBeenCalled()
+    expect(hook.result.current.snapshot().draft?.recordDescription).toBe(
+      'Updated locally.',
+    )
+    expect(hook.result.current.snapshot().save?.acknowledged.revisionNumber).toBe(3)
+  })
+
+  it('ignores created and revision sync events belonging to a different extractionSchemaId', async () => {
+    const rev1 = revision(1)
+    const OTHER_SCHEMA_ID = '22222222-2222-4222-8222-999999999999'
+    const otherRev = {
+      ...revision(1, 'Other template.'),
+      extractionSchemaId: OTHER_SCHEMA_ID,
+      schemaRevisionId: '33333333-3333-4333-8333-999999999901',
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-08-01T12:00:00.000Z',
+      stabilisedAt: null,
+    }
+    const hook = renderHook(() => useDurableCurrentSchemaRevision(scope(rev1)))
+
+    act(() => {
+      revisions.notifySchemaMutation({
+        projectContextId: PROJECT_ID,
+        kind: 'created',
+        extractionSchemaId: OTHER_SCHEMA_ID,
+        schemaRevisionId: otherRev.schemaRevisionId,
+        revision: otherRev,
+        name: 'Other Template',
+      })
+      revisions.notifySchemaMutation({
+        projectContextId: PROJECT_ID,
+        kind: 'revision',
+        extractionSchemaId: OTHER_SCHEMA_ID,
+        schemaRevisionId: otherRev.schemaRevisionId,
+        revision: otherRev,
+      })
+    })
+    await act(async () => {})
+
+    expect(revisions.fetchCurrentSchemaHead).not.toHaveBeenCalled()
+    expect(hook.result.current.snapshot()).toMatchObject({
+      extractionSchemaId: SCHEMA_ID,
+      extractableSchemaRevisionId: rev1.schemaRevisionId,
+      save: { status: 'saved' },
+    })
+  })
 })

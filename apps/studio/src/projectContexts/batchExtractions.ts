@@ -26,6 +26,7 @@ import {
 } from '../../shared/projectSpreadsheet.contract'
 import type { ExtractionStrategy } from '../../shared/extraction.contract'
 import { isRecord } from '../../shared/template'
+import { notifySchemaMutation, trackSchemaWrite } from '../schemaRevisions'
 
 export class BatchSchemaSuggestionRequestError extends Error {
   readonly status: number
@@ -165,24 +166,36 @@ export async function createBatchSchemaSuggestion(
  *  `measurement` object); omit it to keep every column flat. Every field
  *  is a plain `string` — the upload read the header row alone, so there
  *  are no cell values to guess a type from. */
-export async function createSpreadsheetBatchSchemaSuggestion(
+export function createSpreadsheetBatchSchemaSuggestion(
   projectContextId: string,
   separator?: string,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
-  return batchSchemaSuggestionResponseSchema.parse(
-    await read('/api/batch-schema-suggestions/from-spreadsheet', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(
-        batchSchemaSuggestionCreateFromSpreadsheetRequestSchema.parse({
-          projectContextId,
-          separator,
+  return trackSchemaWrite(
+    projectContextId,
+    (async () => {
+      const suggestion = batchSchemaSuggestionResponseSchema.parse(
+        await read('/api/batch-schema-suggestions/from-spreadsheet', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(
+            batchSchemaSuggestionCreateFromSpreadsheetRequestSchema.parse({
+              projectContextId,
+              separator,
+            }),
+          ),
+          signal,
         }),
-      ),
-      signal,
-    }),
-  ).batchSchemaSuggestion
+      ).batchSchemaSuggestion
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'created',
+        extractionSchemaId: suggestion.savedSchema?.extractionSchemaId,
+        schemaRevisionId: suggestion.savedSchema?.schemaRevisionId,
+      })
+      return suggestion
+    })(),
+  )
 }
 /** Appends a new version to the project's one shared spreadsheet slot —
  *  never replaces a prior version. Used once per upload; the resulting
@@ -234,19 +247,31 @@ export async function listBatchSchemaSuggestions(
 
 /** Saves the suggestion's settled result as an ordinary Extraction Schema, once: a repeat (another tab, an uncertain
  *  answer) returns the schema it saved. */
-export async function applyBatchSchemaSuggestion(
+export function applyBatchSchemaSuggestion(
   projectContextId: string,
   batchSchemaSuggestionId: string,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
-  const query = new URLSearchParams({ projectContextId })
-  return batchSchemaSuggestionResponseSchema.parse(
-    await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply?${query}`, {
-      method: 'POST',
-      headers: { accept: 'application/json' },
-      signal,
-    }),
-  ).batchSchemaSuggestion
+  return trackSchemaWrite(
+    projectContextId,
+    (async () => {
+      const query = new URLSearchParams({ projectContextId })
+      const suggestion = batchSchemaSuggestionResponseSchema.parse(
+        await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply?${query}`, {
+          method: 'POST',
+          headers: { accept: 'application/json' },
+          signal,
+        }),
+      ).batchSchemaSuggestion
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'created',
+        extractionSchemaId: suggestion.savedSchema?.extractionSchemaId,
+        schemaRevisionId: suggestion.savedSchema?.schemaRevisionId,
+      })
+      return suggestion
+    })(),
+  )
 }
 
 /** Stops the suggestion's running attempt: it then reads as interrupted, to be tried again. */

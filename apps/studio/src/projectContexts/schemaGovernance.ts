@@ -4,6 +4,7 @@ import {
   type StabiliseSchemaRevisionRequest,
 } from '../../shared/stabiliseSchemaRevision.contract'
 import { isRecord } from '../../shared/template'
+import { notifySchemaMutation, trackSchemaWrite } from '../schemaRevisions'
 
 /** Carries the server's error `code` so callers can react to a specific
  *  failure (e.g. `schema_not_ready_to_stabilise`) instead of string-matching
@@ -39,16 +40,27 @@ async function read(url: string, init?: RequestInit): Promise<unknown> {
 /** Marks a piloted Schema Revision stabilised, unlocking collection-scale
  *  Batch Extraction against it. Rejects with `schema_not_ready_to_stabilise`
  *  until at least one pilot Extraction has been reviewed. */
-export async function stabiliseSchemaRevision(
+export function stabiliseSchemaRevision(
   request: StabiliseSchemaRevisionRequest,
   signal?: AbortSignal,
 ) {
-  return stabiliseSchemaRevisionResponseSchema.parse(
-    await read('/api/stabilise_schema_revision', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(request),
-      signal,
-    }),
+  return trackSchemaWrite(
+    request.projectContextId,
+    (async () => {
+      const result = stabiliseSchemaRevisionResponseSchema.parse(
+        await read('/api/stabilise_schema_revision', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(request),
+          signal,
+        }),
+      )
+      notifySchemaMutation({
+        projectContextId: request.projectContextId,
+        kind: 'stabilised',
+        schemaRevisionId: result.schemaRevisionId,
+      })
+      return result
+    })(),
   )
 }

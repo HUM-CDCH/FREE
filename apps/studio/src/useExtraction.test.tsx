@@ -109,6 +109,31 @@ describe('durable Extraction admission', () => {
     expect(onInProgress).toHaveBeenCalledOnce()
   })
 
+  it('invokes onPinsInvalid on 409 invalid_extraction_pins without calling onError, and falls back to onError when omitted', async () => {
+    server({
+      post: () =>
+        Response.json(
+          { error: { code: 'invalid_extraction_pins', message: 'The schema revision is no longer current.' } },
+          { status: 409 },
+        ),
+    })
+    const onPinsInvalid = vi.fn()
+    const withHandler = render({ onPinsInvalid })
+    await act(async () => {
+      await withHandler.result.current.runExtraction(method, target)
+    })
+    expect(onPinsInvalid).toHaveBeenCalledExactlyOnceWith('The schema revision is no longer current.')
+    expect(withHandler.onError).not.toHaveBeenCalled()
+    expect(withHandler.result.current.canRun).toBe(true)
+
+    cleanup()
+    const withoutHandler = render()
+    await act(async () => {
+      await withoutHandler.result.current.runExtraction(method, target)
+    })
+    expect(withoutHandler.onError).toHaveBeenCalledExactlyOnceWith('The schema revision is no longer current.')
+  })
+
   it('reconciles an uncertain admission by reading the same identity, never by posting again', async () => {
     let readable = false
     const { posts, reads } = server({

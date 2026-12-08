@@ -1,5 +1,5 @@
 import { CHOOSE_RECORD_SCOPE, RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { recordScopeOf, strategyOf } from 'extraction/schema'
 import {
   BATCH_EXTRACTION_SELECTION_LIMIT,
@@ -16,7 +16,9 @@ import { savedMethodFor, type useSavedMethod } from '../savedMethod'
 import SchemaPanel from '../SchemaPanel'
 import SchemaConversation from '../SchemaConversation'
 import { useSchemaChat } from '../useSchemaChat'
-import { getSchemaRevision, listExtractionSchemas } from '../schemaRevisions'
+import { getSchemaRevision, listExtractionSchemas, subscribeProjectSchemaSync } from '../schemaRevisions'
+import { templateRunBlocker } from '../currentSchemaRevision'
+import { ProjectContextsContext } from './useProjectContexts'
 import { sourceCoverageNotice, UNCOMBINED_NOTICE } from '../sourceCoverageNotice'
 import { Button } from '../ui'
 import { useDurableCurrentSchemaRevision } from '../useCurrentSchemaRevision'
@@ -121,10 +123,15 @@ export function BatchPreparation({
   const [filter, setFilter] = useState('')
   const [schemas, setSchemas] = useState<{ value: ExtractionSchemas | null; failure: string | null }>({ value: null, failure: null })
   const [schemasReload, setSchemasReload] = useState(0)
+  const [revisionReload, setRevisionReload] = useState(0)
+  const schemasPendingRef = useRef(false)
   // '' until chosen, SUGGEST while suggesting, else the chosen Extraction Schema.
   const [templateId, setTemplateId] = useState('')
   const [revision, setRevision] = useState<SchemaRevision | null>(null)
   const suggestions = useSuggestions(projectContextId)
+  const refreshSchemasInPlace = useCallback(() => {
+    setSchemasReload((value) => value + 1)
+  }, [])
   // A previous editor or another tab may have appended revisions since this list was read. Never mount a new
   // controller from that cached head: refresh the list before opening the selection, including a saved suggestion.
   const chooseTemplate = useCallback((id: string) => {
@@ -137,21 +144,43 @@ export function BatchPreparation({
   }, [])
 
   useEffect(() => {
+    return subscribeProjectSchemaSync(projectContextId, (event) => {
+      if (event.kind === 'focus' && schemasPendingRef.current) return
+      refreshSchemasInPlace()
+    })
+  }, [projectContextId, refreshSchemasInPlace])
+
+  useEffect(() => {
     const controller = new AbortController()
+    schemasPendingRef.current = true
     listExtractionSchemas(projectContextId, undefined, controller.signal).then(
       (value) => {
         if (controller.signal.aborted) return
         setSchemas({ value, failure: null })
+        setRevisionReload((count) => count + 1)
         // A named revision a later save replaced opens nothing: the researcher chooses, rather than run another schema.
         const initial = initialSchemaRevisionId
           ? value.find((schema) => schema.currentRevision?.schemaRevisionId === initialSchemaRevisionId)
           : value.find((schema) => schema.currentRevision)
-        setTemplateId((current) => current || initial?.extractionSchemaId || '')
+        setTemplateId((current) => {
+          if (current === SUGGEST) return current
+          if (current) {
+            return value.some((schema) => schema.extractionSchemaId === current) ? current : ''
+          }
+          return initial?.extractionSchemaId || ''
+        })
       },
       (error: unknown) => {
-        if (!controller.signal.aborted) setSchemas({ value: null, failure: failureText(error, 'Templates could not be read.') })
+        if (!controller.signal.aborted) {
+          setSchemas((current) => ({
+            value: current.value,
+            failure: failureText(error, 'Templates could not be read.'),
+          }))
+        }
       },
-    )
+    ).finally(() => {
+      schemasPendingRef.current = false
+    })
     return () => controller.abort()
   }, [projectContextId, initialSchemaRevisionId, schemasReload])
 
@@ -168,7 +197,7 @@ export function BatchPreparation({
       () => {},
     )
     return () => controller.abort()
-  }, [projectContextId, templateId, currentRevisionId])
+  }, [projectContextId, templateId, currentRevisionId, revisionReload])
   const openRevision = revision?.extractionSchemaId === templateId ? revision : null
 
   // The suggestion for this selection; once it is saved, its template opens. One the list does not hold yet is re-read.
@@ -338,6 +367,7 @@ export function BatchPreparation({
               }}
             />
           )}
+          onRefreshSchemas={refreshSchemasInPlace}
           onOpened={onOpened}
         />
       ) : (
@@ -632,6 +662,7 @@ function PreparedTemplate({
   saved,
   templateSelect,
   provenance,
+  onRefreshSchemas,
   onOpened,
 }: {
   projectContextId: string
@@ -641,20 +672,30 @@ function PreparedTemplate({
   saved: SavedMethod
   templateSelect: ReactNode
   provenance: ReactNode
+  onRefreshSchemas(): void
   onOpened(opened: OpenedBatch): void
 }) {
   const mounted = useMounted()
+  const projectContexts = useContext(ProjectContextsContext)
+  const refreshProjects = projectContexts?.refreshProjects
   const schema = useDurableCurrentSchemaRevision({ projectContextId, extractionSchema: revision })
   const chat = useSchemaChat({ schema })
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const [opening, setOpening] = useState(false)
   const openingRef = useRef(false)
+  const [reloadingTemplate, setReloadingTemplate] = useState(false)
+  const [reloadError, setReloadError] = useState<{
+    message: string
+    replacementVersion: number
+  } | null>(null)
   const [refusal, setRefusal] = useState<{ message: string; code: string | null } | null>(null)
   const acknowledged = snap.save?.acknowledged ?? revision
-  // Saves append revisions, which start unstabilised: only the revision this editor opened on carries an approval, and
-  // only while nothing is waiting to replace it.
-  const unchanged = acknowledged.schemaRevisionId === revision.schemaRevisionId && (snap.save?.status ?? 'saved') === 'saved'
-  const stabilisedAt = unchanged ? revision.stabilisedAt : null
+  // Saves append revisions, which start unstabilised: only a clean saved state carries an approval.
+  const savedClean = (snap.save?.status ?? 'saved') === 'saved'
+  const unchanged = acknowledged.schemaRevisionId === revision.schemaRevisionId && savedClean
+  const stabilisedAt = savedClean
+    ? (acknowledged.stabilisedAt ?? (unchanged ? revision.stabilisedAt : null))
+    : null
   const strategy = snap.recordScope === null ? null : strategyOf(snap.recordScope)
   const saveStatus = snap.save?.status
   const methodConflict = refusal?.code && METHOD_REFUSALS.has(refusal.code) ? refusal.message : null
@@ -700,6 +741,7 @@ function PreparedTemplate({
   const currentEstimate =
     estimateKey !== null && estimateState?.key === estimateKey ? estimateState.response : null
   const estimateText = preStartEstimateLabel(currentEstimate)
+  const runBlocker = templateRunBlocker(snap)
   const blocker = snap.useBlockedReason ?? (selected.size === 0
     ? 'Select at least one Source Document.'
     : overSelectionLimit
@@ -714,8 +756,29 @@ function PreparedTemplate({
               ? `${CHOOSE_RECORD_SCOPE}.`
               // Run waits for the editor's save; a failed or conflicting one blocks it until the editor recovers.
               : saveStatus === 'error' || saveStatus === 'conflict'
-                ? 'The template has unsaved changes: resolve them above first.'
+                ? (runBlocker?.message ?? 'The template has unsaved changes: resolve them above first.')
                 : null)
+
+  const reloadLatestTemplate = async () => {
+    if (reloadingTemplate) return
+    setReloadingTemplate(true)
+    setReloadError(null)
+    try {
+      await schema.reloadFromServer()
+      if (!mounted.current) return
+      setRefusal(null)
+      onRefreshSchemas()
+    } catch (error) {
+      if (mounted.current) {
+        setReloadError({
+          message: failureText(error, 'The latest template could not be reloaded.'),
+          replacementVersion: snap.replacementVersion,
+        })
+      }
+    } finally {
+      if (mounted.current) setReloadingTemplate(false)
+    }
+  }
 
   const run = async () => {
     if (openingRef.current || saved.state.status !== 'ready') return
@@ -723,6 +786,7 @@ function PreparedTemplate({
     openingRef.current = true
     setOpening(true)
     setRefusal(null)
+    setReloadError(null)
     try {
       const admitted = await schema.prepareUse()
       // The saved revision's own scope decides what runs; admission refuses any other.
@@ -737,6 +801,42 @@ function PreparedTemplate({
       })
       onOpened(opened)
     } catch (error) {
+      if (
+        error instanceof BatchRequestError &&
+        error.status === 422 &&
+        error.code === 'invalid_batch_selection'
+      ) {
+        let outcome: Awaited<ReturnType<typeof schema.sync>>
+        try {
+          outcome = await schema.sync()
+        } catch {
+          outcome = 'noop'
+        }
+        onRefreshSchemas()
+        refreshProjects?.()
+        if (!mounted.current) return
+        if (outcome === 'adopted') {
+          setRefusal({
+            message: 'The template updated to the latest revision. Review it and run again.',
+            code: error.code,
+          })
+          return
+        }
+        if (outcome === 'conflict') {
+          setRefusal({
+            message: 'The template changed elsewhere. Reload the latest template before running.',
+            code: error.code,
+          })
+          return
+        }
+        if (outcome === 'reset') {
+          setRefusal({
+            message: 'This template was deleted elsewhere. Choose another template before running.',
+            code: error.code,
+          })
+          return
+        }
+      }
       if (mounted.current)
         setRefusal({
           message: failureText(error, 'The Batch Extraction could not be opened.'),
@@ -804,7 +904,25 @@ function PreparedTemplate({
           <Button onClick={() => void schema.flush().catch(() => undefined)}>Retry save</Button>
         </div>
       )}
-      {refusal && !methodConflict && (
+      {saveStatus === 'conflict' && (
+        <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+          <p className="min-w-0 text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
+            {(reloadError?.replacementVersion === snap.replacementVersion
+              ? reloadError.message
+              : null) ??
+              'The template changed elsewhere. Reload the latest template before running.'}
+          </p>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={reloadingTemplate}
+            onClick={() => void reloadLatestTemplate()}
+          >
+            {reloadingTemplate ? 'Reloading…' : 'Reload latest template'}
+          </Button>
+        </div>
+      )}
+      {refusal && !methodConflict && saveStatus !== 'conflict' && (
         <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
           <p className="min-w-0 text-[11px] leading-snug text-danger [overflow-wrap:anywhere]" role="alert">{refusal.message}</p>
           {refusal.code === 'schema_not_stabilised' && (

@@ -9,6 +9,7 @@ import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
 import { nodesToTemplate, type SchemaDefinition, type SchemaNode } from 'extraction/schema'
 import SchemaPanel from './SchemaPanel'
+import { SchemaSaveStatus } from './SchemaSaveStatus'
 import { useSchemaProposalReview, type SchemaProposalReview } from './useSchemaProposalReview'
 import { ProposalReviewBar } from './SchemaProposalReview'
 import { deriveSchemaProposal } from '../shared/schemaChanges'
@@ -1276,6 +1277,124 @@ describe('SchemaPanel conflict recovery', () => {
     expect(schema.snapshot().extractableSchemaRevisionId).toBe(
       winning.schemaRevisionId,
     )
+  })
+
+  it('reloads via reloadFromServer, prevents double clicks, and shows server errors without unhandled rejections', async () => {
+    const acknowledged: AcknowledgedSchemaRevision = {
+      schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+      extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+      revisionNumber: 1,
+      recordDescription: 'One mine record.',
+      recordScope: 'document',
+      schemaNodes: [{ id: 'mine', name: 'mine', type: 'string' }],
+    }
+    const winning: SchemaRevision = {
+      ...acknowledged,
+      schemaRevisionId: '51000000-0000-4000-8004-000000000002',
+      revisionNumber: 2,
+      origin: 'researcher-edit',
+      createdAt: '2026-08-01T12:01:00.000Z',
+      stabilisedAt: null,
+      recordDescription: 'One rival record.',
+      schemaNodes: [{ id: 'rival', name: 'rival', type: 'string' }],
+    }
+    let saveState: SchemaSaveState = {
+      status: 'conflict',
+      acknowledged,
+      draft: {
+        recordDescription: acknowledged.recordDescription,
+        schemaNodes: acknowledged.schemaNodes,
+      },
+      recordScope: acknowledged.recordScope,
+      currentRevision: winning,
+    }
+    const listeners = new Set<() => void>()
+    const fetchCurrent = vi.fn<NonNullable<SchemaEditorPersistence['fetchCurrent']>>()
+    const pendingFetch = Promise.withResolvers<{ revision: SchemaRevision; name?: string | null } | null>()
+    fetchCurrent.mockReturnValueOnce(pendingFetch.promise)
+    const persistence: SchemaEditorPersistence = {
+      ...testSchemaPersistence(),
+      edit: () => undefined,
+      saveState: () => saveState,
+      fetchCurrent,
+      reloadCurrent: (fresh) => {
+        const target = fresh ?? winning
+        saveState = {
+          status: 'saved',
+          acknowledged: target,
+          draft: {
+            recordDescription: target.recordDescription,
+            schemaNodes: target.schemaNodes,
+          },
+          recordScope: target.recordScope,
+        }
+        for (const listener of listeners) listener()
+        return target
+      },
+      onChange: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+    const schema = createSchemaEditorController(persistence, {
+      initialDraft: saveState.draft,
+    })
+    render(
+      <EditorFixture
+        schema={schema}
+        onClearDraft={() => undefined}
+        sourceDocumentName="test.pdf"
+      />,
+    )
+
+    const reloadButton = screen.getByRole('button', {
+      name: 'Reload Current Template Revision',
+    })
+    fireEvent.click(reloadButton)
+    expect(reloadButton).toBeDisabled()
+    expect(reloadButton).toHaveTextContent('Reloading…')
+    fireEvent.click(reloadButton)
+    expect(fetchCurrent).toHaveBeenCalledOnce()
+
+    await act(async () => {
+      pendingFetch.reject(new Error('Server unavailable (500).'))
+    })
+    expect(await screen.findByText('Server unavailable (500).')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Reload Current Template Revision' })).toBeEnabled()
+
+    fetchCurrent.mockResolvedValueOnce({ revision: winning })
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Current Template Revision' }))
+    await waitFor(() => expect(screen.getByText('rival')).toBeVisible())
+    expect(screen.queryByText('Server unavailable (500).')).not.toBeInTheDocument()
+  })
+
+  it('renders Reload button in SchemaSaveStatus on conflict when onReload is provided', () => {
+    const onReload = vi.fn()
+    const acknowledged: AcknowledgedSchemaRevision = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      recordDescription: 'One.',
+      recordScope: 'document',
+      schemaNodes: [],
+    }
+    render(
+      <SchemaSaveStatus
+        save={{
+          status: 'conflict',
+          acknowledged,
+          draft: { recordDescription: 'One.', schemaNodes: [] },
+          recordScope: 'document',
+          currentRevision: acknowledged as SchemaRevision,
+        }}
+        onRetry={vi.fn()}
+        onReload={onReload}
+      />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('Not saved: the template changed elsewhere')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    expect(onReload).toHaveBeenCalledOnce()
   })
 })
 

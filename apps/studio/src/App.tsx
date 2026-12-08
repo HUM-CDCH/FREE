@@ -14,6 +14,7 @@ import DocumentHistory from './DocumentHistory'
 import ValueHistory from './ValueHistory'
 import type { RailView } from './RightRail'
 import { useDurableCurrentSchemaRevision } from './useCurrentSchemaRevision'
+import { templateRunBlocker } from './currentSchemaRevision'
 import { SchemaSaveStatus } from './SchemaSaveStatus'
 import { deleteModelOperation, requestSchema } from './api'
 import {
@@ -261,28 +262,50 @@ export function DocumentWorkspace({
     onCommitMessage: (message) => showToast(message),
   })
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot)
-  const [schemaName, setSchemaName] = useState(extractionSchema?.name ?? null)
-  // The "Save schema and pilot it" flush is in flight.
-  // Renames of the schema run one at a time, in the order they were asked for, so the server keeps the last one asked;
-  // each records the server's answer and shows it unless a later rename has started, which shows its own. A late
-  // first-generation name can then never replace a rename the researcher made meanwhile: on screen by this order, on the
-  // server by its fence (`renameSchema`).
+  const [localSchemaName, setLocalSchemaName] = useState<{
+    extractionSchemaId: string | null
+    name: string
+    baseServerName: string | null
+  } | null>(null)
+  const [renaming, setRenaming] = useState(false)
   const renameQueueRef = useRef<Promise<unknown>>(Promise.resolve())
   const renameSequenceRef = useRef(0)
+  const inFlightRenamesRef = useRef(0)
   const durableSchemaNameRef = useRef(extractionSchema?.name ?? null)
-  /** Renames the schema; null on success, else why not. `expectedName` (the automatic first name only:
-   *  `extractionSchemaInitialName`, the name the server created the schema with) fences the rename on the server, which
-   *  applies it only while the schema still carries that name and otherwise answers the name as it stands; it is also
-   *  the server's name should this rename fail. With `timeoutMs` the request is given up (aborted, so it fails) once it
-   *  has waited that long for its answer, and the queue goes on with the next rename: a stalled automatic name never strands the
-   *  researcher's rename behind it. Giving up stops the waiting, not the server's write, but the fence makes that write
-   *  harmless in all but one case: an abandoned automatic name reaching the database after the researcher's rename
-   *  finds another name there and changes nothing, so it does not overwrite a later manual name. The one exception: a
-   *  researcher's own name equal to the creation name still satisfies the fence, so an abandoned automatic write
-   *  landing after it still applies. The fence is on the name, not a version; a rename version would
-   *  close that case, an accepted residual. The queue keeps the order on screen. A researcher's own rename is never
-   *  fenced. */
+  const serverSchemaName =
+    schemaSnap.extractionSchemaId === null
+      ? null
+      : (schemaSnap.schemaName ?? extractionSchema?.name ?? null)
+  const serverSchemaNameRef = useRef(serverSchemaName)
+  useEffect(() => {
+    serverSchemaNameRef.current = serverSchemaName
+    if (inFlightRenamesRef.current > 0) return
+    if (schemaSnap.extractionSchemaId === null) {
+      durableSchemaNameRef.current = null
+      return
+    }
+    if (serverSchemaName !== null) {
+      durableSchemaNameRef.current = serverSchemaName
+    }
+  }, [schemaSnap.extractionSchemaId, serverSchemaName])
+  const schemaName =
+    schemaSnap.extractionSchemaId === null
+      ? null
+      : localSchemaName !== null &&
+          localSchemaName.extractionSchemaId === schemaSnap.extractionSchemaId &&
+          (renaming || localSchemaName.baseServerName === serverSchemaName)
+        ? localSchemaName.name
+        : serverSchemaName
+  function setPendingSchemaName(extractionSchemaId: string | null, name: string) {
+    setLocalSchemaName({
+      extractionSchemaId,
+      name,
+      baseServerName: serverSchemaNameRef.current,
+    })
+  }
   function renameSchema(extractionSchemaId: string, name: string, expectedName?: string, timeoutMs?: number): Promise<string | null> {
+    inFlightRenamesRef.current += 1
+    setRenaming(true)
     const sequence = ++renameSequenceRef.current
     const request = renameQueueRef.current.then(() => {
       if (timeoutMs === undefined) return renameExtractionSchema(projectContextId, extractionSchemaId, name, undefined, expectedName)
@@ -293,21 +316,44 @@ export function DocumentWorkspace({
     })
     renameQueueRef.current = request.catch(() => undefined)
     const latest = () => sequence === renameSequenceRef.current
-    return request.then(
-      (renamed) => {
-        durableSchemaNameRef.current = renamed.name
-        if (latest()) setSchemaName(renamed.name)
-        return null
-      },
-      (error: unknown) => {
-        if (expectedName !== undefined) durableSchemaNameRef.current = expectedName
-        if (latest()) setSchemaName(durableSchemaNameRef.current)
-        return error instanceof Error ? error.message : 'Template could not be renamed.'
-      },
-    )
+    return request
+      .then(
+        (renamed) => {
+          durableSchemaNameRef.current = renamed.name
+          if (latest()) {
+            setLocalSchemaName({
+              extractionSchemaId,
+              name: renamed.name,
+              baseServerName: serverSchemaNameRef.current,
+            })
+          }
+          return null
+        },
+        (error: unknown) => {
+          if (expectedName !== undefined) durableSchemaNameRef.current = expectedName
+          if (latest()) {
+            const fallback = durableSchemaNameRef.current
+            setLocalSchemaName(
+              fallback === null
+                ? null
+                : {
+                    extractionSchemaId,
+                    name: fallback,
+                    baseServerName: serverSchemaNameRef.current,
+                  },
+            )
+          }
+          return error instanceof Error ? error.message : 'Template could not be renamed.'
+        },
+      )
+      .finally(() => {
+        inFlightRenamesRef.current = Math.max(0, inFlightRenamesRef.current - 1)
+        if (inFlightRenamesRef.current === 0) setRenaming(false)
+      })
   }
   const [savingForRun, setSavingForRun] = useState(false)
   const [controlling, setControlling] = useState(false)
+  const [projectError, setProjectError] = useState<string | null>(null)
   // The page the viewer shows (pdf.js `pagechanging`).
   const [currentPage, setCurrentPage] = useState(1)
   const [pagesOpen, setPagesOpen] = useState(false)
@@ -353,10 +399,17 @@ export function DocumentWorkspace({
     setLoadState({ status: 'loading' })
     setZoomPercent(100)
     setSelectedInspectionId(persistedExtraction?.extractionId ?? null)
+    setProjectError(null)
     if (toast?.outlivesSwitch) consumeSwitch()
     else dismissToast()
     setDocIndex({ status: 'parsing' })
   }
+  useEffect(() => {
+    const current = schema.snapshot()
+    if (current.historicalPreview !== null || current.previewingRevisionId !== null) {
+      schema.closeHistoricalPreview()
+    }
+  }, [sourceRepresentationId, schema])
 
   const indexing = docIndex.status === 'parsing'
   const documentMarkdown = docIndex.status === 'ready' ? docIndex.markdown : null
@@ -613,7 +666,7 @@ export function DocumentWorkspace({
       const extractionSchemaId = schema.snapshot().extractionSchemaId
       if (extractionSchemaId) {
         const name = defaultSchemaName(filename)
-        setSchemaName(name)
+        setPendingSchemaName(extractionSchemaId, name)
         void renameSchema(extractionSchemaId, name, extractionSchemaInitialName, automaticRenameTimeoutMs)
       }
     }
@@ -731,6 +784,25 @@ export function DocumentWorkspace({
     },
     onError: (message) => showToast(message, { durationMs: 6000 }),
     onSuperseded,
+    onPinsInvalid: (message) => {
+      void (async () => {
+        try {
+          const outcome = await schema.sync()
+          project?.refresh()
+          if (outcome === 'adopted') {
+            showToast('Template updated to the latest revision. Run again.', { durationMs: 6000 })
+          } else if (outcome === 'reset') {
+            showToast('The template was deleted in another tab or window.', { durationMs: 6000 })
+          } else if (outcome === 'conflict') {
+            showToast('The template changed elsewhere. Reload the latest template to run.', { durationMs: 6000 })
+          } else {
+            showToast(message, { durationMs: 6000 })
+          }
+        } catch {
+          showToast(message, { durationMs: 6000 })
+        }
+      })()
+    },
     onMethodChanged: (message, code) => {
       refusalRef.current = { message, code }
     },
@@ -980,7 +1052,6 @@ export function DocumentWorkspace({
     [projectContextId, sourceDocumentId, filename])
   const { batches: projectBatches, latest: projectLatestRead } = useProjectBatches(project && sourceDocumentId ? projectContextId : null, project?.summary ?? null, project?.refresh)
   const [projectBusy, setProjectBusy] = useState(false)
-  const [projectError, setProjectError] = useState<string | null>(null)
   const [approvingSchema, setApprovingSchema] = useState(false)
   // A revision saved here can move the project's phase (schema -> pilot): read its summary again.
   const refreshProject = project?.refresh
@@ -1006,6 +1077,31 @@ export function DocumentWorkspace({
             sourceDocumentIds, method: savedMethodFor(savedState, strategy) })
         } catch (error) {
           if (round === 0 && error instanceof BatchRequestError && error.code === METHOD_CHANGED) continue
+          if (error instanceof BatchRequestError && error.status === 422 && error.code === 'invalid_batch_selection') {
+            let outcome: 'adopted' | 'conflict' | 'reset' | 'noop' = 'noop'
+            try {
+              outcome = await schema.sync()
+            } catch {
+              outcome = 'noop'
+            }
+            project.refresh()
+            if (outcome === 'adopted') {
+              const message = 'Template updated to the latest revision. Review it and start again.'
+              showToast(message, { durationMs: 6000 })
+              throw new Error(message, { cause: error })
+            }
+            if (outcome === 'conflict') {
+              const message = 'The template changed elsewhere. Reload the latest template first.'
+              showToast(message, { durationMs: 6000 })
+              throw new Error(message, { cause: error })
+            }
+            if (outcome === 'reset') {
+              const message = 'The template was deleted in another tab or window.'
+              showToast(message, { durationMs: 6000 })
+              throw new Error(message, { cause: error })
+            }
+            throw error
+          }
           throw error
         }
       }
@@ -1039,17 +1135,16 @@ export function DocumentWorkspace({
     }
   }
 
+  const schemaBlocker = templateRunBlocker(schemaSnap)
   const runExtractionUnavailable =
-    schemaSnap.useBlockedReason !== null ||
+    schemaBlocker !== null ||
     savingForRun ||
     !extraction.canRun ||
     !sourceRepresentationId ||
     !sourceRepresentationCurrent ||
     !schemaReady ||
     nextExtractionStrategy === null ||
-    indexing ||
-    schemaSnap.save?.status === 'conflict' ||
-    schemaSnap.save?.status === 'error'
+    indexing
   // Why Run cannot start now, in the words its title uses; Results' empty state says the same. Null while it can (or
   // while a run is active, when the button is Stop), and for the transient save-before-run, whose title stays the
   // strategy's.
@@ -1057,10 +1152,10 @@ export function DocumentWorkspace({
     ? null
     : schemaSnap.useBlockedReason ? schemaSnap.useBlockedReason : !sourceRepresentationCurrent
       ? 'This view shows an Extraction on an earlier Source Representation. Go back to the current one to run a new Extraction.'
-      : schemaSnap.save?.status === 'error'
+      : schemaBlocker?.kind === 'save-error'
         ? 'The template is not saved. Retry the save first.'
-        : schemaSnap.save?.status === 'conflict'
-          ? 'The template changed elsewhere. Reload it in the Template view first.'
+        : schemaBlocker?.kind === 'conflict'
+          ? schemaBlocker.message
           : indexing
             ? 'The document is still being indexed'
             : !schemaReady
@@ -1183,6 +1278,10 @@ export function DocumentWorkspace({
     const container = containerRef.current
     if (container) container.scrollTop -= parseFloat(getComputedStyle(container).scrollPaddingTop) || 0
   }
+  const approveRevisionId =
+    schemaSnap.extractableSchemaRevisionId ??
+    project?.summary.currentSchemaRevisionId ??
+    null
   return (
     <div
       className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-canvas text-ink"
@@ -1192,10 +1291,10 @@ export function DocumentWorkspace({
       onKeyDown={handleKeyDown}
     >
       {/* The open document's tab carries the review's progress as a ring, and says it. */}
-      {approvingSchema && project?.summary.currentSchemaRevisionId && (
+      {approvingSchema && project && approveRevisionId && (
         <ApproveSchemaDialog
           projectContextId={projectContextId}
-          schemaRevisionId={project.summary.currentSchemaRevisionId}
+          schemaRevisionId={approveRevisionId}
           reapproval={project.summary.phase === 'batch' || project.summary.phase === 'review'}
           pendingExtractionCount={project.summary.pendingExtractionSourceDocumentCount}
           onApproved={() => {
@@ -1221,7 +1320,33 @@ export function DocumentWorkspace({
           {docIndex.status === 'error' && (
             <span className="shrink-0 text-compact font-medium text-danger" title={docIndex.message}>Indexing failed</span>
           )}
-          <SchemaSaveStatus save={schemaSnap.save} onRetry={retrySchemaSave} className="max-w-72" />
+          {!effectiveRailOpen && schemaSnap.input !== null && (
+            <button
+              type="button"
+              onClick={() => {
+                setRailOpen(true)
+                setRailView('schema')
+              }}
+              className="shrink-0 cursor-pointer rounded-md border border-accent/40 bg-accent-ghost px-2 py-0.5 text-compact font-semibold text-accent outline-none hover:bg-accent/10"
+            >
+              Unfinished template edit · Open
+            </button>
+          )}
+          <SchemaSaveStatus
+            save={schemaSnap.save}
+            onRetry={retrySchemaSave}
+            onReload={() => {
+              void schema.reloadFromServer().catch((error: unknown) => {
+                showToast(
+                  error instanceof Error
+                    ? error.message
+                    : 'Could not reload the latest template.',
+                  { durationMs: 6000 },
+                )
+              })
+            }}
+            className="max-w-72"
+          />
         </>,
         tabBarSlot,
       )}

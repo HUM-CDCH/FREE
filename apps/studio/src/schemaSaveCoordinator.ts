@@ -11,7 +11,13 @@ export type AcknowledgedSchemaRevision = Pick<
   | 'recordDescription'
   | 'recordScope'
   | 'schemaNodes'
->
+> & {
+  stabilisedAt?: string | null
+}
+
+export type ReconcilableServerRevision = AcknowledgedSchemaRevision & {
+  stabilisedAt?: string | null
+}
 
 export type SchemaSaveState = {
   status: 'saved' | 'dirty' | 'saving' | 'conflict' | 'error'
@@ -57,6 +63,7 @@ export function createSchemaSaveCoordinator(
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let inFlight = false
+  let inFlightPromise: Promise<void> | null = null
   let state: SchemaSaveState = {
     status: 'saved',
     acknowledged: initial,
@@ -83,63 +90,83 @@ export function createSchemaSaveCoordinator(
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
   }
-  const start = async (): Promise<void> => {
+  const start = (): Promise<void> | null => {
     clearScheduled()
-    if (inFlight || savedAs(state.acknowledged, state.draft, state.recordScope)) {
-      if (!inFlight) {
-        publish({ ...state, status: 'saved' })
-        settle()
-      }
-      return
+    if (inFlightPromise) return inFlightPromise
+    if (savedAs(state.acknowledged, state.draft, state.recordScope)) {
+      publish({ ...state, status: 'saved' })
+      settle()
+      return null
     }
     inFlight = true
-    const submitted = state.draft
-    const submittedScope = state.recordScope
-    const expected = state.acknowledged.revisionNumber
-    // Only a scope change names one; every other save inherits its head's.
-    const scopeChange =
-      submittedScope !== null && submittedScope !== state.acknowledged.recordScope
-        ? submittedScope
-        : undefined
-    publish({ ...state, status: 'saving', error: undefined })
-    try {
-      const acknowledged = scopeChange
-        ? await save(expected, submitted, scopeChange)
-        : await save(expected, submitted)
-      inFlight = false
-      if (sameSchemaDefinition(state.draft, submitted) && state.recordScope === submittedScope) {
-        publish({
-          status: 'saved',
-          acknowledged,
-          draft: definitionOf(acknowledged),
-          recordScope: acknowledged.recordScope,
-        })
-        settle()
-      } else {
-        publish({ ...state, status: 'dirty', acknowledged })
-        void start()
+    const run = (async () => {
+      try {
+        while (true) {
+          clearScheduled()
+          if (savedAs(state.acknowledged, state.draft, state.recordScope)) {
+            publish({ ...state, status: 'saved' })
+            settle()
+            return
+          }
+          const submitted = state.draft
+          const submittedScope = state.recordScope
+          const expected = state.acknowledged.revisionNumber
+          // Only a scope change names one; every other save inherits its head's.
+          const scopeChange =
+            submittedScope !== null && submittedScope !== state.acknowledged.recordScope
+              ? submittedScope
+              : undefined
+          publish({ ...state, status: 'saving', error: undefined })
+          try {
+            const acknowledged = scopeChange
+              ? await save(expected, submitted, scopeChange)
+              : await save(expected, submitted)
+            if (sameSchemaDefinition(state.draft, submitted) && state.recordScope === submittedScope) {
+              publish({
+                status: 'saved',
+                acknowledged,
+                draft: definitionOf(acknowledged),
+                recordScope: acknowledged.recordScope,
+              })
+              settle()
+              return
+            }
+            publish({ ...state, status: 'dirty', acknowledged })
+          } catch (error) {
+            if (error instanceof SchemaRevisionConflictError) {
+              publish({
+                ...state,
+                status: 'conflict',
+                currentRevision: error.currentRevision,
+              })
+              settle(error)
+            } else {
+              const failure =
+                error instanceof Error ? error : new Error('Template save failed.')
+              publish({ ...state, status: 'error', error: failure })
+              settle(failure)
+            }
+            return
+          }
+        }
+      } finally {
+        inFlight = false
+        inFlightPromise = null
       }
-    } catch (error) {
-      inFlight = false
-      if (error instanceof SchemaRevisionConflictError) {
-        publish({
-          ...state,
-          status: 'conflict',
-          currentRevision: error.currentRevision,
-        })
-        settle(error)
-      } else {
-        const failure =
-          error instanceof Error ? error : new Error('Template save failed.')
-        publish({ ...state, status: 'error', error: failure })
-        settle(failure)
-      }
-    }
+    })()
+    inFlightPromise = run
+    return run
   }
   const schedule = () => {
     clearScheduled()
     if (debounceMs === 0) void start()
     else timer = setTimeout(() => void start(), debounceMs)
+  }
+  const disposeWithPromise = (): Promise<void> | null => {
+    const pending = timer !== undefined || state.status === 'error'
+    clearScheduled()
+    if (pending) return start()
+    return inFlightPromise
   }
 
   return {
@@ -193,11 +220,13 @@ export function createSchemaSaveCoordinator(
       void start()
       return promise
     },
-    reloadCurrent(): AcknowledgedSchemaRevision {
+    reloadCurrent(freshRevision?: AcknowledgedSchemaRevision): AcknowledgedSchemaRevision {
+      clearScheduled()
       const acknowledged =
-        state.status === 'conflict' && state.currentRevision
+        freshRevision ??
+        (state.status === 'conflict' && state.currentRevision
           ? state.currentRevision
-          : state.acknowledged
+          : state.acknowledged)
       publish({
         status: 'saved',
         acknowledged,
@@ -206,14 +235,91 @@ export function createSchemaSaveCoordinator(
       })
       return acknowledged
     },
+    reconcile(
+      serverRevision: ReconcilableServerRevision,
+      options?: { forceConflict?: boolean },
+    ): 'adopted' | 'conflict' | 'noop' {
+      if (
+        serverRevision.extractionSchemaId !== state.acknowledged.extractionSchemaId ||
+        serverRevision.revisionNumber < state.acknowledged.revisionNumber
+      ) {
+        return 'noop'
+      }
+      const revisionChanged =
+        serverRevision.schemaRevisionId !== state.acknowledged.schemaRevisionId
+      const incomingStabilised = revisionChanged
+        ? serverRevision.stabilisedAt
+        : serverRevision.stabilisedAt === undefined
+          ? state.acknowledged.stabilisedAt
+          : serverRevision.stabilisedAt
+      const nextAcknowledged: AcknowledgedSchemaRevision =
+        incomingStabilised === undefined
+          ? serverRevision
+          : { ...serverRevision, stabilisedAt: incomingStabilised }
+      const stabilisedChanged =
+        serverRevision.stabilisedAt !== undefined &&
+        incomingStabilised !== (state.acknowledged.stabilisedAt ?? null)
+
+      if (
+        state.status === 'conflict' &&
+        state.currentRevision?.schemaRevisionId === serverRevision.schemaRevisionId &&
+        (serverRevision.stabilisedAt === undefined ||
+          (state.currentRevision.stabilisedAt ?? null) === serverRevision.stabilisedAt)
+      ) {
+        return 'noop'
+      }
+
+      if (!revisionChanged && !stabilisedChanged) {
+        return 'noop'
+      }
+
+      if (
+        !options?.forceConflict &&
+        !inFlight &&
+        timer === undefined &&
+        savedAs(state.acknowledged, state.draft, state.recordScope) &&
+        state.status !== 'conflict' &&
+        state.status !== 'error'
+      ) {
+        publish({
+          status: 'saved',
+          acknowledged: nextAcknowledged,
+          draft: definitionOf(nextAcknowledged),
+          recordScope: nextAcknowledged.recordScope,
+        })
+        return 'adopted'
+      }
+
+      if (revisionChanged) {
+        if (inFlight) {
+          return 'noop'
+        }
+        clearScheduled()
+        publish({
+          ...state,
+          status: 'conflict',
+          currentRevision: serverRevision as SchemaRevision,
+          error: new SchemaRevisionConflictError(serverRevision as SchemaRevision),
+        })
+        return 'conflict'
+      }
+
+      publish({
+        ...state,
+        acknowledged: nextAcknowledged,
+      })
+      return 'adopted'
+    },
+    waitForInFlight(): Promise<void> | null {
+      return inFlightPromise
+    },
+    disposeWithPromise,
     /**
      * Stops the debounce. A save it was holding, or a failed one, starts now rather than being dropped (an in-app
      * navigation away keeps the page alive for it); nothing waits for it, and a later failure has no one left to show it to.
      */
     dispose() {
-      const pending = timer !== undefined || state.status === 'error'
-      clearScheduled()
-      if (pending) void start()
+      void disposeWithPromise()
     },
   }
 }

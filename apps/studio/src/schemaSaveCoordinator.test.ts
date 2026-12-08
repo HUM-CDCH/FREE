@@ -361,4 +361,140 @@ describe('template save coordinator', () => {
     expect(save).toHaveBeenCalledTimes(2)
     expect(save).toHaveBeenLastCalledWith(1, definition('site'), 'records')
   })
+
+  it('disposeWithPromise tracks debounced, in-flight setRecordScope, and chained saves cleanly', async () => {
+    const clean = createSchemaSaveCoordinator(revision(1, 'site'), vi.fn(), 1500)
+    expect(clean.disposeWithPromise()).toBeNull()
+
+    const first = Promise.withResolvers<SchemaRevision>()
+    const second = Promise.withResolvers<SchemaRevision>()
+    const save = vi
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+    const coordinator = createSchemaSaveCoordinator(revision(1, 'site'), save, 1500)
+
+    coordinator.setRecordScope('records')
+    coordinator.edit(definition('place'))
+    const disposal = coordinator.disposeWithPromise()
+    expect(disposal).not.toBeNull()
+
+    let settled = false
+    void disposal!.then(() => {
+      settled = true
+    })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+
+    first.resolve({ ...revision(2, 'site'), recordScope: 'records' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(settled).toBe(false)
+
+    second.resolve({ ...revision(3, 'place'), recordScope: 'records' })
+    await disposal
+    expect(settled).toBe(true)
+    expect(coordinator.waitForInFlight()).toBeNull()
+
+    // Failing in-flight save settles disposeWithPromise cleanly while flush rejects.
+    const failingSave = vi.fn().mockRejectedValueOnce(new Error('Network down.'))
+    const errCoord = createSchemaSaveCoordinator(revision(1, 'site'), failingSave, 1500)
+    errCoord.edit(definition('year'))
+    const flushPromise = errCoord.flush()
+    const errDisposal = errCoord.disposeWithPromise()
+    await expect(flushPromise).rejects.toThrow('Network down.')
+    await expect(errDisposal).resolves.toBeUndefined()
+  })
+
+  it('reloadCurrent(freshRevision) synchronously adopts draft and recordScope', () => {
+    const coordinator = createSchemaSaveCoordinator(revision(1, 'site'), vi.fn(), 1500)
+    coordinator.edit(definition('dirty'))
+    const fresh: SchemaRevision = {
+      ...revision(4, 'fresh'),
+      recordScope: 'records',
+      stabilisedAt: '2026-08-02T12:00:00.000Z',
+    }
+    const adopted = coordinator.reloadCurrent(fresh)
+    expect(adopted).toEqual(fresh)
+    expect(coordinator.state).toEqual({
+      status: 'saved',
+      acknowledged: fresh,
+      draft: definition('fresh'),
+      recordScope: 'records',
+    })
+  })
+
+  it('reconcile guards backwards regressions, preserves undefined stabilisedAt, and detects conflicts', async () => {
+    const rev2: SchemaRevision = {
+      ...revision(2, 'site'),
+      stabilisedAt: '2026-08-01T15:00:00.000Z',
+    }
+    const coordinator = createSchemaSaveCoordinator(rev2, vi.fn(), 1500)
+
+    // Backwards regression is ignored.
+    expect(coordinator.reconcile(revision(1, 'old'))).toBe('noop')
+    expect(coordinator.state.acknowledged.revisionNumber).toBe(2)
+
+    // Omitted stabilisedAt (undefined) on same revision does not clobber approval.
+    expect(
+      coordinator.reconcile({
+        schemaRevisionId: rev2.schemaRevisionId,
+        extractionSchemaId: rev2.extractionSchemaId,
+        revisionNumber: rev2.revisionNumber,
+        recordDescription: rev2.recordDescription,
+        recordScope: rev2.recordScope,
+        schemaNodes: rev2.schemaNodes,
+      }),
+    ).toBe('noop')
+    expect(coordinator.state.acknowledged.stabilisedAt).toBe('2026-08-01T15:00:00.000Z')
+
+    // Clean state adopts newer server revision.
+    const rev3 = revision(3, 'updated')
+    expect(coordinator.reconcile(rev3)).toBe('adopted')
+    expect(coordinator.state).toMatchObject({
+      status: 'saved',
+      acknowledged: rev3,
+      draft: definition('updated'),
+    })
+
+    // Same revision gaining stabilisedAt adopts approval.
+    const rev3Approved: SchemaRevision = {
+      ...rev3,
+      stabilisedAt: '2026-08-03T12:00:00.000Z',
+    }
+    expect(coordinator.reconcile(rev3Approved)).toBe('adopted')
+    expect(coordinator.state.acknowledged.stabilisedAt).toBe('2026-08-03T12:00:00.000Z')
+
+    // Dirty draft + newer revision enters conflict.
+    coordinator.edit(definition('local'))
+    const rev4 = revision(4, 'remote')
+    expect(coordinator.reconcile(rev4)).toBe('conflict')
+    expect(coordinator.state.status).toBe('conflict')
+    expect(coordinator.state.currentRevision).toEqual(rev4)
+    expect(coordinator.state.draft).toEqual(definition('local'))
+
+    // While inFlight is active, reconcile returns noop.
+    const held = Promise.withResolvers<SchemaRevision>()
+    const inFlightCoord = createSchemaSaveCoordinator(
+      revision(1, 'site'),
+      vi.fn(() => held.promise),
+      0,
+    )
+    inFlightCoord.edit(definition('saving'))
+    expect(inFlightCoord.reconcile(revision(2, 'remote'))).toBe('noop')
+    held.resolve(revision(2, 'saving'))
+    await inFlightCoord.waitForInFlight()
+
+    // A revision belonging to a different extractionSchemaId is ignored cleanly.
+    expect(
+      coordinator.reconcile({
+        ...revision(5, 'foreign'),
+        extractionSchemaId: '51000000-0000-4000-8003-999999999999',
+      }),
+    ).toBe('noop')
+    expect(coordinator.state.acknowledged.extractionSchemaId).toBe(
+      '51000000-0000-4000-8003-000000000001',
+    )
+  })
 })
