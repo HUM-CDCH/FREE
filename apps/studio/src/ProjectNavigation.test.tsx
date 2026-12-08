@@ -20,6 +20,7 @@ import {
   ProjectNavigationProvider,
   ProjectRoutes,
 } from './ProjectNavigation.tsx'
+import { notifySchemaMutation } from './schemaRevisions'
 /** A project batch read (`latest=1`): with no Extraction run alone, each member is its document's newest. */
 const projectRead = (batchExtractions: readonly { members: readonly { extractionId: string }[] }[]) => ({
   batchExtractions, latestExtractions: [], reviewedExtractions: [],
@@ -3303,5 +3304,107 @@ describe('routed Source Document reopening', () => {
       }),
     ).toBeInTheDocument()
     expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes schemaList and expanded schemaHistory in-place on ProjectContextPage schemas tab when mutations arrive', async () => {
+    const schemaId = '51000000-0000-4000-8003-000000000001'
+    const revisionId1 = '51000000-0000-4000-8004-000000000001'
+    const revisionId2 = '51000000-0000-4000-8004-000000000002'
+    let version = 1
+    let stabilised = false
+
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Response.json({
+          extractionSchemas: [
+            {
+              extractionSchemaId: schemaId,
+              name: 'Places',
+              createdAt: '2026-08-01T12:00:00.000Z',
+              currentRevision: {
+                schemaRevisionId: version === 1 ? revisionId1 : revisionId2,
+                revisionNumber: version,
+                origin: 'researcher-edit',
+                createdAt: '2026-08-03T12:00:00.000Z',
+              },
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/api/schema-revisions?')) {
+        const revisions = [
+          {
+            schemaRevisionId: revisionId1,
+            extractionSchemaId: schemaId,
+            revisionNumber: 1,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-01T12:00:00.000Z',
+            stabilisedAt: stabilised ? '2026-08-02T12:00:00.000Z' : null,
+            recordScope: 'document',
+            summary: 'place',
+          },
+          ...(version >= 2
+            ? [
+                {
+                  schemaRevisionId: revisionId2,
+                  extractionSchemaId: schemaId,
+                  revisionNumber: 2,
+                  origin: 'researcher-edit',
+                  createdAt: '2026-08-03T12:00:00.000Z',
+                  stabilisedAt: null,
+                  recordScope: 'document',
+                  summary: 'place, year',
+                },
+              ]
+            : []),
+        ]
+        return Response.json({ revisions })
+      }
+      if (url.startsWith('/api/project-spreadsheets?')) {
+        return Response.json({ projectSpreadsheetVersion: null })
+      }
+      if (url.startsWith(`/api/project-contexts/${projectContextId}/source-ingestions`)) {
+        return Response.json({ ingestions: [] })
+      }
+      if (url.endsWith(projectContextId)) return Response.json(detail)
+      return projectListResponse([project])
+    })
+
+    history.replaceState(null, '', `/projects/${projectContextId}/schemas`)
+    renderRoutes(fetcher)
+
+    const page = await screen.findByRole('region', { name: 'Project' })
+    expect(await within(page).findByText('Current version 1')).toBeVisible()
+
+    // Expand version history -> initially Not approved yet.
+    fireEvent.click(within(page).getByRole('button', { name: 'Show version history' }))
+    expect(await within(page).findByText('Not approved yet')).toBeVisible()
+
+    // Stabilise revision 1 -> schemaHistory updates in-place without flashing Loading templates….
+    stabilised = true
+    act(() => {
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'stabilised',
+        schemaRevisionId: revisionId1,
+      })
+    })
+    expect(within(page).queryByText('Loading templates…')).not.toBeInTheDocument()
+    expect(await within(page).findByText('Approved')).toBeVisible()
+
+    // Append revision 2 -> schemaList and expanded schemaHistory both update in-place.
+    version = 2
+    act(() => {
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'revision',
+        extractionSchemaId: schemaId,
+        schemaRevisionId: revisionId2,
+      })
+    })
+    expect(within(page).queryByText('Loading templates…')).not.toBeInTheDocument()
+    expect(await within(page).findByText('Current version 2')).toBeVisible()
+    expect(await within(page).findByText('v2')).toBeVisible()
   })
 })

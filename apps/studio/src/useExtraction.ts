@@ -39,6 +39,9 @@ type UseExtractionOptions = {
   /** The server refused a run because the Source Representation it names was superseded by reprocessing. Nothing
    *  failed, so `onError` is not called. */
   onSuperseded?: () => void
+  /** Admission refused the run because the submitted Schema Revision is no longer current (`409 invalid_extraction_pins`).
+   *  Nothing started, so `onError` is not called when provided. */
+  onPinsInvalid?: (message: string) => void
   /** Admission refused the run (`code`: a changed saved method, a pending migration or a record-scope refusal):
    *  nothing started. The caller re-reads the saved method on `METHOD_CHANGED`. */
   onMethodChanged?: (message: string, code: string) => void
@@ -83,6 +86,8 @@ function definiteRejection(error: unknown): error is ApiRequestError {
 
 /** PR #140: a run on a Source Representation that reprocessing replaced is refused before anything starts. */
 const SOURCE_REPRESENTATION_SUPERSEDED = 'source_representation_superseded'
+/** Server admission refused stale extraction pins (`409 invalid_extraction_pins`), e.g. outdated schemaRevisionId. */
+const INVALID_EXTRACTION_PINS = 'invalid_extraction_pins'
 /** ADR 0020: canRun's rule, enforced by admission against what this page may not have seen; it names the Extraction. */
 const EXTRACTION_IN_PROGRESS = 'extraction_in_progress'
 export const METHOD_CHANGED = 'method_changed'
@@ -105,6 +110,7 @@ export function useExtraction({
   onTerminal,
   onError,
   onSuperseded,
+  onPinsInvalid,
   onMethodChanged,
   onInProgress,
   onAdmissionUncertain,
@@ -127,6 +133,10 @@ export function useExtraction({
   useEffect(() => { onTerminalRef.current = onTerminal })
   const onAdmittedRef=useRef(onAdmitted)
   useEffect(()=>{onAdmittedRef.current=onAdmitted})
+  const onPinsInvalidRef = useRef(onPinsInvalid)
+  useEffect(() => {
+    onPinsInvalidRef.current = onPinsInvalid
+  })
 
   /** Admission and the durable reader share this transition check, so one terminal transition is announced once. */
   const acceptAttempt = useCallback((next: ExtractionAttempt, isRerun: boolean) => {
@@ -259,6 +269,8 @@ export function useExtraction({
         setUnansweredAdmission(false)
         const unfinished = error.code === EXTRACTION_IN_PROGRESS && isRecord(error.details) ? error.details.extractionId : null
         if (error.code === SOURCE_REPRESENTATION_SUPERSEDED) onSuperseded?.()
+        else if (error.code === INVALID_EXTRACTION_PINS && onPinsInvalidRef.current)
+          onPinsInvalidRef.current(serverMessage(error))
         else if (typeof unfinished === 'string' && onInProgress) onInProgress(serverMessage(error), unfinished)
         else if (ADMISSION_REFUSALS.has(error.code ?? '') && !originalRetry) onMethodChanged?.(serverMessage(error), error.code!)
         else onError(serverMessage(error))

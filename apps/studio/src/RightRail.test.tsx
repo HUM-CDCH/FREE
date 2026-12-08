@@ -561,3 +561,118 @@ describe('RightRail carries out what a chat message asks for', () => {
     expect(onGenerateInstructions).not.toHaveBeenCalled()
   })
 })
+
+describe('Issue #491 RightRail auto-close preview and inline template blocker banners', () => {
+  it('auto-closes historicalPreview and in-flight previewingRevisionId when leaving Template or collapsing the rail', async () => {
+    const rev1 = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'suggestion' as const,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      stabilisedAt: null,
+      recordDescription: 'Historical.',
+      recordScope: 'document' as const,
+      schemaNodes: [{ id: 'title', name: 'title', type: 'string' as const }],
+    }
+    const pendingPreview = Promise.withResolvers<typeof rev1>()
+    const schema = createSchemaEditorController(
+      {
+        ...testSchemaPersistence(),
+        getRevision: vi.fn(() => pendingPreview.promise),
+      },
+      {
+        initialDraft: { recordDescription: 'Current.', schemaNodes: [{ id: 'title', name: 'title', type: 'string' }] },
+      },
+    )
+
+    const rail = renderRail({ schema, view: 'schema', open: true })
+    // In-flight previewingRevisionId closes on leaving schema view
+    act(() => {
+      void schema.previewHistoricalRevision('rev-1')
+    })
+    expect(schema.snapshot().previewingRevisionId).toBe('rev-1')
+    rail.setView('chat')
+    await waitFor(() => expect(schema.snapshot().previewingRevisionId).toBeNull())
+
+    // Loaded historicalPreview closes on rail collapse
+    rail.setView('schema')
+    pendingPreview.resolve(rev1)
+    await act(async () => {
+      await schema.previewHistoricalRevision('rev-1')
+    })
+    expect(schema.snapshot().historicalPreview).not.toBeNull()
+    rail.setOpen(false)
+    await waitFor(() => expect(schema.snapshot().historicalPreview).toBeNull())
+  })
+
+  it('shows inline conflict and open-edit banners when open outside Template view without duplicating Save or Cancel text', async () => {
+    const rev1 = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'suggestion' as const,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      stabilisedAt: null,
+      recordDescription: 'One.',
+      recordScope: 'document' as const,
+      schemaNodes: [{ id: 'title', name: 'title', type: 'string' as const }],
+    }
+    const rev2 = { ...rev1, schemaRevisionId: 'rev-2', revisionNumber: 2 }
+    const fetchCurrent = vi.fn(async () => ({ revision: rev2 }))
+    let saveState: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'conflict',
+      acknowledged: rev1,
+      draft: { recordDescription: 'One.', schemaNodes: rev1.schemaNodes },
+      recordScope: 'document',
+      currentRevision: rev2,
+    }
+    const listeners = new Set<() => void>()
+    const conflictSchema = createSchemaEditorController(
+      {
+        ...testSchemaPersistence(),
+        saveState: () => saveState,
+        fetchCurrent,
+        reloadCurrent: (fresh) => {
+          const target = fresh ?? rev2
+          saveState = {
+            status: 'saved',
+            acknowledged: target,
+            draft: { recordDescription: target.recordDescription, schemaNodes: target.schemaNodes },
+            recordScope: target.recordScope,
+          }
+          for (const listener of listeners) listener()
+          return target
+        },
+        onChange: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      },
+      { initialDraft: saveState.draft, initialRevisionNumber: 1 },
+    )
+
+    // Conflict banner in chat view: handles rejection first, then succeeds
+    fetchCurrent.mockRejectedValueOnce(new Error('Network offline'))
+    renderRail({ schema: conflictSchema, view: 'chat', open: true })
+    expect(screen.getByText('The template changed in another tab or window.')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Reload latest template' }))
+    expect(await screen.findByText('Network offline')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reload latest template' }))
+    await waitFor(() => expect(screen.queryByText('The template changed in another tab or window.')).not.toBeInTheDocument())
+
+    // Open edit banner in chat view: does NOT render 'Save or Cancel the open edit first.' outside hidden SchemaPanel
+    const onViewChange = vi.fn()
+    cleanup()
+    const editSchema = testSchema()
+    editSchema.beginInput('description', 'Draft', (value) => ({ recordDescription: value, schemaNodes: rev1.schemaNodes }))
+    renderRail({ schema: editSchema, view: 'chat', open: true, onViewChange })
+    expect(screen.getByText('You have an unfinished template edit.')).toBeVisible()
+    const schemaPanel = document.getElementById('rail-panel-schema')!
+    expect(screen.getAllByText('Save or Cancel the open edit first.')).toHaveLength(1)
+    expect(schemaPanel).toContainElement(screen.getByText('Save or Cancel the open edit first.'))
+    fireEvent.click(screen.getByRole('button', { name: 'Open edit' }))
+    expect(onViewChange).toHaveBeenCalledWith('schema')
+  })
+})

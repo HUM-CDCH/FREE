@@ -1,14 +1,28 @@
+// @vitest-environment jsdom
+
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   appendSchemaRevision,
+  awaitPendingSchemaWrites,
+  beginPendingSchemaDisposal,
   createExtractionSchema,
+  deleteExtractionSchema,
+  fetchCurrentSchemaHead,
   getSchemaRevision,
   initializeSchemaRevision,
   listExtractionSchemas,
   listSchemaRevisions,
+  notifySchemaMutation,
   renameExtractionSchema,
   SchemaRevisionConflictError,
+  subscribeProjectSchemaSync,
+  trackSchemaWrite,
 } from './schemaRevisions'
+import {
+  applyBatchSchemaSuggestion,
+  createSpreadsheetBatchSchemaSuggestion,
+} from './projectContexts/batchExtractions'
+import { stabiliseSchemaRevision } from './projectContexts/schemaGovernance'
 
 const PROJECT = '51000000-0000-4000-8000-000000000001'
 const SCHEMA = '51000000-0000-4000-8003-000000000001'
@@ -172,5 +186,265 @@ describe('template revision client', () => {
       currentRevision: revision,
     })
     await expect(appendSchemaRevision(PROJECT, SCHEMA, 0, definition)).rejects.toBeInstanceOf(SchemaRevisionConflictError)
+  })
+
+  it('awaits pending tracked writes and disposal tokens before reads, including failing writes', async () => {
+    const deferred = Promise.withResolvers<void>()
+    trackSchemaWrite(PROJECT, deferred.promise)
+
+    const fetch = vi.fn().mockResolvedValue(
+      Response.json({ extractionSchemas: [] }),
+    )
+    vi.stubGlobal('fetch', fetch)
+
+    let settled = false
+    const read = listExtractionSchemas(PROJECT, 10).then((res) => {
+      settled = true
+      return res
+    })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    expect(fetch).not.toHaveBeenCalled()
+
+    deferred.reject(new Error('write failed'))
+    await expect(read).resolves.toEqual([])
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    // Microtask disposal barrier holds awaitPendingSchemaWrites until finish(write) + write settle.
+    const token = beginPendingSchemaDisposal(PROJECT)
+    const lateWrite = Promise.withResolvers<void>()
+    let barrierDone = false
+    const barrier = awaitPendingSchemaWrites(PROJECT).then(() => {
+      barrierDone = true
+    })
+    await Promise.resolve()
+    expect(barrierDone).toBe(false)
+
+    token.finish(lateWrite.promise)
+    await Promise.resolve()
+    expect(barrierDone).toBe(false)
+
+    lateWrite.resolve()
+    await barrier
+    expect(barrierDone).toBe(true)
+  })
+
+  it('aborts awaitPendingSchemaWrites cleanly without aborting background writes', async () => {
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await expect(
+      awaitPendingSchemaWrites(PROJECT, preAborted.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+
+    const write = Promise.withResolvers<void>()
+    let writeSettled = false
+    void trackSchemaWrite(PROJECT, write.promise).then(() => {
+      writeSettled = true
+    })
+
+    const abort = new AbortController()
+    const waiting = awaitPendingSchemaWrites(PROJECT, abort.signal)
+    abort.abort()
+
+    await expect(waiting).rejects.toMatchObject({ name: 'AbortError' })
+    expect(writeSettled).toBe(false)
+
+    write.resolve()
+    await Promise.resolve()
+    expect(writeSettled).toBe(true)
+    await expect(awaitPendingSchemaWrites(PROJECT)).resolves.toBeUndefined()
+  })
+
+  it('routes mutation events and ref-counts a single deduped focus/visibility listener', async () => {
+    const OTHER_PROJECT = '51000000-0000-4000-8000-000000000002'
+    const events: string[] = []
+    const otherEvents: string[] = []
+    const globalEvents: string[] = []
+
+    const unsubA = subscribeProjectSchemaSync(PROJECT, (event) => {
+      events.push(event.kind)
+    })
+    const unsubOther = subscribeProjectSchemaSync(OTHER_PROJECT, (event) => {
+      otherEvents.push(event.kind)
+    })
+    const unsubGlobal = subscribeProjectSchemaSync(null, (event) => {
+      globalEvents.push(`${event.projectContextId ?? 'all'}:${event.kind}`)
+    })
+
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-08-01T12:00:00.000Z'))
+
+    // Rapid visibilitychange (visible) + window.focus dedupe to one notification per subscriber.
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(events).toEqual([])
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+    expect(events).toEqual(['focus'])
+    expect(otherEvents).toEqual(['focus'])
+    expect(globalEvents).toEqual(['all:focus'])
+
+    vi.advanceTimersByTime(100)
+    window.dispatchEvent(new Event('focus'))
+    expect(events).toEqual(['focus', 'focus'])
+    vi.useRealTimers()
+
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ revision }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ revision }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ revision }, { status: 201 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          batchSchemaSuggestion: {
+            batchSchemaSuggestionId: '51000000-0000-4000-8008-000000000001',
+            projectContextId: PROJECT,
+            selectionKey: 'a'.repeat(64),
+            attempt: 1,
+            executionStatus: 'COMPLETED',
+            phase: 'READY',
+            sourceKind: 'DOCUMENTS',
+            columnFieldMapping: null,
+            projectSpreadsheetVersionId: null,
+            proposal: definition,
+            sourceCoverage: null,
+            failure: null,
+            savedSchema: {
+              extractionSchemaId: SCHEMA,
+              schemaRevisionId: REVISION,
+            },
+            createdAt: revision.createdAt,
+            sources: [],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          batchSchemaSuggestion: {
+            batchSchemaSuggestionId: '51000000-0000-4000-8008-000000000002',
+            projectContextId: PROJECT,
+            selectionKey: 'b'.repeat(64),
+            attempt: 1,
+            executionStatus: 'COMPLETED',
+            phase: 'READY',
+            sourceKind: 'SPREADSHEET',
+            columnFieldMapping: null,
+            projectSpreadsheetVersionId: null,
+            proposal: definition,
+            sourceCoverage: null,
+            failure: null,
+            savedSchema: null,
+            createdAt: revision.createdAt,
+            sources: [],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          schemaRevisionId: REVISION,
+          stabilisedAt: '2026-08-02T12:00:00.000Z',
+        }),
+      )
+    vi.stubGlobal('fetch', fetch)
+
+    await initializeSchemaRevision(PROJECT, definition)
+    await appendSchemaRevision(PROJECT, SCHEMA, 1, definition)
+    await createExtractionSchema(PROJECT, definition, 'Places')
+    await deleteExtractionSchema(PROJECT, SCHEMA)
+    await applyBatchSchemaSuggestion(PROJECT, '51000000-0000-4000-8008-000000000001')
+    await createSpreadsheetBatchSchemaSuggestion(PROJECT)
+    await stabiliseSchemaRevision({ projectContextId: PROJECT, schemaRevisionId: REVISION })
+    notifySchemaMutation({ projectContextId: OTHER_PROJECT, kind: 'deleted', extractionSchemaId: SCHEMA })
+
+    expect(events).toEqual([
+      'focus',
+      'focus',
+      'created',
+      'revision',
+      'created',
+      'deleted',
+      'created',
+      'created',
+      'stabilised',
+    ])
+    expect(otherEvents).toEqual(['focus', 'focus', 'deleted'])
+
+    unsubA()
+    unsubOther()
+    unsubGlobal()
+
+    // Listeners detached after last subscriber leaves.
+    window.dispatchEvent(new Event('focus'))
+    expect(events).toHaveLength(9)
+  })
+
+  it('fetches current schema head with or without extractionSchemaId and handles 404/empty cleanly', async () => {
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Response.json({
+          extractionSchemas: [
+            {
+              extractionSchemaId: SCHEMA,
+              name: 'Places',
+              createdAt: revision.createdAt,
+              currentRevision: {
+                schemaRevisionId: REVISION,
+                revisionNumber: 1,
+                origin: 'researcher-edit',
+                createdAt: revision.createdAt,
+              },
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Response.json({
+          revisions: [
+            {
+              ...revision,
+              recordDescription: undefined,
+              schemaNodes: undefined,
+              summary: 'Initial',
+            },
+          ],
+        })
+      }
+      if (url.startsWith(`/api/schema-revisions/${REVISION}?`)) {
+        return Response.json({ revision })
+      }
+      return new Response(null, { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetch)
+
+    await expect(fetchCurrentSchemaHead(PROJECT, SCHEMA)).resolves.toEqual({
+      revision,
+      name: 'Places',
+    })
+    await expect(fetchCurrentSchemaHead(PROJECT, null)).resolves.toEqual({
+      revision,
+      name: 'Places',
+    })
+
+    // Missing schema or 404 returns null cleanly.
+    await expect(
+      fetchCurrentSchemaHead(PROJECT, '51000000-0000-4000-8003-999999999999'),
+    ).resolves.toBeNull()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(null, { status: 404 })),
+    )
+    await expect(fetchCurrentSchemaHead(PROJECT, SCHEMA)).resolves.toBeNull()
+    await expect(fetchCurrentSchemaHead(PROJECT, null)).resolves.toBeNull()
   })
 })

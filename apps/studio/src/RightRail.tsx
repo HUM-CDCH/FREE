@@ -215,13 +215,78 @@ function RightRail({
   // History lists the document's Extractions even when none is shown, e.g. all read an earlier source text.
   const historyAvailable = Boolean(shown || documentHistory)
   const activeView: RailView = (!showDeveloperUi && view === 'evidence') || (!historyAvailable && view === 'history') ? 'chat' : view
+  const handleViewChange = useCallback((nextView: RailView) => {
+    if (nextView !== 'schema') {
+      const current = schema.snapshot()
+      if (current.historicalPreview !== null || current.previewingRevisionId !== null) {
+        schema.closeHistoricalPreview()
+      }
+    }
+    onViewChange(nextView)
+  }, [onViewChange, schema])
+  const handleToggle = useCallback(() => {
+    if (open) {
+      const current = schema.snapshot()
+      if (current.historicalPreview !== null || current.previewingRevisionId !== null) {
+        schema.closeHistoricalPreview()
+      }
+    }
+    onToggle()
+  }, [open, onToggle, schema])
+  useEffect(() => {
+    if (
+      (!open || activeView !== 'schema') &&
+      (schemaSnap.historicalPreview !== null || schemaSnap.previewingRevisionId !== null)
+    ) {
+      schema.closeHistoricalPreview()
+    }
+  }, [open, activeView, schemaSnap.historicalPreview, schemaSnap.previewingRevisionId, schema])
+  const [reloadingConflict, setReloadingConflict] = useState(false)
+  const reloadingConflictRef = useRef(false)
+  const conflictRevisionId =
+    schemaSnap.save?.status === 'conflict'
+      ? (schemaSnap.save.currentRevision?.schemaRevisionId ?? null)
+      : null
+  const [conflictReloadError, setConflictReloadError] = useState<{
+    revisionId: string | null
+    message: string
+  } | null>(null)
+  const shownConflictReloadError =
+    conflictRevisionId !== null && conflictReloadError?.revisionId === conflictRevisionId
+      ? conflictReloadError.message
+      : null
+  async function reloadConflict() {
+    if (reloadingConflictRef.current) return
+    const currentSave = schema.snapshot().save
+    const targetRevisionId =
+      currentSave?.status === 'conflict'
+        ? (currentSave.currentRevision?.schemaRevisionId ?? null)
+        : null
+    reloadingConflictRef.current = true
+    setReloadingConflict(true)
+    setConflictReloadError(null)
+    try {
+      await schema.reloadFromServer()
+    } catch (error) {
+      setConflictReloadError({
+        revisionId: targetRevisionId,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Could not reload the latest template.',
+      })
+    } finally {
+      reloadingConflictRef.current = false
+      setReloadingConflict(false)
+    }
+  }
   // The changes the chat proposes show on their values in Results, as a template change shows in the Template view;
   // a new proposal opens Results unless it is already shown.
   const pendingCorrections = corrections.pending
   const proposed = useMemo(() => pendingCorrections && { key: pendingCorrections.request, extractionId: pendingCorrections.proposal.extractionId,
     changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)) }, [pendingCorrections])
   const proposalRequest = pendingCorrections?.request ?? null
-  const showProposal = useEffectEvent(() => { if (activeView !== 'results') onViewChange('results') })
+  const showProposal = useEffectEvent(() => { if (activeView !== 'results') handleViewChange('results') })
   useEffect(() => { if (proposalRequest !== null) showProposal() }, [proposalRequest])
   // Results renders its guidance and saved versions into the History view's body.
   const [historySlot, setHistorySlot] = useState<HTMLDivElement | null>(null)
@@ -281,7 +346,7 @@ function RightRail({
           className="flex cursor-pointer items-center justify-center py-3 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
           type="button"
           title="Expand panel"
-          onClick={onToggle}
+          onClick={handleToggle}
         >
           <PanelToggleIcon side="right" />
         </button>
@@ -302,7 +367,7 @@ function RightRail({
           </div>
         ) : (
           <>
-            <button type="button" aria-label="Back to chat" title="Back to chat" onClick={() => onViewChange('chat')}
+            <button type="button" aria-label="Back to chat" title="Back to chat" onClick={() => handleViewChange('chat')}
               className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-1 text-compact font-semibold text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink">
               <span aria-hidden="true">←</span> Chat
             </button>
@@ -313,10 +378,10 @@ function RightRail({
         {activeView === 'chat' && <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />}
         {activeView === 'chat' && showDeveloperUi && (
           <button type="button" className={`${iconButtonClass} w-auto px-1.5 text-overline font-bold uppercase`} title="Evidence" aria-label="Evidence"
-            onClick={() => onViewChange('evidence')}>Ev{parsedDocument ? ` ${parsedDocument.evidence_index.anchors.length}` : ''}</button>
+            onClick={() => handleViewChange('evidence')}>Ev{parsedDocument ? ` ${parsedDocument.evidence_index.anchors.length}` : ''}</button>
         )}
         {activeView === 'chat' && historyAvailable && (
-          <button type="button" className={iconButtonClass} title="History" aria-label="History" onClick={() => onViewChange('history')}>
+          <button type="button" className={iconButtonClass} title="History" aria-label="History" onClick={() => handleViewChange('history')}>
             <HistoryIcon />
           </button>
         )}
@@ -325,7 +390,7 @@ function RightRail({
           className={iconButtonClass}
           type="button"
           title="Collapse panel"
-          onClick={onToggle}
+          onClick={handleToggle}
         >
           <PanelToggleIcon side="right" />
         </button>
@@ -366,12 +431,12 @@ function RightRail({
           </div>
           {/* A button that does not fit takes the next row whole: no label breaks inside its button. */}
           <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9 [&>button]:flex-auto [&>button]:whitespace-nowrap [&_svg]:size-5">
-            <Button aria-label={`Open template: ${schemaDetail}`} onClick={() => onViewChange('schema')}>View template</Button>
+            <Button aria-label={`Open template: ${schemaDetail}`} onClick={() => handleViewChange('schema')}>View template</Button>
             {actions.filter((action) => !action.again).map((action) => (
               <Button key={action.name} variant={actionVariant[action.tone]} aria-label={action.name} title={action.reason ? `${action.name}: ${action.reason}` : action.name}
                 disabled={action.disabled} onClick={action.run}>{action.icon}{action.label}</Button>
             ))}
-            <Button variant={shown ? 'primary' : 'secondary'} aria-label={`Open results: ${resultsDetail}`} onClick={() => onViewChange('results')}>Open results</Button>
+            <Button variant={shown ? 'primary' : 'secondary'} aria-label={`Open results: ${resultsDetail}`} onClick={() => handleViewChange('results')}>Open results</Button>
           </div>
         </nav>
       )}
@@ -386,6 +451,41 @@ function RightRail({
           {extraction.retryAdmission&&<Button onClick={()=>void extraction.retryAdmission?.()}>Retry original request</Button>}
         </div>
       </div>}
+      {open && activeView !== 'schema' && (
+        schemaSnap.save?.status === 'conflict' ? (
+          <div className="flex shrink-0 flex-col items-start gap-2 border-b border-line bg-danger-soft px-3 py-2.5" role="alert">
+            <p className="m-0 max-w-full text-compact text-danger [overflow-wrap:anywhere]">
+              The template changed in another tab or window.
+            </p>
+            {shownConflictReloadError && (
+              <p className="m-0 max-w-full text-compact text-danger [overflow-wrap:anywhere]">
+                {shownConflictReloadError}
+              </p>
+            )}
+            <Button
+              variant="outline-danger"
+              disabled={reloadingConflict}
+              onClick={() => void reloadConflict()}
+            >
+              {reloadingConflict ? 'Reloading…' : 'Reload latest template'}
+            </Button>
+          </div>
+        ) : schemaSnap.input !== null ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="alert">
+            <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">
+              You have an unfinished template edit.
+            </p>
+            <Button onClick={() => handleViewChange('schema')}>Open edit</Button>
+          </div>
+        ) : (schemaSnap.historicalPreview !== null || schemaSnap.previewingRevisionId !== null) ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="status">
+            <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">
+              Viewing an older template revision.
+            </p>
+            <Button onClick={() => schema.closeHistoricalPreview()}>Close preview</Button>
+          </div>
+        ) : null
+      )}
 
       {/* Every view's body stays mounted so chat drafts and schema edit state survive leaving a view and a collapse. */}
       {showDeveloperUi && (
@@ -419,7 +519,7 @@ function RightRail({
           document={parsedDocument}
           documentRevisionId={sourceRepresentationId}
           currentSchema={currentSchemaRevision}
-          onSchema={()=>onViewChange('schema')}
+          onSchema={()=>handleViewChange('schema')}
           controlled={shown.extractionId===extraction.attempt?.extractionId}
           sourceDocumentName={sourceDocumentName}
           readOnly={inspection.readOnly}
@@ -435,8 +535,8 @@ function RightRail({
           historySlot={historySlot}
           headerSlot={headerSlot}
           historyShown={open && activeView === 'history'}
-          onShowResults={() => onViewChange('results')}
-          onShowHistory={() => onViewChange('history')}
+          onShowResults={() => handleViewChange('results')}
+          onShowHistory={() => handleViewChange('history')}
           nextReview={nextReview}
           proposed={proposed}
         /> : <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
@@ -477,7 +577,7 @@ function RightRail({
         project={project}
         resultsShown={open && activeView === 'results'}
         templateShown={open && activeView === 'schema'}
-        onShowView={onViewChange}
+        onShowView={handleViewChange}
         mode={activeView === 'chat' ? 'full' : 'step'}
         onReviewFollowing={setNextReview}
       />

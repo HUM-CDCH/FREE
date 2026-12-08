@@ -10,12 +10,15 @@ import type { SchemaSaveState } from './schemaSaveCoordinator'
 export function SchemaSaveStatus({
   save,
   onRetry,
+  onReload,
   showSaved = false,
   retry = true,
   className = '',
 }: {
   save: SchemaSaveState | null
   onRetry: () => void
+  /** Reload the latest Current Template Revision when `save.status === 'conflict'`. */
+  onReload?: () => void
   /** Say `Saved · revision N` once the revision is acknowledged. */
   showSaved?: boolean
   /** Offer Retry and announce a failure as an alert; false says the failure as status text only. */
@@ -26,11 +29,12 @@ export function SchemaSaveStatus({
   const failure =
     status === 'error' ? save?.error?.message || 'The template could not be saved.' : null
   const failureAsStatus = failure !== null && !retry
+  const isConflict = status === 'conflict'
   const text = status === 'dirty'
     ? 'Unsaved changes'
     : status === 'saving'
       ? 'Saving…'
-      : status === 'conflict'
+      : isConflict
         ? 'Not saved: the template changed elsewhere'
         : failureAsStatus
           ? `Not saved: ${failure}`
@@ -43,11 +47,20 @@ export function SchemaSaveStatus({
           its title (on the text, so the status keeps its accessible name). */}
       <span
         role="status"
-        className={`min-w-0 truncate ${failureAsStatus ? 'text-danger' : 'text-ink-muted'}`}
+        className={`min-w-0 truncate ${failureAsStatus || isConflict ? 'text-danger' : 'text-ink-muted'}`}
         title={failureAsStatus ? failure : undefined}
       >
         {text && !failureAsStatus ? <span title={text}>{text}</span> : text}
       </span>
+      {isConflict && onReload && (
+        <button
+          type="button"
+          onClick={onReload}
+          className="shrink-0 cursor-pointer rounded-md border border-danger/40 bg-surface px-2 py-0.5 text-compact font-semibold text-danger outline-none hover:bg-danger-soft"
+        >
+          Reload
+        </button>
+      )}
       {failure !== null && !failureAsStatus && (
         <>
           <span role="alert" className="min-w-0 truncate text-danger" title={failure}>

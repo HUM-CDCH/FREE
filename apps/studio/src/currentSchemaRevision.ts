@@ -15,12 +15,13 @@ import type {
 import {
   createSchemaSaveCoordinator,
   type AcknowledgedSchemaRevision,
+  type ReconcilableServerRevision,
   type SchemaSaveCoordinator,
   type SchemaSaveState,
 } from './schemaSaveCoordinator'
 import { newSchemaTreeViolation } from './schemaEditorTree'
 import { sameSchemaDefinition } from './schemaDefinitionEquality'
-import { SchemaRevisionConflictError } from './schemaRevisions'
+import { SchemaRevisionConflictError, trackSchemaWrite } from './schemaRevisions'
 import type { SchemaModelContext } from './api'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
@@ -39,7 +40,21 @@ export type SchemaEditorPersistence = {
   initialize(definition: SchemaDefinition, signal?: AbortSignal, sourceCoverage?: SourceCoverage | null, recordScope?: RecordScope): Promise<SchemaRevision>
   flush(): Promise<AcknowledgedSchemaRevision | null>
   saveState(): SchemaSaveState | null
-  reloadCurrent(): AcknowledgedSchemaRevision | null
+  reloadCurrent(freshRevision?: AcknowledgedSchemaRevision): AcknowledgedSchemaRevision | null
+  reconcile?(
+    serverRevision: ReconcilableServerRevision,
+    options?: {
+      localDraft?: { definition: SchemaDefinition; recordScope: RecordScope | null } | null
+      forceConflict?: boolean
+      allowSchemaSwitch?: boolean
+    },
+  ): 'adopted' | 'conflict' | 'noop'
+  reset?(): void
+  markDeletedError?(error: Error): void
+  waitForInFlight?(): Promise<void> | null
+  fetchCurrent?(
+    signal?: AbortSignal,
+  ): Promise<{ revision: ReconcilableServerRevision; name?: string | null } | null>
   modelContext(revision: PreparedSchema): SchemaModelContext
   listRevisions(limit: number, signal?: AbortSignal): Promise<SchemaRevisionSummary[]>
   getRevision(schemaRevisionId: string, signal?: AbortSignal): Promise<SchemaRevision>
@@ -115,6 +130,9 @@ export function durableSchemaPersistence(options: {
     recordScope?: RecordScope,
   ): Promise<SchemaRevision>
   reconcileInitialization?(): Promise<SchemaRevision | null>
+  fetchCurrent?(
+    signal?: AbortSignal,
+  ): Promise<{ revision: ReconcilableServerRevision; name?: string | null } | null>
   listRevisions(
     extractionSchemaId: string,
     limit: number,
@@ -128,6 +146,18 @@ export function durableSchemaPersistence(options: {
 }): SchemaEditorPersistence {
   let extractionSchemaId = options.initial?.extractionSchemaId ?? null
   let uncertainInitialization = false
+  let pendingConflict: {
+    currentRevision: SchemaRevision
+    attemptedDefinition: SchemaDefinition
+    recordScope: RecordScope | null
+    error: SchemaRevisionConflictError
+  } | null = null
+  let lastAttemptedInit: {
+    definition: SchemaDefinition
+    recordScope: RecordScope | null
+  } | null = null
+  let initializingPromise: Promise<void> | null = null
+  let deletedError: Error | null = null
   const listeners = new Set<() => void>()
   function notify() {
     for (const listener of listeners) listener()
@@ -147,8 +177,11 @@ export function durableSchemaPersistence(options: {
   let coordinator: SchemaSaveCoordinator | null = options.initial
     ? createSchemaSaveCoordinator(options.initial, appendCurrent, options.debounceMs, notify)
     : null
-  function attach(revision: SchemaRevision) {
+  function attach(revision: AcknowledgedSchemaRevision) {
     extractionSchemaId = revision.extractionSchemaId
+    pendingConflict = null
+    uncertainInitialization = false
+    deletedError = null
     coordinator = createSchemaSaveCoordinator(revision, appendCurrent, options.debounceMs, notify)
   }
   return {
@@ -163,38 +196,193 @@ export function durableSchemaPersistence(options: {
     },
     async initialize(definition, signal, sourceCoverage, recordScope) {
       if (coordinator) throw new Error('A durable template is already open.')
-      if (uncertainInitialization) {
-        if (!options.reconcileInitialization) throw new Error('Reload the project to reconcile the uncertain template save.')
-        const current = await options.reconcileInitialization()
-        if (current) {
-          if (!sameSchemaDefinition(current, definition)) throw new SchemaRevisionConflictError(current)
-          attach(current); notify(); return current
-        }
-        uncertainInitialization = false
-      }
+      lastAttemptedInit = { definition, recordScope: recordScope ?? null }
+      const { promise: initDone, resolve: resolveInitDone } =
+        Promise.withResolvers<void>()
+      initializingPromise = initDone
       try {
-        const revision = await options.initialize(definition, signal, sourceCoverage, recordScope)
-        attach(revision); notify(); return revision
-      } catch (error) { uncertainInitialization = true; throw error }
+        if (uncertainInitialization) {
+          if (!options.reconcileInitialization) throw new Error('Reload the project to reconcile the uncertain template save.')
+          const current = await options.reconcileInitialization()
+          if (current) {
+            if (!sameSchemaDefinition(current, definition)) {
+              const conflictError = new SchemaRevisionConflictError(current)
+              uncertainInitialization = false
+              pendingConflict = {
+                currentRevision: current,
+                attemptedDefinition: definition,
+                recordScope: recordScope ?? null,
+                error: conflictError,
+              }
+              notify()
+              throw conflictError
+            }
+            attach(current); notify(); return current
+          }
+          uncertainInitialization = false
+        }
+        try {
+          const revision = await options.initialize(definition, signal, sourceCoverage, recordScope)
+          attach(revision); notify(); return revision
+        } catch (error) {
+          if (error instanceof SchemaRevisionConflictError) {
+            uncertainInitialization = false
+            pendingConflict = {
+              currentRevision: error.currentRevision,
+              attemptedDefinition: definition,
+              recordScope: recordScope ?? null,
+              error,
+            }
+            notify()
+            throw error
+          }
+          uncertainInitialization = true
+          throw error
+        }
+      } finally {
+        if (initializingPromise === initDone) initializingPromise = null
+        resolveInitDone()
+      }
     },
     edit(definition, sourceCoverage) {
       if (!coordinator) return
+      deletedError = null
       if (sourceCoverage !== undefined) replacement = { sourceCoverage }
       coordinator.edit(definition)
     },
     setRecordScope(recordScope) {
-      coordinator?.setRecordScope(recordScope)
+      if (!coordinator) return
+      deletedError = null
+      coordinator.setRecordScope(recordScope)
     },
     flush() {
       return coordinator ? coordinator.flush() : Promise.resolve(null)
     },
     saveState() {
-      return coordinator ? coordinator.state : null
+      if (deletedError) {
+        if (coordinator) {
+          return { ...coordinator.state, status: 'error', error: deletedError }
+        }
+        if (pendingConflict) {
+          return {
+            status: 'error',
+            acknowledged: pendingConflict.currentRevision,
+            draft: pendingConflict.attemptedDefinition,
+            recordScope: pendingConflict.recordScope,
+            error: deletedError,
+          }
+        }
+      }
+      if (coordinator) {
+        return coordinator.state
+      }
+      if (pendingConflict) {
+        return {
+          status: 'conflict',
+          acknowledged: pendingConflict.currentRevision,
+          draft: pendingConflict.attemptedDefinition,
+          recordScope: pendingConflict.recordScope,
+          currentRevision: pendingConflict.currentRevision,
+          error: pendingConflict.error,
+        }
+      }
+      return null
     },
-    reloadCurrent() {
+    reloadCurrent(freshRevision) {
       replacement = null
-      return coordinator?.reloadCurrent() ?? null
+      deletedError = null
+      if (!coordinator) {
+        const target = freshRevision ?? pendingConflict?.currentRevision ?? null
+        pendingConflict = null
+        uncertainInitialization = false
+        if (!target) return null
+        attach(target)
+        notify()
+        return target
+      }
+      pendingConflict = null
+      uncertainInitialization = false
+      return coordinator.reloadCurrent(freshRevision)
     },
+    reconcile(serverRevision, reconcileOptions) {
+      if (coordinator) {
+        if (serverRevision.extractionSchemaId !== extractionSchemaId) {
+          if (
+            reconcileOptions?.allowSchemaSwitch &&
+            !reconcileOptions.forceConflict &&
+            coordinator.state.status === 'saved' &&
+            !coordinator.waitForInFlight()
+          ) {
+            attach(serverRevision)
+            notify()
+            return 'adopted'
+          }
+          return 'noop'
+        }
+        const outcome = coordinator.reconcile(serverRevision, {
+          forceConflict: reconcileOptions?.forceConflict,
+        })
+        if (outcome === 'adopted') deletedError = null
+        return outcome
+      }
+      if (pendingConflict) {
+        if (
+          pendingConflict.currentRevision.schemaRevisionId === serverRevision.schemaRevisionId &&
+          (serverRevision.stabilisedAt === undefined ||
+            (pendingConflict.currentRevision.stabilisedAt ?? null) === serverRevision.stabilisedAt)
+        ) {
+          return 'noop'
+        }
+        pendingConflict = {
+          ...pendingConflict,
+          currentRevision: serverRevision as SchemaRevision,
+          error: new SchemaRevisionConflictError(serverRevision as SchemaRevision),
+        }
+        notify()
+        return 'conflict'
+      }
+      if (reconcileOptions?.localDraft || reconcileOptions?.forceConflict) {
+        const error = new SchemaRevisionConflictError(serverRevision as SchemaRevision)
+        pendingConflict = {
+          currentRevision: serverRevision as SchemaRevision,
+          attemptedDefinition:
+            reconcileOptions?.localDraft?.definition ??
+            lastAttemptedInit?.definition ?? {
+              recordDescription: '',
+              schemaNodes: [],
+            },
+          recordScope:
+            reconcileOptions?.localDraft?.recordScope ??
+            lastAttemptedInit?.recordScope ??
+            null,
+          error,
+        }
+        uncertainInitialization = false
+        notify()
+        return 'conflict'
+      }
+      attach(serverRevision)
+      notify()
+      return 'adopted'
+    },
+    reset() {
+      coordinator = null
+      extractionSchemaId = null
+      pendingConflict = null
+      uncertainInitialization = false
+      deletedError = null
+      replacement = null
+      lastAttemptedInit = null
+      notify()
+    },
+    markDeletedError(error) {
+      deletedError = error
+      notify()
+    },
+    waitForInFlight() {
+      return initializingPromise ?? coordinator?.waitForInFlight() ?? null
+    },
+    fetchCurrent: options.fetchCurrent,
     listRevisions(limit, signal) {
       if (extractionSchemaId === null) return Promise.resolve([])
       return options.listRevisions(extractionSchemaId, limit, signal)
@@ -209,8 +397,11 @@ export function durableSchemaPersistence(options: {
       return () => listeners.delete(listener)
     },
     dispose() {
-      coordinator?.dispose()
+      const pendingWrite = coordinator?.disposeWithPromise() ?? null
+      if (pendingWrite) void trackSchemaWrite(options.projectContextId, pendingWrite)
       coordinator = null
+      pendingConflict = null
+      deletedError = null
       listeners.clear()
     },
   }
@@ -278,6 +469,7 @@ export type SchemaEditorSnapshot = {
   creatingFromRevisionId: string | null
   previewingRevisionId: string | null
   historicalPreview: SchemaRevision | null
+  schemaName?: string | null
   /** Source ranges the suggestion did not read. Accepted edits and recovered edits retain their saved provenance;
    * generation, import and History replacement declare their own provenance in persistence. */
   sourceCoverage: Extract<SourceCoverage, { complete: false }> | null
@@ -340,9 +532,77 @@ export type SchemaEditorController = {
 
   requestModelEdit(): Promise<SchemaModelContext>
   reloadCurrent(): AcknowledgedSchemaRevision | null
+  reconcileServerState(
+    incoming: (ReconcilableServerRevision & { name?: string | null }) | null,
+    options?: { allowSchemaSwitch?: boolean },
+  ): 'adopted' | 'conflict' | 'reset' | 'noop'
+  waitForInFlight(): Promise<void> | null
+  sync(): Promise<'adopted' | 'conflict' | 'reset' | 'noop'>
+  reloadFromServer(): Promise<AcknowledgedSchemaRevision | null>
   flush(): Promise<AcknowledgedSchemaRevision | null>
   reset(): Promise<void>
   dispose(): void
+}
+
+export type TemplateRunBlocker = {
+  kind:
+    | 'historical-preview'
+    | 'open-input'
+    | 'generating'
+    | 'applying-history'
+    | 'busy'
+    | 'conflict'
+    | 'save-error'
+    | 'no-template'
+    | 'no-record-scope'
+  message: string
+}
+
+export function templateRunBlocker(
+  snap: SchemaEditorSnapshot,
+): TemplateRunBlocker | null {
+  if (snap.useBlockedReason !== null) {
+    if (snap.historicalPreview !== null || snap.previewingRevisionId !== null) {
+      return { kind: 'historical-preview', message: snap.useBlockedReason }
+    }
+    if (snap.input !== null) {
+      return { kind: 'open-input', message: snap.useBlockedReason }
+    }
+    if (snap.generating) {
+      return { kind: 'generating', message: snap.useBlockedReason }
+    }
+    if (snap.creatingFromRevisionId !== null) {
+      return { kind: 'applying-history', message: snap.useBlockedReason }
+    }
+    return { kind: 'busy', message: snap.useBlockedReason }
+  }
+  if (snap.save?.status === 'conflict') {
+    return {
+      kind: 'conflict',
+      message: 'The template changed elsewhere. Reload it first.',
+    }
+  }
+  if (snap.save?.status === 'error') {
+    return {
+      kind: 'save-error',
+      message:
+        snap.save.error?.message ?? 'Template save failed. Retry saving first.',
+    }
+  }
+  if (snap.draft === null) {
+    return {
+      kind: 'no-template',
+      message: 'Create a template before running.',
+    }
+  }
+  if (snap.recordScope === null) {
+    return {
+      kind: 'no-record-scope',
+      message:
+        'Choose whether each document is one record or many before running.',
+    }
+  }
+  return null
 }
 
 export function createSchemaEditorController(
@@ -352,6 +612,7 @@ export function createSchemaEditorController(
     /** Acknowledged revision number at construction, for history marking. */
     initialRevisionNumber?: number
     initialExtractableRevisionId?: string | null
+    initialSchemaName?: string | null
     /** Seed for the drawer before the first async reload lands. */
     initialHistory?: SchemaRevisionSummary[]
     /** Routes each committed mutation message (toasts, logs). */
@@ -359,6 +620,9 @@ export function createSchemaEditorController(
     historyLimit?: number
     /** The declaration saved with the revision the editor opens on (`initialDraft`); null when none was recorded. */
     initialSourceCoverage?: SourceCoverage | null
+    fetchCurrent?: (
+      signal?: AbortSignal,
+    ) => Promise<{ revision: ReconcilableServerRevision; name?: string | null } | null>
   } = {},
 ): SchemaEditorController {
   const historyLimit = options.historyLimit ?? 20
@@ -370,13 +634,13 @@ export function createSchemaEditorController(
   let cancellationError: string | null = null
   let generationAbort: AbortController | null = null
   let generationCancel: (() => Promise<void>) | null = null
-  let extractableSchemaRevisionId =
-    options.initialExtractableRevisionId ?? null
   let creatingFromRevisionId: string | null = null
   let previewingRevisionId: string | null = null
   let historicalPreview: SchemaRevision | null = null
+  let schemaName: string | null = options.initialSchemaName ?? null
   let history: SchemaRevisionSummary[] = options.initialHistory ?? []
   let historyAbort: AbortController | null = null
+  const disposeAbort = new AbortController()
   let replacementVersion = 0
   let draftVersion = 0
   let sourceCoverage: SourceCoverage | null = options.initialSourceCoverage ?? null
@@ -395,6 +659,18 @@ export function createSchemaEditorController(
   function currentScope() {
     const save = persistence.saveState()
     return save ? save.recordScope : pendingRecordScope
+  }
+  function currentExtractableRevisionId(): string | null {
+    const save = persistence.saveState() ?? null
+    return save !== null &&
+      save.status !== 'conflict' &&
+      save.status !== 'error' &&
+      draft !== null &&
+      creatingFromRevisionId === null &&
+      save.recordScope === save.acknowledged.recordScope &&
+      sameSchemaDefinition(draft, save.acknowledged)
+      ? save.acknowledged.schemaRevisionId
+      : null
   }
   function inputIsStale() {
     return input !== null && (input.stale || inputEpoch !== replacementVersion || inputBaseScope !== currentScope() || !draft || inputBaseVersion !== draftVersion)
@@ -438,10 +714,11 @@ export function createSchemaEditorController(
       extractionSchemaId: persistence.extractionSchemaId() ?? null,
       currentRevisionNumber:
         save?.acknowledged.revisionNumber ?? options.initialRevisionNumber,
-      extractableSchemaRevisionId,
+      extractableSchemaRevisionId: currentExtractableRevisionId(),
       creatingFromRevisionId,
       previewingRevisionId,
       historicalPreview,
+      schemaName,
       sourceCoverage:
         sourceCoverage?.complete === false
           ? sourceCoverage
@@ -458,7 +735,6 @@ export function createSchemaEditorController(
   function applyDraft(definition: SchemaDefinition, message: string) {
     // The draft has drifted from the acknowledged revision, so the accepted
     // result pin drops until the save engine acknowledges again.
-    extractableSchemaRevisionId = null
     historicalPreview = null
     draft = definition
     draftVersion += 1
@@ -531,7 +807,6 @@ export function createSchemaEditorController(
           draft = normalizeSchemaDefinition(save.acknowledged)
           draftVersion += 1
         }
-        extractableSchemaRevisionId = save.acknowledged.schemaRevisionId
       }
       publish()
       const key = historyKey()
@@ -567,7 +842,6 @@ export function createSchemaEditorController(
         draft = normalizeSchemaDefinition(revision)
         draftVersion += 1
       }
-      extractableSchemaRevisionId = revision.schemaRevisionId
       replacementVersion += 1
       sourceCoverage = coverage
       return true
@@ -575,11 +849,229 @@ export function createSchemaEditorController(
     const revision = await persistence.initialize(definition, signal, coverage, pendingRecordScope ?? undefined)
     if (signal?.aborted || disposed || epoch !== replacementVersion) return false
     replacementVersion += 1
-    draft = definition
+    draft = normalizeSchemaDefinition(revision)
     draftVersion += 1
     sourceCoverage = coverage
-    extractableSchemaRevisionId = revision.schemaRevisionId
-    return true
+    return revision.schemaRevisionId !== null
+  }
+
+  function reloadCurrentWith(
+    freshRevision?: AcknowledgedSchemaRevision,
+    name?: string | null,
+  ): AcknowledgedSchemaRevision | null {
+    const previousRevisionId = persistence.saveState()?.acknowledged.schemaRevisionId
+    const revision = persistence.reloadCurrent(freshRevision)
+    if (!revision) return null
+    draft = normalizeSchemaDefinition(revision)
+    // Reloading the same revision retains known provenance. A competing revision has its own lineage;
+    // revision responses do not carry its declaration (a reopened Project Context supplies it).
+    if (revision.schemaRevisionId !== previousRevisionId) sourceCoverage = null
+    if (name !== undefined) schemaName = name ?? null
+    draftVersion += 1
+    replacementVersion += 1
+    generationError = null
+    if (freshRevision !== undefined) {
+      cancellationError = null
+      historicalPreview = null
+      previewingRevisionId = null
+      pendingRecordScope = null
+      input = null
+    }
+    publish()
+    return revision
+  }
+
+  function reconcileServerState(
+    incoming: (ReconcilableServerRevision & { name?: string | null }) | null,
+    reconcileOptions?: { allowSchemaSwitch?: boolean },
+  ): 'adopted' | 'conflict' | 'reset' | 'noop' {
+    if (disposed || generating || creatingFromRevisionId !== null) return 'noop'
+    const save = persistence.saveState() ?? null
+    if (proposal !== null) {
+      if (incoming === null) return 'noop'
+      if (save) {
+        if (
+          incoming.extractionSchemaId !== save.acknowledged.extractionSchemaId ||
+          incoming.revisionNumber < save.acknowledged.revisionNumber
+        ) {
+          return 'noop'
+        }
+        if (incoming.schemaRevisionId !== save.acknowledged.schemaRevisionId) {
+          const outcome = persistence.reconcile?.(incoming, { forceConflict: true }) ?? 'noop'
+          if (outcome === 'conflict') {
+            publish()
+            return 'conflict'
+          }
+        }
+      }
+      return 'noop'
+    }
+    if (incoming === null) {
+      const hasExisting =
+        persistence.extractionSchemaId() !== null ||
+        save !== null ||
+        draft !== null
+      if (!hasExisting) return 'noop'
+      if (save?.status === 'saving') return 'noop'
+      const clean =
+        input === null &&
+        (persistence.extractionSchemaId() === null
+          ? draft === null
+          : save !== null
+            ? save.status === 'saved'
+            : draft === null)
+      if (clean) {
+        persistence.reset?.()
+        draft = null
+        pendingRecordScope = null
+        schemaName = null
+        sourceCoverage = null
+        historicalPreview = null
+        previewingRevisionId = null
+        history = []
+        lastHistoryKey = historyKey()
+        draftVersion += 1
+        replacementVersion += 1
+        publish()
+        return 'reset'
+      }
+      persistence.markDeletedError?.(
+        new Error('The template was deleted in another tab or window.'),
+      )
+      publish()
+      return 'conflict'
+    }
+
+    const hadSchema = persistence.extractionSchemaId() !== null
+    const previousRevisionId = save?.acknowledged.schemaRevisionId ?? null
+    const previousSchemaId = persistence.extractionSchemaId()
+    if (!hadSchema) {
+      const hasLocalDraft = draft !== null || input !== null
+      const outcome =
+        persistence.reconcile?.(incoming, {
+          localDraft: hasLocalDraft
+            ? {
+                definition: draft ?? { recordDescription: '', schemaNodes: [] },
+                recordScope: currentScope(),
+              }
+            : null,
+        }) ?? 'noop'
+      if (outcome === 'adopted') {
+        pendingRecordScope = null
+        draft = normalizeSchemaDefinition(incoming)
+        if (incoming.name !== undefined) schemaName = incoming.name ?? null
+        sourceCoverage = null
+        generationError = null
+        cancellationError = null
+        draftVersion += 1
+        replacementVersion += 1
+        publish()
+        return 'adopted'
+      }
+      if (outcome === 'conflict') {
+        publish()
+        return 'conflict'
+      }
+      return 'noop'
+    }
+
+    const allowSchemaSwitch =
+      Boolean(reconcileOptions?.allowSchemaSwitch) &&
+      input === null &&
+      incoming.extractionSchemaId !== previousSchemaId
+    const outcome =
+      persistence.reconcile?.(incoming, { allowSchemaSwitch }) ?? 'noop'
+    if (outcome === 'adopted') {
+      const nextSave = persistence.saveState() ?? null
+      const switchedSchema = incoming.extractionSchemaId !== previousSchemaId
+      const revisionMoved =
+        switchedSchema ||
+        nextSave?.acknowledged.schemaRevisionId !== previousRevisionId
+      if (switchedSchema) {
+        draft = normalizeSchemaDefinition(incoming)
+        draftVersion += 1
+        historicalPreview = null
+        previewingRevisionId = null
+      }
+      if (revisionMoved) {
+        replacementVersion += 1
+        sourceCoverage = null
+      }
+      if (incoming.name !== undefined && incoming.name !== schemaName) {
+        schemaName = incoming.name ?? null
+      }
+      publish()
+      return 'adopted'
+    }
+    if (outcome === 'conflict') {
+      publish()
+      return 'conflict'
+    }
+    if (
+      incoming.extractionSchemaId === previousSchemaId &&
+      incoming.name !== undefined &&
+      incoming.name !== schemaName
+    ) {
+      schemaName = incoming.name ?? null
+      publish()
+    }
+    return 'noop'
+  }
+
+  let syncInFlight: Promise<'adopted' | 'conflict' | 'reset' | 'noop'> | null = null
+  let syncQueued = false
+
+  async function runSyncOnce(): Promise<'adopted' | 'conflict' | 'reset' | 'noop'> {
+    if (disposed) return 'noop'
+    const fetchFn = options.fetchCurrent ?? persistence.fetchCurrent
+    if (!fetchFn) return 'noop'
+    await persistence.waitForInFlight?.()
+    if (disposed) return 'noop'
+    try {
+      const fetched = await fetchFn(disposeAbort.signal)
+      if (disposed) return 'noop'
+      return reconcileServerState(
+        fetched ? { ...fetched.revision, name: fetched.name } : null,
+      )
+    } catch (error) {
+      if (disposed) return 'noop'
+      throw error
+    }
+  }
+
+  function sync(): Promise<'adopted' | 'conflict' | 'reset' | 'noop'> {
+    if (disposed) return Promise.resolve('noop')
+    if (syncInFlight) {
+      syncQueued = true
+      return syncInFlight
+    }
+    syncInFlight = (async () => {
+      let lastOutcome: 'adopted' | 'conflict' | 'reset' | 'noop'
+      try {
+        do {
+          syncQueued = false
+          lastOutcome = await runSyncOnce()
+        } while (syncQueued && !disposed)
+        return lastOutcome
+      } finally {
+        syncInFlight = null
+        syncQueued = false
+      }
+    })()
+    return syncInFlight
+  }
+
+  async function reloadFromServer(): Promise<AcknowledgedSchemaRevision | null> {
+    if (disposed) return null
+    const fetchFn = options.fetchCurrent ?? persistence.fetchCurrent
+    if (!fetchFn) return reloadCurrentWith()
+    const fetched = await fetchFn(disposeAbort.signal)
+    if (disposed) return null
+    if (fetched === null) {
+      reconcileServerState(null)
+      return null
+    }
+    return reloadCurrentWith(fetched.revision, fetched.name)
   }
   return {
     inputHandle() { return input ? activeHandle : null },
@@ -627,13 +1119,13 @@ export function createSchemaEditorController(
     },
     markProposal(base) {
       const baseVersion = base?.draftVersion ?? draftVersion
-      const baseRevision = base ? base.schemaRevisionId : extractableSchemaRevisionId
+      const baseRevision = base ? base.schemaRevisionId : currentExtractableRevisionId()
       const baseScope = currentScope()
       const baseEpoch = replacementVersion
       const token = Symbol('proposal')
       proposal = token; publish()
       function validity(): SchemaProposalValidity {
-        if (proposal !== token || !draft || baseVersion !== draftVersion || baseRevision !== extractableSchemaRevisionId || baseEpoch !== replacementVersion || baseScope !== currentScope() || disposed)
+        if (proposal !== token || !draft || baseVersion !== draftVersion || baseRevision !== currentExtractableRevisionId() || baseEpoch !== replacementVersion || baseScope !== currentScope() || disposed)
           return { ok: false, reason: 'stale', message: 'Template changed during review. The proposal was discarded.' }
         const reason = input ? 'Save or Cancel the open edit first.'
           : preparing ? 'The template is being prepared; try again.'
@@ -730,7 +1222,7 @@ export function createSchemaEditorController(
       const onBase = baseSchemaRevisionId === null
         ? (persistence.extractionSchemaId() ?? null) === null && draft === null
         : save?.status === 'saved' && save.acknowledged.schemaRevisionId === baseSchemaRevisionId
-          && extractableSchemaRevisionId === baseSchemaRevisionId
+          && currentExtractableRevisionId() === baseSchemaRevisionId
       if (!onBase) return false
       let definition: SchemaDefinition
       try {
@@ -755,7 +1247,6 @@ export function createSchemaEditorController(
             draftVersion += 1
             replacementVersion += 1
             sourceCoverage = null
-            extractableSchemaRevisionId = current.schemaRevisionId
           }
         }
         publish()
@@ -818,7 +1309,6 @@ export function createSchemaEditorController(
       }
       if (recordScope === save.recordScope) return
       // The acknowledged revision runs the other scope: it is no longer what a run would use until the save lands.
-      extractableSchemaRevisionId = null
       historicalPreview = null
       persistence.setRecordScope(recordScope)
       publish()
@@ -866,7 +1356,6 @@ export function createSchemaEditorController(
         draftVersion += 1
         replacementVersion += 1
         historicalPreview = null
-        extractableSchemaRevisionId = null
         // Restored content is not the current suggestion's: the new revision records no declaration.
         sourceCoverage = null
         persistence.edit(draft, null)
@@ -881,7 +1370,6 @@ export function createSchemaEditorController(
           draftVersion += 1
         }
         replacementVersion += 1
-        extractableSchemaRevisionId = created.schemaRevisionId
         historicalPreview = null
         options.onCommitMessage?.(
           `Created from Template Revision ${loaded.revisionNumber}`,
@@ -899,20 +1387,14 @@ export function createSchemaEditorController(
       return persistence.modelContext(revision)
     },
     reloadCurrent() {
-      const previousRevisionId = persistence.saveState()?.acknowledged.schemaRevisionId
-      const revision = persistence.reloadCurrent()
-      if (!revision) return null
-      draft = normalizeSchemaDefinition(revision)
-      // Reloading the same revision retains known provenance. A competing revision has its own lineage;
-      // revision responses do not carry its declaration (a reopened Project Context supplies it).
-      if (revision.schemaRevisionId !== previousRevisionId) sourceCoverage = null
-      draftVersion += 1
-      replacementVersion += 1
-      generationError = null
-      extractableSchemaRevisionId = revision.schemaRevisionId
-      publish()
-      return revision
+      return reloadCurrentWith()
     },
+    reconcileServerState,
+    waitForInFlight() {
+      return persistence.waitForInFlight?.() ?? null
+    },
+    sync,
+    reloadFromServer,
     flush() {
       return flushPersistence()
     },
@@ -933,7 +1415,6 @@ export function createSchemaEditorController(
         draftVersion += 1
         replacementVersion += 1
         historicalPreview = null
-        extractableSchemaRevisionId = null
       } finally {
         preparing = false
         publish()
@@ -942,6 +1423,7 @@ export function createSchemaEditorController(
 
     dispose() {
       disposed = true
+      disposeAbort.abort()
       unsubscribeSave()
       historyAbort?.abort()
       generationAbort?.abort()

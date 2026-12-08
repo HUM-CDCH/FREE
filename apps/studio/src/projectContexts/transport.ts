@@ -23,6 +23,7 @@ import {
   type SourceIngestionListing,
 } from '../../shared/sourceDocumentIngestion.contract'
 import type { SourceLayout } from '../sourceIngestionMachine'
+import { awaitPendingSchemaWrites } from '../schemaRevisions'
 
 export type ProjectContext = z.output<typeof projectContextListItemSchema>
 export type ProjectContextActivitySummary = ProjectContext['summary']
@@ -247,12 +248,13 @@ export async function dismissSourceIngestion(projectContextId: string, workflowI
   })
 }
 
-export function getDocumentReopenSnapshot(
+export async function getDocumentReopenSnapshot(
   projectContextId: string,
   sourceDocumentId: string,
   signal?: AbortSignal,
   extractionId?: string,
 ): Promise<DocumentSnapshot> {
+  await awaitPendingSchemaWrites(projectContextId, signal)
   const query = extractionId
     ? `?${new URLSearchParams({ extractionId })}`
     : ''

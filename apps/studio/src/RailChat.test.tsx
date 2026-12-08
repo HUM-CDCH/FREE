@@ -80,9 +80,21 @@ describe('RailChat', () => {
   })
 
   it('runs the current template again once the halted Extraction on an earlier one has stopped, once', async () => {
+    let saved: import('./schemaSaveCoordinator').SchemaSaveState | null = null
+    const listeners = new Set<() => void>()
     const schema = createSchemaEditorController({ ...testSchemaPersistence(),
-      initialize: async (definition) => ({ schemaRevisionId: 'revision-2', extractionSchemaId: 'schema-1', revisionNumber: 2, recordScope: null,
-        origin: 'suggestion', createdAt: '2026-11-11T00:00:00.000Z', stabilisedAt: null, ...definition }) as never })
+      saveState: () => saved,
+      onChange: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      initialize: async (definition) => {
+        const revision = { schemaRevisionId: 'revision-2', extractionSchemaId: 'schema-1', revisionNumber: 2, recordScope: null,
+          origin: 'suggestion' as const, createdAt: '2026-11-11T00:00:00.000Z', stabilisedAt: null, ...definition }
+        saved = { status: 'saved', acknowledged: revision, draft: definition, recordScope: null }
+        for (const listener of listeners) listener()
+        return revision as never
+      } })
     const command = vi.fn()
     const start = vi.fn()
     const props = { schema, sourceDocumentName: 'letters.pdf', onShowView: vi.fn(), recordScope: { value: 'document' as const, onChange: vi.fn() },
@@ -334,9 +346,38 @@ describe('the approval and the trial on more documents (ADR 0041)', () => {
     start: vi.fn(), approve: vi.fn(), stopBatch: vi.fn(), open: vi.fn(), openProject: vi.fn(), id: 'project-1', addDocuments: vi.fn(),
   })
 
+  const schemaWithSavedRevision = () => {
+    const acknowledged = {
+      schemaRevisionId: 'revision-2',
+      extractionSchemaId: 'schema',
+      revisionNumber: 2,
+      recordDescription: 'One letter.',
+      recordScope: 'records' as const,
+      schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }],
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      stabilisedAt: null,
+    }
+    return createSchemaEditorController(
+      {
+        ...testSchemaPersistence(),
+        saveState: () => ({
+          status: 'saved',
+          acknowledged,
+          draft: { recordDescription: acknowledged.recordDescription, schemaNodes: acknowledged.schemaNodes },
+          recordScope: acknowledged.recordScope,
+        }),
+      },
+      {
+        initialDraft: { recordDescription: acknowledged.recordDescription, schemaNodes: acknowledged.schemaNodes },
+        initialRevisionNumber: 2,
+      },
+    )
+  }
+
   it('asks whether the template is good for batch extraction; no tries it on more documents, uploaded or ticked, then asks again', () => {
     const shown = project()
-    renderChat({ recordScope: { value: 'records', onChange: vi.fn() }, project: shown })
+    renderChat({ schema: schemaWithSavedRevision(), recordScope: { value: 'records', onChange: vi.fn() }, project: shown })
     const approval = screen.getByRole('region', { name: 'Approve template' })
     expect(within(approval).getByText(/Is this template good for batch extraction\?/)).toBeInTheDocument()
     fireEvent.click(within(approval).getByRole('button', { name: /No, try it on more documents/ }))
@@ -344,7 +385,7 @@ describe('the approval and the trial on more documents (ADR 0041)', () => {
     expect(within(trial).getByRole('checkbox', { name: /c\.pdf/ })).toBeChecked()
     // Another document of the project goes on with the trial.
     cleanup()
-    renderChat({ recordScope: { value: 'records', onChange: vi.fn() }, project: shown })
+    renderChat({ schema: schemaWithSavedRevision(), recordScope: { value: 'records', onChange: vi.fn() }, project: shown })
     expect(screen.getByRole('region', { name: 'Try template on more documents' })).toBeInTheDocument()
     // Upload opens the file picker; the files chosen go to the project.
     const file = new File(['%PDF'], 'd.pdf', { type: 'application/pdf' })
@@ -689,5 +730,75 @@ describe('auto-resize chat composers (#490)', () => {
     expect(stepCard.className).not.toContain('max-h-[60%]')
     expect(stepCard.className).toContain('overflow-y-auto')
     expect(stepCard.className).toContain('shrink-0')
+  })
+})
+
+describe('Issue #491 RailChat disabled composer hints and recovery actions', () => {
+  it('disables the composer with specific hints for historical preview, conflict, and open edit', async () => {
+    const revision1 = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      recordDescription: 'One letter.',
+      recordScope: 'document' as const,
+      schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }],
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      stabilisedAt: null,
+    }
+    const revision2 = {
+      ...revision1,
+      schemaRevisionId: 'rev-2',
+      revisionNumber: 2,
+    }
+    const persistence = {
+      ...testSchemaPersistence(),
+      saveState: () => ({ status: 'saved' as const, acknowledged: revision2, draft: { recordDescription: revision2.recordDescription, schemaNodes: revision2.schemaNodes }, recordScope: 'document' as const }),
+      getRevision: vi.fn(async () => revision1),
+    }
+    const schema = createSchemaEditorController(persistence, {
+      initialDraft: { recordDescription: revision2.recordDescription, schemaNodes: revision2.schemaNodes },
+      initialRevisionNumber: 2,
+    })
+
+    const onShowView = vi.fn()
+    renderChat({ schema, onShowView, recordScope: { value: 'document', onChange: vi.fn() } })
+
+    // 1. Open edit
+    const inputHandle = schema.beginInput('description', 'editing', (v) => ({ recordDescription: v, schemaNodes: revision2.schemaNodes }))
+    expect(await screen.findByPlaceholderText('Save or cancel the open template edit to continue.')).toBeDisabled()
+    act(() => inputHandle.cancel())
+
+    // 2. Historical preview
+    await act(async () => {
+      await schema.previewHistoricalRevision('rev-1')
+    })
+    expect(screen.getByPlaceholderText('Close the historical preview in Template to continue editing in chat.')).toBeDisabled()
+    expect(schema.snapshot().historicalPreview).not.toBeNull()
+    act(() => schema.closeHistoricalPreview())
+    expect(screen.getByPlaceholderText('Describe a change to the template…')).toBeEnabled()
+
+    // 3. Conflict + recovery action in run step
+    const conflictSchema = createSchemaEditorController({
+      ...testSchemaPersistence(),
+      saveState: () => ({
+        status: 'conflict',
+        acknowledged: revision1,
+        draft: { recordDescription: revision1.recordDescription, schemaNodes: revision1.schemaNodes },
+        recordScope: 'document',
+        currentRevision: revision2,
+      }),
+      fetchCurrent: vi.fn(async () => ({ revision: revision2 })),
+      reloadCurrent: vi.fn(() => revision2),
+    }, {
+      initialDraft: { recordDescription: revision1.recordDescription, schemaNodes: revision1.schemaNodes },
+      initialRevisionNumber: 1,
+    })
+    cleanup()
+    renderChat({ schema: conflictSchema, recordScope: { value: 'document', onChange: vi.fn() }, run: { start: vi.fn(), available: false, unavailableReason: 'The template changed elsewhere. Reload it first.' } })
+    expect(screen.getByPlaceholderText('Reload the latest template to continue editing in chat.')).toBeDisabled()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reload latest template' }))
+    })
   })
 })

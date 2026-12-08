@@ -361,11 +361,12 @@ describe('nextStep in a project', () => {
       expect(step({ summary: approve(), batches: [batch([member('a'), member('b', true)])], moreDocuments: 'adding' })?.key).toBe('review-next:extraction-a')
       // A re-approval asks the same, and offers the same trial.
       const reapproval = approve({ phase: 'review', currentSchemaRevisionId: 'revision-3' })
+      const revision3 = { revision: { id: 'revision-3', number: 3, fieldCount: 6 } }
       expect(guidedWorkflow(reapproval).next?.label).toBe('Re-approve template')
-      expect(step({ summary: reapproval, batches: all.batches, moreDocuments: 'ask' })).toMatchObject({ key: 'approve:revision-3', title: 'Re-approve template',
+      expect(step({ summary: reapproval, batches: all.batches, moreDocuments: 'ask' }, revision3)).toMatchObject({ key: 'approve:revision-3', title: 'Re-approve template',
         question: 'The template changed since its approval. Is this template good for batch extraction?',
         options: [{ action: 'approve', label: 'Yes' }, { action: 'more-documents' }, { action: 'dismiss' }] })
-      expect(step({ summary: reapproval, batches: all.batches, moreDocuments: 'adding' })?.key).toBe('more-trial:revision-3')
+      expect(step({ summary: reapproval, batches: all.batches, moreDocuments: 'adding' }, revision3)?.key).toBe('more-trial:revision-3')
     })
 
     it('never strands the approval behind a pilot member re-run since, which can no longer be reviewed', () => {
@@ -579,5 +580,87 @@ describe('confirmedOption', () => {
     expect(confirmedOption(base, ready)?.option.action).toBe('continue')
     const extract = extractStep(base, 4)
     expect(confirmedOption(base, extract)).toBeNull()
+  })
+})
+
+describe('template blocker handling in chatGuide', () => {
+  const summary = (overrides: Partial<ProjectContextActivitySummary> = {}): ProjectContextActivitySummary => ({
+    phase: 'pilot',
+    extractionCount: 0,
+    extractedSourceDocumentCount: 0,
+    reviewedSourceDocumentCount: 0,
+    staleSourceDocumentCount: 0,
+    pendingExtractionSourceDocumentCount: 4,
+    currentSchemaRevisionId: 'revision-2',
+    schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
+    lastActivityAt: '2026-11-01T00:00:00.000Z',
+    runningBatch: null,
+    ...overrides,
+  })
+  const documents = ['a', 'b', 'c'].map((id) => ({ id, name: `${id}.pdf` }))
+  const project = (overrides: Partial<ProjectGuideInput> = {}): ProjectGuideInput => ({
+    summary: summary(),
+    documents,
+    currentDocumentId: 'b',
+    batches: [],
+    latest: null,
+    roundId: null,
+    busy: false,
+    error: null,
+    ...overrides,
+  })
+
+  it('disables pilot and run in extractStep, projectStep, and moreDocumentsStep when a template blocker is active and offers recovery', () => {
+    const conflict = { kind: 'conflict' as const, message: 'The template changed elsewhere. Reload it first.' }
+    const openInput = { kind: 'open-input' as const, message: 'Save or Cancel the open edit first.' }
+    const preview = { kind: 'historical-preview' as const, message: 'Close the historical preview first.' }
+
+    // extractStep
+    const ex = extractStep({ ...base, project: project(), blocker: openInput }, 1)
+    expect(ex.notice).toBe('Save or Cancel the open edit first.')
+    expect(ex.options.find((o) => o.action === 'pilot')?.disabled).toBe(true)
+    expect(ex.options.find((o) => o.action === 'run')?.disabled).toBe(true)
+    expect(ex.options.find((o) => o.action === 'open-edit')).toMatchObject({ label: 'Open edit', tone: 'secondary' })
+
+    // projectStep (pilot) even when revision.id became null due to conflict
+    const pr = nextStep({ ...base, revision: { id: null, number: 2, fieldCount: 6 }, project: project(), blocker: conflict })
+    expect(pr?.notice).toBe('The template changed elsewhere. Reload it first.')
+    expect(pr?.options.find((o) => o.action === 'pilot')?.disabled).toBe(true)
+    expect(pr?.options.find((o) => o.action === 'reload-template')).toMatchObject({ label: 'Reload latest template' })
+
+    // moreDocumentsStep
+    const reviewed = {
+      summary: summary({ phase: 'approve', currentSchemaRevisionReviewed: true }),
+      batches: [{
+        batchExtractionId: 'b1', projectContextId: 'p', schemaRevisionId: 'revision-2',
+        extractionSchemaId: 's', extractionSchemaName: 'Letters', schemaRevisionNumber: 2,
+        strategy: 'CATALOG' as const, executionStatus: 'COMPLETED' as const,
+        createdAt: '2026-11-01T00:00:00.000Z', trial: true,
+        members: [{ extractionId: 'e1', sourceDocumentId: 'a', sourceRepresentationRevisionId: 's1', executionStatus: 'COMPLETED' as const, completed: true, reviewable: true, missingCount: 0, currentReview: { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-11-01T00:00:00.000Z', schemaRevisionId: 'revision-2' } }],
+      }],
+      moreDocuments: 'adding' as const,
+    }
+    const more = nextStep({ ...base, project: project(reviewed), blocker: preview })
+    expect(more?.notice).toBe('Close the historical preview first.')
+    expect(more?.options.find((o) => o.action === 'pilot')?.disabled).toBe(true)
+    expect(more?.options.find((o) => o.action === 'close-preview')).toMatchObject({ label: 'Close preview' })
+
+    // runningBatch disables pilot even when blocker is null
+    const batchRunning = nextStep({ ...base, project: project({ ...reviewed, summary: summary({ phase: 'approve', currentSchemaRevisionReviewed: true, runningBatch: { completedMemberCount: 0, memberCount: 2 } }) }) })
+    expect(batchRunning?.key).toBe('project-running')
+  })
+
+  it('does not add blocker notice onto scopeStep, and prefers live input.revision.id over lagging summary.currentSchemaRevisionId', () => {
+    const openInput = { kind: 'open-input' as const, message: 'Save or Cancel the open edit first.' }
+    const scope = nextStep({ ...base, recordScope: null, blocker: openInput })
+    expect(scope?.key).toBe('scope')
+    expect(scope?.notice).toBeUndefined()
+    expect(scope?.options.some((o) => o.action === 'open-edit')).toBe(false)
+
+    // Lagging summary says revision-1, live revision says revision-3 -> approve keys on revision-3
+    const lagging = summary({ phase: 'approve', currentSchemaRevisionId: 'revision-1', currentSchemaRevisionReviewed: true })
+    const approveStep = nextStep({ ...base, revision: { id: 'revision-3', number: 3, fieldCount: 6 }, project: project({ summary: lagging }) })
+    expect(approveStep?.key).toBe('approve:revision-3')
   })
 })
