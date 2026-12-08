@@ -3090,6 +3090,7 @@ export type BatchEstimateTargets =
         schemaRevisionId: string
         recordScope: RecordScope | null
         stabilised: boolean
+        schemaBytes?: number | null
       }
       documents: readonly BatchEstimateTargetDocument[]
     }
@@ -3107,6 +3108,10 @@ export async function readBatchEstimateTargets(
     if (!(await ownsProjectContext(orm, researcherAccountId, projectContextId))) return null
     const schema = await ownedSchemaRevision(transaction, researcherAccountId, projectContextId, schemaRevisionId)
     if (!schema) return { status: 'missing_schema' }
+    const schemaBytes =
+      schema.schemaTree === null || schema.schemaTree === undefined
+        ? null
+        : Buffer.byteLength(JSON.stringify(schema.schemaTree), 'utf8')
     if (sourceDocumentIds.length === 0)
       return {
         status: 'ok',
@@ -3114,6 +3119,7 @@ export async function readBatchEstimateTargets(
           schemaRevisionId: schema.id,
           recordScope: storedRecordScope(schema.recordScope),
           stabilised: schema.stabilisedAt != null,
+          schemaBytes,
         },
         documents: [],
       }
@@ -3154,6 +3160,7 @@ export async function readBatchEstimateTargets(
         schemaRevisionId: schema.id,
         recordScope: storedRecordScope(schema.recordScope),
         stabilised: schema.stabilisedAt != null,
+        schemaBytes,
       },
       documents,
     }

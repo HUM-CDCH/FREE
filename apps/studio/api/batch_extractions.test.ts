@@ -25,6 +25,7 @@ import {
   LIVE_QUEUE_TTL_MS,
   calibrateDuration,
   createExtractionQueueEstimator,
+  fallbackDurationMs,
   resolveModelProfile,
   simulateExtractionQueue,
   type CalibrationSample,
@@ -450,7 +451,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       pageCount: 4,
       markdownBytes: null,
     })
-    expect(fallback).toEqual({ ms: 40_000, source: 'fallback', sampleCount: 0 })
+    expect(fallback).toEqual({ ms: 32_600, source: 'fallback', sampleCount: 0 })
   })
 
   it('simulates 2-slot kei-extract queue with interactive priority 1 ahead of batch 10, paused exclusions, and Catalog progress', () => {
@@ -782,6 +783,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
             schemaRevisionId: REVISION,
             recordScope: 'document' as const,
             stabilised: true,
+            schemaBytes: 2_048,
           },
           documents: [
             {
@@ -816,6 +818,12 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       }),
     )
     expect(freshRes.status).toBe(200)
+    expect(estimator.estimatePreStart).toHaveBeenCalledWith(
+      expect.objectContaining({
+        strategy: 'ARTICLE',
+        schemaBytes: 2_048,
+      }),
+    )
     expect(batchExtractionEstimateResponseSchema.parse(await freshRes.json())).toEqual({
       available: true,
       estimatedMs: 90_000,
@@ -1357,7 +1365,7 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     })
     expect(initialEstimate.calibrationSource).toBe('fallback')
     expect(initialEstimate.sampleCount).toBe(0)
-    expect(initialEstimate.estimatedMs).toBe(200_000)
+    expect(initialEstimate.estimatedMs).toBe(fallbackDurationMs('CATALOG', 10, 20_480))
 
     pilotCompleted = true
     const completedPilotSnapshot: BatchExtractionSnapshot = {
@@ -2567,5 +2575,205 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
     })
     expect(readBatchPilot).toHaveBeenCalledTimes(1)
     expect(listWorkflowsPilot.mock.calls.filter(([arg]) => Array.isArray(arg.workflowIDs))).toHaveLength(1)
+  })
+
+  it('scales fallback and cross-schema calibration by document tokens and template tokens', () => {
+    // Same 11-page count, but a dense document + large template produces a realistic multi-minute fallback.
+    const sparseSmall = fallbackDurationMs('ARTICLE', 11, 8_000, 800)
+    const denseSmall = fallbackDurationMs('ARTICLE', 11, 104_649, 800)
+    const denseLarge = fallbackDurationMs('ARTICLE', 11, 104_649, 10_646)
+    expect(denseSmall).toBeGreaterThan(sparseSmall)
+    expect(denseLarge).toBeGreaterThan(denseSmall * 2)
+    expect(denseLarge).toBeGreaterThan(15 * 60_000)
+
+    // Tiny Article doc + tiny template stays at the 15s floor.
+    expect(fallbackDurationMs('ARTICLE', 1, 1_200, 700)).toBe(15_000)
+
+    // Cross-schema global calibration scales up from a small template to a large template.
+    const smallSchemaSamples: CalibrationSample[] = [0, 1, 2].map((idx) => ({
+      projectContextId: `51000000-0000-4000-8000-00000000010${idx}`,
+      schemaRevisionId: `51000000-0000-4000-8004-00000000010${idx}`,
+      strategy: 'ARTICLE',
+      modelProfile: 'default',
+      ms: 20_000,
+      pageCount: 2,
+      markdownBytes: 4_000,
+      schemaBytes: 800,
+    }))
+    const smallTarget = calibrateDuration(smallSchemaSamples, {
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'ARTICLE',
+      modelProfile: 'default',
+      pageCount: 2,
+      markdownBytes: 4_000,
+      schemaBytes: 800,
+    })
+    const largeTarget = calibrateDuration(smallSchemaSamples, {
+      projectContextId: PROJECT,
+      schemaRevisionId: REVISION,
+      strategy: 'ARTICLE',
+      modelProfile: 'default',
+      pageCount: 2,
+      markdownBytes: 4_000,
+      schemaBytes: 8_000,
+    })
+    expect(smallTarget).toEqual({ ms: 20_000, source: 'global', sampleCount: 3 })
+    expect(largeTarget.source).toBe('global')
+    expect(largeTarget.ms).toBeGreaterThan(smallTarget.ms * 2)
+  })
+
+  it('uses matching PENDING workflows as a lower bound for candidates and queued members without altering overdue running jobs', () => {
+    const TWENTY_FIVE_MIN = 25 * 60_000
+    const artifactMetaByRef = new Map([
+      [REF_1, { pageCount: 11, markdownBytes: 100_000 }],
+      [REF_2, { pageCount: 22, markdownBytes: 200_000 }],
+    ])
+    const pendingRunning: WorkflowStatus = {
+      workflowID: 'kei-durable:pending-slow:a1',
+      status: 'PENDING',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.interactive,
+      createdAt: NOW - TWENTY_FIVE_MIN,
+      dequeuedAt: NOW - TWENTY_FIVE_MIN,
+    }
+    const pausedWorkflow: WorkflowStatus = {
+      workflowID: 'kei-durable:paused-slow:a1',
+      status: 'PENDING',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 60 * 60_000,
+      dequeuedAt: NOW - 60 * 60_000,
+    }
+    const queuedSameBatch: WorkflowStatus = {
+      workflowID: 'kei-durable:queued-m2:a1',
+      status: 'ENQUEUED',
+      workflowName: 'extractDurableV1',
+      workflowClassName: '',
+      queueName: KEI_QUEUE.extract,
+      priority: KEI_PRIORITY.batch,
+      createdAt: NOW - 60_000,
+    }
+
+    const sim = simulateExtractionQueue({
+      nowMs: NOW,
+      liveWorkflows: [pendingRunning, pausedWorkflow, queuedSameBatch],
+      metadataByWorkflowId: new Map<string, ExtractionWorkflowMetadata>([
+        [
+          pendingRunning.workflowID,
+          meta({
+            workflowId: pendingRunning.workflowID,
+            extractionId: '51000000-0000-4000-8006-000000000101',
+            batchExtractionId: BATCH,
+            strategy: 'ARTICLE',
+            modelProfile: 'fields=qwen4;reasoning=qwen4',
+            artifactReference: REF_1,
+            durableStatus: 'RUNNING',
+            attemptOutcome: null,
+          }),
+        ],
+        [
+          pausedWorkflow.workflowID,
+          meta({
+            workflowId: pausedWorkflow.workflowID,
+            extractionId: '51000000-0000-4000-8006-000000000102',
+            batchExtractionId: BATCH,
+            strategy: 'ARTICLE',
+            modelProfile: 'fields=qwen4;reasoning=qwen4',
+            artifactReference: REF_1,
+            durableStatus: 'PAUSED',
+            attemptOutcome: 'PAUSED',
+          }),
+        ],
+        [
+          queuedSameBatch.workflowID,
+          meta({
+            workflowId: queuedSameBatch.workflowID,
+            extractionId: '51000000-0000-4000-8006-000000000103',
+            batchExtractionId: BATCH,
+            strategy: 'ARTICLE',
+            modelProfile: 'fields=qwen4;reasoning=qwen4',
+            artifactReference: REF_1,
+            durableStatus: 'QUEUED',
+            attemptOutcome: null,
+          }),
+        ],
+      ]),
+      samples: [],
+      artifactMetaByRef,
+      candidates: [
+        {
+          documentId: DOCUMENT,
+          artifactReference: REF_1,
+          projectContextId: PROJECT,
+          schemaRevisionId: REVISION,
+          strategy: 'ARTICLE',
+          modelProfile: 'fields=qwen4;reasoning=qwen4',
+          pageCount: 11,
+          markdownBytes: 100_000,
+          schemaBytes: 800,
+        },
+        {
+          documentId: DOC_2,
+          artifactReference: REF_2,
+          projectContextId: PROJECT,
+          schemaRevisionId: REVISION,
+          strategy: 'ARTICLE',
+          modelProfile: 'fields=qwen4;reasoning=qwen4',
+          pageCount: 22,
+          markdownBytes: 200_000,
+          schemaBytes: 800,
+        },
+      ],
+    })
+
+    // Overdue running job keeps remainingMs: 0 so polling UIs show "taking longer than estimated".
+    expect(sim.byWorkflowId.get(pendingRunning.workflowID)?.remainingMs).toBe(0)
+    // Paused workflow does not inflate the lower bound.
+    expect(sim.byWorkflowId.has(pausedWorkflow.workflowID)).toBe(false)
+    // Queued sibling and exact-document candidate cannot be estimated below the 25-min PENDING elapsed time.
+    expect(sim.byWorkflowId.get(queuedSameBatch.workflowID)?.remainingMs).toBeGreaterThanOrEqual(TWENTY_FIVE_MIN)
+    expect(sim.candidate?.perDocumentMs[DOCUMENT]).toBe(TWENTY_FIVE_MIN)
+    // Double-sized document scales proportionally (2x -> 50 min).
+    expect(sim.candidate?.perDocumentMs[DOC_2]).toBe(2 * TWENTY_FIVE_MIN)
+
+    // Different model or schema must not inherit that PENDING lower bound.
+    const unrelatedSim = simulateExtractionQueue({
+      nowMs: NOW,
+      liveWorkflows: [pendingRunning],
+      metadataByWorkflowId: new Map<string, ExtractionWorkflowMetadata>([
+        [
+          pendingRunning.workflowID,
+          meta({
+            workflowId: pendingRunning.workflowID,
+            strategy: 'ARTICLE',
+            modelProfile: 'fields=qwen4;reasoning=qwen4',
+            artifactReference: REF_1,
+            durableStatus: 'RUNNING',
+            attemptOutcome: null,
+          }),
+        ],
+      ]),
+      samples: [],
+      artifactMetaByRef,
+      candidates: [
+        {
+          documentId: DOCUMENT,
+          artifactReference: REF_1,
+          projectContextId: PROJECT,
+          schemaRevisionId: REVISION,
+          strategy: 'ARTICLE',
+          modelProfile: 'fields=other;reasoning=other',
+          pageCount: 11,
+          markdownBytes: 100_000,
+          schemaBytes: 800,
+        },
+      ],
+    })
+    expect(unrelatedSim.candidate?.perDocumentMs[DOCUMENT]).toBeLessThan(TWENTY_FIVE_MIN)
   })
 })
