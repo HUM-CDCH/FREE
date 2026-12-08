@@ -1,5 +1,6 @@
 import { authenticatedFetch } from './auth/authenticatedFetch.ts'
 import type { RecordScope, SchemaDefinition } from 'extraction/schema'
+import type { ReconcilableServerRevision } from './schemaSaveCoordinator'
 import {
   extractionSchemaListResponseSchema,
   extractionSchemaResponseSchema,
@@ -53,7 +54,7 @@ export type SchemaMutationEvent = {
   kind: 'revision' | 'stabilised' | 'deleted' | 'created'
   extractionSchemaId?: string
   schemaRevisionId?: string
-  revision?: SchemaRevision
+  revision?: ReconcilableServerRevision
   name?: string
 }
 

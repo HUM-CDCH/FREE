@@ -7,6 +7,7 @@ import {
   getSchemaRevision,
   initializeSchemaRevision,
   listSchemaRevisions,
+  notifySchemaMutation,
   subscribeProjectSchemaSync,
   type SchemaSyncEvent,
 } from './schemaRevisions'
@@ -194,6 +195,28 @@ export function useDurableCurrentSchemaRevision(
       initialSchemaName: initial?.name ?? null,
       initialSourceCoverage: initial?.sourceCoverage ?? null,
       onCommitMessage: scope.onCommitMessage,
+      onServerHeadApplied: (head, previousSchemaId) => {
+        if (head === null) {
+          if (previousSchemaId !== null) {
+            notifySchemaMutation({
+              projectContextId: scope.projectContextId,
+              kind: 'deleted',
+              extractionSchemaId: previousSchemaId,
+            })
+          }
+          return
+        }
+        notifySchemaMutation({
+          projectContextId: scope.projectContextId,
+          kind: 'revision',
+          extractionSchemaId: head.revision.extractionSchemaId,
+          schemaRevisionId: head.revision.schemaRevisionId,
+          revision: head.revision,
+          ...(head.name !== undefined && head.name !== null
+            ? { name: head.name }
+            : {}),
+        })
+      },
     })
     if (recovered) {
       created.replaceDraft(recovered.draft, 'Recovered unsaved draft')

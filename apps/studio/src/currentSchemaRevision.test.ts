@@ -1635,4 +1635,69 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
       draft: definition('other'),
     })
   })
+
+  it('invokes onServerHeadApplied only when reloadFromServer or sync applies or resets a server head', async () => {
+    const rev1 = revision(1, 'site')
+    const rev2 = revision(2, 'updated')
+    let serverHead: { revision: SchemaRevision; name?: string | null } | null = {
+      revision: rev1,
+      name: 'Sites',
+    }
+    const onServerHeadApplied = vi.fn()
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 1500,
+      initialize: async () => rev1,
+      append: async () => rev2,
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+      fetchCurrent: async () => serverHead,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('site'),
+      initialRevisionNumber: 1,
+      initialSchemaName: 'Sites',
+      onServerHeadApplied,
+    })
+
+    // Unchanged head -> sync() is 'noop', no broadcast.
+    expect(await controller.sync()).toBe('noop')
+    expect(onServerHeadApplied).not.toHaveBeenCalled()
+
+    // New head while clean -> sync() adopts and broadcasts.
+    serverHead = { revision: rev2, name: 'Sites v2' }
+    expect(await controller.sync()).toBe('adopted')
+    expect(onServerHeadApplied).toHaveBeenLastCalledWith(
+      { revision: rev2, name: 'Sites v2' },
+      'schema-1',
+    )
+
+    // Dirty edit + newer head -> sync() surfaces conflict without broadcasting.
+    const rev3 = revision(3, 'conflict')
+    onServerHeadApplied.mockClear()
+    controller.commit((nodes) => [...nodes, node('year')], 'edit')
+    serverHead = { revision: rev3, name: 'Sites v3' }
+    expect(await controller.sync()).toBe('conflict')
+    expect(onServerHeadApplied).not.toHaveBeenCalled()
+
+    // reloadFromServer() adopts rev3 and broadcasts.
+    await controller.reloadFromServer()
+    expect(onServerHeadApplied).toHaveBeenLastCalledWith(
+      { revision: rev3, name: 'Sites v3' },
+      'schema-1',
+    )
+
+    // Deleted schema on server -> sync() resets and broadcasts null with previous schemaId.
+    onServerHeadApplied.mockClear()
+    serverHead = null
+    expect(await controller.sync()).toBe('reset')
+    expect(onServerHeadApplied).toHaveBeenLastCalledWith(null, 'schema-1')
+
+    // Subsequent reloadFromServer() when already null does not re-broadcast delete.
+    onServerHeadApplied.mockClear()
+    await controller.reloadFromServer()
+    expect(onServerHeadApplied).not.toHaveBeenCalled()
+    controller.dispose()
+  })
 })
