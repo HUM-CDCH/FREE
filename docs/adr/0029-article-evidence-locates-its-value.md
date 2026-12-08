@@ -1,6 +1,6 @@
 # 0029: Article Evidence locates its value
 
-Date: 2026-11-03. Status: proposed; amends [0024](0024-printed-lines-narrow-scanned-evidence.md) (a link's spans
+Date: 2026-11-03 (amended 2026-12-07 for Issue #488). Status: proposed; amends [0024](0024-printed-lines-narrow-scanned-evidence.md) (a link's spans
 include an Article link's `location`; Studio no longer narrows through pdf.js's text layer).
 
 ## Context
@@ -20,19 +20,25 @@ A value's **printing** is one place where its text, or for a number one spelling
 
 - **Located when linked, in the Parsing Service.** Article grounding first locates the value inside the chosen
   candidate, using its range in the passage's text. A text value with a coarse link can also match across adjacent
-  body segments. The complete normalized printing must have exactly one occurrence through the chosen passage.
-  When the verifier chose a source span or a uniquely placed quotation, the printing must overlap its range.
+  body segments. The complete normalized printing must occur at least once through the chosen passage (amended
+  2026-12-07: repeated non-overlapping printings are all located rather than dropped).
+  When the verifier chose a source span or a uniquely placed quotation, the printing must overlap its range (when a
+  quoted proof prints several times in its anchor, any of its occurrences may supply the range).
   The search skips parser-labelled page headers and footers. If that finds no printing, it also skips a
   complete copy of a neighbouring page's labelled footer with exactly one placement in the same bottom margin,
   including copies split into consecutive blocks. Labelled placements count toward uniqueness, and competing
   placements sharing a block are left in the search. A string of digits alone does not establish a repeated footer.
   An unread passage, a table, or a gap of more than one page stops either search. Footnotes and other body text
   participate in the match.
-  The link gains `location = {spans: [{segment, start, end}], raw}`. Spans are ordered, non-overlapping half-open
+  The link gains `location = {spans: [{segment, start, end}], raw}` (plus optional `alternatives: [[{segment, start, end}], ...]`
+  when the value prints `N >= 2` times cleanly in reading order). Spans are ordered, non-overlapping half-open
   code-point ranges, including one in the primary segment. For a continued printing, `raw` joins the exact
-  canonical slices with a newline. `link_json` omits `location` when no printing was located.
-- **Only a unique printing.** The value is located only when it prints exactly once in the candidate's range; no
-  printing or several leave the link coarse, as does a value that does not occur in the text (often a yes/no, a label
+  canonical slices with a newline. `link_json` omits `location` when no printing was located, and omits `alternatives`
+  when `N = 1`.
+- **Repeated unambiguous printings (amended 2026-12-07).** A value is located when it prints `N >= 1` times cleanly in
+  the candidate's range (with `location.spans` carrying the first printing and `location.alternatives` carrying
+  occurrences `2..N`); no printing, or overlapping ambiguous continued matches, leave the link coarse, as does a value
+  that does not occur in the text (often a yes/no, a label
   or a derived value). For a typed number, every numeric token in the range one of whose readings equals it is a
   printing, in these spellings: a decimal point or comma (`18`, `18.0`, `18,0` and `18.00` all print 18) and thousands
   separators (`1,000` reads 1 and 1000); a separator text extraction spaced (`0 . 02`, `0. 02`, but not the list `18,
@@ -40,8 +46,9 @@ A value's **printing** is one place where its text, or for a number one spelling
   `'` or `’`, then exactly three digits (`1 234` and `1'234` print 1, 234 and 1234; a tab, a line break or two spaces
   part two numbers); a `+` sign (`+42` prints 42); and an exponent (`1.8e1`, `1.8E+1`, `18e0`, `1.8×10^1`, `1.8 x
   10^1` and `1.8 × 10¹` print 18; `1.8 × 101` and `1.8 × 10-1`, perhaps a superscript text extraction lowered, read
-  both ways: 18, 1.8 and 101, and 0.18, 1.8, 10 and 1; so a product such as `50 × 100` is never located on either). So
-  18 printed once as `18` and once as `18.0` or `1.8e1` is not located, and 10 is never found in `210` or `10.5`. A
+  both ways: 18, 1.8 and 101, and 0.18, 1.8, 10 and 1; so a product such as `50 × 100` is never located on either).
+  So 18 printed cleanly as `18` and `18.0` locates both printings (`18` primary, `18.0` alternative), whereas `18`
+  alongside an ambiguous token (`18.000`, `1.8e1`, `0 . 18`) is not located, and 10 is never found in `210` or `10.5`. A
   token that is one of several numbers or may be (spaced, slashed or grouped), that a `+` sign precedes, that is an
   exponent form, or that a combining mark continues (`2005` and U+0338) counts as printed there but is never located
   on. A string of digits is found only as a whole number too, by the same rules in the shared numeric `locate` (no
@@ -54,12 +61,13 @@ A value's **printing** is one place where its text, or for a number one spelling
   `value_not_in_quote` or takes the quote as supporting for a derived field or one with allowed values. Where the
   quote also prints the value whole, that printing is taken, and a keyed field whose value follows its key only in
   such a form reports `key_context_missing`.
-- **Anchored to the candidate.** The chosen candidate remains primary. A unique complete continued printing sets
-  `verbatim` to true. A single-passage location retains the existing `verbatim` decision. The repetition diagnostic
+- **Anchored to the candidate.** The chosen candidate remains primary. One or more non-overlapping complete continued
+  printings through the chosen anchor set `verbatim` to true. A single-passage location retains the existing `verbatim`
+  decision. The repetition diagnostic
   was retired by [ADR 0033](0033-repetition-does-not-make-evidence-uncertain.md). Table locations require a cell
   because the whole table's box excludes the caption in its text.
-- **Beside grounding, not in it.** `plainEvidenceLink` projects it to `EvidenceLink.location` (`textSpans`, `raw`),
-  never into `grounding`: grounding records how Evidence was linked by code or a verifier, which a version 1 link does not, and `location`
+- **Beside grounding, not in it.** `plainEvidenceLink` projects it to `EvidenceLink.location` (`textSpans`, optional
+  `alternatives`, `raw`), never into `grounding`: grounding records how Evidence was linked by code or a verifier, which a version 1 link does not, and `location`
   would only refine how its anchor's box is drawn. Evidence is still located by its anchor's identity, as
   [0005](0005-parsed-document-v2-canonical-content-stream.md) requires. Deploy the multi-range reader before
   the writer because a single-span reader rejects the new locations. The reader accepts optional locations.

@@ -3,7 +3,16 @@ import type { RailMarkState } from './useEvidenceOverlays'
 
 /** A value the workspace asks Results to select, for one Extraction: a value link's (`navigate`, which shows its
  *  Evidence) or a mark's. `seq` names the request; Results acts on it once. */
-export type SelectionRequest = { key: string; navigate: boolean; seq: number; extractionId: string; linkedKeys?: readonly string[] }
+export type SelectionRequest = {
+  key: string
+  navigate: boolean
+  seq: number
+  extractionId: string
+  linkedKeys?: readonly string[]
+  occurrenceId?: string
+  anchorId?: string
+  textSpans?: string
+}
 /** The shown Results' values for the document's marks, with the Extraction they belong to. */
 export type PublishedMarks = RailMarkState & { extractionId: string }
 /** `hover`: the values under the pointer, on a mark or a Results row; each side lights the other's. */
@@ -31,9 +40,24 @@ export function createSelectionChannel() {
     },
     snapshot: () => snapshot,
     /** Replaces any pending request; returns its `seq`. */
-    select(key: string, navigate: boolean, extractionId: string, linkedKeys?: readonly string[]) {
+    select(
+      key: string,
+      navigate: boolean,
+      extractionId: string,
+      linkedKeys?: readonly string[],
+      occurrence?: { occurrenceId?: string; anchorId?: string; textSpans?: string },
+    ) {
       seq += 1
-      set({ request: { key, navigate, seq, extractionId, ...(linkedKeys ? { linkedKeys } : {}) } })
+      set({
+        request: {
+          key,
+          navigate,
+          seq,
+          extractionId,
+          ...(linkedKeys ? { linkedKeys } : {}),
+          ...occurrence,
+        },
+      })
       return seq
     },
     /** Clears the request only while it is still `requestSeq`'s. */

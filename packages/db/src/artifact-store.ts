@@ -7,11 +7,13 @@ import { Worker } from 'node:worker_threads'
 import envPaths from 'env-paths'
 import { strToU8, unzipSync, zipSync } from 'fflate'
 import {
-  DOCUMENT_VERSION, ENTRIES, PACKAGE_VERSION, READER_ROLE, sha256, validateEntries,
-  type CanonicalArtifact, type Manifest, type PackageReadRequest,
+  DOCUMENT_VERSION, ENTRIES, MAX_METADATA_UNCOMPRESSED_BYTES, PACKAGE_VERSION, READER_ROLE,
+  readPackageMetadata, sha256, validateEntries,
+  type CanonicalArtifact, type CanonicalPackageMetadata, type Manifest, type PackageReadRequest,
 } from './canonical-package-worker.js'
 
-export type { CanonicalArtifact } from './canonical-package-worker.js'
+export { MAX_METADATA_UNCOMPRESSED_BYTES }
+export type { CanonicalArtifact, CanonicalPackageMetadata }
 
 const REFERENCE = /^[a-f0-9]{64}$/
 const PACKAGE_FILE = /^([a-f0-9]{64})\.zip$/
@@ -40,6 +42,11 @@ export type CanonicalPackageStore = {
     descriptor: CanonicalPackageDescriptor,
     artifact: CanonicalArtifact,
   ): Promise<CanonicalArtifactRead>
+  /** Reads only `manifest.json` (`canonical.md` byte size) and `parsed_document.json` (`page_count`) from the ZIP
+   *  central directory without loading `canonical.md` or `source.pdf` bytes into memory. Returns null when missing. */
+  readMetadata(
+    referenceOrDescriptor: string | CanonicalPackageDescriptor,
+  ): Promise<CanonicalPackageMetadata | null>
   available(descriptor: CanonicalPackageDescriptor): Promise<boolean>
   /** Stored packages and their last modification, which a reuse refreshes. */
   list(): Promise<readonly { descriptor: CanonicalPackageDescriptor; modifiedMs: number }[]>
@@ -251,6 +258,28 @@ export function createCanonicalPackageStore(
     // profiling shows this prototype needs random-access package reads.
     const bytes = (await canonical(descriptor, artifact)) as Uint8Array
     return { bytes, mediaType: ENTRIES[artifact].mediaType }
+  }
+
+  async function readMetadata(
+    referenceOrDescriptor: string | CanonicalPackageDescriptor,
+  ): Promise<CanonicalPackageMetadata | null> {
+    const descriptor: CanonicalPackageDescriptor =
+      typeof referenceOrDescriptor === 'string'
+        ? { artifactReference: referenceOrDescriptor, artifactSha256: referenceOrDescriptor }
+        : referenceOrDescriptor
+    const path = packagePath(descriptor)
+    try {
+      return await readPackageMetadata(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (!(await recover(descriptor))) return null
+      try {
+        return await readPackageMetadata(path)
+      } catch (retryError) {
+        if ((retryError as NodeJS.ErrnoException).code === 'ENOENT') return null
+        throw retryError
+      }
+    }
   }
 
   async function available(
@@ -465,7 +494,7 @@ export function createCanonicalPackageStore(
     return true
   }
 
-  return { save, read, available, list, leftovers, removeLeftover, remove }
+  return { save, read, readMetadata, available, list, leftovers, removeLeftover, remove }
 }
 
 export const canonicalPackageStore = createCanonicalPackageStore()

@@ -21,6 +21,8 @@ import {
   projectContextNameLimit,
   projectContextWriteRequestSchema,
 } from '../shared/projectContext.contract.js'
+import type { BatchExtractionEstimateBasis } from '../shared/batchExtraction.contract.js'
+import { extractionQueueEstimator } from './_extraction_queue.js'
 import { cancelScopeWork } from './_scope_cancellation.js'
 import { decodeParsedDocument } from 'extraction/parsed-document'
 
@@ -31,11 +33,21 @@ type ProjectContextReadStore = Pick<
   Partial<
     Pick<
       ResearcherProjectStore,
+      | 'researcherAccountId'
       | 'getDocumentReopenSnapshot'
       | 'getSourceRepresentation'
       | 'listRecentActivity'
     >
   >
+
+export type EnrichRunningBatches = (
+  projectContexts: Awaited<ReturnType<ResearcherProjectStore['listProjectContexts']>>,
+) => Promise<
+  ReadonlyMap<
+    string,
+    { estimatedCompletionAt: string | null; estimateBasis: BatchExtractionEstimateBasis }
+  >
+>
 
 /** The home page shows the latest events; the read stays small and bounded. */
 const RECENT_ACTIVITY_LIMIT = 5
@@ -115,6 +127,7 @@ if (projectContextNameLimit !== PROJECT_CONTEXT_NAME_LIMIT)
 export function createGetProjectContexts(
   store: ProjectContextReadStore,
   readArtifact: ReadArtifact = canonicalPackageStore.read,
+  enrichRunningBatches?: EnrichRunningBatches,
 ) {
   return async function getProjectContexts(
     request: Request,
@@ -123,11 +136,32 @@ export function createGetProjectContexts(
       const url = new URL(request.url)
       const id = projectId(url.pathname)
       if (id === null) {
-        const [projectContexts, recentActivity] = await Promise.all([
+        const [rawProjectContexts, recentActivity] = await Promise.all([
           store.listProjectContexts(url.searchParams.has('limit') ? boundedLimit(url) : undefined),
           store.listRecentActivity?.(RECENT_ACTIVITY_LIMIT) ?? [],
         ]).catch((cause) => {
           throw persistenceUnavailable(cause)
+        })
+        const enrichment =
+          enrichRunningBatches &&
+          rawProjectContexts.some((project) => project.summary.runningBatch !== null)
+            ? await enrichRunningBatches(rawProjectContexts).catch(() => null)
+            : null
+        const projectContexts = rawProjectContexts.map((project) => {
+          const running = project.summary.runningBatch
+          if (!running) return project
+          const publicRunning = {
+            completedMemberCount: running.completedMemberCount,
+            memberCount: running.memberCount,
+          }
+          const eta = enrichment?.get(project.projectContextId)
+          return {
+            ...project,
+            summary: {
+              ...project.summary,
+              runningBatch: eta ? { ...publicRunning, ...eta } : publicRunning,
+            },
+          }
         })
         return json({ projectContexts, recentActivity }, { headers: noStore })
       }
@@ -229,7 +263,11 @@ export function createResearcherApiHandlers(
   Record<string, (request: Request) => Response | Promise<Response>>
 > {
   return {
-    GET: createGetProjectContexts(store),
+    GET: createGetProjectContexts(
+      store,
+      canonicalPackageStore.read,
+      extractionQueueEstimator.enrichRunningBatches,
+    ),
     ...createProjectContextWrites(store),
   }
 }

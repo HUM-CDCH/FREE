@@ -1148,7 +1148,7 @@ describe('ResearcherProjectStore Project Context lifecycle', () => {
     assert.deepEqual(
       running.find((item) => item.projectContextId === PROJECT)?.summary
         .runningBatch,
-      { completedMemberCount: 3, memberCount: 5 },
+      { batchExtractionId: '51000000-0000-4000-8007-000000000001', completedMemberCount: 3, memberCount: 5 },
     )
     assert.deepEqual(asked, [])
     // Only the completed member is an extracted Source Document.

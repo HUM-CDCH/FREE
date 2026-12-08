@@ -9,6 +9,9 @@ export const KEI_APPLICATION = 'kei'
 export const KEI_QUEUE = {
   convertLarge: 'kei-convert-large', convertSmall: 'kei-convert-small', extract: 'kei-extract', gc: 'kei-gc',
 } as const
+/** Worker/global concurrency for `kei-extract` (apps/parsing_service/src/kei_exp/workflows/config.py:21). */
+export const KEI_EXTRACT_CONCURRENCY = 2
+export const KEI_EXTRACT_WORKFLOW = 'extractDurableV1'
 export const KEI_PRIORITY = { interactive: 1, batch: 10 } as const
 /** A conversion lane runs one job at a time, so every conversion goes at one constant priority (kei refuses 0). */
 const CONVERSION_PRIORITY = KEI_PRIORITY.interactive

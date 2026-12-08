@@ -90,8 +90,9 @@ FREE's normative product and safety contract is:
    default explicitly: the whole source, source selections in batches on supported instruction models,
    and large checks in windows. The `source_spans` reader hydrates quoted, unrestricted verbatim record fields
    from the selected OCR slices (LF between blocks), including in its bounded fallback. A foreign or ambiguous
-   address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates a unique,
-   valid ISO or full-month spelling in the verified passage or cell and preserves its raw text and offsets.
+   address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
+   valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
+   spellings in `location.alternatives`) and preserves its raw text and offsets.
    Unsupported dates remain ungrounded. New admissions split an oversized document-metadata schema into field batches.
    An oversized source or single field is read over whole passage windows. With the new default, a record field explicitly marked
    `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained

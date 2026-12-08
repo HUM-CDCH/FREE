@@ -26,16 +26,28 @@ export type EvidenceLink = Readonly<{
   linkedBy?: 'lexical'
   /** Catalog Evidence: the verified value's literal span or supporting passage. Absent on Article links. */
   grounding?: VerifiedGrounding
-  /** An Article (version 1) link's value printing: its ordered code-point spans through the linked segment and the printed text.
-   *  Where to draw it only; it claims no rule, so it is never `grounding`. */
-  location?: Readonly<{ textSpans: readonly TextSpan[]; raw: string }>
+  /** An Article (version 1) link's value printing: its ordered code-point spans through the linked segment,
+   *  optional repeated printings in `alternatives`, and the printed text. Where to draw it only; it claims no rule, so it is never `grounding`. */
+  location?: Readonly<{ textSpans: readonly TextSpan[]; alternatives?: readonly (readonly TextSpan[])[]; raw: string }>
   contextSpans?: readonly TextSpan[]
   /** Where the value prints on its page, one box per printed line in PDF points from the top-left of the displayed
    *  page (ADR 0031). Where to draw it only; Studio checks each lies inside its anchor before drawing. */
   valueBoxes?: readonly Readonly<{ x0: number; y0: number; x1: number; y1: number }>[]
+  /** Where repeated or secondary-segment occurrences print on their pages (ADR 0031). */
+  alternativeBoxes?: readonly AlternativeBoxGroup[]
 }>
 
-export type TextSpan = Readonly<{ segment: string; start: number; end: number }>
+export type TextSpan = Readonly<{ segment: string; start: number; end: number; cell?: string }>
+
+export type ValueBox = Readonly<{ x0: number; y0: number; x1: number; y1: number }>
+
+export type AlternativeBoxGroup = Readonly<{
+  segment: string
+  cell?: string
+  occurrence?: number
+  spans?: readonly TextSpan[]
+  boxes: readonly ValueBox[]
+}>
 
 /** Version 3 evidence: a separate verification request accepted the value (`verification`), or with a single pass only
  *  code located it (`lexical`); `literal` spans print the value itself, `supporting` spans are the passage that

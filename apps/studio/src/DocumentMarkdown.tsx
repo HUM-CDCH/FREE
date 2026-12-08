@@ -1,4 +1,5 @@
 import type { ParsedContentBlock, ParsedDocument, TextEvidenceAnchor } from 'extraction/parsed-document'
+import { sameCanonicalSpans, sourceEvidenceLinks, type TextSpan } from './evidenceNavigation'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react'
 import { markLabel, describeMarks, dimmedAnchors, drawTick, markShown, type RailMarkState } from './useEvidenceOverlays'
 import { evidenceColorVars, ownsMark, sharedColor } from './durableRailModel'
@@ -11,8 +12,14 @@ import { scrollWithinPane } from './scrollWithinPane'
 type SelectMark = (keys: string[], element: HTMLElement) => void
 type SavedLink = RailMarkState['savedLinks'][number]
 /** `focus`: inside the passage one-by-one dims around. */
-type MarkSpan = { start: number; end: number; anchorId: string; keys: string[]; contextKeys: string[]; focus: boolean }
+type MarkSpan = { start: number; end: number; anchorId: string; keys: string[]; contextKeys: string[]; focus: boolean; canonicalSpansByKey: ReadonlyMap<string, readonly TextSpan[]> }
 type TableProjection = { source: string; points: string[]; offsets: number[] }
+
+function sameCanonicalMap(a: ReadonlyMap<string, readonly TextSpan[]>, b: ReadonlyMap<string, readonly TextSpan[]>): boolean {
+  if (a.size !== b.size) return false
+  for (const [key, value] of a) if (!sameCanonicalSpans(value, b.get(key))) return false
+  return true
+}
 
 function projectTable(source: string): TableProjection {
   const points = Array.from(source), offsets = [0], encoder = new TextEncoder()
@@ -33,17 +40,44 @@ function valueMarks(anchor: Pick<TextEvidenceAnchor, 'anchor_id' | 'markdown_spa
   const encoder = new TextEncoder()
   const offset = (at: number) => anchor.markdown_span.start + (table && projection ? projection.offsets[at]!
     : encoder.encode(prefix + points!.slice(0, at).join('')).length)
+  const tableCell = table && anchor.anchor_id.startsWith(`a_${block.block_id.slice(2)}_`)
+    ? anchor.anchor_id.slice(`a_${block.block_id.slice(2)}_`.length)
+    : null
   const ranges = links.flatMap(({ key, link }) => {
     const located = link.contextOnly ? { textSpans: link.contextSpans ?? [], raw: '' } : link.location ?? (link.grounding && (!('support' in link.grounding) || link.grounding.support === 'literal')
       ? link.grounding : undefined)
-    const spans = located?.textSpans.filter(span => table ? `b_${span.segment}` === block.block_id : `a_${span.segment}` === anchor.anchor_id)
-    const precise = points && spans?.length && spans.every(span => Number.isSafeInteger(span.start) && Number.isSafeInteger(span.end)
-      && 0 <= span.start && span.start < span.end && span.end <= points.length)
-      && (!table || spans.map(span => points.slice(span.start, span.end).join('')).join('') === located?.raw)
-    // Without checked literal offsets a cell cannot be placed safely: the package does not retain cell byte spans.
-    return (precise ? spans.map(span => ({ start: offset(span.start), end: offset(span.end) })) : block?.kind === 'table' ? [] : [anchor.markdown_span])
-      // A dimmed cell keeps its values' own words clear: its Markdown is the whole table's.
-      .map(span => ({ ...span, key, contextOnly: link.contextOnly, focus: focus && table }))
+    const occGroups = located
+      ? [located.textSpans, ...('alternatives' in located && located.alternatives ? located.alternatives : [])]
+      : []
+    const emitted: { start: number; end: number; key: string; contextOnly: true | undefined; focus: boolean; canonicalSpans?: readonly TextSpan[] }[] = []
+    let matchedAny = false
+    let fallbackAdded = false
+    for (const [occIndex, occSpans] of occGroups.entries()) {
+      const spans = occSpans.filter(span => {
+        if (!table) return `a_${span.segment}` === anchor.anchor_id
+        if (`b_${span.segment}` !== block.block_id) return false
+        if (span.cell !== undefined) return span.cell === tableCell
+        return occIndex === 0 ? link.evidenceAnchorId === anchor.anchor_id : !occSpans.some(each => each.cell !== undefined)
+      })
+      if (!spans.length) continue
+      matchedAny = true
+      const precise = points && spans.every(span => Number.isSafeInteger(span.start) && Number.isSafeInteger(span.end)
+        && 0 <= span.start && span.start < span.end && span.end <= points.length)
+        && (!table || spans.map(span => points.slice(span.start, span.end).join('')).join('') === located?.raw)
+      if (precise) {
+        for (const span of spans) {
+          emitted.push({ start: offset(span.start), end: offset(span.end), key, contextOnly: link.contextOnly, focus: focus && table, canonicalSpans: occSpans })
+        }
+      } else if (block?.kind !== 'table' && !fallbackAdded) {
+        fallbackAdded = true
+        emitted.push({ ...anchor.markdown_span, key, contextOnly: link.contextOnly, focus: focus && table })
+      }
+    }
+    if (!matchedAny && block?.kind !== 'table') {
+      // Without checked literal offsets a cell cannot be placed safely: the package does not retain cell byte spans.
+      emitted.push({ ...anchor.markdown_span, key, contextOnly: link.contextOnly, focus: focus && table })
+    }
+    return emitted
   })
   // A dimmed passage keeps its whole text clear, as the page keeps its whole box.
   if (focus && !table) ranges.push({ ...anchor.markdown_span, key: '', contextOnly: undefined, focus: true })
@@ -57,10 +91,17 @@ function valueMarks(anchor: Pick<TextEvidenceAnchor, 'anchor_id' | 'markdown_spa
     const contextKeys = [...new Set(covering.filter(span => span.contextOnly).map(span => span.key))]
     const focused = covering.some(span => span.focus)
     if (!keys.length && !contextKeys.length && !focused) continue
+    const canonicalSpansByKey = new Map<string, readonly TextSpan[]>()
+    for (const span of covering) {
+      if (span.key && !span.contextOnly && span.canonicalSpans && !canonicalSpansByKey.has(span.key)) {
+        canonicalSpansByKey.set(span.key, span.canonicalSpans)
+      }
+    }
     const prior = marks.at(-1)
     if (prior?.end === start && prior.focus === focused && prior.keys.length === keys.length && prior.keys.every((key, index) => key === keys[index])
-      && prior.contextKeys.length === contextKeys.length && prior.contextKeys.every((key, index) => key === contextKeys[index])) prior.end = end
-    else marks.push({ start, end, anchorId: anchor.anchor_id, keys, contextKeys, focus: focused })
+      && prior.contextKeys.length === contextKeys.length && prior.contextKeys.every((key, index) => key === contextKeys[index])
+      && sameCanonicalMap(prior.canonicalSpansByKey, canonicalSpansByKey)) prior.end = end
+    else marks.push({ start, end, anchorId: anchor.anchor_id, keys, contextKeys, focus: focused, canonicalSpansByKey })
   }
   return marks
 }
@@ -101,7 +142,7 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
         const keys = JSON.parse(mark.dataset.hoverKeys!) as string[]
         if (!keys.length) continue
         const box = mark.getBoundingClientRect(), tick = window.document.createElement('div')
-        drawTick(tick, keys, marks, (box.top - top) / height, box.height / height)
+        drawTick(tick, keys, marks, (box.top - top) / height, box.height / height, mark.classList.contains('current'))
         overview.append(tick)
       }
     }
@@ -137,12 +178,20 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   )
   const decoder = new TextDecoder(), decode = (start: number, end: number) => decoder.decode(bytes.subarray(start, end))
   const linksByAnchor = new Map<string, SavedLink[]>()
-  for (const saved of savedLinks ?? []) {
-    if (saved.link.precision === 'input') continue
-    const anchorId = saved.link.evidenceAnchorId
+  const addLinkForAnchor = (anchorId: string, saved: SavedLink) => {
     const links = linksByAnchor.get(anchorId) ?? []
     links.push(saved)
     linksByAnchor.set(anchorId, links)
+  }
+  for (const saved of savedLinks ?? []) {
+    if (saved.link.precision === 'input') continue
+    const expandedLinks = sourceEvidenceLinks(saved.link, anchorsById)
+    addLinkForAnchor(saved.link.evidenceAnchorId, saved)
+    for (const expanded of expandedLinks.slice(1)) {
+      const existing = linksByAnchor.get(expanded.evidenceAnchorId)
+      if (existing?.some(each => each.key === saved.key && Boolean(each.link.contextOnly) === Boolean(expanded.contextOnly))) continue
+      addLinkForAnchor(expanded.evidenceAnchorId, { ...saved, link: expanded })
+    }
   }
   const blocks = new Map((document?.content_stream ?? []).map(block => [block.block_id, block]))
   const anchors = document?.evidence_index.anchors ?? []
@@ -193,8 +242,30 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
     if (span.end > bytes.length) break
     parts.push(...highlighted(at, span.start))
     const keys = span.keys.filter(key => describe?.has(key))
-    const infos = describeMarks(keys, describe).map(({ info }) => info)
+    const described = describeMarks(keys, describe)
     const selected = marks?.selected != null && keys.some(key => ownsMark(marks.selected!, key))
+    const currentIdx = marks?.currentOccurrence ?? 0
+    const matchOccurrence = (key: string) => {
+      const forKey = marks?.occurrences?.filter(occ => occ.key === key) ?? []
+      if (forKey.length < 2) return undefined
+      const cs = span.canonicalSpansByKey.get(key)
+      const bySpan = cs ? forKey.filter(occ => sameCanonicalSpans(occ.spans, cs)) : []
+      const matching = bySpan.length ? bySpan : forKey.filter(occ => occ.anchorId === span.anchorId)
+      const isSelectedKey = marks?.selected != null && ownsMark(marks.selected, key)
+      return (isSelectedKey ? matching.find(occ => occ.index === currentIdx) : undefined) ?? matching[0]
+    }
+    const infos = described.map(({ key, info }) => {
+      const occ = matchOccurrence(key)
+      return occ ? { ...info, occurrence: { index: occ.index, total: occ.total } } : info
+    })
+    const current = selected && keys.filter(key => ownsMark(marks!.selected!, key)).some(key => {
+      const forKey = marks?.occurrences?.filter(occ => occ.key === key) ?? []
+      if (forKey.length < 2) return true
+      const cs = span.canonicalSpansByKey.get(key)
+      return forKey.some(occ => occ.index === currentIdx
+        && (cs ? sameCanonicalSpans(occ.spans, cs) : occ.anchorId === span.anchorId))
+    })
+    const textSpanKeys = [...new Set([...span.canonicalSpansByKey.values()].flat().map(each => `${each.segment}:${each.start}:${each.end}`))]
     const contextSelected = marks?.selected != null && span.contextKeys.some(key => ownsMark(marks.selected!, key))
     const text = highlighted(span.start, span.end)
     const passage = span.focus ? ` evidence-focus${outlined ? ' parsed-evidence-focus' : ''}` : ''
@@ -206,9 +277,10 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
       : !markShown(marksShown, selected) ? <span key={span.start} data-evidence-anchor-id={span.anchorId} data-hover-keys={JSON.stringify(keys)} className={passage.trim() || undefined}>{text}</span>
       : keys.length === 0 ? <span key={span.start} className={`evidence-mark${passage}`} style={{ border: 0, cursor: 'auto' }}>{text}</span>
       : <button key={span.start} type="button" style={evidenceColorVars(sharedColor(infos.map(info => info.color)))}
-        className={`evidence-mark ${infos.some(info => info.style === 'preview') ? 'preview' : infos[0]!.style}${infos.every(info => info.word) ? ' decided' : ''}${selected ? ' selected' : ''}${passage} whitespace-pre-wrap text-left font-mono`}
-        data-evidence-anchor-id={span.anchorId} data-hover-keys={JSON.stringify(keys)} aria-label={markLabel(infos)}
-        data-name={[...new Set(infos.map(info => fieldWords(info.name)))].join(', ')} aria-current={selected || undefined}
+        className={`evidence-mark ${infos.some(info => info.style === 'preview') ? 'preview' : infos[0]!.style}${infos.every(info => info.word) ? ' decided' : ''}${selected ? ' selected' : ''}${current ? ' current' : ''}${passage} whitespace-pre-wrap text-left font-mono`}
+        data-evidence-anchor-id={span.anchorId} data-hover-keys={JSON.stringify(keys)}
+        data-text-spans={textSpanKeys.length ? JSON.stringify(textSpanKeys) : undefined} aria-label={markLabel(infos)}
+        data-name={[...new Set(infos.map(info => fieldWords(info.name)))].join(', ')} aria-current={current || undefined}
         onClick={event => onSelect(keys, event.currentTarget)} onMouseMove={() => selection.hover(keys)} onMouseLeave={() => selection.hover(null)}>{text}</button>)
     at = span.end
   }

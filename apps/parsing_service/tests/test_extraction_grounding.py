@@ -282,3 +282,32 @@ def test_article_does_not_combine_overlapping_copies_from_different_reference_fo
     copies = grounding.running_footer_copies(source)
     assert grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions,
                                             footer_copies=copies) == [link]
+
+
+def test_article_continuation_locates_repeated_disjoint_continued_printings_and_repeated_quotes():
+    source = passages(["Alpha", "Beta. Alpha", "Beta"], 1)
+    anchor = source[1]
+    link = Link(("records", 0, "section"), anchor.id, anchor.page, anchor.bbox_pt, False, "model")
+    positions = {p.id: index for index, p in enumerate(source)}
+    [refined] = grounding.locate_continued_links([link], {link.path: "Alpha Beta"}, source, positions)
+    assert refined.verbatim is True
+    assert refined.location == {
+        "spans": [{"segment": "p1_s0", "start": 0, "end": 5}, {"segment": "p1_s1", "start": 0, "end": 4}],
+        "alternatives": [[{"segment": "p1_s1", "start": 6, "end": 11}, {"segment": "p1_s2", "start": 0, "end": 4}]],
+        "raw": "Alpha\nBeta",
+    }
+    # A repeated quote in `proofs` locates every matching occurrence in `_proof_range` rather than returning None.
+    repeated_anchor = passages(["Note: Alpha", "Beta. Note: Alpha", "Beta"], 1)
+    rep_pos = {p.id: index for index, p in enumerate(repeated_anchor)}
+    rep_link = Link(("records", 0, "section"), repeated_anchor[1].id, repeated_anchor[1].page,
+                    repeated_anchor[1].bbox_pt, False, "model")
+    proofs = [{"path": ["records", 0, "section"], "segment": repeated_anchor[1].id, "quote": "Note:"}]
+    assert len(grounding._proof_range(proofs[0], repeated_anchor[1])) == 1
+    assert grounding._proof_range({"segment": "p1_s0", "quote": "X"}, passages(["X and X"], 1)[0]) == [(0, 1), (6, 7)]
+    [rep_refined] = grounding.locate_continued_links(
+        [rep_link], {rep_link.path: "Note: Alpha Beta"}, repeated_anchor, rep_pos, proofs=proofs)
+    assert rep_refined.verbatim is True
+    assert rep_refined.location == {
+        "spans": [{"segment": "p1_s1", "start": 6, "end": 17}, {"segment": "p1_s2", "start": 0, "end": 4}],
+        "raw": "Note: Alpha\nBeta",
+    }

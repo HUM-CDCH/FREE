@@ -69,9 +69,9 @@ test('value boxes never reach correction guidance: the bytes match those of a li
   const producer={path:['records',0,'title'],segment:'p1_s0',page:1,bbox_pt:null,verbatim:true,linked_by:'model' as const}
   const guidance=(evidence:DurableValue['evidence'][number]['producer'])=>JSON.stringify(correctionSourceContext(source,'Full source',
     {...saved,evidence:[{anchorId:anchor.anchor_id,occurrenceIds:[],producer:evidence}]},[]))
-  const placed=guidance({...producer,value_boxes_pt:[[1,2,30,12]]})
+  const placed=guidance({...producer,value_boxes_pt:[[1,2,30,12]],alternative_boxes_pt:[{segment:'p2_s0',boxes_pt:[[3,4,32,14]]}]})
   assert.equal(placed,guidance(producer))
-  assert.ok(!placed.includes('value_boxes'))
+  assert.ok(!placed.includes('value_boxes')&&!placed.includes('alternative_boxes'))
 })
 test('compatibility preserves renames and excludes changed meaning or type for each target', () => {
   const value = 'A corrected title'

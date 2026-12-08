@@ -678,6 +678,7 @@ describe('BatchExtractionsPanel', () => {
     view.rerender(<BatchExtractionsPanel {...props} sourceDocuments={documents} />)
 
     expect(await screen.findByText('2 selected')).toBeInTheDocument()
+    expect(screen.getByText(/Try your template on 2-3 documents first\./)).toBeVisible()
   })
 
   it('the workflow bar\'s "Next: Try template on a few documents" opens the pilot preparation, once the documents are there', async () => {
@@ -2673,4 +2674,206 @@ it('the project status\'s review opens the batch\'s review grid (ADR 0041)', asy
     kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid',
   }))
   expect(onGuidedRequestHandled).toHaveBeenCalledOnce()
+})
+
+describe('Batch Extraction pre-start & live ETA UI', () => {
+  it('debounces pre-start estimates, aborts stale requests, formats copy without role="status", and handles replay/failure', async () => {
+    vi.useFakeTimers()
+    const baseNow = Date.parse('2026-08-14T12:00:00.000Z')
+    vi.setSystemTime(baseNow)
+    const estimateCalls: Array<{
+      body: { sourceDocumentIds: string[]; strategy?: string }
+      signal?: AbortSignal
+    }> = []
+    let nextEstimate: Record<string, unknown> = {
+      available: true,
+      estimatedMs: 12 * 60_000,
+      estimatedQueueWaitMs: 0,
+      calibrationSource: 'project',
+      sampleCount: 4,
+      documentCount: 2,
+      totalPages: 3,
+    }
+    let failEstimate = false
+    let holdFirst = false
+    const held = Promise.withResolvers<Response>()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.startsWith('/api/batch-extractions/estimate')) {
+          const body = JSON.parse(String(init?.body)) as { sourceDocumentIds: string[]; strategy?: string }
+          estimateCalls.push({ body, signal: init?.signal ?? undefined })
+          if (holdFirst && estimateCalls.length === 1) return held.promise
+          if (failEstimate) return Response.json({ error: { code: 'unavailable', message: 'down' } }, { status: 503 })
+          return Response.json(nextEstimate)
+        }
+        if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [] })
+        if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+        if (url.startsWith('/api/extraction-schemas?')) {
+          return response({
+            extractionSchemas: [
+              {
+                extractionSchemaId: batch.extractionSchemaId,
+                name: 'Places',
+                createdAt: '2026-08-14T10:00:00.000Z',
+                currentRevision: {
+                  schemaRevisionId,
+                  revisionNumber: 1,
+                  origin: 'researcher-edit',
+                  createdAt: '2026-08-14T10:00:00.000Z',
+                },
+              },
+            ],
+          })
+        }
+        const chosen = chosenSchemaRead(url, { ...chosenRevision(), stabilisedAt: '2026-08-14T10:00:00.000Z' })
+        if (chosen) return chosen
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: 'Custom Batch Extraction' }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+
+    // Em-dash cleanup on approved banner.
+    expect(screen.getByText('This template is approved for batch extraction. The full collection is unlocked.')).toBeVisible()
+    // No placeholder while debouncing.
+    expect(screen.queryByText(/Estimating/)).not.toBeInTheDocument()
+
+    // Hold first estimate request, then change selection so the stale request aborts.
+    holdFirst = true
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(estimateCalls).toHaveLength(1)
+    expect(estimateCalls[0]!.signal?.aborted).toBe(false)
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Cancelled\.pdf/ }))
+    expect(estimateCalls[0]!.signal?.aborted).toBe(true)
+    held.resolve(
+      Response.json({
+        available: true,
+        estimatedMs: 99 * 60_000,
+        estimatedQueueWaitMs: 0,
+        calibrationSource: 'project',
+        sampleCount: 1,
+        documentCount: 2,
+        totalPages: 3,
+      }),
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(estimateCalls).toHaveLength(2)
+    expect(estimateCalls[1]!.body.sourceDocumentIds).toEqual([failedDocumentId])
+    const estimateEl = screen.getByText('Takes about 12 min')
+    expect(estimateEl.tagName).toBe('P')
+    expect(estimateEl).not.toHaveAttribute('role')
+    expect(estimateEl.closest('[role="status"]')).toBeNull()
+    expect(estimateEl).toHaveClass('text-compact', 'text-ink-muted')
+
+    // Fallback + queue occupied format.
+    nextEstimate = {
+      available: true,
+      estimatedMs: 17 * 60_000,
+      estimatedQueueWaitMs: 65_000,
+      calibrationSource: 'fallback',
+      sampleCount: 0,
+      documentCount: 2,
+      totalPages: 3,
+    }
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Cancelled\.pdf/ }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(screen.getByText('Done in about 17 min, after work already queued · rough estimate')).toBeVisible()
+
+    // Replay returns null estimate and never blocks Run.
+    nextEstimate = {
+      available: true,
+      estimatedMs: 0,
+      estimatedQueueWaitMs: 0,
+      isReplay: true,
+      calibrationSource: 'replay',
+      sampleCount: 0,
+      documentCount: 1,
+      totalPages: 2,
+    }
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Cancelled\.pdf/ }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(screen.queryByText(/Takes|Done in/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run 1 Source Document' })).toBeEnabled()
+
+    // Failed estimate never renders text and never blocks Run.
+    failEstimate = true
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Cancelled\.pdf/ }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(screen.queryByText(/Takes|Done in|Estimating/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run 2 Source Documents' })).toBeEnabled()
+  })
+
+  it('fixes the pilot banner em-dash and renders live 15s countdown in BatchExtractionsPanel', async () => {
+    vi.useFakeTimers()
+    const baseNow = Date.parse('2026-08-14T12:00:00.000Z')
+    vi.setSystemTime(baseNow)
+    const runningWithEstimate = {
+      ...batch,
+      executionStatus: 'RUNNING' as const,
+      members: [
+        publishedMember(batch.members[0]!),
+        { ...batch.members[1]!, executionStatus: 'RUNNING' as const },
+      ],
+      estimate: {
+        remainingMs: 2 * 60_000,
+        estimatedTotalMs: 3 * 60_000,
+        queueAheadCount: 0,
+        basis: 'calibration' as const,
+        computedAt: new Date(baseNow).toISOString(),
+      },
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/batch-extractions?')) return response({ batchExtractions: [runningWithEstimate] })
+        if (url.startsWith('/api/batch-schema-suggestions?')) return response({ batchSchemaSuggestions: [] })
+        if (url.startsWith('/api/extraction-schemas?')) return response({ extractionSchemas: [] })
+        const chosen = chosenSchemaRead(url)
+        if (chosen) return chosen
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    render(
+      <BatchExtractionsPanel
+        projectContextId={projectContextId}
+        sourceDocuments={documents}
+        openBatchExtractionId={null}
+        pilotSchemaRevisionId={null}
+        summary={pilotSummary({ phase: 'pilot', currentSchemaRevisionReviewed: false })}
+        onNavigate={() => {}}
+      />,
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    const statusLabel = screen.getByText('1 completed · 1 running')
+    expect(statusLabel.nextElementSibling).toHaveAttribute('aria-live', 'off')
+    expect(statusLabel.nextElementSibling).toHaveTextContent('· about 2 min left')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(75_000)
+    })
+    expect(screen.getByText('1 completed · 1 running').nextElementSibling).toHaveTextContent('· less than a minute left')
+  })
 })

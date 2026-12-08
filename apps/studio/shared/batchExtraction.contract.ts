@@ -52,6 +52,64 @@ export function batchMethodFitsStrategy(request: {
 }
 
 
+export const batchExtractionEstimateBasisSchema = z.enum([
+  'progress',
+  'calibration',
+  'fallback',
+  'paused',
+])
+export type BatchExtractionEstimateBasis = z.output<typeof batchExtractionEstimateBasisSchema>
+
+export const batchExtractionLiveEstimateSchema = z
+  .object({
+    remainingMs: z.number().finite().nonnegative().nullable(),
+    estimatedTotalMs: z.number().finite().nonnegative().nullable(),
+    queueAheadCount: z.number().int().nonnegative(),
+    basis: batchExtractionEstimateBasisSchema,
+    computedAt: z.iso.datetime(),
+  })
+  .strict()
+export type BatchExtractionLiveEstimate = z.output<typeof batchExtractionLiveEstimateSchema>
+
+export const batchExtractionEstimateRequestSchema = z
+  .object({
+    projectContextId: canonicalUuidSchema,
+    schemaRevisionId: canonicalUuidSchema,
+    sourceDocumentIds: z
+      .array(canonicalUuidSchema)
+      .min(1)
+      .max(BATCH_EXTRACTION_SELECTION_LIMIT)
+      .refine((ids) => new Set(ids).size === ids.length),
+    strategy: extractionStrategySchema.optional(),
+    force: z.boolean().optional(),
+  })
+  .strict()
+export type BatchExtractionEstimateRequest = z.output<typeof batchExtractionEstimateRequestSchema>
+
+export const batchExtractionCalibrationSourceSchema = z.enum([
+  'replay',
+  'trial',
+  'project',
+  'global',
+  'fallback',
+])
+export type BatchExtractionCalibrationSource = z.output<typeof batchExtractionCalibrationSourceSchema>
+
+export const batchExtractionEstimateResponseSchema = z
+  .object({
+    available: z.boolean(),
+    estimatedMs: z.number().finite().nonnegative().nullable(),
+    estimatedQueueWaitMs: z.number().finite().nonnegative().nullable(),
+    isReplay: z.boolean().optional(),
+    perDocumentMs: z.record(z.string(), z.number().finite().nonnegative()).optional(),
+    calibrationSource: batchExtractionCalibrationSourceSchema,
+    sampleCount: z.number().int().nonnegative(),
+    documentCount: z.number().int().nonnegative(),
+    totalPages: z.number().int().nonnegative(),
+  })
+  .strict()
+export type BatchExtractionEstimateResponse = z.output<typeof batchExtractionEstimateResponseSchema>
+
 /**
  * A member is one durable Extraction: its head's lifecycle, whether its current result cut holds saved values, and a
  * finalization of that cut produced by the batch's own Schema Revision. Each member keeps its own cuts.
@@ -68,6 +126,7 @@ const batchExtractionMemberSchema = z
     missingCount: z.number().int().nonnegative(),
     currentReview: z.object({ snapshotVersion: z.number().int().positive(), feedbackVersion: z.number().int().nonnegative(),
       createdAt: z.iso.datetime(), schemaRevisionId: canonicalUuidSchema }).strict().nullable(),
+    estimate: batchExtractionLiveEstimateSchema.optional(),
   })
   .strict()
 
@@ -86,6 +145,7 @@ export const batchExtractionSchema = z
     /** Opened before its Schema Revision was approved: a trial round. */
     trial: z.boolean(),
     members: z.array(batchExtractionMemberSchema),
+    estimate: batchExtractionLiveEstimateSchema.optional(),
   })
   .strict()
 

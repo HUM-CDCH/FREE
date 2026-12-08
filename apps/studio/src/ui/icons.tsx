@@ -52,7 +52,7 @@ export const ContestedGlyph = () => <Glyph className="text-ink-faint"><path d="M
 /** Spins only where motion is allowed; still, it keeps its text equivalent beside it. */
 export const SpinnerGlyph = ({ className = 'text-ink' }: { className?: string }) => <Glyph className={`motion-safe:animate-spin ${className}`} strokeWidth={2}><path d="M8 2a6 6 0 016 6" /></Glyph>
 export const EvidenceGlyph = ({ className = 'text-ev' }: { className?: string }) => <Glyph className={`size-3 ${className}`}><path d="M4 2.5h5l3 3v8H4z" /></Glyph>
-export const DoubtGlyph = () => <Glyph className="text-ev"><path d="M2.5 13h11" /><path d="M2.5 9.5h3M7 9.5h3M11.5 9.5h2" /></Glyph>
+export const DoubtGlyph = ({ className = 'text-stale-ink' }: { className?: string }) => <Glyph className={className}><path d="M2.5 13h11" /><path d="M2.5 9.5h3M7 9.5h3M11.5 9.5h2" /></Glyph>
 export const InfoGlyph = () => <Glyph><circle cx="8" cy="8" r="6" /><path d="M8 7.2v4M8 5v.01" /></Glyph>
 /** A pushpin; filled when the project is pinned. */
 export const PinGlyph = ({ filled = false, className = '' }: { filled?: boolean; className?: string }) => (

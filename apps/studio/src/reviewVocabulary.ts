@@ -44,6 +44,8 @@ export type RailRow = {
   place?: string
   /** Shown early inside "Check first" as an ordinary sample from the rest of the document. */
   early?: true
+  /** Compact caveat pill attached by ReviewList only on prioritized rows with a dashed-amber border. */
+  caveatPill?: { text: string; tone: 'stale' | 'neutral' }
   /** Populated original scalars in document order; they share this row's saved value identity. */
   parts?: readonly RailRow[]
   /** A part that is a table cell, approved on its own: approving the whole value leaves it as it was. */

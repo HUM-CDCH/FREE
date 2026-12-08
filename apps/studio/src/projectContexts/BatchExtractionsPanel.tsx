@@ -18,6 +18,7 @@ import PlusIcon from '../PlusIcon'
 import { savedMethodFor, useSavedMethod } from '../savedMethod'
 import { SavedMethodSummary } from '../SavedMethodSummary'
 import { BatchRequestError, listProjectExtractions, openBatchExtraction } from './batchExtractions'
+import { useNow } from './ingestionEstimate'
 import type { ProjectContext } from './transport'
 import { BatchPreparation, type PreparationKind } from './BatchPreparation'
 import {
@@ -266,6 +267,15 @@ export default function BatchExtractionsPanel({
   }, [projectContextId, reload])
 
   const working = batches.value?.some(batchRunning) ?? false
+  const hasLiveEstimate =
+    batches.value?.some(
+      (batch) =>
+        batchRunning(batch) &&
+        batch.estimate !== undefined &&
+        batch.estimate.basis !== 'paused' &&
+        batch.estimate.remainingMs !== null,
+    ) ?? false
+  const now = useNow(hasLiveEstimate, 15_000)
   useEffect(() => {
     const refresh = () => {
       if (!pendingRefresh.current) setReload((value) => value + 1)
@@ -627,7 +637,7 @@ export default function BatchExtractionsPanel({
           batchesUnread ? (
             batchesUnread
           ) : (
-            <BatchExtractionHistory batches={batchList} onOpen={openMembers} />
+            <BatchExtractionHistory batches={batchList} now={now} onOpen={openMembers} />
           )
         ) : preparing ? (
           <BatchPreparation
@@ -664,6 +674,7 @@ export default function BatchExtractionsPanel({
         ) : (
           <BatchExtractionMembers
             batch={openBatch}
+            now={now}
             pinnedSchemaFailure={currentPinnedBatchSchemaFailure}
             hasSuccessfulResult={openBatchHasSuccessfulResult}
             coverageMessage={

@@ -5,6 +5,7 @@ import {
   BATCH_EXTRACTION_SELECTION_LIMIT,
   PILOT_BATCH_SELECTION_LIMIT,
   type BatchExtraction,
+  type BatchExtractionEstimateResponse,
 } from '../../shared/batchExtraction.contract'
 import type { BatchSchemaSuggestion } from '../../shared/batchSchemaSuggestion.contract'
 import type { ExtractionStrategy } from '../../shared/extraction.contract'
@@ -23,11 +24,13 @@ import {
   applyBatchSchemaSuggestion,
   BatchRequestError,
   createBatchSchemaSuggestion,
+  estimateBatchExtraction,
   listBatchSchemaSuggestions,
   openBatchExtraction,
   retryBatchSchemaSuggestion,
   stopBatchSchemaSuggestion,
 } from './batchExtractions'
+import { preStartEstimateLabel } from './ingestionEstimate'
 
 export type PreparationKind = 'pilot' | 'batch' | 'custom'
 type SourceDocument = { sourceDocumentId: string; name: string; pageCount: number | null }
@@ -224,7 +227,7 @@ export function BatchPreparation({
       {kind === 'pilot' && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface-muted px-3 py-2">
           <p className="text-[11px] leading-snug text-ink-muted">
-            Try your template on 2-3 documents first — it's faster to catch a template issue now than after running
+            Try your template on 2-3 documents first. It's faster to catch a template issue now than after running
             the whole collection.
           </p>
           <button
@@ -595,17 +598,20 @@ function StrategySelect({ strategy, disabled, blockedReason, onChange }: {
 }
 
 /** Run, with what stops it said beside it, so a disabled Run is never a mystery. */
-function RunBar({ selectedCount, blocker, opening = false, onRun }: {
+function RunBar({ selectedCount, blocker, estimate = null, opening = false, onRun }: {
   selectedCount: number
   blocker: string | null
+  estimate?: string | null
   opening?: boolean
   onRun?: () => void
 }) {
   return (
     <div className="mt-4 flex flex-wrap items-center justify-end gap-3">
-      {blocker && !opening && (
+      {blocker && !opening ? (
         <p className="min-w-0 text-[11px] leading-snug text-ink-muted [overflow-wrap:anywhere]" role="status">{blocker}</p>
-      )}
+      ) : estimate && !opening ? (
+        <p className="min-w-0 text-compact leading-snug text-ink-muted">{estimate}</p>
+      ) : null}
       <Button variant="positive" size="md" disabled={!onRun || opening} onClick={onRun}>
         {opening ? 'Opening…' : 'Run'} {selectedCount} Source Document{selectedCount === 1 ? '' : 's'}
       </Button>
@@ -654,6 +660,46 @@ function PreparedTemplate({
   const methodConflict = refusal?.code && METHOD_REFUSALS.has(refusal.code) ? refusal.message : null
   const collectionGate = selected.size > PILOT_BATCH_SELECTION_LIMIT && stabilisedAt === null
   const overSelectionLimit = selected.size > BATCH_EXTRACTION_SELECTION_LIMIT
+  const selectedIds = [...selected].sort()
+  const estimateKey =
+    selectedIds.length > 0 && !overSelectionLimit && strategy !== null
+      ? `${acknowledged.schemaRevisionId}|${strategy}|${selectedIds.join(',')}`
+      : null
+  const [estimateState, setEstimateState] = useState<{
+    key: string
+    response: BatchExtractionEstimateResponse
+  } | null>(null)
+  useEffect(() => {
+    if (estimateKey === null || strategy === null) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      void estimateBatchExtraction(
+        {
+          projectContextId,
+          schemaRevisionId: acknowledged.schemaRevisionId,
+          sourceDocumentIds: selectedIds,
+          strategy,
+        },
+        controller.signal,
+      ).then(
+        (response) => {
+          if (!controller.signal.aborted) {
+            setEstimateState({ key: estimateKey, response })
+          }
+        },
+        () => {},
+      )
+    }, 200)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+    // `selectedIds`, `acknowledged.schemaRevisionId`, and `strategy` are encoded in `estimateKey`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [estimateKey, projectContextId])
+  const currentEstimate =
+    estimateKey !== null && estimateState?.key === estimateKey ? estimateState.response : null
+  const estimateText = preStartEstimateLabel(currentEstimate)
   const blocker = snap.useBlockedReason ?? (selected.size === 0
     ? 'Select at least one Source Document.'
     : overSelectionLimit
@@ -727,7 +773,7 @@ function PreparedTemplate({
         <div className="mb-3 rounded-md border border-line bg-surface-muted px-3 py-2">
           <p className="text-[11px] leading-snug text-ink-muted">
             {stabilisedAt
-              ? 'This template is approved for batch extraction — the full collection is unlocked.'
+              ? 'This template is approved for batch extraction. The full collection is unlocked.'
               : `This template isn't approved for batch extraction yet: a run over ${PILOT_BATCH_SELECTION_LIMIT} Source Documents needs an approved template. Try it on ${PILOT_BATCH_SELECTION_LIMIT} or fewer documents, review the results, then approve it in the chat.`}
           </p>
         </div>
@@ -766,7 +812,7 @@ function PreparedTemplate({
           )}
         </div>
       )}
-      <RunBar selectedCount={selected.size} blocker={blocker} opening={opening}
+      <RunBar selectedCount={selected.size} blocker={blocker} estimate={estimateText} opening={opening}
         onRun={blocker === null && !overSelectionLimit && saved.state.status === 'ready' ? () => void run() : undefined} />
     </>
   )

@@ -50,7 +50,7 @@ class Link:
     linked_by: str                      # model: the grounding call chose the passage
     cell: str | None = None             # local cell identity within segment, only with measured geometry
     precision: str = "segment"
-    location: dict | None = None        # Article only: the value's one printing, {spans: [{segment, start, end}], raw}
+    location: dict | None = None        # Article only: located printings, {spans: [{segment, start, end}], raw, alternatives?}
     context: tuple[dict, ...] = ()      # ranges attributing the value to its record, or the other half of a split word
 
 

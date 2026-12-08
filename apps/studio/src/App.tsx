@@ -825,7 +825,7 @@ export function DocumentWorkspace({
     const seq = selection.select(routedKey, true, routedExtractionId)
     return () => selection.consume(seq)
   }, [selection, routedKey, routedExtractionId])
-  const selectMark = useCallback((keys: string[]) => {
+  const selectMark = useCallback((keys: string[], element?: HTMLElement) => {
     const published = selection.snapshot().marks
     if (!published || published.extractionId !== inspectedAttempt?.extractionId) return
     // Prefer the chosen part or its correction when a passage supports several values.
@@ -835,22 +835,40 @@ export function DocumentWorkspace({
     if (!key) return
     setRailOpen(true)
     setRailView('results')
-    selection.select(key, false, published.extractionId, keys)
+    const occurrenceId = element?.dataset.occurrenceId
+    const anchorId = element?.dataset.evidenceAnchorId ?? element?.dataset.valueAnchorId
+    const textSpans = element?.dataset.textSpans
+    selection.select(key, false, published.extractionId, keys, (occurrenceId || anchorId || textSpans) ? {
+      ...(occurrenceId ? { occurrenceId } : {}),
+      ...(anchorId ? { anchorId } : {}),
+      ...(textSpans ? { textSpans } : {}),
+    } : undefined)
   }, [selection, inspectedAttempt?.extractionId])
   const selectPdfEvidence = useEvidenceOverlays({
     containerRef, viewer: pdfViewer, parsedDocument: inspectionDocument, markdown: inspectionSource?.markdown ?? documentMarkdown,
     extractionId: inspectedAttempt?.extractionId ?? null, selection, onSelect: selectMark,
     active: effectiveRailOpen && railView === 'results', marksShown, overviewRef: evidenceOverviewRef,
   })
-  const selectEvidenceAnchor = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink) => {
+  const selectEvidenceAnchor = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink & { targetSpans?: readonly { segment: string; start: number; end: number }[] }) => {
     const container = markdownContainerRef.current
-    const candidates = container ? [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')]
+    const byAnchor = container ? [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')]
       .filter(element => element.dataset.evidenceAnchorId === anchor.anchor_id) : []
+    const targetSpanKeys = link?.targetSpans?.map(span => `${span.segment}:${span.start}:${span.end}`) ?? []
+    const candidates = byAnchor.length || !targetSpanKeys.length || !container
+      ? byAnchor
+      : [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id][data-text-spans]')]
     // Several values can mark different words of one anchor. Follow this link's value, not the first word.
     const path = container && link ? JSON.stringify(link.resultPath) : null
-    const keys = new Set(path ? selection.snapshot().marks?.savedLinks.filter(saved => saved.link.evidenceAnchorId === anchor.anchor_id
+    const keys = new Set(path ? selection.snapshot().marks?.savedLinks.filter(saved =>
+      (saved.link.evidenceAnchorId === anchor.anchor_id || (targetSpanKeys.length > 0 && saved.link.resultPath))
       && JSON.stringify(saved.link.resultPath) === path).map(saved => saved.key) : [])
-    const mark = candidates.find(element => (JSON.parse(element.dataset.hoverKeys ?? '[]') as string[]).some(key => keys.has(key))) ?? candidates[0]
+    const byKey = candidates.filter(element => (JSON.parse(element.dataset.hoverKeys ?? '[]') as string[]).some(key => keys.has(key)))
+    const mark = (targetSpanKeys.length > 0
+      ? byKey.find(element => {
+          const spans = element.dataset.textSpans ? JSON.parse(element.dataset.textSpans) as string[] : []
+          return targetSpanKeys.some(span => spans.includes(span))
+        })
+      : undefined) ?? byKey[0] ?? candidates[0]
     if (documentView === 'markdown' && container && mark) scrollWithinPane(container, mark)
     else {
       setDocumentView('pdf')
@@ -1291,7 +1309,7 @@ export function DocumentWorkspace({
               {/* One group, so a narrow pane wraps both to the next row together, still at the far end. */}
               <div className="view-controls ml-auto flex shrink-0 items-center gap-2">
               <button type="button" aria-label="Highlight everything" title="Highlight everything" aria-pressed={marksShown} onClick={() => sendHighlight({ type: 'toggle' })}
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent aria-pressed:text-ink">
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink aria-pressed:text-ink">
                 <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Highlight everything</span>
               </button>
               <SegmentedControl aria-label="Document view" value={documentView} onChange={setDocumentView}

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { Button, phaseLabels } from '../ui'
 import { guidedWorkflow } from './guidedWorkflow'
+import { useNow } from './ingestionEstimate'
 import ProjectExportDialog from './ProjectExportDialog'
 import type { ProjectContext } from './transport'
 
@@ -32,7 +33,12 @@ export default function ProjectStatus({
   onContinue: (() => void) | null
   batch?: ProjectBatchActions | null
 }) {
-  const workflow = guidedWorkflow(summary, { sourcesInFlight })
+  const hasRunningEstimate = Boolean(
+    summary.runningBatch?.estimatedCompletionAt &&
+    summary.runningBatch.estimateBasis !== 'paused',
+  )
+  const nowMs = useNow(hasRunningEstimate, 15_000)
+  const workflow = guidedWorkflow(summary, { sourcesInFlight, nowMs })
   const next = workflow.next
   // The approved template's batch: its steps, or a finished project, are this page's.
   const here = batch !== null && summary.schemaStabilised && summary.currentSchemaRevisionId !== null

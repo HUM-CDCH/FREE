@@ -1,4 +1,4 @@
-import type { ReactNode, RefObject } from 'react'
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react'
 
 export type ChatDrawerProps = {
   open: boolean
@@ -24,12 +24,56 @@ export type ChatDrawerProps = {
 /** The rail's conversation: a composer line at rest; sending opens a drawer of 40% of the rail with the conversation,
  *  a header and a collapse chevron. Collapsing hides, never discards. */
 export default function ChatDrawer({ open, onCollapse, onExpand, title, label, dot, actions, bar, composer, bodyRef, children, fill = false }: ChatDrawerProps) {
+  const drawerRef = useRef<HTMLDivElement | null>(null)
+  const prevClientHeightRef = useRef<number | null>(null)
+
+  useLayoutEffect(() => {
+    const body = open ? bodyRef?.current : null
+    const drawer = drawerRef.current
+    if (!body) {
+      prevClientHeightRef.current = null
+      return
+    }
+    prevClientHeightRef.current = body.clientHeight
+
+    const syncStickyScroll = (grew: boolean) => {
+      const target = bodyRef?.current
+      if (!target) return
+      const prev = prevClientHeightRef.current
+      const current = target.clientHeight
+      const shrink = prev !== null ? Math.max(0, prev - current) : 0
+      if (grew || shrink > 0) {
+        const distanceFromBottom = target.scrollHeight - target.scrollTop - current - shrink
+        if (distanceFromBottom <= STICKY_THRESHOLD_PX) {
+          target.scrollTop = target.scrollHeight
+        }
+      }
+      prevClientHeightRef.current = current
+    }
+
+    const onComposerResize = (event: Event) => {
+      const delta = (event as CustomEvent<{ delta?: number }>).detail?.delta ?? 0
+      syncStickyScroll(delta > 0)
+    }
+
+    drawer?.addEventListener('composer-resize', onComposerResize)
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => syncStickyScroll(false))
+      observer.observe(body)
+    }
+    return () => {
+      drawer?.removeEventListener('composer-resize', onComposerResize)
+      observer?.disconnect()
+    }
+  }, [bodyRef, open])
+
   // A bar (a proposal's review, a guided step) can be taller than 40% of the rail leaves it: the drawer then takes its
   // content's height, up to 75%, and the conversation scrolls, so the bar is never drawn under the composer.
-  const height = !open ? '' : bar ? 'max-h-[75%]' : 'h-[40%] min-h-48'
+  const height = !open ? '' : bar ? 'max-h-[75%]' : 'min-h-[max(40%,12rem)] max-h-[75%]'
   if (fill)
     return (
-      <section aria-label={title} className="flex min-h-0 flex-1 flex-col bg-chat">
+      <section ref={drawerRef} aria-label={title} className="flex min-h-0 flex-1 flex-col bg-chat">
         {actions && <div className="flex shrink-0 items-center justify-end gap-1.5 px-4 pt-1.5">{actions}</div>}
         {/* Messages scrolled up fade out over the top padding, so no line is cut flush against what stands above. */}
         <div ref={bodyRef} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3.5 py-4 [mask-image:linear-gradient(to_bottom,transparent,black_1rem)]">{children}</div>
@@ -39,7 +83,7 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
       </section>
     )
   return (
-    <div className={`flex shrink-0 flex-col border-t border-line bg-surface-muted ${height}`}>
+    <div ref={drawerRef} className={`flex shrink-0 flex-col border-t border-line bg-surface-muted ${height}`}>
       {open && (
         <section aria-label="Conversation" className="flex min-h-0 flex-1 flex-col">
           {/* At the 264px rail the title gives way (truncates) and the collapse control keeps its width. */}
@@ -53,7 +97,7 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
               </button>
             </div>
           </div>
-          <div ref={bodyRef} className={`scrollbar-subtle flex-1 overflow-y-auto px-4 py-2.5 ${bar ? 'min-h-16' : 'min-h-0'}`}>{children}</div>
+          <div ref={bodyRef} className="scrollbar-subtle min-h-16 flex-1 overflow-y-auto px-4 py-2.5">{children}</div>
           {bar}
         </section>
       )}
@@ -76,9 +120,11 @@ export function ChatComposer({ standalone = false, label, leading, children }: {
       {children != null ? (
         <div className="flex min-w-0 items-end gap-2">
           {leading}
-          <div className="chat-composer flex min-w-0 flex-1 items-end gap-2 rounded-[18px] border border-accent/50 bg-surface px-4 py-3 shadow-control focus-within:border-accent">{children}</div>
+          <div className="chat-composer flex min-w-0 flex-1 items-end gap-2 rounded-[18px] border border-accent/50 bg-surface pl-4 pr-2 py-2 shadow-control focus-within:border-accent">{children}</div>
         </div>
       ) : leading}
     </div>
   )
 }
+
+const STICKY_THRESHOLD_PX = 24

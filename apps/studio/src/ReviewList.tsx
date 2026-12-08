@@ -117,12 +117,22 @@ export default function ReviewList({
     const place = article ? null : item.record?.label ?? 'Document'
     const reason = row.kind === 'to-check' && checkFirst(row) ? reviewReason(row) : null
     const early = Boolean(item.early && !reason)
+    const caveatPill = reason?.caveat
+      ? {
+          text: reason.short,
+          tone: (reason.short === 'no signal' || reason.short === 'checks unavailable' ? 'neutral' : 'stale') as 'neutral' | 'stale',
+        }
+      : undefined
     // Amber is the rail's colour for "look again"; the three steps also differ without it: filled with a solid edge,
     // unfilled with a dashed edge, plain.
     const tone = `border-t border-line/60 border-l-[3px] first:border-t-0 ${!reason ? 'border-l-transparent'
       : reason.caveat ? 'border-l-stale [border-left-style:dashed]' : 'border-l-stale bg-stale-soft'}`
     // Its record is said on the row's own name line, so no line of its own stands between two values.
-    return render({ ...row, ...(place ? { place } : {}), ...(early ? { early: true as const } : {}) }, undefined, tone)
+    return render(
+      { ...row, ...(place ? { place } : {}), ...(early ? { early: true as const } : {}), ...(caveatPill ? { caveatPill } : {}) },
+      undefined,
+      tone,
+    )
   })
   const earlyShown = order?.priority
     ? prioritized.filter((item) => item.early && !checkFirst(item.row) && item.row.kind === 'to-check').length

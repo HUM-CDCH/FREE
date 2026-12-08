@@ -7,7 +7,7 @@ import { refuseUnsupportedCalculations } from './calculation-compatibility.js'
  * different one under the same identity conflicts. Every successful admission uses durable execution.
  */
 
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { Error as DBOSErrors } from '@dbos-inc/dbos-sdk'
 import {
@@ -22,7 +22,7 @@ import {
   type DatabaseTransaction,
 } from 'db'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from './batch.js'
-import { DURABLE_EXTRACTION_PROTOCOL, durableStatus } from './durable-contract.js'
+import { durableStatus } from './durable-contract.js'
 import type { ExtractionExecution } from './dependencies.js'
 import { ExtractionError } from './errors.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
@@ -34,7 +34,7 @@ import {
   type ExtractionMethodIntent,
 } from './extraction-method.js'
 import { documentAttempts } from './postgres-attempts.js'
-import { readBatchForResearcher, snapshot } from './postgres-batches.js'
+import { batchSelectionId, readBatchForResearcher, snapshot } from './postgres-batches.js'
 import { ownsResearcherExtraction } from './postgres-ownership.js'
 import { refuseRecordScope, storedRecordScope } from './record-scope.js'
 import { type RecordScope } from './schema.js'
@@ -76,22 +76,6 @@ function batchMethod(input: Pick<ScheduleBatchInput, 'strategy' | 'method'>): Ex
   return method
 }
 
-function selectionId(input: ScheduleBatchInput, method: ExtractionMethodIntent): string {
-  const hash = createHash('sha256')
-    .update(JSON.stringify([
-      DURABLE_EXTRACTION_PROTOCOL,
-      input.projectContextId,
-      input.schemaRevisionId,
-      input.strategy,
-      canonicalIds(input.sourceDocumentIds),
-      // The active method in its canonical form: an equal selection with another method is another batch, and
-      // settings for the other strategy never enter it.
-      method,
-    ]))
-    .digest('hex')
-  const variant = (['8', '9', 'a', 'b'] as const)[parseInt(hash[16]!, 16) & 3]
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`
-}
 /** A batch member's Extraction ID: a replayed batch admission reproduces its members. */
 function batchMemberExtractionId(batchExtractionId: string, sourceDocumentId: string): string {
   return stableUuid('batch-member-extraction', stableJson([batchExtractionId, sourceDocumentId]))
@@ -288,7 +272,7 @@ export async function admitBatchExtraction(
 ): Promise<ScheduleBatchResult | null> {
   const method = batchMethod(input)
   const batchExtractionId =
-    input.repetition === 'create-new' ? randomUUID() : selectionId(input, method)
+    input.repetition === 'create-new' ? randomUUID() : batchSelectionId({ ...input, method })
   const selected = canonicalIds(input.sourceDocumentIds)
   /** An equal selection committed first: it answers this request when it is this selection with this method. */
   const replayedBatch = async (error?: unknown): Promise<ScheduleBatchResult> => {

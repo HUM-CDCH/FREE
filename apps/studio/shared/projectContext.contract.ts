@@ -69,6 +69,8 @@ export const projectContextActivitySummarySchema = z
       .object({
         completedMemberCount: nonNegativeCount,
         memberCount: nonNegativeCount,
+        estimatedCompletionAt: timestamp.nullable().optional(),
+        estimateBasis: z.enum(['progress', 'calibration', 'fallback', 'paused']).optional(),
       })
       .strict()
       .nullable(),

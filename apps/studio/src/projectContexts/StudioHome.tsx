@@ -8,6 +8,7 @@ import { PinGlyph } from '../ui/icons'
 import type { ProjectContextActivityEvent } from './transport'
 import PlusIcon from '../PlusIcon'
 import { CreateProjectModal } from './CreateProjectModal'
+import { formatWait, runningBatchRemainingMs, useNow } from './ingestionEstimate'
 import { useProjectContexts } from './useProjectContexts'
 
 const phases = [
@@ -239,6 +240,13 @@ export function StudioHome({
   const searching = Boolean(needle)
   const [page, setPage] = useState(0)
   const viewport = useRef<HTMLDivElement>(null)
+  const hasRunningBatch = projects.some((project) =>
+    Boolean(
+      project.summary.runningBatch?.estimatedCompletionAt &&
+      project.summary.runningBatch.estimateBasis !== 'paused',
+    ),
+  )
+  const now = useNow(hasRunningBatch, 15_000)
   const scrollToTop = () => viewport.current?.scrollTo({ top: 0 })
   const lastProjectPage = Math.max(0, Math.ceil(projects.length / PAGE_SIZE) - 1)
   const pageStart = Math.min(page, lastProjectPage) * PAGE_SIZE
@@ -404,6 +412,12 @@ export function StudioHome({
                         phase={project.summary.phase}
                         tone={summaryTone(project.summary)}
                         running={project.summary.runningBatch ?? undefined}
+                        runningEta={(() => {
+                          const remaining = runningBatchRemainingMs(project.summary.runningBatch, now)
+                          return remaining !== null && remaining > 0
+                            ? `${formatWait(remaining)} left`
+                            : undefined
+                        })()}
                       />
                       <span className="hidden text-[11px] text-ink-faint @2xl:block">
                         <time dateTime={project.summary.lastActivityAt}>

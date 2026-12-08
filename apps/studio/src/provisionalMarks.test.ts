@@ -22,9 +22,22 @@ it('shows an exact unique text match as a display-only preview without changing 
   ])
   expect(saved).toEqual(before)
 })
-it('never guesses an absent, repeated, partial-token or paraphrased location',()=>{
-  for(const texts of [['Absent'],['Unique title','Unique title'],['Unique title and Unique title'],['Unique titles'],['unique title']])
+it('never guesses an absent, partial-token or paraphrased location',()=>{
+  for(const texts of [['Absent'],['Unique titles'],['unique title'],['e\u0301Unique title'],['Unique title\u0301']])
     expect(provisionalMarks(source(texts),[value()])).toEqual([])
+  expect(provisionalMarks(source(['cafe\u0301s']),[value({modelValue:'cafe\u0301'})])).toEqual([])
+})
+it('marks all repeated occurrences across anchors (capped at 64) and dedupes within an anchor',()=>{
+  expect(provisionalMarks(source(['Unique title','Unique title']),[value()]).map(m=>m.link.evidenceAnchorId)).toEqual(['a0','a1'])
+  expect(provisionalMarks(source(['Unique title and Unique title']),[value()]).map(m=>m.link.evidenceAnchorId)).toEqual(['a0'])
+  const many=Array.from({length:70},()=>'Unique title')
+  expect(provisionalMarks(source(many),[value()])).toHaveLength(64)
+})
+it('requires at least 3 Unicode code points after trimming',()=>{
+  for(const short of ['a','ab','  ab  ','😀😁'])
+    expect(provisionalMarks(source([short]),[value({modelValue:short})])).toEqual([])
+  for(const ok of ['abc','  abc  ','😀😁😂'])
+    expect(provisionalMarks(source([ok.trim()]),[value({modelValue:ok})])).toHaveLength(1)
 })
 it('leaves completed, already linked, edited and missing values alone',()=>{
   for(const change of [{grounding:'ungrounded'},{links:[{resultPath:['records',0,'title'],evidenceAnchorId:'elsewhere'}]},

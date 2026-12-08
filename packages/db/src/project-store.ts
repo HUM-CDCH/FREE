@@ -273,7 +273,7 @@ export type ProjectContextActivitySummary = {
   /** Some Source Document's latest Extraction on the Current Schema Revision is reviewed: it has been piloted. */
   currentSchemaRevisionReviewed: boolean
   lastActivityAt: Date
-  runningBatch: { completedMemberCount: number; memberCount: number } | null
+  runningBatch: { batchExtractionId: string; completedMemberCount: number; memberCount: number } | null
 }
 
 export type ProjectContextListItem = ProjectContextSummary & {
@@ -1800,6 +1800,7 @@ export function createResearcherProjectStore(
             currentSchemaRevisionReviewed: state.currentRevisionReviewed,
             lastActivityAt: state.lastActivityAt,
             runningBatch: state.runningBatch && {
+              batchExtractionId: state.runningBatch.id,
               completedMemberCount: state.runningBatch.completedMemberCount,
               memberCount: state.runningBatch.memberCount,
             },
@@ -3072,4 +3073,89 @@ export function createInternalProjectWorkerStore(
       })
     },
   }
+}
+
+export type BatchEstimateTargetDocument = Readonly<{
+  sourceDocumentId: string
+  sourceRepresentationRevisionId: string
+  artifactReference: string
+  artifactSha256: string
+}>
+
+export type BatchEstimateTargets =
+  | { status: 'missing_schema' | 'missing_document' }
+  | {
+      status: 'ok'
+      schemaRevision: {
+        schemaRevisionId: string
+        recordScope: RecordScope | null
+        stabilised: boolean
+      }
+      documents: readonly BatchEstimateTargetDocument[]
+    }
+
+/** Resolves an owned Project Context's target Schema Revision and current Source Representation Revisions for batch duration estimation. */
+export async function readBatchEstimateTargets(
+  researcherAccountId: string,
+  projectContextId: string,
+  schemaRevisionId: string,
+  sourceDocumentIds: readonly string[],
+  database: Database = db,
+): Promise<BatchEstimateTargets | null> {
+  return database.transaction(async (transaction) => {
+    const { orm } = transaction
+    if (!(await ownsProjectContext(orm, researcherAccountId, projectContextId))) return null
+    const schema = await ownedSchemaRevision(transaction, researcherAccountId, projectContextId, schemaRevisionId)
+    if (!schema) return { status: 'missing_schema' }
+    if (sourceDocumentIds.length === 0)
+      return {
+        status: 'ok',
+        schemaRevision: {
+          schemaRevisionId: schema.id,
+          recordScope: storedRecordScope(schema.recordScope),
+          stabilised: schema.stabilisedAt != null,
+        },
+        documents: [],
+      }
+    const ownedDocs = await orm.public.SourceDocument.where((doc) => doc.id.in([...sourceDocumentIds]))
+      .where({ projectContextId })
+      .select('id')
+      .all()
+    if (ownedDocs.length !== new Set(sourceDocumentIds).size) return { status: 'missing_document' }
+    const revisions = await orm.public.SourceRepresentationRevision.where((rev) =>
+      rev.sourceDocumentId.in([...sourceDocumentIds]),
+    )
+      .select('id', 'sourceDocumentId', 'revisionNumber', 'artifactReference', 'artifactSha256')
+      .all()
+    const currentByDoc = new Map<string, (typeof revisions)[number]>()
+    for (const rev of revisions) {
+      const existing = currentByDoc.get(rev.sourceDocumentId)
+      if (
+        !existing ||
+        rev.revisionNumber > existing.revisionNumber ||
+        (rev.revisionNumber === existing.revisionNumber && rev.id > existing.id)
+      )
+        currentByDoc.set(rev.sourceDocumentId, rev)
+    }
+    const documents: BatchEstimateTargetDocument[] = []
+    for (const sourceDocumentId of sourceDocumentIds) {
+      const rev = currentByDoc.get(sourceDocumentId)
+      if (!rev) return { status: 'missing_document' }
+      documents.push({
+        sourceDocumentId,
+        sourceRepresentationRevisionId: rev.id,
+        artifactReference: rev.artifactReference,
+        artifactSha256: rev.artifactSha256,
+      })
+    }
+    return {
+      status: 'ok',
+      schemaRevision: {
+        schemaRevisionId: schema.id,
+        recordScope: storedRecordScope(schema.recordScope),
+        stabilised: schema.stabilisedAt != null,
+      },
+      documents,
+    }
+  })
 }

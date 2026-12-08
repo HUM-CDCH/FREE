@@ -57,4 +57,19 @@ describe('PhaseProgress', () => {
     const current = segments()[2]
     expect(current.style.background).toContain('73.8')
   })
+
+  it('appends an optional ETA with truncation while keeping the member count on the right', () => {
+    render(
+      <PhaseProgress
+        phase="batch"
+        tone="running"
+        running={{ completedMemberCount: 3, memberCount: 8 }}
+        runningEta="about 6 min left"
+      />,
+    )
+
+    const label = screen.getByText('Extraction running · about 6 min left')
+    expect(label).toHaveClass('truncate')
+    expect(screen.getByText('3 / 8')).toBeInTheDocument()
+  })
 })

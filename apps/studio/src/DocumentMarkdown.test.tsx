@@ -522,4 +522,66 @@ describe('saved value spans in Markdown', () => {
     expect(onSelect).toHaveBeenCalledWith([fallbackKey], context)
     expect(screen.getByLabelText('Parsed Markdown').textContent).toBe(source.markdown)
   })
+
+  it('marks location.alternatives across spans and distinguishes current vs sibling occurrence', () => {
+    const height = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(100)
+    try {
+      const overview = { current: window.document.createElement('div') }
+      const source = fixture()
+      const first = Array.from(passage.slice(0, passage.indexOf('Paris'))).length
+      const repeatedLink: EvidenceLink = {
+        resultPath: ['place'],
+        evidenceAnchorId: anchorId,
+        location: {
+          textSpans: spans(first, first + 5),
+          alternatives: [spans(second, second + 5)],
+          raw: 'Paris',
+        },
+      }
+      const occurrences = [
+        { key: valueKey, index: 0, total: 2, anchorId, spans: spans(first, first + 5) },
+        { key: valueKey, index: 1, total: 2, anchorId, spans: spans(second, second + 5) },
+      ]
+      const onSelect = vi.fn()
+      const { rerender } = render(<TestMarkdown {...source} overviewRef={overview} marks={{
+        describe: descriptions,
+        selected: valueKey,
+        onSelect,
+        savedLinks: [{ key: valueKey, link: repeatedLink }],
+        occurrences,
+        currentOccurrence: 0,
+      }} />)
+      const m1 = screen.getByRole('button', { name: 'place: Paris, occurrence 1 of 2' })
+      const m2 = screen.getByRole('button', { name: 'place: Paris, occurrence 2 of 2' })
+      expect(m1).toHaveClass('selected', 'current')
+      expect(m1).toHaveAttribute('aria-current', 'true')
+      expect(m2).toHaveClass('selected')
+      expect(m2).not.toHaveClass('current')
+      expect(m2).not.toHaveAttribute('aria-current')
+
+      const ticks = [...overview.current.querySelectorAll('.evidence-tick')]
+      expect(ticks).toHaveLength(2)
+      expect(ticks[0]).toHaveClass('selected', 'current')
+      expect(ticks[1]).toHaveClass('selected')
+      expect(ticks[1]).not.toHaveClass('current')
+
+      fireEvent.click(m2)
+      expect(onSelect).toHaveBeenCalledWith([valueKey], m2)
+
+      rerender(<TestMarkdown {...source} overviewRef={overview} marks={{
+        describe: descriptions,
+        selected: valueKey,
+        onSelect,
+        savedLinks: [{ key: valueKey, link: repeatedLink }],
+        occurrences,
+        currentOccurrence: 1,
+      }} />)
+      expect(m1).not.toHaveClass('current')
+      expect(m1).not.toHaveAttribute('aria-current')
+      expect(m2).toHaveClass('current')
+      expect(m2).toHaveAttribute('aria-current', 'true')
+    } finally {
+      height.mockRestore()
+    }
+  })
 })

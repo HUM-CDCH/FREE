@@ -233,7 +233,26 @@
    "verbatim": true,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s1",
+      "start": 38,
+      "end": 45
+     }
+    ],
+    "raw": "per 100",
+    "alternatives": [
+     [
+      {
+       "segment": "p1_s1",
+       "start": 65,
+       "end": 72
+      }
+     ]
+    ]
+   }
   },
   {
    "path": [
