@@ -13,6 +13,8 @@ import RightRail from './RightRail'
 import DocumentHistory from './DocumentHistory'
 import ValueHistory from './ValueHistory'
 import type { RailView } from './RightRail'
+import type { CompareEvidenceContext, CompareOpenRequest } from './ExtractionCompareView'
+import type { DocumentCompareRoute } from './projectNavigation'
 import { useDurableCurrentSchemaRevision } from './useCurrentSchemaRevision'
 import { templateRunBlocker } from './currentSchemaRevision'
 import { SchemaSaveStatus } from './SchemaSaveStatus'
@@ -190,6 +192,10 @@ export type DocumentWorkspaceProps = {
    *  picker opened this document: the schema is built toward a pilot round, so the chat offers no run of this
    *  document alone. */
   fromSchemaBuilder?: boolean
+  /** Pre-seeded comparison request when navigated from Batch Compare or Grid superseded row. */
+  initialCompare?: CompareOpenRequest | null
+  routedCompare?: DocumentCompareRoute | null
+  onCompareRouteChange?: (compare: DocumentCompareRoute | null, replace?: boolean) => void
   onNavigate?: (route: NavigableRoute) => void
   /** Fired once a review is finalized (accepted) on this Extraction: this
    *  can move the project's workflow phase (extract -> validate), so the
@@ -211,6 +217,22 @@ export type DocumentWorkspaceProps = {
 
 /** An admission refusal useExtraction reported through `onMethodChanged`: nothing was started. */
 type RunRefusal = { message: string; code: string }
+
+function toCompareOpenRequest(compare: DocumentCompareRoute): CompareOpenRequest {
+  return compare.mode === 'runs'
+    ? {
+        mode: 'runs',
+        baselineExtractionId: compare.baselineExtractionId,
+        targetExtractionId: compare.targetExtractionId,
+        baselineCut: compare.baselineCut,
+        targetCut: compare.targetCut,
+      }
+    : {
+        mode: 'template',
+        fromRevisionId: compare.fromRevisionId,
+        toRevisionId: compare.toRevisionId,
+      }
+}
 
 
 export function DocumentWorkspace({
@@ -239,6 +261,9 @@ export function DocumentWorkspace({
   projectName = null,
   automaticRenameTimeoutMs = 20_000,
   fromSchemaBuilder = false,
+  initialCompare = null,
+  routedCompare = null,
+  onCompareRouteChange,
   onNavigate,
   project = null,
   onReviewFinalized,
@@ -366,7 +391,36 @@ export function DocumentWorkspace({
   const [railOpen, setRailOpen] = useState(true)
   const [railWidth, setRailWidth] = useState<number | null>(null)
   const railElement = useRef<HTMLElement>(null)
-  const [railView, setRailView] = useState<RailView>(() => routedValue ? 'results' : 'chat')
+  const [railView, setRailView] = useState<RailView>(() => initialCompare ? 'compare' : routedValue ? 'results' : 'chat')
+  const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(initialCompare ?? null)
+  const [seenInitialCompare, setSeenInitialCompare] = useState(initialCompare)
+  const [seenRoutedCompareKey, setSeenRoutedCompareKey] = useState<string | null>(() =>
+    routedCompare ? JSON.stringify(routedCompare) : null,
+  )
+  const routedCompareKey = routedCompare ? JSON.stringify(routedCompare) : null
+  if (routedCompareKey !== seenRoutedCompareKey) {
+    setSeenRoutedCompareKey(routedCompareKey)
+    if (routedCompare) {
+      setCompareRequest(toCompareOpenRequest(routedCompare))
+      setRailOpen(true)
+      setRailView('compare')
+    } else if (railView === 'compare') {
+      setRailView(persistedExtraction ? 'results' : 'chat')
+    }
+  } else if (initialCompare !== seenInitialCompare) {
+    setSeenInitialCompare(initialCompare)
+    if (initialCompare) {
+      setCompareRequest(initialCompare)
+      setRailOpen(true)
+      setRailView('compare')
+    }
+  }
+  const [rerunOrigin, setRerunOrigin] = useState<{ previousId: string; targetId: string | null } | null>(null)
+  const [seenRerunDoc, setSeenRerunDoc] = useState(sourceDocumentId ?? null)
+  if ((sourceDocumentId ?? null) !== seenRerunDoc) {
+    setSeenRerunDoc(sourceDocumentId ?? null)
+    setRerunOrigin(null)
+  }
   // The History tab follows one value when set, until "Whole document"; it belongs to the document it was opened on.
   const [valueScope, setValueScope] = useState<{ sourceDocumentId: string; extractionId: string; valueId: string; name: string } | null>(null)
   const [selectedInspectionId, setSelectedInspectionId] = useState<string | null>(persistedExtraction?.extractionId ?? null)
@@ -821,6 +875,7 @@ export function DocumentWorkspace({
   // The Current Schema Revision is the acknowledged durable revision; unsaved
   // editor changes never move it, so they cannot mark a result as previous.
   const acknowledgedRevision = schemaSnap.save?.acknowledged ?? extractionSchema
+  const savedDraft = schemaSnap.save?.status === 'saved' ? schemaSnap.draft : null
   const currentSchemaRevision = useMemo(
     () => acknowledgedRevision
       ? {
@@ -828,9 +883,10 @@ export function DocumentWorkspace({
           revisionNumber: acknowledgedRevision.revisionNumber,
           extractionSchemaId: acknowledgedRevision.extractionSchemaId,
           recordScope: acknowledgedRevision.recordScope,
+          definition: savedDraft,
         }
       : null,
-    [acknowledgedRevision],
+    [acknowledgedRevision, savedDraft],
   )
 
   const latestAttempt = extraction.attempt
@@ -870,11 +926,32 @@ export function DocumentWorkspace({
   const newerExtraction = pinnedAttempt ? latestAttempt
     : newestExtraction && !newestHere && newestExtraction.extractionId !== inspectedAttempt?.extractionId ? newestExtraction : null
   const [retainedSource,setRetainedSource]=useState<{id:string;source:PinnedExtractionSource}|null>(null)
+  const [comparePinnedSource, setComparePinnedSource] = useState<{ extractionId: string; source: PinnedExtractionSource } | null>(null)
+  const [compareFocusAnchorId, setCompareFocusAnchorId] = useState<string | null>(null)
+  const [seenCompareRep, setSeenCompareRep] = useState(sourceRepresentationId)
+  if (sourceRepresentationId !== seenCompareRep) {
+    setSeenCompareRep(sourceRepresentationId)
+    if (comparePinnedSource !== null) setComparePinnedSource(null)
+    if (compareFocusAnchorId !== null) setCompareFocusAnchorId(null)
+  }
+  if (railView !== 'compare') {
+    if (comparePinnedSource !== null) setComparePinnedSource(null)
+    if (compareFocusAnchorId !== null) setCompareFocusAnchorId(null)
+  }
+  const compareSourceCacheRef = useRef(new Map<string, PinnedExtractionSource>())
+  const compareSourceRequestRef = useRef<{ seq: number; controller: AbortController } | null>(null)
+  const compareSourceSeqRef = useRef(0)
+  const pendingCompareHighlightRef = useRef<{
+    extractionId: string | null
+    anchorId: string
+    link?: EvidenceLink
+  } | null>(null)
   const [durableReviewProgress,setDurableReviewProgress]=useState<DurableReviewProgress|null>(null)
   const onPinnedDocument=useCallback((id:string,source:PinnedExtractionSource|null)=> {
     setRetainedSource(previous=>source?{id,source}:previous?.id===id?null:previous)
   },[])
-  const inspectionSource=retainedSource?.id===inspectedAttempt?.extractionId?retainedSource?.source:null
+  const activeCompareSource = railView === 'compare' ? comparePinnedSource : null
+  const inspectionSource=activeCompareSource?.source??(retainedSource?.id===inspectedAttempt?.extractionId?retainedSource?.source:null)
   const inspectionDocument=inspectionSource?.document??parsedDocument
   const inspectionReadOnly = Boolean(inspectedAttempt && latestAttempt && inspectedAttempt.extractionId !== latestAttempt.extractionId)
   // Results and the document pane talk through one channel: value requests go to Results; its marks and one-by-one's
@@ -948,11 +1025,151 @@ export function DocumentWorkspace({
     }
   }, [documentView, selectPdfEvidence, selection])
 
+  const locateCompareAnchor = useCallback(
+    (doc: ParsedDocument | null, anchorId: string, link?: EvidenceLink) => {
+      const anchor = doc?.evidence_index.anchors.find((entry) => entry.anchor_id === anchorId)
+      if (!anchor) return false
+      const currentMarkdown = inspectionSource?.markdown ?? documentMarkdown
+      if (documentView === 'markdown' && currentMarkdown && anchor.kind === 'text') {
+        setCompareFocusAnchorId(anchor.anchor_id)
+        return true
+      }
+      setCompareFocusAnchorId(null)
+      if (documentView === 'markdown') setDocumentView('pdf')
+      selectPdfEvidence(anchor, link)
+      return true
+    },
+    [documentMarkdown, documentView, inspectionSource?.markdown, selectPdfEvidence],
+  )
+
+  useEffect(() => {
+    if (railView !== 'compare') {
+      compareSourceRequestRef.current?.controller.abort()
+      compareSourceRequestRef.current = null
+      pendingCompareHighlightRef.current = null
+    }
+  }, [railView, sourceRepresentationId])
+
+  useEffect(() => {
+    const pending = pendingCompareHighlightRef.current
+    if (!pending || railView !== 'compare') return
+    const targetDoc =
+      pending.extractionId === null
+        ? parsedDocument
+        : comparePinnedSource?.extractionId === pending.extractionId
+          ? comparePinnedSource.source.document
+          : null
+    if (!targetDoc) return
+    pendingCompareHighlightRef.current = null
+    locateCompareAnchor(targetDoc, pending.anchorId, pending.link)
+  }, [comparePinnedSource, locateCompareAnchor, parsedDocument, railView])
+
+  const handleCompareEvidence = useCallback(
+    (
+      anchorId: string,
+      _occurrenceIds?: readonly string[],
+      link?: EvidenceLink,
+      context?: CompareEvidenceContext,
+    ) => {
+      const reqSeq = ++compareSourceSeqRef.current
+      compareSourceRequestRef.current?.controller.abort()
+      const needsHistoricalSource =
+        Boolean(context?.extractionId) &&
+        (context?.currentSource === false ||
+          (parsedDocument !== null && !parsedDocument.evidence_index.anchors.some((entry) => entry.anchor_id === anchorId)))
+
+      if (!needsHistoricalSource || !context?.extractionId) {
+        compareSourceRequestRef.current = null
+        pendingCompareHighlightRef.current = null
+        setComparePinnedSource(null)
+        if (!locateCompareAnchor(parsedDocument, anchorId, link)) {
+          showToast('Could not locate that passage in the document.', { durationMs: 5000 })
+        }
+        return
+      }
+
+      const cached = compareSourceCacheRef.current.get(context.extractionId)
+      if (cached) {
+        compareSourceRequestRef.current = null
+        pendingCompareHighlightRef.current = { extractionId: context.extractionId, anchorId, link }
+        setComparePinnedSource({ extractionId: context.extractionId, source: cached })
+        return
+      }
+
+      const controller = new AbortController()
+      compareSourceRequestRef.current = { seq: reqSeq, controller }
+      void durableRequest<PinnedExtractionSource>(
+        `${durableRoot(context.extractionId)}/source`,
+        undefined,
+        controller.signal,
+      ).then(
+        (raw) => {
+          if (controller.signal.aborted || compareSourceSeqRef.current !== reqSeq) return
+          const decoded: PinnedExtractionSource = {
+            ...raw,
+            document: decodeParsedDocument(raw.document),
+          }
+          compareSourceCacheRef.current.set(context.extractionId, decoded)
+          pendingCompareHighlightRef.current = { extractionId: context.extractionId, anchorId, link }
+          setComparePinnedSource({ extractionId: context.extractionId, source: decoded })
+        },
+        () => {
+          if (controller.signal.aborted || compareSourceSeqRef.current !== reqSeq) return
+          showToast('Could not locate that passage in the document.', { durationMs: 5000 })
+        },
+      )
+    },
+    [locateCompareAnchor, parsedDocument, showToast],
+  )
+
+  const handleCompareRouteChange = useCallback(
+    (next: DocumentCompareRoute | null, explicitReplace?: boolean) => {
+      if (!onCompareRouteChange) return
+      const nextKey = next ? JSON.stringify(next) : null
+      if (nextKey === routedCompareKey) return
+      const replace = explicitReplace ?? (next !== null && routedCompareKey !== null)
+      setSeenRoutedCompareKey(nextKey)
+      onCompareRouteChange(next, replace)
+    },
+    [onCompareRouteChange, routedCompareKey],
+  )
+
+  const handleReviewField = useCallback(
+    (extractionId: string, valueId: string, cut?: SavedReviewCut) => {
+      compareSourceRequestRef.current?.controller.abort()
+      pendingCompareHighlightRef.current = null
+      setComparePinnedSource(null)
+      setCompareFocusAnchorId(null)
+      selection.select(valueId, true, extractionId)
+      setRailView('results')
+      const sameExtraction =
+        extractionId === inspectedAttempt?.extractionId &&
+        (cut?.snapshotVersion ?? null) === (inspectionCut?.snapshotVersion ?? null) &&
+        (cut?.feedbackVersion ?? null) === (inspectionCut?.feedbackVersion ?? null)
+      if (!sameExtraction) {
+        if (extractionId === persistedExtraction?.extractionId) setSelectedInspectionId(extractionId)
+        onOpenExtraction(extractionId, cut)
+      } else {
+        handleCompareRouteChange(null, false)
+      }
+    },
+    [
+      handleCompareRouteChange,
+      inspectedAttempt?.extractionId,
+      inspectionCut?.feedbackVersion,
+      inspectionCut?.snapshotVersion,
+      onOpenExtraction,
+      persistedExtraction?.extractionId,
+      selection,
+    ],
+  )
+
   /** Saves pending schema edits as the Current Schema Revision, reads the account's saved method again, then admits the
    *  run over the whole document: what admission pins is what was saved at the click (ADR 0015). A `method_changed` refusal
    *  re-reads once and retries; a second refusal starts nothing. A failed admission leaves the revision saved. */
   async function runExtraction() {
     if (savingForRun || !extraction.canRun || !sourceRepresentationCurrent) return
+    const priorExtractionId = latestAttempt?.extractionId ?? null
     admissionOrigin.current=routeExtractionId
     setSavingForRun(true)
     setRailOpen(true)
@@ -992,6 +1209,9 @@ export function DocumentWorkspace({
         }
         if (!stillHere()) return
         if (acknowledged) {
+          if (priorExtractionId && acknowledged.extractionId !== priorExtractionId) {
+            setRerunOrigin({ previousId: priorExtractionId, targetId: acknowledged.extractionId })
+          }
           // Finished when acknowledged, it has had its one completion toast (with "Review now") from onTerminal.
           if (acknowledged.executionStatus !== 'COMPLETED' && acknowledged.executionStatus !== 'FAILED')
             pendingReportRef.current = acknowledged.extractionId
@@ -1217,7 +1437,17 @@ export function DocumentWorkspace({
         documentHistory={sourceDocumentId ? (visible) => valueScope?.sourceDocumentId === sourceDocumentId
           ? <ValueHistory key={`${valueScope.extractionId}:${valueScope.valueId}`} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
             extractionId={valueScope.extractionId} valueId={valueScope.valueId} name={valueScope.name} visible={visible} refreshKey={historyRefreshKey}
-            shownExtractionId={inspectedAttempt?.extractionId ?? null} onOpen={openFromHistory} onBack={() => {
+            shownExtractionId={inspectedAttempt?.extractionId ?? null} onOpen={openFromHistory}
+            onCompare={(extractionId) => {
+              setCompareRequest({
+                mode: 'runs',
+                baselineExtractionId: extractionId,
+                targetExtractionId: inspectedAttempt?.extractionId ?? extractionId,
+                focusFieldId: undefined,
+              })
+              setRailView('compare')
+            }}
+            onBack={() => {
               setValueScope(null)
               // Its control leaves with it: focus stays in the History panel.
               requestAnimationFrame(() => document.getElementById('rail-panel-history')?.focus())
@@ -1225,7 +1455,34 @@ export function DocumentWorkspace({
           : <DocumentHistory key={sourceDocumentId} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
           visible={visible} refreshKey={historyRefreshKey}
           shown={inspectedAttempt ? { extractionId: inspectedAttempt.extractionId, cut: inspectionCut } : null}
-          currentSchemaRevision={currentSchemaRevision} onOpen={openFromHistory} /> : undefined}
+          currentSchemaRevision={currentSchemaRevision} onOpen={openFromHistory}
+          onCompare={(target) => {
+            setCompareRequest({
+              mode: 'runs',
+              baselineExtractionId: target.extractionId,
+              baselineCut: target.cut,
+              targetExtractionId: inspectedAttempt?.extractionId ?? target.extractionId,
+              targetCut: inspectionCut ?? undefined,
+            })
+            setRailView('compare')
+          }} /> : undefined}
+        projectContextId={projectContextId}
+        sourceDocumentId={sourceDocumentId ?? null}
+        extractionSchemaId={schemaSnap.extractionSchemaId}
+        onOpenExtraction={openFromHistory}
+        compareRequest={compareRequest}
+        onCompareRequest={setCompareRequest}
+        onCompareRouteChange={handleCompareRouteChange}
+        onCompareEvidence={handleCompareEvidence}
+        onReviewField={handleReviewField}
+        previousExtractionId={
+          rerunOrigin &&
+          latestAttempt &&
+          rerunOrigin.previousId !== latestAttempt.extractionId &&
+          (rerunOrigin.targetId === null || rerunOrigin.targetId === latestAttempt.extractionId)
+            ? rerunOrigin.previousId
+            : null
+        }
         currentSchemaRevision={currentSchemaRevision}
         runUnavailableReason={runUnavailableReason}
         sourceDocumentName={filename}
@@ -1458,7 +1715,7 @@ export function DocumentWorkspace({
                     rail is open. */}
                 {documentView === 'markdown' && (<>
                   <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
-                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} onSelect={selectMark} overviewRef={markdownOverviewRef} />
+                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={effectiveRailOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
                   </div>
                   {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
                   <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />

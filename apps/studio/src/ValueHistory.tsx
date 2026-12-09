@@ -29,7 +29,7 @@ function decisionWord(reading: Reading) {
 
 /** One value's latest reading in each Extraction of the document that read the same Source Representation, newest first,
  *  with the decision review shows and the name it had there. Read while the History tab is shown. */
-export default function ValueHistory({ projectContextId, sourceDocumentId, extractionId, valueId, name, visible, refreshKey, shownExtractionId, onOpen, onBack }: {
+export default function ValueHistory({ projectContextId, sourceDocumentId, extractionId, valueId, name, visible, refreshKey, shownExtractionId, onOpen, onCompare, onBack }: {
   projectContextId: string
   sourceDocumentId: string
   /** The Extraction whose value the history follows. */
@@ -41,6 +41,7 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
   refreshKey: string
   shownExtractionId: string | null
   onOpen: (extractionId: string) => void
+  onCompare?: (extractionId: string) => void
   onBack: () => void
 }) {
   const [history, setHistory] = useState<History | null>(null)
@@ -88,8 +89,13 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
                       reading.node.name !== name && `named ${reading.node.name}`].filter(Boolean).join(' · ')}
                   </span>
                 </span>
-                {shown ? <span className="shrink-0 text-compact font-semibold text-accent">Shown</span>
-                  : <Button aria-label={`Open Extraction of ${at(reading.createdAt)}`} onClick={() => { opened.current = reading.extractionId; onOpen(reading.extractionId) }}>Open</Button>}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onCompare && !shown && (
+                    <Button aria-label={`Compare Extraction of ${at(reading.createdAt)}`} onClick={() => onCompare(reading.extractionId)}>Compare</Button>
+                  )}
+                  {shown ? <span className="shrink-0 text-compact font-semibold text-accent">Shown</span>
+                    : <Button aria-label={`Open Extraction of ${at(reading.createdAt)}`} onClick={() => { opened.current = reading.extractionId; onOpen(reading.extractionId) }}>Open</Button>}
+                </div>
               </li>
             )
           })}

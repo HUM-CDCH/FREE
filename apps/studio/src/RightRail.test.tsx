@@ -675,4 +675,116 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     fireEvent.click(screen.getByRole('button', { name: 'Open edit' }))
     expect(onViewChange).toHaveBeenCalledWith('schema')
   })
+
+  it('portals Compare controls into the single RightRail header, offers contextual back, and preserves state on collapse', () => {
+    const onViewChange = vi.fn()
+    let view: RailView = 'results'
+    const rendered = render(
+      <RightRail
+        open
+        onToggle={vi.fn()}
+        view={view}
+        onViewChange={(next) => {
+          onViewChange(next)
+          view = next
+        }}
+        schema={testSchema()}
+        onClearDraft={vi.fn()}
+        extraction={{ ...defaultController, attempt }}
+        inspection={{ ...defaultInspection, attempt }}
+        currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+        sourceDocumentName="test.pdf"
+        sourceRepresentationId="source-representation"
+        onSelectEvidence={vi.fn()}
+        selection={createSelectionChannel()}
+        projectContextId="proj-1"
+        sourceDocumentId="document-1"
+        extractionSchemaId="schema-1"
+      />,
+    )
+
+    // Open Compare via Results mock prop so compareReturnView captures 'results'
+    act(() => {
+      results().onCompare!({ mode: 'runs', baselineExtractionId: 'ext-0', targetExtractionId: 'extraction-1' })
+    })
+    expect(onViewChange).toHaveBeenCalledWith('compare')
+    rendered.rerender(
+      <RightRail
+        open
+        onToggle={vi.fn()}
+        view="compare"
+        onViewChange={onViewChange}
+        schema={testSchema()}
+        onClearDraft={vi.fn()}
+        extraction={{ ...defaultController, attempt }}
+        inspection={{ ...defaultInspection, attempt }}
+        currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+        sourceDocumentName="test.pdf"
+        sourceRepresentationId="source-representation"
+        onSelectEvidence={vi.fn()}
+        selection={createSelectionChannel()}
+        projectContextId="proj-1"
+        sourceDocumentId="document-1"
+        extractionSchemaId="schema-1"
+      />,
+    )
+
+    // Single header: back button shows contextual "Results", portal holds mode group + Expand, no duplicate <h3>
+    expect(screen.getByRole('button', { name: 'Back to Results' })).toBeVisible()
+    expect(screen.getByRole('group', { name: 'Compare mode' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Expand' })).toBeVisible()
+    expect(screen.queryByRole('heading', { level: 3, name: 'Compare' })).not.toBeInTheDocument()
+
+    // Collapse & re-expand keeps #rail-panel-compare mounted
+    rendered.rerender(
+      <RightRail
+        open={false}
+        onToggle={vi.fn()}
+        view="compare"
+        onViewChange={onViewChange}
+        schema={testSchema()}
+        onClearDraft={vi.fn()}
+        extraction={{ ...defaultController, attempt }}
+        inspection={{ ...defaultInspection, attempt }}
+        currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+        sourceDocumentName="test.pdf"
+        sourceRepresentationId="source-representation"
+        onSelectEvidence={vi.fn()}
+        selection={createSelectionChannel()}
+        projectContextId="proj-1"
+        sourceDocumentId="document-1"
+        extractionSchemaId="schema-1"
+      />,
+    )
+    expect(document.getElementById('rail-panel-compare')).toBeInTheDocument()
+
+    rendered.rerender(
+      <RightRail
+        open
+        onToggle={vi.fn()}
+        view="compare"
+        onViewChange={onViewChange}
+        schema={testSchema()}
+        onClearDraft={vi.fn()}
+        extraction={{ ...defaultController, attempt }}
+        inspection={{ ...defaultInspection, attempt }}
+        currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+        sourceDocumentName="test.pdf"
+        sourceRepresentationId="source-representation"
+        onSelectEvidence={vi.fn()}
+        selection={createSelectionChannel()}
+        projectContextId="proj-1"
+        sourceDocumentId="document-1"
+        extractionSchemaId="schema-1"
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Results' }))
+    expect(onViewChange).toHaveBeenCalledWith('results')
+  })
+
+  it('defaults Compare contextual back button to Chat when mounted directly with no extraction', () => {
+    const onViewChange = vi.fn()
+    renderRail({ view: 'compare', onViewChange })
+    expect(screen.getByRole('button', { name: 'Back to chat' })).toBeVisible()
+  })
 })

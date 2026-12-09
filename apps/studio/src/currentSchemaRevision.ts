@@ -22,6 +22,7 @@ import {
 import { newSchemaTreeViolation } from './schemaEditorTree'
 import { sameSchemaDefinition } from './schemaDefinitionEquality'
 import { SchemaRevisionConflictError, trackSchemaWrite } from './schemaRevisions'
+import { preserveNodeIdsFromBase } from '../shared/schemaChanges'
 import type { SchemaModelContext } from './api'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
@@ -92,7 +93,10 @@ function normalizeSchemaDefinition(
 }
 
 function generatedDefinition(template: unknown, notes: readonly FieldNote[], base: SchemaDefinition | null): SchemaDefinition {
-  const definition = normalizeSchemaDefinition(templateToSchemaDefinition(template, notes))
+  const generated = templateToSchemaDefinition(template, notes)
+  const definition = normalizeSchemaDefinition(
+    base ? { ...generated, schemaNodes: preserveNodeIdsFromBase(generated.schemaNodes, base.schemaNodes) } : generated,
+  )
   if (!base) return definition
   const noteKey = (path: readonly string[], text: string) => JSON.stringify([...path, text.trim()])
   const researcherNotes = new Set<string>()
@@ -1301,7 +1305,11 @@ export function createSchemaEditorController(
 
     async confirmDefinition(definition) {
       writable()
-      await adoptGenerated(definition, null)
+      const baseNodes = draft?.schemaNodes ?? persistence.saveState()?.acknowledged.schemaNodes ?? null
+      const preserved = baseNodes
+        ? { ...definition, schemaNodes: preserveNodeIdsFromBase(definition.schemaNodes, baseNodes) }
+        : definition
+      await adoptGenerated(preserved, null)
       publish()
     },
     commit(mutator, message) {

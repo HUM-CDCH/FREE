@@ -801,4 +801,44 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       fireEvent.click(screen.getByRole('button', { name: 'Reload latest template' }))
     })
   })
+
+  it('offers Compare with previous run on Results ready after a re-run without logging a step to chat', async () => {
+    const onCompareWithPrevious = vi.fn()
+    const onShowView = vi.fn()
+    const schema = schemaWithFields()
+    let latest: RailChatProps['latest'] = {
+      extractionId: 'ext-new',
+      previousExtractionId: 'ext-prev',
+      schemaRevisionId: 'rev-1',
+      status: 'RUNNING',
+      progress: 'Reading',
+      toCheck: null,
+    }
+    function LiveRerun() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          latest={latest}
+          onShowView={onShowView}
+          onCompareWithPrevious={onCompareWithPrevious}
+        />
+      )
+    }
+
+    const view = render(<LiveRerun />)
+    latest = { ...latest, status: 'COMPLETED', progress: 'Completed', toCheck: 1 }
+    view.rerender(<LiveRerun />)
+
+    const card = await screen.findByRole('region', { name: 'Results ready' })
+    const compareBtn = within(card).getByRole('button', { name: 'Compare with previous run' })
+    fireEvent.click(compareBtn)
+
+    expect(onCompareWithPrevious).toHaveBeenCalledExactlyOnceWith('ext-prev', 'ext-new')
+    // Card remains visible just like Open Results and does not log a step line to transcript
+    expect(screen.getByRole('region', { name: 'Results ready' })).toBeVisible()
+    expect(screen.queryByText(/Results ready · Compare/)).not.toBeInTheDocument()
+  })
 })

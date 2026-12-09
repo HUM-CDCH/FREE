@@ -113,9 +113,9 @@ function valueMarks(anchor: Pick<TextEvidenceAnchor, 'anchor_id' | 'markdown_spa
  * their own lines of text, under the marks. One-by-one fades the text around its passage, as the page's veil does, and
  * `overviewRef`'s strip ticks the marks over the scrollbar, as the PDF's does.
  */
-function DocumentMarkdown({ markdown, document, selection, extractionId, active = true, marksShown = true, onSelect, overviewRef }: {
+function DocumentMarkdown({ markdown, document, selection, extractionId, active = true, marksShown = true, compareFocusAnchorId = null, onSelect, overviewRef }: {
   markdown: string | null; document: ParsedDocument | null; selection: SelectionChannel; extractionId: string | null
-  active?: boolean; marksShown?: boolean; onSelect: SelectMark; overviewRef?: RefObject<HTMLElement | null>
+  active?: boolean; marksShown?: boolean; compareFocusAnchorId?: string | null; onSelect: SelectMark; overviewRef?: RefObject<HTMLElement | null>
 }) {
   const published = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks)
   const marks: RailMarkState | null = active && published?.extractionId === extractionId ? published : null
@@ -129,6 +129,17 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   const anchorsById = useMemo(() => new Map((document?.evidence_index.anchors ?? []).map(anchor => [anchor.anchor_id, anchor])), [document])
   // One-by-one's dimming goes with the marks Results publishes: the shown Extraction's only, while they show.
   const focused = new Set(dimmedAnchors(marks ? followed : null, anchorsById).map(anchor => anchor.anchor_id))
+  const compareFocus = !active ? compareFocusAnchorId : null
+  // Reveal an explicitly focused passage from Compare inside the Markdown scroller.
+  useLayoutEffect(() => {
+    if (!compareFocus) return
+    const text = root.current
+    const container = text?.parentElement
+    if (!text || !container) return
+    const target = [...text.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')]
+      .find(element => element.dataset.evidenceAnchorId === compareFocus)
+    if (target) scrollWithinPane(container, target)
+  }, [compareFocus, markdown])
   // Ticks from the marks as laid out: placed when the marks change, and again when the pane's width rewraps the text.
   const paintTicks = useRef(() => {})
   useLayoutEffect(() => {
@@ -195,29 +206,31 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   }
   const blocks = new Map((document?.content_stream ?? []).map(block => [block.block_id, block]))
   const anchors = document?.evidence_index.anchors ?? []
-  const textSpans = anchors.filter((anchor): anchor is TextEvidenceAnchor => anchor.kind === 'text' && (linksByAnchor.has(anchor.anchor_id) || focused.has(anchor.anchor_id)))
+  const textSpans = anchors.filter((anchor): anchor is TextEvidenceAnchor => anchor.kind === 'text' && (linksByAnchor.has(anchor.anchor_id) || focused.has(anchor.anchor_id) || anchor.anchor_id === compareFocus))
     .sort((a, b) => a.markdown_span.start - b.markdown_span.start)
     .filter((anchor, index, all) => index === 0 || anchor.markdown_span.start >= all[index - 1]!.markdown_span.end)
-    .flatMap(anchor => valueMarks(anchor, blocks.get(anchor.block_id), decode(anchor.markdown_span.start, anchor.markdown_span.end), linksByAnchor.get(anchor.anchor_id) ?? [], undefined, focused.has(anchor.anchor_id)))
+    .flatMap(anchor => valueMarks(anchor, blocks.get(anchor.block_id), decode(anchor.markdown_span.start, anchor.markdown_span.end), linksByAnchor.get(anchor.anchor_id) ?? [], undefined, focused.has(anchor.anchor_id) || anchor.anchor_id === compareFocus))
   const tables = new Map((document?.content_stream ?? []).flatMap(block => block.kind === 'table' ? [[block.table_id, block] as const] : []))
   // Convert each linked table once, rather than copying its full text again for every cell.
   const projections = new Map<string, TableProjection>()
   const cellSpans = anchors.flatMap(anchor => {
     if (anchor.kind !== 'table_cell') return []
-    const links = linksByAnchor.get(anchor.anchor_id), block = tables.get(anchor.logical_table_id)
+    const links = linksByAnchor.get(anchor.anchor_id)
+    const isCompareCell = anchor.anchor_id === compareFocus
+    const block = tables.get(anchor.logical_table_id)
     const span = block?.markdown_span
-    if (!links || !block || block.parser !== 'kei-exp' || !span) return []
+    if ((!links && !isCompareCell) || !block || block.parser !== 'kei-exp' || !span) return []
     let projection = projections.get(block.table_id)
     if (!projection) {
       projection = projectTable(decode(span.start, span.end))
       projections.set(block.table_id, projection)
     }
-    return valueMarks({ anchor_id: anchor.anchor_id, markdown_span: span }, block, projection.source, links, projection, focused.has(anchor.anchor_id))
+    return valueMarks({ anchor_id: anchor.anchor_id, markdown_span: span }, block, projection.source, links ?? [], projection, focused.has(anchor.anchor_id) || isCompareCell)
   })
   const spans = [...textSpans, ...cellSpans].sort((a, b) => a.start - b.start)
-  const dimmed = spans.some(span => span.focus)
+  const dimmed = focused.size > 0 && spans.some(span => span.focus)
   // As on the page, the passage is outlined only when no selected mark already shows where it is.
-  const outlined = dimmed && !spans.some(span => span.focus && span.keys.some(key => marks?.selected != null && ownsMark(marks.selected, key)))
+  const outlined = (dimmed || Boolean(compareFocus)) && !spans.some(span => span.focus && span.keys.some(key => marks?.selected != null && ownsMark(marks.selected, key)))
   const parts: React.ReactNode[] = []
   let at = 0, record = 0
   /** The text of these bytes, each record block's part of it in its highlight; asked for in reading order. */

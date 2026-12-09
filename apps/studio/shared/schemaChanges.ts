@@ -38,6 +38,16 @@ export type ReplayResult = {
 
 type NodePosition = { node: SchemaNode; parentId: string | null; index: number }
 
+type AlignedSchemaNodes = {
+  beforePositions: Map<string, NodePosition>
+  afterPositions: Map<string, NodePosition>
+  beforePaths: Map<string, readonly string[]>
+  afterPaths: Map<string, readonly string[]>
+  beforeByAfterId: Map<string, NodePosition>
+  beforeIdToAfterId: Map<string, string>
+  matchedBeforeIds: Set<string>
+}
+
 function nodePositions(nodes: readonly SchemaNode[]): Map<string, NodePosition> {
   const positions = new Map<string, NodePosition>()
   const visit = (level: readonly SchemaNode[], parentId: string | null) => {
@@ -48,6 +58,145 @@ function nodePositions(nodes: readonly SchemaNode[]): Map<string, NodePosition> 
   }
   visit(nodes, null)
   return positions
+}
+
+/**
+ * Aligns two schema trees in two passes: exact `node.id` first (so renames with stable UUIDs stay linked),
+ * then unambiguous identical field path (`["group", "field"]`) for unmatched pairs whose UUIDs were regenerated
+ * across regeneration, codebook import, or template JSON edits.
+ */
+function alignSchemaNodes(
+  beforeNodes: readonly SchemaNode[],
+  afterNodes: readonly SchemaNode[],
+): AlignedSchemaNodes {
+  const beforePositions = nodePositions(beforeNodes)
+  const afterPositions = nodePositions(afterNodes)
+  const beforePaths = new Map(enumerateFieldPaths(beforeNodes).map((entry) => [entry.id, entry.path] as const))
+  const afterPaths = new Map(enumerateFieldPaths(afterNodes).map((entry) => [entry.id, entry.path] as const))
+
+  const beforeByAfterId = new Map<string, NodePosition>()
+  const beforeIdToAfterId = new Map<string, string>()
+  const matchedBeforeIds = new Set<string>()
+  const matchedAfterIds = new Set<string>()
+
+  // Pass 1: exact node ID match
+  for (const [id] of afterPositions) {
+    const prior = beforePositions.get(id)
+    if (prior) {
+      beforeByAfterId.set(id, prior)
+      beforeIdToAfterId.set(id, id)
+      matchedBeforeIds.add(id)
+      matchedAfterIds.add(id)
+    }
+  }
+
+  // Pass 2: unambiguous field path fallback for regenerated UUIDs
+  const unmatchedBeforeByPath = new Map<string, string[]>()
+  for (const [beforeId] of beforePositions) {
+    if (matchedBeforeIds.has(beforeId)) continue
+    const path = beforePaths.get(beforeId)
+    if (!path) continue
+    const key = JSON.stringify(path)
+    const list = unmatchedBeforeByPath.get(key) ?? []
+    list.push(beforeId)
+    unmatchedBeforeByPath.set(key, list)
+  }
+
+  const unmatchedAfterByPath = new Map<string, string[]>()
+  for (const [afterId] of afterPositions) {
+    if (matchedAfterIds.has(afterId)) continue
+    const path = afterPaths.get(afterId)
+    if (!path) continue
+    const key = JSON.stringify(path)
+    const list = unmatchedAfterByPath.get(key) ?? []
+    list.push(afterId)
+    unmatchedAfterByPath.set(key, list)
+  }
+
+  for (const [pathKey, beforeIds] of unmatchedBeforeByPath) {
+    const afterIds = unmatchedAfterByPath.get(pathKey)
+    if (beforeIds.length === 1 && afterIds?.length === 1) {
+      const beforeId = beforeIds[0]!
+      const afterId = afterIds[0]!
+      const prior = beforePositions.get(beforeId)
+      if (prior) {
+        beforeByAfterId.set(afterId, prior)
+        beforeIdToAfterId.set(beforeId, afterId)
+        matchedBeforeIds.add(beforeId)
+        matchedAfterIds.add(afterId)
+      }
+    }
+  }
+
+  return {
+    beforePositions,
+    afterPositions,
+    beforePaths,
+    afterPaths,
+    beforeByAfterId,
+    beforeIdToAfterId,
+    matchedBeforeIds,
+  }
+}
+
+/**
+ * Reuses existing `SchemaNode.id` values from `baseNodes` for nodes whose field path uniquely matches,
+ * while preserving explicit IDs already present in `baseNodes` and minting fresh IDs only on collisions.
+ */
+export function preserveNodeIdsFromBase(
+  nodes: readonly SchemaNode[],
+  baseNodes: readonly SchemaNode[],
+): SchemaNode[] {
+  if (baseNodes.length === 0) return nodes.map(cloneNode)
+  const baseFields = enumerateFieldPaths(baseNodes)
+  const baseIds = new Set(baseFields.map((entry) => entry.id))
+  const pathCounts = new Map<string, number>()
+  const baseIdByPath = new Map<string, string>()
+  for (const entry of baseFields) {
+    const key = JSON.stringify(entry.path)
+    pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1)
+    baseIdByPath.set(key, entry.id)
+  }
+  for (const [key, count] of pathCounts) {
+    if (count !== 1) baseIdByPath.delete(key)
+  }
+
+  const reservedIds = new Set<string>()
+  const collectReserved = (level: readonly SchemaNode[]) => {
+    for (const node of level) {
+      if (baseIds.has(node.id) && !reservedIds.has(node.id)) {
+        reservedIds.add(node.id)
+      }
+      if (node.children) collectReserved(node.children)
+    }
+  }
+  collectReserved(nodes)
+
+  const usedIds = new Set<string>()
+  const visit = (level: readonly SchemaNode[], parentPath: readonly string[]): SchemaNode[] =>
+    level.map((node) => {
+      const path = [...parentPath, node.name]
+      const pathKey = JSON.stringify(path)
+      let id: string
+      if (baseIds.has(node.id) && !usedIds.has(node.id)) {
+        id = node.id
+      } else {
+        const matchedByPath = baseIdByPath.get(pathKey)
+        if (matchedByPath && !usedIds.has(matchedByPath) && !reservedIds.has(matchedByPath)) {
+          id = matchedByPath
+        } else if (!usedIds.has(node.id) && !reservedIds.has(node.id)) {
+          id = node.id
+        } else {
+          id = mkId()
+        }
+      }
+      usedIds.add(id)
+      return node.children === undefined
+        ? { ...node, id }
+        : { ...node, id, children: visit(node.children, path) }
+    })
+
+  return visit(nodes, [])
 }
 
 type SummarizedDefinition = SchemaDefinition & { recordScope?: RecordScope | null }
@@ -62,8 +211,7 @@ export function summarizeSchemaRevision(
   const scope = current.recordScope && current.recordScope !== (previous.recordScope ?? null)
     ? `Saved as ${RECORD_SCOPE_WORDS[current.recordScope].long.toLowerCase()}`
     : null
-  const before = nodePositions(previous.schemaNodes)
-  const after = nodePositions(current.schemaNodes)
+  const alignment = alignSchemaNodes(previous.schemaNodes, current.schemaNodes)
   const counts = {
     added: 0,
     removed: 0,
@@ -75,8 +223,8 @@ export function summarizeSchemaRevision(
     identityChanged: 0,
     moved: 0,
   }
-  for (const [id, position] of after) {
-    const old = before.get(id)
+  for (const [id, position] of alignment.afterPositions) {
+    const old = alignment.beforeByAfterId.get(id)
     if (!old) {
       counts.added++
       continue
@@ -87,10 +235,15 @@ export function summarizeSchemaRevision(
     if (old.node.evidencePolicy !== position.node.evidencePolicy) counts.policyChanged++
     if (old.node.calculation !== position.node.calculation) counts.calculationChanged++
     if (Boolean(old.node.recordIdentity) !== Boolean(position.node.recordIdentity)) counts.identityChanged++
-    if (old.parentId !== position.parentId || old.index !== position.index)
+    const canonBeforeParent = old.parentId
+      ? (alignment.beforeIdToAfterId.get(old.parentId) ?? old.parentId)
+      : null
+    if (canonBeforeParent !== position.parentId || old.index !== position.index)
       counts.moved++
   }
-  for (const id of before.keys()) if (!after.has(id)) counts.removed++
+  for (const id of alignment.beforePositions.keys()) {
+    if (!alignment.matchedBeforeIds.has(id)) counts.removed++
+  }
   const parts = [
     [
       previous.recordDescription === current.recordDescription ? 0 : 1,
@@ -530,6 +683,247 @@ function rejectDuplicateRenames(nodes: SchemaNode[], changes: Change[]): void {
 
 function cloneNode(node: SchemaNode): SchemaNode {
   return node.children ? { ...node, children: node.children.map(cloneNode) } : { ...node }
+}
+
+export type SchemaFieldChangeDetail =
+  | 'renamed'
+  | 'retyped'
+  | 'note'
+  | 'allowedValues'
+  | 'evidencePolicy'
+  | 'calculation'
+  | 'recordIdentity'
+  | 'moved'
+
+export type SchemaRevisionFieldChange = Change & {
+  details: readonly SchemaFieldChangeDetail[]
+  beforePath: readonly string[] | null
+  afterPath: readonly string[] | null
+  beforeParentId?: string | null
+  afterParentId?: string | null
+  addedAllowedValues?: readonly string[]
+  removedAllowedValues?: readonly string[]
+}
+
+export type SchemaRevisionDiff = {
+  sameDefinition: boolean
+  scopeChange: { before: RecordScope | null; after: RecordScope | null } | null
+  recordDescriptionChange: { before: string; after: string } | null
+  changes: SchemaRevisionFieldChange[]
+  changesById: ReadonlyMap<string, SchemaRevisionFieldChange>
+  beforeIdToAfterId: ReadonlyMap<string, string>
+  reviewNodes: SchemaNode[]
+  counts: { added: number; removed: number; modified: number; total: number }
+  summary: string
+}
+
+export function diffSchemaRevisions(
+  before: SummarizedDefinition,
+  after: SummarizedDefinition,
+): SchemaRevisionDiff {
+  const alignment = alignSchemaNodes(before.schemaNodes, after.schemaNodes)
+  const { beforePaths, afterPaths, beforeByAfterId, beforeIdToAfterId, matchedBeforeIds } = alignment
+
+  const beforeOrderByParent = sharedSiblingOrders(before.schemaNodes, (node, parentId) => {
+    const afterId = beforeIdToAfterId.get(node.id)
+    if (!afterId) return null
+    const canonParent = parentId ? (beforeIdToAfterId.get(parentId) ?? parentId) : null
+    const other = alignment.afterPositions.get(afterId)
+    return other && other.parentId === canonParent ? afterId : null
+  })
+  const afterOrderByParent = sharedSiblingOrders(after.schemaNodes, (node, parentId) => {
+    const prior = beforeByAfterId.get(node.id)
+    if (!prior) return null
+    const canonBeforeParent = prior.parentId ? (beforeIdToAfterId.get(prior.parentId) ?? prior.parentId) : null
+    return canonBeforeParent === parentId ? node.id : null
+  })
+
+  const changes: SchemaRevisionFieldChange[] = []
+
+  const visitAfter = (nodes: readonly SchemaNode[], parentId: string | null) => {
+    for (const node of nodes) {
+      const prior = beforeByAfterId.get(node.id)
+      const afterPath = afterPaths.get(node.id) ?? [node.name]
+      if (!prior) {
+        changes.push({
+          id: node.id,
+          kind: 'added',
+          before: null,
+          after: cloneNode(node),
+          parentId,
+          afterParentId: parentId,
+          beforePath: null,
+          afterPath,
+          details: [],
+          outcome: 'applied',
+        })
+      } else {
+        const beforePath = beforePaths.get(prior.node.id) ?? [prior.node.name]
+        const details: SchemaFieldChangeDetail[] = []
+        if (prior.node.name !== node.name) details.push('renamed')
+        if (prior.node.type !== node.type || prior.node.itemType !== node.itemType) details.push('retyped')
+        if ((prior.node.description ?? '') !== (node.description ?? '')) details.push('note')
+        const { added: addedAllowedValues, removed: removedAllowedValues } = diffAllowedValues(prior.node, node)
+        if (addedAllowedValues.length > 0 || removedAllowedValues.length > 0) details.push('allowedValues')
+        if (prior.node.evidencePolicy !== node.evidencePolicy) details.push('evidencePolicy')
+        if (prior.node.calculation !== node.calculation) details.push('calculation')
+        if (Boolean(prior.node.recordIdentity) !== Boolean(node.recordIdentity)) details.push('recordIdentity')
+        const canonBeforeParent = prior.parentId ? (beforeIdToAfterId.get(prior.parentId) ?? prior.parentId) : null
+        const moved =
+          canonBeforeParent !== parentId ||
+          beforeOrderByParent.get(node.id) !== afterOrderByParent.get(node.id)
+        if (moved) details.push('moved')
+
+        if (details.length > 0) {
+          changes.push({
+            id: node.id,
+            kind: 'modified',
+            before: cloneNode(prior.node),
+            after: cloneNode(node),
+            parentId,
+            beforeParentId: prior.parentId,
+            afterParentId: parentId,
+            beforePath,
+            afterPath,
+            details,
+            ...(addedAllowedValues.length > 0 ? { addedAllowedValues } : {}),
+            ...(removedAllowedValues.length > 0 ? { removedAllowedValues } : {}),
+            outcome: 'applied',
+          })
+        }
+      }
+      if (node.children) visitAfter(node.children, node.id)
+    }
+  }
+
+  const visitRemoved = (nodes: readonly SchemaNode[], parentId: string | null) => {
+    for (const node of nodes) {
+      if (!matchedBeforeIds.has(node.id)) {
+        changes.push({
+          id: node.id,
+          kind: 'removed',
+          before: cloneNode(node),
+          after: null,
+          parentId,
+          beforeParentId: parentId,
+          afterParentId: null,
+          beforePath: beforePaths.get(node.id) ?? [node.name],
+          afterPath: null,
+          details: [],
+          outcome: 'applied',
+        })
+      }
+      if (node.children) visitRemoved(node.children, node.id)
+    }
+  }
+
+  visitAfter(after.schemaNodes, null)
+  visitRemoved(before.schemaNodes, null)
+
+  const changesById = new Map(changes.map((change) => [change.id, change] as const))
+  const reviewNodes = buildRevisionDiffTree(before.schemaNodes, after.schemaNodes, alignment)
+
+  const beforeScope = before.recordScope ?? null
+  const afterScope = after.recordScope ?? null
+  const scopeChange = beforeScope !== afterScope ? { before: beforeScope, after: afterScope } : null
+  const recordDescriptionChange =
+    before.recordDescription !== after.recordDescription
+      ? { before: before.recordDescription, after: after.recordDescription }
+      : null
+
+  const added = changes.filter((change) => change.kind === 'added').length
+  const removed = changes.filter((change) => change.kind === 'removed').length
+  const modified = changes.filter((change) => change.kind === 'modified').length
+
+  return {
+    sameDefinition: scopeChange === null && recordDescriptionChange === null && changes.length === 0,
+    scopeChange,
+    recordDescriptionChange,
+    changes,
+    changesById,
+    beforeIdToAfterId,
+    reviewNodes,
+    counts: { added, removed, modified, total: changes.length },
+    summary: summarizeSchemaRevision(before, after),
+  }
+}
+
+function sharedSiblingOrders(
+  nodes: readonly SchemaNode[],
+  canonicalIdIfSharedHere: (node: SchemaNode, parentId: string | null) => string | null,
+): Map<string, number> {
+  const orders = new Map<string, number>()
+  const visit = (level: readonly SchemaNode[], parentId: string | null) => {
+    let rank = 0
+    for (const node of level) {
+      const canonicalId = canonicalIdIfSharedHere(node, parentId)
+      if (canonicalId) {
+        orders.set(canonicalId, rank++)
+      }
+      if (node.children) visit(node.children, node.id)
+    }
+  }
+  visit(nodes, null)
+  return orders
+}
+
+function diffAllowedValues(before: SchemaNode, after: SchemaNode): { added: string[]; removed: string[] } {
+  const beforeValues = before.allowedValues ?? []
+  const afterValues = after.allowedValues ?? []
+  const beforeSet = new Set(beforeValues)
+  const afterSet = new Set(afterValues)
+  return {
+    added: afterValues.filter((value) => !beforeSet.has(value)),
+    removed: beforeValues.filter((value) => !afterSet.has(value)),
+  }
+}
+
+function buildRevisionDiffTree(
+  beforeLevel: readonly SchemaNode[],
+  afterLevel: readonly SchemaNode[],
+  alignment: AlignedSchemaNodes,
+): SchemaNode[] {
+  const out: SchemaNode[] = []
+  const afterById = new Map(afterLevel.map((node) => [node.id, node]))
+  let afterIndex = 0
+
+  for (const oldNode of beforeLevel) {
+    const targetId = alignment.beforeIdToAfterId.get(oldNode.id)
+    if (!targetId) {
+      out.push(cloneNode(oldNode))
+      continue
+    }
+    if (!afterById.has(targetId)) continue
+    while (afterIndex < afterLevel.length && afterLevel[afterIndex]!.id !== targetId) {
+      const addedOrMoved = afterLevel[afterIndex++]!
+      out.push(buildMergedAfterNode(addedOrMoved, alignment))
+    }
+    if (afterIndex < afterLevel.length && afterLevel[afterIndex]!.id === targetId) {
+      out.push(buildMergedAfterNode(afterLevel[afterIndex++]!, alignment))
+    }
+  }
+
+  while (afterIndex < afterLevel.length) {
+    out.push(buildMergedAfterNode(afterLevel[afterIndex++]!, alignment))
+  }
+
+  return out
+}
+
+function buildMergedAfterNode(
+  afterNode: SchemaNode,
+  alignment: AlignedSchemaNodes,
+): SchemaNode {
+  const prior = alignment.beforeByAfterId.get(afterNode.id)?.node
+  if (afterNode.children === undefined) {
+    // If a container became a scalar, keep afterNode's scalar shape while preserving its prior children only in change.before.
+    return cloneNode(afterNode)
+  }
+  const beforeChildren = prior?.children ?? []
+  return {
+    ...afterNode,
+    children: buildRevisionDiffTree(beforeChildren, afterNode.children, alignment),
+  }
 }
 
 function sameOwnState(left: SchemaNode, right: SchemaNode): boolean {

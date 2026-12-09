@@ -98,6 +98,25 @@ describe('nextStep', () => {
     expect(actions({ resultsReady: true, latest: latest('COMPLETED'), resultsShown: true })).toEqual(['continue', 'dismiss'])
     expect(nextStep({ ...base, resultsReady: true, latest: latest('RUNNING') })?.title).not.toBe('Results ready')
     expect(nextStep({ ...base, latest: latest('COMPLETED') })?.title).not.toBe('Results ready')
+
+    // Re-runs offer Compare with previous run beside Open Results; first runs do not.
+    const rerunStep = nextStep({
+      ...base,
+      resultsReady: true,
+      latest: { ...latest('COMPLETED'), previousExtractionId: 'extraction-0' },
+    })
+    expect(rerunStep?.options.map(({ action, label, tone }) => [action, label, tone])).toEqual([
+      ['review', 'Open Results', 'positive'],
+      ['compare', 'Compare with previous run', 'secondary'],
+      ['continue', 'Continue', 'secondary'],
+      ['dismiss', expect.any(String), 'dismiss'],
+    ])
+    const sameIdStep = nextStep({
+      ...base,
+      resultsReady: true,
+      latest: { ...latest('COMPLETED'), previousExtractionId: 'extraction-1' },
+    })
+    expect(sameIdStep?.options.some((o) => o.action === 'compare')).toBe(false)
   })
 
   it('asks for the Record Scope before a run', () => {

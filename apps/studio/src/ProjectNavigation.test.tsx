@@ -3406,5 +3406,11 @@ describe('routed Source Document reopening', () => {
     expect(within(page).queryByText('Loading templates…')).not.toBeInTheDocument()
     expect(await within(page).findByText('Current version 2')).toBeVisible()
     expect(await within(page).findByText('v2')).toBeVisible()
+
+    // Compare revisions appears once 2+ revisions exist and opens the Template history dialog
+    const compareBtn = await within(page).findByRole('button', { name: 'Compare revisions' })
+    expect(compareBtn).toBeVisible()
+    fireEvent.click(compareBtn)
+    expect(await screen.findByRole('heading', { name: 'Template history' })).toBeVisible()
   })
 })
