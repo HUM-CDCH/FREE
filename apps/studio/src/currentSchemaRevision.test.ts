@@ -766,6 +766,32 @@ describe('generation lifecycle', () => {
     expect(setup.controller.snapshot().draft!.schemaNodes[0]).toMatchObject({ name: 'restored', description: 'The restored value.', descriptionSource: 'suggested' })
   })
 
+  it('preserves existing field node IDs across regenerate and confirmDefinition at matching paths', async () => {
+    const initial = revision(1, 'title')
+    const existingTitleId = initial.schemaNodes[0]!.id
+    const setup = setupDurable({ initial, debounceMs: 0 })
+
+    await setup.controller.generate(async () => ({
+      _description: 'One generated record.',
+      title: 'string',
+      subtitle: 'string',
+    }))
+    const afterGen = setup.controller.snapshot().draft!.schemaNodes
+    expect(afterGen[0]).toMatchObject({ id: existingTitleId, name: 'title' })
+    expect(afterGen[1]!.id).not.toBe(existingTitleId)
+
+    await setup.controller.confirmDefinition({
+      recordDescription: 'Imported record.',
+      schemaNodes: [
+        { id: 'brand-new-import-id', name: 'title', type: 'string' },
+        { id: 'brand-new-added-id', name: 'author', type: 'string' },
+      ],
+    })
+    const afterImport = setup.controller.snapshot().draft!.schemaNodes
+    expect(afterImport[0]).toMatchObject({ id: existingTitleId, name: 'title' })
+    expect(afterImport[1]).toMatchObject({ id: 'brand-new-added-id', name: 'author' })
+  })
+
   it('restoreGeneration saves onto a clean base and drops on a conflict without an error', async () => {
     const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 0 })
 

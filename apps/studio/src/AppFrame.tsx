@@ -7,7 +7,7 @@ import DocumentTabBar from './DocumentTabBar'
 import PanelToggleIcon from './PanelToggleIcon'
 import { useOpenDocumentTabs } from './useOpenDocumentTabs'
 import { useShiftWheelHorizontalScroll } from './useShiftWheelHorizontalScroll'
-import type { NavigableRoute, Route } from './projectNavigation'
+import type { DocumentCompareRoute, NavigableRoute, Route } from './projectNavigation'
 import type { DocumentSnapshot } from './projectContexts/transport'
 import type { ProjectContextRouteState } from './projectContexts/useProjectContexts'
 import type { projectContextErrorSchema } from '../shared/projectContext.contract'
@@ -269,6 +269,22 @@ export default function AppFrame({
         onSourceSuperseded: onRefreshDocument,
         fromSchemaBuilder:
           route.kind === 'document' && route.fromSchemaBuilder === true,
+        routedCompare: route.kind === 'document' ? (route.compare ?? null) : null,
+        onCompareRouteChange: (compare: DocumentCompareRoute | null, replace = false) => {
+          if (route.kind !== 'document') return
+          const nextRoute: NavigableRoute = {
+            kind: 'document',
+            projectContextId: route.projectContextId,
+            sourceDocumentId: route.sourceDocumentId,
+            ...(route.extractionId ? { extractionId: route.extractionId } : {}),
+            ...(route.reviewCut ? { reviewCut: route.reviewCut } : {}),
+            ...(route.value ? { value: route.value } : {}),
+            ...(route.fromBatchExtractionId ? { fromBatchExtractionId: route.fromBatchExtractionId } : {}),
+            ...(compare ? { compare } : {}),
+            ...(route.fromSchemaBuilder ? { fromSchemaBuilder: true } : {}),
+          }
+          onNavigate(nextRoute, replace)
+        },
         tabBarSlot,
         tabRingSlot,
       },
@@ -374,6 +390,26 @@ export default function AppFrame({
     )?.name ?? null
   const backToBatchExtractionId =
     route.kind === 'document' ? (route.fromBatchExtractionId ?? null) : null
+  const initialCompare = useMemo(
+    () => {
+      if (route.kind !== 'document' || !route.compare) return null
+      if (route.compare.mode === 'runs') {
+        return {
+          mode: 'runs' as const,
+          baselineExtractionId: route.compare.baselineExtractionId,
+          targetExtractionId: route.compare.targetExtractionId,
+          baselineCut: route.compare.baselineCut,
+          targetCut: route.compare.targetCut,
+        }
+      }
+      return {
+        mode: 'template' as const,
+        fromRevisionId: route.compare.fromRevisionId,
+        toRevisionId: route.compare.toRevisionId,
+      }
+    },
+    [route],
+  )
   const reviewFinalized=useCallback(()=>{void refreshProjects();onRefreshReviewed()},[refreshProjects,onRefreshReviewed])
   // The project around the open document, for the chat to lead its workflow: its summary, documents and round.
   const routedSummary = projects.find((project) => project.projectContextId === routedProjectContextId)?.summary ?? null
@@ -623,6 +659,7 @@ export default function AppFrame({
                 <DocumentWorkspace
                   key={workspace.projectContextId}
                   {...workspace}
+                  initialCompare={initialCompare}
                   onInitialResourceLoadFailure={onInitialResourceLoadFailure}
                   onNavigate={onNavigate}
                   project={workspaceProject}

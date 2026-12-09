@@ -38,6 +38,20 @@ export type ProjectRoute = {
   projectContextId: string
 } & ProjectResource
 
+export type DocumentCompareRoute =
+  | {
+      mode: 'runs'
+      baselineExtractionId: string
+      targetExtractionId?: string
+      baselineCut?: SavedReviewCut
+      targetCut?: SavedReviewCut
+    }
+  | {
+      mode: 'template'
+      fromRevisionId: string
+      toRevisionId: string
+    }
+
 export type Route =
   | { kind: 'root' }
   | ProjectRoute
@@ -56,6 +70,8 @@ export type Route =
        *  document view can offer a direct way back to it. Pure navigation
        *  metadata — never affects which document snapshot is fetched. */
       fromBatchExtractionId?: string
+      /** Active Compare state serialized in document query params (`?compare=runs|template&...`). */
+      compare?: DocumentCompareRoute
       /** Set when the Project Context page's "Build your schema from a
        *  document" picker opened this document, so the document view can
        *  offer a way back to the project's Schemas tab once a schema is
@@ -93,6 +109,124 @@ type Event =
   | { type: 'RESOURCE_FAILED' }
   | { type: 'DOCUMENT_CONTAINED' }
   | { type: 'DOCUMENT_NOT_CONTAINED' }
+
+function parseCompareCut(
+  params: URLSearchParams,
+  prefix: 'baseline' | 'target',
+): { cut: SavedReviewCut | undefined; valid: boolean } {
+  const snapshotRaw = params.get(`${prefix}Snapshot`)
+  const feedbackRaw = params.get(`${prefix}Feedback`)
+  if (snapshotRaw === null && feedbackRaw === null) return { cut: undefined, valid: true }
+  if (
+    snapshotRaw === null ||
+    feedbackRaw === null ||
+    !/^\d+$/.test(snapshotRaw) ||
+    !/^\d+$/.test(feedbackRaw)
+  ) {
+    return { cut: undefined, valid: false }
+  }
+  const snapshotVersion = Number(snapshotRaw)
+  const feedbackVersion = Number(feedbackRaw)
+  if (
+    !Number.isSafeInteger(snapshotVersion) ||
+    snapshotVersion <= 0 ||
+    !Number.isSafeInteger(feedbackVersion)
+  ) {
+    return { cut: undefined, valid: false }
+  }
+  return { cut: { snapshotVersion, feedbackVersion }, valid: true }
+}
+
+function parseCompareRoute(
+  params: URLSearchParams,
+): { compare: DocumentCompareRoute | undefined; valid: boolean } {
+  const mode = params.get('compare')
+  if (mode === null) return { compare: undefined, valid: true }
+  if (mode === 'runs') {
+    const baseline = params.get('baseline')
+    const target = params.get('target')
+    const baselineCut = parseCompareCut(params, 'baseline')
+    const targetCut = parseCompareCut(params, 'target')
+    if (
+      !baseline ||
+      !canonicalUuidSchema.safeParse(baseline).success ||
+      (target !== null && !canonicalUuidSchema.safeParse(target).success) ||
+      !baselineCut.valid ||
+      !targetCut.valid
+    ) {
+      return { compare: undefined, valid: false }
+    }
+    return {
+      compare: {
+        mode: 'runs',
+        baselineExtractionId: baseline,
+        ...(target ? { targetExtractionId: target } : {}),
+        ...(baselineCut.cut ? { baselineCut: baselineCut.cut } : {}),
+        ...(targetCut.cut ? { targetCut: targetCut.cut } : {}),
+      },
+      valid: true,
+    }
+  }
+  if (mode === 'template') {
+    const from = params.get('from')
+    const to = params.get('to')
+    if (
+      !from ||
+      !to ||
+      !canonicalUuidSchema.safeParse(from).success ||
+      !canonicalUuidSchema.safeParse(to).success
+    ) {
+      return { compare: undefined, valid: false }
+    }
+    return {
+      compare: { mode: 'template', fromRevisionId: from, toRevisionId: to },
+      valid: true,
+    }
+  }
+  return { compare: undefined, valid: false }
+}
+
+function serializeCompareParams(compare: DocumentCompareRoute): Record<string, string> {
+  if (compare.mode === 'template') {
+    return {
+      compare: 'template',
+      from: compare.fromRevisionId,
+      to: compare.toRevisionId,
+    }
+  }
+  return {
+    compare: 'runs',
+    baseline: compare.baselineExtractionId,
+    ...(compare.targetExtractionId ? { target: compare.targetExtractionId } : {}),
+    ...(compare.baselineCut
+      ? {
+          baselineSnapshot: String(compare.baselineCut.snapshotVersion),
+          baselineFeedback: String(compare.baselineCut.feedbackVersion),
+        }
+      : {}),
+    ...(compare.targetCut
+      ? {
+          targetSnapshot: String(compare.targetCut.snapshotVersion),
+          targetFeedback: String(compare.targetCut.feedbackVersion),
+        }
+      : {}),
+  }
+}
+
+export function sameDocumentSnapshotRoute(current: Route, next: Route): boolean {
+  return (
+    current.kind === 'document' &&
+    next.kind === 'document' &&
+    current.projectContextId === next.projectContextId &&
+    current.sourceDocumentId === next.sourceDocumentId &&
+    current.extractionId === next.extractionId &&
+    current.reviewCut?.snapshotVersion === next.reviewCut?.snapshotVersion &&
+    current.reviewCut?.feedbackVersion === next.reviewCut?.feedbackVersion &&
+    current.value === next.value &&
+    current.fromBatchExtractionId === next.fromBatchExtractionId &&
+    current.fromSchemaBuilder === next.fromSchemaBuilder
+  )
+}
 
 export function parseRoute(pathname: string, search = ''): Route {
   const [pathOnly, inlineSearch = ''] = pathname.split('?', 2)
@@ -150,11 +284,13 @@ export function parseRoute(pathname: string, search = ''): Route {
     const fromBatchExtractionId = params.get('fromBatchExtractionId')
     const fromSchemaBuilder = params.get('fromSchemaBuilder') === '1'
     const reviewCut = extractionId ? savedReviewCut(params.toString()) : null
+    const parsedCompare = parseCompareRoute(params)
     return canonicalUuidSchema.safeParse(projectContextId).success &&
       canonicalUuidSchema.safeParse(sourceDocumentId).success &&
       (extractionId === null || canonicalUuidSchema.safeParse(extractionId).success) &&
       (fromBatchExtractionId === null ||
-        canonicalUuidSchema.safeParse(fromBatchExtractionId).success)
+        canonicalUuidSchema.safeParse(fromBatchExtractionId).success) &&
+      parsedCompare.valid
       ? {
           kind: 'document',
           projectContextId,
@@ -163,6 +299,7 @@ export function parseRoute(pathname: string, search = ''): Route {
           ...(reviewCut ? { reviewCut } : {}),
           ...(value ? { value } : {}),
           ...(fromBatchExtractionId ? { fromBatchExtractionId } : {}),
+          ...(parsedCompare.compare ? { compare: parsedCompare.compare } : {}),
           ...(fromSchemaBuilder ? { fromSchemaBuilder: true } : {}),
         }
       : { kind: 'badReference' }
@@ -185,6 +322,7 @@ export function href(route: NavigableRoute): string {
       ...(route.fromBatchExtractionId
         ? { fromBatchExtractionId: route.fromBatchExtractionId }
         : {}),
+      ...(route.compare ? serializeCompareParams(route.compare) : {}),
       ...(route.fromSchemaBuilder ? { fromSchemaBuilder: '1' } : {}),
     })
     return `${project}/documents/${route.sourceDocumentId}${params.size ? `?${params}` : ''}`
@@ -339,6 +477,18 @@ export const navigationMachine = setup({
     },
     open: {
       on: {
+        NAVIGATE: {
+          guard: ({ context, event }) =>
+            sameDocumentSnapshotRoute(context.route, event.route) &&
+            (!event.fromExtractionId ||
+              (context.route.kind === 'document' &&
+                context.route.extractionId === event.fromExtractionId)),
+          actions: [{ type: 'pushRoute' }, { type: 'setRoute' }],
+        },
+        ROUTE_CHANGED: {
+          guard: ({ context, event }) => sameDocumentSnapshotRoute(context.route, event.route),
+          actions: [{ type: 'setRoute' }],
+        },
         RESOURCE_FAILED: { target: 'failed', actions: [{ type: 'failResource' }] },
         REFRESH: { target: 'refreshing' },
         REFRESH_REVIEWED: { target: 'refreshingReviewed' },
@@ -357,6 +507,18 @@ export const navigationMachine = setup({
         onError: { target: 'open' },
       },
       on: {
+        NAVIGATE: {
+          guard: ({ context, event }) =>
+            sameDocumentSnapshotRoute(context.route, event.route) &&
+            (!event.fromExtractionId ||
+              (context.route.kind === 'document' &&
+                context.route.extractionId === event.fromExtractionId)),
+          actions: [{ type: 'pushRoute' }, { type: 'setRoute' }],
+        },
+        ROUTE_CHANGED: {
+          guard: ({ context, event }) => sameDocumentSnapshotRoute(context.route, event.route),
+          actions: [{ type: 'setRoute' }],
+        },
         RESOURCE_FAILED: { target: 'failed', actions: [{ type: 'failResource' }] },
       },
     },
@@ -378,6 +540,18 @@ export const navigationMachine = setup({
         onError: { target: 'open' },
       },
       on: {
+        NAVIGATE: {
+          guard: ({ context, event }) =>
+            sameDocumentSnapshotRoute(context.route, event.route) &&
+            (!event.fromExtractionId ||
+              (context.route.kind === 'document' &&
+                context.route.extractionId === event.fromExtractionId)),
+          actions: [{ type: 'pushRoute' }, { type: 'setRoute' }],
+        },
+        ROUTE_CHANGED: {
+          guard: ({ context, event }) => sameDocumentSnapshotRoute(context.route, event.route),
+          actions: [{ type: 'setRoute' }],
+        },
         RESOURCE_FAILED: { target: 'failed', actions: [{ type: 'failResource' }] },
         REFRESH: { target: 'refreshing' },
       },

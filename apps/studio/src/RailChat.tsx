@@ -63,6 +63,8 @@ export type RailChatProps = {
   /** The Template view is the rail's open view. */
   templateShown?: boolean
   onShowView: (view: 'chat' | 'schema' | 'results') => void
+  /** Opens Compare between the newly completed run and its predecessor. */
+  onCompareWithPrevious?: (baselineExtractionId: string, targetExtractionId: string) => void
   /** `full`: the rail's home, the whole conversation filling it. `step`: under another view, the next step and the
    *  composer; a reply shows above the composer, and the conversation's dot returns to the home. */
   mode?: 'full' | 'step'
@@ -81,7 +83,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, resultsShown = false, templateShown = false, onShowView, mode = 'full', onReviewFollowing }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -229,8 +231,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     }
     // Template ready waits for a way on: viewing the template keeps it, any other choice ends it.
     if (card.key.startsWith('template-ready:') && option.action !== 'review-schema') setTemplateReady(false)
-    // Results ready likewise: opening Results keeps it, any other choice ends it.
-    if (card.key.startsWith('results-ready:') && option.action !== 'review') setResultsReady(null)
+    // Results ready likewise: opening Results or Compare keeps it, any other choice ends it.
+    if (card.key.startsWith('results-ready:') && option.action !== 'review' && option.action !== 'compare') setResultsReady(null)
     // The extract step answers one request: any choice ends it.
     if (card.key.startsWith('extract:')) {
       chat.clearExtractRequest()
@@ -257,6 +259,9 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       'scope:document': () => recordScope?.onChange('document'),
       run: () => run?.start(),
       review: () => onShowView('results'),
+      compare: () => {
+        if (latest?.previousExtractionId) onCompareWithPrevious?.(latest.previousExtractionId, latest.extractionId)
+      },
       pause: () => control?.command('pause'),
       resume: () => control?.command('resume'),
       retry: () => control?.command('retry'),
@@ -571,6 +576,7 @@ const UNNOTED: ReadonlySet<StepAction> = new Set<StepAction>([
   'continue',
   'review-schema',
   'review',
+  'compare',
   'open-document',
   'open-project',
   'upload',

@@ -3,6 +3,8 @@ import type { ProposedSchemaEdit } from './schemaEdit.contract.js'
 import { nodesToTemplate, templateToNodes, type SchemaNode } from 'extraction/schema'
 import {
   deriveSchemaProposal,
+  diffSchemaRevisions,
+  preserveNodeIdsFromBase,
   replaySchemaChanges,
   summarizeSchemaRevision,
   toggleAcceptedSchemaChange,
@@ -501,5 +503,82 @@ describe('deriveSchemaProposal', () => {
     expect(kept.nodes[0]).toEqual({ id: 'rid', name: 'record_id', type: 'verbatim-string', recordIdentity: true })
     const dropped = deriveSchemaProposal(original, proposed({ rid: { name: 'record_id', type: 'boolean', removed: false } }))
     expect(dropped.nodes[0]).toEqual({ id: 'rid', name: 'record_id', type: 'boolean' })
+  })
+})
+
+describe('preserveNodeIdsFromBase and path-aligned revision diffs', () => {
+  it('reuses existing node IDs at matching field paths and mints fresh IDs for new paths', () => {
+    const base: SchemaNode[] = [
+      { id: 'orig-title', name: 'title', type: 'string' },
+      {
+        id: 'orig-meta',
+        name: 'meta',
+        type: 'object',
+        children: [{ id: 'orig-year', name: 'year', type: 'integer' }],
+      },
+    ]
+    const regenerated: SchemaNode[] = [
+      { id: 'fresh-title', name: 'title', type: 'string', description: 'Main title' },
+      {
+        id: 'fresh-meta',
+        name: 'meta',
+        type: 'object',
+        children: [
+          { id: 'fresh-year', name: 'year', type: 'integer' },
+          { id: 'fresh-place', name: 'place', type: 'string' },
+        ],
+      },
+    ]
+
+    const preserved = preserveNodeIdsFromBase(regenerated, base)
+    expect(preserved[0]?.id).toBe('orig-title')
+    expect(preserved[1]?.id).toBe('orig-meta')
+    expect(preserved[1]?.children?.[0]?.id).toBe('orig-year')
+    expect(preserved[1]?.children?.[1]?.id).toBe('fresh-place')
+  })
+
+  it('aligns regenerated UUIDs by path in diffSchemaRevisions and summarizeSchemaRevision without false add/remove pairs', () => {
+    const rev1 = {
+      recordDescription: 'Work',
+      schemaNodes: [
+        { id: 'uuid-1-title', name: 'title', type: 'string' as const, description: 'Original title' },
+        {
+          id: 'uuid-1-pub',
+          name: 'publication',
+          type: 'object' as const,
+          children: [{ id: 'uuid-1-year', name: 'year', type: 'integer' as const }],
+        },
+        { id: 'uuid-1-dropped', name: 'legacy_code', type: 'string' as const },
+      ],
+    }
+    const rev2 = {
+      recordDescription: 'Work',
+      schemaNodes: [
+        { id: 'uuid-2-title', name: 'title', type: 'string' as const, description: 'Original title' },
+        {
+          id: 'uuid-2-pub',
+          name: 'publication',
+          type: 'object' as const,
+          children: [{ id: 'uuid-2-year', name: 'year', type: 'string' as const }],
+        },
+        { id: 'uuid-2-added', name: 'shelfmark', type: 'string' as const },
+      ],
+    }
+
+    const diff = diffSchemaRevisions(rev1, rev2)
+    expect(diff.beforeIdToAfterId.get('uuid-1-title')).toBe('uuid-2-title')
+    expect(diff.beforeIdToAfterId.get('uuid-1-pub')).toBe('uuid-2-pub')
+    expect(diff.beforeIdToAfterId.get('uuid-1-year')).toBe('uuid-2-year')
+
+    // Unchanged 'title' must produce zero changes (not removed + added), 'year' is modified (not moved/removed+added)
+    expect(diff.counts).toEqual({ added: 1, removed: 1, modified: 1, total: 3 })
+    expect(diff.changes.map((c) => [c.after?.name ?? c.before?.name, c.kind])).toEqual([
+      ['year', 'modified'],
+      ['shelfmark', 'added'],
+      ['legacy_code', 'removed'],
+    ])
+    // In reviewNodes, legacy_code (removed) sits directly above its replacement shelfmark (added)
+    expect(diff.reviewNodes.map((n) => n.name)).toEqual(['title', 'publication', 'legacy_code', 'shelfmark'])
+    expect(summarizeSchemaRevision(rev1, rev2)).toBe('1 added, 1 removed, 1 retyped')
   })
 })

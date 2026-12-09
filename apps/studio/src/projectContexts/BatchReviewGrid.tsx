@@ -186,7 +186,7 @@ function gridRows(batch: BatchExtraction, members: ReadonlyMap<string, MemberGri
  * decides only values still To check with one reading. Each document's review is saved on its own row: finalizing
  * names that member's shown results and Decision Version.
  */
-export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBack, onOpenMember, onFinalized, newest = null }: {
+export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBack, onOpenMember, onCompareSuperseded, onFinalized, newest = null }: {
   batch: BatchExtraction
   /** The pinned Template Revision's fields, for column order; values name their own producing fields. */
   schemaNodes: readonly SchemaNode[]
@@ -194,6 +194,8 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
   onBack(): void
   /** Opens a member's document: on the member's own Extraction, or on its newest when none is named. */
   onOpenMember(sourceDocumentId: string, extractionId?: string): void
+  /** Opens comparison between this superseded member and its document's newer run. */
+  onCompareSuperseded?(sourceDocumentId: string, extractionId: string): void
   onFinalized?(): void
   /** The Extraction each of the project's documents shows (its newest); null when the server does not say. */
   newest?: ReadonlySet<string> | null
@@ -314,7 +316,20 @@ export default function BatchReviewGrid({ batch, schemaNodes, documentName, onBa
                         <div className="mt-1"><StatusPill tone={status.tone} label={status.label} /></div>
                       </td>
                       <td className="px-3 py-2 text-ink-faint" colSpan={Math.max(columns.length, 1)}>
-                        {superseded.has(member.extractionId) ? 'This document has a newer run. Open it to review that one.'
+                        {superseded.has(member.extractionId) ? (
+                          <span className="inline-flex flex-wrap items-center gap-2">
+                            <span>This document has a newer run. Open it to review that one.</span>
+                            {onCompareSuperseded && (
+                              <button
+                                type="button"
+                                className="cursor-pointer font-semibold text-accent underline outline-none hover:text-ink"
+                                onClick={() => onCompareSuperseded(member.sourceDocumentId, member.extractionId)}
+                              >
+                                Compare with newer run
+                              </button>
+                            )}
+                          </span>
+                        )
                           : row.state?.status === 'loading' ? <Spinner label="Loading…" />
                           : row.state?.status === 'error' ? <><span className="text-danger [overflow-wrap:anywhere]">{row.state.message}</span>{' '}
                             <button type="button" className="font-semibold text-accent outline-none hover:underline" onClick={() => grid.retry(member.extractionId)}>Retry</button></>

@@ -13,7 +13,7 @@ import { countTemplateFields } from '../shared/template'
 import type { PinnedExtractionSource, DurableReviewProgress } from './durableExtractionApi'
 import { DurableResults } from './DurableResults'
 import { createCellDrafts } from './cellDrafts'
-import { durableRailModel, reviewState, statusLine } from './durableRailModel'
+import { durableRailModel, reviewState, statusLine, type ReviewEvidenceLink } from './durableRailModel'
 import RailChat, { type NextReview, type RailChatProps } from './RailChat'
 import RegenerateDialog from './RegenerateDialog'
 import { continuation, PAUSE_DESCRIPTION } from './extractionControl'
@@ -28,8 +28,10 @@ import type { ExtractionAttempt } from '../shared/extraction.contract'
 import EvidenceTab from './EvidenceTab'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
+import ExtractionCompareView, { type CompareEvidenceContext, type CompareOpenRequest } from './ExtractionCompareView'
+import type { DocumentCompareRoute } from './projectNavigation'
 /** The rail's views. The chat is its home and the only way the work goes on; the others open from it and lead back. */
-export type RailView = 'chat' | 'evidence' | 'schema' | 'results' | 'history'
+export type RailView = 'chat' | 'evidence' | 'schema' | 'results' | 'history' | 'compare'
 
 export type ExtractionInspection = {
   attempt: ExtractionAttempt | null
@@ -86,10 +88,25 @@ type RightRailProps = {
   project?: RailChatProps['project']
   /** Where the chat is kept: with its project, the turn to this document said in it. */
   chatScope?: ChatScope | null
+  projectContextId?: string
+  sourceDocumentId?: string | null
+  extractionSchemaId?: string | null
+  onOpenExtraction?: (extractionId: string, cut?: SavedReviewCut) => void
+  compareRequest?: CompareOpenRequest | null
+  onCompareRequest?: (request: CompareOpenRequest) => void
+  onCompareRouteChange?: (next: DocumentCompareRoute | null, replace?: boolean) => void
+  onCompareEvidence?: (
+    anchorId: string,
+    occurrenceIds?: readonly string[],
+    link?: ReviewEvidenceLink,
+    context?: CompareEvidenceContext,
+  ) => void
+  onReviewField?: (extractionId: string, valueId: string, cut?: SavedReviewCut) => void
+  previousExtractionId?: string | null
 }
 
 const VIEW_TITLES: Record<Exclude<RailView, 'chat'>, string> = {
-  evidence: 'Evidence', schema: 'Template', results: 'Results', history: 'History',
+  evidence: 'Evidence', schema: 'Template', results: 'Results', history: 'History', compare: 'Compare',
 }
 
 /** An Extraction still at work: its line shows it running, with no Run beside it. */
@@ -156,6 +173,16 @@ function RightRail({
   control = null,
   project = null,
   chatScope = null,
+  projectContextId,
+  sourceDocumentId = null,
+  extractionSchemaId = null,
+  onOpenExtraction,
+  compareRequest: controlledCompareRequest,
+  onCompareRequest,
+  onCompareRouteChange,
+  onCompareEvidence,
+  onReviewField,
+  previousExtractionId = null,
 }: RightRailProps) {
   const { parsedDocument } = inspection
   // A collapsed rail moves nothing on the document; one-by-one follows its value again on expand (DurableResults).
@@ -215,6 +242,34 @@ function RightRail({
   // History lists the document's Extractions even when none is shown, e.g. all read an earlier source text.
   const historyAvailable = Boolean(shown || documentHistory)
   const activeView: RailView = (!showDeveloperUi && view === 'evidence') || (!historyAvailable && view === 'history') ? 'chat' : view
+  const [internalCompareRequest, setInternalCompareRequest] = useState<CompareOpenRequest | null>(null)
+  const activeCompareRequest = controlledCompareRequest !== undefined ? controlledCompareRequest : internalCompareRequest
+  const [compareHeaderSlot, setCompareHeaderSlot] = useState<HTMLDivElement | null>(null)
+  const [compareReturnView, setCompareReturnView] = useState<Exclude<RailView, 'compare'>>(() =>
+    (inspection.attempt ?? extraction.attempt) ? 'results' : 'chat',
+  )
+  const [compareMounted, setCompareMounted] = useState(() => activeView === 'compare')
+  const [seenCompareDoc, setSeenCompareDoc] = useState(sourceDocumentId ?? null)
+  if ((sourceDocumentId ?? null) !== seenCompareDoc) {
+    setSeenCompareDoc(sourceDocumentId ?? null)
+    setCompareMounted(activeView === 'compare')
+    setCompareReturnView((inspection.attempt ?? extraction.attempt) ? 'results' : 'chat')
+  }
+  if (activeView === 'compare' && !compareMounted) {
+    setCompareMounted(true)
+  }
+  const closeCompare = useCallback((returnTo?: Exclude<RailView, 'compare'>) => {
+    setCompareMounted(false)
+    onCompareRouteChange?.(null)
+    onViewChange(returnTo ?? compareReturnView)
+  }, [compareReturnView, onCompareRouteChange, onViewChange])
+  const openCompare = useCallback((request: CompareOpenRequest) => {
+    if (activeView !== 'compare') setCompareReturnView(activeView)
+    setCompareMounted(true)
+    if (onCompareRequest) onCompareRequest(request)
+    else setInternalCompareRequest(request)
+    onViewChange('compare')
+  }, [activeView, onCompareRequest, onViewChange])
   const handleViewChange = useCallback((nextView: RailView) => {
     if (nextView !== 'schema') {
       const current = schema.snapshot()
@@ -367,12 +422,25 @@ function RightRail({
           </div>
         ) : (
           <>
-            <button type="button" aria-label="Back to chat" title="Back to chat" onClick={() => handleViewChange('chat')}
-              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-1 text-compact font-semibold text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink">
-              <span aria-hidden="true">←</span> Chat
-            </button>
-            <h2 className="m-0 min-w-0 flex-1 truncate text-[13px] font-bold text-ink has-[+div:not(:empty):not([hidden])]:sr-only">{VIEW_TITLES[activeView]}</h2>
+            {(() => {
+              const backTarget: Exclude<RailView, 'compare'> = activeView === 'compare' ? compareReturnView : 'chat'
+              const backText = backTarget === 'chat' ? 'Chat' : VIEW_TITLES[backTarget]
+              const accessibleBack = `Back to ${backTarget === 'chat' ? 'chat' : VIEW_TITLES[backTarget]}`
+              return (
+                <button
+                  type="button"
+                  aria-label={accessibleBack}
+                  title={accessibleBack}
+                  onClick={() => (activeView === 'compare' ? closeCompare(backTarget) : handleViewChange('chat'))}
+                  className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-1 text-compact font-semibold text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
+                >
+                  <span aria-hidden="true">←</span> {backText}
+                </button>
+              )
+            })()}
+            <h2 className="m-0 min-w-0 flex-1 truncate text-[13px] font-bold text-ink has-[~div:not(:empty):not([hidden])]:sr-only">{VIEW_TITLES[activeView]}</h2>
             <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={activeView !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />
+            <div ref={setCompareHeaderSlot} role="group" aria-label="Compare controls" hidden={activeView !== 'compare'} className="flex min-w-0 flex-1 items-center justify-end gap-1.5" />
           </>
         )}
         {activeView === 'chat' && <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />}
@@ -506,6 +574,9 @@ function RightRail({
           proposalReview={chat.proposalReview}
           revealed={chat.revealed}
           onRegenerate={() => setRegenerating(schemaSnap.replacementVersion)}
+          onCompareRevisions={(fromRevisionId, toRevisionId) =>
+            openCompare({ mode: 'template', fromRevisionId, toRevisionId })
+          }
         />
       </div>
       <div id="rail-panel-results" role="region" aria-label="Results" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'results'}>
@@ -528,6 +599,9 @@ function RightRail({
           menuItems={resultsMenuItems}
           onOpenLatest={onOpenLatest}
           onValueHistory={onValueHistory}
+          onCompare={openCompare}
+          projectContextId={projectContextId ?? chatScope?.projectContextId ?? project?.id}
+          extractionSchemaId={extractionSchemaId ?? schemaSnap.extractionSchemaId}
           onReviewProgress={onReviewProgress}
           onReviewFinalized={onReviewFinalized}
           onPinnedDocument={onPinnedDocument}
@@ -551,6 +625,43 @@ function RightRail({
         {documentHistory && <div className="p-3 pb-0">{documentHistory(open && activeView === 'history')}</div>}
         <div ref={setHistorySlot} />
       </div>}
+      {compareMounted && (
+        <div id="rail-panel-compare" role="region" aria-label="Compare" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'compare'}>
+          <ExtractionCompareView
+            projectContextId={projectContextId ?? chatScope?.projectContextId ?? project?.id ?? ''}
+            sourceDocumentId={sourceDocumentId ?? chatScope?.sourceDocumentId ?? null}
+            sourceDocumentName={sourceDocumentName}
+            extractionSchemaId={extractionSchemaId ?? schemaSnap.extractionSchemaId}
+            currentSchema={
+              currentSchemaRevision
+                ? {
+                    ...currentSchemaRevision,
+                    definition: schemaSnap.save?.status === 'saved' ? schemaSnap.draft : null,
+                  }
+                : null
+            }
+            shownExtractionId={shown?.extractionId ?? null}
+            shownCut={inspection.cut}
+            request={activeCompareRequest}
+            headerSlot={compareHeaderSlot}
+            onCompareChange={(next) => onCompareRouteChange?.(next)}
+            onSelectEvidence={onCompareEvidence ?? selectNativeEvidence}
+            onOpenTarget={(extractionId, cut) => {
+              setCompareMounted(false)
+              onCompareRouteChange?.(null)
+              onOpenExtraction?.(extractionId, cut)
+              handleViewChange('results')
+            }}
+            onReviewField={(extractionId, valueId, cut) => {
+              setCompareMounted(false)
+              onCompareRouteChange?.(null)
+              onReviewField?.(extractionId, valueId, cut)
+              handleViewChange('results')
+            }}
+            onClose={() => closeCompare()}
+          />
+        </div>
+      )}
       <RailChat
         actionsSlot={chatActionsSlot}
         chat={chat}
@@ -568,11 +679,15 @@ function RightRail({
         })()}
         latest={latestAttempt ? {
           extractionId: latestAttempt.extractionId,
+          previousExtractionId,
           schemaRevisionId: latestAttempt.schemaRevisionId,
           status: latestAttempt.executionStatus,
           progress: latestStatus && `${latestStatus.word} ${latestStatus.rest}`.trim(),
           toCheck: latestModel?.counts.toCheck ?? null,
         } : null}
+        onCompareWithPrevious={(baselineExtractionId, targetExtractionId) =>
+          openCompare({ mode: 'runs', baselineExtractionId, targetExtractionId })
+        }
         readOnly={inspection.readOnly}
         project={project}
         resultsShown={open && activeView === 'results'}

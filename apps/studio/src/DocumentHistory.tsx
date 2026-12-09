@@ -12,7 +12,7 @@ const shownTag = <span className="shrink-0 text-compact font-semibold text-accen
 
 /** The document's Extractions, newest first: which one Results shows, which one the document opens on, and the schema
  *  revisions and finalized reviews of each. Read while the History tab is shown, and again when `refreshKey` changes. */
-export default function DocumentHistory({ projectContextId, sourceDocumentId, visible, refreshKey, shown, currentSchemaRevision, onOpen }: {
+export default function DocumentHistory({ projectContextId, sourceDocumentId, visible, refreshKey, shown, currentSchemaRevision, onOpen, onCompare }: {
   projectContextId: string
   sourceDocumentId: string
   visible: boolean
@@ -20,6 +20,7 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
   shown: { extractionId: string; cut: SavedReviewCut | null } | null
   currentSchemaRevision: { schemaRevisionId: string; revisionNumber: number } | null
   onOpen: (extractionId: string, cut?: SavedReviewCut) => void
+  onCompare?: (target: { extractionId: string; cut?: SavedReviewCut }) => void
 }) {
   const [history, setHistory] = useState<History | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -62,8 +63,15 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
                         extraction.pendingSchemaRevision && `rev ${extraction.pendingSchemaRevision.revisionNumber} pending`].filter(Boolean).join(' · ')}
                     </span>
                   </span>
-                  {isShown && !shown.cut ? shownTag
-                    : <Button aria-label={`Open Extraction of ${at(extraction.createdAt)}`} onClick={() => onOpen(extractionId)}>Open</Button>}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onCompare && !(isShown && !shown.cut) && (
+                      <Button aria-label={`Compare Extraction of ${at(extraction.createdAt)} with shown`} onClick={() => onCompare({ extractionId })}>
+                        Compare
+                      </Button>
+                    )}
+                    {isShown && !shown.cut ? shownTag
+                      : <Button aria-label={`Open Extraction of ${at(extraction.createdAt)}`} onClick={() => onOpen(extractionId)}>Open</Button>}
+                  </div>
                 </div>
                 {extraction.finalizations.map(({ snapshotVersion, feedbackVersion, createdAt }) => {
                   const reviewShown = isShown && shown.cut?.snapshotVersion === snapshotVersion && shown.cut.feedbackVersion === feedbackVersion
@@ -71,8 +79,15 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
                     <div key={`${snapshotVersion}:${feedbackVersion}`} aria-current={reviewShown || undefined}
                       className="flex items-center justify-between gap-2 ps-3 text-compact text-ink-muted">
                       <span className="min-w-0">Review finalized · {at(createdAt)} · results {snapshotVersion}</span>
-                      {reviewShown ? shownTag
-                        : <Button aria-label={`Open the review finalized ${at(createdAt)}`} onClick={() => onOpen(extractionId, { snapshotVersion, feedbackVersion })}>Open</Button>}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {onCompare && !reviewShown && (
+                          <Button aria-label={`Compare finalized review of ${at(createdAt)} with shown`} onClick={() => onCompare({ extractionId, cut: { snapshotVersion, feedbackVersion } })}>
+                            Compare
+                          </Button>
+                        )}
+                        {reviewShown ? shownTag
+                          : <Button aria-label={`Open the review finalized ${at(createdAt)}`} onClick={() => onOpen(extractionId, { snapshotVersion, feedbackVersion })}>Open</Button>}
+                      </div>
                     </div>
                   )
                 })}

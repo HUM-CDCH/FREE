@@ -18,7 +18,8 @@ import {
 } from '../schemaRevisions'
 import { SchemaImport, type SchemaImportTarget } from '../SchemaImport'
 import { defaultSchemaName } from '../schemaNames'
-import type { SchemaRevision } from '../../shared/schemaRevision.contract'
+import type { SchemaRevision, SchemaRevisionSummary } from '../../shared/schemaRevision.contract'
+import SchemaRevisionDiffView from '../SchemaRevisionDiffView'
 import SchemaNameEditor from '../SchemaNameEditor'
 import SchemaView from '../SchemaView'
 import { Button, DeleteDialog, ModalDialog, EmptyState } from '../ui'
@@ -534,6 +535,12 @@ export default function ProjectContextPage({
     extractionSchemaId: string
     schemaRevisionId: string
     name: string
+  } | null>(null)
+  const [comparingSchema, setComparingSchema] = useState<{
+    extractionSchemaId: string
+    revisions: readonly SchemaRevisionSummary[]
+    fromRevisionId: string
+    toRevisionId: string
   } | null>(null)
   const schemaActionReturnFocus = useRef<HTMLElement>(null)
   const [spreadsheet, setSpreadsheet] = useState<
@@ -1344,6 +1351,12 @@ export default function ProjectContextPage({
                         schema.extractionSchemaId,
                       )
                       const history = schemaHistory[schema.extractionSchemaId]
+                      const orderedRevisions =
+                        history?.status === 'ready'
+                          ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
+                          : []
+                      const latestRevision = orderedRevisions[0]
+                      const previousRevision = orderedRevisions[1]
                       return (
                         <li className="px-1 py-3" key={schema.extractionSchemaId}>
                           <SchemaNameEditor
@@ -1468,38 +1481,80 @@ export default function ProjectContextPage({
                                   {history.message}
                                 </p>
                               ) : (
-                                <ul className="space-y-1.5">
-                                  {history.revisions.map((revision) => (
-                                    <li
-                                      key={revision.schemaRevisionId}
-                                      className="flex items-center justify-between gap-2 text-[11px]"
-                                    >
-                                      <span>
-                                        <span className="font-semibold text-ink">
-                                          v{revision.revisionNumber}
-                                        </span>{' '}
-                                        <span className="text-ink-muted">
-                                          {new Date(
-                                            revision.createdAt,
-                                          ).toLocaleDateString(undefined, {
-                                            dateStyle: 'medium',
-                                          })}
-                                        </span>
-                                      </span>
-                                      <span
-                                        className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                                          revision.stabilisedAt
-                                            ? 'bg-green/10 text-green'
-                                            : 'bg-accent-soft text-accent'
-                                        }`}
+                                <div className="space-y-2">
+                                  {latestRevision && previousRevision && (
+                                    <div className="flex items-center justify-end">
+                                      <button
+                                        type="button"
+                                        onClick={(event) => {
+                                          schemaActionReturnFocus.current = event.currentTarget
+                                          setComparingSchema({
+                                            extractionSchemaId: schema.extractionSchemaId,
+                                            revisions: history.revisions,
+                                            fromRevisionId: previousRevision.schemaRevisionId,
+                                            toRevisionId: latestRevision.schemaRevisionId,
+                                          })
+                                        }}
+                                        className="cursor-pointer rounded-sm text-[11px] font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40"
                                       >
-                                        {revision.stabilisedAt
-                                          ? 'Approved'
-                                          : 'Not approved yet'}
-                                      </span>
-                                    </li>
-                                  ))}
-                                </ul>
+                                        Compare revisions
+                                      </button>
+                                    </div>
+                                  )}
+                                  <ul className="space-y-1.5">
+                                    {history.revisions.map((revision) => (
+                                      <li
+                                        key={revision.schemaRevisionId}
+                                        className="flex items-center justify-between gap-2 text-[11px]"
+                                      >
+                                        <span>
+                                          <span className="font-semibold text-ink">
+                                            v{revision.revisionNumber}
+                                          </span>{' '}
+                                          <span className="text-ink-muted">
+                                            {new Date(
+                                              revision.createdAt,
+                                            ).toLocaleDateString(undefined, {
+                                              dateStyle: 'medium',
+                                            })}
+                                          </span>
+                                        </span>
+                                        <div className="flex items-center gap-2">
+                                          {latestRevision &&
+                                            revision.schemaRevisionId !== latestRevision.schemaRevisionId && (
+                                              <button
+                                                type="button"
+                                                aria-label={`Compare v${revision.revisionNumber} with v${latestRevision.revisionNumber}`}
+                                                onClick={(event) => {
+                                                  schemaActionReturnFocus.current = event.currentTarget
+                                                  setComparingSchema({
+                                                    extractionSchemaId: schema.extractionSchemaId,
+                                                    revisions: history.revisions,
+                                                    fromRevisionId: revision.schemaRevisionId,
+                                                    toRevisionId: latestRevision.schemaRevisionId,
+                                                  })
+                                                }}
+                                                className="cursor-pointer rounded-sm text-[11px] font-medium text-ink-muted outline-none hover:text-ink hover:underline"
+                                              >
+                                                Compare
+                                              </button>
+                                            )}
+                                          <span
+                                            className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                              revision.stabilisedAt
+                                                ? 'bg-green/10 text-green'
+                                                : 'bg-accent-soft text-accent'
+                                            }`}
+                                          >
+                                            {revision.stabilisedAt
+                                              ? 'Approved'
+                                              : 'Not approved yet'}
+                                          </span>
+                                        </div>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
                               )}
                             </div>
                           )}
@@ -1883,6 +1938,20 @@ export default function ProjectContextPage({
           schemaName={previewingSchema.name}
           onDismiss={() => setPreviewingSchema(null)}
           returnFocusRef={schemaActionReturnFocus}
+        />
+      )}
+      {comparingSchema && (
+        <SchemaRevisionDiffView
+          layout="wide"
+          projectContextId={projectContextId}
+          extractionSchemaId={comparingSchema.extractionSchemaId}
+          revisions={comparingSchema.revisions}
+          initialFromRevisionId={comparingSchema.fromRevisionId}
+          initialToRevisionId={comparingSchema.toRevisionId}
+          onClose={() => {
+            setComparingSchema(null)
+            queueMicrotask(() => schemaActionReturnFocus.current?.focus())
+          }}
         />
       )}
     </div>

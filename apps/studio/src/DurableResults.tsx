@@ -22,6 +22,8 @@ import ResultsHeader from './ResultsHeader'
 import ResultsMenu, { type MenuItem } from './ResultsMenu'
 import { ResultSchemaNotice } from './ResultSchemaNotice'
 import { quietRevision, resultSchemaLabel, type CurrentResultSchema } from './resultSchema'
+import { useSchemaRevisionDiff } from './useSchemaRevisionDiff'
+import type { CompareOpenRequest } from './ExtractionCompareView'
 import { decidedCells, durableRailModel, durableRailRow, reviewState, evidenceColorVars, fieldColor, markValueId, statusLine, valueEvidenceLink, valueParts, type ReviewEvidenceLink, type RunProgress, type ValuePart } from './durableRailModel'
 import { provisionalMarks } from './provisionalMarks'
 import { recordBlocks, type RecordBlock } from './recordBlocks'
@@ -322,7 +324,7 @@ function HistoryAudit({id}:{id:string}) {
  *  producing inputs and calls stay one disclosure away for audit. */
 /** `current` is the shown snapshot: an intermediate row is it only with the live decisions (`live`), a finalized review
  *  only when it is the shown pair (`review`). */
-function History({id,shown,current,live,review,onSnapshot}:{id:string;shown:boolean;current:number;live:boolean;review:string|null;onSnapshot:(version:number,feedbackVersion?:number)=>void}) {
+function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;shown:boolean;current:number;live:boolean;review:string|null;onSnapshot:(version:number,feedbackVersion?:number)=>void;onCompare?:(snapshotVersion:number,feedbackVersion?:number)=>void}) {
   const [history,setHistory]=useState<DurableHistorySummary|null>(null),[error,setError]=useState<string|null>(null),[open,setOpen]=useState(true)
   const [audit,setAudit]=useState(false)
   // The saved versions are read once the tab is shown; a read it stops waiting for is abandoned, and tried again when
@@ -340,7 +342,10 @@ function History({id,shown,current,live,review,onSnapshot}:{id:string;shown:bool
       {history.finalizations.length>0&&<section aria-label="Finalized reviews"><h3 className="m-0 text-compact font-semibold">Finalized reviews</h3>
         <ul className="m-0 list-none space-y-1 p-0">{[...history.finalizations].reverse().map(finalization=><li key={finalization.id} className="flex items-center justify-between gap-2">
           <span aria-current={finalization.id===review||undefined} className={finalization.id===review?'font-semibold':undefined}>Results {finalization.snapshotVersion}<span className="font-normal text-ink-muted">{savedAt(finalization.createdAt)&&` · ${savedAt(finalization.createdAt)}`}{finalization.id===review&&' · shown'}</span></span>
-          <Button aria-label={`Open finalized review of results ${finalization.snapshotVersion}`} onClick={()=>onSnapshot(finalization.snapshotVersion,finalization.feedbackVersion)}>Open</Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onCompare && <Button aria-label={`Compare finalized review of results ${finalization.snapshotVersion}`} onClick={()=>onCompare(finalization.snapshotVersion,finalization.feedbackVersion)}>Compare</Button>}
+            <Button aria-label={`Open finalized review of results ${finalization.snapshotVersion}`} onClick={()=>onSnapshot(finalization.snapshotVersion,finalization.feedbackVersion)}>Open</Button>
+          </div>
         </li>)}</ul></section>}
       {history.selections.length>0&&<section aria-label="Inputs"><h3 className="m-0 text-compact font-semibold">Template and model used</h3>
         <ul className="m-0 list-none space-y-1 p-0">{[...history.selections].reverse().map(selection=> {
@@ -356,7 +361,10 @@ function History({id,shown,current,live,review,onSnapshot}:{id:string;shown:bool
         <p className="m-0 mt-1 text-compact text-ink-muted">Saved while the run went on. Opening one shows it in Results.</p>
         <ul className="m-0 mt-1 list-none space-y-1 p-0">{[...history.snapshots].reverse().map(snapshot=><li key={snapshot.id} aria-current={live&&snapshot.version===current||undefined} className="flex items-center justify-between gap-2">
           <span className={live&&snapshot.version===current?'font-semibold':undefined}>Results {snapshot.version} <span className="font-normal text-ink-muted">· {snapshot.valueCount} {snapshot.valueCount===1?'value':'values'}{live&&snapshot.version===current&&' · shown'}</span></span>
-          <Button aria-label={`Open results ${snapshot.version}`} onClick={()=>onSnapshot(snapshot.version)}>Open</Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onCompare && snapshot.version!==current && <Button aria-label={`Compare results ${snapshot.version} with shown`} onClick={()=>onCompare(snapshot.version)}>Compare</Button>}
+            <Button aria-label={`Open results ${snapshot.version}`} onClick={()=>onSnapshot(snapshot.version)}>Open</Button>
+          </div>
         </li>)}</ul>
       </details>}
       <details onToggle={event=>{if(event.currentTarget.open)setAudit(true)}}><summary className="cursor-pointer text-compact text-ink-muted">Technical details (for audit)</summary>
@@ -375,7 +383,7 @@ const sameValue=(a:Value,b:Value)=>a.selectionId===b.selectionId&&JSON.stringify
 /** Durable live review in the results rail: the latest saved values while the run
  * goes on, each record as it is read, and the researcher's decisions on them. An edit is guidance for the model's
  * later calls. Pause, Resume and Stop are the workspace's run button's (App). */
-export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,nextReview=null,proposed=null}:{attempt:ExtractionAttempt|null;
+export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null}:{attempt:ExtractionAttempt|null;
   /** The workspace's reader of `attempt`: its state and latest results; null until the workspace has made it. */
   reader:DurableReader|null;
   /** The rail's banner already reports this reader's connection. */
@@ -402,6 +410,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   onOpenLatest?:(()=>void)|null;
   /** Opens one value's history, followed from this Extraction. */
   onValueHistory?:(extractionId:string,valueId:string,name:string)=>void;
+  /** Opens comparison mode for runs, snapshots, or template revisions. */
+  onCompare?:(request:CompareOpenRequest)=>void;
+  projectContextId?:string;
+  extractionSchemaId?:string|null;
   /** The next document waiting for review: once every value here is checked, saving the review may go on to it. */
   nextReview?:{name:string;open:()=>void}|null;
   /** The changes the chat proposes to an Extraction's values, by value id, until saved or discarded (ADR 0035);
@@ -458,6 +470,17 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // explicitly opened cut (a finalized review, a saved-correction link, History's "Open") stays put.
   const [results,dispatch]=useReducer(resultsReducer,initialCut,initialResults)
   const {page,historical,pending,settled:observed,blocked,confirmed,review}=useMemo(()=>resultsView(results,latestPage),[results,latestPage])
+  const producingIds=useMemo(()=>page?[...new Set(page.values.map(v=>v.schemaRevisionId))]:[],[page])
+  const firstMismatchRevId=currentSchema&&page?(producingIds.find(revId=>revId!==currentSchema.schemaRevisionId)??(page.schemaRevisionId&&page.schemaRevisionId!==currentSchema.schemaRevisionId?page.schemaRevisionId:null)):null
+  const matchingProducingRev=firstMismatchRevId&&page?.schemaRevisions?.find(r=>r.schemaRevisionId===firstMismatchRevId)
+  const diffSchemaFamilyId=matchingProducingRev&&(!currentSchema?.extractionSchemaId||matchingProducingRev.extractionSchemaId===currentSchema.extractionSchemaId)?matchingProducingRev.extractionSchemaId:(currentSchema?.extractionSchemaId??extractionSchemaId??null)
+  const schemaRevisionDiff=useSchemaRevisionDiff({
+    projectContextId:projectContextId??state?.projectId??null,
+    extractionSchemaId:diffSchemaFamilyId,
+    fromRevisionId:firstMismatchRevId,
+    toRevisionId:currentSchema?.schemaRevisionId??null,
+    currentRevision:currentSchema,
+  })
   const syncMessage=!historical&&page?reading?.cellReads?.get(page.snapshotVersion)?.message:null
   const awaitingCellRead=!historical&&Boolean(page&&page.feedbackVersion<(reading?.cellFeedbackFloor??0))
   const pinned=results.cut!==null
@@ -1118,9 +1141,14 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {previews.length>0&&<span>Preview highlights show matching text. Citations are still being checked.</span>}</p>}
     {(!observed||syncMessage||awaitingCellRead||pinnedBehindHead||pageBehindState&&shownError)&&<div className="p-3 text-secondary"><p role="status">{syncMessage??'Decision saved. Synchronizing the displayed result…'}</p>
       <Button onClick={()=>void reloadCells().catch(()=>{})}>Reload saved result</Button></div>}
-    <ResultSchemaNotice page={page} state={state} current={currentSchema} controlled={controlled} readOnly={readOnly} onSchema={onSchema}/>
+    <ResultSchemaNotice page={page} state={state} current={currentSchema} controlled={controlled} readOnly={readOnly} onSchema={onSchema}
+      schemaDiff={schemaRevisionDiff.diff}
+      sameDefinition={schemaRevisionDiff.diff?.sameDefinition??null}
+      onCompareTemplate={onCompare?(fromRevisionId,toRevisionId)=>onCompare({mode:'template',fromRevisionId,toRevisionId}):undefined}
+      onCompareRuns={onCompare&&id?()=>onCompare({mode:'runs',targetExtractionId:id}):undefined}/>
     {menuOpen&&<ResultsMenu items={[
       {label:'Export…',disabled:exportState?.status==='pending'?'Exporting…':!settled?'Saving your decision…':page.total===0?'Nothing saved to export yet':null,onSelect:()=>{setMenuOpen(false);setExportOpen(true)}},
+      ...(onCompare&&id?[{label:'Compare with another run…',onSelect:()=>{setMenuOpen(false);onCompare({mode:'runs',targetExtractionId:id})}}]:[]),
       // Offered once per edit session: another acknowledgement would move the open draft's fence.
       ...(!readOnly&&!terminal&&editing===null?[{label:'Change inputs',disabled:busy?'Saving…':null,
         onSelect:()=>{setMenuOpen(false);void command('editing').then(receipt=>{if(receipt)setEditing(receipt.controlVersion)})}}]:[]),
@@ -1175,7 +1203,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     </div>}
     <div ref={resultsContainer} className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-canvas p-2">
       {historySlot&&createPortal(<div className="space-y-3 p-3">
-        <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null} onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
+        <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null}
+          onCompare={onCompare?(version,feedback)=>onCompare({mode:'runs',baselineExtractionId:id,baselineCut:{snapshotVersion:version,feedbackVersion:feedback??0},targetExtractionId:id,targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}):undefined}
+          onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
       </div>,historySlot)}
       {page.coverage?.historicalProposals&&Object.keys(page.coverage.historicalProposals).length>0&&<details className="rounded-md border border-line p-3"><summary className="cursor-pointer text-secondary font-semibold">Remaining-source proposals need review</summary><pre className="whitespace-pre-wrap break-words text-compact">{JSON.stringify(page.coverage.historicalProposals,null,2)}</pre></details>}
       {review&&(focus||!inline)&&<div data-result-key={review.value.id} style={evidenceColorVars(fieldColor(fieldOrder,review.value.node.name))} className="space-y-2 border-b border-line pb-3">{valueReview}</div>}

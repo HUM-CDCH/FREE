@@ -1,7 +1,7 @@
 import pluralize from 'pluralize'
 import { useRef, useState } from 'react'
 import type { SchemaNode } from 'extraction/schema'
-import type { Change, ReplayOutcome } from '../shared/schemaChanges'
+import type { Change, ReplayOutcome, SchemaRevisionFieldChange } from '../shared/schemaChanges'
 import { Pill } from './ui'
 import { fieldTypeWords } from './fieldTypeWords'
 
@@ -77,6 +77,61 @@ const NOTE_INLINE = 'min-w-24 flex-1 basis-0 text-left text-secondary leading-sn
 const NOTE_UNDER_ACTIONS = '-mr-[140px] @max-[296px]:mr-0'
 const NOTE_CLOSED = `${NOTE_INLINE} cursor-pointer truncate`
 const NOTE_OPEN = `${NOTE_INLINE} whitespace-pre-line [overflow-wrap:anywhere]`
+
+function isRevisionChange(change: Change | undefined): change is SchemaRevisionFieldChange {
+  return Boolean(change && 'details' in change)
+}
+
+function RevisionDiffPills({ change }: { change: SchemaRevisionFieldChange }) {
+  const details = change.details
+  const hasTypeDelta =
+    change.kind === 'modified' &&
+    change.before !== null &&
+    change.after !== null &&
+    fieldTypeWords(change.before) !== fieldTypeWords(change.after)
+  return (
+    <>
+      {!hasTypeDelta && (
+        <Pill tone="neutral" size="compact" className="shrink-0">
+          {fieldTypeWords(change.after ?? change.before!)}
+        </Pill>
+      )}
+      {details.includes('moved') && (
+        <Pill tone="neutral" size="compact" className="shrink-0"
+          title={change.beforePath && change.afterPath ? `Moved from ${change.beforePath.join(' / ')}` : 'Position changed'}>
+          Moved
+        </Pill>
+      )}
+      {details.includes('recordIdentity') && (
+        <Pill tone={change.after?.recordIdentity ? 'accent' : 'danger'} size="compact" className="shrink-0">
+          {change.after?.recordIdentity ? 'Record ID added' : 'Record ID removed'}
+        </Pill>
+      )}
+      {details.includes('evidencePolicy') && (
+        <Pill tone="stale" size="compact" className="shrink-0"
+          title={`Evidence policy: ${change.before?.evidencePolicy ?? 'default'} → ${change.after?.evidencePolicy ?? 'default'}`}>
+          Evidence policy
+        </Pill>
+      )}
+      {details.includes('calculation') && (
+        <Pill tone="stale" size="compact" className="shrink-0"
+          title={`Calculation: ${change.before?.calculation ?? 'none'} → ${change.after?.calculation ?? 'none'}`}>
+          Calculation
+        </Pill>
+      )}
+      {change.removedAllowedValues?.map((value) => (
+        <span key={`rem-${value}`} className="shrink-0 rounded bg-danger-soft px-1.5 py-0.5 text-overline text-danger line-through">
+          - {value}
+        </span>
+      ))}
+      {change.addedAllowedValues?.map((value) => (
+        <span key={`add-${value}`} className="shrink-0 rounded bg-green-soft px-1.5 py-0.5 text-overline text-green">
+          + {value}
+        </span>
+      ))}
+    </>
+  )
+}
 
 function ChangeBadge({ change, outcome }: { change: Change | undefined; outcome?: ReplayOutcome }) {
   if (outcome === 'rejected') return (
@@ -247,6 +302,7 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
         ) : <span className="w-6 shrink-0" />}
         <div data-row-content className={`flex min-h-[30px] min-w-0 flex-1 flex-wrap items-baseline gap-x-1 gap-y-0.5 py-[3px] ${hasActions ? CLEAR_OF_ACTIONS : ''}`}>
           <FieldChangeLabel node={node} change={change} impliedRemoved={impliedRemoved} underActions={hasActions} />
+          {isRevisionChange(change) && <RevisionDiffPills change={change} />}
           {!isDiff && (
             <button type="button" data-row-pill className={PILL_BUTTON}
               title={`Type: ${typeWords} — click to edit`} disabled={editDisabled || readOnly} onClick={onEdit}>

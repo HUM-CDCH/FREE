@@ -28,6 +28,7 @@ export type StepAction =
   | 'retry'
   | 'stop'
   | 'stop-batch'
+  | 'compare'
   | 'pilot'
   | 'approve'
   | 'open-document'
@@ -135,6 +136,8 @@ export type GuideInput = {
   control: { busy: boolean; continueBlocked: string | null; continueDescription: string; pauseDescription: string } | null
   latest: {
     extractionId: string
+    /** Present on re-runs started from an existing extraction so Results ready can offer Compare. */
+    previousExtractionId?: string | null
     schemaRevisionId: string
     status: ExtractionExecutionStatus
     /** The status line Results shows, e.g. "Reading records · 3 of 14". */
@@ -285,6 +288,7 @@ function resultsReadyStep(input: GuideInput): StepCard | null {
   const { latest } = input
   if (!input.resultsReady || !latest || latest.status !== 'COMPLETED') return null
   const toCheck = latest.toCheck ?? 0
+  const hasPrevious = Boolean(latest.previousExtractionId && latest.previousExtractionId !== latest.extractionId)
   return {
     key: `results-ready:${latest.extractionId}`,
     title: 'Results ready',
@@ -293,6 +297,7 @@ function resultsReadyStep(input: GuideInput): StepCard | null {
     detail: latest.progress ? [['Result', latest.progress]] : undefined,
     options: [
       ...input.resultsShown ? [] : [{ action: 'review', label: 'Open Results', tone: 'positive' } as const],
+      ...hasPrevious ? [{ action: 'compare', label: 'Compare with previous run', tone: 'secondary' } as const] : [],
       { action: 'continue', label: 'Continue', tone: input.resultsShown ? 'positive' : 'secondary' },
       notYet,
     ],

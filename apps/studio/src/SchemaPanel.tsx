@@ -36,6 +36,7 @@ import ActionsMenu, { type ActionItem } from './ActionsMenu'
 import SchemaNameEditor from './SchemaNameEditor'
 import { SchemaSaveStatus } from './SchemaSaveStatus'
 import { defaultSchemaName } from './schemaNames'
+import SchemaRevisionDiffView from './SchemaRevisionDiffView'
 import type { SchemaProposalReview } from './useSchemaProposalReview'
 import {
   moveSchemaNodes,
@@ -81,6 +82,7 @@ export type SchemaPanelProps = {
   proposalReview: SchemaProposalReview
   revealed: { seq: number; ids: Iterable<string> }
   onRegenerate?: () => void
+  onCompareRevisions?: (fromRevisionId: string, toRevisionId: string) => void
 }
 
 type DragState = {
@@ -373,6 +375,7 @@ function SchemaPanel({
   proposalReview,
   revealed,
   onRegenerate,
+  onCompareRevisions,
 }: SchemaPanelProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const inputHandle = schema.inputHandle()
@@ -409,6 +412,7 @@ function SchemaPanel({
   const jsonEditError = editingError
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [comparingRevisions, setComparingRevisions] = useState<{ from: string; to: string } | null>(null)
   const [creatingFromHistory, setCreatingFromHistory] = useState(false)
   const [confirmingDeleteSchema, setConfirmingDeleteSchema] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
@@ -508,6 +512,15 @@ function SchemaPanel({
     else setMutationError('No template draft is open.')
   }
 
+  function openRevisionDiff(fromRevisionId: string, toRevisionId: string) {
+    setHistoryOpen(false)
+    if (onCompareRevisions) {
+      onCompareRevisions(fromRevisionId, toRevisionId)
+      return
+    }
+    setComparingRevisions({ from: fromRevisionId, to: toRevisionId })
+  }
+
   async function previewHistory(revision: SchemaRevisionSummary) {
     setHistoryOpen(false)
     if (revision.revisionNumber === snap.currentRevisionNumber) {
@@ -582,13 +595,46 @@ function SchemaPanel({
   function startCodeEdit() {
     const base = schema.snapshot().draft
     if (!base) return
+    const baseFields = enumerateFieldPaths(base.schemaNodes)
+    const pathCounts = new Map<string, number>()
+    const baseIdByPath = new Map<string, string>()
+    for (const entry of baseFields) {
+      const key = JSON.stringify(entry.path)
+      pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1)
+      baseIdByPath.set(key, entry.id)
+    }
+    for (const [key, count] of pathCounts) {
+      if (count !== 1) baseIdByPath.delete(key)
+    }
     begin('json', JSON.stringify(base, null, 2), value => {
       const parsed = JSON.parse(value)
-      const withIds = (nodes: Array<Record<string, unknown>>): Array<Record<string, unknown>> => nodes.map(node => ({
-        ...node, id: node.id ?? mkId(), ...(Array.isArray(node.children) ? { children: withIds(node.children) } : {}),
-      }))
+      const explicitIds = new Set<string>()
+      const collectIds = (nodes: Array<Record<string, unknown>>) => {
+        for (const node of nodes) {
+          if (typeof node.id === 'string' && node.id) explicitIds.add(node.id)
+          if (Array.isArray(node.children)) collectIds(node.children)
+        }
+      }
+      if (Array.isArray(parsed.schemaNodes)) collectIds(parsed.schemaNodes)
+      const usedIds = new Set<string>()
+      const withIds = (nodes: Array<Record<string, unknown>>, parentPath: readonly string[] = []): Array<Record<string, unknown>> => nodes.map(node => {
+        const name = typeof node.name === 'string' ? node.name : ''
+        const path = [...parentPath, name]
+        const pathKey = JSON.stringify(path)
+        let id = typeof node.id === 'string' && node.id ? node.id : undefined
+        if (!id) {
+          const matched = name ? baseIdByPath.get(pathKey) : undefined
+          id = matched && !explicitIds.has(matched) && !usedIds.has(matched) ? matched : mkId()
+        }
+        usedIds.add(id)
+        return {
+          ...node,
+          id,
+          ...(Array.isArray(node.children) ? { children: withIds(node.children, path) } : {}),
+        }
+      })
       const definition = parseSchemaDefinition({ ...parsed, schemaNodes: withIds(parsed.schemaNodes) })
-      const previous = new Map(enumerateFieldPaths(base.schemaNodes).map(({ id, node }) => [id, node]))
+      const previous = new Map(baseFields.map(({ id, node }) => [id, node]))
       const reconcile = (nodes: SchemaNode[]): SchemaNode[] => nodes.map(node => {
         const original = previous.get(node.id)
         const next = original?.descriptionSource ? withEditedDescription(node, node.description, original) : node
@@ -1005,6 +1051,14 @@ function SchemaPanel({
               </p>
               <div className="flex flex-wrap gap-1.5">
                 <Button onClick={() => schema.closeHistoricalPreview()}>Close preview</Button>
+                {snap.extractableSchemaRevisionId && snap.extractableSchemaRevisionId !== snap.historicalPreview.schemaRevisionId && (
+                  <Button
+                    variant="secondary"
+                    onClick={() => openRevisionDiff(snap.historicalPreview!.schemaRevisionId, snap.extractableSchemaRevisionId!)}
+                  >
+                    Compare with current
+                  </Button>
+                )}
                 <Button variant="positive" disabled={creatingFromHistory} onClick={() => void createFromHistory()}>
                   Create Current Template Revision
                 </Button>
@@ -1170,26 +1224,79 @@ function SchemaPanel({
       />
       {historyOpen && (
         <ModalDialog className={dialogCls} ariaLabel="Template history" onDismiss={() => setHistoryOpen(false)}>
-          <h3 className="text-secondary font-semibold text-ink">Template history</h3>
-          <div className="scrollbar-subtle mt-2 max-h-80 overflow-y-auto">
-            {snap.history.map((revision) => (
-              <button
-                key={revision.schemaRevisionId}
-                type="button"
-                className="block w-full rounded-md px-3 py-2 text-left outline-none hover:bg-accent-ghost focus-visible:bg-accent-ghost"
-                aria-label={`Revision ${revision.revisionNumber}${revision.revisionNumber === snap.currentRevisionNumber ? ' · Current' : ''}: ${revision.summary}`}
-                disabled={creatingFromHistory || snap.previewingRevisionId !== null}
-                onClick={() => void previewHistory(revision)}
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-secondary font-semibold text-ink">Template history</h3>
+            {snap.history.length >= 2 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  const currentId = snap.extractableSchemaRevisionId ?? snap.history[0]!.schemaRevisionId
+                  const previousId =
+                    snap.history.find((rev) => rev.schemaRevisionId !== currentId)?.schemaRevisionId ?? currentId
+                  openRevisionDiff(previousId, currentId)
+                }}
               >
-                <span className="block text-secondary font-semibold text-ink">
-                  Revision {revision.revisionNumber}{revision.revisionNumber === snap.currentRevisionNumber ? ' · Current' : ''}
-                </span>
-                <span className="block text-compact text-ink-muted [overflow-wrap:anywhere]">{revision.origin} · {revision.summary}</span>
-                <span className="block text-overline text-ink-faint">{new Date(revision.createdAt).toLocaleString()}</span>
-              </button>
-            ))}
+                Compare revisions
+              </Button>
+            )}
+          </div>
+          <div className="scrollbar-subtle mt-2 max-h-80 divide-y divide-line overflow-y-auto">
+            {snap.history.map((revision) => {
+              const isCurrent = revision.revisionNumber === snap.currentRevisionNumber
+              const currentId = snap.extractableSchemaRevisionId ?? snap.history[0]?.schemaRevisionId
+              return (
+                <div key={revision.schemaRevisionId} className="flex items-center gap-2 py-1">
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left outline-none hover:bg-accent-ghost focus-visible:bg-accent-ghost"
+                    aria-label={`Revision ${revision.revisionNumber}${isCurrent ? ' · Current' : ''}: ${revision.summary}`}
+                    disabled={creatingFromHistory || snap.previewingRevisionId !== null}
+                    onClick={() => void previewHistory(revision)}
+                  >
+                    <span className="block text-secondary font-semibold text-ink">
+                      Revision {revision.revisionNumber}{isCurrent ? ' · Current' : ''}
+                    </span>
+                    <span className="block text-compact text-ink-muted [overflow-wrap:anywhere]">{revision.origin} · {revision.summary}</span>
+                    <span className="block text-overline text-ink-faint">{new Date(revision.createdAt).toLocaleString()}</span>
+                  </button>
+                  {!isCurrent && currentId && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={`Compare revision ${revision.revisionNumber} with current`}
+                      onClick={() => openRevisionDiff(revision.schemaRevisionId, currentId)}
+                    >
+                      Compare
+                    </Button>
+                  )}
+                </div>
+              )
+            })}
           </div>
         </ModalDialog>
+      )}
+      {comparingRevisions && (
+        <SchemaRevisionDiffView
+          projectContextId={schema.operationScope()?.projectContextId}
+          extractionSchemaId={snap.extractionSchemaId}
+          revisions={snap.history}
+          initialFromRevisionId={comparingRevisions.from}
+          initialToRevisionId={comparingRevisions.to}
+          currentRevision={
+            snap.extractableSchemaRevisionId && snap.currentRevisionNumber
+              ? {
+                  schemaRevisionId: snap.extractableSchemaRevisionId,
+                  extractionSchemaId: snap.extractionSchemaId ?? undefined,
+                  revisionNumber: snap.currentRevisionNumber,
+                  recordScope: snap.recordScope,
+                  definition: snap.draft,
+                }
+              : null
+          }
+          layout="wide"
+          onClose={() => setComparingRevisions(null)}
+        />
       )}
       {confirmingDeleteSchema && (
         <ModalDialog className={dialogCls} ariaLabel="Clear current template" onDismiss={() => setConfirmingDeleteSchema(false)}>
