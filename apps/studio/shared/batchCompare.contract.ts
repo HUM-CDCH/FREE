@@ -61,6 +61,7 @@ export const batchCompareRowDtoSchema = z
     sourceDocumentId: canonicalUuidSchema,
     name: z.string(),
     alignment: z.enum(['shared', 'unavailable', 'only-in-baseline', 'only-in-target']),
+    unavailableReason: z.string().optional(),
     baselineExtractionId: canonicalUuidSchema.nullable(),
     targetExtractionId: canonicalUuidSchema.nullable(),
     baselineSnapshotVersion: z.number().int().nonnegative().nullable(),
@@ -106,3 +107,12 @@ export const batchCompareProjectionResponseSchema = z
   })
   .strict()
 export type BatchCompareProjectionResponse = z.output<typeof batchCompareProjectionResponseSchema>
+
+// Both projections use one read of the saved result and feedback versions.
+export const batchCompareProjectionsResponseSchema = z
+  .object({
+    model: batchCompareProjectionResponseSchema,
+    reviewed: batchCompareProjectionResponseSchema,
+  })
+  .strict()
+export type BatchCompareProjectionsResponse = z.output<typeof batchCompareProjectionsResponseSchema>

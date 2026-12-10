@@ -1,8 +1,8 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import { ensureModelKeysSent } from '../modelKeys/modelKeyHandoff'
 import {
-  batchCompareProjectionResponseSchema,
-  type BatchCompareProjectionResponse,
+  batchCompareProjectionsResponseSchema,
+  type BatchCompareProjectionsResponse,
 } from '../../shared/batchCompare.contract'
 import {
   batchExtractionEstimateRequestSchema,
@@ -12,7 +12,6 @@ import {
   type BatchExtractionEstimateRequest,
   type BatchExtractionEstimateResponse,
 } from '../../shared/batchExtraction.contract'
-import type { ComparisonBasis } from '../../shared/extractionResultDiff'
 import {
   batchSchemaSuggestionErrorResponseSchema,
   batchSchemaSuggestionCreateFromSpreadsheetRequestSchema,
@@ -77,8 +76,8 @@ async function read(url: string, init?: RequestInit): Promise<unknown> {
       typeof error?.message === 'string'
         ? error.message
         : `Batch Extraction request failed (HTTP ${response.status}).`
-    if (typeof error?.code === 'string')
-      throw new BatchRequestError(response.status, error.code, message)
+    if (typeof error?.code === 'string' || response.status === 405)
+      throw new BatchRequestError(response.status, typeof error?.code === 'string' ? error.code : null, message)
     throw new Error(message)
   }
   return value
@@ -94,23 +93,21 @@ export async function listProjectExtractions(projectContextId: string, signal?: 
 export const projectLatest = ({ latestExtractions, reviewedExtractions, newestExtractionIds }: Awaited<ReturnType<typeof listProjectExtractions>>) =>
   ({ extractions: latestExtractions, reviewed: reviewedExtractions, newest: newestExtractionIds })
 
-/** Server-projected diff across two Batch Extractions (scales to 50+ shared documents in one request). */
+/** Both projected diffs across two Batch Extractions, pinned to the same results and feedback. */
 export async function compareBatchExtractions(
   params: {
     projectContextId: string
     baselineBatchId: string
     targetBatchId: string
-    basis: ComparisonBasis
   },
   signal?: AbortSignal,
-): Promise<BatchCompareProjectionResponse> {
+): Promise<BatchCompareProjectionsResponse> {
   const query = new URLSearchParams({
     projectContextId: params.projectContextId,
     baselineBatchId: params.baselineBatchId,
     targetBatchId: params.targetBatchId,
-    basis: params.basis,
   })
-  return batchCompareProjectionResponseSchema.parse(
+  return batchCompareProjectionsResponseSchema.parse(
     await read(`/api/batch-extractions/compare?${query}`, { signal }),
   )
 }

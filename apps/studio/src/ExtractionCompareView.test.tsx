@@ -187,6 +187,18 @@ describe('ExtractionCompareView', () => {
       expect(slot.querySelector('[aria-label="Compare mode"]')).not.toBeNull()
       expect(screen.queryByRole('heading', { level: 3, name: 'Compare' })).not.toBeInTheDocument()
 
+      const expand = screen.getByRole('button', { name: 'Expand' })
+      expand.focus()
+      fireEvent.click(expand)
+      const dialog = screen.getByRole('dialog')
+      expect(expand).not.toBeInTheDocument()
+      // Native dialogs emit cancel for Escape.
+      fireEvent(dialog, new Event('cancel', { cancelable: true }))
+      expect(dialog).not.toBeInTheDocument()
+      const reopenedExpand = screen.getByRole('button', { name: 'Expand' })
+      expect(slot.contains(reopenedExpand)).toBe(true)
+      expect(reopenedExpand).toHaveFocus()
+
       // Expand author row and click Review in Results
       fireEvent.click(screen.getByRole('button', { name: /author/i }))
       fireEvent.click(screen.getByRole('button', { name: 'Review in Results' }))

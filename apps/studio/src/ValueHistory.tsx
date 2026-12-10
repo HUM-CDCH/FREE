@@ -90,7 +90,7 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
                   </span>
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {onCompare && !shown && (
+                  {onCompare && reading.status !== 'FAILED' && !shown && (
                     <Button aria-label={`Compare Extraction of ${at(reading.createdAt)}`} onClick={() => onCompare(reading.extractionId)}>Compare</Button>
                   )}
                   {shown ? <span className="shrink-0 text-compact font-semibold text-accent">Shown</span>

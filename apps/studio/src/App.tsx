@@ -391,8 +391,9 @@ export function DocumentWorkspace({
   const [railOpen, setRailOpen] = useState(true)
   const [railWidth, setRailWidth] = useState<number | null>(null)
   const railElement = useRef<HTMLElement>(null)
-  const [railView, setRailView] = useState<RailView>(() => initialCompare ? 'compare' : routedValue ? 'results' : 'chat')
-  const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(initialCompare ?? null)
+  const startingCompare = initialCompare ?? (routedCompare ? toCompareOpenRequest(routedCompare) : null)
+  const [railView, setRailView] = useState<RailView>(() => startingCompare ? 'compare' : routedValue ? 'results' : 'chat')
+  const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(() => startingCompare)
   const [seenInitialCompare, setSeenInitialCompare] = useState(initialCompare)
   const [seenRoutedCompareKey, setSeenRoutedCompareKey] = useState<string | null>(() =>
     routedCompare ? JSON.stringify(routedCompare) : null,
@@ -1080,8 +1081,20 @@ export function DocumentWorkspace({
 
       if (!needsHistoricalSource || !context?.extractionId) {
         compareSourceRequestRef.current = null
+        if (comparePinnedSource !== null) {
+          const existsInCurrent = Boolean(
+            parsedDocument?.evidence_index.anchors.some((entry) => entry.anchor_id === anchorId),
+          )
+          pendingCompareHighlightRef.current = existsInCurrent
+            ? { extractionId: null, anchorId, link }
+            : null
+          setComparePinnedSource(null)
+          if (!existsInCurrent) {
+            showToast('Could not locate that passage in the document.', { durationMs: 5000 })
+          }
+          return
+        }
         pendingCompareHighlightRef.current = null
-        setComparePinnedSource(null)
         if (!locateCompareAnchor(parsedDocument, anchorId, link)) {
           showToast('Could not locate that passage in the document.', { durationMs: 5000 })
         }
@@ -1119,7 +1132,7 @@ export function DocumentWorkspace({
         },
       )
     },
-    [locateCompareAnchor, parsedDocument, showToast],
+    [comparePinnedSource, locateCompareAnchor, parsedDocument, showToast],
   )
 
   const handleCompareRouteChange = useCallback(

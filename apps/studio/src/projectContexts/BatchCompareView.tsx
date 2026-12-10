@@ -1,26 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { DurablePage } from 'extraction/durable-types'
-import type { BatchCompareProjectionResponse } from '../../shared/batchCompare.contract'
-import type { BatchExtraction, BatchExtractionMember } from '../../shared/batchExtraction.contract'
-import { diffSchemaRevisions } from '../../shared/schemaChanges'
-import type { SchemaRevision } from '../../shared/schemaRevision.contract'
-import {
-  canCompareBatchMember,
-  defaultBatchComparePair,
-  diffBatchExtractions,
-  type BatchCompareCell,
-  type BatchCompareDocumentRow,
-  type BatchComparisonResult,
-} from '../batchComparison'
-import {
-  cacheBatchCompareProjection,
-  cacheImmutableCut,
-  getCachedBatchCompareProjection,
-  getCachedImmutableCut,
-} from '../comparePageCache'
-import { readDurableHead, readValues } from '../durableExtractionApi'
+import { useId, useMemo, useRef, useState } from 'react'
+import type { BatchExtraction } from '../../shared/batchExtraction.contract'
+import type { BatchCompareCell } from '../batchComparison'
 import type { ComparisonBasis } from '../extractionResultDiff'
-import { BatchRequestError, compareBatchExtractions } from './batchExtractions'
 import {
   DiffInsertedText,
   DiffRemovedText,
@@ -30,95 +11,18 @@ import {
   QuietNote,
   SchemaRevisionDiffBody,
 } from '../SchemaRevisionDiffView'
-import { getSchemaRevision } from '../schemaRevisions'
-import { cacheSchemaRevision, getCachedSchemaRevision } from '../useSchemaRevisionDiff'
 import { Button } from '../ui'
 import { DownloadGlyph, MinusGlyph, PlusGlyph, SpinnerGlyph } from '../ui/icons'
 import CompareExportDialog, { type CompareExportScope } from '../CompareExportDialog'
-import { downloadBatchCompareExport, type CompareExportFormat } from '../compareExport'
+import type { CompareExportFormat } from '../compareExport'
+import type { BatchComparison } from './BatchCompareCoordinator'
+import { batchCompareRowStatus, type BatchCompareResult, type BatchCompareRow } from './batchCompareRows'
 
 type DocFilter = 'changed' | 'shared' | 'all'
 
 const ZOOM_MIN = 40
 const ZOOM_MAX = 160
 const ZOOM_STEP = 10
-const PAIR_CONCURRENCY = 4
-const EMPTY_DOC_ERRORS: ReadonlyMap<string, string> = new Map()
-
-function isUnsupportedCompareEndpoint(error: unknown): boolean {
-  return (
-    error instanceof BatchRequestError &&
-    (error.status === 405 || (error.status === 404 && error.message === 'API route not found.'))
-  )
-}
-
-function hydrateProjectionResult(
-  projection: BatchCompareProjectionResponse,
-  baseline: BatchExtraction,
-  target: BatchExtraction,
-  documentName: (sourceDocumentId: string) => string,
-): { result: BatchComparisonResult; comparedDocIds: ReadonlySet<string> } {
-  const schemaDiff =
-    projection.baselineSchema && projection.targetSchema
-      ? diffSchemaRevisions(projection.baselineSchema, projection.targetSchema)
-      : null
-  const baselineByDoc = new Map(baseline.members.map((m) => [m.sourceDocumentId, m]))
-  const targetByDoc = new Map(target.members.map((m) => [m.sourceDocumentId, m]))
-  const comparedDocIds = new Set<string>()
-  const columns = projection.columns.map((column) => ({
-    fieldId: column.fieldId,
-    name: column.name,
-    displayName: column.displayName,
-    document: column.document,
-    schemaChange:
-      schemaDiff?.changesById.get(column.fieldId) ??
-      (column.schemaChangeKind
-        ? {
-            id: column.fieldId,
-            kind: column.schemaChangeKind,
-            before: null,
-            after: null,
-            parentId: null,
-            outcome: 'applied' as const,
-            details: [],
-            beforePath: null,
-            afterPath: null,
-          }
-        : null),
-  }))
-  const rows: BatchCompareDocumentRow[] = projection.rows.map((row) => {
-    if (
-      row.alignment === 'shared' &&
-      row.baselineSnapshotVersion !== null &&
-      row.targetSnapshotVersion !== null
-    ) {
-      comparedDocIds.add(row.sourceDocumentId)
-    }
-    return {
-      sourceDocumentId: row.sourceDocumentId,
-      name: documentName(row.sourceDocumentId) || row.name,
-      alignment: row.alignment,
-      baselineMember: baselineByDoc.get(row.sourceDocumentId) ?? null,
-      targetMember: targetByDoc.get(row.sourceDocumentId) ?? null,
-      diff: null,
-      cells: new Map(Object.entries(row.cells)),
-      changedCount: row.changedCount,
-      missingBaseline: row.missingBaseline,
-      missingTarget: row.missingTarget,
-      recordsBaseline: row.recordsBaseline,
-      recordsTarget: row.recordsTarget,
-    }
-  })
-  return {
-    result: {
-      schemaDiff,
-      columns,
-      rows,
-      stats: projection.stats,
-    },
-    comparedDocIds,
-  }
-}
 
 function stamp(iso: string): string {
   return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -128,30 +32,8 @@ function batchLabel(batch: BatchExtraction): string {
   return `${stamp(batch.createdAt)} · rev ${batch.schemaRevisionNumber} · Batch Extraction${batch.trial ? ' (Trial round)' : ''} · ${batch.members.length} docs`
 }
 
-function unavailableResultsText(earlier: BatchExtractionMember, later: BatchExtractionMember): string {
-  if (earlier.executionStatus === 'FAILED' && later.executionStatus === 'FAILED') return 'Both extractions failed.'
-  if (earlier.executionStatus === 'FAILED') return 'Earlier extraction failed.'
-  if (later.executionStatus === 'FAILED') return 'Later extraction failed.'
-  return 'Saved results are not available in both rounds.'
-}
-
 function isBatchRunning(batch: BatchExtraction | null): boolean {
   return batch?.executionStatus === 'QUEUED' || batch?.executionStatus === 'RUNNING'
-}
-
-async function mapWithConcurrency<T>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T) => Promise<void>,
-): Promise<void> {
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const idx = next++
-      await fn(items[idx]!)
-    }
-  })
-  await Promise.all(workers)
 }
 
 /** One field of one document in both rounds: the earlier reading struck above the later one, and a word under it where
@@ -240,525 +122,94 @@ function CompareCellView({ cell }: { cell: BatchCompareCell | undefined }) {
   )
 }
 
-export type BatchCompareViewProps = {
-  projectContextId: string
+type BatchCompareViewProps = {
   batches: readonly BatchExtraction[]
-  initialBaselineId?: string | null
-  initialTargetId?: string | null
-  documentName: (sourceDocumentId: string) => string
+  baseline: BatchExtraction | null
+  target: BatchExtraction | null
+  capturedPair?: { baseline: BatchExtraction; target: BatchExtraction }
+  comparison: BatchComparison | null
+  loading: boolean
+  error: string | null
+  onPairChange: (earlier: string, later: string) => void
+  onReload: () => void
   onBack: () => void
-  onCompareChange?: (baselineBatchId: string, targetBatchId: string) => void
   onCompareDocument: (sourceDocumentId: string, baselineExtractionId: string, targetExtractionId: string) => void
-  /** Preloaded pages & revisions for unit tests. */
-  preloadedPages?: ReadonlyMap<string, DurablePage>
-  preloadedRevisions?: ReadonlyMap<string, SchemaRevision>
-}
-
-type SharedPair = {
-  sourceDocumentId: string
-  baseMember: BatchExtractionMember
-  targetMember: BatchExtractionMember
-}
-
-type ProgressiveLoadState = {
-  key: string
-  pages: Map<string, DurablePage>
-  docErrors: Map<string, string>
-  resolvedDocs: Set<string>
-  retryingDocs: Set<string>
-  baselineSchema: SchemaRevision | null
-  targetSchema: SchemaRevision | null
-}
-
-function emptyProgressiveState(key: string): ProgressiveLoadState {
-  return {
-    key,
-    pages: new Map(),
-    docErrors: new Map(),
-    resolvedDocs: new Set(),
-    retryingDocs: new Set(),
-    baselineSchema: null,
-    targetSchema: null,
-  }
+  onExport: (selection: {
+    result: BatchCompareResult
+    rows: readonly BatchCompareRow[]
+    basis: ComparisonBasis
+    scopeLabel: string
+    format: CompareExportFormat
+  }) => Promise<void>
 }
 
 export default function BatchCompareView({
-  projectContextId,
-  batches,
-  initialBaselineId = null,
-  initialTargetId = null,
-  documentName,
-  onBack,
-  onCompareChange,
-  onCompareDocument,
-  preloadedPages,
-  preloadedRevisions,
+  batches, baseline, target, capturedPair, comparison, loading, error,
+  onPairChange, onReload, onBack, onCompareDocument, onExport,
 }: BatchCompareViewProps) {
   const tableCaptionId = useId()
-  const containerRef = useRef<HTMLDivElement>(null)
   const exportTriggerRef = useRef<HTMLButtonElement>(null)
-  const activeControllerRef = useRef<AbortController | null>(null)
-  const [exportOpen, setExportOpen] = useState(false)
-
-  const sorted = useMemo(
-    () =>
-      [...batches].sort(
-        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.batchExtractionId.localeCompare(a.batchExtractionId),
-      ),
-    [batches],
-  )
-
-  const defaults = useMemo(() => defaultBatchComparePair(batches, initialTargetId), [batches, initialTargetId])
-  const defaultTargetId = initialTargetId ?? defaults.target?.batchExtractionId ?? ''
-  const defaultBaselineId = initialBaselineId ?? (
-    defaults.baseline?.batchExtractionId === defaultTargetId ? defaults.target?.batchExtractionId : defaults.baseline?.batchExtractionId
-  ) ?? defaultTargetId
-
-  const [baselineId, setBaselineId] = useState(defaultBaselineId)
-  const [targetId, setTargetId] = useState(defaultTargetId)
-  const [seenInitialIds, setSeenInitialIds] = useState(`${initialBaselineId ?? ''}|${initialTargetId ?? ''}`)
-  const incomingInitialIds = `${initialBaselineId ?? ''}|${initialTargetId ?? ''}`
-  if (incomingInitialIds !== seenInitialIds) {
-    setSeenInitialIds(incomingInitialIds)
-    setBaselineId(defaultBaselineId)
-    setTargetId(defaultTargetId)
-  }
-
+  const [exportResult, setExportResult] = useState<BatchCompareResult | null>(null)
   const [basis, setBasis] = useState<ComparisonBasis>('model')
   const [filter, setFilter] = useState<DocFilter>('changed')
   const [templateExpanded, setTemplateExpanded] = useState(false)
   const [zoomPercent, setZoomPercent] = useState(100)
-  const [snapshotEpoch, setSnapshotEpoch] = useState(0)
-  const [cacheBypassedEpoch, setCacheBypassedEpoch] = useState(-1)
+  const sorted = useMemo(() => [...batches].sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.batchExtractionId.localeCompare(a.batchExtractionId),
+  ), [batches])
 
-  const liveBaseline = sorted.find((b) => b.batchExtractionId === baselineId) ?? defaults.baseline
-  const liveTarget = sorted.find((b) => b.batchExtractionId === targetId) ?? defaults.target
-  const desiredPairKey =
-    liveBaseline && liveTarget
-      ? `${liveBaseline.batchExtractionId}::${liveTarget.batchExtractionId}::${snapshotEpoch}`
-      : null
-
-  // Freeze the compared batch snapshots when opened or explicitly refreshed so background polling for running
-  // batches never churns the table mid-inspection.
-  const [pinnedPair, setPinnedPair] = useState<{
-    key: string
-    baseline: BatchExtraction
-    target: BatchExtraction
-  } | null>(() =>
-    desiredPairKey && liveBaseline && liveTarget
-      ? { key: desiredPairKey, baseline: liveBaseline, target: liveTarget }
-      : null,
-  )
-  if (desiredPairKey && liveBaseline && liveTarget && pinnedPair?.key !== desiredPairKey) {
-    setPinnedPair({ key: desiredPairKey, baseline: liveBaseline, target: liveTarget })
-  }
-
-  const baseline = pinnedPair?.key === desiredPairKey ? pinnedPair.baseline : liveBaseline
-  const target = pinnedPair?.key === desiredPairKey ? pinnedPair.target : liveTarget
-  const bypassCache = cacheBypassedEpoch === snapshotEpoch
-
-  const runKey =
-    baseline && target && !preloadedPages
-      ? `${baseline.batchExtractionId}::${target.batchExtractionId}::${snapshotEpoch}`
-      : null
-
-  const seed = useMemo(() => {
-    const pages = new Map<string, DurablePage>()
-    const pairsToFetch: SharedPair[] = []
-    if (!baseline || !target) {
-      return {
-        pages,
-        pairsToFetch,
-        totalSharedReviewable: 0,
-        baselineSchema: null as SchemaRevision | null,
-        targetSchema: null as SchemaRevision | null,
-      }
-    }
-
-    const baseByDoc = new Map(baseline.members.map((m) => [m.sourceDocumentId, m]))
-    const targetByDoc = new Map(target.members.map((m) => [m.sourceDocumentId, m]))
-    let totalSharedReviewable = 0
-
-    for (const [sourceDocumentId, baseMember] of baseByDoc) {
-      const targetMember = targetByDoc.get(sourceDocumentId)
-      if (!targetMember || !canCompareBatchMember(baseMember) || !canCompareBatchMember(targetMember)) continue
-      totalSharedReviewable += 1
-
-      if (preloadedPages) {
-        const bPage = preloadedPages.get(baseMember.extractionId)
-        const tPage = preloadedPages.get(targetMember.extractionId)
-        if (bPage) pages.set(baseMember.extractionId, bPage)
-        if (tPage) pages.set(targetMember.extractionId, tPage)
-      } else {
-        pairsToFetch.push({ sourceDocumentId, baseMember, targetMember })
-      }
-    }
-
-    const baselineSchema =
-      preloadedRevisions?.get(baseline.schemaRevisionId) ??
-      (!bypassCache
-        ? getCachedSchemaRevision(projectContextId, baseline.extractionSchemaId, baseline.schemaRevisionId)
-        : null)
-    const targetSchema =
-      preloadedRevisions?.get(target.schemaRevisionId) ??
-      (!bypassCache
-        ? getCachedSchemaRevision(projectContextId, target.extractionSchemaId, target.schemaRevisionId)
-        : null)
-
+  const result = comparison?.[basis] ?? null
+  if (exportResult && exportResult !== result) setExportResult(null)
+  const filteredRows = useMemo(() => {
+    const rows = result?.rows ?? []
     return {
-      pages,
-      pairsToFetch,
-      totalSharedReviewable,
-      baselineSchema,
-      targetSchema,
-    }
-  }, [baseline, target, preloadedPages, preloadedRevisions, projectContextId, bypassCache])
+      changed: rows.filter((row) => row.alignment === 'unavailable' || row.changedCount > 0),
+      shared: rows.filter((row) => row.alignment === 'shared' || row.alignment === 'unavailable'),
+      all: rows,
+    } satisfies Record<DocFilter, readonly BatchCompareRow[]>
+  }, [result])
+  const visibleRows = filteredRows[filter]
 
-  const projectionKey =
-    runKey && baseline && target && seed.totalSharedReviewable > 0
-      ? `${projectContextId}::${baseline.batchExtractionId}::${target.batchExtractionId}::${basis}::${snapshotEpoch}`
-      : null
-  const projectionCacheKey =
-    baseline && target
-      ? `${projectContextId}::${baseline.batchExtractionId}::${target.batchExtractionId}::${basis}`
-      : null
-
-  const [projectionState, setProjectionState] = useState<{
-    key: string
-    data: BatchCompareProjectionResponse | null
-    error: string | null
-  } | null>(null)
-  const [fallbackRunKey, setFallbackRunKey] = useState<string | null>(null)
-
-  const cachedProjection =
-    projectionCacheKey && !bypassCache ? getCachedBatchCompareProjection(projectionCacheKey) : null
-  const fallbackActive = Boolean(runKey && fallbackRunKey === runKey)
-  const activeProjection =
-    cachedProjection ??
-    (projectionKey && projectionState?.key === projectionKey ? projectionState.data : null)
-  const projectionError =
-    !cachedProjection && projectionKey && projectionState?.key === projectionKey
-      ? projectionState.error
-      : null
-  const loadingProjection = Boolean(
-    projectionKey && !fallbackActive && !activeProjection && !projectionError,
-  )
-
-  useEffect(() => {
-    if (!projectionKey || !projectionCacheKey || !baseline || !target || fallbackActive) return
-    if (cachedProjection) return
-    const controller = new AbortController()
-    // Strict Mode immediately cleans up the first setup on mount. Don't send its requests.
-    queueMicrotask(() => {
-      if (controller.signal.aborted) return
-      void compareBatchExtractions(
-        {
-          projectContextId,
-          baselineBatchId: baseline.batchExtractionId,
-          targetBatchId: target.batchExtractionId,
-          basis,
-        },
-        controller.signal,
-      ).then(
-        (response) => {
-          if (controller.signal.aborted) return
-          cacheBatchCompareProjection(projectionCacheKey, response)
-          if (response.baselineSchema) cacheSchemaRevision(projectContextId, response.baselineSchema)
-          if (response.targetSchema) cacheSchemaRevision(projectContextId, response.targetSchema)
-          setProjectionState({ key: projectionKey, data: response, error: null })
-        },
-        (cause) => {
-          if (controller.signal.aborted) return
-          if (isUnsupportedCompareEndpoint(cause)) {
-            setFallbackRunKey(runKey)
-            return
-          }
-          setProjectionState({
-            key: projectionKey,
-            data: null,
-            error: cause instanceof Error ? cause.message : 'Could not load batch comparison.',
-          })
-        },
-      )
-    })
-    return () => controller.abort()
-  }, [
-    projectionKey,
-    projectionCacheKey,
-    runKey,
-    projectContextId,
-    baseline,
-    target,
-    basis,
-    fallbackActive,
-    cachedProjection,
-  ])
-
-  const [progressive, setProgressive] = useState<ProgressiveLoadState | null>(null)
-
-  const fetchPair = useCallback(
-    async (
-      key: string,
-      pair: SharedPair,
-      signal: AbortSignal,
-      forceFresh: boolean,
-    ) => {
-      try {
-        const readSide = async (member: BatchExtractionMember): Promise<DurablePage> => {
-          const head = await readDurableHead(member.extractionId, signal)
-          if (head.status === 'FAILED') throw new Error('The extraction failed.')
-          if (!forceFresh) {
-            const cached = getCachedImmutableCut(
-              member.extractionId,
-              head.snapshotVersion,
-              head.feedbackVersion,
-            )
-            if (cached) return cached
-          }
-          const page = await readValues(
-            member.extractionId,
-            { snapshotVersion: head.snapshotVersion, feedbackVersion: head.feedbackVersion },
-            signal,
-          )
-          cacheImmutableCut(page)
-          return page
-        }
-        const baseCut = readSide(pair.baseMember)
-        const [bPage, tPage] = await Promise.all([
-          baseCut,
-          pair.baseMember.extractionId === pair.targetMember.extractionId ? baseCut : readSide(pair.targetMember),
-        ])
-        if (signal.aborted) return
-        setProgressive((current) => {
-          const base = current?.key === key ? current : emptyProgressiveState(key)
-          const pages = new Map(base.pages)
-          pages.set(pair.baseMember.extractionId, bPage)
-          pages.set(pair.targetMember.extractionId, tPage)
-          const docErrors = new Map(base.docErrors)
-          docErrors.delete(pair.sourceDocumentId)
-          const resolvedDocs = new Set(base.resolvedDocs)
-          resolvedDocs.add(pair.sourceDocumentId)
-          const retryingDocs = new Set(base.retryingDocs)
-          retryingDocs.delete(pair.sourceDocumentId)
-          return { ...base, pages, docErrors, resolvedDocs, retryingDocs }
-        })
-      } catch (cause) {
-        if (signal.aborted) return
-        const message = cause instanceof Error ? cause.message : 'Could not load results.'
-        setProgressive((current) => {
-          const base = current?.key === key ? current : emptyProgressiveState(key)
-          const docErrors = new Map(base.docErrors)
-          docErrors.set(pair.sourceDocumentId, message)
-          const retryingDocs = new Set(base.retryingDocs)
-          retryingDocs.delete(pair.sourceDocumentId)
-          return { ...base, docErrors, retryingDocs }
-        })
-      }
-    },
-    [],
-  )
-
-  useEffect(() => {
-    if (!runKey || !fallbackActive || !baseline || !target) return
-    const controller = new AbortController()
-    activeControllerRef.current = controller
-
-    const loadSchema = async (batch: BatchExtraction, already: SchemaRevision | null) => {
-      if (already) return
-      const rev = await getSchemaRevision(
-        projectContextId,
-        batch.extractionSchemaId,
-        batch.schemaRevisionId,
-        controller.signal,
-      ).catch(() => null)
-      if (!rev || controller.signal.aborted) return
-      cacheSchemaRevision(projectContextId, rev)
-      setProgressive((current) => {
-        const base = current?.key === runKey ? current : emptyProgressiveState(runKey)
-        return batch.schemaRevisionId === baseline.schemaRevisionId
-          ? {
-              ...base,
-              baselineSchema: rev,
-              ...(target.schemaRevisionId === baseline.schemaRevisionId ? { targetSchema: rev } : {}),
-            }
-          : { ...base, targetSchema: rev }
-      })
-    }
-
-    // Strict Mode immediately cleans up the first setup on mount. Don't send its requests.
-    queueMicrotask(() => {
-      if (controller.signal.aborted) return
-      void loadSchema(baseline, seed.baselineSchema)
-      if (target.schemaRevisionId !== baseline.schemaRevisionId) {
-        void loadSchema(target, seed.targetSchema)
-      }
-      void mapWithConcurrency(seed.pairsToFetch, PAIR_CONCURRENCY, (pair) =>
-        controller.signal.aborted ? Promise.resolve() : fetchPair(runKey, pair, controller.signal, bypassCache),
-      )
-    })
-
-    return () => {
-      controller.abort()
-      if (activeControllerRef.current === controller) {
-        activeControllerRef.current = null
-      }
-    }
-  }, [runKey, fallbackActive, baseline, target, projectContextId, seed, fetchPair, bypassCache])
-
-  const activeProgressive = runKey && fallbackActive && progressive?.key === runKey ? progressive : null
-
-  const retryDocument = (sourceDocumentId: string) => {
-    if (!runKey || !baseline || !target) return
-    const pair = seed.pairsToFetch.find((p) => p.sourceDocumentId === sourceDocumentId)
-    if (!pair) return
-    const signal = activeControllerRef.current?.signal ?? new AbortController().signal
-    setProgressive((current) => {
-      const base = current?.key === runKey ? current : emptyProgressiveState(runKey)
-      const docErrors = new Map(base.docErrors)
-      docErrors.delete(sourceDocumentId)
-      const retryingDocs = new Set(base.retryingDocs)
-      retryingDocs.add(sourceDocumentId)
-      return { ...base, docErrors, retryingDocs }
-    })
-    void fetchPair(runKey, pair, signal, true)
-  }
-
-  const refreshSnapshot = () => {
-    const nextEpoch = snapshotEpoch + 1
-    setCacheBypassedEpoch(nextEpoch)
-    setSnapshotEpoch(nextEpoch)
-  }
-
-  const pagesMap = useMemo(() => {
-    if (!activeProgressive || activeProgressive.pages.size === 0) return seed.pages
-    return new Map([...seed.pages, ...activeProgressive.pages])
-  }, [seed.pages, activeProgressive])
-
-  const docErrors = activeProgressive?.docErrors ?? EMPTY_DOC_ERRORS
-
-  const pendingDocs = useMemo(() => {
-    if (!runKey || !fallbackActive) return new Set<string>()
-    const pending = new Set<string>()
-    for (const pair of seed.pairsToFetch) {
-      const resolved = activeProgressive?.resolvedDocs.has(pair.sourceDocumentId) ?? false
-      const failed = activeProgressive?.docErrors.has(pair.sourceDocumentId) ?? false
-      if (!resolved && !failed) pending.add(pair.sourceDocumentId)
-    }
-    if (activeProgressive) {
-      for (const id of activeProgressive.retryingDocs) pending.add(id)
-    }
-    return pending
-  }, [runKey, fallbackActive, seed.pairsToFetch, activeProgressive])
-
-  const baselineSchema =
-    activeProjection?.baselineSchema ??
-    seed.baselineSchema ??
-    activeProgressive?.baselineSchema ??
-    null
-  const targetSchema =
-    activeProjection?.targetSchema ??
-    seed.targetSchema ??
-    activeProgressive?.targetSchema ??
-    null
-
-  const hydratedProjection = useMemo(() => {
-    if (!activeProjection || !baseline || !target) return null
-    return hydrateProjectionResult(activeProjection, baseline, target, documentName)
-  }, [activeProjection, baseline, target, documentName])
-
-  const result = useMemo(() => {
-    if (hydratedProjection) return hydratedProjection.result
-    if (projectionKey && !fallbackActive) return null
-    if (!baseline || !target) return null
-    return diffBatchExtractions({
-      baseline,
-      target,
-      baselinePages: pagesMap,
-      targetPages: pagesMap,
-      baselineSchema,
-      targetSchema,
-      basis,
-      documentName,
-    })
-  }, [hydratedProjection, projectionKey, fallbackActive, baseline, target, pagesMap, baselineSchema, targetSchema, basis, documentName])
-
-  const rowHasComparison = useCallback(
-    (row: BatchCompareDocumentRow) =>
-      hydratedProjection ? hydratedProjection.comparedDocIds.has(row.sourceDocumentId) : row.diff !== null,
-    [hydratedProjection],
-  )
-
-  const visibleRows = useMemo(() => {
-    if (!result) return []
-    switch (filter) {
-      case 'changed':
-        return result.rows.filter(
-          (r) => r.alignment === 'unavailable' || r.changedCount > 0 || docErrors.has(r.sourceDocumentId),
-        )
-      case 'shared':
-        return result.rows.filter((r) => r.alignment === 'shared' || r.alignment === 'unavailable')
-      case 'all':
-        return result.rows
-    }
-  }, [result, filter, docErrors])
-
-  const selectEarlier = (nextBaselineId: string) => {
-    setBaselineId(nextBaselineId)
-    if (target) onCompareChange?.(nextBaselineId, target.batchExtractionId)
-  }
-
-  const selectLater = (nextTargetId: string) => {
-    setTargetId(nextTargetId)
-    if (baseline) onCompareChange?.(baseline.batchExtractionId, nextTargetId)
-  }
-
-  const swap = () => {
-    if (!baseline || !target) return
-    setBaselineId(target.batchExtractionId)
-    setTargetId(baseline.batchExtractionId)
-    onCompareChange?.(target.batchExtractionId, baseline.batchExtractionId)
-  }
-
-  const comparedDocs = result?.rows.filter(rowHasComparison).length ?? 0
-  const unavailableDocs = (result?.stats.unavailableDocs ?? 0) + docErrors.size
+  const comparedDocs = result?.stats.sharedDocs ?? 0
   const proseSummary = useMemo(() => {
     if (!result) return ''
     const parts: string[] = []
-    if (comparedDocs > 0) {
+    const { stats } = result
+    if (stats.sharedDocs > 0) {
       parts.push(
-        `${comparedDocs} shared document${comparedDocs === 1 ? '' : 's'} compared`,
-        `${result.stats.changedDocs} changed (${result.stats.changedValues} cells)`,
-        `missing values ${result.stats.missingBaseline} → ${result.stats.missingTarget}`,
+        `${stats.sharedDocs} shared document${stats.sharedDocs === 1 ? '' : 's'} compared`,
+        `${stats.changedDocs} changed (${stats.changedValues} cells)`,
+        `missing values ${stats.missingBaseline} → ${stats.missingTarget}`,
       )
-    } else if (!loadingProjection && pendingDocs.size === 0) {
+    } else {
       parts.push('No documents could be compared')
     }
-    if (unavailableDocs > 0) parts.push(`${unavailableDocs} unavailable`)
-    if (comparedDocs > 0 && (baseline?.strategy === 'CATALOG' || target?.strategy === 'CATALOG')) {
-      parts.push(`records ${result.stats.recordsBaseline} → ${result.stats.recordsTarget}`)
+    if (stats.unavailableDocs > 0) parts.push(`${stats.unavailableDocs} unavailable`)
+    if (stats.sharedDocs > 0 && (baseline?.strategy === 'CATALOG' || target?.strategy === 'CATALOG')) {
+      parts.push(`records ${stats.recordsBaseline} → ${stats.recordsTarget}`)
     }
-    if (result.stats.onlyBaselineDocs > 0) parts.push(`${result.stats.onlyBaselineDocs} earlier only`)
-    if (result.stats.onlyTargetDocs > 0) parts.push(`${result.stats.onlyTargetDocs} later only`)
+    if (stats.onlyBaselineDocs > 0) parts.push(`${stats.onlyBaselineDocs} earlier only`)
+    if (stats.onlyTargetDocs > 0) parts.push(`${stats.onlyTargetDocs} later only`)
     return parts.join(' · ')
-  }, [result, baseline?.strategy, target?.strategy, comparedDocs, loadingProjection, pendingDocs.size, unavailableDocs])
+  }, [result, baseline?.strategy, target?.strategy])
 
-  const filterOptions: Array<{ value: DocFilter; label: string; count: number }> = result
-    ? [
-        { value: 'changed', label: 'Changed', count: result.stats.changedDocs },
-        { value: 'shared', label: 'Shared', count: result.stats.sharedDocs + result.stats.unavailableDocs },
-        { value: 'all', label: 'All', count: result.rows.length },
-      ]
-    : []
+  const filterOptions = [
+    { value: 'changed' as const, label: 'Changed', count: filteredRows.changed.length },
+    { value: 'shared' as const, label: 'Shared', count: filteredRows.shared.length },
+    { value: 'all' as const, label: 'All', count: filteredRows.all.length },
+  ]
   const templateChanges = result?.schemaDiff && !result.schemaDiff.sameDefinition ? result.schemaDiff : null
-
-  const earlierRunning = isBatchRunning(baseline) || isBatchRunning(liveBaseline)
-  const laterRunning = isBatchRunning(target) || isBatchRunning(liveTarget)
-  const anyRunning = earlierRunning || laterRunning
+  const earlierRunning = isBatchRunning(baseline)
+  const laterRunning = isBatchRunning(target)
+  const hasRunningSnapshot = Boolean(capturedPair &&
+    (isBatchRunning(capturedPair.baseline) || isBatchRunning(capturedPair.target)))
   const runningMessage = earlierRunning && laterRunning
-    ? 'Both rounds are still running. Showing a snapshot captured when opened.'
+    ? 'Both rounds are still running.'
     : earlierRunning
-      ? 'Earlier round is still running. Showing a snapshot captured when opened.'
-      : 'Later round is still running. Showing a snapshot captured when opened.'
+      ? 'Earlier round is still running.'
+      : laterRunning
+        ? 'Later round is still running.'
+        : 'A round finished after this comparison was captured.'
 
   return (
     <div className="flex flex-col gap-5">
@@ -780,19 +231,19 @@ export default function BatchCompareView({
           earlier={baseline?.batchExtractionId ?? ''}
           later={target?.batchExtractionId ?? ''}
           options={sorted.map((batch) => ({ value: batch.batchExtractionId, label: batchLabel(batch) }))}
-          onEarlier={selectEarlier}
-          onLater={selectLater}
-          onSwap={swap}
+          onEarlier={(id) => target && onPairChange(id, target.batchExtractionId)}
+          onLater={(id) => baseline && onPairChange(baseline.batchExtractionId, id)}
+          onSwap={() => baseline && target && onPairChange(target.batchExtractionId, baseline.batchExtractionId)}
           swapLabel="Swap earlier and later batches"
         />
 
-        {anyRunning && (
+        {(earlierRunning || laterRunning || hasRunningSnapshot) && (
           <div
             role="status"
             className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-surface-muted px-3 py-2 text-compact text-ink-muted"
           >
-            <span className="[overflow-wrap:anywhere]">{runningMessage}</span>
-            <Button size="sm" variant="secondary" onClick={refreshSnapshot}>
+            <span className="[overflow-wrap:anywhere]">{runningMessage}{result && ' Showing a captured snapshot.'}</span>
+            <Button size="sm" variant="secondary" onClick={onReload}>
               Refresh
             </Button>
           </div>
@@ -863,13 +314,13 @@ export default function BatchCompareView({
               size="sm"
               variant="secondary"
               aria-label="Export comparison"
-              disabled={!result || loadingProjection || pendingDocs.size > 0}
+              disabled={!result}
               title={
-                !result || loadingProjection || pendingDocs.size > 0
+                !result
                   ? 'Wait for the comparison to finish loading before exporting.'
                   : 'Export comparison as Excel or CSV'
               }
-              onClick={() => setExportOpen(true)}
+              onClick={() => setExportResult(result)}
             >
               <DownloadGlyph />
               Export
@@ -878,35 +329,26 @@ export default function BatchCompareView({
         </div>
       </div>
 
-      {loadingProjection && (
+      {loading && (
         <div role="status" aria-live="polite" className="flex items-center gap-2 text-compact text-ink-muted">
           <SpinnerGlyph className="size-3.5 text-ink-muted" />
-          <span>Comparing {seed.totalSharedReviewable} documents…</span>
+          <span>Loading batch comparison…</span>
         </div>
       )}
 
-      {projectionError && (
+      {error && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-danger/35 bg-danger-soft/25 px-4 py-3 text-compact text-danger"
         >
-          <span className="[overflow-wrap:anywhere]">{projectionError}</span>
-          <Button size="sm" variant="secondary" onClick={refreshSnapshot}>
+          <span className="[overflow-wrap:anywhere]">{error}</span>
+          <Button size="sm" variant="secondary" onClick={onReload}>
             Retry
           </Button>
         </div>
       )}
 
-      {pendingDocs.size > 0 && (
-        <div role="status" aria-live="polite" className="flex items-center gap-2 text-compact text-ink-muted">
-          <SpinnerGlyph className="size-3.5 text-ink-muted" />
-          <span>
-            Loading {comparedDocs} of {seed.totalSharedReviewable} documents…
-          </span>
-        </div>
-      )}
-
-      {!loadingProjection && !projectionError && pendingDocs.size === 0 && result && visibleRows.length === 0 && (
+      {result && visibleRows.length === 0 && (
         <QuietNote title={comparedDocs > 0 ? 'No differences in compared documents' : 'No results to compare'}>
           {comparedDocs > 0 ? 'Switch to Shared or All to see the other documents.' : 'Choose batches with saved results for the same documents.'}
         </QuietNote>
@@ -914,7 +356,6 @@ export default function BatchCompareView({
 
       {result && visibleRows.length > 0 && (
         <div
-          ref={containerRef}
           tabIndex={0}
           role="region"
           aria-labelledby={tableCaptionId}
@@ -965,8 +406,7 @@ export default function BatchCompareView({
             </thead>
             <tbody>
               {visibleRows.map((row) => {
-                const docError = docErrors.get(row.sourceDocumentId)
-                const docPending = pendingDocs.has(row.sourceDocumentId)
+                const status = batchCompareRowStatus(row)
                 const colSpan = Math.max(result.columns.length, 1)
                 return (
                   <tr key={row.sourceDocumentId}>
@@ -977,7 +417,7 @@ export default function BatchCompareView({
                       <span className="block max-w-[16rem] truncate text-compact font-semibold text-ink" title={row.name}>
                         {row.name}
                       </span>
-                      {rowHasComparison(row) && !docPending && !docError && row.baselineMember && row.targetMember && (
+                      {row.alignment === 'shared' && row.baselineMember && row.targetMember && (
                         <div className="mt-1 flex flex-wrap items-baseline gap-x-2.5 text-ink-faint">
                           <span>
                             {row.changedCount} {row.changedCount === 1 ? 'change' : 'changes'}
@@ -997,32 +437,14 @@ export default function BatchCompareView({
                         </div>
                       )}
                     </th>
-                    {row.alignment === 'unavailable' && row.baselineMember && row.targetMember ? (
+                    {status !== null ? (
                       <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top text-compact text-ink-muted">
-                        {unavailableResultsText(row.baselineMember, row.targetMember)}
-                      </td>
-                    ) : row.alignment !== 'shared' ? (
-                      <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top text-ink-faint">
-                        {row.alignment === 'only-in-baseline'
-                          ? 'Extracted only in earlier round.'
-                          : 'Extracted only in later round.'}
-                      </td>
-                    ) : docError ? (
-                      <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top">
-                        <div className="flex flex-wrap items-center gap-2 text-compact text-danger">
-                          <span className="[overflow-wrap:anywhere]" role="alert">
-                            Could not load results. {docError}
-                          </span>
-                          <QuietAction onClick={() => retryDocument(row.sourceDocumentId)}>Retry</QuietAction>
-                        </div>
-                      </td>
-                    ) : docPending ? (
-                      <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top text-compact text-ink-muted">
-                        Loading…
-                      </td>
-                    ) : !rowHasComparison(row) ? (
-                      <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top text-compact text-ink-muted">
-                        Saved results are not available in both rounds.
+                        {row.loadError ? (
+                          <div className="flex flex-wrap items-center gap-2 text-danger">
+                            <span className="[overflow-wrap:anywhere]" role="alert">{status}</span>
+                            <QuietAction onClick={onReload}>Retry</QuietAction>
+                          </div>
+                        ) : status}
                       </td>
                     ) : (
                       result.columns.map((column) => (
@@ -1039,9 +461,9 @@ export default function BatchCompareView({
         </div>
       )}
 
-      {result && baseline && target && (
+      {result && exportResult === result && (
         <CompareExportDialog
-          open={exportOpen}
+          open
           title="Export batch comparison"
           basis={basis}
           filteredLabel={
@@ -1053,13 +475,11 @@ export default function BatchCompareView({
           }
           allLabel={`All documents (${result.rows.length})`}
           returnFocusRef={exportTriggerRef}
-          onDismiss={() => setExportOpen(false)}
+          onDismiss={() => setExportResult((current) => current === result ? null : current)}
           onExport={async (format: CompareExportFormat, scope: CompareExportScope) => {
-            await downloadBatchCompareExport({
+            await onExport({
               result,
               rows: scope === 'filtered' ? visibleRows : result.rows,
-              baseline,
-              target,
               basis,
               scopeLabel: scope === 'filtered' ? `Filtered (${filter})` : 'All documents',
               format,

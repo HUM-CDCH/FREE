@@ -32,6 +32,7 @@ import {
   type CalibrationSample,
 } from './_extraction_queue.js'
 import { createResearcherApiHandlers } from './batch_extractions.js'
+import { batchCompareProjectionsResponseSchema } from '../shared/batchCompare.contract.js'
 import {
   batchExtractionEstimateResponseSchema,
   batchExtractionResponseSchema,
@@ -2917,25 +2918,26 @@ describe('/api/batch-extractions/compare projection', () => {
     }
   }
 
-  it('projects model and reviewed diffs across 55 shared documents plus unavailable and unshared members', async () => {
+  it('projects both comparisons from one bulk cut read across 55 shared documents', async () => {
     const sharedIndices = Array.from({ length: 55 }, (_, i) => i + 1)
     const failedDocIndex = 56
     const onlyBaselineIndex = 57
     const onlyTargetIndex = 58
+    const missingCutIndex = 59
 
     const batch1 = makeBatchSnapshot(
       BATCH_1,
       REV_1,
       1,
       1,
-      [...sharedIndices, failedDocIndex, onlyBaselineIndex],
+      [...sharedIndices, failedDocIndex, onlyBaselineIndex, missingCutIndex],
     )
     const batch2 = makeBatchSnapshot(
       BATCH_2,
       REV_2,
       2,
       2,
-      [...sharedIndices, failedDocIndex, onlyTargetIndex],
+      [...sharedIndices, failedDocIndex, onlyTargetIndex, missingCutIndex],
       new Set([failedDocIndex]),
     )
 
@@ -2984,7 +2986,7 @@ describe('/api/batch-extractions/compare projection', () => {
       ),
       getProjectContextWithDocuments: vi.fn(async () => ({
         projectContext: { projectContextId: PROJECT, name: 'Test Project', createdAt: new Date() },
-        sourceDocuments: Array.from({ length: 58 }, (_, i) => ({
+        sourceDocuments: Array.from({ length: 59 }, (_, i) => ({
           sourceDocumentId: docUuid(i + 1),
           name: `Doc ${i + 1}.pdf`,
           createdAt: new Date(),
@@ -3001,46 +3003,51 @@ describe('/api/batch-extractions/compare projection', () => {
 
     const handlers = createResearcherApiHandlers(store, { readComparePages })
 
-    const modelRes = await handlers.GET(
+    const response = await handlers.GET(
       new Request(
-        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}&basis=model`,
+        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}`,
       ),
     )
-    expect(modelRes.status).toBe(200)
-    const modelBody = await modelRes.json()
+    expect(response.status).toBe(200)
+    const { model: modelBody, reviewed: reviewedBody } =
+      batchCompareProjectionsResponseSchema.parse(await response.json())
+    expect(modelBody.basis).toBe('model')
+    expect(reviewedBody.basis).toBe('reviewed')
+    expect(reviewedBody.generatedAt).toBe(modelBody.generatedAt)
     expect(modelBody.stats).toMatchObject({
       sharedDocs: 55,
-      unavailableDocs: 1,
+      unavailableDocs: 2,
       onlyBaselineDocs: 1,
       onlyTargetDocs: 1,
       changedDocs: 55, // all 55 have new field `references`
     })
     expect(modelBody.columns).toHaveLength(2)
-    expect(modelBody.rows).toHaveLength(58)
+    expect(modelBody.rows).toHaveLength(59)
     // Failed document was excluded from readComparePages and marked unavailable
     expect(readComparePages).toHaveBeenCalledTimes(1)
-    expect(readComparePages.mock.calls[0]![0]).toHaveLength(110)
-    const failedRow = modelBody.rows.find(
-      (r: { sourceDocumentId: string }) => r.sourceDocumentId === docUuid(failedDocIndex),
-    )
-    expect(failedRow.alignment).toBe('unavailable')
-    const doc1ModelRow = modelBody.rows.find(
-      (r: { sourceDocumentId: string }) => r.sourceDocumentId === docUuid(1),
-    )
-    expect(doc1ModelRow.cells[FIELD_AUTHOR].targetSummary).toBe('Updated Author 1')
-    expect(doc1ModelRow.cells[FIELD_REFS].compositeEntries).toHaveLength(2)
-
-    const reviewedRes = await handlers.GET(
-      new Request(
-        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}&basis=reviewed`,
-      ),
-    )
-    expect(reviewedRes.status).toBe(200)
-    const reviewedBody = await reviewedRes.json()
-    const doc1ReviewedRow = reviewedBody.rows.find(
-      (r: { sourceDocumentId: string }) => r.sourceDocumentId === docUuid(1),
-    )
-    expect(doc1ReviewedRow.cells[FIELD_AUTHOR].targetSummary).toBe('Edited Author 1')
+    expect(readComparePages.mock.calls[0]![0]).toHaveLength(112)
+    const cuts = (rows: typeof modelBody.rows) => rows.map((row) => ({
+      id: row.sourceDocumentId,
+      alignment: row.alignment,
+      baseline: [row.baselineSnapshotVersion, row.baselineFeedbackVersion],
+      target: [row.targetSnapshotVersion, row.targetFeedbackVersion],
+    }))
+    expect(cuts(reviewedBody.rows)).toEqual(cuts(modelBody.rows))
+    expect(modelBody.rows.find((row) => row.sourceDocumentId === docUuid(failedDocIndex))).toMatchObject({
+      alignment: 'unavailable', unavailableReason: 'Later extraction failed.',
+    })
+    expect(modelBody.rows.find((row) => row.sourceDocumentId === docUuid(missingCutIndex))).toMatchObject({
+      alignment: 'unavailable', unavailableReason: 'Saved results are not available in both rounds.',
+    })
+    const doc1ModelRow = modelBody.rows.find((row) => row.sourceDocumentId === docUuid(1))
+    expect(doc1ModelRow?.cells[FIELD_AUTHOR]?.targetSummary).toBe('Updated Author 1')
+    expect(doc1ModelRow?.cells[FIELD_REFS]?.compositeEntries).toHaveLength(2)
+    expect(doc1ModelRow).toMatchObject({
+      baselineSnapshotVersion: 1, baselineFeedbackVersion: 0,
+      targetSnapshotVersion: 1, targetFeedbackVersion: 1,
+    })
+    expect(reviewedBody.rows.find((row) => row.sourceDocumentId === docUuid(1))?.cells[FIELD_AUTHOR]?.targetSummary)
+      .toBe('Edited Author 1')
   })
 
   it('rejects malformed query parameters with 422 and missing batches with 404', async () => {
@@ -3061,13 +3068,6 @@ describe('/api/batch-extractions/compare projection', () => {
       ),
     )
     expect(badUuid.status).toBe(422)
-
-    const badBasis = await handlers.GET(
-      new Request(
-        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}&basis=invalid`,
-      ),
-    )
-    expect(badBasis.status).toBe(422)
 
     const missing = await handlers.GET(
       new Request(

@@ -1,5 +1,6 @@
 import { strFromU8, unzipSync } from 'fflate'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as resultExport from 'extraction-result-export'
 import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
@@ -10,6 +11,7 @@ import {
   buildBatchCompareTables,
   buildDocumentCompareTables,
   documentCompareExportBlob,
+  downloadBatchCompareExport,
 } from './compareExport'
 import { diffExtractionResults } from './extractionResultDiff'
 
@@ -306,5 +308,38 @@ describe('compareExport', () => {
     expect(
       [...files['xl/workbook.xml']!.matchAll(/<sheet\b[^>]*name="([^"]+)"/g)].map((m) => m[1]),
     ).toEqual(['Comparison', 'Documents', 'Summary', 'Template Changes'])
+
+    const unavailable = { ...result.rows.find((row) => row.alignment === 'unavailable')!, loadError: 'Network cut' }
+    const scoped = {
+      result, rows: [unavailable], baseline: b1, target: b2,
+      basis: 'model' as const, scopeLabel: 'Filtered (changed)',
+    }
+    const filtered = buildBatchCompareTables(scoped)
+    expect(filtered.documents.rows).toHaveLength(1)
+    expect(filtered.documents.rows[0]).toMatchObject({ Alignment: 'Unavailable', Status: 'Could not load results. Network cut' })
+    expect(filtered.comparison.rows[0]).toMatchObject({ Alignment: 'Unavailable', Status: 'Could not load results. Network cut' })
+    expect(filtered.summary.rows).toContainEqual({ Item: 'Changed Documents', Value: 0 })
+    expect(filtered.summary.rows).toContainEqual({ Item: 'Unavailable Documents', Value: 1 })
+    expect(tables.comparison.rows.find((row) => row.Alignment === 'Unavailable')?.Status).toBe('Later extraction failed.')
+    expect(tables.comparison.rows.find((row) => row.Alignment === 'Later only')?.Status).toBe('Extracted only in later round.')
+
+    // Reload can invalidate a snapshot while the XLSX serializer is in flight.
+    const queued = Promise.withResolvers<Blob>()
+    const writer = vi.spyOn(resultExport, 'createXlsxBlob').mockReturnValueOnce(queued.promise)
+    const download = vi.spyOn(resultExport, 'downloadBlob').mockImplementation(() => {})
+    let current = true
+    try {
+      const delivery = downloadBatchCompareExport({
+        ...scoped, format: 'xlsx', canDownload: () => current,
+      })
+      expect(writer).toHaveBeenCalledOnce()
+      current = false
+      queued.resolve(new Blob())
+      await delivery
+      expect(download).not.toHaveBeenCalled()
+    } finally {
+      writer.mockRestore()
+      download.mockRestore()
+    }
   })
 })

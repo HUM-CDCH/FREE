@@ -12,8 +12,8 @@ import {
 } from 'extraction'
 import { createDurableRepository, type DurablePage } from 'extraction/durable'
 import {
-  batchCompareProjectionResponseSchema,
-  comparisonBasisSchema,
+  batchCompareProjectionsResponseSchema,
+  type ComparisonBasisDto,
 } from '../shared/batchCompare.contract.js'
 import { canCompareBatchMember, diffBatchExtractions } from '../shared/batchComparison.js'
 import {
@@ -401,16 +401,13 @@ export function createResearcherApiHandlers(
     const projectContextId = url.searchParams.get('projectContextId')
     const baselineBatchId = url.searchParams.get('baselineBatchId')
     const targetBatchId = url.searchParams.get('targetBatchId')
-    const basisParam = url.searchParams.get('basis') ?? 'model'
-    const parsedBasis = comparisonBasisSchema.safeParse(basisParam)
     if (
       !projectContextId ||
       !baselineBatchId ||
       !targetBatchId ||
       !canonicalUuidSchema.safeParse(projectContextId).success ||
       !canonicalUuidSchema.safeParse(baselineBatchId).success ||
-      !canonicalUuidSchema.safeParse(targetBatchId).success ||
-      !parsedBasis.success
+      !canonicalUuidSchema.safeParse(targetBatchId).success
     ) {
       throw new ApiError(
         422,
@@ -496,22 +493,22 @@ export function createResearcherApiHandlers(
     )
     const documentName = (sourceDocumentId: string) => docNames.get(sourceDocumentId) ?? sourceDocumentId
 
-    const comparison = diffBatchExtractions({
+    const inputs = {
       baseline: batchDto(baselineSnapshot),
       target: batchDto(targetSnapshot),
       baselinePages: pagesMap,
       targetPages: pagesMap,
       baselineSchema,
       targetSchema,
-      basis: parsedBasis.data,
       documentName,
-    })
-
-    return json(
-      batchCompareProjectionResponseSchema.parse({
+    }
+    const generatedAt = new Date().toISOString()
+    const project = (basis: ComparisonBasisDto) => {
+      const comparison = diffBatchExtractions({ ...inputs, basis })
+      return {
         baselineBatchId: baselineSnapshot.batchExtractionId,
         targetBatchId: targetSnapshot.batchExtractionId,
-        basis: parsedBasis.data,
+        basis,
         baselineSchema,
         targetSchema,
         columns: comparison.columns.map((column) => ({
@@ -532,6 +529,7 @@ export function createResearcherApiHandlers(
             sourceDocumentId: row.sourceDocumentId,
             name: row.name,
             alignment: row.alignment,
+            ...(row.unavailableReason ? { unavailableReason: row.unavailableReason } : {}),
             baselineExtractionId: row.baselineMember?.extractionId ?? null,
             targetExtractionId: row.targetMember?.extractionId ?? null,
             baselineSnapshotVersion: basePage?.snapshotVersion ?? null,
@@ -547,7 +545,14 @@ export function createResearcherApiHandlers(
           }
         }),
         stats: comparison.stats,
-        generatedAt: new Date().toISOString(),
+        generatedAt,
+      }
+    }
+
+    return json(
+      batchCompareProjectionsResponseSchema.parse({
+        model: project('model'),
+        reviewed: project('reviewed'),
       }),
       { headers: noStore },
     )

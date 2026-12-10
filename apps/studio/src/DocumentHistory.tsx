@@ -64,7 +64,7 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
                     </span>
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    {onCompare && !(isShown && !shown.cut) && (
+                    {onCompare && extraction.status !== 'FAILED' && !(isShown && !shown.cut) && (
                       <Button aria-label={`Compare Extraction of ${at(extraction.createdAt)} with shown`} onClick={() => onCompare({ extractionId })}>
                         Compare
                       </Button>
@@ -80,7 +80,7 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
                       className="flex items-center justify-between gap-2 ps-3 text-compact text-ink-muted">
                       <span className="min-w-0">Review finalized · {at(createdAt)} · results {snapshotVersion}</span>
                       <div className="flex shrink-0 items-center gap-1.5">
-                        {onCompare && !reviewShown && (
+                        {onCompare && extraction.status !== 'FAILED' && !reviewShown && (
                           <Button aria-label={`Compare finalized review of ${at(createdAt)} with shown`} onClick={() => onCompare({ extractionId, cut: { snapshotVersion, feedbackVersion } })}>
                             Compare
                           </Button>

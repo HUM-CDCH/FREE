@@ -31,7 +31,7 @@ import {
   BatchExtractionMembers,
 } from './BatchExtractionScreens'
 import BatchReviewGrid from './BatchReviewGrid'
-import BatchCompareView from './BatchCompareView'
+import BatchCompareScreen from './BatchCompareScreen'
 import { defaultBatchComparePair } from '../batchComparison'
 import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
@@ -734,7 +734,7 @@ export default function BatchExtractionsPanel({
               </button>
             </div>
           ) : (
-            <BatchCompareView
+            <BatchCompareScreen
               projectContextId={projectContextId}
               batches={batchList}
               initialBaselineId={openBatchCompare.baselineBatchId}

@@ -36,6 +36,7 @@ export type BatchCompareDocumentRow = {
   sourceDocumentId: string
   name: string
   alignment: 'shared' | 'unavailable' | 'only-in-baseline' | 'only-in-target'
+  unavailableReason?: string
   baselineMember: BatchExtractionMember | null
   targetMember: BatchExtractionMember | null
   diff: ExtractionResultDiff | null
@@ -129,6 +130,38 @@ function summarizeCatalogFieldCells(
     changedRecords: changed.length,
     totalRecords: rows.length,
     compositeEntries: changed.length === 1 ? firstChanged.compositeEntries : null,
+  }
+}
+
+export function summarizeBatchCompareRows(rows: readonly BatchCompareDocumentRow[]): BatchCompareStats {
+  const shared = rows.filter((row) => row.alignment === 'shared')
+  return {
+    sharedDocs: shared.length,
+    unavailableDocs: rows.filter((row) => row.alignment === 'unavailable').length,
+    onlyBaselineDocs: rows.filter((row) => row.alignment === 'only-in-baseline').length,
+    onlyTargetDocs: rows.filter((row) => row.alignment === 'only-in-target').length,
+    changedDocs: shared.filter((row) => row.changedCount > 0).length,
+    changedValues: shared.reduce((sum, row) => sum + row.changedCount, 0),
+    missingBaseline: shared.reduce((sum, row) => sum + row.missingBaseline, 0),
+    missingTarget: shared.reduce((sum, row) => sum + row.missingTarget, 0),
+    recordsBaseline: shared.reduce((sum, row) => sum + row.recordsBaseline, 0),
+    recordsTarget: shared.reduce((sum, row) => sum + row.recordsTarget, 0),
+  }
+}
+
+function unavailableSharedCut(
+  earlier: BatchExtractionMember,
+  later: BatchExtractionMember,
+  earlierPage: DurablePage | null,
+  laterPage: DurablePage | null,
+): string | undefined {
+  const earlierFailed = earlier.executionStatus === 'FAILED' || earlierPage?.status === 'FAILED'
+  const laterFailed = later.executionStatus === 'FAILED' || laterPage?.status === 'FAILED'
+  if (earlierFailed && laterFailed) return 'Both extractions failed.'
+  if (earlierFailed) return 'Earlier extraction failed.'
+  if (laterFailed) return 'Later extraction failed.'
+  if (!earlier.reviewable || !later.reviewable || !earlierPage?.snapshotVersion || !laterPage?.snapshotVersion) {
+    return 'Saved results are not available in both rounds.'
   }
 }
 
@@ -227,12 +260,15 @@ export function diffBatchExtractions(options: {
   const rows: BatchCompareDocumentRow[] = orderedDocIds.map((sourceDocumentId) => {
     const baseMember = baselineByDoc.get(sourceDocumentId) ?? null
     const targetMember = targetByDoc.get(sourceDocumentId) ?? null
-    const alignment: BatchCompareDocumentRow['alignment'] =
-      baseMember && targetMember
-        ? canCompareBatchMember(baseMember) && canCompareBatchMember(targetMember) ? 'shared' : 'unavailable'
-        : baseMember ? 'only-in-baseline' : 'only-in-target'
     const basePage = baseMember ? baselinePages.get(baseMember.extractionId) ?? null : null
     const targetPage = targetMember ? targetPages.get(targetMember.extractionId) ?? null : null
+    const unavailableReason = baseMember && targetMember
+      ? unavailableSharedCut(baseMember, targetMember, basePage, targetPage)
+      : undefined
+    const alignment: BatchCompareDocumentRow['alignment'] =
+      baseMember && targetMember
+        ? unavailableReason ? 'unavailable' : 'shared'
+        : baseMember ? 'only-in-baseline' : 'only-in-target'
 
     const cells = new Map<string, BatchCompareCell>()
     let diff: ExtractionResultDiff | null = null
@@ -273,6 +309,7 @@ export function diffBatchExtractions(options: {
       sourceDocumentId,
       name: documentName(sourceDocumentId),
       alignment,
+      ...(unavailableReason ? { unavailableReason } : {}),
       baselineMember: baseMember,
       targetMember: targetMember,
       diff,
@@ -289,19 +326,5 @@ export function diffBatchExtractions(options: {
   const rank = { shared: 0, unavailable: 1, 'only-in-target': 2, 'only-in-baseline': 3 }
   rows.sort((a, b) => rank[a.alignment] - rank[b.alignment] || b.changedCount - a.changedCount || a.name.localeCompare(b.name))
 
-  const shared = rows.filter((r) => r.alignment === 'shared')
-  const stats: BatchCompareStats = {
-    sharedDocs: shared.length,
-    unavailableDocs: rows.filter((r) => r.alignment === 'unavailable').length,
-    onlyBaselineDocs: rows.filter((r) => r.alignment === 'only-in-baseline').length,
-    onlyTargetDocs: rows.filter((r) => r.alignment === 'only-in-target').length,
-    changedDocs: shared.filter((r) => r.changedCount > 0).length,
-    changedValues: shared.reduce((sum, r) => sum + r.changedCount, 0),
-    missingBaseline: shared.reduce((sum, r) => sum + r.missingBaseline, 0),
-    missingTarget: shared.reduce((sum, r) => sum + r.missingTarget, 0),
-    recordsBaseline: shared.reduce((sum, r) => sum + r.recordsBaseline, 0),
-    recordsTarget: shared.reduce((sum, r) => sum + r.recordsTarget, 0),
-  }
-
-  return { schemaDiff, columns, rows, stats }
+  return { schemaDiff, columns, rows, stats: summarizeBatchCompareRows(rows) }
 }

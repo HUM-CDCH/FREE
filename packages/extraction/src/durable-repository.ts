@@ -655,30 +655,31 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const uniqueIds = [...new Set(extractionIds)]
       if (uniqueIds.length === 0) return new Map()
       return runtimeTransaction(source, async (client) => {
-        const headRows = (await client.query(`SELECT h.*, sel."schemaRevisionId" AS "selectionSchemaRevisionId"
+        // Pin both mutable heads in a single READ COMMITTED statement. Everything below reads by those versions.
+        const headRows = (await client.query(`SELECT h.*, sel."schemaRevisionId" AS "selectionSchemaRevisionId",
+            COALESCE(f.version, 0) AS "cutFeedbackVersion"
           FROM extraction_runtime.head h
           JOIN public.extraction e ON e.id = h.id
           JOIN public."sourceDocument" d ON d.id = e."sourceDocumentId"
           JOIN public."projectContext" p ON p.id = d."projectContextId"
           JOIN extraction_runtime.selection sel ON sel.id = h."selectionId" AND sel."extractionId" = h.id
+          LEFT JOIN extraction_runtime."feedbackHead" f ON f.id = h."projectId"
           WHERE h.id = ANY($1::uuid[]) AND p."researcherAccountId" = $2 AND NOT h.deleted`, [uniqueIds, owner])).rows
         if (headRows.length === 0) return new Map()
 
         const heads: DurableHead[] = []
         const selectionRevisions = new Map<string, string>()
+        const feedbackByExtraction = new Map<string, number>()
         for (const raw of headRows) {
-          const { selectionSchemaRevisionId, ...headFields } = raw as Record<string, unknown> & { selectionSchemaRevisionId: string }
+          const { selectionSchemaRevisionId, cutFeedbackVersion, ...headFields } = raw as Record<string, unknown> & {
+            selectionSchemaRevisionId: string
+            cutFeedbackVersion: number
+          }
           const head = durableHeadSchema.parse(headFields)
           heads.push(head)
           selectionRevisions.set(head.id, selectionSchemaRevisionId)
+          feedbackByExtraction.set(head.id, cutFeedbackVersion)
         }
-
-        const projectIds = [...new Set(heads.map((h) => h.projectId))]
-        const feedbackRows = (await client.query<{ id: string; version: number }>(
-          'SELECT id, version FROM extraction_runtime."feedbackHead" WHERE id = ANY($1::uuid[])',
-          [projectIds],
-        )).rows
-        const feedbackByProject = new Map(feedbackRows.map((row) => [row.id, row.version]))
 
         const headsWithSnapshot = heads.filter((h) => h.snapshotVersion > 0)
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -698,7 +699,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           }
         }
 
-        const targetFeedbacks = heads.map((h) => feedbackByProject.get(h.projectId) ?? 0)
+        const targetFeedbacks = heads.map((h) => feedbackByExtraction.get(h.id) ?? 0)
         type BulkCorrectionRow = Correction & {
           targetExtractionId: string
           targetValueId: string
@@ -779,7 +780,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
             toCheck: saved.filter((value) => !value.correction || value.correction.decision.action === 'PENDING').length,
           }
           const schemaRevisionId = snapshot?.schemaRevisionId ?? selectionRevisions.get(head.id)!
-          const feedbackVersion = feedbackByProject.get(head.projectId) ?? 0
+          const feedbackVersion = feedbackByExtraction.get(head.id) ?? 0
           return [
             head.id,
             {

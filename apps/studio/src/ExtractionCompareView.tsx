@@ -263,6 +263,19 @@ export default function ExtractionCompareView({
     else setInternalLayout(next)
   }
 
+  const expandTriggerRef = useRef<HTMLButtonElement>(null)
+  const restoreExpandFocus = useRef(false)
+  const dockToRail = () => {
+    restoreExpandFocus.current = true
+    setLayout('rail')
+  }
+  useEffect(() => {
+    if (layout !== 'rail' || !restoreExpandFocus.current) return
+    restoreExpandFocus.current = false
+    // The old opener unmounts in wide mode; focus the newly mounted rail button.
+    expandTriggerRef.current?.focus()
+  }, [layout])
+
   const [mode, setMode] = useState<'runs' | 'template'>(request?.mode ?? 'runs')
   const [basis, setBasis] = useState<ComparisonBasis>('model')
   const [filter, setFilter] = useState<CompareFilter>('changed')
@@ -1148,7 +1161,8 @@ export default function ExtractionCompareView({
       <Button
         size="sm"
         variant="ghost"
-        onClick={() => setLayout(layout === 'wide' ? 'rail' : 'wide')}
+        ref={layout === 'rail' ? expandTriggerRef : undefined}
+        onClick={layout === 'wide' ? dockToRail : () => setLayout('wide')}
       >
         {layout === 'wide' ? <DockToRailGlyph /> : <ExpandGlyph />}
         {layout === 'wide' ? 'Dock to rail' : 'Expand'}
@@ -1358,7 +1372,7 @@ export default function ExtractionCompareView({
     return (
       <ModalDialog
         labelledBy={headingId}
-        onDismiss={() => setLayout('rail')}
+        onDismiss={dockToRail}
         className="m-auto flex h-[min(88vh,860px)] w-[min(94vw,1180px)] flex-col overflow-hidden overscroll-contain rounded-card border border-line bg-surface text-ink shadow-float backdrop:overflow-hidden backdrop:overscroll-contain backdrop:bg-ink/35"
       >
         {bodyContent}

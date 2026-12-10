@@ -4266,3 +4266,185 @@ describe('Issue #491 hidden state recovery and self-healing sync in DocumentWork
     expect(await screen.findByRole('heading', { name: 'Updated Places' })).toBeInTheDocument()
   })
 })
+
+describe('Compare PDF evidence navigation', () => {
+  it('highlights Later source in PDF on the first click after viewing an Earlier source revision', async () => {
+    const earlierExtId = '51000000-0000-4000-8006-000000000010'
+    const laterExtId = reopened.persistedExtraction!.extractionId
+    const earlierDoc = {
+      ...parsedDocument,
+      pages: parsedDocument.pages.map((page) =>
+        page.page_number === 1
+          ? { ...page, ordered_content: [], markdown_span: null }
+          : page.page_number === 2
+            ? { ...page, ordered_content: ['bundled-title'], markdown_span: { start: 21, end: 27 } }
+            : page,
+      ),
+      content_stream: parsedDocument.content_stream.map((block) => ({
+        ...block,
+        page_number: 2,
+        bbox: { x0: 40, y0: 40, x1: 120, y1: 60 },
+      })),
+      evidence_index: {
+        anchors: [{
+          kind: 'text',
+          anchor_id: 'earlier-anchor',
+          content_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          preprocess_id: 'bundled-fixture',
+          block_id: 'bundled-title',
+          markdown_span: { start: 21, end: 27 },
+          producer_observations: [{
+            occurrence_id: 'earlier-occurrence',
+            page_number: 2,
+            producer_ref: '#/texts/1',
+            bbox: { x0: 40, y0: 40, x1: 120, y1: 60 },
+          }],
+        }],
+      },
+    }
+    const schemaRev = reopened.extractionSchema!
+    const schemaRevObj = {
+      schemaRevisionId: schemaRev.schemaRevisionId,
+      extractionSchemaId: schemaRev.extractionSchemaId,
+      revisionNumber: schemaRev.revisionNumber,
+      origin: 'researcher-edit',
+      createdAt: '2026-08-01T00:00:00.000Z',
+      stabilisedAt: null,
+      recordDescription: schemaRev.recordDescription,
+      recordScope: schemaRev.recordScope,
+      schemaNodes: schemaRev.schemaNodes,
+    }
+    const makeValueFor = (id: string, value: string, anchorId: string) => ({
+      id: `v-${id}`,
+      recordId: 'record-0',
+      fieldId: 'place',
+      path: ['document', 'place'],
+      selectionId: '51000000-0000-4000-8009-000000000001',
+      schemaRevisionId: schemaRev.schemaRevisionId,
+      node: schemaRev.schemaNodes[0],
+      modelValue: value,
+      evidence: [],
+      links: [{ resultPath: ['document', 'place'], evidenceAnchorId: anchorId, precision: 'exact' }],
+      grounding: 'grounded',
+      processing: 'saved',
+      lineage: [],
+      correction: null,
+      historicalCorrection: null,
+      correctionCompatibility: 'compatible',
+    })
+
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/source') && !url.includes('/durable/')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.endsWith('/history')) {
+        return Promise.resolve(Response.json({
+          truncated: false,
+          extractions: [
+            {
+              extractionId: laterExtId,
+              createdAt: '2026-08-02T10:00:00.000Z',
+              status: 'COMPLETED',
+              strategy: 'ARTICLE',
+              batchExtractionId: null,
+              sourceRevisionNumber: 2,
+              currentSource: true,
+              schemaRevisions: [{ schemaRevisionId: schemaRev.schemaRevisionId, revisionNumber: schemaRev.revisionNumber }],
+              pendingSchemaRevision: null,
+              finalizations: [],
+            },
+            {
+              extractionId: earlierExtId,
+              createdAt: '2026-08-01T10:00:00.000Z',
+              status: 'COMPLETED',
+              strategy: 'ARTICLE',
+              batchExtractionId: null,
+              sourceRevisionNumber: 1,
+              currentSource: false,
+              schemaRevisions: [{ schemaRevisionId: schemaRev.schemaRevisionId, revisionNumber: schemaRev.revisionNumber }],
+              pendingSchemaRevision: null,
+              finalizations: [],
+            },
+          ],
+        }))
+      }
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({ revisions: [schemaRevObj] }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${schemaRev.schemaRevisionId}?`)) {
+        return Promise.resolve(Response.json({ revision: schemaRevObj }))
+      }
+      if (url === `/api/extractions/${earlierExtId}/durable/source`) {
+        return Promise.resolve(Response.json({ document: earlierDoc, markdown: '# Earlier' }))
+      }
+      if (url.startsWith(`/api/extractions/${earlierExtId}/durable/values`)) {
+        return Promise.resolve(Response.json({
+          extractionId: earlierExtId,
+          snapshotVersion: 1,
+          assessmentVersion: 0,
+          feedbackVersion: 0,
+          finalization: null,
+          review: null,
+          reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+          status: 'COMPLETED',
+          coverage: null,
+          schemaRevisionId: schemaRev.schemaRevisionId,
+          schemaRevisions: [],
+          values: [makeValueFor('early', 'Old Elm', 'earlier-anchor')],
+          total: 1,
+          next: null,
+        }))
+      }
+      if (url.startsWith(`/api/extractions/${laterExtId}/durable/values`)) {
+        return Promise.resolve(Response.json({
+          extractionId: laterExtId,
+          snapshotVersion: 1,
+          assessmentVersion: 0,
+          feedbackVersion: 0,
+          finalization: null,
+          review: null,
+          reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+          status: 'COMPLETED',
+          coverage: null,
+          schemaRevisionId: schemaRev.schemaRevisionId,
+          schemaRevisions: [],
+          values: [makeValueFor('late', 'Elmbrooke', 'bundled-anchor')],
+          total: 1,
+          next: null,
+        }))
+      }
+      if (url.includes('/durable/history?summary')) {
+        return Promise.resolve(Response.json({ snapshots: [{ version: 1, createdAt: '2026-08-02T10:00:00.000Z' }] }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    render(
+      <DocumentWorkspace
+        {...reopened}
+        sourceDocumentId={reopened.persistedExtraction!.sourceDocumentId}
+        routedCompare={{ mode: 'runs', baselineExtractionId: earlierExtId, targetExtractionId: laterExtId }}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+    const viewer = document.querySelector('.pdfViewer')!
+    const page1 = document.createElement('div')
+    page1.className = 'page'
+    page1.dataset.pageNumber = '1'
+    const page2 = document.createElement('div')
+    page2.className = 'page'
+    page2.dataset.pageNumber = '2'
+    viewer.append(page1, page2)
+
+    // Expand the changed "place" row and click Earlier source
+    fireEvent.click(await screen.findByRole('button', { name: /Old Elm/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Earlier source' }))
+    await waitFor(() => expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
+
+    // A single click on Later source restores parsedDocument and highlights page 1 immediately
+    fireEvent.click(screen.getByRole('button', { name: 'Later source' }))
+    await waitFor(() => expect(page1.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
+    expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(0)
+  })
+})

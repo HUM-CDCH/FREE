@@ -1,11 +1,8 @@
 import type { DurablePage } from 'extraction/durable-types'
-import type { BatchCompareProjectionResponse } from '../shared/batchCompare.contract'
 
 const MAX_CACHED_PAGES = 200
-const MAX_PROJECTION_CACHE = 30
 
 const pageCache = new Map<string, DurablePage>()
-const projectionCache = new Map<string, BatchCompareProjectionResponse>()
 
 export function immutableCutCacheKey(
   extractionId: string,
@@ -48,25 +45,4 @@ export function cacheImmutableCut(page: DurablePage): void {
 
 export function clearComparePageCache(): void {
   pageCache.clear()
-}
-
-export function getCachedBatchCompareProjection(
-  key: string,
-): BatchCompareProjectionResponse | null {
-  const hit = projectionCache.get(key)
-  if (!hit) return null
-  touch(projectionCache, key, hit)
-  return hit
-}
-
-export function cacheBatchCompareProjection(
-  key: string,
-  value: BatchCompareProjectionResponse,
-): void {
-  touch(projectionCache, key, value)
-  evictOldestIfNeeded(projectionCache, MAX_PROJECTION_CACHE)
-}
-
-export function clearBatchCompareProjectionCache(): void {
-  projectionCache.clear()
 }

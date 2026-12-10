@@ -10,10 +10,8 @@ import {
 } from 'extraction-result-export'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
 import type { SchemaRevisionDiff, SchemaRevisionFieldChange } from '../shared/schemaChanges'
-import type {
-  BatchCompareDocumentRow,
-  BatchComparisonResult,
-} from './batchComparison'
+import { summarizeBatchCompareRows, type BatchCompareDocumentRow, type BatchComparisonResult } from './batchComparison'
+import { batchCompareRowStatus, type BatchCompareRow } from './projectContexts/batchCompareRows'
 import type {
   ComparedFieldRow,
   ComparedRecordGroup,
@@ -308,7 +306,7 @@ export async function downloadDocumentCompareExport(options: {
 
 export function buildBatchCompareTables(options: {
   result: BatchComparisonResult
-  rows: readonly BatchCompareDocumentRow[]
+  rows: readonly BatchCompareRow[]
   baseline: BatchExtraction
   target: BatchExtraction
   basis: ComparisonBasis
@@ -329,6 +327,7 @@ export function buildBatchCompareTables(options: {
     scopeLabel,
     exportedAt = new Date().toISOString(),
   } = options
+  const stats = summarizeBatchCompareRows(rows)
   const isCatalog = baseline.strategy === 'CATALOG' || target.strategy === 'CATALOG'
 
   const comparisonColumns = [
@@ -348,10 +347,12 @@ export function buildBatchCompareTables(options: {
 
   for (const row of rows) {
     const alignmentLabel = formatBatchAlignment(row.alignment)
+    const status = batchCompareRowStatus(row)
     documentRows.push({
       'Source Document': row.name,
       'Source Document ID': row.sourceDocumentId,
       Alignment: alignmentLabel,
+      Status: status,
       'Changed Fields': row.changedCount,
       'Missing (Earlier)': row.missingBaseline,
       'Missing (Later)': row.missingTarget,
@@ -371,7 +372,7 @@ export function buildBatchCompareTables(options: {
         'Source Document ID': row.sourceDocumentId,
         Alignment: alignmentLabel,
         Field: null,
-        Status: null,
+        Status: status,
         'Earlier Value': null,
         'Later Value': null,
         'Changed Records': null,
@@ -402,6 +403,7 @@ export function buildBatchCompareTables(options: {
     'Source Document',
     'Source Document ID',
     'Alignment',
+    'Status',
     'Changed Fields',
     'Missing (Earlier)',
     'Missing (Later)',
@@ -419,16 +421,16 @@ export function buildBatchCompareTables(options: {
     ['Strategy', target.strategy],
     ['Comparison Basis', basis === 'model' ? 'Extracted' : 'With your edits'],
     ['Scope', scopeLabel],
-    ['Shared Documents', result.stats.sharedDocs],
-    ['Unavailable Documents', result.stats.unavailableDocs],
-    ['Changed Documents', result.stats.changedDocs],
-    ['Changed Cells', result.stats.changedValues],
-    ['Earlier Only Documents', result.stats.onlyBaselineDocs],
-    ['Later Only Documents', result.stats.onlyTargetDocs],
-    ['Missing (Earlier)', result.stats.missingBaseline],
-    ['Missing (Later)', result.stats.missingTarget],
-    ['Records (Earlier)', result.stats.recordsBaseline],
-    ['Records (Later)', result.stats.recordsTarget],
+    ['Shared Documents', stats.sharedDocs],
+    ['Unavailable Documents', stats.unavailableDocs],
+    ['Changed Documents', stats.changedDocs],
+    ['Changed Cells', stats.changedValues],
+    ['Earlier Only Documents', stats.onlyBaselineDocs],
+    ['Later Only Documents', stats.onlyTargetDocs],
+    ['Missing (Earlier)', stats.missingBaseline],
+    ['Missing (Later)', stats.missingTarget],
+    ['Records (Earlier)', stats.recordsBaseline],
+    ['Records (Later)', stats.recordsTarget],
     ['Exported at', exportedAt],
   ])
 
@@ -442,7 +444,7 @@ export function buildBatchCompareTables(options: {
 
 export async function batchCompareExportBlob(options: {
   result: BatchComparisonResult
-  rows: readonly BatchCompareDocumentRow[]
+  rows: readonly BatchCompareRow[]
   baseline: BatchExtraction
   target: BatchExtraction
   basis: ComparisonBasis
@@ -462,14 +464,16 @@ export async function batchCompareExportBlob(options: {
 
 export async function downloadBatchCompareExport(options: {
   result: BatchComparisonResult
-  rows: readonly BatchCompareDocumentRow[]
+  rows: readonly BatchCompareRow[]
   baseline: BatchExtraction
   target: BatchExtraction
   basis: ComparisonBasis
   scopeLabel: string
   format: CompareExportFormat
+  canDownload?: () => boolean
 }): Promise<void> {
   const blob = await batchCompareExportBlob(options)
+  if (options.canDownload && !options.canDownload()) return
   const stem = `${options.target.extractionSchemaName}-rev${options.baseline.schemaRevisionNumber}-vs-rev${options.target.schemaRevisionNumber}`
   downloadBlob(blob, createExportFilename(stem, options.format, 'batch-compare'))
 }
