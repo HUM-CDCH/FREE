@@ -99,6 +99,7 @@ describe('eager API dispatcher', () => {
       ['/api/ingestion-models', 'ingestion_models'],
       ['/api/model-keys', 'model_keys'],
       ['/api/extractions/extraction', 'extractions'],
+      ['/api/batch-extractions/compare', 'batch_extractions'],
       ['/api/batch-extractions/batch', 'batch_extractions'],
       [
         '/api/batch-schema-suggestions/suggestion/retry',

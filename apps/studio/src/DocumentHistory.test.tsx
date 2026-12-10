@@ -82,4 +82,24 @@ describe('document History', () => {
     await late.promise
     expect(screen.getByText('No Extractions of this document yet.')).toBeVisible()
   })
+
+  it('does not offer Compare on FAILED Extractions', async () => {
+    vi.mocked(readDocumentHistory).mockResolvedValue({
+      truncated: false,
+      extractions: [
+        extraction(ids[0]!, { status: 'COMPLETED' }),
+        extraction(ids[1]!, { status: 'FAILED' }),
+        extraction(ids[2]!, { status: 'COMPLETED' }),
+      ],
+    })
+    const onCompare = vi.fn()
+    render(<DocumentHistory {...props} shown={{ extractionId: ids[0]!, cut: null }} onOpen={vi.fn()} onCompare={onCompare} />)
+
+    const rows = within(await screen.findByRole('list', { name: 'Extractions of this document' })).getAllByRole('listitem')
+    expect(within(rows[1]!).queryByRole('button', { name: /Compare/ })).not.toBeInTheDocument()
+    expect(within(rows[1]!).getByRole('button', { name: /^Open Extraction of / })).toBeVisible()
+    const compareThird = within(rows[2]!).getByRole('button', { name: /^Compare Extraction of / })
+    fireEvent.click(compareThird)
+    expect(onCompare).toHaveBeenCalledExactlyOnceWith({ extractionId: ids[2] })
+  })
 })

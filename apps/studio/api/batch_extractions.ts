@@ -10,6 +10,12 @@ import {
   type BatchExtractionSnapshot,
   type ScheduleBatchResult,
 } from 'extraction'
+import { createDurableRepository, type DurablePage } from 'extraction/durable'
+import {
+  batchCompareProjectionsResponseSchema,
+  type ComparisonBasisDto,
+} from '../shared/batchCompare.contract.js'
+import { canCompareBatchMember, diffBatchExtractions } from '../shared/batchComparison.js'
 import {
   batchExtractionEstimateRequestSchema,
   batchExtractionEstimateResponseSchema,
@@ -20,6 +26,7 @@ import {
   type BatchExtractionLiveEstimate,
 } from '../shared/batchExtraction.contract.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
+import { schemaRevisionSchema } from '../shared/schemaRevision.contract.js'
 import {
   ApiError,
   boundedLimit,
@@ -37,9 +44,11 @@ import {
   type ExtractionQueueEstimator,
 } from './_extraction_queue.js'
 import { methodRefusal } from './_method_refusals.js'
+import { revisionDto } from './schema_revisions.js'
 
 const COLLECTION_ROUTE = '/api/batch-extractions'
 const ESTIMATE_ROUTE = '/api/batch-extractions/estimate'
+const COMPARE_ROUTE = '/api/batch-extractions/compare'
 const ITEM_ROUTE = /^\/api\/batch-extractions\/([0-9a-f-]+)$/
 
 export type BatchExtractionsDependencies = Readonly<{
@@ -55,6 +64,7 @@ export type BatchExtractionsDependencies = Readonly<{
     sourceDocumentIds: readonly string[],
   ) => Promise<BatchEstimateTargets | null>
   selectionExists?: (projectContextId: string, selectionId: string) => Promise<boolean>
+  readComparePages?: (extractionIds: readonly string[]) => Promise<ReadonlyMap<string, DurablePage>>
 }>
 
 function batchDto(
@@ -128,6 +138,10 @@ export function createResearcherApiHandlers(
         db,
       ))
   const selectionExists = dependencies.selectionExists
+  const readComparePages =
+    dependencies.readComparePages ??
+    ((extractionIds: readonly string[]) =>
+      createDurableRepository(store.researcherAccountId).comparePages(extractionIds))
 
   const open = async (request: Request) => {
     const parsed = batchExtractionRequestSchema.safeParse(
@@ -383,9 +397,172 @@ export function createResearcherApiHandlers(
     )
   }
 
+  const compare = async (url: URL) => {
+    const projectContextId = url.searchParams.get('projectContextId')
+    const baselineBatchId = url.searchParams.get('baselineBatchId')
+    const targetBatchId = url.searchParams.get('targetBatchId')
+    if (
+      !projectContextId ||
+      !baselineBatchId ||
+      !targetBatchId ||
+      !canonicalUuidSchema.safeParse(projectContextId).success ||
+      !canonicalUuidSchema.safeParse(baselineBatchId).success ||
+      !canonicalUuidSchema.safeParse(targetBatchId).success
+    ) {
+      throw new ApiError(
+        422,
+        'invalid_request',
+        'The Batch Compare query parameters are invalid.',
+      )
+    }
+
+    let baselineSnapshot: BatchExtractionSnapshot
+    let targetSnapshot: BatchExtractionSnapshot
+    try {
+      baselineSnapshot = await extractionModule.readBatch({
+        projectContextId,
+        batchExtractionId: baselineBatchId,
+      })
+      targetSnapshot =
+        baselineBatchId === targetBatchId
+          ? baselineSnapshot
+          : await extractionModule.readBatch({
+              projectContextId,
+              batchExtractionId: targetBatchId,
+            })
+    } catch (error) {
+      unavailableUnlessNotFound(error, 'Batch Extraction was not found.')
+    }
+
+    const baselineMemberByDoc = new Map(
+      baselineSnapshot.members.map((member) => [member.sourceDocumentId, member]),
+    )
+    const extractionIds: string[] = []
+    for (const targetMember of targetSnapshot.members) {
+      const baseMember = baselineMemberByDoc.get(targetMember.sourceDocumentId)
+      if (!baseMember) continue
+      if (!canCompareBatchMember(baseMember) || !canCompareBatchMember(targetMember)) continue
+      extractionIds.push(baseMember.extractionId)
+      if (targetMember.extractionId !== baseMember.extractionId) {
+        extractionIds.push(targetMember.extractionId)
+      }
+    }
+
+    const [pagesMap, baselineSchemaRecord, targetSchemaRecord, projectWithDocs] = await Promise.all([
+      readComparePages(extractionIds).catch((cause) => {
+        throw persistenceUnavailable(cause)
+      }),
+      store
+        .getSchemaRevision(
+          projectContextId,
+          baselineSnapshot.extractionSchemaId,
+          baselineSnapshot.schemaRevisionId,
+        )
+        .catch((cause) => {
+          throw persistenceUnavailable(cause)
+        }),
+      baselineSnapshot.schemaRevisionId === targetSnapshot.schemaRevisionId
+        ? Promise.resolve(null)
+        : store
+            .getSchemaRevision(
+              projectContextId,
+              targetSnapshot.extractionSchemaId,
+              targetSnapshot.schemaRevisionId,
+            )
+            .catch((cause) => {
+              throw persistenceUnavailable(cause)
+            }),
+      store.getProjectContextWithDocuments(projectContextId).catch((cause) => {
+        throw persistenceUnavailable(cause)
+      }),
+    ])
+
+    const resolvedTargetSchemaRecord =
+      baselineSnapshot.schemaRevisionId === targetSnapshot.schemaRevisionId
+        ? baselineSchemaRecord
+        : targetSchemaRecord
+    const baselineSchema = baselineSchemaRecord
+      ? schemaRevisionSchema.parse(revisionDto(baselineSchemaRecord))
+      : null
+    const targetSchema = resolvedTargetSchemaRecord
+      ? schemaRevisionSchema.parse(revisionDto(resolvedTargetSchemaRecord))
+      : null
+
+    const docNames = new Map(
+      (projectWithDocs?.sourceDocuments ?? []).map((doc) => [doc.sourceDocumentId, doc.name]),
+    )
+    const documentName = (sourceDocumentId: string) => docNames.get(sourceDocumentId) ?? sourceDocumentId
+
+    const inputs = {
+      baseline: batchDto(baselineSnapshot),
+      target: batchDto(targetSnapshot),
+      baselinePages: pagesMap,
+      targetPages: pagesMap,
+      baselineSchema,
+      targetSchema,
+      documentName,
+    }
+    const generatedAt = new Date().toISOString()
+    const project = (basis: ComparisonBasisDto) => {
+      const comparison = diffBatchExtractions({ ...inputs, basis })
+      return {
+        baselineBatchId: baselineSnapshot.batchExtractionId,
+        targetBatchId: targetSnapshot.batchExtractionId,
+        basis,
+        baselineSchema,
+        targetSchema,
+        columns: comparison.columns.map((column) => ({
+          fieldId: column.fieldId,
+          name: column.name,
+          displayName: column.displayName,
+          document: column.document,
+          schemaChangeKind: column.schemaChange?.kind ?? null,
+        })),
+        rows: comparison.rows.map((row) => {
+          const basePage = row.baselineMember
+            ? pagesMap.get(row.baselineMember.extractionId) ?? null
+            : null
+          const targetPage = row.targetMember
+            ? pagesMap.get(row.targetMember.extractionId) ?? null
+            : null
+          return {
+            sourceDocumentId: row.sourceDocumentId,
+            name: row.name,
+            alignment: row.alignment,
+            ...(row.unavailableReason ? { unavailableReason: row.unavailableReason } : {}),
+            baselineExtractionId: row.baselineMember?.extractionId ?? null,
+            targetExtractionId: row.targetMember?.extractionId ?? null,
+            baselineSnapshotVersion: basePage?.snapshotVersion ?? null,
+            baselineFeedbackVersion: basePage?.feedbackVersion ?? null,
+            targetSnapshotVersion: targetPage?.snapshotVersion ?? null,
+            targetFeedbackVersion: targetPage?.feedbackVersion ?? null,
+            cells: Object.fromEntries(row.cells.entries()),
+            changedCount: row.changedCount,
+            missingBaseline: row.missingBaseline,
+            missingTarget: row.missingTarget,
+            recordsBaseline: row.recordsBaseline,
+            recordsTarget: row.recordsTarget,
+          }
+        }),
+        stats: comparison.stats,
+        generatedAt,
+      }
+    }
+
+    return json(
+      batchCompareProjectionsResponseSchema.parse({
+        model: project('model'),
+        reviewed: project('reviewed'),
+      }),
+      { headers: noStore },
+    )
+  }
+
   const handle = async (request: Request): Promise<Response> => {
     try {
       const url = new URL(request.url)
+      if (request.method === 'GET' && url.pathname === COMPARE_ROUTE)
+        return await compare(url)
       if (request.method === 'POST' && url.pathname === ESTIMATE_ROUTE)
         return await estimate(request)
       if (request.method === 'POST' && url.pathname === COLLECTION_ROUTE)

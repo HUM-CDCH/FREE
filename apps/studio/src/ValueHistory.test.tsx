@@ -72,4 +72,22 @@ describe('value History', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Stored research state could not be read.')
     expect(readValueHistory).toHaveBeenCalledTimes(2)
   })
+
+  it('does not offer Compare on FAILED readings', async () => {
+    vi.mocked(readValueHistory).mockResolvedValue({
+      ...history,
+      readings: [
+        reading(ids[0]!, { status: 'COMPLETED' }),
+        reading(ids[1]!, { status: 'FAILED' }),
+        reading(ids[2]!, { status: 'COMPLETED' }),
+      ],
+    })
+    const onCompare = vi.fn()
+    render(<ValueHistory {...props} onOpen={vi.fn()} onCompare={onCompare} onBack={vi.fn()} />)
+
+    const rows = within(await screen.findByRole('list', { name: 'Readings of title' })).getAllByRole('listitem')
+    expect(within(rows[1]!).queryByRole('button', { name: /Compare/ })).not.toBeInTheDocument()
+    fireEvent.click(within(rows[2]!).getByRole('button', { name: /^Compare Extraction of / }))
+    expect(onCompare).toHaveBeenCalledExactlyOnceWith(ids[2])
+  })
 })

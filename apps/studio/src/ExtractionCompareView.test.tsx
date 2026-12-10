@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
+import * as durableApi from './durableExtractionApi'
+import * as schemaRevisionsApi from './schemaRevisions'
+import * as compareExport from './compareExport'
 import ExtractionCompareView, { type CompareTargetOption } from './ExtractionCompareView'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 type SavedValue = DurablePage['values'][number]
 
@@ -181,6 +187,18 @@ describe('ExtractionCompareView', () => {
       expect(slot.querySelector('[aria-label="Compare mode"]')).not.toBeNull()
       expect(screen.queryByRole('heading', { level: 3, name: 'Compare' })).not.toBeInTheDocument()
 
+      const expand = screen.getByRole('button', { name: 'Expand' })
+      expand.focus()
+      fireEvent.click(expand)
+      const dialog = screen.getByRole('dialog')
+      expect(expand).not.toBeInTheDocument()
+      // Native dialogs emit cancel for Escape.
+      fireEvent(dialog, new Event('cancel', { cancelable: true }))
+      expect(dialog).not.toBeInTheDocument()
+      const reopenedExpand = screen.getByRole('button', { name: 'Expand' })
+      expect(slot.contains(reopenedExpand)).toBe(true)
+      expect(reopenedExpand).toHaveFocus()
+
       // Expand author row and click Review in Results
       fireEvent.click(screen.getByRole('button', { name: /author/i }))
       fireEvent.click(screen.getByRole('button', { name: 'Review in Results' }))
@@ -240,5 +258,305 @@ describe('ExtractionCompareView', () => {
     expect(screen.queryByText('title')).not.toBeInTheDocument()
     expect(container.querySelector('del')?.textContent).toBe('2')
     expect(container.querySelector('ins')?.textContent).toBe('3')
+  })
+
+  it('renders composite breakdown and Different readings alternatives in rail and wide views', () => {
+    const objectNode: SchemaNode = {
+      id: 'f-pub',
+      name: 'publication',
+      type: 'object',
+      children: [
+        { id: 'c-city', name: 'city', type: 'string' },
+        { id: 'c-year', name: 'year', type: 'string' },
+      ],
+    }
+    const scribeNode: SchemaNode = {
+      id: 'f-scribe',
+      name: 'scribe',
+      type: 'string',
+    }
+    const schema: SchemaRevision = {
+      ...rev3,
+      schemaNodes: [objectNode, scribeNode],
+    }
+    const page1 = makePage('run-1', 'rev-3', [
+      makeValue('f-pub', 'publication', { city: 'Milano', year: '1842' }, { node: objectNode }),
+      makeValue('f-scribe', 'scribe', null, {
+        node: scribeNode,
+        disagreement: [
+          {
+            path: [],
+            alternatives: [
+              { value: 'G. Rossi', segments: ['p2_s1'] },
+              { value: 'Giovanni Rossi', segments: ['p4_s2'] },
+            ],
+          },
+        ],
+      }),
+    ])
+    const page2 = makePage('run-2', 'rev-3', [
+      makeValue('f-pub', 'publication', { city: 'Milano', year: '1843' }, { node: objectNode }),
+      makeValue('f-scribe', 'scribe', 'Giovanni Rossi', { node: scribeNode }),
+    ])
+
+    const onReviewField = vi.fn()
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentId="doc-1"
+        sourceDocumentName="Pamphlet.pdf"
+        extractionSchemaId="schema-1"
+        shownExtractionId="run-2"
+        onReviewField={onReviewField}
+        preloadedTargets={[
+          { key: 'run-2', extractionId: 'run-2', label: 'Run #2 · rev 3', strategy: 'ARTICLE', schemaRevisionId: 'rev-3' },
+          { key: 'run-1', extractionId: 'run-1', label: 'Run #1 · rev 3', strategy: 'ARTICLE', schemaRevisionId: 'rev-3' },
+        ]}
+        preloadedPages={new Map([['run-1', page1], ['run-2', page2]])}
+        preloadedRevisions={new Map([['rev-3', schema]])}
+        preloadedRevisionSummaries={[]}
+      />,
+    )
+
+    // Expand composite object row in rail mode
+    fireEvent.click(screen.getByRole('button', { name: /publication/i }))
+    expect(screen.getByText('city')).toBeVisible()
+    expect(screen.getByText('year')).toBeVisible()
+
+    // Expand Different readings row in rail mode and verify alternatives + Review in Results
+    fireEvent.click(screen.getByRole('button', { name: /scribe/i }))
+    expect(screen.getByText('Earlier · Different readings')).toBeVisible()
+    expect(screen.getByText(/read in p\. 2/)).toBeVisible()
+    expect(screen.getByText(/read in p\. 4/)).toBeVisible()
+
+    // Wide mode renders alternatives and composite details row toggle
+    fireEvent.click(screen.getByRole('button', { name: 'Expand' }))
+    expect(screen.getByRole('table')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Hide details' })).toBeVisible()
+  })
+
+  it('does not offer or read a failed run, even when it is the current run', async () => {
+    const history = {
+      createdAt: '2026-12-05T10:00:00Z',
+      strategy: 'ARTICLE',
+      batchExtractionId: 'batch-1',
+      sourceRevisionNumber: 1,
+      currentSource: true,
+      status: 'COMPLETED',
+      schemaRevisions: [{ schemaRevisionId: 'rev-3', revisionNumber: 3 }],
+      pendingSchemaRevision: null,
+      finalizations: [],
+    } as const
+    const completedHistory = { ...history, schemaRevisions: [...history.schemaRevisions], finalizations: [] }
+    vi.spyOn(durableApi, 'readDocumentHistory').mockResolvedValue({
+      truncated: false,
+      extractions: [
+        {
+          ...completedHistory,
+          extractionId: 'run-failed',
+          status: 'FAILED',
+          finalizations: [{ snapshotVersion: 2, feedbackVersion: 2, createdAt: history.createdAt }],
+        },
+        { ...completedHistory, extractionId: 'run-2' },
+        { ...completedHistory, extractionId: 'run-1' },
+      ],
+    })
+    const revisionHistory = vi.spyOn(durableApi, 'readDurableHistorySummary')
+    const readValues = vi.spyOn(durableApi, 'readValues').mockImplementation(async (id) =>
+      makePage(id, 'rev-3', [makeValue('f-author', 'author', id === 'run-1' ? 'Earlier writer' : 'Later writer')]),
+    )
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentId="doc-1"
+        sourceDocumentName="Pamphlet.pdf"
+        shownExtractionId="run-failed"
+        preloadedRevisions={new Map([['rev-3', rev3]])}
+      />,
+    )
+
+    expect(await screen.findByText(/1 of .* fields? changed/)).toBeVisible()
+    expect(screen.getAllByRole('option').map((option) => (option as HTMLOptionElement).value)).toEqual([
+      'run-2', 'run-1', 'run-2', 'run-1',
+    ])
+    expect(screen.getAllByRole('option', { name: /Batch Extraction/ })).toHaveLength(4)
+    expect(readValues.mock.calls.map(([id]) => id)).toEqual(['run-1', 'run-2'])
+    expect(revisionHistory).not.toHaveBeenCalled()
+  })
+
+  it('marks only changed references in the rail and wide comparisons', () => {
+    const node: SchemaNode = { id: 'f-references', name: 'references', type: 'array', itemType: 'string' }
+    const common = Array.from({ length: 11 }, (_, i) => `Unchanged citation ${i}`)
+    const base = makePage('run-1', 'rev-3', [
+      makeValue(node.id, node.name, [...common, 'Old title'], { node }),
+    ])
+    const target = makePage('run-2', 'rev-3', [
+      makeValue(node.id, node.name, [...common, 'New title'], { node }),
+    ])
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentId="doc-1"
+        sourceDocumentName="Pamphlet.pdf"
+        shownExtractionId="run-2"
+        preloadedTargets={targets}
+        preloadedPages={new Map([['run-1', base], ['run-2', target]])}
+        preloadedRevisionSummaries={[]}
+      />,
+    )
+
+    const assertReferences = () => {
+      expect(screen.getByText(/11 unchanged items/)).toBeVisible()
+      expect(screen.getByText('Old').closest('del')).toBeVisible()
+      expect(screen.getByText('New').closest('ins')).toBeVisible()
+      expect(screen.queryByText(/Unchanged citation/)).not.toBeInTheDocument()
+    }
+    assertReferences()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand' }))
+    assertReferences()
+  })
+
+  it('refreshes catalog and template revisions in-place when subscribeProjectSchemaSync notifies a mutation', async () => {
+    const page1 = makePage('run-1', 'rev-3', [makeValue('f-author', 'author', 'G. Rossi')])
+    const page2 = makePage('run-2', 'rev-5', [makeValue('f-author', 'author', 'Giovanni Rossi', { schemaRevisionId: 'rev-5' })])
+    const rev6: SchemaRevision = {
+      ...rev5,
+      schemaRevisionId: 'rev-6',
+      revisionNumber: 6,
+      schemaNodes: [
+        { id: 'f-author', name: 'author', type: 'string' },
+        { id: 'f-date', name: 'publication_date', type: 'date' },
+        { id: 'f-shelf', name: 'archive_shelfmark', type: 'string' },
+        { id: 'f-note', name: 'editorial_note', type: 'string' },
+      ],
+    }
+    const rev6Summary: SchemaRevisionSummary = {
+      schemaRevisionId: 'rev-6',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 6,
+      origin: 'researcher-edit',
+      recordScope: 'document',
+      createdAt: '2026-12-06T10:00:00Z',
+      stabilisedAt: null,
+      summary: '1 added',
+    }
+
+    vi.spyOn(durableApi, 'readDocumentHistory').mockResolvedValue({
+      truncated: false,
+      extractions: [
+        {
+          extractionId: 'run-2',
+          createdAt: '2026-12-05T10:00:00Z',
+          strategy: 'ARTICLE',
+          batchExtractionId: null,
+          sourceRevisionNumber: 1,
+          currentSource: true,
+          status: 'COMPLETED',
+          schemaRevisions: [{ schemaRevisionId: 'rev-5', revisionNumber: 5 }],
+          pendingSchemaRevision: null,
+          finalizations: [],
+        },
+        {
+          extractionId: 'run-1',
+          createdAt: '2026-12-01T10:00:00Z',
+          strategy: 'ARTICLE',
+          batchExtractionId: null,
+          sourceRevisionNumber: 1,
+          currentSource: true,
+          status: 'COMPLETED',
+          schemaRevisions: [{ schemaRevisionId: 'rev-3', revisionNumber: 3 }],
+          pendingSchemaRevision: null,
+          finalizations: [],
+        },
+      ],
+    })
+    vi.spyOn(durableApi, 'readDurableHistorySummary').mockResolvedValue({
+      extractionId: 'run-2',
+      snapshots: [],
+    } as unknown as Awaited<ReturnType<typeof durableApi.readDurableHistorySummary>>)
+    vi.spyOn(durableApi, 'readValues').mockImplementation(async (id) => (id === 'run-1' ? page1 : page2))
+
+    let revisionsList: SchemaRevisionSummary[] = [...summaries]
+    vi.spyOn(schemaRevisionsApi, 'listSchemaRevisions').mockImplementation(async () => revisionsList)
+    vi.spyOn(schemaRevisionsApi, 'getSchemaRevision').mockImplementation(async (_proj, _schema, revId) =>
+      revId === 'rev-3' ? rev3 : revId === 'rev-6' ? rev6 : rev5,
+    )
+
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentId="doc-1"
+        sourceDocumentName="Pamphlet.pdf"
+        extractionSchemaId="schema-1"
+        shownExtractionId="run-2"
+      />,
+    )
+
+    expect(await screen.findByText(/2 of 3 fields changed/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Template' }))
+    expect(screen.queryByRole('option', { name: /Revision 6/ })).not.toBeInTheDocument()
+
+    // Appending a revision outside Compare triggers in-place catalog refresh without flashing the loading spinner
+    revisionsList = [rev6Summary, ...summaries]
+    act(() => {
+      schemaRevisionsApi.notifySchemaMutation({
+        projectContextId: 'proj-1',
+        kind: 'revision',
+        extractionSchemaId: 'schema-1',
+        schemaRevisionId: 'rev-6',
+      })
+    })
+
+    await waitFor(() =>
+      expect(screen.getAllByRole('option', { name: /Revision 6/ }).length).toBeGreaterThan(0),
+    )
+    expect(screen.queryByText('Loading runs to compare…')).not.toBeInTheDocument()
+  })
+
+  it('opens CompareExportDialog, lets researcher pick scope, triggers CSV/XLSX download, and surfaces export errors', async () => {
+    const page1 = makePage('run-1', 'rev-3', [
+      makeValue('f-author', 'author', 'G. Rossi'),
+      makeValue('f-date', 'pub_year', '1842'),
+    ])
+    const page2 = makePage('run-2', 'rev-3', [
+      makeValue('f-author', 'author', 'Giovanni Rossi'),
+      makeValue('f-date', 'pub_year', '1842'),
+    ])
+    const exportTargets: CompareTargetOption[] = [
+      { key: 'run-1', extractionId: 'run-1', label: 'Run 1 · rev 3', strategy: 'ARTICLE', schemaRevisionId: 'rev-3' },
+      { key: 'run-2', extractionId: 'run-2', label: 'Run 2 · rev 3', strategy: 'ARTICLE', schemaRevisionId: 'rev-3' },
+    ]
+    const downloadSpy = vi.spyOn(compareExport, 'downloadDocumentCompareExport').mockResolvedValue(undefined)
+
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentName="Pamphlet.pdf"
+        preloadedTargets={exportTargets}
+        preloadedPages={new Map([['run-1', page1], ['run-2', page2]])}
+        preloadedRevisions={new Map([['rev-3', rev3]])}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Export comparison' }))
+    expect(screen.getByRole('heading', { name: 'Export comparison' })).toBeVisible()
+
+    // Change scope from filtered (1 changed field) to all fields, then export Excel
+    fireEvent.change(screen.getByLabelText('Rows to include'), { target: { value: 'all' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Excel workbook' }))
+    await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(1))
+    expect(downloadSpy.mock.calls[0]![0]).toMatchObject({
+      sourceDocumentName: 'Pamphlet.pdf',
+      format: 'xlsx',
+      scopeLabel: 'All fields',
+    })
+    expect(downloadSpy.mock.calls[0]![0].rows[0]!.rows).toHaveLength(2)
+
+    // Reopen and verify failure surfaces inline without dismissing dialog
+    downloadSpy.mockRejectedValueOnce(new Error('Too many rows for Excel.'))
+    fireEvent.click(screen.getByRole('button', { name: 'Export comparison' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CSV file' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Too many rows for Excel.')
+    expect(screen.getByRole('heading', { name: 'Export comparison' })).toBeVisible()
   })
 })

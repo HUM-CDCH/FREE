@@ -787,4 +787,22 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     renderRail({ view: 'compare', onViewChange })
     expect(screen.getByRole('button', { name: 'Back to chat' })).toBeVisible()
   })
+
+  it('preserves History as the contextual back target when entering Compare externally from History', () => {
+    const onViewChange = vi.fn()
+    const { setView } = renderRail({
+      view: 'history',
+      onViewChange,
+      extraction: { ...defaultController, attempt },
+      inspection: { ...defaultInspection, attempt },
+      documentHistory: () => <div>Document history content</div>,
+    })
+
+    setView('compare')
+
+    const back = screen.getByRole('button', { name: 'Back to History' })
+    expect(back).toBeVisible()
+    fireEvent.click(back)
+    expect(onViewChange).toHaveBeenCalledWith('history')
+  })
 })

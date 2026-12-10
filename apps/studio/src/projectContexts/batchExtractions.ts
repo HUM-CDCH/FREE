@@ -1,6 +1,10 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import { ensureModelKeysSent } from '../modelKeys/modelKeyHandoff'
 import {
+  batchCompareProjectionsResponseSchema,
+  type BatchCompareProjectionsResponse,
+} from '../../shared/batchCompare.contract'
+import {
   batchExtractionEstimateRequestSchema,
   batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
@@ -72,8 +76,8 @@ async function read(url: string, init?: RequestInit): Promise<unknown> {
       typeof error?.message === 'string'
         ? error.message
         : `Batch Extraction request failed (HTTP ${response.status}).`
-    if (typeof error?.code === 'string')
-      throw new BatchRequestError(response.status, error.code, message)
+    if (typeof error?.code === 'string' || response.status === 405)
+      throw new BatchRequestError(response.status, typeof error?.code === 'string' ? error.code : null, message)
     throw new Error(message)
   }
   return value
@@ -88,6 +92,25 @@ export async function listProjectExtractions(projectContextId: string, signal?: 
 /** The read's latest Extractions, as the chat takes them. */
 export const projectLatest = ({ latestExtractions, reviewedExtractions, newestExtractionIds }: Awaited<ReturnType<typeof listProjectExtractions>>) =>
   ({ extractions: latestExtractions, reviewed: reviewedExtractions, newest: newestExtractionIds })
+
+/** Both projected diffs across two Batch Extractions, pinned to the same results and feedback. */
+export async function compareBatchExtractions(
+  params: {
+    projectContextId: string
+    baselineBatchId: string
+    targetBatchId: string
+  },
+  signal?: AbortSignal,
+): Promise<BatchCompareProjectionsResponse> {
+  const query = new URLSearchParams({
+    projectContextId: params.projectContextId,
+    baselineBatchId: params.baselineBatchId,
+    targetBatchId: params.targetBatchId,
+  })
+  return batchCompareProjectionsResponseSchema.parse(
+    await read(`/api/batch-extractions/compare?${query}`, { signal }),
+  )
+}
 
 /** Pre-start wall-clock duration estimate for a candidate Batch Extraction selection. */
 export async function estimateBatchExtraction(

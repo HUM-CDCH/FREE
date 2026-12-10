@@ -248,12 +248,19 @@ function RightRail({
   const [compareReturnView, setCompareReturnView] = useState<Exclude<RailView, 'compare'>>(() =>
     (inspection.attempt ?? extraction.attempt) ? 'results' : 'chat',
   )
+  const [prevActiveView, setPrevActiveView] = useState<RailView>(activeView)
   const [compareMounted, setCompareMounted] = useState(() => activeView === 'compare')
   const [seenCompareDoc, setSeenCompareDoc] = useState(sourceDocumentId ?? null)
   if ((sourceDocumentId ?? null) !== seenCompareDoc) {
     setSeenCompareDoc(sourceDocumentId ?? null)
+    setPrevActiveView(activeView)
     setCompareMounted(activeView === 'compare')
     setCompareReturnView((inspection.attempt ?? extraction.attempt) ? 'results' : 'chat')
+  } else if (activeView !== prevActiveView) {
+    if (activeView === 'compare' && prevActiveView !== 'compare') {
+      setCompareReturnView(prevActiveView)
+    }
+    setPrevActiveView(activeView)
   }
   if (activeView === 'compare' && !compareMounted) {
     setCompareMounted(true)

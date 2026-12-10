@@ -321,6 +321,45 @@ async function openSuggestedFields() {
 }
 
 describe('BatchExtractionsPanel', () => {
+  it('compares batches with results instead of defaulting to the newest batch with failed members', async () => {
+    const earlier = {
+      ...batch,
+      members: [publishedMember(batch.members[0]!)],
+    }
+    const later = {
+      ...batch,
+      batchExtractionId: '51000000-0000-4000-8007-000000000002',
+      createdAt: '2026-08-15T10:42:00.000Z',
+      members: [publishedMember(batch.members[1]!)],
+    }
+    const failed = {
+      ...batch,
+      batchExtractionId: '51000000-0000-4000-8007-000000000003',
+      createdAt: '2026-08-16T10:42:00.000Z',
+      members: [{
+        ...batch.members[0]!,
+        extractionId: '51000000-0000-4000-8006-000000000003',
+      }],
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith('/api/batch-extractions?')) {
+        return response({ batchExtractions: [failed, later, earlier] })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const onNavigate = renderPanel()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Compare batches' }))
+
+    expect(onNavigate).toHaveBeenCalledWith({
+      kind: 'project',
+      projectContextId,
+      tab: 'extractions',
+      compare: { baselineBatchId: earlier.batchExtractionId, targetBatchId: later.batchExtractionId },
+    })
+  })
+
   it('reads the latest saved revision before reopening a template after switching', async () => {
     const otherSchemaId = '51000000-0000-4000-8003-000000000002'
     const otherRevisionId = '51000000-0000-4000-8004-000000000003'

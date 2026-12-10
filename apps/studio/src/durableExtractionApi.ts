@@ -68,14 +68,24 @@ export async function readValues(id:string,query:Record<string,string|number>,si
 }
 const pageFinalizationId = (page: DurablePage) => page.finalization?.id ?? page.review?.id ?? null
 
+/** Reads the Extraction's lightweight durable head (status and current snapshot/feedback versions). */
+export async function readDurableHead(id: string, signal?: AbortSignal): Promise<DurableState> {
+  const state = await durableRequest<DurableState | null>(durableRoot(id), undefined, signal)
+  // A body that names no status and versions is no state: reading it again cannot help.
+  if (
+    typeof state?.status !== 'string' ||
+    ![state.controlVersion, state.snapshotVersion, state.feedbackVersion].every(Number.isInteger)
+  ) {
+    throw new Error('The saved results could not be read.')
+  }
+  return state
+}
+
 /** The Extraction's state and, with `pages`, every value of its latest results. A poll reads the values again only
  *  once new results, decisions, assessments, or finalizations are saved (`previous` is the last read), or when
  *  `forcePage` is true. A failed values read keeps `previous` and says why (`pageError`), so the state read before it is not lost. */
 export async function readDurable(id:string,signal?:AbortSignal,previous:DurablePage|null=null,pages=true,onState?:(state:DurableState)=>DurablePage|null|void,forcePage=false):Promise<{state:DurableState;page:DurablePage|null;pageError?:unknown}> {
-  const state=await durableRequest<DurableState|null>(durableRoot(id),undefined,signal)
-  // A body that names no status and versions is no state: reading it again cannot help.
-  if(typeof state?.status!=='string'||![state.controlVersion,state.snapshotVersion,state.feedbackVersion].every(Number.isInteger))
-    throw new Error('The saved results could not be read.')
+  const state = await readDurableHead(id, signal)
   // A local save may have advanced the page while this poll was reading the head.
   const current=onState?.(state)
   if(current!==undefined)previous=current

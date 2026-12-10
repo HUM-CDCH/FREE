@@ -122,6 +122,7 @@ describe('diffBatchExtractions', () => {
 
     expect(result.stats).toEqual({
       sharedDocs: 2,
+      unavailableDocs: 0,
       onlyBaselineDocs: 0,
       onlyTargetDocs: 1,
       changedDocs: 2,
@@ -195,5 +196,87 @@ describe('diffBatchExtractions', () => {
     expect(result.columns).toHaveLength(1)
     expect(result.columns[0]).toMatchObject({ fieldId: 'new-title-id', name: 'title', schemaChange: null })
     expect(result.rows[0]?.changedCount).toBe(0)
+  })
+
+  it('aligns Catalog batch members without recordIdentity across different recordIds', () => {
+    const schema: SchemaRevision = {
+      schemaRevisionId: 'rev-cat',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Entries',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'f-item', name: 'item', type: 'string' }],
+    }
+    const batchA: BatchExtraction = { ...makeBatch('b-a', 'rev-cat', 1, ['doc-1'], [0]), strategy: 'CATALOG' }
+    const batchB: BatchExtraction = { ...makeBatch('b-b', 'rev-cat', 1, ['doc-1'], [0]), strategy: 'CATALOG' }
+
+    const result = diffBatchExtractions({
+      baseline: batchA,
+      target: batchB,
+      baselinePages: new Map([
+        [
+          'b-a-doc-1',
+          makePage('b-a-doc-1', 'rev-cat', [
+            { ...makeValue('f-item', 'item', 'Chalice'), recordId: 'rec-a1', path: ['records', 0, 'item'], links: [{ resultPath: ['records', 0, 'item'], evidenceAnchorId: 'a_p2_s1', precision: 'segment' }] } as unknown as SavedValue,
+          ]),
+        ],
+      ]),
+      targetPages: new Map([
+        [
+          'b-b-doc-1',
+          makePage('b-b-doc-1', 'rev-cat', [
+            { ...makeValue('f-item', 'item', 'Silver chalice'), recordId: 'rec-b1', path: ['records', 0, 'item'], links: [{ resultPath: ['records', 0, 'item'], evidenceAnchorId: 'a_p2_s1', precision: 'segment' }] } as unknown as SavedValue,
+          ]),
+        ],
+      ]),
+      baselineSchema: schema,
+      targetSchema: schema,
+      documentName: (id) => id,
+    })
+
+    expect(result.stats.recordsBaseline).toBe(1)
+    expect(result.stats.recordsTarget).toBe(1)
+    expect(result.rows[0]?.cells.get('f-item')).toMatchObject({
+      status: 'changed',
+      baselineSummary: 'Chalice',
+      targetSummary: 'Silver chalice',
+    })
+
+    // Across different sourceRepresentationRevisionIds, evidence matching is skipped in favor of order
+    const crossGenBatchB: BatchExtraction = {
+      ...batchB,
+      members: batchB.members.map((m) => ({
+        ...m,
+        sourceRepresentationRevisionId: 'src-doc-1-v2',
+      })),
+    }
+    const crossGenResult = diffBatchExtractions({
+      baseline: batchA,
+      target: crossGenBatchB,
+      baselinePages: new Map([
+        [
+          'b-a-doc-1',
+          makePage('b-a-doc-1', 'rev-cat', [
+            { ...makeValue('f-item', 'item', 'Chalice'), recordId: 'rec-a1', path: ['records', 0, 'item'], links: [{ resultPath: ['records', 0, 'item'], evidenceAnchorId: 'a_p2_s1', precision: 'segment' }] } as unknown as SavedValue,
+          ]),
+        ],
+      ]),
+      targetPages: new Map([
+        [
+          'b-b-doc-1',
+          makePage('b-b-doc-1', 'rev-cat', [
+            { ...makeValue('f-item', 'item', 'Silver chalice'), recordId: 'rec-b1', path: ['records', 0, 'item'], links: [{ resultPath: ['records', 0, 'item'], evidenceAnchorId: 'a_p2_s1', precision: 'segment' }] } as unknown as SavedValue,
+          ]),
+        ],
+      ]),
+      baselineSchema: schema,
+      targetSchema: schema,
+      documentName: (id) => id,
+    })
+    expect(crossGenResult.rows[0]?.diff?.records[0]?.matchReason).toBe('order')
+    expect(crossGenResult.rows[0]?.diff?.records[0]?.rows[0]?.sameEvidenceAnchor).toBe(false)
   })
 })

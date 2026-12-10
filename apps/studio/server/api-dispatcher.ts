@@ -39,6 +39,10 @@ const PARAMETERIZED: ReadonlyArray<readonly [RegExp, string]> = [
     'batch_extractions',
   ],
   [
+    /^\/api\/batch-extractions\/compare$/,
+    'batch_extractions',
+  ],
+  [
     /^\/api\/batch-extractions(?:\/[^/]+)?$/,
     'batch_extractions',
   ],

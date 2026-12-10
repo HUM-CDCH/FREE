@@ -70,8 +70,13 @@ function EmptyWorkspace({
   failure: Failure | null
   onRetry: () => void
 }) {
-  let title = 'That project reference is invalid'
-  let description = 'Choose a valid project from the navigation.'
+  const invalidBatchCompare = route.kind === 'badReference' && route.resource === 'batchCompare'
+  let title = invalidBatchCompare
+    ? 'That Batch Extraction reference is invalid'
+    : 'That project reference is invalid'
+  let description = invalidBatchCompare
+    ? 'Open Extractions in the project and choose two batches to compare.'
+    : 'Choose a valid project from the navigation.'
   let tone: 'neutral' | 'danger' = 'danger'
   let retry = false
 
@@ -257,13 +262,20 @@ export default function AppFrame({
           sourceDocumentId: openDocument.sourceDocument.sourceDocumentId,
           extractionId,
           ...(reviewCut ? { reviewCut } : {}),
+          ...(route.kind === 'document' && route.fromBatchExtractionId
+            ? { fromBatchExtractionId: route.fromBatchExtractionId }
+            : {}),
+          ...(route.kind === 'document' && route.fromBatchCompare
+            ? { fromBatchCompare: route.fromBatchCompare }
+            : {}),
         }),
         // A new Run supersedes an explicit old-result address only after admission is acknowledged.
         onExtractionAdmitted:(extractionId:string,fromExtractionId?:string)=>{
           if(!fromExtractionId||fromExtractionId===extractionId)return
           onNavigate({kind:'document',projectContextId:openDocument.projectContext.projectContextId,
             sourceDocumentId:openDocument.sourceDocument.sourceDocumentId,extractionId,
-            ...(route.kind==='document'&&route.fromBatchExtractionId?{fromBatchExtractionId:route.fromBatchExtractionId}:{})},true,fromExtractionId)
+            ...(route.kind==='document'&&route.fromBatchExtractionId?{fromBatchExtractionId:route.fromBatchExtractionId}:{}),
+            ...(route.kind==='document'&&route.fromBatchCompare?{fromBatchCompare:route.fromBatchCompare}:{})},true,fromExtractionId)
         },
         // A run refused as superseded means this snapshot's Source Representation may be stale.
         onSourceSuperseded: onRefreshDocument,
@@ -280,6 +292,7 @@ export default function AppFrame({
             ...(route.reviewCut ? { reviewCut: route.reviewCut } : {}),
             ...(route.value ? { value: route.value } : {}),
             ...(route.fromBatchExtractionId ? { fromBatchExtractionId: route.fromBatchExtractionId } : {}),
+            ...(route.fromBatchCompare ? { fromBatchCompare: route.fromBatchCompare } : {}),
             ...(compare ? { compare } : {}),
             ...(route.fromSchemaBuilder ? { fromSchemaBuilder: true } : {}),
           }
@@ -390,6 +403,8 @@ export default function AppFrame({
     )?.name ?? null
   const backToBatchExtractionId =
     route.kind === 'document' ? (route.fromBatchExtractionId ?? null) : null
+  const backToBatchCompare =
+    route.kind === 'document' ? (route.fromBatchCompare ?? null) : null
   const initialCompare = useMemo(
     () => {
       if (route.kind !== 'document' || !route.compare) return null
@@ -623,6 +638,17 @@ export default function AppFrame({
                       projectContextId: routedProjectContextId,
                       tab: 'extractions',
                       batchExtractionId: backToBatchExtractionId,
+                    })
+                : undefined
+            }
+            onBackToBatchCompare={
+              backToBatchCompare
+                ? () =>
+                    onNavigate({
+                      kind: 'project',
+                      projectContextId: routedProjectContextId,
+                      tab: 'extractions',
+                      compare: backToBatchCompare,
                     })
                 : undefined
             }

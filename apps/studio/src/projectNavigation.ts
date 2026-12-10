@@ -12,6 +12,11 @@ import {
 } from './projectContexts/transport'
 import { browserStudioPath } from './studioUrl.js'
 
+export type BatchCompareRoute = {
+  baselineBatchId: string
+  targetBatchId: string
+}
+
 /**
  * The Project Context page's routed view: which resource tab is open, and —
  * because only Extractions has one — the opened Batch Extraction.
@@ -24,6 +29,8 @@ export type ProjectResource =
       batchExtractionId?: string
       /** The opened Batch Extraction's review grid (`/review`) rather than its documents. */
       view?: 'grid'
+      /** Comparing two Batch Extractions side by side (`/extractions/compare`). */
+      compare?: BatchCompareRoute
       /** Set right after approving a Schema Revision from the document
        *  workspace, so the Extractions tab opens straight into "Pilot
        *  Extraction" — a small Source Document selection pre-picked, on this
@@ -70,6 +77,10 @@ export type Route =
        *  document view can offer a direct way back to it. Pure navigation
        *  metadata — never affects which document snapshot is fetched. */
       fromBatchExtractionId?: string
+      /** The Batch Compare view that opened this document, so the document view
+       *  can offer a direct way back to that comparison. Pure navigation
+       *  metadata — never affects which document snapshot is fetched. */
+      fromBatchCompare?: BatchCompareRoute
       /** Active Compare state serialized in document query params (`?compare=runs|template&...`). */
       compare?: DocumentCompareRoute
       /** Set when the Project Context page's "Build your schema from a
@@ -79,7 +90,7 @@ export type Route =
        *  snapshot is fetched. */
       fromSchemaBuilder?: boolean
     }
-  | { kind: 'badReference' }
+  | { kind: 'badReference'; resource?: 'batchCompare' }
 
 export type NavigableRoute = Exclude<Route, { kind: 'badReference' }>
 export type DocumentRoute = Extract<Route, { kind: 'document' }>
@@ -224,6 +235,8 @@ export function sameDocumentSnapshotRoute(current: Route, next: Route): boolean 
     current.reviewCut?.feedbackVersion === next.reviewCut?.feedbackVersion &&
     current.value === next.value &&
     current.fromBatchExtractionId === next.fromBatchExtractionId &&
+    current.fromBatchCompare?.baselineBatchId === next.fromBatchCompare?.baselineBatchId &&
+    current.fromBatchCompare?.targetBatchId === next.fromBatchCompare?.targetBatchId &&
     current.fromSchemaBuilder === next.fromSchemaBuilder
   )
 }
@@ -248,6 +261,28 @@ export function parseRoute(pathname: string, search = ''): Route {
           tab: segment === 'schemas' ? 'schemas' : 'sources',
         }
       : { kind: 'badReference' }
+  }
+
+  // Batch Compare is a dedicated sub-route under `/extractions` so it cannot
+  // be confused with `/extractions/:batchExtractionId`.
+  const batchCompare = /^\/projects\/([^/]+)\/extractions\/compare$/.exec(path)
+  if (batchCompare) {
+    const [, projectContextId] = batchCompare
+    if (!canonicalUuidSchema.safeParse(projectContextId).success) return { kind: 'badReference' }
+    const params = new URLSearchParams(search || inlineSearch)
+    const baseline = params.get('baseline')
+    const target = params.get('target')
+    return baseline !== null &&
+      target !== null &&
+      canonicalUuidSchema.safeParse(baseline).success &&
+      canonicalUuidSchema.safeParse(target).success
+      ? {
+          kind: 'project',
+          projectContextId,
+          tab: 'extractions',
+          compare: { baselineBatchId: baseline, targetBatchId: target },
+        }
+      : { kind: 'badReference', resource: 'batchCompare' }
   }
 
   // Extractions is the one tab with a resource of its own beneath it.
@@ -282,6 +317,14 @@ export function parseRoute(pathname: string, search = ''): Route {
     const extractionId = params.get('extractionId')
     const value = params.get('value')
     const fromBatchExtractionId = params.get('fromBatchExtractionId')
+    const fromCompareBaseline = params.get('fromCompareBaseline')
+    const fromCompareTarget = params.get('fromCompareTarget')
+    const fromCompareValid =
+      (fromCompareBaseline === null && fromCompareTarget === null) ||
+      (fromCompareBaseline !== null &&
+        fromCompareTarget !== null &&
+        canonicalUuidSchema.safeParse(fromCompareBaseline).success &&
+        canonicalUuidSchema.safeParse(fromCompareTarget).success)
     const fromSchemaBuilder = params.get('fromSchemaBuilder') === '1'
     const reviewCut = extractionId ? savedReviewCut(params.toString()) : null
     const parsedCompare = parseCompareRoute(params)
@@ -290,6 +333,7 @@ export function parseRoute(pathname: string, search = ''): Route {
       (extractionId === null || canonicalUuidSchema.safeParse(extractionId).success) &&
       (fromBatchExtractionId === null ||
         canonicalUuidSchema.safeParse(fromBatchExtractionId).success) &&
+      fromCompareValid &&
       parsedCompare.valid
       ? {
           kind: 'document',
@@ -299,6 +343,14 @@ export function parseRoute(pathname: string, search = ''): Route {
           ...(reviewCut ? { reviewCut } : {}),
           ...(value ? { value } : {}),
           ...(fromBatchExtractionId ? { fromBatchExtractionId } : {}),
+          ...(fromCompareBaseline && fromCompareTarget
+            ? {
+                fromBatchCompare: {
+                  baselineBatchId: fromCompareBaseline,
+                  targetBatchId: fromCompareTarget,
+                },
+              }
+            : {}),
           ...(parsedCompare.compare ? { compare: parsedCompare.compare } : {}),
           ...(fromSchemaBuilder ? { fromSchemaBuilder: true } : {}),
         }
@@ -322,6 +374,12 @@ export function href(route: NavigableRoute): string {
       ...(route.fromBatchExtractionId
         ? { fromBatchExtractionId: route.fromBatchExtractionId }
         : {}),
+      ...(route.fromBatchCompare
+        ? {
+            fromCompareBaseline: route.fromBatchCompare.baselineBatchId,
+            fromCompareTarget: route.fromBatchCompare.targetBatchId,
+          }
+        : {}),
       ...(route.compare ? serializeCompareParams(route.compare) : {}),
       ...(route.fromSchemaBuilder ? { fromSchemaBuilder: '1' } : {}),
     })
@@ -329,6 +387,13 @@ export function href(route: NavigableRoute): string {
   }
   if (route.tab === 'sources') return project
   if (route.tab === 'schemas') return `${project}/schemas`
+  if (route.compare) {
+    const params = new URLSearchParams({
+      baseline: route.compare.baselineBatchId,
+      target: route.compare.targetBatchId,
+    })
+    return `${project}/extractions/compare?${params}`
+  }
   const params = new URLSearchParams({
     ...(route.pilotSchemaRevisionId
       ? { pilotSchemaRevisionId: route.pilotSchemaRevisionId }

@@ -41,7 +41,7 @@ export type ProjectContextPageProps = {
   /** The routed view. The route owns which resource tab is open, so a tab is
    * linkable, survives a refresh, and takes part in browser history. */
   resource: ProjectResource
-  onNavigate: (route: NavigableRoute) => void
+  onNavigate: (route: NavigableRoute, replace?: boolean) => void
   /** Opening a Source Document from this page is a deliberate action, so it
    * opens as a pinned tab rather than a quick preview. */
   onOpenSourceDocument: (
@@ -1799,6 +1799,9 @@ export default function ProjectContextPage({
             openBatchExtractionView={
               resource.tab === 'extractions' ? (resource.view ?? null) : null
             }
+            openBatchCompare={
+              resource.tab === 'extractions' ? (resource.compare ?? null) : null
+            }
             pilotSchemaRevisionId={
               resource.tab === 'extractions'
                 ? (resource.pilotSchemaRevisionId ?? null)
@@ -1940,20 +1943,32 @@ export default function ProjectContextPage({
           returnFocusRef={schemaActionReturnFocus}
         />
       )}
-      {comparingSchema && (
-        <SchemaRevisionDiffView
-          layout="wide"
-          projectContextId={projectContextId}
-          extractionSchemaId={comparingSchema.extractionSchemaId}
-          revisions={comparingSchema.revisions}
-          initialFromRevisionId={comparingSchema.fromRevisionId}
-          initialToRevisionId={comparingSchema.toRevisionId}
-          onClose={() => {
-            setComparingSchema(null)
-            queueMicrotask(() => schemaActionReturnFocus.current?.focus())
-          }}
-        />
-      )}
+      {(() => {
+        if (!comparingSchema) return null
+        if (
+          schemaList?.status === 'ready' &&
+          !schemaList.schemas.some((item) => item.extractionSchemaId === comparingSchema.extractionSchemaId)
+        ) {
+          return null
+        }
+        const liveHistory = schemaHistory[comparingSchema.extractionSchemaId]
+        const liveRevisions =
+          liveHistory?.status === 'ready' ? liveHistory.revisions : comparingSchema.revisions
+        return (
+          <SchemaRevisionDiffView
+            layout="wide"
+            projectContextId={projectContextId}
+            extractionSchemaId={comparingSchema.extractionSchemaId}
+            revisions={liveRevisions}
+            initialFromRevisionId={comparingSchema.fromRevisionId}
+            initialToRevisionId={comparingSchema.toRevisionId}
+            onClose={() => {
+              setComparingSchema(null)
+              queueMicrotask(() => schemaActionReturnFocus.current?.focus())
+            }}
+          />
+        )
+      })()}
     </div>
   )
 }

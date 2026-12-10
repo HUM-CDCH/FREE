@@ -87,4 +87,5 @@ export const PauseGlyph = () => <Glyph strokeWidth={1.2}><path d="M4 3h2.6v10H4z
 export const StopGlyph = () => <Glyph strokeWidth={1.2}><rect x="3.25" y="3.25" width="9.5" height="9.5" rx="1.5" fill="currentColor" /></Glyph>
 export const ExpandGlyph = () => <Glyph><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" /></Glyph>
 export const DockToRailGlyph = () => <Glyph><rect x="2.5" y="3.5" width="11" height="9" rx="1.5" /><path d="M10 3.5v9M4.5 8h3M6 6.5 7.5 8 6 9.5" /></Glyph>
+export const DownloadGlyph = () => <Glyph><path d="M8 2.5v7.5M5 7l3 3 3-3M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" /></Glyph>
 export const DisclosureGlyph = ({ open }: { open: boolean }) => <Glyph className={`transition-transform motion-reduce:transition-none ${open ? '' : '-rotate-90'}`}><path d="M4.5 6.5l3.5 3.5 3.5-3.5" /></Glyph>

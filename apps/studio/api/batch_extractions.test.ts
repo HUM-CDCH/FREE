@@ -18,6 +18,7 @@ import {
   type BatchExtractionSnapshot,
   type ExtractionModule,
 } from 'extraction'
+import type { DurablePage } from 'extraction/durable'
 import { apiHandlerName } from '../server/api-dispatcher.js'
 import {
   ARTIFACT_METADATA_RETRY_MS,
@@ -31,6 +32,7 @@ import {
   type CalibrationSample,
 } from './_extraction_queue.js'
 import { createResearcherApiHandlers } from './batch_extractions.js'
+import { batchCompareProjectionsResponseSchema } from '../shared/batchCompare.contract.js'
 import {
   batchExtractionEstimateResponseSchema,
   batchExtractionResponseSchema,
@@ -2775,5 +2777,303 @@ describe('extraction queue calibration, 2-slot simulation, and /estimate', () =>
       ],
     })
     expect(unrelatedSim.candidate?.perDocumentMs[DOCUMENT]).toBeLessThan(TWENTY_FIVE_MIN)
+  })
+})
+
+describe('/api/batch-extractions/compare projection', () => {
+  const SCHEMA_ID = '51000000-0000-4000-8003-000000000001'
+  const REV_1 = '51000000-0000-4000-8004-000000000001'
+  const REV_2 = '51000000-0000-4000-8004-000000000002'
+  const BATCH_1 = '51000000-0000-4000-8007-000000000011'
+  const BATCH_2 = '51000000-0000-4000-8007-000000000012'
+  const FIELD_AUTHOR = '51000000-0000-4000-8010-000000000001'
+  const FIELD_REFS = '51000000-0000-4000-8010-000000000002'
+
+  const docUuid = (index: number) => `51000000-0000-4000-8001-${String(index).padStart(12, '0')}`
+  const extUuid = (batchNum: number, index: number) =>
+    `51000000-0000-4000-8006-0000000${batchNum}${String(index).padStart(4, '0')}`
+  const srcRevUuid = (index: number) => `51000000-0000-4000-8002-${String(index).padStart(12, '0')}`
+
+  function makeSchemaRecord(revisionId: string, revisionNumber: number, withRefs: boolean) {
+    return {
+      schemaRevisionId: revisionId,
+      extractionSchemaId: SCHEMA_ID,
+      revisionNumber,
+      origin: 'researcher-edit' as const,
+      createdAt: new Date('2026-12-01T10:00:00.000Z'),
+      stabilisedAt: null,
+      recordScope: 'document' as const,
+      schemaTree: {
+        recordDescription: 'Pamphlet',
+        schemaNodes: [
+          { id: FIELD_AUTHOR, name: 'author', type: 'string' },
+          ...(withRefs ? [{ id: FIELD_REFS, name: 'references', type: 'array', itemType: 'string' }] : []),
+        ],
+      },
+    }
+  }
+
+  function makeDurableValue(
+    fieldId: string,
+    name: string,
+    modelValue: unknown,
+    editedValue?: unknown,
+  ) {
+    return {
+      id: `v-${fieldId}`,
+      recordId: 'rec-0',
+      fieldId,
+      path: ['document', name],
+      selectionId: '51000000-0000-4000-8005-000000000001',
+      schemaRevisionId: REV_2,
+      node:
+        name === 'references'
+          ? { id: fieldId, name, type: 'array', itemType: 'string' }
+          : { id: fieldId, name, type: 'string' },
+      modelValue,
+      evidence: [],
+      links: [],
+      grounding: 'grounded',
+      processing: 'saved',
+      lineage: [],
+      correction:
+        editedValue !== undefined
+          ? {
+              id: '51000000-0000-4000-8011-000000000001',
+              projectId: PROJECT,
+              extractionId: '51000000-0000-4000-8006-000000000001',
+              valueId: `v-${fieldId}`,
+              revision: 1,
+              feedbackVersion: 1,
+              snapshotVersion: 1,
+              selectionId: '51000000-0000-4000-8005-000000000001',
+              included: true,
+              createdAt: new Date('2026-12-02T10:00:00.000Z'),
+              decision: {
+                action: 'EDITED',
+                snapshotVersion: 1,
+                expectedRevision: 0,
+                value: editedValue,
+                evidence: [],
+                included: true,
+              },
+            }
+          : null,
+      historicalCorrection: null,
+      correctionCompatibility: 'compatible',
+    }
+  }
+
+  function makeComparePage(extractionId: string, schemaRevisionId: string, values: unknown[], feedbackVersion = 0) {
+    return {
+      extractionId,
+      snapshotVersion: 1,
+      assessmentVersion: 0,
+      feedbackVersion,
+      finalization: null,
+      review: null,
+      reviewCounts: { required: values.length, approved: 0, edited: 0, rejected: 0, toCheck: values.length },
+      status: 'COMPLETED' as const,
+      coverage: null,
+      schemaRevisionId,
+      schemaRevisions: [],
+      total: values.length,
+      values,
+      next: null,
+    }
+  }
+
+  function makeBatchSnapshot(
+    batchExtractionId: string,
+    schemaRevisionId: string,
+    schemaRevisionNumber: number,
+    batchNum: number,
+    docIndices: number[],
+    failedIndices: ReadonlySet<number> = new Set(),
+  ): BatchExtractionSnapshot {
+    return {
+      batchExtractionId,
+      projectContextId: PROJECT,
+      schemaRevisionId,
+      extractionSchemaId: SCHEMA_ID,
+      extractionSchemaName: 'Pamphlets',
+      schemaRevisionNumber,
+      strategy: 'ARTICLE',
+      executionStatus: 'COMPLETED',
+      createdAt: new Date(`2026-12-0${batchNum}T10:00:00.000Z`),
+      trial: true,
+      members: docIndices.map((idx) => {
+        const failed = failedIndices.has(idx)
+        return {
+          extractionId: extUuid(batchNum, idx),
+          sourceDocumentId: docUuid(idx),
+          sourceRepresentationRevisionId: srcRevUuid(idx),
+          executionStatus: failed ? 'FAILED' : 'COMPLETED',
+          completed: !failed,
+          reviewable: !failed,
+          missingCount: 0,
+          currentReview: null,
+        }
+      }),
+    }
+  }
+
+  it('projects both comparisons from one bulk cut read across 55 shared documents', async () => {
+    const sharedIndices = Array.from({ length: 55 }, (_, i) => i + 1)
+    const failedDocIndex = 56
+    const onlyBaselineIndex = 57
+    const onlyTargetIndex = 58
+    const missingCutIndex = 59
+
+    const batch1 = makeBatchSnapshot(
+      BATCH_1,
+      REV_1,
+      1,
+      1,
+      [...sharedIndices, failedDocIndex, onlyBaselineIndex, missingCutIndex],
+    )
+    const batch2 = makeBatchSnapshot(
+      BATCH_2,
+      REV_2,
+      2,
+      2,
+      [...sharedIndices, failedDocIndex, onlyTargetIndex, missingCutIndex],
+      new Set([failedDocIndex]),
+    )
+
+    const pages = new Map<string, DurablePage>()
+    for (const idx of sharedIndices) {
+      const bExt = extUuid(1, idx)
+      const tExt = extUuid(2, idx)
+      pages.set(
+        bExt,
+        makeComparePage(bExt, REV_1, [makeDurableValue(FIELD_AUTHOR, 'author', `Author ${idx}`)]) as unknown as DurablePage,
+      )
+      const changed = idx <= 10
+      const editedValue = idx === 1 ? 'Edited Author 1' : undefined
+      pages.set(
+        tExt,
+        makeComparePage(
+          tExt,
+          REV_2,
+          [
+            makeDurableValue(
+              FIELD_AUTHOR,
+              'author',
+              changed ? `Updated Author ${idx}` : `Author ${idx}`,
+              editedValue,
+            ),
+            makeDurableValue(FIELD_REFS, 'references', ['Ref A', idx === 1 ? 'Ref B2' : 'Ref B']),
+          ],
+          editedValue ? 1 : 0,
+        ) as unknown as DurablePage,
+      )
+    }
+
+    const readComparePages = vi.fn(async (ids: readonly string[]) => {
+      const subset = new Map<string, DurablePage>()
+      for (const id of ids) {
+        const p = pages.get(id)
+        if (p) subset.set(id, p)
+      }
+      return subset
+    })
+
+    const store = {
+      researcherAccountId: ACCOUNT,
+      getSchemaRevision: vi.fn(async (_proj: string, _schema: string, revId: string) =>
+        revId === REV_1 ? makeSchemaRecord(REV_1, 1, false) : makeSchemaRecord(REV_2, 2, true),
+      ),
+      getProjectContextWithDocuments: vi.fn(async () => ({
+        projectContext: { projectContextId: PROJECT, name: 'Test Project', createdAt: new Date() },
+        sourceDocuments: Array.from({ length: 59 }, (_, i) => ({
+          sourceDocumentId: docUuid(i + 1),
+          name: `Doc ${i + 1}.pdf`,
+          createdAt: new Date(),
+        })),
+      })),
+    } as unknown as ResearcherProjectStore
+
+    const module = extractionModule({
+      readBatch: vi.fn(async ({ batchExtractionId }: { batchExtractionId: string }) =>
+        batchExtractionId === BATCH_1 ? batch1 : batch2,
+      ),
+    })
+    runtime.createResearcherExtractions.mockReturnValue(module)
+
+    const handlers = createResearcherApiHandlers(store, { readComparePages })
+
+    const response = await handlers.GET(
+      new Request(
+        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}`,
+      ),
+    )
+    expect(response.status).toBe(200)
+    const { model: modelBody, reviewed: reviewedBody } =
+      batchCompareProjectionsResponseSchema.parse(await response.json())
+    expect(modelBody.basis).toBe('model')
+    expect(reviewedBody.basis).toBe('reviewed')
+    expect(reviewedBody.generatedAt).toBe(modelBody.generatedAt)
+    expect(modelBody.stats).toMatchObject({
+      sharedDocs: 55,
+      unavailableDocs: 2,
+      onlyBaselineDocs: 1,
+      onlyTargetDocs: 1,
+      changedDocs: 55, // all 55 have new field `references`
+    })
+    expect(modelBody.columns).toHaveLength(2)
+    expect(modelBody.rows).toHaveLength(59)
+    // Failed document was excluded from readComparePages and marked unavailable
+    expect(readComparePages).toHaveBeenCalledTimes(1)
+    expect(readComparePages.mock.calls[0]![0]).toHaveLength(112)
+    const cuts = (rows: typeof modelBody.rows) => rows.map((row) => ({
+      id: row.sourceDocumentId,
+      alignment: row.alignment,
+      baseline: [row.baselineSnapshotVersion, row.baselineFeedbackVersion],
+      target: [row.targetSnapshotVersion, row.targetFeedbackVersion],
+    }))
+    expect(cuts(reviewedBody.rows)).toEqual(cuts(modelBody.rows))
+    expect(modelBody.rows.find((row) => row.sourceDocumentId === docUuid(failedDocIndex))).toMatchObject({
+      alignment: 'unavailable', unavailableReason: 'Later extraction failed.',
+    })
+    expect(modelBody.rows.find((row) => row.sourceDocumentId === docUuid(missingCutIndex))).toMatchObject({
+      alignment: 'unavailable', unavailableReason: 'Saved results are not available in both rounds.',
+    })
+    const doc1ModelRow = modelBody.rows.find((row) => row.sourceDocumentId === docUuid(1))
+    expect(doc1ModelRow?.cells[FIELD_AUTHOR]?.targetSummary).toBe('Updated Author 1')
+    expect(doc1ModelRow?.cells[FIELD_REFS]?.compositeEntries).toHaveLength(2)
+    expect(doc1ModelRow).toMatchObject({
+      baselineSnapshotVersion: 1, baselineFeedbackVersion: 0,
+      targetSnapshotVersion: 1, targetFeedbackVersion: 1,
+    })
+    expect(reviewedBody.rows.find((row) => row.sourceDocumentId === docUuid(1))?.cells[FIELD_AUTHOR]?.targetSummary)
+      .toBe('Edited Author 1')
+  })
+
+  it('rejects malformed query parameters with 422 and missing batches with 404', async () => {
+    const store = { researcherAccountId: ACCOUNT } as ResearcherProjectStore
+    const module = extractionModule({
+      readBatch: vi.fn(async () => {
+        throw new ExtractionError('not_found', 'Missing batch.')
+      }),
+    })
+    runtime.createResearcherExtractions.mockReturnValue(module)
+    const handlers = createResearcherApiHandlers(store, {
+      readComparePages: vi.fn(async () => new Map()),
+    })
+
+    const badUuid = await handlers.GET(
+      new Request(
+        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=bad&targetBatchId=${BATCH_2}`,
+      ),
+    )
+    expect(badUuid.status).toBe(422)
+
+    const missing = await handlers.GET(
+      new Request(
+        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}`,
+      ),
+    )
+    expect(missing.status).toBe(404)
   })
 })
