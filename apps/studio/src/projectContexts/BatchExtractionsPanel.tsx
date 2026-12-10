@@ -1,7 +1,7 @@
 import { stopBatchExtraction } from '../stopBatchExtraction'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExportChoices, ExportFormat } from 'extraction-result-export'
-import type { NavigableRoute } from '../projectNavigation'
+import type { BatchCompareRoute, NavigableRoute } from '../projectNavigation'
 import {
   getSchemaRevision,
   listSchemaRevisions,
@@ -32,6 +32,7 @@ import {
 } from './BatchExtractionScreens'
 import BatchReviewGrid from './BatchReviewGrid'
 import BatchCompareView from './BatchCompareView'
+import { defaultBatchComparePair } from '../batchComparison'
 import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
 type Screen = 'history' | 'prepare' | 'members' | 'grid' | 'compare'
@@ -104,6 +105,7 @@ export default function BatchExtractionsPanel({
   sourceDocuments,
   openBatchExtractionId,
   openBatchExtractionView = null,
+  openBatchCompare = null,
   pilotSchemaRevisionId,
   guidedRequest = null,
   onGuidedRequestHandled,
@@ -119,6 +121,8 @@ export default function BatchExtractionsPanel({
   openBatchExtractionId: string | null
   /** The routed view over that Batch Extraction: its review grid, else its documents. */
   openBatchExtractionView?: 'grid' | null
+  /** The routed Batch Compare pair (`/extractions/compare`), so the view survives refresh and Back/Forward. */
+  openBatchCompare?: BatchCompareRoute | null
   /** Set right after approving a Schema Revision from the document workspace
    *  — opens straight into "Pilot Extraction" on this exact Revision. */
   pilotSchemaRevisionId: string | null
@@ -127,20 +131,19 @@ export default function BatchExtractionsPanel({
    *  needs has loaded. */
   guidedRequest?: 'pilot' | 'batch' | 'review' | null
   onGuidedRequestHandled?: () => void
-  onNavigate: (route: NavigableRoute) => void
+  onNavigate: (route: NavigableRoute, replace?: boolean) => void
   onProgressChange?: () => void
 }) {
   const sourceDocumentIds = sourceDocuments.map(
     (document) => document.sourceDocumentId,
   )
   const [preparing, setPreparing] = useState<Preparing | null>(null)
-  const [comparing, setComparing] = useState<{ baselineId: string; targetId: string } | null>(null)
   const sessions = useRef(0)
   // Preparing a new Batch Extraction is a draft over whichever view is routed;
   // everything else follows the route.
   const screen: Screen = preparing
     ? 'prepare'
-    : comparing
+    : openBatchCompare
       ? 'compare'
       : openBatchExtractionId
         ? openBatchExtractionView === 'grid' ? 'grid' : 'members'
@@ -148,7 +151,7 @@ export default function BatchExtractionsPanel({
   // What is on screen now. A response that finishes after the researcher moved on (Back, another batch, another tab of
   // the project) records what it opened but leaves the screen alone.
   const shown = useRef<string | null>(null)
-  const shownKey = `${screen}:${preparing?.session ?? openBatchExtractionId ?? ''}`
+  const shownKey = `${screen}:${preparing?.session ?? (openBatchCompare ? `${openBatchCompare.baselineBatchId}:${openBatchCompare.targetBatchId}` : (openBatchExtractionId ?? ''))}`
   useEffect(() => {
     shown.current = shownKey
     return () => {
@@ -163,7 +166,6 @@ export default function BatchExtractionsPanel({
   const [newest, setNewest] = useState<ReadonlySet<string> | null>(null)
   const showHistory = useCallback(() => {
     setPreparing(null)
-    setComparing(null)
     onNavigate({ kind: 'project', projectContextId, tab: 'extractions' })
   }, [onNavigate, projectContextId])
   const startPreparing = (kind: PreparationKind, schemaRevisionId: string | null, selected: readonly string[]) => {
@@ -640,10 +642,17 @@ export default function BatchExtractionsPanel({
                   size="md"
                   disabled={openingBatch}
                   onClick={() => {
-                    const sorted = [...batchList].sort(newestBatchFirst)
-                    const target = openBatch ?? sorted[0]!
-                    const baseline = sorted.find((b) => b.batchExtractionId !== target.batchExtractionId) ?? sorted[1]!
-                    setComparing({ baselineId: baseline.batchExtractionId, targetId: target.batchExtractionId })
+                    const { baseline, target } = defaultBatchComparePair(batchList, openBatch?.batchExtractionId)
+                    if (!baseline || !target) return
+                    onNavigate({
+                      kind: 'project',
+                      projectContextId,
+                      tab: 'extractions',
+                      compare: {
+                        baselineBatchId: baseline.batchExtractionId,
+                        targetBatchId: target.batchExtractionId,
+                      },
+                    })
                   }}
                 >
                   Compare batches
@@ -707,28 +716,58 @@ export default function BatchExtractionsPanel({
             onCancel={showHistory}
             onOpened={(opened) => acceptOpenedBatch(preparing.session, opened)}
           />
-        ) : screen === 'compare' && comparing ? (
-          <BatchCompareView
-            projectContextId={projectContextId}
-            batches={batchList}
-            initialBaselineId={comparing.baselineId}
-            initialTargetId={comparing.targetId}
-            documentName={documentName}
-            onBack={showHistory}
-            onCompareDocument={(sourceDocumentId, baselineExtractionId, targetExtractionId) =>
-              onNavigate({
-                kind: 'document',
-                projectContextId,
-                sourceDocumentId,
-                extractionId: targetExtractionId,
-                compare: {
-                  mode: 'runs',
-                  baselineExtractionId,
-                  targetExtractionId,
-                },
-              })
-            }
-          />
+        ) : screen === 'compare' && openBatchCompare ? (
+          batchesUnread ? (
+            batchesUnread
+          ) : !batchList.some((b) => b.batchExtractionId === openBatchCompare.baselineBatchId) ||
+            !batchList.some((b) => b.batchExtractionId === openBatchCompare.targetBatchId) ? (
+            <div className="space-y-3 py-6 text-center">
+              <p className="text-xs text-ink-muted">
+                Those Batch Extractions are no longer listed.
+              </p>
+              <button
+                type="button"
+                className="cursor-pointer rounded-md text-xs font-semibold text-ink-muted outline-none hover:text-ink"
+                onClick={showHistory}
+              >
+                <span aria-hidden="true">← </span>Back to Extractions
+              </button>
+            </div>
+          ) : (
+            <BatchCompareView
+              projectContextId={projectContextId}
+              batches={batchList}
+              initialBaselineId={openBatchCompare.baselineBatchId}
+              initialTargetId={openBatchCompare.targetBatchId}
+              documentName={documentName}
+              onBack={showHistory}
+              onCompareChange={(baselineBatchId, targetBatchId) =>
+                onNavigate(
+                  {
+                    kind: 'project',
+                    projectContextId,
+                    tab: 'extractions',
+                    compare: { baselineBatchId, targetBatchId },
+                  },
+                  true,
+                )
+              }
+              onCompareDocument={(sourceDocumentId, baselineExtractionId, targetExtractionId) =>
+                onNavigate({
+                  kind: 'document',
+                  projectContextId,
+                  sourceDocumentId,
+                  extractionId: targetExtractionId,
+                  fromBatchCompare: openBatchCompare,
+                  compare: {
+                    mode: 'runs',
+                    baselineExtractionId,
+                    targetExtractionId,
+                  },
+                })
+              }
+            />
+          )
         ) : batchesUnread ? (
           batchesUnread
         ) : !openBatch ? (

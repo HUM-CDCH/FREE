@@ -1,7 +1,8 @@
 import type { DurablePage, EvidenceLink } from 'extraction/durable-types'
+import { segmentPage } from 'extraction/parsed-document'
 import type { SchemaNode } from 'extraction/schema'
 import { recordIdentityNode } from 'extraction/schema'
-import { reviewedValue } from 'extraction/value-disagreement'
+import { originPages, partName, reviewedValue } from 'extraction/value-disagreement'
 import { diffSchemaRevisions, type SchemaRevisionDiff, type SchemaRevisionFieldChange } from '../shared/schemaChanges'
 import type { SchemaRevision } from '../shared/schemaRevision.contract'
 import { valueEvidenceLink, type ReviewEvidenceLink } from './durableRailModel'
@@ -34,6 +35,20 @@ export type DecisionSummaryKind =
   | 'not-reviewable'
   | 'absent-field'
 
+export type ComparedDisagreementPlace = {
+  part: string
+  alternatives: Array<{ text: string; pages: string | null }>
+}
+
+export type ComparedCompositeEntry = {
+  key: string
+  label: string
+  status: 'unchanged' | 'changed' | 'added' | 'removed'
+  baselineText: string | null
+  targetText: string | null
+  inlineSegments: readonly TextDiffSegment[] | null
+}
+
 export type ComparedSide = {
   value: DurablePage['values'][number] | null
   valueId?: string
@@ -44,6 +59,7 @@ export type ComparedSide = {
   decisionLabel: string
   decisionKind: DecisionSummaryKind
   hasDisagreement: boolean
+  disagreementPlaces: readonly ComparedDisagreementPlace[]
   primaryLink: ReviewEvidenceLink | null
   linksCount: number
 }
@@ -63,13 +79,14 @@ export type ComparedFieldRow = {
   sameEvidenceAnchor: boolean
   inlineSegments: readonly TextDiffSegment[] | null
   itemSummary: string | null
+  compositeEntries: readonly ComparedCompositeEntry[] | null
 }
 
 export type ComparedRecordGroup = {
   key: string
   label: string
   alignment: 'matched' | 'only-in-baseline' | 'only-in-target'
-  matchReason: 'recordId' | 'recordIdentity' | 'document' | null
+  matchReason: 'recordId' | 'recordIdentity' | 'evidence' | 'order' | 'document' | null
   rows: ComparedFieldRow[]
   changedCount: number
 }
@@ -159,6 +176,17 @@ function sideDecision(value: SavedValue | null): { kind: DecisionSummaryKind; la
   }
 }
 
+function buildDisagreementPlaces(value: SavedValue | null): ComparedDisagreementPlace[] {
+  if (!value?.disagreement?.length) return []
+  return value.disagreement.map((entry) => ({
+    part: partName(value.node, entry.path),
+    alternatives: entry.alternatives.map((alternative) => ({
+      text: shownValue(alternative.value),
+      pages: originPages(alternative.segments),
+    })),
+  }))
+}
+
 function buildComparedSide(value: SavedValue | null, basis: ComparisonBasis): ComparedSide {
   const modelText = modelDisplayText(value)
   const reviewedText = reviewedDisplayText(value, modelText)
@@ -175,6 +203,7 @@ function buildComparedSide(value: SavedValue | null, basis: ComparisonBasis): Co
     decisionLabel: decision.label,
     decisionKind: decision.kind,
     hasDisagreement: Boolean(value?.disagreement?.length),
+    disagreementPlaces: buildDisagreementPlaces(value),
     primaryLink,
     linksCount: value?.links.length ?? 0,
   }
@@ -301,6 +330,213 @@ function isCompositeNode(node: SchemaNode | undefined): boolean {
   return node?.type === 'array' || node?.type === 'object'
 }
 
+function isFilledCompositePart(value: unknown): boolean {
+  return (
+    value !== null &&
+    value !== undefined &&
+    value !== '' &&
+    !(Array.isArray(value) && value.length === 0)
+  )
+}
+
+function activeRawValue(value: SavedValue | null, basis: ComparisonBasis): unknown {
+  if (!value || !isPresentValue(value, basis)) return undefined
+  if (basis === 'reviewed') {
+    if (value.processing === 'absent') return value.correction?.decision.value
+    if (value.correction?.decision.action === 'REJECTED') return undefined
+    return reviewedValue(value)
+  }
+  return value.modelValue
+}
+
+function formatCompositeItem(node: SchemaNode, item: unknown): string {
+  if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+    return reviewedValueSummary(node, [item])
+  }
+  return shownValue(item)
+}
+
+function computeCompositeEntries(
+  node: SchemaNode | undefined,
+  baselineRaw: unknown,
+  targetRaw: unknown,
+): ComparedCompositeEntry[] | null {
+  if (!node || !isCompositeNode(node)) return null
+
+  if (node.type === 'object') {
+    const baseObj =
+      baselineRaw !== null && typeof baselineRaw === 'object' && !Array.isArray(baselineRaw)
+        ? (baselineRaw as Record<string, unknown>)
+        : null
+    const targetObj =
+      targetRaw !== null && typeof targetRaw === 'object' && !Array.isArray(targetRaw)
+        ? (targetRaw as Record<string, unknown>)
+        : null
+    if (!baseObj && !targetObj) return null
+
+    const childMap = new Map((node.children ?? []).map((child) => [child.name, child]))
+    const keys: string[] = []
+    const seen = new Set<string>()
+    for (const child of node.children ?? []) {
+      if (!seen.has(child.name)) {
+        seen.add(child.name)
+        keys.push(child.name)
+      }
+    }
+    for (const obj of [baseObj, targetObj]) {
+      if (!obj) continue
+      for (const key of Object.keys(obj)) {
+        if (!seen.has(key)) {
+          seen.add(key)
+          keys.push(key)
+        }
+      }
+    }
+
+    const entries: ComparedCompositeEntry[] = []
+    for (const key of keys) {
+      const childNode = childMap.get(key) ?? null
+      const bVal = baseObj ? baseObj[key] : undefined
+      const tVal = targetObj ? targetObj[key] : undefined
+      const bText = isFilledCompositePart(bVal) ? reviewedValueSummary(childNode, bVal) : null
+      const tText = isFilledCompositePart(tVal) ? reviewedValueSummary(childNode, tVal) : null
+      if (bText === null && tText === null) continue
+      const status: ComparedCompositeEntry['status'] =
+        bText === null
+          ? 'added'
+          : tText === null
+            ? 'removed'
+            : bText !== tText
+              ? 'changed'
+              : 'unchanged'
+      entries.push({
+        key: `obj:${key}`,
+        label: fieldWords(key),
+        status,
+        baselineText: bText,
+        targetText: tText,
+        inlineSegments:
+          status === 'changed' && bText !== null && tText !== null
+            ? computeTextDiffSegments(bText, tText)
+            : null,
+      })
+    }
+    return entries.length > 0 ? entries : null
+  }
+
+  const baseItems = Array.isArray(baselineRaw) ? baselineRaw.map((item) => formatCompositeItem(node, item)) : []
+  const targetItems = Array.isArray(targetRaw) ? targetRaw.map((item) => formatCompositeItem(node, item)) : []
+  if (baseItems.length === 0 && targetItems.length === 0) return null
+
+  const entries: ComparedCompositeEntry[] = []
+  if (baseItems.length <= MAX_LCS_TOKENS && targetItems.length <= MAX_LCS_TOKENS) {
+    const ops = lcsDiff(baseItems, targetItems, (item) => item)
+    let idx = 0
+    while (idx < ops.length) {
+      const current = ops[idx]!
+      if (current.kind === 'same') {
+        const entryNum = entries.length + 1
+        entries.push({
+          key: `arr:${entryNum}`,
+          label: `#${entryNum}`,
+          status: 'unchanged',
+          baselineText: current.text,
+          targetText: current.text,
+          inlineSegments: null,
+        })
+        idx += 1
+        continue
+      }
+      if (current.kind === 'removed') {
+        const removedRun: string[] = []
+        while (idx < ops.length && ops[idx]!.kind === 'removed') {
+          removedRun.push(ops[idx]!.text)
+          idx += 1
+        }
+        const addedRun: string[] = []
+        while (idx < ops.length && ops[idx]!.kind === 'added') {
+          addedRun.push(ops[idx]!.text)
+          idx += 1
+        }
+        const paired = Math.min(removedRun.length, addedRun.length)
+        for (let k = 0; k < paired; k += 1) {
+          const entryNum = entries.length + 1
+          const bText = removedRun[k]!
+          const tText = addedRun[k]!
+          entries.push({
+            key: `arr:${entryNum}`,
+            label: `#${entryNum}`,
+            status: 'changed',
+            baselineText: bText,
+            targetText: tText,
+            inlineSegments: computeTextDiffSegments(bText, tText),
+          })
+        }
+        for (let k = paired; k < removedRun.length; k += 1) {
+          const entryNum = entries.length + 1
+          entries.push({
+            key: `arr:${entryNum}`,
+            label: `#${entryNum}`,
+            status: 'removed',
+            baselineText: removedRun[k]!,
+            targetText: null,
+            inlineSegments: null,
+          })
+        }
+        for (let k = paired; k < addedRun.length; k += 1) {
+          const entryNum = entries.length + 1
+          entries.push({
+            key: `arr:${entryNum}`,
+            label: `#${entryNum}`,
+            status: 'added',
+            baselineText: null,
+            targetText: addedRun[k]!,
+            inlineSegments: null,
+          })
+        }
+        continue
+      }
+      const entryNum = entries.length + 1
+      entries.push({
+        key: `arr:${entryNum}`,
+        label: `#${entryNum}`,
+        status: 'added',
+        baselineText: null,
+        targetText: current.text,
+        inlineSegments: null,
+      })
+      idx += 1
+    }
+    return entries.length > 0 ? entries : null
+  }
+
+  const maxLen = Math.max(baseItems.length, targetItems.length)
+  for (let i = 0; i < maxLen; i += 1) {
+    const bText = baseItems[i] ?? null
+    const tText = targetItems[i] ?? null
+    const status: ComparedCompositeEntry['status'] =
+      bText === null
+        ? 'added'
+        : tText === null
+          ? 'removed'
+          : bText !== tText
+            ? 'changed'
+            : 'unchanged'
+    entries.push({
+      key: `arr:${i + 1}`,
+      label: `#${i + 1}`,
+      status,
+      baselineText: bText,
+      targetText: tText,
+      inlineSegments:
+        status === 'changed' && bText !== null && tText !== null
+          ? computeTextDiffSegments(bText, tText)
+          : null,
+    })
+  }
+  return entries.length > 0 ? entries : null
+}
+
 function listLength(value: SavedValue | null, basis: ComparisonBasis): number | null {
   if (!value || value.processing !== 'saved') return null
   const raw = basis === 'reviewed' && value.correction?.decision.action === 'EDITED'
@@ -344,6 +580,7 @@ function compareRow(options: {
   targetSchemaNode?: SchemaNode
   schemaChange: SchemaRevisionFieldChange | null
   basis: ComparisonBasis
+  sameSourceGeneration?: boolean
 }): ComparedFieldRow {
   const {
     key,
@@ -355,6 +592,7 @@ function compareRow(options: {
     targetSchemaNode,
     schemaChange,
     basis,
+    sameSourceGeneration = true,
   } = options
 
   const baseline = buildComparedSide(baselineValue, basis)
@@ -395,6 +633,9 @@ function compareRow(options: {
       : null
 
   const itemSummary = node?.type === 'array' ? summarizeItems(baselineValue, targetValue, basis) : null
+  const compositeEntries = composite
+    ? computeCompositeEntries(node, activeRawValue(baselineValue, basis), activeRawValue(targetValue, basis))
+    : null
 
   return {
     key,
@@ -408,9 +649,10 @@ function compareRow(options: {
     baseline,
     target,
     decisionDiffers: baseline.decisionLabel !== target.decisionLabel,
-    sameEvidenceAnchor: sameAnchor(baseline.primaryLink, target.primaryLink),
+    sameEvidenceAnchor: sameSourceGeneration && sameAnchor(baseline.primaryLink, target.primaryLink),
     inlineSegments,
     itemSummary,
+    compositeEntries,
   }
 }
 
@@ -420,6 +662,52 @@ type RecordBucket = {
   values: Map<string, SavedValue>
   identityKey: string | null
   label: string
+  anchorIds: Set<string>
+  pages: Set<number>
+}
+
+function anchorIdPage(anchorId: string): number | null {
+  const direct = segmentPage(anchorId)
+  if (direct !== null) return direct
+  const match = /^a_p(\d+)_s\d+/.exec(anchorId)
+  return match ? Number(match[1]) : null
+}
+
+function collectValueEvidenceLocation(value: SavedValue, anchorIds: Set<string>, pages: Set<number>): void {
+  const addPage = (page: number | null | undefined) => {
+    if (typeof page === 'number' && Number.isFinite(page)) pages.add(page)
+  }
+  for (const ev of value.evidence ?? []) {
+    if (ev.anchorId) {
+      anchorIds.add(ev.anchorId)
+      addPage(anchorIdPage(ev.anchorId))
+    }
+    addPage(ev.producer?.page)
+    addPage(segmentPage(ev.producer?.segment))
+  }
+  for (const link of value.links ?? []) {
+    if (link.evidenceAnchorId) {
+      anchorIds.add(link.evidenceAnchorId)
+      addPage(anchorIdPage(link.evidenceAnchorId))
+    }
+    if ('grounding' in link && link.grounding) {
+      for (const span of link.grounding.textSpans) addPage(segmentPage(span.segment))
+      for (const span of link.grounding.itemSpans ?? []) addPage(segmentPage(span.segment))
+    }
+    if ('location' in link && link.location) {
+      for (const span of link.location.textSpans) addPage(segmentPage(span.segment))
+    }
+    for (const span of link.contextSpans ?? []) addPage(segmentPage(span.segment))
+  }
+}
+
+function setOverlapCount<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): number {
+  if (left.size === 0 || right.size === 0) return 0
+  let count = 0
+  for (const item of left) {
+    if (right.has(item)) count += 1
+  }
+  return count
 }
 
 function recordBuckets(page: DurablePage, identityFieldIds: ReadonlySet<string>): {
@@ -443,10 +731,13 @@ function recordBuckets(page: DurablePage, identityFieldIds: ReadonlySet<string>)
         values: new Map(),
         identityKey: null,
         label: `Record ${ordinal + 1}`,
+        anchorIds: new Set(),
+        pages: new Set(),
       }
       recordsMap.set(value.recordId, bucket)
     }
     bucket.values.set(value.fieldId, value)
+    collectValueEvidenceLocation(value, bucket.anchorIds, bucket.pages)
     if (identityFieldIds.has(value.fieldId) && value.processing === 'saved' && value.modelValue != null) {
       const normalized = String(value.modelValue).trim().toLowerCase()
       if (normalized) bucket.identityKey = normalized
@@ -611,6 +902,7 @@ export function diffExtractionResults(options: {
   targetSchema?: SchemaRevision | null
   strategy: 'ARTICLE' | 'CATALOG'
   basis?: ComparisonBasis
+  sameSourceGeneration?: boolean
 }): ExtractionResultDiff {
   const {
     baselinePage,
@@ -619,6 +911,7 @@ export function diffExtractionResults(options: {
     targetSchema = null,
     strategy,
     basis = 'model',
+    sameSourceGeneration = true,
   } = options
 
   const schemaDiff = baselineSchema && targetSchema
@@ -651,6 +944,7 @@ export function diffExtractionResults(options: {
           (slot.baselineFieldId ? schemaDiff?.changesById.get(slot.baselineFieldId) : undefined) ??
           null,
         basis,
+        sameSourceGeneration,
       }),
     )
 
@@ -706,6 +1000,7 @@ export function diffExtractionResults(options: {
         (slot.baselineFieldId ? schemaDiff?.changesById.get(slot.baselineFieldId) : undefined) ??
         null,
       basis,
+      sameSourceGeneration,
     }),
   )
 
@@ -720,7 +1015,7 @@ export function diffExtractionResults(options: {
   const pairs: Array<{
     baseline: RecordBucket | null
     target: RecordBucket | null
-    reason: 'recordId' | 'recordIdentity' | null
+    reason: 'recordId' | 'recordIdentity' | 'evidence' | 'order' | null
   }> = []
 
   const targetByRecordId = new Map(targetBuckets.records.map((r) => [r.recordId, r]))
@@ -754,9 +1049,103 @@ export function diffExtractionResults(options: {
         pairs.push({ baseline: baseRecord, target: match, reason: 'recordIdentity' })
       }
     }
+  } else {
+    // 3. Deterministic fallback when no recordIdentity field is declared:
+    // 3a) shared evidenceAnchorId overlap & 3b) shared page overlap (only within one source generation),
+    // 3c) reading order.
+    if (sameSourceGeneration) {
+      const anchorCandidates: Array<{
+        base: RecordBucket
+        target: RecordBucket
+        shared: number
+        jaccard: number
+        distance: number
+      }> = []
+      for (const baseRecord of baseBuckets.records) {
+        if (pairedBaselines.has(baseRecord.recordId)) continue
+        for (const targetRecord of targetBuckets.records) {
+          if (pairedTargets.has(targetRecord.recordId)) continue
+          const shared = setOverlapCount(baseRecord.anchorIds, targetRecord.anchorIds)
+          if (shared === 0) continue
+          const union = baseRecord.anchorIds.size + targetRecord.anchorIds.size - shared
+          anchorCandidates.push({
+            base: baseRecord,
+            target: targetRecord,
+            shared,
+            jaccard: union > 0 ? shared / union : 0,
+            distance: Math.abs(baseRecord.index - targetRecord.index),
+          })
+        }
+      }
+      anchorCandidates.sort(
+        (a, b) =>
+          b.shared - a.shared ||
+          b.jaccard - a.jaccard ||
+          a.distance - b.distance ||
+          a.base.index - b.base.index ||
+          a.target.index - b.target.index,
+      )
+      for (const candidate of anchorCandidates) {
+        if (pairedBaselines.has(candidate.base.recordId) || pairedTargets.has(candidate.target.recordId)) continue
+        pairedBaselines.add(candidate.base.recordId)
+        pairedTargets.add(candidate.target.recordId)
+        pairs.push({ baseline: candidate.base, target: candidate.target, reason: 'evidence' })
+      }
+
+      const pageCandidates: Array<{
+        base: RecordBucket
+        target: RecordBucket
+        shared: number
+        distance: number
+      }> = []
+      for (const baseRecord of baseBuckets.records) {
+        if (pairedBaselines.has(baseRecord.recordId)) continue
+        for (const targetRecord of targetBuckets.records) {
+          if (pairedTargets.has(targetRecord.recordId)) continue
+          const shared = setOverlapCount(baseRecord.pages, targetRecord.pages)
+          if (shared === 0) continue
+          pageCandidates.push({
+            base: baseRecord,
+            target: targetRecord,
+            shared,
+            distance: Math.abs(baseRecord.index - targetRecord.index),
+          })
+        }
+      }
+      pageCandidates.sort(
+        (a, b) =>
+          b.shared - a.shared ||
+          a.distance - b.distance ||
+          a.base.index - b.base.index ||
+          a.target.index - b.target.index,
+      )
+      for (const candidate of pageCandidates) {
+        if (pairedBaselines.has(candidate.base.recordId) || pairedTargets.has(candidate.target.recordId)) continue
+        pairedBaselines.add(candidate.base.recordId)
+        pairedTargets.add(candidate.target.recordId)
+        pairs.push({ baseline: candidate.base, target: candidate.target, reason: 'evidence' })
+      }
+    }
+
+    const remainingBaselines = baseBuckets.records.filter((r) => !pairedBaselines.has(r.recordId))
+    const remainingTargets = targetBuckets.records.filter((r) => !pairedTargets.has(r.recordId))
+    const orderPairs = Math.min(remainingBaselines.length, remainingTargets.length)
+    for (let idx = 0; idx < orderPairs; idx += 1) {
+      const baseRecord = remainingBaselines[idx]!
+      const targetRecord = remainingTargets[idx]!
+      pairedBaselines.add(baseRecord.recordId)
+      pairedTargets.add(targetRecord.recordId)
+      pairs.push({ baseline: baseRecord, target: targetRecord, reason: 'order' })
+    }
+
+    pairs.sort(
+      (a, b) =>
+        (a.target?.index ?? Number.MAX_SAFE_INTEGER) - (b.target?.index ?? Number.MAX_SAFE_INTEGER) ||
+        (a.baseline?.index ?? Number.MAX_SAFE_INTEGER) - (b.baseline?.index ?? Number.MAX_SAFE_INTEGER),
+    )
   }
 
-  // 3. Remaining unmatched records in reading order
+  // 4. Remaining unmatched records in reading order
   for (const baseRecord of baseBuckets.records) {
     if (!pairedBaselines.has(baseRecord.recordId)) {
       pairs.push({ baseline: baseRecord, target: null, reason: null })
@@ -787,6 +1176,7 @@ export function diffExtractionResults(options: {
           (slot.baselineFieldId ? schemaDiff?.changesById.get(slot.baselineFieldId) : undefined) ??
           null,
         basis,
+        sameSourceGeneration,
       }),
     )
     return {

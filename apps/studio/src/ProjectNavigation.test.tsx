@@ -12,7 +12,7 @@ import {
   within,
 } from '@testing-library/react'
 import { StrictMode } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DocumentWorkspaceProps } from './App'
 // The explicit extension is required: `./ProjectNavigation` resolves to
 // `projectNavigation.ts` on a case-insensitive filesystem.
@@ -22,7 +22,7 @@ import {
 } from './ProjectNavigation.tsx'
 import { notifySchemaMutation } from './schemaRevisions'
 /** A project batch read (`latest=1`): with no Extraction run alone, each member is its document's newest. */
-const projectRead = (batchExtractions: readonly { members: readonly { extractionId: string }[] }[]) => ({
+const projectRead = <T extends { members: readonly { extractionId: string }[] }>(batchExtractions: readonly T[]) => ({
   batchExtractions, latestExtractions: [], reviewedExtractions: [],
   newestExtractionIds: batchExtractions.flatMap((batch) => batch.members.map((member) => member.extractionId)),
 })
@@ -70,6 +70,7 @@ vi.mock('./App', async () => {
     onSourceSuperseded,
     onReviewFinalized,
     onExtractionAdmitted,
+    onOpenExtraction,
     routeExtractionId,
     chatColumn,
     projectName,
@@ -119,6 +120,9 @@ vi.mock('./App', async () => {
       </button>
       <button type="button" onClick={()=>{delayedAdmission.finish=()=>onExtractionAdmitted?.('51000000-0000-4000-8006-000000000099',routeExtractionId)}}>
         Delay extraction acknowledgement
+      </button>
+      <button type="button" onClick={() => onOpenExtraction('51000000-0000-4000-8006-000000000011')}>
+        Open another extraction
       </button>
     </>
   ),
@@ -305,6 +309,10 @@ function projectListResponse(
   }
   return Response.json(body)
 }
+
+beforeAll(async () => {
+  await import('./projectContexts/ProjectContextPage')
+}, 30_000)
 
 afterEach(() => {
   cleanup()
@@ -2064,6 +2072,17 @@ describe('Project Context navigation', () => {
     )
   })
 
+  it('explains a malformed Batch Compare link without requesting the invalid batch', async () => {
+    history.replaceState(null, '', `/projects/${projectContextId}/extractions/compare?baseline=bad`)
+    const fetch = renderRoutes()
+
+    expect(
+      await screen.findByRole('heading', { name: 'That Batch Extraction reference is invalid' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'That project reference is invalid' })).not.toBeInTheDocument()
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/project-contexts'])
+  })
+
   it('updates from the back/forward listener without pushing another history entry', async () => {
     renderRoutes()
     await home().findByRole('heading', { name: 'Projects' })
@@ -3310,6 +3329,7 @@ describe('routed Source Document reopening', () => {
     const schemaId = '51000000-0000-4000-8003-000000000001'
     const revisionId1 = '51000000-0000-4000-8004-000000000001'
     const revisionId2 = '51000000-0000-4000-8004-000000000002'
+    const revisionId3 = '51000000-0000-4000-8004-000000000003'
     let version = 1
     let stabilised = false
 
@@ -3323,13 +3343,30 @@ describe('routed Source Document reopening', () => {
               name: 'Places',
               createdAt: '2026-08-01T12:00:00.000Z',
               currentRevision: {
-                schemaRevisionId: version === 1 ? revisionId1 : revisionId2,
+                schemaRevisionId: version === 1 ? revisionId1 : version === 2 ? revisionId2 : revisionId3,
                 revisionNumber: version,
                 origin: 'researcher-edit',
                 createdAt: '2026-08-03T12:00:00.000Z',
               },
             },
           ],
+        })
+      }
+      if (url.startsWith('/api/schema-revisions/')) {
+        const revId = url.includes(revisionId3) ? revisionId3 : url.includes(revisionId2) ? revisionId2 : revisionId1
+        const revNum = revId === revisionId3 ? 3 : revId === revisionId2 ? 2 : 1
+        return Response.json({
+          revision: {
+            schemaRevisionId: revId,
+            extractionSchemaId: schemaId,
+            revisionNumber: revNum,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-03T12:00:00.000Z',
+            stabilisedAt: null,
+            recordDescription: 'Place',
+            recordScope: 'document',
+            schemaNodes: [],
+          },
         })
       }
       if (url.startsWith('/api/schema-revisions?')) {
@@ -3355,6 +3392,20 @@ describe('routed Source Document reopening', () => {
                   stabilisedAt: null,
                   recordScope: 'document',
                   summary: 'place, year',
+                },
+              ]
+            : []),
+          ...(version >= 3
+            ? [
+                {
+                  schemaRevisionId: revisionId3,
+                  extractionSchemaId: schemaId,
+                  revisionNumber: 3,
+                  origin: 'researcher-edit',
+                  createdAt: '2026-08-04T12:00:00.000Z',
+                  stabilisedAt: null,
+                  recordScope: 'document',
+                  summary: 'place, year, note',
                 },
               ]
             : []),
@@ -3411,6 +3462,133 @@ describe('routed Source Document reopening', () => {
     const compareBtn = await within(page).findByRole('button', { name: 'Compare revisions' })
     expect(compareBtn).toBeVisible()
     fireEvent.click(compareBtn)
-    expect(await screen.findByRole('heading', { name: 'Template history' })).toBeVisible()
+    const dialog = await screen.findByRole('dialog', { name: 'Template history' })
+    expect(dialog).toBeVisible()
+
+    // Appending revision 3 updates the open Compare revisions dialog in-place
+    version = 3
+    act(() => {
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'revision',
+        extractionSchemaId: schemaId,
+        schemaRevisionId: revisionId3,
+      })
+    })
+    await waitFor(() =>
+      expect(within(dialog).getAllByRole('option', { name: /Revision 3/ }).length).toBeGreaterThan(0),
+    )
+  })
+
+  it('offers Back to Batch Compare in DocumentTabBar and returns to the routed batch compare view', async () => {
+    const baselineBatchId = '51000000-0000-4000-8007-000000000011'
+    const targetBatchId = '51000000-0000-4000-8007-000000000012'
+    const baselineExtractionId = '51000000-0000-4000-8006-000000000011'
+    const targetExtractionId = '51000000-0000-4000-8006-000000000012'
+    const rest = studioFetch()
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/reopen')) {
+        const data = hydratedSnapshot()
+        return Response.json({
+          ...data,
+          latestAttempt: { ...data.latestAttempt, extractionId: targetExtractionId },
+        })
+      }
+      if (url.startsWith('/api/batch-extractions?')) {
+        return Response.json(
+          projectRead([
+            {
+              batchExtractionId: baselineBatchId,
+              projectContextId,
+              schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+              extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+              extractionSchemaName: 'Places',
+              schemaRevisionNumber: 1,
+              strategy: 'ARTICLE',
+              executionStatus: 'COMPLETED',
+              createdAt: '2026-08-01T12:00:00.000Z',
+              trial: true,
+              members: [
+                {
+                  extractionId: baselineExtractionId,
+                  sourceDocumentId,
+                  sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000001',
+                  executionStatus: 'COMPLETED',
+                  completed: true,
+                  reviewable: false,
+                  missingCount: 0,
+                  currentReview: null,
+                },
+              ],
+            },
+            {
+              batchExtractionId: targetBatchId,
+              projectContextId,
+              schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+              extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+              extractionSchemaName: 'Places',
+              schemaRevisionNumber: 2,
+              strategy: 'ARTICLE',
+              executionStatus: 'COMPLETED',
+              createdAt: '2026-08-02T12:00:00.000Z',
+              trial: true,
+              members: [
+                {
+                  extractionId: targetExtractionId,
+                  sourceDocumentId,
+                  sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000001',
+                  executionStatus: 'COMPLETED',
+                  completed: true,
+                  reviewable: false,
+                  missingCount: 0,
+                  currentReview: null,
+                },
+              ],
+            },
+          ]),
+        )
+      }
+      if (url.startsWith('/api/project-contexts/') && url.includes('/schemas/')) {
+        return Response.json({
+          schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+          extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+          revisionNumber: 1,
+          origin: 'researcher-edit',
+          createdAt: '2026-08-01T12:00:00.000Z',
+          stabilisedAt: null,
+          recordDescription: 'Place',
+          recordScope: 'document',
+          schemaNodes: [],
+        })
+      }
+      return rest(input)
+    })
+
+    history.replaceState(
+      null,
+      '',
+      `${documentPath()}?extractionId=${targetExtractionId}&fromCompareBaseline=${baselineBatchId}&fromCompareTarget=${targetBatchId}&compare=runs&baseline=${baselineExtractionId}&target=${targetExtractionId}`,
+    )
+    renderRoutes(fetcher)
+    await screen.findByTestId('workspace-result')
+
+    // Opening another extraction (e.g. baseline or History entry) preserves fromBatchCompare
+    fireEvent.click(screen.getByRole('button', { name: 'Open another extraction' }))
+    await waitFor(() =>
+      expect(new URLSearchParams(location.search).get('extractionId')).toBe(baselineExtractionId),
+    )
+    expect(new URLSearchParams(location.search).get('fromCompareBaseline')).toBe(baselineBatchId)
+    expect(new URLSearchParams(location.search).get('fromCompareTarget')).toBe(targetBatchId)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Project actions' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Back to Batch Compare' }))
+
+    await waitFor(() =>
+      expect(`${location.pathname}${location.search}`).toBe(
+        `/projects/${projectContextId}/extractions/compare?baseline=${baselineBatchId}&target=${targetBatchId}`,
+      ),
+    )
+    expect(await screen.findByRole('heading', { name: 'Compare batch rounds' })).toBeVisible()
   })
 })

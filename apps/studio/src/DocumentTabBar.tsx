@@ -14,6 +14,9 @@ export type DocumentTabBarProps = {
   /** Present only when this document was opened from a Batch Extraction's
    *  review grid — offers a direct way back to it. */
   onBackToBatch?: () => void
+  /** Present only when this document was opened from Batch Compare — offers a
+   *  direct way back to that comparison. */
+  onBackToBatchCompare?: () => void
   /** Present only when this document was opened from a Batch Extraction
    *  (a pilot round or any other batch) — review progress across that
    *  batch's members, plus a way to jump straight to the next unreviewed
@@ -29,11 +32,16 @@ export type DocumentTabBarProps = {
 
 /** The open project as a chip before the tabs: the name opens the project's Sources tab; the caret offers "Back to
  *  review grid" when the document came from one, and is a plain mark otherwise. */
-function ProjectChip({ name, onNavigateProject, onBackToBatch }: {
+function ProjectChip({ name, onNavigateProject, onBackToBatch, onBackToBatchCompare }: {
   name: string
   onNavigateProject: () => void
   onBackToBatch?: () => void
+  onBackToBatchCompare?: () => void
 }) {
+  const menuItems = [
+    ...(onBackToBatch ? [{ id: 'batch', label: 'Back to Batch Extraction', onSelect: onBackToBatch }] : []),
+    ...(onBackToBatchCompare ? [{ id: 'batch-compare', label: 'Back to Batch Compare', onSelect: onBackToBatchCompare }] : []),
+  ]
   return (
     <div className="flex shrink-0 items-center self-center">
       <button
@@ -44,13 +52,13 @@ function ProjectChip({ name, onNavigateProject, onBackToBatch }: {
       >
         <span className="min-w-0 truncate" title={name}>{name}</span>
       </button>
-      {onBackToBatch && (
+      {menuItems.length > 0 && (
         <ActionsMenu
           label="Project actions"
           align="left"
           trigger={<span aria-hidden="true">▾</span>}
           triggerClassName="rounded-l-none border-l-0"
-          items={[{ id: 'batch', label: 'Back to Batch Extraction', onSelect: onBackToBatch }]}
+          items={menuItems}
         />
       )}
       <span aria-hidden="true" className="ml-2 text-line-strong">/</span>
@@ -70,6 +78,7 @@ function DocumentTabBar({
   onClose,
   onNavigateProject,
   onBackToBatch,
+  onBackToBatchCompare,
   slotRef,
   ringSlotRef,
   navigationToggle,
@@ -78,7 +87,12 @@ function DocumentTabBar({
     <div className="flex min-h-[52px] shrink-0 items-center gap-2 border-b border-line/60 bg-surface px-2 sm:px-6">
       {navigationToggle}
       {projectName !== null && (
-        <ProjectChip name={projectName} onNavigateProject={onNavigateProject} onBackToBatch={onBackToBatch} />
+        <ProjectChip
+          name={projectName}
+          onNavigateProject={onNavigateProject}
+          onBackToBatch={onBackToBatch}
+          onBackToBatchCompare={onBackToBatchCompare}
+        />
       )}
       <div
         role="tablist"

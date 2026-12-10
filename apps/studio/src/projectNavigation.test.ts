@@ -54,6 +54,23 @@ describe('Project Context routes', () => {
       { kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid' },
     ],
     [
+      `/projects/${projectContextId}/extractions/compare?baseline=${batchExtractionId}&target=${extractionId}`,
+      {
+        kind: 'project',
+        projectContextId,
+        tab: 'extractions',
+        compare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      },
+    ],
+    [
+      `/projects/${projectContextId}/extractions/compare`,
+      { kind: 'badReference', resource: 'batchCompare' },
+    ],
+    [
+      `/projects/${projectContextId}/extractions/compare?baseline=${batchExtractionId}&target=bad`,
+      { kind: 'badReference', resource: 'batchCompare' },
+    ],
+    [
       `/projects/${projectContextId}/extractions/${batchExtractionId}/other`,
       { kind: 'badReference' },
     ],
@@ -89,6 +106,12 @@ describe('Project Context routes', () => {
     { kind: 'project', projectContextId, tab: 'extractions' },
     { kind: 'project', projectContextId, tab: 'extractions', batchExtractionId },
     { kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid' },
+    {
+      kind: 'project',
+      projectContextId,
+      tab: 'extractions',
+      compare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+    },
     { kind: 'document', projectContextId, sourceDocumentId },
     { kind: 'document', projectContextId, sourceDocumentId, extractionId },
     { kind: 'document', projectContextId, sourceDocumentId, extractionId, reviewCut: { snapshotVersion: 1, feedbackVersion: 2 } },
@@ -122,6 +145,14 @@ describe('Project Context routes', () => {
       kind: 'document',
       projectContextId,
       sourceDocumentId,
+      extractionId,
+      fromBatchCompare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      compare: { mode: 'runs', baselineExtractionId: batchExtractionId, targetExtractionId: extractionId },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
       compare: { mode: 'template', fromRevisionId: batchExtractionId, toRevisionId: extractionId },
     },
   ])('builds the canonical href for $kind routes', (route) => {
@@ -150,6 +181,14 @@ describe('Project Context routes', () => {
     ).toBe(`/projects/${projectContextId}/extractions/${batchExtractionId}`)
     expect(href({ kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid' }))
       .toBe(`/projects/${projectContextId}/extractions/${batchExtractionId}/review`)
+    expect(
+      href({
+        kind: 'project',
+        projectContextId,
+        tab: 'extractions',
+        compare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      }),
+    ).toBe(`/projects/${projectContextId}/extractions/compare?baseline=${batchExtractionId}&target=${extractionId}`)
   })
 
   it('names an Extraction\'s result and decision cut only beside that Extraction', () => {
@@ -542,11 +581,24 @@ describe('project navigation machine', () => {
     actor.stop()
   })
 
+  it('distinguishes malformed batch references from a malformed project reference', () => {
+    const path = `/projects/${projectContextId}/extractions/compare`
+    const invalidBatch = { kind: 'badReference', resource: 'batchCompare' }
+    expect(parseRoute(path, `?baseline=bad&target=${extractionId}`)).toEqual(invalidBatch)
+    expect(parseRoute(`${path}?baseline=${batchExtractionId}&target=bad`)).toEqual(invalidBatch)
+    expect(parseRoute(path, `?baseline=${batchExtractionId}`)).toEqual(invalidBatch)
+    expect(parseRoute(`/projects/bad/extractions/compare?baseline=${batchExtractionId}&target=${extractionId}`)).toEqual({
+      kind: 'badReference',
+    })
+  })
+
   it('rejects malformed compare URL parameters as badReference', () => {
     expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=unknown&baseline=${extractionId}`)).toEqual({ kind: 'badReference' })
     expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=runs&baseline=not-a-uuid`)).toEqual({ kind: 'badReference' })
     expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=runs&baseline=${extractionId}&baselineSnapshot=0&baselineFeedback=0`)).toEqual({ kind: 'badReference' })
     expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=template&from=${extractionId}&to=bad`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?fromCompareBaseline=${batchExtractionId}`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?fromCompareBaseline=${batchExtractionId}&fromCompareTarget=not-a-uuid`)).toEqual({ kind: 'badReference' })
   })
 
   it('keeps an open document without reopening when only compare query metadata changes', async () => {
@@ -554,6 +606,7 @@ describe('project navigation machine', () => {
       kind: 'document',
       projectContextId,
       sourceDocumentId,
+      fromBatchCompare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
     }
     const { actor, pending } = reopenController(documentRoute)
     pending.get(sourceDocumentId)!.resolve(snapshotOf(sourceDocumentId))

@@ -5,6 +5,7 @@ import type { SchemaRevision } from '../shared/schemaRevision.contract'
 import {
   alignTopLevelFieldSlots,
   diffExtractionResults,
+  type ComparedCompositeEntry,
   type ComparedFieldRow,
   type ComparisonBasis,
   type ExtractionResultDiff,
@@ -28,12 +29,13 @@ export type BatchCompareCell = {
   targetSummary: string
   changedRecords: number
   totalRecords: number
+  compositeEntries: readonly ComparedCompositeEntry[] | null
 }
 
 export type BatchCompareDocumentRow = {
   sourceDocumentId: string
   name: string
-  alignment: 'shared' | 'only-in-baseline' | 'only-in-target'
+  alignment: 'shared' | 'unavailable' | 'only-in-baseline' | 'only-in-target'
   baselineMember: BatchExtractionMember | null
   targetMember: BatchExtractionMember | null
   diff: ExtractionResultDiff | null
@@ -47,6 +49,7 @@ export type BatchCompareDocumentRow = {
 
 export type BatchCompareStats = {
   sharedDocs: number
+  unavailableDocs: number
   onlyBaselineDocs: number
   onlyTargetDocs: number
   changedDocs: number
@@ -64,6 +67,26 @@ export type BatchComparisonResult = {
   stats: BatchCompareStats
 }
 
+/** Compare uses available result cuts. Failed runs remain reviewable outside Compare. */
+export function canCompareBatchMember(member: BatchExtractionMember): boolean {
+  return member.reviewable && member.executionStatus !== 'FAILED'
+}
+
+export function defaultBatchComparePair(
+  batches: readonly BatchExtraction[],
+  preferredTargetId?: string | null,
+): { baseline: BatchExtraction | null; target: BatchExtraction | null } {
+  const newestFirst = [...batches].sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.batchExtractionId.localeCompare(a.batchExtractionId),
+  )
+  const eligible = newestFirst.filter((batch) => batch.executionStatus !== 'FAILED' && batch.members.some(canCompareBatchMember))
+  const candidates = eligible.length > 0 ? eligible : newestFirst
+  const target = candidates.find((batch) => batch.batchExtractionId === preferredTargetId) ?? candidates[0] ?? null
+  const isOther = (batch: BatchExtraction) => batch.batchExtractionId !== target?.batchExtractionId
+  const baseline = candidates.find(isOther) ?? newestFirst.find(isOther) ?? target
+  return { baseline, target }
+}
+
 function summarizeCatalogFieldCells(
   fieldId: string,
   rows: readonly ComparedFieldRow[],
@@ -78,6 +101,7 @@ function summarizeCatalogFieldCells(
       targetSummary: only.target.activeText,
       changedRecords: changed.length,
       totalRecords: 1,
+      compositeEntries: only.compositeEntries,
     }
   }
   const firstChanged = changed[0] ?? rows[0]!
@@ -104,6 +128,7 @@ function summarizeCatalogFieldCells(
         : `${targetFilled} of ${rows.length} filled`,
     changedRecords: changed.length,
     totalRecords: rows.length,
+    compositeEntries: changed.length === 1 ? firstChanged.compositeEntries : null,
   }
 }
 
@@ -203,7 +228,9 @@ export function diffBatchExtractions(options: {
     const baseMember = baselineByDoc.get(sourceDocumentId) ?? null
     const targetMember = targetByDoc.get(sourceDocumentId) ?? null
     const alignment: BatchCompareDocumentRow['alignment'] =
-      baseMember && targetMember ? 'shared' : baseMember ? 'only-in-baseline' : 'only-in-target'
+      baseMember && targetMember
+        ? canCompareBatchMember(baseMember) && canCompareBatchMember(targetMember) ? 'shared' : 'unavailable'
+        : baseMember ? 'only-in-baseline' : 'only-in-target'
     const basePage = baseMember ? baselinePages.get(baseMember.extractionId) ?? null : null
     const targetPage = targetMember ? targetPages.get(targetMember.extractionId) ?? null : null
 
@@ -213,7 +240,7 @@ export function diffBatchExtractions(options: {
     let recordsBaseline = 0
     let recordsTarget = 0
 
-    if (alignment === 'shared' && basePage && targetPage) {
+    if (alignment === 'shared' && baseMember && targetMember && basePage && targetPage) {
       const strategy = target.strategy === 'CATALOG' || baseline.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE'
       diff = diffExtractionResults({
         baselinePage: basePage,
@@ -222,6 +249,8 @@ export function diffBatchExtractions(options: {
         targetSchema,
         strategy,
         basis,
+        sameSourceGeneration:
+          baseMember.sourceRepresentationRevisionId === targetMember.sourceRepresentationRevisionId,
       })
       recordsBaseline = diff.stats.recordsBaseline
       recordsTarget = diff.stats.recordsTarget
@@ -249,22 +278,21 @@ export function diffBatchExtractions(options: {
       diff,
       cells,
       changedCount,
-      missingBaseline: baseMember?.missingCount ?? 0,
-      missingTarget: targetMember?.missingCount ?? 0,
+      missingBaseline: diff ? (baseMember?.missingCount ?? 0) : 0,
+      missingTarget: diff ? (targetMember?.missingCount ?? 0) : 0,
       recordsBaseline,
       recordsTarget,
     }
   })
 
-  // Sort shared documents first (most changes first), then unmatched documents.
-  rows.sort((a, b) => {
-    const rank = (r: BatchCompareDocumentRow) => (r.alignment === 'shared' ? 0 : r.alignment === 'only-in-target' ? 1 : 2)
-    return rank(a) - rank(b) || b.changedCount - a.changedCount || a.name.localeCompare(b.name)
-  })
+  // Sort shared documents first (most changes first), then unavailable and unmatched documents.
+  const rank = { shared: 0, unavailable: 1, 'only-in-target': 2, 'only-in-baseline': 3 }
+  rows.sort((a, b) => rank[a.alignment] - rank[b.alignment] || b.changedCount - a.changedCount || a.name.localeCompare(b.name))
 
   const shared = rows.filter((r) => r.alignment === 'shared')
   const stats: BatchCompareStats = {
     sharedDocs: shared.length,
+    unavailableDocs: rows.filter((r) => r.alignment === 'unavailable').length,
     onlyBaselineDocs: rows.filter((r) => r.alignment === 'only-in-baseline').length,
     onlyTargetDocs: rows.filter((r) => r.alignment === 'only-in-target').length,
     changedDocs: shared.filter((r) => r.changedCount > 0).length,

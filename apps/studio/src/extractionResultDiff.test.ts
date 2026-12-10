@@ -331,4 +331,201 @@ describe('diffExtractionResults', () => {
       ['author', 'changed'],
     ])
   })
+
+  it('aligns Catalog records without recordIdentity by anchor overlap, page overlap, then order', () => {
+    const schema = makeSchema('rev-1', 1, 'records', [
+      { id: 'f-title', name: 'title', type: 'string' },
+      { id: 'f-year', name: 'year', type: 'string' },
+    ])
+
+    // 1) Reordered records with different recordIds matched by shared evidenceAnchorId
+    const anchorPageA = makePage('ext-a', 'rev-1', [
+      makeValue('f-title', 'title', 'First record', {
+        recordId: 'rec-a0',
+        path: ['records', 0, 'title'],
+        links: [{ resultPath: ['records', 0, 'title'], evidenceAnchorId: 'a_p2_s1', precision: 'segment', verbatim: true }],
+      }),
+      makeValue('f-title', 'title', 'Second record', {
+        recordId: 'rec-a1',
+        path: ['records', 1, 'title'],
+        links: [{ resultPath: ['records', 1, 'title'], evidenceAnchorId: 'a_p5_s1', precision: 'segment', verbatim: true }],
+      }),
+    ])
+    const anchorPageB = makePage('ext-b', 'rev-1', [
+      makeValue('f-title', 'title', 'Second record revised', {
+        recordId: 'rec-b0',
+        path: ['records', 0, 'title'],
+        links: [{ resultPath: ['records', 0, 'title'], evidenceAnchorId: 'a_p5_s1', precision: 'segment', verbatim: true }],
+      }),
+      makeValue('f-title', 'title', 'First record', {
+        recordId: 'rec-b1',
+        path: ['records', 1, 'title'],
+        links: [{ resultPath: ['records', 1, 'title'], evidenceAnchorId: 'a_p2_s1', precision: 'segment', verbatim: true }],
+      }),
+    ])
+    const anchorDiff = diffExtractionResults({
+      baselinePage: anchorPageA,
+      targetPage: anchorPageB,
+      baselineSchema: schema,
+      targetSchema: schema,
+      strategy: 'CATALOG',
+    })
+    expect(anchorDiff.stats.recordsMatched).toBe(2)
+    expect(anchorDiff.records[0]?.matchReason).toBe('evidence')
+    expect(anchorDiff.records[0]?.rows[0]?.baseline.activeText).toBe('Second record')
+    expect(anchorDiff.records[0]?.rows[0]?.target.activeText).toBe('Second record revised')
+    expect(anchorDiff.records[1]?.matchReason).toBe('evidence')
+    expect(anchorDiff.records[1]?.rows[0]?.status).toBe('unchanged')
+
+    // 2) Different anchorIds on same page matched via page overlap
+    const pageOverlapA = makePage('ext-pa', 'rev-1', [
+      makeValue('f-title', 'title', 'Alpha', {
+        recordId: 'rec-pa0',
+        path: ['records', 0, 'title'],
+        links: [{ resultPath: ['records', 0, 'title'], evidenceAnchorId: 'anc-a-p3', precision: 'segment', verbatim: true, location: { textSpans: [{ segment: 'p3_s1', start: 0, end: 5 }], raw: 'Alpha' } }],
+      }),
+    ])
+    const pageOverlapB = makePage('ext-pb', 'rev-1', [
+      makeValue('f-title', 'title', 'Alpha edited', {
+        recordId: 'rec-pb0',
+        path: ['records', 0, 'title'],
+        links: [{ resultPath: ['records', 0, 'title'], evidenceAnchorId: 'anc-b-p3', precision: 'segment', verbatim: true, location: { textSpans: [{ segment: 'p3_s4', start: 0, end: 12 }], raw: 'Alpha edited' } }],
+      }),
+    ])
+    const pageDiff = diffExtractionResults({
+      baselinePage: pageOverlapA,
+      targetPage: pageOverlapB,
+      baselineSchema: schema,
+      targetSchema: schema,
+      strategy: 'CATALOG',
+    })
+    expect(pageDiff.records[0]?.matchReason).toBe('evidence')
+    expect(pageDiff.records[0]?.alignment).toBe('matched')
+
+    // 3) Ungrounded records matched deterministically by order; extra record stays only-in-target
+    const orderA = makePage('ext-oa', 'rev-1', [
+      makeValue('f-title', 'title', 'Entry A', { recordId: 'rec-oa0', path: ['records', 0, 'title'], links: [] }),
+    ])
+    const orderB = makePage('ext-ob', 'rev-1', [
+      makeValue('f-title', 'title', 'Entry A updated', { recordId: 'rec-ob0', path: ['records', 0, 'title'], links: [] }),
+      makeValue('f-title', 'title', 'Entry B new', { recordId: 'rec-ob1', path: ['records', 1, 'title'], links: [] }),
+    ])
+    const orderDiff = diffExtractionResults({
+      baselinePage: orderA,
+      targetPage: orderB,
+      baselineSchema: schema,
+      targetSchema: schema,
+      strategy: 'CATALOG',
+    })
+    expect(orderDiff.records.map((r) => [r.alignment, r.matchReason])).toEqual([
+      ['matched', 'order'],
+      ['only-in-target', null],
+    ])
+
+    // 4) Across different Source Representation generations, identical anchor/page IDs do NOT match by evidence
+    const crossGenDiff = diffExtractionResults({
+      baselinePage: anchorPageA,
+      targetPage: anchorPageB,
+      baselineSchema: schema,
+      targetSchema: schema,
+      strategy: 'CATALOG',
+      sameSourceGeneration: false,
+    })
+    expect(crossGenDiff.records.map((r) => r.matchReason)).toEqual(['order', 'order'])
+    expect(crossGenDiff.records[0]?.rows[0]?.baseline.activeText).toBe('First record')
+    expect(crossGenDiff.records[0]?.rows[0]?.target.activeText).toBe('Second record revised')
+    expect(crossGenDiff.records[0]?.rows[0]?.sameEvidenceAnchor).toBe(false)
+  })
+
+  it('builds composite entries for objects/arrays and extracts disagreement places', () => {
+    const objectNode: SchemaNode = {
+      id: 'f-pub',
+      name: 'publication',
+      type: 'object',
+      children: [
+        { id: 'c-place', name: 'city', type: 'string' },
+        { id: 'c-year', name: 'year', type: 'string' },
+        { id: 'c-printer', name: 'printer', type: 'string' },
+      ],
+    }
+    const listNode: SchemaNode = {
+      id: 'f-tags',
+      name: 'keywords',
+      type: 'array',
+      itemType: 'string',
+    }
+    const contestedNode: SchemaNode = {
+      id: 'f-scribe',
+      name: 'scribe',
+      type: 'string',
+    }
+    const schema = makeSchema('rev-1', 1, 'document', [objectNode, listNode, contestedNode])
+
+    const pageA = makePage('ext-a', 'rev-1', [
+      makeValue('f-pub', 'publication', { city: 'Milano', year: '1842' }, { node: objectNode }),
+      makeValue('f-tags', 'keywords', ['codex', 'chart'], { node: listNode }),
+      makeValue('f-scribe', 'scribe', null, {
+        node: contestedNode,
+        disagreement: [
+          {
+            path: [],
+            alternatives: [
+              { value: 'G. Rossi', segments: ['p2_s1'] },
+              { value: 'Giovanni Rossi', segments: ['p4_s2', 'p4_s3'] },
+            ],
+          },
+        ],
+      }),
+    ])
+    const pageB = makePage('ext-b', 'rev-1', [
+      makeValue('f-pub', 'publication', { city: 'Milano', year: '1843', printer: 'Tip. Regia' }, { node: objectNode }),
+      makeValue('f-tags', 'keywords', ['codex', 'manuscript', 'chart'], { node: listNode }),
+      makeValue('f-scribe', 'scribe', 'Giovanni Rossi', { node: contestedNode }),
+    ])
+
+    const diff = diffExtractionResults({
+      baselinePage: pageA,
+      targetPage: pageB,
+      baselineSchema: schema,
+      targetSchema: schema,
+      strategy: 'ARTICLE',
+    })
+    const rows = diff.records[0]!.rows
+
+    const pubRow = rows.find((r) => r.fieldId === 'f-pub')
+    expect(pubRow?.compositeEntries).toEqual([
+      { key: 'obj:city', label: 'city', status: 'unchanged', baselineText: 'Milano', targetText: 'Milano', inlineSegments: null },
+      {
+        key: 'obj:year',
+        label: 'year',
+        status: 'changed',
+        baselineText: '1842',
+        targetText: '1843',
+        inlineSegments: [
+          { kind: 'same', text: '184' },
+          { kind: 'removed', text: '2' },
+          { kind: 'added', text: '3' },
+        ],
+      },
+      { key: 'obj:printer', label: 'printer', status: 'added', baselineText: null, targetText: 'Tip. Regia', inlineSegments: null },
+    ])
+
+    const tagsRow = rows.find((r) => r.fieldId === 'f-tags')
+    expect(tagsRow?.compositeEntries).toEqual([
+      { key: 'arr:1', label: '#1', status: 'unchanged', baselineText: 'codex', targetText: 'codex', inlineSegments: null },
+      { key: 'arr:2', label: '#2', status: 'added', baselineText: null, targetText: 'manuscript', inlineSegments: null },
+      { key: 'arr:3', label: '#3', status: 'unchanged', baselineText: 'chart', targetText: 'chart', inlineSegments: null },
+    ])
+
+    const scribeRow = rows.find((r) => r.fieldId === 'f-scribe')
+    expect(scribeRow?.baseline.disagreementPlaces).toEqual([
+      {
+        part: '',
+        alternatives: [
+          { text: 'G. Rossi', pages: 'p. 2' },
+          { text: 'Giovanni Rossi', pages: 'p. 4' },
+        ],
+      },
+    ])
+  })
 })
