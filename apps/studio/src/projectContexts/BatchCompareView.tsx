@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { DurablePage } from 'extraction/durable-types'
+import type { BatchCompareProjectionResponse } from '../../shared/batchCompare.contract'
 import type { BatchExtraction, BatchExtractionMember } from '../../shared/batchExtraction.contract'
+import { diffSchemaRevisions } from '../../shared/schemaChanges'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
 import {
   canCompareBatchMember,
   defaultBatchComparePair,
   diffBatchExtractions,
   type BatchCompareCell,
+  type BatchCompareDocumentRow,
+  type BatchComparisonResult,
 } from '../batchComparison'
 import {
+  cacheBatchCompareProjection,
   cacheImmutableCut,
+  getCachedBatchCompareProjection,
   getCachedImmutableCut,
 } from '../comparePageCache'
 import { readDurableHead, readValues } from '../durableExtractionApi'
 import type { ComparisonBasis } from '../extractionResultDiff'
+import { BatchRequestError, compareBatchExtractions } from './batchExtractions'
 import {
   DiffInsertedText,
   DiffRemovedText,
@@ -26,7 +33,9 @@ import {
 import { getSchemaRevision } from '../schemaRevisions'
 import { cacheSchemaRevision, getCachedSchemaRevision } from '../useSchemaRevisionDiff'
 import { Button } from '../ui'
-import { MinusGlyph, PlusGlyph, SpinnerGlyph } from '../ui/icons'
+import { DownloadGlyph, MinusGlyph, PlusGlyph, SpinnerGlyph } from '../ui/icons'
+import CompareExportDialog, { type CompareExportScope } from '../CompareExportDialog'
+import { downloadBatchCompareExport, type CompareExportFormat } from '../compareExport'
 
 type DocFilter = 'changed' | 'shared' | 'all'
 
@@ -35,6 +44,81 @@ const ZOOM_MAX = 160
 const ZOOM_STEP = 10
 const PAIR_CONCURRENCY = 4
 const EMPTY_DOC_ERRORS: ReadonlyMap<string, string> = new Map()
+
+function isUnsupportedCompareEndpoint(error: unknown): boolean {
+  return (
+    error instanceof BatchRequestError &&
+    (error.status === 405 || (error.status === 404 && error.message === 'API route not found.'))
+  )
+}
+
+function hydrateProjectionResult(
+  projection: BatchCompareProjectionResponse,
+  baseline: BatchExtraction,
+  target: BatchExtraction,
+  documentName: (sourceDocumentId: string) => string,
+): { result: BatchComparisonResult; comparedDocIds: ReadonlySet<string> } {
+  const schemaDiff =
+    projection.baselineSchema && projection.targetSchema
+      ? diffSchemaRevisions(projection.baselineSchema, projection.targetSchema)
+      : null
+  const baselineByDoc = new Map(baseline.members.map((m) => [m.sourceDocumentId, m]))
+  const targetByDoc = new Map(target.members.map((m) => [m.sourceDocumentId, m]))
+  const comparedDocIds = new Set<string>()
+  const columns = projection.columns.map((column) => ({
+    fieldId: column.fieldId,
+    name: column.name,
+    displayName: column.displayName,
+    document: column.document,
+    schemaChange:
+      schemaDiff?.changesById.get(column.fieldId) ??
+      (column.schemaChangeKind
+        ? {
+            id: column.fieldId,
+            kind: column.schemaChangeKind,
+            before: null,
+            after: null,
+            parentId: null,
+            outcome: 'applied' as const,
+            details: [],
+            beforePath: null,
+            afterPath: null,
+          }
+        : null),
+  }))
+  const rows: BatchCompareDocumentRow[] = projection.rows.map((row) => {
+    if (
+      row.alignment === 'shared' &&
+      row.baselineSnapshotVersion !== null &&
+      row.targetSnapshotVersion !== null
+    ) {
+      comparedDocIds.add(row.sourceDocumentId)
+    }
+    return {
+      sourceDocumentId: row.sourceDocumentId,
+      name: documentName(row.sourceDocumentId) || row.name,
+      alignment: row.alignment,
+      baselineMember: baselineByDoc.get(row.sourceDocumentId) ?? null,
+      targetMember: targetByDoc.get(row.sourceDocumentId) ?? null,
+      diff: null,
+      cells: new Map(Object.entries(row.cells)),
+      changedCount: row.changedCount,
+      missingBaseline: row.missingBaseline,
+      missingTarget: row.missingTarget,
+      recordsBaseline: row.recordsBaseline,
+      recordsTarget: row.recordsTarget,
+    }
+  })
+  return {
+    result: {
+      schemaDiff,
+      columns,
+      rows,
+      stats: projection.stats,
+    },
+    comparedDocIds,
+  }
+}
 
 function stamp(iso: string): string {
   return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -165,7 +249,7 @@ export type BatchCompareViewProps = {
   onBack: () => void
   onCompareChange?: (baselineBatchId: string, targetBatchId: string) => void
   onCompareDocument: (sourceDocumentId: string, baselineExtractionId: string, targetExtractionId: string) => void
-  /** Preloaded pages & revisions for unit tests and zero-backend prototype harness. */
+  /** Preloaded pages & revisions for unit tests. */
   preloadedPages?: ReadonlyMap<string, DurablePage>
   preloadedRevisions?: ReadonlyMap<string, SchemaRevision>
 }
@@ -212,7 +296,9 @@ export default function BatchCompareView({
 }: BatchCompareViewProps) {
   const tableCaptionId = useId()
   const containerRef = useRef<HTMLDivElement>(null)
+  const exportTriggerRef = useRef<HTMLButtonElement>(null)
   const activeControllerRef = useRef<AbortController | null>(null)
+  const [exportOpen, setExportOpen] = useState(false)
 
   const sorted = useMemo(
     () =>
@@ -328,6 +414,86 @@ export default function BatchCompareView({
     }
   }, [baseline, target, preloadedPages, preloadedRevisions, projectContextId, bypassCache])
 
+  const projectionKey =
+    runKey && baseline && target && seed.totalSharedReviewable > 0
+      ? `${projectContextId}::${baseline.batchExtractionId}::${target.batchExtractionId}::${basis}::${snapshotEpoch}`
+      : null
+  const projectionCacheKey =
+    baseline && target
+      ? `${projectContextId}::${baseline.batchExtractionId}::${target.batchExtractionId}::${basis}`
+      : null
+
+  const [projectionState, setProjectionState] = useState<{
+    key: string
+    data: BatchCompareProjectionResponse | null
+    error: string | null
+  } | null>(null)
+  const [fallbackRunKey, setFallbackRunKey] = useState<string | null>(null)
+
+  const cachedProjection =
+    projectionCacheKey && !bypassCache ? getCachedBatchCompareProjection(projectionCacheKey) : null
+  const fallbackActive = Boolean(runKey && fallbackRunKey === runKey)
+  const activeProjection =
+    cachedProjection ??
+    (projectionKey && projectionState?.key === projectionKey ? projectionState.data : null)
+  const projectionError =
+    !cachedProjection && projectionKey && projectionState?.key === projectionKey
+      ? projectionState.error
+      : null
+  const loadingProjection = Boolean(
+    projectionKey && !fallbackActive && !activeProjection && !projectionError,
+  )
+
+  useEffect(() => {
+    if (!projectionKey || !projectionCacheKey || !baseline || !target || fallbackActive) return
+    if (cachedProjection) return
+    const controller = new AbortController()
+    // Strict Mode immediately cleans up the first setup on mount. Don't send its requests.
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return
+      void compareBatchExtractions(
+        {
+          projectContextId,
+          baselineBatchId: baseline.batchExtractionId,
+          targetBatchId: target.batchExtractionId,
+          basis,
+        },
+        controller.signal,
+      ).then(
+        (response) => {
+          if (controller.signal.aborted) return
+          cacheBatchCompareProjection(projectionCacheKey, response)
+          if (response.baselineSchema) cacheSchemaRevision(projectContextId, response.baselineSchema)
+          if (response.targetSchema) cacheSchemaRevision(projectContextId, response.targetSchema)
+          setProjectionState({ key: projectionKey, data: response, error: null })
+        },
+        (cause) => {
+          if (controller.signal.aborted) return
+          if (isUnsupportedCompareEndpoint(cause)) {
+            setFallbackRunKey(runKey)
+            return
+          }
+          setProjectionState({
+            key: projectionKey,
+            data: null,
+            error: cause instanceof Error ? cause.message : 'Could not load batch comparison.',
+          })
+        },
+      )
+    })
+    return () => controller.abort()
+  }, [
+    projectionKey,
+    projectionCacheKey,
+    runKey,
+    projectContextId,
+    baseline,
+    target,
+    basis,
+    fallbackActive,
+    cachedProjection,
+  ])
+
   const [progressive, setProgressive] = useState<ProgressiveLoadState | null>(null)
 
   const fetchPair = useCallback(
@@ -393,7 +559,7 @@ export default function BatchCompareView({
   )
 
   useEffect(() => {
-    if (!runKey || !baseline || !target) return
+    if (!runKey || !fallbackActive || !baseline || !target) return
     const controller = new AbortController()
     activeControllerRef.current = controller
 
@@ -437,9 +603,9 @@ export default function BatchCompareView({
         activeControllerRef.current = null
       }
     }
-  }, [runKey, baseline, target, projectContextId, seed, fetchPair, bypassCache])
+  }, [runKey, fallbackActive, baseline, target, projectContextId, seed, fetchPair, bypassCache])
 
-  const activeProgressive = runKey && progressive?.key === runKey ? progressive : null
+  const activeProgressive = runKey && fallbackActive && progressive?.key === runKey ? progressive : null
 
   const retryDocument = (sourceDocumentId: string) => {
     if (!runKey || !baseline || !target) return
@@ -471,7 +637,7 @@ export default function BatchCompareView({
   const docErrors = activeProgressive?.docErrors ?? EMPTY_DOC_ERRORS
 
   const pendingDocs = useMemo(() => {
-    if (!runKey) return new Set<string>()
+    if (!runKey || !fallbackActive) return new Set<string>()
     const pending = new Set<string>()
     for (const pair of seed.pairsToFetch) {
       const resolved = activeProgressive?.resolvedDocs.has(pair.sourceDocumentId) ?? false
@@ -482,12 +648,27 @@ export default function BatchCompareView({
       for (const id of activeProgressive.retryingDocs) pending.add(id)
     }
     return pending
-  }, [runKey, seed.pairsToFetch, activeProgressive])
+  }, [runKey, fallbackActive, seed.pairsToFetch, activeProgressive])
 
-  const baselineSchema = seed.baselineSchema ?? activeProgressive?.baselineSchema ?? null
-  const targetSchema = seed.targetSchema ?? activeProgressive?.targetSchema ?? null
+  const baselineSchema =
+    activeProjection?.baselineSchema ??
+    seed.baselineSchema ??
+    activeProgressive?.baselineSchema ??
+    null
+  const targetSchema =
+    activeProjection?.targetSchema ??
+    seed.targetSchema ??
+    activeProgressive?.targetSchema ??
+    null
+
+  const hydratedProjection = useMemo(() => {
+    if (!activeProjection || !baseline || !target) return null
+    return hydrateProjectionResult(activeProjection, baseline, target, documentName)
+  }, [activeProjection, baseline, target, documentName])
 
   const result = useMemo(() => {
+    if (hydratedProjection) return hydratedProjection.result
+    if (projectionKey && !fallbackActive) return null
     if (!baseline || !target) return null
     return diffBatchExtractions({
       baseline,
@@ -499,7 +680,13 @@ export default function BatchCompareView({
       basis,
       documentName,
     })
-  }, [baseline, target, pagesMap, baselineSchema, targetSchema, basis, documentName])
+  }, [hydratedProjection, projectionKey, fallbackActive, baseline, target, pagesMap, baselineSchema, targetSchema, basis, documentName])
+
+  const rowHasComparison = useCallback(
+    (row: BatchCompareDocumentRow) =>
+      hydratedProjection ? hydratedProjection.comparedDocIds.has(row.sourceDocumentId) : row.diff !== null,
+    [hydratedProjection],
+  )
 
   const visibleRows = useMemo(() => {
     if (!result) return []
@@ -532,7 +719,7 @@ export default function BatchCompareView({
     onCompareChange?.(target.batchExtractionId, baseline.batchExtractionId)
   }
 
-  const comparedDocs = result?.rows.filter((row) => row.diff !== null).length ?? 0
+  const comparedDocs = result?.rows.filter(rowHasComparison).length ?? 0
   const unavailableDocs = (result?.stats.unavailableDocs ?? 0) + docErrors.size
   const proseSummary = useMemo(() => {
     if (!result) return ''
@@ -543,7 +730,7 @@ export default function BatchCompareView({
         `${result.stats.changedDocs} changed (${result.stats.changedValues} cells)`,
         `missing values ${result.stats.missingBaseline} → ${result.stats.missingTarget}`,
       )
-    } else if (pendingDocs.size === 0) {
+    } else if (!loadingProjection && pendingDocs.size === 0) {
       parts.push('No documents could be compared')
     }
     if (unavailableDocs > 0) parts.push(`${unavailableDocs} unavailable`)
@@ -553,7 +740,7 @@ export default function BatchCompareView({
     if (result.stats.onlyBaselineDocs > 0) parts.push(`${result.stats.onlyBaselineDocs} earlier only`)
     if (result.stats.onlyTargetDocs > 0) parts.push(`${result.stats.onlyTargetDocs} later only`)
     return parts.join(' · ')
-  }, [result, baseline?.strategy, target?.strategy, comparedDocs, pendingDocs.size, unavailableDocs])
+  }, [result, baseline?.strategy, target?.strategy, comparedDocs, loadingProjection, pendingDocs.size, unavailableDocs])
 
   const filterOptions: Array<{ value: DocFilter; label: string; count: number }> = result
     ? [
@@ -671,9 +858,44 @@ export default function BatchCompareView({
                 <PlusGlyph />
               </button>
             </div>
+            <Button
+              ref={exportTriggerRef}
+              size="sm"
+              variant="secondary"
+              aria-label="Export comparison"
+              disabled={!result || loadingProjection || pendingDocs.size > 0}
+              title={
+                !result || loadingProjection || pendingDocs.size > 0
+                  ? 'Wait for the comparison to finish loading before exporting.'
+                  : 'Export comparison as Excel or CSV'
+              }
+              onClick={() => setExportOpen(true)}
+            >
+              <DownloadGlyph />
+              Export
+            </Button>
           </div>
         </div>
       </div>
+
+      {loadingProjection && (
+        <div role="status" aria-live="polite" className="flex items-center gap-2 text-compact text-ink-muted">
+          <SpinnerGlyph className="size-3.5 text-ink-muted" />
+          <span>Comparing {seed.totalSharedReviewable} documents…</span>
+        </div>
+      )}
+
+      {projectionError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-danger/35 bg-danger-soft/25 px-4 py-3 text-compact text-danger"
+        >
+          <span className="[overflow-wrap:anywhere]">{projectionError}</span>
+          <Button size="sm" variant="secondary" onClick={refreshSnapshot}>
+            Retry
+          </Button>
+        </div>
+      )}
 
       {pendingDocs.size > 0 && (
         <div role="status" aria-live="polite" className="flex items-center gap-2 text-compact text-ink-muted">
@@ -684,7 +906,7 @@ export default function BatchCompareView({
         </div>
       )}
 
-      {pendingDocs.size === 0 && result && visibleRows.length === 0 && (
+      {!loadingProjection && !projectionError && pendingDocs.size === 0 && result && visibleRows.length === 0 && (
         <QuietNote title={comparedDocs > 0 ? 'No differences in compared documents' : 'No results to compare'}>
           {comparedDocs > 0 ? 'Switch to Shared or All to see the other documents.' : 'Choose batches with saved results for the same documents.'}
         </QuietNote>
@@ -755,7 +977,7 @@ export default function BatchCompareView({
                       <span className="block max-w-[16rem] truncate text-compact font-semibold text-ink" title={row.name}>
                         {row.name}
                       </span>
-                      {row.diff && !docPending && !docError && row.baselineMember && row.targetMember && (
+                      {rowHasComparison(row) && !docPending && !docError && row.baselineMember && row.targetMember && (
                         <div className="mt-1 flex flex-wrap items-baseline gap-x-2.5 text-ink-faint">
                           <span>
                             {row.changedCount} {row.changedCount === 1 ? 'change' : 'changes'}
@@ -798,7 +1020,7 @@ export default function BatchCompareView({
                       <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top text-compact text-ink-muted">
                         Loading…
                       </td>
-                    ) : !row.diff ? (
+                    ) : !rowHasComparison(row) ? (
                       <td colSpan={colSpan} className="border-b border-line px-4 py-3.5 align-top text-compact text-ink-muted">
                         Saved results are not available in both rounds.
                       </td>
@@ -815,6 +1037,35 @@ export default function BatchCompareView({
             </tbody>
           </table>
         </div>
+      )}
+
+      {result && baseline && target && (
+        <CompareExportDialog
+          open={exportOpen}
+          title="Export batch comparison"
+          basis={basis}
+          filteredLabel={
+            filter === 'changed'
+              ? `Changed & unavailable documents (${visibleRows.length})`
+              : filter === 'shared'
+                ? `Shared & unavailable documents (${visibleRows.length})`
+                : `All documents (${result.rows.length})`
+          }
+          allLabel={`All documents (${result.rows.length})`}
+          returnFocusRef={exportTriggerRef}
+          onDismiss={() => setExportOpen(false)}
+          onExport={async (format: CompareExportFormat, scope: CompareExportScope) => {
+            await downloadBatchCompareExport({
+              result,
+              rows: scope === 'filtered' ? visibleRows : result.rows,
+              baseline,
+              target,
+              basis,
+              scopeLabel: scope === 'filtered' ? `Filtered (${filter})` : 'All documents',
+              format,
+            })
+          }}
+        />
       )}
     </div>
   )

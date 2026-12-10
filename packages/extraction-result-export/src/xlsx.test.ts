@@ -8,8 +8,9 @@ import { createXlsxBlob } from "./xlsx.js";
 async function workbookFiles(
   table: Table,
   companions?: readonly { sheet: string; table: Table }[],
+  primarySheet?: string,
 ): Promise<Record<string, string>> {
-  const blob = await createXlsxBlob(table, companions);
+  const blob = await createXlsxBlob(table, companions, primarySheet);
   assert.equal(blob.type, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
   return Object.fromEntries(
@@ -106,4 +107,16 @@ test("a large companion sheet builds past the zip writer's worker threshold", as
   // `worker-src blob:` (apps/studio/server/contentSecurityPolicy.ts) or such an export never finishes.
   assert.ok(new TextEncoder().encode(files["xl/worksheets/sheet2.xml"]!).length >= 160_000);
   assert.equal(files["xl/worksheets/sheet2.xml"]!.match(/<row\b/g)?.length, 3001);
+});
+
+test("supports a custom primary sheet name while defaulting to Results", async () => {
+  const files = await workbookFiles(
+    { columns: ["Field", "Value"], rows: [{ Field: "author", Value: "Ada" }] },
+    [{ sheet: "Summary", table: { columns: ["Key", "Value"], rows: [{ Key: "Scope", Value: "All" }] } }],
+    "Comparison",
+  );
+  assert.deepEqual(
+    [...files["xl/workbook.xml"]!.matchAll(/<sheet\b[^>]*name="([^"]+)"/g)].map((match) => match[1]),
+    ["Comparison", "Summary"],
+  );
 });

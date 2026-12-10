@@ -1,6 +1,10 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import { ensureModelKeysSent } from '../modelKeys/modelKeyHandoff'
 import {
+  batchCompareProjectionResponseSchema,
+  type BatchCompareProjectionResponse,
+} from '../../shared/batchCompare.contract'
+import {
   batchExtractionEstimateRequestSchema,
   batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
@@ -8,6 +12,7 @@ import {
   type BatchExtractionEstimateRequest,
   type BatchExtractionEstimateResponse,
 } from '../../shared/batchExtraction.contract'
+import type { ComparisonBasis } from '../../shared/extractionResultDiff'
 import {
   batchSchemaSuggestionErrorResponseSchema,
   batchSchemaSuggestionCreateFromSpreadsheetRequestSchema,
@@ -88,6 +93,27 @@ export async function listProjectExtractions(projectContextId: string, signal?: 
 /** The read's latest Extractions, as the chat takes them. */
 export const projectLatest = ({ latestExtractions, reviewedExtractions, newestExtractionIds }: Awaited<ReturnType<typeof listProjectExtractions>>) =>
   ({ extractions: latestExtractions, reviewed: reviewedExtractions, newest: newestExtractionIds })
+
+/** Server-projected diff across two Batch Extractions (scales to 50+ shared documents in one request). */
+export async function compareBatchExtractions(
+  params: {
+    projectContextId: string
+    baselineBatchId: string
+    targetBatchId: string
+    basis: ComparisonBasis
+  },
+  signal?: AbortSignal,
+): Promise<BatchCompareProjectionResponse> {
+  const query = new URLSearchParams({
+    projectContextId: params.projectContextId,
+    baselineBatchId: params.baselineBatchId,
+    targetBatchId: params.targetBatchId,
+    basis: params.basis,
+  })
+  return batchCompareProjectionResponseSchema.parse(
+    await read(`/api/batch-extractions/compare?${query}`, { signal }),
+  )
+}
 
 /** Pre-start wall-clock duration estimate for a candidate Batch Extraction selection. */
 export async function estimateBatchExtraction(

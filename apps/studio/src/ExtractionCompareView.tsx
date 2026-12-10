@@ -29,8 +29,10 @@ import SchemaRevisionDiffView, {
 } from './SchemaRevisionDiffView'
 import { cacheSchemaRevision, getCachedSchemaRevision, type InlineCurrentSchema } from './useSchemaRevisionDiff'
 import { getSchemaRevision, listSchemaRevisions, subscribeProjectSchemaSync } from './schemaRevisions'
-import { Button, ModalDialog, Spinner } from './ui'
-import { DockToRailGlyph, EvidenceGlyph, ExpandGlyph } from './ui/icons'
+import { ModalDialog, Spinner, Button } from './ui'
+import { DockToRailGlyph, DownloadGlyph, EvidenceGlyph, ExpandGlyph } from './ui/icons'
+import CompareExportDialog, { type CompareExportScope } from './CompareExportDialog'
+import { downloadDocumentCompareExport, type CompareExportFormat } from './compareExport'
 
 export type CompareTargetOption = {
   key: string
@@ -88,7 +90,7 @@ export type ExtractionCompareViewProps = {
   onOpenTarget?: (extractionId: string, cut?: SavedReviewCut) => void
   onReviewField?: (extractionId: string, valueId: string, cut?: SavedReviewCut) => void
   onClose?: () => void
-  /** Preloaded fixtures for tests and zero-backend prototype mode. */
+  /** Preloaded fixtures for unit tests. */
   preloadedTargets?: readonly CompareTargetOption[]
   preloadedPages?: ReadonlyMap<string, DurablePage>
   preloadedRevisions?: ReadonlyMap<string, SchemaRevision>
@@ -267,6 +269,8 @@ export default function ExtractionCompareView({
   const [templateExpanded, setTemplateExpanded] = useState(false)
   const [expandedRows, setExpandedRows] = useState<ReadonlySet<string>>(() => new Set())
   const [templatePair, setTemplatePair] = useState<{ fromRevisionId: string; toRevisionId: string } | null>(null)
+  const [exportOpen, setExportOpen] = useState(false)
+  const exportTriggerRef = useRef<HTMLButtonElement>(null)
   const lastEmittedCompareRef = useRef<string | null>(null)
 
   const [seenRequest, setSeenRequest] = useState(request)
@@ -674,11 +678,15 @@ export default function ExtractionCompareView({
           changedCount: diff.documentRows.filter((r) => r.status !== 'unchanged').length,
         }
       : null
-  const visibleGroups = diff
-    ? [...(documentGroup ? [documentGroup] : []), ...diff.records]
-        .map((group) => ({ group, rows: filterComparedRows(group.rows, filter) }))
-        .filter((entry) => entry.rows.length > 0)
+  const allGroups = diff
+    ? [...(documentGroup ? [documentGroup] : []), ...diff.records].map((group) => ({
+        group,
+        rows: group.rows,
+      }))
     : []
+  const visibleGroups = allGroups
+    .map(({ group, rows }) => ({ group, rows: filterComparedRows(rows, filter) }))
+    .filter((entry) => entry.rows.length > 0)
   const templateChanges = diff?.schemaDiff && !diff.schemaDiff.sameDefinition ? diff.schemaDiff : null
 
   const renderGroupHeading = (group: ComparedRecordGroup) =>
@@ -1263,12 +1271,24 @@ export default function ExtractionCompareView({
                 ]}
               />
               {diff && (
-                <QuietChoice
-                  label="Filter compared fields"
-                  value={filter}
-                  onChange={setFilter}
-                  options={filterOptions}
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <QuietChoice
+                    label="Filter compared fields"
+                    value={filter}
+                    onChange={setFilter}
+                    options={filterOptions}
+                  />
+                  <Button
+                    ref={exportTriggerRef}
+                    size="sm"
+                    variant="secondary"
+                    aria-label="Export comparison"
+                    onClick={() => setExportOpen(true)}
+                  >
+                    <DownloadGlyph />
+                    Export
+                  </Button>
+                </div>
               )}
             </div>
 
@@ -1303,6 +1323,33 @@ export default function ExtractionCompareView({
             </div>
           </div>
         </div>
+      )}
+      {diff && (
+        <CompareExportDialog
+          open={exportOpen}
+          title="Export comparison"
+          basis={basis}
+          filteredLabel={
+            filter === 'all'
+              ? `All fields (${diff.stats.total})`
+              : `Changed fields (${visibleGroups.reduce((sum, entry) => sum + entry.rows.length, 0)})`
+          }
+          allLabel={`All fields (${diff.stats.total})`}
+          returnFocusRef={exportTriggerRef}
+          onDismiss={() => setExportOpen(false)}
+          onExport={async (format: CompareExportFormat, scope: CompareExportScope) => {
+            const rowsToExport = scope === 'filtered' ? visibleGroups : allGroups.filter((entry) => entry.rows.length > 0)
+            await downloadDocumentCompareExport({
+              diff,
+              rows: rowsToExport,
+              sourceDocumentName,
+              earlierLabel: baselineOption?.label ?? 'Earlier run',
+              laterLabel: targetOption?.label ?? 'Later run',
+              scopeLabel: scope === 'filtered' ? `Filtered (${filter})` : 'All fields',
+              format,
+            })
+          }}
+        />
       )}
     </div>
   )

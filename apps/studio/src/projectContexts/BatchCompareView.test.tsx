@@ -1,24 +1,30 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
+import { StrictMode } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
+import type { BatchCompareProjectionResponse } from '../../shared/batchCompare.contract'
 import type { BatchExtraction } from '../../shared/batchExtraction.contract'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
-import { clearComparePageCache } from '../comparePageCache'
+import { clearBatchCompareProjectionCache, clearComparePageCache } from '../comparePageCache'
+import * as compareExport from '../compareExport'
 import * as durableApi from '../durableExtractionApi'
 import * as schemaRevisionsApi from '../schemaRevisions'
+import * as batchExtractionsApi from './batchExtractions'
 import BatchCompareView from './BatchCompareView'
 
 beforeEach(() => {
   clearComparePageCache()
+  clearBatchCompareProjectionCache()
 })
 
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
   clearComparePageCache()
+  clearBatchCompareProjectionCache()
 })
 
 type SavedValue = DurablePage['values'][number]
@@ -248,6 +254,9 @@ describe('BatchCompareView', () => {
     const doc2TargetDeferred = Promise.withResolvers<DurablePage>()
     let doc2ShouldFail = true
 
+    vi.spyOn(batchExtractionsApi, 'compareBatchExtractions').mockRejectedValue(
+      new batchExtractionsApi.BatchRequestError(404, 'not_found', 'API route not found.'),
+    )
     vi.spyOn(schemaRevisionsApi, 'getSchemaRevision').mockImplementation(async (_proj, _schema, revId) =>
       revId === 'rev-3' ? schema3 : schema5,
     )
@@ -385,6 +394,9 @@ describe('BatchCompareView', () => {
     const b1WithDoc2 = makeBatch('b-1', 'rev-3', 3, '2026-12-01T10:00:00Z', ['doc-1', 'doc-2'])
     const b2Completed = makeBatch('b-2', 'rev-5', 5, '2026-12-05T10:00:00Z', ['doc-1', 'doc-2'])
 
+    vi.spyOn(batchExtractionsApi, 'compareBatchExtractions').mockRejectedValue(
+      new batchExtractionsApi.BatchRequestError(404, 'not_found', 'API route not found.'),
+    )
     vi.spyOn(schemaRevisionsApi, 'getSchemaRevision').mockImplementation(async (_proj, _schema, revId) =>
       revId === 'rev-3' ? schema3 : schema5,
     )
@@ -414,8 +426,8 @@ describe('BatchCompareView', () => {
       />,
     )
 
-    expect(await screen.findByText(/Later round is still running/)).toBeVisible()
-    expect(screen.getByText('Giovanni Rossi')).toBeVisible()
+    expect(screen.getByText(/Later round is still running/)).toBeVisible()
+    expect(await screen.findByText('Giovanni Rossi')).toBeVisible()
 
     // Polling updates batches prop: frozen snapshot must not re-fetch or churn
     readValuesSpy.mockClear()
@@ -441,4 +453,129 @@ describe('BatchCompareView', () => {
     expect(screen.getByText('Giovanni Battista Rossi')).toBeVisible()
     expect(b1.members).toHaveLength(1)
   })
+
+  it('uses the server batch projection endpoint for 55+ docs, supports basis switching, Retry, Refresh, and Export', async () => {
+    const docIds = Array.from({ length: 55 }, (_, i) => `51000000-0000-4000-8001-${String(i + 1).padStart(12, '0')}`)
+    const b1 = makeBatch('51000000-0000-4000-8007-000000000011', 'rev-3', 3, '2026-12-01T10:00:00Z', docIds)
+    const b2: BatchExtraction = {
+      ...makeBatch('51000000-0000-4000-8007-000000000012', 'rev-5', 5, '2026-12-05T10:00:00Z', docIds),
+      executionStatus: 'RUNNING',
+    }
+
+    const makeProjection = (basis: 'model' | 'reviewed', authorVal: string): BatchCompareProjectionResponse => ({
+      baselineBatchId: b1.batchExtractionId,
+      targetBatchId: b2.batchExtractionId,
+      basis,
+      baselineSchema: schema3,
+      targetSchema: schema5,
+      columns: [
+        { fieldId: 'f-author', name: 'author', displayName: 'author', document: true, schemaChangeKind: null },
+        { fieldId: 'f-shelf', name: 'shelfmark', displayName: 'shelfmark', document: true, schemaChangeKind: 'added' },
+      ],
+      rows: docIds.map((docId, idx) => ({
+        sourceDocumentId: docId,
+        name: `Document ${idx + 1}.pdf`,
+        alignment: 'shared' as const,
+        baselineExtractionId: `${b1.batchExtractionId}-${docId}`,
+        targetExtractionId: `${b2.batchExtractionId}-${docId}`,
+        baselineSnapshotVersion: 1,
+        baselineFeedbackVersion: 0,
+        targetSnapshotVersion: 1,
+        targetFeedbackVersion: basis === 'reviewed' ? 1 : 0,
+        cells: {
+          'f-author': {
+            fieldId: 'f-author',
+            status: idx === 0 ? 'changed' : 'unchanged',
+            baselineSummary: 'G. Rossi',
+            targetSummary: idx === 0 ? authorVal : 'G. Rossi',
+            changedRecords: idx === 0 ? 1 : 0,
+            totalRecords: 1,
+            compositeEntries: null,
+          },
+          'f-shelf': {
+            fieldId: 'f-shelf',
+            status: 'added',
+            baselineSummary: '—',
+            targetSummary: 'MS 402',
+            changedRecords: 1,
+            totalRecords: 1,
+            compositeEntries: null,
+          },
+        },
+        changedCount: idx === 0 ? 2 : 1,
+        missingBaseline: 0,
+        missingTarget: 0,
+        recordsBaseline: 1,
+        recordsTarget: 1,
+      })),
+      stats: {
+        sharedDocs: 55,
+        unavailableDocs: 0,
+        onlyBaselineDocs: 0,
+        onlyTargetDocs: 0,
+        changedDocs: 55,
+        changedValues: 56,
+        missingBaseline: 0,
+        missingTarget: 0,
+        recordsBaseline: 55,
+        recordsTarget: 55,
+      },
+      generatedAt: '2026-12-10T00:00:00.000Z',
+    })
+
+    let failFirst = true
+    const compareSpy = vi.spyOn(batchExtractionsApi, 'compareBatchExtractions').mockImplementation(async ({ basis }) => {
+      if (failFirst) {
+        failFirst = false
+        throw new Error('Projection timed out')
+      }
+      return makeProjection(basis, basis === 'reviewed' ? 'Edited Giovanni' : 'Giovanni Rossi')
+    })
+    const readHeadSpy = vi.spyOn(durableApi, 'readDurableHead')
+    const downloadSpy = vi.spyOn(compareExport, 'downloadBatchCompareExport').mockResolvedValue(undefined)
+
+    render(
+      <StrictMode>
+        <BatchCompareView
+          projectContextId="51000000-0000-4000-8000-000000000001"
+          batches={[b1, b2]}
+          initialBaselineId={b1.batchExtractionId}
+          initialTargetId={b2.batchExtractionId}
+          documentName={(id) => `Doc ${id.slice(-2)}.pdf`}
+          onBack={() => {}}
+          onCompareDocument={() => {}}
+        />
+      </StrictMode>,
+    )
+
+    // Initial server error renders alert + Retry without falling back to 200 per-member requests
+    expect(await screen.findByRole('alert')).toHaveTextContent('Projection timed out')
+    expect(screen.getByRole('button', { name: 'Export comparison' })).toBeDisabled()
+    expect(readHeadSpy).not.toHaveBeenCalled()
+
+    // Retry loads 55-doc projection cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Giovanni Rossi')).toBeVisible()
+    expect(screen.getByText(/55 shared documents compared/)).toBeVisible()
+    expect(readHeadSpy).not.toHaveBeenCalled()
+
+    // Basis switch requests reviewed projection
+    fireEvent.click(screen.getByRole('button', { name: 'With your edits' }))
+    expect(await screen.findByText('Edited Giovanni')).toBeVisible()
+    expect(compareSpy).toHaveBeenCalledTimes(3)
+
+    // Export button opens CompareExportDialog and triggers XLSX export
+    fireEvent.click(screen.getByRole('button', { name: 'Export comparison' }))
+    expect(screen.getByRole('heading', { name: 'Export batch comparison' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Excel workbook' }))
+    await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(1))
+    expect(downloadSpy.mock.calls[0]![0]).toMatchObject({
+      basis: 'reviewed',
+      format: 'xlsx',
+    })
+
+    // Refresh bypasses projection cache
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(compareSpy).toHaveBeenCalledTimes(4))
+  }, 15_000)
 })

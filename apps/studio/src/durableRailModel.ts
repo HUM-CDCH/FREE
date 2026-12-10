@@ -8,6 +8,8 @@ import { linkOrigin } from './linkOrigin'
 import type { DurableState } from './durableExtractionApi'
 import type { StatusLine } from './ResultsHeader'
 import { reasonNames } from './reviewQueue'
+import { valueEvidenceLink, type ReviewEvidenceLink } from '../shared/compareValueHelpers'
+export { valueEvidenceLink, type ReviewEvidenceLink }
 import { evidenceCheck, type AssessmentReason, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
 
 export type RetainedValue = DurablePage['values'][number]
@@ -161,19 +163,6 @@ export function reviewPriority(check: RetainedValue['check'], path?: readonly (s
   const scalars = path ? [judgmentsByPath(support).get(JSON.stringify(path)) ?? []] : [...judgmentsByPath(support).values()]
   const found = new Set(scalars.filter(judged => judged.length > 0).map(scalarPriority))
   return PRIORITIES.find(each => found.has(each)) ?? null
-}
-
-/** Correction links carry the occurrences selected by the researcher. Model links retain their producer precision. */
-export type ReviewEvidenceLink = EvidenceLink & {readonly occurrenceIds?: readonly string[]}
-
-/** The whole value's Evidence: an edit uses only its own correction Evidence. */
-export function valueEvidenceLink(value: RetainedValue): ReviewEvidenceLink | null {
-  const decision = value.correction?.decision
-  // A passage that printed a cell the researcher edited is not the reviewed value's Evidence.
-  const edited = new Set(value.editedCells?.map(edit => JSON.stringify(edit.path)))
-  if (decision?.action !== 'EDITED') return value.links.find(link => !edited.has(JSON.stringify(link.resultPath))) ?? null
-  const evidence = decision.evidence?.[0]
-  return evidence ? {resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds} : null
 }
 
 function linkedModelValue(value: RetainedValue, link: EvidenceLink): unknown {

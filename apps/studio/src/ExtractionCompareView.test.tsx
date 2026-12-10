@@ -7,6 +7,7 @@ import type { SchemaNode } from 'extraction/schema'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
 import * as durableApi from './durableExtractionApi'
 import * as schemaRevisionsApi from './schemaRevisions'
+import * as compareExport from './compareExport'
 import ExtractionCompareView, { type CompareTargetOption } from './ExtractionCompareView'
 
 afterEach(() => {
@@ -498,5 +499,52 @@ describe('ExtractionCompareView', () => {
       expect(screen.getAllByRole('option', { name: /Revision 6/ }).length).toBeGreaterThan(0),
     )
     expect(screen.queryByText('Loading runs to compare…')).not.toBeInTheDocument()
+  })
+
+  it('opens CompareExportDialog, lets researcher pick scope, triggers CSV/XLSX download, and surfaces export errors', async () => {
+    const page1 = makePage('run-1', 'rev-3', [
+      makeValue('f-author', 'author', 'G. Rossi'),
+      makeValue('f-date', 'pub_year', '1842'),
+    ])
+    const page2 = makePage('run-2', 'rev-3', [
+      makeValue('f-author', 'author', 'Giovanni Rossi'),
+      makeValue('f-date', 'pub_year', '1842'),
+    ])
+    const exportTargets: CompareTargetOption[] = [
+      { key: 'run-1', extractionId: 'run-1', label: 'Run 1 · rev 3', strategy: 'ARTICLE', schemaRevisionId: 'rev-3' },
+      { key: 'run-2', extractionId: 'run-2', label: 'Run 2 · rev 3', strategy: 'ARTICLE', schemaRevisionId: 'rev-3' },
+    ]
+    const downloadSpy = vi.spyOn(compareExport, 'downloadDocumentCompareExport').mockResolvedValue(undefined)
+
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentName="Pamphlet.pdf"
+        preloadedTargets={exportTargets}
+        preloadedPages={new Map([['run-1', page1], ['run-2', page2]])}
+        preloadedRevisions={new Map([['rev-3', rev3]])}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Export comparison' }))
+    expect(screen.getByRole('heading', { name: 'Export comparison' })).toBeVisible()
+
+    // Change scope from filtered (1 changed field) to all fields, then export Excel
+    fireEvent.change(screen.getByLabelText('Rows to include'), { target: { value: 'all' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Excel workbook' }))
+    await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(1))
+    expect(downloadSpy.mock.calls[0]![0]).toMatchObject({
+      sourceDocumentName: 'Pamphlet.pdf',
+      format: 'xlsx',
+      scopeLabel: 'All fields',
+    })
+    expect(downloadSpy.mock.calls[0]![0].rows[0]!.rows).toHaveLength(2)
+
+    // Reopen and verify failure surfaces inline without dismissing dialog
+    downloadSpy.mockRejectedValueOnce(new Error('Too many rows for Excel.'))
+    fireEvent.click(screen.getByRole('button', { name: 'Export comparison' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CSV file' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Too many rows for Excel.')
+    expect(screen.getByRole('heading', { name: 'Export comparison' })).toBeVisible()
   })
 })

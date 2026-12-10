@@ -650,6 +650,159 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         return {...row,active:row.revision===reviewRevision,reviewRevision,targetCompatibility:!target?'not_evaluated':node&&fieldMeaning(node)===row.candidate.meaning&&adaptedCorrection(row.candidate.node,node,row.candidate.value)!==undefined?'compatible':'incompatible'}
       })
     }) },
+    /** Bulk read of latest durable value cuts for Batch Compare without N+1 head/values round-trips. */
+    async comparePages(extractionIds: readonly string[]) {
+      const uniqueIds = [...new Set(extractionIds)]
+      if (uniqueIds.length === 0) return new Map()
+      return runtimeTransaction(source, async (client) => {
+        const headRows = (await client.query(`SELECT h.*, sel."schemaRevisionId" AS "selectionSchemaRevisionId"
+          FROM extraction_runtime.head h
+          JOIN public.extraction e ON e.id = h.id
+          JOIN public."sourceDocument" d ON d.id = e."sourceDocumentId"
+          JOIN public."projectContext" p ON p.id = d."projectContextId"
+          JOIN extraction_runtime.selection sel ON sel.id = h."selectionId" AND sel."extractionId" = h.id
+          WHERE h.id = ANY($1::uuid[]) AND p."researcherAccountId" = $2 AND NOT h.deleted`, [uniqueIds, owner])).rows
+        if (headRows.length === 0) return new Map()
+
+        const heads: DurableHead[] = []
+        const selectionRevisions = new Map<string, string>()
+        for (const raw of headRows) {
+          const { selectionSchemaRevisionId, ...headFields } = raw as Record<string, unknown> & { selectionSchemaRevisionId: string }
+          const head = durableHeadSchema.parse(headFields)
+          heads.push(head)
+          selectionRevisions.set(head.id, selectionSchemaRevisionId)
+        }
+
+        const projectIds = [...new Set(heads.map((h) => h.projectId))]
+        const feedbackRows = (await client.query<{ id: string; version: number }>(
+          'SELECT id, version FROM extraction_runtime."feedbackHead" WHERE id = ANY($1::uuid[])',
+          [projectIds],
+        )).rows
+        const feedbackByProject = new Map(feedbackRows.map((row) => [row.id, row.version]))
+
+        const headsWithSnapshot = heads.filter((h) => h.snapshotVersion > 0)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const snapshotsByExtraction = new Map<string, { values: unknown; coverage: any; schemaRevisionId: string }>()
+        if (headsWithSnapshot.length > 0) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const snapshotRows = (await client.query<{ extractionId: string; version: number; values: unknown; coverage: any; schemaRevisionId: string }>(
+            `SELECT s."extractionId", s.version, s.values, s.coverage, i."schemaRevisionId"
+             FROM extraction_runtime.snapshot s
+             JOIN extraction_runtime.selection i ON i.id = s."selectionId" AND i."extractionId" = s."extractionId"
+             JOIN unnest($1::uuid[], $2::int[]) AS target("extractionId", version)
+               ON s."extractionId" = target."extractionId" AND s.version = target.version`,
+            [headsWithSnapshot.map((h) => h.id), headsWithSnapshot.map((h) => h.snapshotVersion)],
+          )).rows
+          for (const row of snapshotRows) {
+            snapshotsByExtraction.set(row.extractionId, row)
+          }
+        }
+
+        const targetFeedbacks = heads.map((h) => feedbackByProject.get(h.projectId) ?? 0)
+        type BulkCorrectionRow = Correction & {
+          targetExtractionId: string
+          targetValueId: string
+          reviewRevision: number
+          cutApprovedCells: ResultPath[] | null
+          cutEditedCells: CellEdit[] | null
+        }
+        const correctionRows = (await client.query<BulkCorrectionRow>(
+          `WITH target("extractionId", "snapshotVersion", "feedbackVersion") AS (
+             SELECT * FROM unnest($1::uuid[], $2::int[], $3::int[])
+           ),
+           revisions AS (
+             SELECT c."extractionId", c."valueId",
+               max(c.revision) AS "reviewRevision",
+               max(c.revision) FILTER (WHERE NOT (c.decision ? 'approvedCells') OR c."snapshotVersion" = t."snapshotVersion") AS "projectedRevision",
+               max(c.revision) FILTER (WHERE (c.decision ? 'approvedCells' AND c."snapshotVersion" = t."snapshotVersion")
+                 OR (NOT (c.decision ? 'approvedCells') AND c.decision->>'action' <> 'APPROVED')) AS "cellRevision"
+             FROM extraction_runtime.correction c
+             JOIN target t ON t."extractionId" = c."extractionId" AND c."feedbackVersion" <= t."feedbackVersion"
+             GROUP BY c."extractionId", c."valueId"
+           )
+           SELECT review.*, revisions."extractionId" AS "targetExtractionId", revisions."valueId" AS "targetValueId",
+             revisions."reviewRevision",
+             cells.decision->'approvedCells' AS "cutApprovedCells",
+             cells.decision->'editedCells' AS "cutEditedCells"
+           FROM revisions
+           LEFT JOIN extraction_runtime.correction review
+             ON review."extractionId" = revisions."extractionId"
+             AND review."valueId" = revisions."valueId"
+             AND review.revision = revisions."projectedRevision"
+           LEFT JOIN extraction_runtime.correction cells
+             ON cells."extractionId" = revisions."extractionId"
+             AND cells."valueId" = revisions."valueId"
+             AND cells.revision = revisions."cellRevision"
+           ORDER BY revisions."extractionId", revisions."valueId"`,
+          [heads.map((h) => h.id), heads.map((h) => h.snapshotVersion), targetFeedbacks],
+        )).rows
+
+        const correctionsByExtraction = new Map<string, Map<string, BulkCorrectionRow>>()
+        for (const row of correctionRows) {
+          let byValue = correctionsByExtraction.get(row.targetExtractionId)
+          if (!byValue) {
+            byValue = new Map()
+            correctionsByExtraction.set(row.targetExtractionId, byValue)
+          }
+          byValue.set(row.targetValueId, row)
+        }
+
+        const entries = heads.map((head) => {
+          const snapshot = snapshotsByExtraction.get(head.id)
+          const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values) : []
+          const correctionsByValue = correctionsByExtraction.get(head.id)
+          const projected = allValues.map((value) => {
+            const links = value.evidence.map(({ anchorId, producer }) =>
+              'support' in producer ? unifiedEvidenceLink(producer, anchorId) : plainEvidenceLink(producer, anchorId),
+            )
+            const saved = correctionsByValue?.get(value.id)
+            const projection = reviewProjection(saved?.id ? saved : null, value)
+            const approvedCells: ResultPath[] | undefined = saved?.cutApprovedCells ?? undefined
+            const editedCells: CellEdit[] | undefined = saved?.cutEditedCells ?? undefined
+            const revision: number | undefined = saved?.reviewRevision
+            return {
+              ...value,
+              links,
+              ...projection,
+              ...(revision === undefined ? {} : { reviewRevision: revision }),
+              ...(approvedCells === undefined ? {} : { approvedCells }),
+              ...(editedCells === undefined ? {} : { editedCells }),
+            }
+          })
+          const saved = projected.filter((value) => value.processing === 'saved')
+          const count = (action: string) => saved.filter((value) => value.correction?.decision.action === action).length
+          const reviewCounts = {
+            required: saved.length,
+            approved: count('APPROVED'),
+            edited: count('EDITED'),
+            rejected: count('REJECTED'),
+            toCheck: saved.filter((value) => !value.correction || value.correction.decision.action === 'PENDING').length,
+          }
+          const schemaRevisionId = snapshot?.schemaRevisionId ?? selectionRevisions.get(head.id)!
+          const feedbackVersion = feedbackByProject.get(head.projectId) ?? 0
+          return [
+            head.id,
+            {
+              extractionId: head.id,
+              snapshotVersion: head.snapshotVersion,
+              assessmentVersion: 0,
+              feedbackVersion,
+              finalization: null,
+              review: null,
+              reviewCounts,
+              status: durableStatus(head),
+              coverage: snapshot?.coverage ?? null,
+              schemaRevisionId,
+              schemaRevisions: [] as ResultSchemaRevision[],
+              total: projected.length,
+              values: projected,
+              next: null,
+            },
+          ] as const
+        })
+        return new Map(entries)
+      })
+    },
   }
 }
 
