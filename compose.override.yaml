@@ -43,12 +43,22 @@ services:
           ignore:
             - __pycache__/
             - "*.pyc"
+        - action: sync+restart
+          path: ./packages/pi-extraction/src
+          target: /app/packages/pi-extraction/src
+          initial_sync: true
         - action: rebuild
           path: ./apps/parsing_service/pyproject.toml
         - action: rebuild
           path: ./apps/parsing_service/uv.lock
         - action: rebuild
           path: ./apps/parsing_service/Dockerfile
+        - action: rebuild
+          path: ./packages/pi-extraction/package.json
+        - action: rebuild
+          path: ./pnpm-lock.yaml
+        - action: rebuild
+          path: ./pnpm-workspace.yaml
 
   parsing_worker:
     environment:

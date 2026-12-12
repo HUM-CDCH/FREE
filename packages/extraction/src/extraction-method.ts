@@ -185,6 +185,23 @@ export const activeSettingsSchema = z.union([
 ])
 export type ActiveSettings = z.output<typeof activeSettingsSchema>
 
+// Pi remains opt-in: ordinary admission accepts activeSettingsSchema only.
+const piSettings = z.object({
+  version: z.literal(3), sdk: z.literal('1.7.0'),
+  contextTokens: z.number().int().min(1).max(999_999_999),
+}).strict()
+const piHistorySettings = z.object({ pi: piSettings }).strict()
+export const historicalSettingsSchema = z.union([activeSettingsSchema, piHistorySettings])
+export type HistoricalSettings = z.output<typeof historicalSettingsSchema>
+
+export function historicalSettings(value: unknown, strategy: ExtractionStrategy): HistoricalSettings {
+  if (strategy === 'ARTICLE') {
+    const experimental = piHistorySettings.safeParse(value)
+    if (experimental.success) return experimental.data
+  }
+  return storedSettings(value, strategy)
+}
+
 /** Only the settings belonging to the declared strategy can run. */
 export function settingsFit(strategy: ExtractionStrategy, settings: object): boolean {
   return (strategy === 'ARTICLE' ? 'article' : 'unified') in settings

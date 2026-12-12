@@ -280,7 +280,7 @@ def _compile_values(state, fields: dict, scope, *, historical, record=0, links=(
         # grounded. A value published before the run completes stays
         # provisional even with its Evidence shown: adoption re-reads its record.
         grounded = bool(evidence) and node["type"] not in ("object", "array")
-        absent = complete or (scope != "document-fields" and node["name"] in produced)
+        absent = complete or (scope not in ("document", "document-fields") and node["name"] in produced)
         values.append({"id": digest([record_id, node["id"]]), "recordId": record_id, "fieldId": node["id"],
                        "path": ["records", record, node["name"]], "selectionId": selection["id"],
                        "schemaRevisionId": selection["schemaRevisionId"], "node": node, "modelValue": value,
@@ -389,8 +389,8 @@ def _published_token_rows(signals, published_values):
     return rows
 
 
-def publish_final(lease, result):
-    """Publish all final readings, run diagnostics and attempt proof on one cut."""
+def publish_final(lease, result, *, final: bool = True):
+    """Publish readings, run diagnostics and attempt proof on one cut (`final=False` for mid-run progress)."""
     records = result["records"]
     metadata = {key: value for key, value in result.items()
                 if key not in ("records", "document_values", "reviewTokenSignals", "articleItemSegments")}
@@ -413,16 +413,28 @@ def publish_final(lease, result):
     document_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "document"}
     filename_ids = {node["id"] for node in raw_nodes if node.get("valueSource") == "source-filename"}
     record_ids = {node["id"] for node in raw_nodes if node.get("valueSource") is None}
+    # Catalog's aggregate processing flag also includes undecided verification.
+    # An explicit partial/failed finish or mid-run snapshot leaves the published scope provisional.
+    incomplete = not final or result.get("completeness", {}).get("outcome") in ("partial", "failed")
     completed_document_values = []
     document_fields = records[0] if records else result.get("document_values")
     if document_fields is not None:
-        complete_ids = filename_ids
-        if document_ids and not document_complete(result):
-            compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False)
+        if not final:
+            produced_doc = {node["id"] for node in raw_nodes if node["name"] in document_fields}
+            active_doc = (document_ids | filename_ids) & produced_doc
+            if active_doc:
+                compile_scope(document_fields, "document-fields", field_ids=active_doc, complete=False,
+                              disagreements=result.get("disagreements", ()))
         else:
-            complete_ids = filename_ids | document_ids
-        if complete_ids:
-            completed_document_values = compile_scope(document_fields, "document-fields", field_ids=complete_ids)
+            complete_ids = filename_ids
+            if document_ids and (incomplete or not document_complete(result)):
+                compile_scope(document_fields, "document-fields", field_ids=document_ids, complete=False,
+                              disagreements=result.get("disagreements", ()))
+            else:
+                complete_ids = filename_ids | document_ids
+            if complete_ids:
+                completed_document_values = compile_scope(document_fields, "document-fields", field_ids=complete_ids,
+                                                          disagreements=result.get("disagreements", ()))
     # Record scopes were captured at the producer boundary.
     scopes = lease.state.get("recordScopes", {})
     if records and result["strategy"] == "catalog":
@@ -445,18 +457,31 @@ def publish_final(lease, result):
             raise ValueError("record has no canonical source scope")
         if result["strategy"] == "catalog":
             fields = _reviewable_scalars(fields, record_nodes, result.get("proposed", []), index)
-        compile_scope(fields, scope, record=index, links=result.get("evidence", []),
-                      field_ids=record_ids, disagreements=result.get("disagreements", ()),
-                      item_segments=item_segments, republished_ids=republished_ids)
+        active_rec = record_ids & {node["id"] for node in raw_nodes if node["name"] in fields} if not final else record_ids
+        if active_rec:
+            compile_scope(fields, scope, complete=not incomplete, record=index, links=result.get("evidence", []),
+                          field_ids=active_rec, disagreements=result.get("disagreements", ()),
+                          item_segments=item_segments, republished_ids=republished_ids)
     values = list(values_by_id.values())
-    coverage = {"sourceGeneration": lease.state["source"]["generation"],
-                "finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],
-                                     "selectionId": selection["id"], "complete": bool(processing_complete(result))},
-                "completedScopes": {}, "historicalProposals": proposals,
-                "completedDocumentFields": {value["id"]: True for value in completed_document_values},
-                "diagnostics": metadata}
-    identity = str(uuid5(NAMESPACE_URL, canonical(["final-snapshot", selection["id"], values, coverage])))
-    if signals:
+    if incomplete:
+        # A composite with saved siblings stays reviewable; diagnostics identify its failed leaves.
+        failed = {path[0] for path in result.get("completeness", {}).get("failedPlaces", ())}
+        for value in values:
+            if value["processing"] == "unprocessed" and value["fieldId"] in failed:
+                value["processing"] = "failed"
+    coverage = {
+        "sourceGeneration": lease.state["source"]["generation"],
+        **({"finalizedAttempt": {"attemptId": lease.attempt, "generation": lease.state["generation"],
+                                 "selectionId": selection["id"], "complete": bool(processing_complete(result))}}
+           if final else {"primaryScope": "document", "recordScope": selection["schemaTree"].get("recordScope"),
+                          "processingComplete": False, "incomplete": True}),
+        "completedScopes": {},
+        "historicalProposals": proposals,
+        "completedDocumentFields": {value["id"]: True for value in completed_document_values},
+        "diagnostics": metadata,
+    }
+    identity = str(uuid5(NAMESPACE_URL, canonical(["final-snapshot" if final else "progress-snapshot", selection["id"], values, coverage])))
+    if final and signals:
         lease.call("stage_review_tokens", identity, _published_token_rows(signals, published_values))
     lease.call("publish_snapshot", identity, selection["id"], values, coverage)
 

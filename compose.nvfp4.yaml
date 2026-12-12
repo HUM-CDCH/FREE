@@ -40,6 +40,9 @@ services:
       - '{"method":"mtp","num_speculative_tokens":5}'
       - --default-chat-template-kwargs
       - '{"enable_thinking":false}'
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen3_coder
       - --scheduling-policy
       - priority
 

@@ -88,6 +88,7 @@ def held_attempt(kei, monkeypatch, workflow_id):
     """A live durable attempt held inside its planning (no coordination database: it plans no call and acknowledges
     a boundary once released); returns the gate."""
     gate = kei_helper.Gate()
+    monkeypatch.setattr(durable_extract, "run_pi_attempt", lambda *_: None)
     monkeypatch.setattr(durable_extract, "plan_next", lambda extraction, attempt: gate() or {"boundary": True})
     monkeypatch.setattr(durable_extract, "acknowledge", lambda extraction, attempt, complete, failure: "PAUSED")
     gate.hold(workflow_id)

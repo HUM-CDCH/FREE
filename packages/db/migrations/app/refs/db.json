@@ -7,6 +7,7 @@
     "extraction-runtime.catalog-whitespace-recovery",
     "extraction-runtime.claude-code-extraction",
     "extraction-runtime.codex-extraction",
+    "extraction-runtime.pi-article-runtime",
     "extraction-runtime.review-attempt-bound",
     "extraction-runtime.review-support-check",
     "extraction-runtime.value-disagreement",

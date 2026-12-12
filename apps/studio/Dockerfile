@@ -23,6 +23,7 @@ COPY packages/db/package.json packages/db/
 COPY packages/studio-configuration/package.json packages/studio-configuration/
 COPY packages/extraction/package.json packages/extraction/
 COPY packages/extraction-result-export/package.json packages/extraction-result-export/
+COPY packages/pi-extraction/package.json packages/pi-extraction/
 COPY apps/studio/package.json apps/studio/
 COPY apps/parsing_service/package.json apps/parsing_service/
 

@@ -21,7 +21,8 @@ x-parsing-labels: &parsing-labels
   org.opencontainers.image.revision: "${FREE_REVISION_PARSING:-unknown}"
 
 x-parsing-build: &parsing-build
-  context: apps/parsing_service
+  context: .
+  dockerfile: apps/parsing_service/Dockerfile
   labels: *parsing-labels
 
 x-tracing-environment: &tracing-environment

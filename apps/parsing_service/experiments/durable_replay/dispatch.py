@@ -52,7 +52,8 @@ def dispatch(worker, ids, plan, event, expected_roles):
         event("acknowledge", status=status)
         return status
 
-    with patch.multiple(worker, DBOS=SimpleNamespace(start_workflow=start, wait_first=wait_first),
+    # These sealed production histories precede the native Pi workflow branch.
+    with patch.multiple(worker, DBOS=SimpleNamespace(patch=lambda _: False, start_workflow=start, wait_first=wait_first),
                         plan_next=traced_plan, invoke_capture=unwrap(worker.invoke_capture),
                         settled=settled, publish_result=traced_publish, acknowledge=traced_acknowledge):
         result = unwrap(worker.extract_workflow)({"protocol": 1, "extraction_id": ids[0], "attempt_id": ids[1]})

@@ -60,9 +60,15 @@ and delta digest, and record the configuration digest separately.
 
 Install Docker with Docker Compose v2.40.0 or later; the launcher checks this
 because the production network selection uses `gw_priority`. The Parsing
-Service is built from `apps/parsing_service` in this checkout; Compose runs its
-read API and DBOS worker, and with GPU access the vLLM model servers for OCR
-and extraction, beside Studio and the one PostgreSQL server both use.
+Service (`parsing_service` and `parsing_worker`) is built from the repository
+root using `apps/parsing_service/Dockerfile` so the image bundles Node 24, the
+lockfile-pinned `packages/pi-extraction` package (`PI_OFFLINE=1`), and `ripgrep`
+(`rg`) for Pi Article alongside Python (`eval_watcher` still builds from
+`apps/parsing_service`); Compose runs its read API and DBOS worker, and with GPU
+access the vLLM model servers for OCR and extraction, beside Studio and the one
+PostgreSQL server both use. `FREE_REVISION_PARSING` tracks `apps/parsing_service`,
+`packages/pi-extraction`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, and
+`package.json` so Studio-only commits do not mark the parsing containers stale.
 
 The launcher probes Docker GPU access (`FREE_GPU=auto`) and adds
 `compose.gpu.yaml` when it succeeds; `FREE_GPU=off` and `FREE_GPU=required`
@@ -294,7 +300,11 @@ calls a recipe or unified Catalog Extraction makes at once. Its reasoning
 calls, unified discovery among them, go to the extraction server, which runs 4
 at once (2 under `compose.qwen4.yaml`), so a larger value queues them there. Keep it at 64 or below: a larger
 value stops the worker at boot, and its restart policy then restarts it in a
-loop. Leave room
+loop. Both `compose.gpu.yaml` and `compose.nvfp4.yaml` also pass
+`--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` to
+`extraction_model` so vLLM `v0.31.0` parses OpenAI-compatible tool calls for
+Qwen3.8 in the experimental Pi Article runtime without altering structured-JSON
+decoding on reference Article or Catalog calls. Leave room
 for every server's weights, the document-layout process, and the operating
 system; on DGX Spark, system memory is shared with the GPU.
 

@@ -66,6 +66,43 @@ def adapt_value(source, target, value):
     return value
 
 
+def _nodes_by_id(schema_tree):
+    nodes = {}
+    def visit(items):
+        for node in items:
+            nodes[node["id"]] = node
+            visit(node.get("children", []))
+    visit(schema_tree["schemaNodes"])
+    return nodes
+
+
+def _guidance(nodes, examples):
+    projected = [{**candidate, "node": _guidance_node(candidate["node"]),
+                  "value": adapt_value(candidate["node"], nodes[candidate["fieldId"]], candidate["value"])}
+                 for candidate in examples]
+    return ("\nResearcher correction examples (patterns only). Extract facts and Evidence solely from the target source; "
+            "these examples never supply target facts or anchors.\n" + canonical(projected))
+
+
+def select_guidance(schema_tree, candidates, fits):
+    """Select pinned corrections in priority order, measuring each proposed suffix on its caller's wire."""
+    nodes = _nodes_by_id(schema_tree)
+    examples, omissions, suffix = [], [], ""
+    for revision in candidates:
+        candidate = revision["candidate"]
+        node = nodes.get(candidate["fieldId"])
+        if node is None or candidate["meaning"] != field_meaning(node):
+            omissions.append({"id": revision["id"], "reason": "incompatible"})
+            continue
+        proposed = [*examples, candidate]
+        text = _guidance(nodes, proposed)
+        if not fits(text):
+            omissions.append({"id": revision["id"], "reason": "budget"})
+            continue
+        examples, suffix = proposed, text
+    return examples, omissions, suffix
+
+
 class NeedsCall(BaseException):
     """A planning yield; never mistaken for a failed model response."""
 
@@ -228,9 +265,11 @@ class CapturePlanner:
                 examples = []
                 omissions = [{"id": revision["id"], "reason": "stage"} for revision in capture["candidates"]]
             else:
-                examples, omissions = self._feedback(capture["candidates"], system, user, schema, minimum, counter)
-            if examples:
-                system += self._guidance(examples)
+                examples, omissions, suffix = select_guidance(
+                    self.selection["schemaTree"], capture["candidates"],
+                    lambda text: counter.request_tokens(system + text, user, schema) + minimum <= context,
+                )
+                system += suffix
             count = counter.request_tokens(system, user, schema)
             # An Article root or Catalog entry keeps its required reply floor before examples are added.
             # The reply can then use the remaining capacity up to its reserve.
@@ -320,7 +359,7 @@ class CapturePlanner:
                 if node is None or candidate["meaning"]!=field_meaning(node):
                     omissions.append({"id":revision["id"],"reason":"incompatible"});continue
                 amended=deepcopy(schema)
-                amended["record"]["description"]+=self._guidance([*examples,candidate])
+                amended["record"]["description"]+=_guidance(nodes, [*examples,candidate])
                 if counter.request_tokens("",text,amended)>context:
                     omissions.append({"id":revision["id"],"reason":"budget"});continue
                 examples.append(candidate);proposed=amended
@@ -337,41 +376,6 @@ class CapturePlanner:
             self.roles[capture["id"]]="fields"
             self.priorities[capture["id"]]=0  # native calls do not send a vLLM queue priority
         raise NeedsCall()
-
-    def _guidance(self, examples):
-        nodes = {}
-        def visit(items):
-            for node in items:
-                nodes[node["id"]] = node
-                visit(node.get("children", []))
-        visit(self.selection["schemaTree"]["schemaNodes"])
-        projected = [{**candidate, "node": _guidance_node(candidate["node"]),
-                      "value": adapt_value(candidate["node"], nodes[candidate["fieldId"]], candidate["value"])}
-                     for candidate in examples]
-        return ("\nResearcher correction examples (patterns only). Extract facts and Evidence solely from the target source; "
-                "these examples never supply target facts or anchors.\n" + canonical(projected))
-
-    def _feedback(self, candidates, system, user, schema, reserve, counter):
-        nodes = {}
-        def visit(items):
-            for node in items:
-                nodes[node["id"]] = node
-                visit(node.get("children", []))
-        visit(self.selection["schemaTree"]["schemaNodes"])
-        examples, omissions = [], []
-        for revision in candidates:
-            candidate = revision["candidate"]
-            node = nodes.get(candidate["fieldId"])
-            meaning = field_meaning(node) if node else None
-            if not node or candidate["meaning"] != meaning:
-                omissions.append({"id": revision["id"], "reason": "incompatible"})
-                continue
-            proposed = [*examples, candidate]
-            if counter.request_tokens(system + self._guidance(proposed), user, schema) + reserve > counter.context_tokens:
-                omissions.append({"id": revision["id"], "reason": "budget"})
-                continue
-            examples = proposed
-        return examples, omissions
 
     def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=(), item_segments=None):
         from kei_exp.kie.extract.retained import publish_values

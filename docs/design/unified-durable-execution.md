@@ -600,8 +600,9 @@ queue.
   existing submission step: checkpoints and DBOS keep an admitted deadline
   through recovery, and queue wait is excluded. Studio
   parents have no deadline; they end with their child. A durable Extraction
-  attempt has none either; each provider call keeps its own timeout
-  (`KEI_EXTRACT_TIMEOUT`).
+  attempt has none either; each reference provider call keeps its own timeout
+  (`KEI_EXTRACT_TIMEOUT`), while the experimental Pi Article v3 runtime relies on
+  Node's fixed 300-second HTTP idle limit plus Pi's built-in retries (ADR 0050).
 - **Versions.** `studio@1` and `kei@1` stay fixed. Code changes that alter a
   workflow's step sequence use `DBOS.patch()` / `deprecatePatch()` (Python:
   `patch` / `deprecate_patch`). Both SDKs require patching to be enabled in
