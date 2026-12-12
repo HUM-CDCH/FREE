@@ -105,6 +105,62 @@ def test_retired_or_wrong_sdk_pin_is_refused(tmp_path, bad):
         runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
 
 
+def test_ocr_table_rows_keep_one_address_and_count_toward_the_line_limit(tmp_path):
+    table, after = passages(["Name\tYear\nα\t1999\nβ\t2000", "Following text"])
+    src = evidence([replace(table, label="Table", ocr=True), after, *passages(["Next"], page=2)])
+    ws = runtime.ArticleWorkspace.build(tmp_path, src, max_lines=6)
+    assert not ws.has_tables  # No native cell addresses for an OCR read.
+    assert ws.file_pages == {"pages-001-001.txt": [1], "pages-002-002.txt": [2]}
+    assert (tmp_path / "pages-001-001.txt").read_text(encoding="utf-8").splitlines() == [
+        "=== Page 1 ===", "@1 [Table] Name\tYear", "α\t1999", "β\t2000", "@2 Following text",
+    ]
+    assert (tmp_path / "pages-002-002.txt").read_text(encoding="utf-8").endswith("@3 Next\n")
+
+
+def test_ocr_table_exceeding_pi_read_line_limit_stays_on_one_page(tmp_path):
+    table = replace(passages(["\n".join(["a"] * runtime._PI_READ_MAX_LINES)])[0], label="Table", ocr=True)
+    ws = runtime.ArticleWorkspace.build(tmp_path, evidence([table]))
+    assert ws.oversized_files == ("pages-001-001.txt",)
+    assert ws.file_pages == {"pages-001-001.txt": [1]}
+
+
+@pytest.mark.parametrize("label", ["Table", "Text"])
+def test_native_table_row_breaks_preserve_cell_slices_and_canonical_text(tmp_path, label):
+    from kei_exp.pagefile import PageTable, TableCell
+
+    text = "Å\r\nβ\rγ\nδ"
+    cells = [
+        TableCell(cell_id=f"r{i}_c0", row=i, column=0, rowspan=1, colspan=1, role="data",
+                  text=text[start], start=start, end=start + 1, bbox_pt=None)
+        for i, start in enumerate((0, 3, 5, 7))
+    ]
+    grid = PageTable(rows=4, columns=1, cells=cells, producer="docling")
+    table = replace(passages([text])[0], label=label, table=grid)
+    src = evidence([table])
+    ws = runtime.ArticleWorkspace.build(tmp_path, src)
+    assert ws.has_tables
+    content = (tmp_path / "pages-001-001.txt").read_bytes().decode("utf-8")
+    tag = "Table " if label == "Table" else ""
+    assert content == f"=== Page 1 ===\n@1 [{tag}cells r0_c0[0:1] r1_c0[3:4] r2_c0[5:6] r3_c0[7:8]] Å \nβ\nγ\nδ\n"
+    rendered = content.split("]] ", 1)[1].removesuffix("\n")
+    assert len(rendered) == len(text)
+    tools = runtime.SourceTools(src)
+    for cell in cells:
+        assert rendered[cell.start:cell.end] == cell.text
+        assert tools.extract(table.id, cell=cell.cell_id)["raw"] == [cell.text]
+    assert table.text == text
+
+
+def test_table_text_cannot_forge_block_or_page_headers(tmp_path):
+    table, after = passages(["Key\n@7 fake\r\n=== Page 9 ===\n@handle\nValue", "Next"])
+    src = evidence([replace(table, label="Table"), after])
+    runtime.pack_workspace(tmp_path, src)
+    content = (tmp_path / "pages-001-001.txt").read_text(encoding="utf-8")
+    assert content.splitlines() == [
+        "=== Page 1 ===", "@1 [Table] Key @7 fake  === Page 9 ===", "@handle", "Value", "@2 Next",
+    ]
+
+
 def test_pack_workspace_packs_pages_up_to_max_bytes_without_splitting_a_page(tmp_path):
     p1 = passages(["Page 1 " + "a" * 5000], page=1)[0]
     p2a, p2b = passages(["Page 2a " + "b" * 2000, "Page 2b " + "c" * 2000], page=2)
@@ -534,6 +590,7 @@ def test_build_system_prompt_matches_r3_delivery_instructions():
     assert "or update `array[i]`" not in prompt
     assert "hanging-indented" in prompt and "[+Kpt]" in prompt
     assert "Value grammar:" in prompt
+    assert "Table rows continue under the same block ID" in prompt
     assert "`@N/r{row}_c{col}`" in prompt
     assert "never pass a whole-paragraph `@N` for a short inline field" in prompt
     assert "`@N..M||suffix`" in prompt and "`@N[a:b]`" in prompt
@@ -792,6 +849,39 @@ def test_apply_save_batch_verbatim_string_exact_substring_scalar_and_append():
     assert links_by_path[("records", 0, "periods", 1)]["location"]["spans"] == [
         {"segment": src.passages[1].id, "start": 0, "end": 8}
     ]
+
+
+@pytest.mark.slow
+def test_pi_read_and_save_from_a_later_ocr_table_row(tmp_path):
+    if shutil.which("node") is None:
+        pytest.skip("node binary is required for the Pi session")
+
+    text = "Object\tYear\nCup\t1987\nAmphora\t2001"
+    table = replace(passages([text])[0], label="Table", ocr=True)
+    turns = [
+        {"tool_calls": [{"id": "read_rows", "name": "read", "arguments": {"path": "pages-001-001.txt"}}]},
+        {"tool_calls": [{"id": "save_year", "name": "save",
+                         "arguments": {"items": [{"path": "year", "value": "@1|2001"}]}}]},
+        {"text": "Done."},
+    ]
+    if shutil.which("rg"):
+        turns.insert(1, {"tool_calls": [{"id": "find_row", "name": "grep", "arguments": {"pattern": "Amphora"}}]})
+    with _MockOpenAIServer(lambda turn, _body: turns[turn]) as server:
+        lease = Lease(schema_nodes=[{"id": "year", "name": "year", "type": "integer"}], passages_list=[table])
+        lease.state["effective"]["models"]["fields"]["url"] = f"{server.base_url}/chat/completions"
+        result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
+
+    read, = [m["content"] for m in server.requests[1]["messages"] if m["role"] == "tool"]
+    assert f"@1 [Table] {text}" in read
+    if shutil.which("rg"):
+        grep = [m["content"] for m in server.requests[2]["messages"] if m["role"] == "tool"][-1]
+        assert "pages-001-001.txt:4:" in grep and "Amphora\t2001" in grep and "1987" not in grep
+    assert result["records"][0]["year"] == 2001
+    producer = lease.latest["values"][0]["evidence"][0]["producer"]
+    assert producer["segment"] == table.id
+    assert producer["location"]["raw"] == "2001"
+    span, = producer["location"]["spans"]
+    assert (span["segment"], span["start"], span["end"]) == (table.id, text.index("2001"), len(text))
 
 
 @pytest.mark.slow
