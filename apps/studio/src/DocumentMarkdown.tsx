@@ -15,6 +15,9 @@ type SavedLink = RailMarkState['savedLinks'][number]
 type MarkSpan = { start: number; end: number; anchorId: string; keys: string[]; contextKeys: string[]; focus: boolean; canonicalSpansByKey: ReadonlyMap<string, readonly TextSpan[]> }
 type TableProjection = { source: string; points: string[]; offsets: number[] }
 
+// A slice can start with a literal U+FEFF inside a cell. It is part of the text.
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+
 /** A gridless Surya table can have one tag per line. Its block retains the indentation
  * as well as a tab after each cell and a newline after each row. Recognize only that
  * complete rectangular layout, including in archived documents with no HTML. */
@@ -22,11 +25,10 @@ function tablePadding(document: ParsedDocument | null, bytes: Uint8Array) {
   const ids = new Set(document?.diagnostics?.filter(d => d.code === 'table_cell_evidence_unsupported').map(d => d.detail))
   const gaps: { start: number; end: number }[] = []
   if (!ids.size) return gaps
-  const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   for (const block of document?.content_stream ?? []) {
     if (block.kind !== 'text' || block.parser !== 'kei-exp' || !ids.has(block.block_id) || !block.markdown_span) continue
     const { start, end } = block.markdown_span
-    if (!block.text.startsWith('\n\n') || end > bytes.length || start < (gaps.at(-1)?.end ?? 0)
+    if (!block.text.startsWith('\n\n') || block.text.endsWith('\n') || end > bytes.length || start < (gaps.at(-1)?.end ?? 0)
       || decoder.decode(bytes.subarray(start, end)) !== block.text) continue
     const rows = block.text.slice(2).split('\t\n\n\n\n')
     const columns = rows[0]!.split('\t\n').length
@@ -36,7 +38,8 @@ function tablePadding(document: ParsedDocument | null, bytes: Uint8Array) {
     gaps.push({ start, end: start + 2 })
     for (let at = start + 2; at < end; at++) {
       if (bytes[at] !== 9) continue
-      gaps.push(bytes[at + 2] === 10 ? { start: at, end: at + 4 } : { start: at + 1, end: at + 2 })
+      const rowEnd = at + 4 < end && bytes[at + 2] === 10
+      gaps.push(rowEnd ? { start: at, end: at + 4 } : { start: at + 1, end: at + 2 })
     }
   }
   return gaps
@@ -215,7 +218,7 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
       <p className="mt-1.5 mb-0 text-compact leading-snug text-ink-muted">Parsed Markdown has not been received for this source document.</p>
     </div>
   )
-  const decoder = new TextDecoder(), decode = (start: number, end: number) => decoder.decode(bytes.subarray(start, end))
+  const decode = (start: number, end: number) => decoder.decode(bytes.subarray(start, end))
   const linksByAnchor = new Map<string, SavedLink[]>()
   const addLinkForAnchor = (anchorId: string, saved: SavedLink) => {
     const links = linksByAnchor.get(anchorId) ?? []

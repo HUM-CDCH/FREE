@@ -51,7 +51,7 @@ describe('the Markdown view', () => {
   }
 
   it('displays the cells of each Surya row together and keeps the original bytes for evidence', () => {
-    const text = '\n\nObject\t\nYear\t\n\n\n\nCafé 𝔸\t\n1924\t\n\n\n\nCoin\t\n1931'
+    const text = '\n\nObject\t\nYear\t\n\n\n\nCafé 𝔸\t\n\ufeff1924\t\n\n\n\nCoin\t\n1931'
     const source = ocrTable(text)
     const start = Array.from(text).length - 4
     const link: EvidenceLink = {
@@ -65,7 +65,7 @@ describe('the Markdown view', () => {
     expect(view.textContent).toBe(source.markdown)
     const visible = view.cloneNode(true) as HTMLElement
     visible.querySelectorAll('[hidden]').forEach(node => node.remove())
-    expect(visible.textContent).toBe('Inventory 𝔸\n\nObject\tYear\nCafé 𝔸\t1924\nCoin\t1931\n\nNotes.')
+    expect(visible.textContent).toBe('Inventory 𝔸\n\nObject\tYear\nCafé 𝔸\t\ufeff1924\nCoin\t1931\n\nNotes.')
     const year = screen.getByRole('button', { name: 'year: 1931' })
     expect(year.textContent).toBe('1931')
     fireEvent.click(year)
@@ -79,7 +79,7 @@ describe('the Markdown view', () => {
     const stale = ocrTable(raw)
     stale.markdown = stale.markdown.replace('Coin', 'Book')
     for (const source of [other, stale, ocrTable('Name\tYear\t\nCoin\t1931'),
-      ocrTable(raw + '\t\nextra'), ocrTable('\n\nTitle\t\nSubtitle')]) {
+      ocrTable(raw + '\t\nextra'), ocrTable(raw.slice(0, -4)), ocrTable('\n\nTitle\t\nSubtitle')]) {
       const { unmount } = render(<TestMarkdown {...source} marks={null} />)
       const view = screen.getByLabelText('Parsed Markdown')
       expect(view.textContent).toBe(source.markdown)
