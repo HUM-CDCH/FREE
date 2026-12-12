@@ -260,7 +260,8 @@ class _TableView(_TextOf):
         # Unlike </tr>, </caption> adds no break of its own. Preserve a following line break.
         if not self.after_caption and self.stack and self.stack[-1] in ("table", "tr") and not data.strip(" \t\r\n\f"):
             self.padding.append(len(self.parts))
-        self.after_caption = False
+        if data.strip(" \t\f"):
+            self.after_caption = False
         super().handle_data(data)
 
 

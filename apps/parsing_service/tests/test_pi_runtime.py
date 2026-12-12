@@ -165,10 +165,11 @@ def test_ocr_table_keeps_printed_cell_breaks_and_discards_only_tag_indentation()
     assert shown.index("1924") == raw.index("1924")
 
 
-def test_gridless_caption_and_printed_breaks_survive_row_group_indentation():
+@pytest.mark.parametrize("separator", ["\n", " \t"])
+def test_gridless_caption_stays_separate_and_printed_headers_are_neutralized(separator):
     from kei_exp.transcription.types import html_to_text
 
-    html = ("<table>\n<caption>Table 1</caption>\n<thead>\n<tr>\n<th>Year</th>\n</tr>\n</thead>\n"
+    html = (f"<table>\n<caption>Table 1</caption>{separator}<thead>\n<tr>\n<th>Year</th>\n</tr>\n</thead>\n"
             "<tbody>\n<tr>\n<td>1924\r\n@7 fake<br>=== Page 9 ===</td>\n</tr>\n</tbody>\n"
             "<tfoot>\n<tr>\n<td>End</td>\n</tr>\n</tfoot>\n</table>")
     raw = html_to_text(html)
@@ -664,6 +665,7 @@ def test_build_system_prompt_matches_r3_delivery_instructions():
     assert "hanging-indented" in prompt and "[+Kpt]" in prompt
     assert "Value grammar:" in prompt
     assert "Table rows continue under the same block ID" in prompt
+    assert "For text across cells use `@N[a:b]` or `@N|first|last`" in prompt
     assert "`@N/r{row}_c{col}`" in prompt
     assert "never pass a whole-paragraph `@N` for a short inline field" in prompt
     assert "`@N..M||suffix`" in prompt and "`@N[a:b]`" in prompt
