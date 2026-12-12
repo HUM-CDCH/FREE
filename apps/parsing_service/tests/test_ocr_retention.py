@@ -75,7 +75,7 @@ def live(monkeypatch):
 @pytest.fixture
 def one_region_per_page(monkeypatch):
     """The layout model replaced: every page is one region, so the cut renders each page once at crop dpi."""
-    monkeypatch.setattr(cut, "find_regions", lambda page, number, layout_model: [
+    monkeypatch.setattr(cut, "find_regions", lambda page, number, layout_model, **_: [
         Region("page", (0.0, 0.0, *page.get_size()), 0, 1.0)])
 
 
@@ -686,12 +686,15 @@ FAR = "/MediaBox [50000000 50000000 50000300.7 50000101.9] /CropBox [50000000.3 
     ("/MediaBox [0 0 612 792] /CropBox [36.5 40.25 400.75 700.125]", "", None, None),
     (f"{A4} /Rotate 90", "", None, None),
     ("", f"{A4} /Rotate 90", None, None),
+    ("/Rotate null /CropBox null", f"{A4} /Rotate 90 /CropBox [12 20 240 350]", None, None),
+    ("/Rotate 0 /CropBox [10 10 200 300]", f"{A4} /Rotate 90 /CropBox [0 0 100 100]", None, None),
     (f"{FAR} /Rotate 270", "", None, None),
     (f"{A4} /UserUnit 2", "", None, None),
 ], ids=["explicit cap past the budget", "default cap, a page past it at 72 dpi",
         "past it in double, under it in float32", "inherited MediaBox past it", "no page box", "default cap",
         "custom cap", "far from the origin", "a float32 render scale", "inherited MediaBox",
-        "inherited CropBox, ignored", "CropBox", "rotated", "inherited Rotate, ignored", "rotated far CropBox",
+        "inherited CropBox", "CropBox", "rotated", "inherited Rotate", "null entries inherit", "own entries win",
+        "rotated far CropBox",
         "UserUnit, ignored"])
 def test_a_whole_page_vlm_run_is_checked_at_the_images_docling_will_render(tmp_path, monkeypatch, page, parent, cap,
                                                                            refused):
@@ -701,8 +704,8 @@ def test_a_whole_page_vlm_run_is_checked_at_the_images_docling_will_render(tmp_p
     20,000 px under an explicit cap of 50,000. A 13377.0001 pt page is 13377 pt to PDFium (float32), under the
     budget, and 13378 x 13378 px to Docling, over it. All are refused from their page geometry alone, before any page
     is decoded or rendered, as is a page with no box. Ordinary pages, and boxes as Docling's parser reads them (one
-    50,000,000 pt from the origin, a CropBox of its own but not an inherited one, its own /Rotate but not an inherited
-    one, no /UserUnit, a scale Docling's renderer rounds to float32), render at most at the sizes the check planned
+    50,000,000 pt from the origin, local and inherited CropBox and /Rotate, no /UserUnit, a scale Docling's
+    renderer rounds to float32), render at most at the sizes the check planned
     (`vlm.whole_page_renders`), as the installed Docling reports them; a budget a pixel under what Docling rendered
     refuses them before anything is decoded."""
     import docling_parse.pdf_parser as parser
@@ -728,8 +731,8 @@ def test_a_whole_page_vlm_run_is_checked_at_the_images_docling_will_render(tmp_p
         height, width, _ = raw_result.image_shape
         rendered.append((width, height))
 
-    def scaled(self, scale):
-        image = at_scale(self, scale)
+    def scaled(self, scale, cache):
+        image = at_scale(self, scale, cache=cache)
         rendered.append(image.size)
         return image
     with monkeypatch.context() as spied:

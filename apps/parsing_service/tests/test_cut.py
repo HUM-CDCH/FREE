@@ -93,6 +93,16 @@ def test_running_head_and_page_number_join_the_outermost_regions():
     margins = SPANNING + [(50, 10, 200, 25, "page_header"), (50, 760, 80, 775, "page_footer")]
     regions = fake_page(margins).regions()
     assert regions[0].bbox[1] <= 10 and regions[1].bbox[3] >= 775 and regions[2].bbox[3] < 760, regions
+    assert fake_page(margins).regions(keep_margins=True) == regions
+
+
+@pytest.mark.parametrize("margin", [(290, 760, 310, 775, "page_footer"), (50, 10, 550, 25, "page_header")])
+def test_reading_detected_furniture_between_columns_uses_one_whole_page_only_when_requested(margin):
+    page = fake_page([*SPANNING[1:], margin])
+    regions = page.regions()
+    assert [region.kind for region in regions] == ["column", "column"]
+    assert 0.97 < page.ink_share(*(region.bbox for region in regions)) < 1
+    assert page.regions(keep_margins=True) == [Region("page", page.bounds, 0, 1.0)]
 
 
 def test_a_short_last_line_does_not_split_its_column():
@@ -345,7 +355,7 @@ def test_crops_come_out_as_each_page_is_cut(scan_pdf):
     # a later page surfaces from the iteration as the same CutError.
     cut_calls = []
 
-    def regions_of(page, number, layout_model=DEFAULT_LAYOUT_MODEL):
+    def regions_of(page, number, layout_model=DEFAULT_LAYOUT_MODEL, **kwargs):
         cut_calls.append(number)
         if len(cut_calls) == 2:
             raise CutError("forced on the second page")

@@ -49,3 +49,4 @@ apps/studio/.playwright-stack-*/
 tools/slopo-benchmark/work
 apps/parsing_service/data
 apps/parsing_service/runs
+apps/parsing_service/scratch

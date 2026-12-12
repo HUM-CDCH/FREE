@@ -9,14 +9,15 @@ from kei_exp.models import DEFAULT_OCR_MODEL, MODELS
 from kei_exp.regions import DEFAULT_LAYOUT_MODEL, LAYOUT_MODELS
 
 
-def test_the_listing_names_both_defaults_and_marks_only_the_loaded_ocr_model_serving(monkeypatch):
-    monkeypatch.setattr(api, "loaded_model", lambda url: (True, MODELS["surya"].repo))
+@pytest.mark.parametrize("loaded", ["surya", "granite_docling_v2_2b"])
+def test_the_listing_names_both_defaults_and_marks_only_the_loaded_ocr_model_serving(monkeypatch, loaded):
+    monkeypatch.setattr(api, "loaded_model", lambda url: (True, MODELS[loaded].repo))
     body = TestClient(api.app).get("/api/ingestion-models").json()
     assert body["defaults"] == {"ocr": DEFAULT_OCR_MODEL, "layout": DEFAULT_LAYOUT_MODEL}
     ocr = {model["key"]: model for model in body["models"]["ocr"]}
     assert set(ocr) == set(MODELS)
-    assert {key for key, model in ocr.items() if model["serving"]} == {"surya"}
-    assert ocr["surya"]["label"] == MODELS["surya"].repo
+    assert {key for key, model in ocr.items() if model["serving"]} == {loaded}
+    assert ocr[loaded]["label"] == MODELS[loaded].repo
 
 
 def test_layout_detectors_run_inside_kei_and_are_always_selectable(monkeypatch):

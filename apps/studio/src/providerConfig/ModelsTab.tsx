@@ -22,7 +22,7 @@ const INGESTION_ROLES: readonly { role: IngestionModelRole; label: string; hint:
   {
     role: 'ocr',
     label: 'Text recognition',
-    hint: 'Transcribes scanned pages; native PDFs are read from their text layer',
+    hint: 'Reads scans, embedded images and parts of a PDF with unreadable text or tables',
     group: 'OCR models this deployment knows',
     unserved: 'Not loaded on the OCR server',
   },

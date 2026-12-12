@@ -66,6 +66,10 @@ class Box(NamedTuple):
     def extent(self, axis: int) -> Span:
         return (self.l, self.r) if axis == 0 else (self.t, self.b)
 
+    def fits(self, bounds: PointBox) -> bool:
+        l, t, r, b = bounds
+        return l <= self.l and t <= self.t and self.r <= r and self.b <= b
+
 
 @lru_cache(maxsize=1)
 def _layout_converter(layout_model: str) -> DocumentConverter:
@@ -287,8 +291,7 @@ class _Page:
                 # every running head or page number that fits between the cuts around the leaf, so those are
                 # transcribed.
                 cl, cr = max(cl, min(b.l for b in boxes) - REACH), min(cr, max(b.r for b in boxes) + REACH)
-                inside = boxes + [b for b in self.boxes if b.label in MARGIN_LABELS
-                                  and cl <= b.l and b.r <= cr and ct <= b.t and b.b <= cb]
+                inside = boxes + [b for b in self.boxes if b.label in MARGIN_LABELS and b.fits((cl, ct, cr, cb))]
                 bbox = (max(cl - PAD, self.bounds[0]), max(min(b.t for b in inside) - PAD, self.bounds[1]),
                         min(cr + PAD, self.bounds[2]), min(max(b.b for b in inside) + PAD, self.bounds[3]))
                 region = self.region(kind, bbox)
@@ -297,15 +300,23 @@ class _Page:
                 regions.append(region)
         return regions
 
-    def regions(self) -> list[Region]:
+    def regions(self, *, keep_margins: bool = False) -> list[Region]:
         """Reading-ordered crop regions: columns, bands around spanning blocks, figures, or the whole page."""
         regions = self._candidate_regions()
         regions = self.policy(regions, self.ink_share(*(region.bbox for region in regions)))
+        # A centred page number can fall between two columns even at 99% ink coverage. A model that
+        # locates furniture on a full page can recover it in one input, without overlapping crops.
+        if regions and keep_margins:
+            for box in self.boxes:
+                if box.label in MARGIN_LABELS and not any(box.fits(region.bbox) for region in regions):
+                    return [self.region("page", self.bounds)]
         return [replace(region, order=order) for order, region in enumerate(regions)]
 
-def find_regions(page: RenderablePage, number: int, layout_model: str = DEFAULT_LAYOUT_MODEL) -> list[Region]:
+
+def find_regions(page: RenderablePage, number: int, layout_model: str = DEFAULT_LAYOUT_MODEL, *,
+                 keep_margins: bool = False) -> list[Region]:
     """Reading-ordered regions of one source page: columns of its pages, bands around spanning blocks, figures."""
-    return _Page(page, number, layout_model).regions()
+    return _Page(page, number, layout_model).regions(keep_margins=keep_margins)
 
 
 def render_region(page: RenderablePage, region: Region, dpi: int) -> Image.Image:
@@ -338,7 +349,7 @@ def _plan(page: RenderablePage, number: int, region: Region, dpi: int) -> CropPl
 
 
 def cut_pages(pages: PageSource, numbers: list[int], dpi: int, *,
-              layout_model: str = DEFAULT_LAYOUT_MODEL) -> Iterator[CropPlan]:
+              layout_model: str = DEFAULT_LAYOUT_MODEL, keep_margins: bool = False) -> Iterator[CropPlan]:
     """Cut the selected document pages in the supplied order, one planned crop at a time as its page is cut, so the
     caller can say what it has before the last page is cut; nothing is rendered at dpi (`render_region`). The caller
     owns the source and exhausts this inside its life."""
@@ -349,7 +360,7 @@ def cut_pages(pages: PageSource, numbers: list[int], dpi: int, *,
             page = pages.page(number)
         except IndexError as error:
             raise CutError(str(error)) from error
-        for region in find_regions(page, number, layout_model):
+        for region in find_regions(page, number, layout_model, keep_margins=keep_margins):
             yield _plan(page, number, region, dpi)
 
 

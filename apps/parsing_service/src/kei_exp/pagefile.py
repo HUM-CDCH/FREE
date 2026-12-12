@@ -115,8 +115,8 @@ class PageSegment(_Base):
     """One immutable piece of evidence on the PDF page; frozen, since spans index its text."""
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
     text: str                          # plain text; spans count code points; never rewritten
-    html: str | None                   # the block's HTML (tables verbatim): Surya's, or Docling's item on a native
-                                       # page; None for a segment covering a whole input
+    html: str | None                   # Surya block or Docling item (native or DocLang), tables verbatim
+                                       # None for a segment covering a whole input
     markdown: str | None               # the transcriber's own Markdown of a whole input; None for a block
     label: str
     confidence: float | None

@@ -184,6 +184,35 @@ async function storedConfiguration(page: Page): Promise<ModelConfig> {
 test.describe('against Studio and PostgreSQL', () => {
   test.describe.configure({ mode: 'serial' })
 
+  test('switching the server to Granite Docling preserves an explicit Surya choice until the owner changes it', async ({ page }) => {
+    await routeModelServers(page)
+    await signIn(page)
+    const dialog = await openModelConfiguration(page)
+    const reading = await step(dialog, 'Reading documents')
+    const trigger = reading.getByRole('button', { name: 'Text recognition' })
+    const options = dialog.getByRole('listbox', { name: 'Text recognition' })
+    await reading.getByRole('button', { name: 'Change' }).click()
+    await trigger.click()
+    await options.getByRole('option', { name: 'datalab-to/surya-ocr-2', exact: true }).click()
+    const before = await apply(page, dialog)
+    expect(before.ingestionModels).toEqual({ ocr: 'surya' })
+
+    const granite = { key: 'granite_docling_v2_2b', label: 'ibm-granite/granite-docling-v2-2b', serving: true }
+    const updated: IngestionModelListing = {
+      defaults: { ...ingestionListing.defaults, ocr: granite.key },
+      models: { ...ingestionListing.models, ocr: [...ingestionListing.models.ocr.map(m => ({ ...m, serving: false })), granite] },
+    }
+    await page.route('**/api/ingestion-models', route => route.fulfill({ json: updated }))
+    await reload(page)
+    await openModelConfiguration(page)
+    await expect(trigger).toContainText('datalab-to/surya-ocr-2')
+    await trigger.click()
+    await expect(options.getByRole('option', { name: /surya-ocr-2/ })).toHaveAttribute('aria-disabled', 'true')
+    await options.getByRole('option', { name: granite.label, exact: true }).click()
+    await apply(page, dialog)
+    expect(await storedConfiguration(page)).toEqual({ ...before, ingestionModels: { ocr: granite.key } })
+  })
+
   test('two accounts: each sees and changes only its own configuration', async ({ page, browser }) => {
     await routeModelServers(page)
     await signIn(page)

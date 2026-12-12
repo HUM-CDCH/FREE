@@ -17,6 +17,7 @@ from docling_core.types.doc import (
     DocItemLabel,
     DoclingDocument,
     ProvenanceItem,
+    RichTableCell,
     Size,
     TableCell,
     TableData,
@@ -25,12 +26,13 @@ from docling_core.types.doc import (
 from kei_exp.failures import should_retry
 from kei_exp.kie import passages
 from kei_exp.kie.stages import ocr
+from kei_exp.models import DEFAULT_OCR_MODEL
 from kei_exp.pagefile import read_manifest, read_page
 from kei_exp.pages import PdfPages
 from kei_exp.regions import anchor, splice
 from kei_exp.result import fingerprint, recipe
 from kei_exp.transcription import types
-from kei_exp.transcription.native import native_regions
+from kei_exp.transcription.native import blocks_of, native_regions
 from kei_exp.transcription.types import PageRecord, RunParams, Transcription
 from tests.helpers.pdfs import text_pdf
 
@@ -166,7 +168,7 @@ def test_large_artwork_keeps_all_pixels_native_text_and_source_coordinates(tmp_p
     monkeypatch.setattr(ocr.TRANSCRIBERS["surya"], "transcribe", recognize)
     markdown = ocr.run(execution, lambda event: None)
     manifest = read_manifest(execution.result_dir)
-    assert manifest.status == "success" and manifest.recipe["text_rules"]["hybrid"] == 4
+    assert manifest.status == "success" and manifest.recipe["text_rules"]["hybrid"] == 5
     assert markdown.index("Native cover title.") < markdown.index("Native heading.") < markdown.index("Diagram text")
     first = read_page(execution.result_dir, 1, manifest)
     second = read_page(execution.result_dir, 2, manifest)
@@ -206,6 +208,39 @@ def test_ocr_cannot_hide_missing_native_evidence(illustrated_pdf, tmp_path, monk
     with pytest.raises(ocr.IncompleteConversionError, match="native evidence"):
         ocr.run(execution, lambda _: None)
     assert read_manifest(execution.result_dir).status == "incomplete"
+
+
+@pytest.mark.parametrize("with_caption", [False, True])
+def test_a_rejected_table_does_not_repeat_its_rich_cell_or_its_children(with_caption):
+    document = DoclingDocument(name="rejected-grid")
+    document.add_page(page_no=1, size=Size(width=595, height=842))
+
+    def at(top, bottom):
+        return ProvenanceItem(page_no=1, charspan=(0, 0), bbox=BoundingBox(
+            l=72, t=top, r=372, b=bottom, coord_origin=CoordOrigin.TOPLEFT))
+
+    if with_caption:
+        caption = document.add_text(label=DocItemLabel.CAPTION, text="Table 1", prov=at(260, 280))
+    table = document.add_table(data=TableData(num_rows=0, num_cols=0, table_cells=[]), prov=at(292, 442))
+    if with_caption:
+        table.captions.append(caption.get_ref())
+    group = document.add_group(parent=table)
+    document.add_text(label=DocItemLabel.TEXT, text="Rejected grid", parent=group, prov=at(310, 330))
+    document.add_text(label=DocItemLabel.TEXT, text="Second line", parent=group, prov=at(335, 355))
+    table.data = TableData(num_rows=1, num_cols=1, table_cells=[RichTableCell(
+        text="", ref=group.get_ref(), start_row_offset_idx=0, end_row_offset_idx=1,
+        start_col_offset_idx=0, end_col_offset_idx=1)])
+    # An identical string printed outside the table is separate evidence.
+    document.add_text(label=DocItemLabel.TEXT, text="Second line", prov=at(480, 500))
+    blocks = blocks_of(document, 1)
+    assert [types.html_to_text(b["html"]).strip() for b in blocks] == ["Table 1" if with_caption else "", "Second line"]
+    assert blocks[0]["error"] and blocks[0]["table"] is None
+    assert len(table.data.table_cells) == 1
+    native = Transcription({}, [record(1, blocks, source_page=1)])
+    kept, regions, places, kinds = ocr.unreadable_blocks(native, False, [])
+    assert len(regions) == 1 and regions[0].bbox == (72, 292, 372, 442)
+    assert places == [0.25] and kinds == ["figure"]
+    assert not kept.pages[0].payload["blocks"][0]["error"]
 
 
 def test_an_empty_native_table_is_replaced_by_ocr_without_losing_its_caption(illustrated_pdf, monkeypatch):
@@ -249,8 +284,9 @@ def table_html(*cells):
     ("surya", [PICTURE], None), ("surya", [block("Annual fees", (0, 0, 10, 10)), PICTURE], None),
     ("surya", [block("Raster table words", (0, 0, 10, 10))], None), ("granite_vision", "| | |\n|----|----|\n| | |", None),
     ("granite_vision", "| Fee |\n|----|\n![10 EUR](fee.png)", None),
+    ("granite_docling_v2_2b", ("| Fee |\n|----|", "| Fee |\n|----|\n<!-- image -->"), None),
 ], ids=["a table", "a key-value table", "a pipe table", "read as a picture", "a title above a picture", "read as prose",
-        "an empty grid", "a grid holding a picture"])
+        "an empty grid", "a grid holding a picture", "a picture only in the Markdown export"])
 def test_a_native_table_with_no_readable_cells_outside_the_artwork_is_read_by_ocr_after_it_or_refuses_its_page(
         illustrated_pdf, tmp_path, monkeypatch, model, answer, table):
     """A born-digital page whose table is printed as many small images, none of them artwork on its own: the screen
@@ -281,11 +317,17 @@ def test_a_native_table_with_no_readable_cells_outside_the_artwork_is_read_by_oc
     execution = ocr.resolve(RunParams(pdf=illustrated_pdf, model=model, pages=(1, 1), result_dir=tmp_path / "result"))
     assert [region.bbox for region in execution.ocr_regions] == [(72, 292, 372, 442)]  # the artwork, not the table
 
-    def recognize(request, crops, emit):  # a Markdown VLM's answer is its record's Markdown and text, without blocks
+    def recognize(request, crops, emit):
         answers = {(72, 292, 372, 442): [block("Artwork words", (0, 0, 10, 10))], (72, 130, 372, 280): answer}
-        return Transcription({}, [replace(record(n, [], image=image), payload={}, text=read, markdown=read)
-                                  if isinstance(read := answers[tuple(region.bbox)], str) else record(n, read, image=image)
-                                  for n, (_, region, image) in enumerate(crops, 1)])
+        records = []
+        for n, (_, region, image) in enumerate(crops, 1):
+            read = answers[tuple(region.bbox)]
+            if isinstance(read, list):
+                records.append(record(n, read, image=image))
+            else:
+                text, markdown = read if isinstance(read, tuple) else (read, read)
+                records.append(replace(record(n, [], image=image), payload={}, text=text, markdown=markdown))
+        return Transcription({}, records)
 
     monkeypatch.setattr(ocr.TRANSCRIBERS["surya" if model == "surya" else "vlm"], "transcribe", recognize)
     if table is None:
@@ -369,8 +411,9 @@ def test_a_native_table_with_no_readable_cells_is_read_by_ocr_only_in_a_hybrid_r
         ("Text", "Page 2 prose", "ok"), ("Table", "", "ok"), ("Table", "Fee\t10 EUR", "ok")]
 
 
-def test_vlm_crop_keeps_its_markdown_and_coarse_evidence(illustrated_pdf, tmp_path, monkeypatch):
-    execution = ocr.resolve(RunParams(pdf=illustrated_pdf, model="granite_vision", pages=(1, 1),
+@pytest.mark.parametrize("model", ["granite_vision", "granite_docling_v2_2b"])
+def test_vlm_crop_keeps_its_markdown_and_evidence(illustrated_pdf, tmp_path, monkeypatch, model):
+    execution = ocr.resolve(RunParams(pdf=illustrated_pdf, model=model, pages=(1, 1), crop_dpi=144,
                                     result_dir=tmp_path / "result"))
     monkeypatch.setattr(ocr.TRANSCRIBERS["native"], "transcribe", lambda *args: Transcription({}, [
         record(1, [block("Native above", (72, 60, 350, 80)), block("Native below", (72, 470, 350, 490))], source_page=1)]))
@@ -378,7 +421,10 @@ def test_vlm_crop_keeps_its_markdown_and_coarse_evidence(illustrated_pdf, tmp_pa
 
     def recognize(request, crops, emit):
         emit({"type": "page_start", "page": 1})
-        return Transcription({}, [replace(record(1, [], image=crops[0][2]), payload={}, text=table, markdown=table)])
+        payload = {"prediction": {}}
+        if model == "granite_docling_v2_2b":
+            payload["blocks"] = [{**table_html("Sample", "42"), "bbox": [20, 40, 500, 220]}]
+        return Transcription({}, [replace(record(1, [], image=crops[0][2]), payload=payload, text=table, markdown=table)])
 
     monkeypatch.setattr(ocr.TRANSCRIBERS["vlm"], "transcribe", recognize)
     seen = []
@@ -386,8 +432,12 @@ def test_vlm_crop_keeps_its_markdown_and_coarse_evidence(illustrated_pdf, tmp_pa
     assert table in markdown
     page = read_page(execution.result_dir, 1, read_manifest(execution.result_dir))
     image = page.segments[1]
-    assert image.extent == "input" and image.bbox_px is None and image.markdown == table
-    assert image.bbox_pt == (72, 292, 372, 442)
+    if model == "granite_docling_v2_2b":
+        assert image.extent == "block" and image.text == "Sample\t42" and image.table is None
+        assert image.bbox_pt == (82, 312, 322, 402)
+    else:
+        assert image.extent == "input" and image.bbox_px is None and image.markdown == table
+        assert image.bbox_pt == (72, 292, 372, 442)
     assert {"type": "page_start", "page": 1, "unit": 0, "crop": 1} in seen
 
 
@@ -473,7 +523,7 @@ def test_real_native_and_selected_ocr_backends_preserve_the_illustrated_pdf(tmp_
     url = os.environ.get("KEI_HYBRID_OCR_URL")
     if not source or not url:
         pytest.skip("KEI_HYBRID_PDF and KEI_HYBRID_OCR_URL are required")
-    execution = ocr.resolve(RunParams(pdf=Path(source), model="surya", url=url, result_dir=tmp_path / "result"))
+    execution = ocr.resolve(RunParams(pdf=Path(source), model=DEFAULT_OCR_MODEL, url=url, result_dir=tmp_path / "result"))
     assert execution.transcriber == "hybrid" and execution.ocr_regions
     ocr.run(execution, lambda _: None)
     manifest = read_manifest(execution.result_dir)
@@ -733,8 +783,8 @@ def test_a_hybrid_recipe_changes_with_native_text_rules_and_others_keep_their_fi
     native = ocr.resolve(RunParams(pdf=digital_pdf_for_rules, model="surya"))
     with patch("kei_exp.kie.stages.ocr.native_regions", return_value=None):
         scan = ocr.resolve(RunParams(pdf=digital_pdf_for_rules, model="surya"))
-    assert recipe(hybrid, "0" * 64, None)["text_rules"] == {"hybrid": 4, "native": 7, "surya": 2}
-    assert recipe(native, "0" * 64, None)["text_rules"] == 7
+    assert recipe(hybrid, "0" * 64, None)["text_rules"] == {"hybrid": 5, "native": 8, "surya": 2}
+    assert recipe(native, "0" * 64, None)["text_rules"] == 8
     assert recipe(scan, "0" * 64, None)["text_rules"] == 2
 
     def fingerprints():
@@ -742,7 +792,7 @@ def test_a_hybrid_recipe_changes_with_native_text_rules_and_others_keep_their_fi
                 {"hybrid": hybrid, "native": native, "scan": scan}.items()}
 
     before = fingerprints()
-    monkeypatch.setitem(types.TEXT_RULES, "native", 8)
+    monkeypatch.setitem(types.TEXT_RULES, "native", 7)
     after = fingerprints()
     assert after["hybrid"] != before["hybrid"] and after["native"] != before["native"]
     assert after["scan"] == before["scan"]

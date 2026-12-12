@@ -13,6 +13,7 @@ class Model:
                                                  # Surya settings assigned by transcription.surya.configure for surya
     spec_key: str | None = None        # key in transcription.specs.VLM_SPECS; vlm records need one
     scale: float = 3                   # render scale when there are no VLM options (Surya: 192 dpi)
+    keep_margins: bool = False         # read the page whole if layout crops would omit a detected header or footer
 
     def __post_init__(self) -> None:
         if self.kind == "vlm" and self.spec_key is None:
@@ -30,6 +31,11 @@ MODELS: dict[str, Model] = {
     # 6144 reserves room for image/prompt tokens in this model's 8192-token context.
     "granite_docling": Model("ibm-granite/granite-docling-258M", context=8192, max_new_tokens=6144,
                              params={"skip_special_tokens": False}, spec_key="granite_docling"),
+    # Keep both the location tokens and the closing </doclang> stop string, including in the streaming client.
+    "granite_docling_v2_2b": Model(
+        "ibm-granite/granite-docling-v2-2b", context=32768, max_new_tokens=16384, keep_margins=True,
+        params={"skip_special_tokens": False, "include_stop_str_in_output": True}, spec_key="granite_docling_v2_2b",
+    ),
     "nanonets_ocr2": Model("nanonets/Nanonets-OCR2-3B", spec_key="nanonets_ocr2"),
     "infinity_parser": Model(
         "infly/Infinity-Parser2-Flash",

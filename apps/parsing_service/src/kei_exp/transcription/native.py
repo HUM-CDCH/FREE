@@ -20,6 +20,8 @@ from docling_core.types.doc import (
     DoclingDocument,
     FormulaItem,
     ListItem,
+    RichTableCell,
+    TableData,
     TableItem,
     TextItem,
 )
@@ -332,7 +334,8 @@ BLOCK_LABELS = {
 BLOCK_LAYERS = {ContentLayer.BODY, ContentLayer.FURNITURE}
 
 
-def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, ...] = ()) -> list[dict]:
+def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, ...] = (),
+              ocr: bool = False) -> list[dict]:
     """The items Docling placed on one page, as the blocks a Surya page returns, in the document's own order.
 
     Born-digital provenance already exists — Docling knows each item's page and box — so a native page publishes
@@ -344,20 +347,53 @@ def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, 
     own top-left points, which is where `kei_exp.result` expects an engine box whose record has no image to be
     transformed through. An item printed in several places on the page (a paragraph Docling merged across a column
     break) also lists every such box, the first included, in reading order as `boxes`.
+
+    A DocLang OCR document contains a single input. Read its items without a page filter so a missing location
+    makes the entire input fall back to coarse text. Keep a printed table caption at its own predicted location.
+    Only a native table can attest to individual cells.
     """
     page = document.pages.get(page_no)
     if page is None:  # a page Docling could not build: its record keeps the coarse segment
         return []
-    items = [(item, level) for item, level in _items(document, page_no) if not _covered(item, document, page_no, omit)]
-    inlined = {reference.cref for item, _level in items
-               if isinstance(item, TableItem) for reference in item.captions}
-    blocks = []
-    for item, _level in items:
-        provenances = [prov for prov in item.prov if prov.page_no == page_no] if isinstance(item, DocItem) else []
-        if not provenances or item.self_ref in inlined:
+    source = document.iterate_items(page_no=None if ocr else page_no, included_content_layers=BLOCK_LAYERS,
+                                    traverse_pictures=ocr)
+    items = [item for item, _ in source if isinstance(item, DocItem) and not _covered(item, document, page_no, omit)]
+    inlined = {reference.cref for item in items if isinstance(item, TableItem) for reference in item.captions}
+    if not ocr:
+        # When the grid is rejected Docling may put the original paragraphs in a rich cell with empty text.
+        # Both the HTML serializer and iterate_items see them. Only the caption belongs before the OCR read.
+        for index, item in enumerate(items):
+            if not isinstance(item, TableItem) or any(c.text.strip() for c in item.data.table_cells):
+                continue
+            roots = [c.ref.resolve(document) for c in item.data.table_cells if isinstance(c, RichTableCell)]
+            if roots:
+                for root in roots:
+                    inlined.update(node.self_ref for node, _ in document.iterate_items(
+                        root=root, page_no=page_no, included_content_layers=BLOCK_LAYERS))
+                items[index] = item.model_copy(update={"data": TableData(num_rows=0, num_cols=0, table_cells=[])})
+    # Exporting a table validates the entire document and can clamp even a later item's box. Check every
+    # DocLang location before the first export, so a bad prediction cannot acquire a plausible position.
+    placed = []
+    for item in items:
+        if not ocr and item.self_ref in inlined:
             continue
+        boxes = [[box.l, box.t, box.r, box.b] for prov in item.prov if prov.page_no == page_no
+                 for box in [prov.bbox.to_top_left_origin(page.size.height)]]
+        if ocr:
+            width, height = page.size.as_tuple()
+            if not boxes and (isinstance(item, TableItem) or getattr(item, "text", "")):
+                return []
+            if any(not (0 <= x < r <= width and 0 <= y < b <= height) for x, y, r, b in boxes):
+                return []
+        if boxes:
+            placed.append((item, boxes))
+    blocks = []
+    for item, boxes in placed:
         if isinstance(item, TableItem):
-            html = item.export_to_html(doc=document)
+            table = item.model_copy(update={"captions": []}) if ocr and item.captions else item
+            html = table.export_to_html(doc=document)
+        elif isinstance(item, ListItem) and ocr and item.enumerated and item.marker:
+            html = f"<p>{escape(item.marker)} {escape(item.text)}</p>"
         elif isinstance(item, ListItem) and item.orig.strip():
             # Docling strips a list item's printed marker ("31.") from `text`; `orig` keeps the PDF's own
             # characters. A catalogue's entry numbers are such markers, so the source text is what is published.
@@ -366,17 +402,16 @@ def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, 
             html = f"<p>{escape(text)}</p>"
         else:
             continue
-        boxes = [[box.l, box.t, box.r, box.b]
-                 for box in (prov.bbox.to_top_left_origin(page.size.height) for prov in provenances)]
         # A table Docling found no readable cells in (text printed as images or outlines, a blank grid) is an error
         # block, never a successful caption-only read: a hybrid run OCRs it (`kei_exp.kie.stages.ocr.unreadable_blocks`)
         # and a native-only run, which has no OCR, refuses its page (`NativeText.transcribe`).
-        unreadable = isinstance(item, TableItem) and not any(cell.text.strip() for cell in item.data.table_cells)
+        unreadable = not ocr and isinstance(item, TableItem) and not any(
+            cell.text.strip() for cell in item.data.table_cells)
         block = {"html": html, "label": BLOCK_LABELS.get(item.label, str(item.label)),
                  "bbox": boxes[0], "confidence": None, "error": unreadable, "skipped": False}
         if len(boxes) > 1:
             block["boxes"] = boxes
-        if isinstance(item, TableItem):
+        if isinstance(item, TableItem) and not ocr:
             block["table"] = _table_of(item, document, page_no, html)
             # Where the caption its HTML carries is printed: OCR read in the table's place must read it too.
             captions = [[box.l, box.t, box.r, box.b] for reference in item.captions
@@ -431,12 +466,6 @@ def _table_of(item: TableItem, document: DoclingDocument, page_no: int, html: st
         cell["role"] = ("column_header" if source.column_header else "row_header" if source.row_header
                         else "row_section" if source.row_section else "data")
     return table
-
-
-def _items(document: DoclingDocument, page_no: int):
-    """One page's items over `BLOCK_LAYERS`, in the document's own order. Named once so the caption pass and the
-    block pass can never disagree about which items the page has."""
-    return document.iterate_items(page_no=page_no, included_content_layers=BLOCK_LAYERS)
 
 
 class NativeText:

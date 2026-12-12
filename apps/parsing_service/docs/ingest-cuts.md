@@ -23,11 +23,12 @@ Input tokens per image of the VLM OCR models:
 |---|---|
 | Nanonets-OCR2-3B | pixels / 784 + about 70 |
 | Infinity-Parser2-Flash | pixels / 1024 + about 300 |
-| Granite-Vision 4.1, Granite-Docling | fixed grid; more pixels add nothing, so cropping is the only resolution lever |
+| Granite-Vision 4.1, Granite-Docling 258M | fixed grid per image |
+| [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b/blob/1188de9c73d1944d15bbd03ea8691fffe9d1ac09/processor_config.json) | variable number of tiles, 256 image tokens per tile plus prompt and separators |
 
-VLMs need the column cut: a smaller output per call ends the repetition
-failures seen on the whole spread, and for the Granite family it is the only
-way to give the fixed token grid more pixels per character.
+On the measured spread, cutting columns shortened each response and avoided
+repetition. On fixed-grid models it also gives each character more of the
+grid. Granite Docling v2 uses tiles and was outside that measurement.
 
 ## Cut detection: recursive X-Y cut on layout boxes
 
@@ -63,14 +64,13 @@ on scans without OCR.
    (from a y-cut) or `figure` (a leaf with any block other than text, list
    item or section header), numbered in reading order: groups left to right,
    bands top to bottom, depth first.
-7. **Crop box.** A crop runs toward the cuts but at most 8 pt past its blocks,
-   so a line the layout model missed at a column edge is inside while the gutter
-   and margins stay out. Vertically it covers the leaf's blocks plus any running
-   head or page number between the cuts around it, so those are transcribed
-   too. Every side gets 4 pt of padding, clipped to the scanner-border trim.
+7. **Crop box.** A crop runs toward the cuts but at most 8 pt past its blocks.
+   It extends vertically to include a running head or page number only when
+   the entire box fits within that width and between the vertical limits of
+   the leaf. Every side gets 4 pt of padding, clipped to the scanner-border trim.
 
 Every region records `ink`, its share of the page's dark pixels inside the
-scanner border, and `_Page.policy` has the final say on each page's cut:
+scanner border. `_Page.policy` uses that coverage to choose the cuts.
 
 - At 90 % page coverage or more, each column is checked against the ink in its
   vertical span between cuts. If its crop misses more than 3 %, layout runs on
@@ -83,12 +83,17 @@ scanner border, and `_Page.policy` has the final say on each page's cut:
   and snapping run again, and the retry's crops are kept only if they cover
   more ink. The threshold triggers a retry, not a failure: decorative rules and
   scan noise count as ink too.
-- A blank page yields no crops. A page with no body blocks after the retry
-  yields no crops when ink covers less than 0.1 % of it (a scanned blank
-  page's dust and specks, too little for a line of text) and is otherwise
-  transcribed whole, furniture included: show-through, stamps or content the
-  layout cannot classify are left to OCR rather than dropped or failing the
-  document.
+- A blank page yields no crops. With no body blocks after the retry, a page
+  whose headers and footers account for at least 90 % of the ink is read
+  whole. Otherwise ink below 0.1 % of the page counts as dust and specks.
+  At or above that threshold the whole page goes to OCR.
+
+For `granite_docling_v2_2b` the automatic cut also records `keep_margins`.
+After these checks, if a detected header or footer does not fit in any one
+of the chosen crops, the worker sends the page inside the scanner border
+once, in place of its crops. A centred page number can otherwise fall in
+the gap between two columns even when the crops cover over 99 % of the ink.
+This check applies independently to each book page after a spread is split.
 
 `CutError` is raised when nothing lies inside the scanner border, for an
 unknown layout model, and for a page index or crop box the renderer refuses.

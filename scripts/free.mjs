@@ -364,7 +364,7 @@ export function parsingGpuComposeArguments(environment = process.env, execute = 
     throw new Error('FREE_GPU must be auto, off, required, or shared.')
   const provider = { 'codex-cli': 'Codex', 'claude-code': 'Claude Code' }[environment.KEI_EXTRACT_PROVIDER]
   if (provider && mode !== 'off')
-    throw new Error(`${provider} extraction requires FREE_GPU=off; use an external OCR server for scanned PDFs.`)
+    throw new Error(`${provider} extraction requires FREE_GPU=off. Configure an external OCR server through a Compose overlay for scans.`)
   if (mode === 'off') return []
   if (mode === 'shared') {
     console.log('Models: using the model servers another stack shares on the free-models network.')
@@ -376,11 +376,14 @@ export function parsingGpuComposeArguments(environment = process.env, execute = 
   ], { capture: true, allowFailure: true, timeout: 60_000 })
   if (probe.status === 0 && /GPU \d+:/.test(probe.stdout ?? '')) {
     console.log('Models: NVIDIA GPU available; starting the OCR and extraction vLLM servers.')
-    return ['-f', 'compose.gpu.yaml']
+    const files = ['-f', 'compose.gpu.yaml']
+    if (environment.KEI_OCR_MODEL === 'granite_docling_v2_2b')
+      files.push('-f', 'compose.granite-docling.yaml')
+    return files
   }
   if (mode === 'required')
     throw new Error(`GPU access was required but Docker GPU access failed: ${probe.stderr || probe.error || 'no GPU found'}`)
-  console.log('Models: Docker GPU unavailable; native PDFs are available. Scanned PDFs and extraction require the GPU model servers. ' +
+  console.log('Docker GPU unavailable. PDFs with fully readable native text can still be parsed. Scans require an OCR server. ' +
     (probe.stderr?.trim() || probe.error?.message || 'No NVIDIA GPU found.'))
   return []
 }

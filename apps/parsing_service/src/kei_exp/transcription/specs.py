@@ -2,6 +2,7 @@
 from docling.datamodel.pipeline_options_vlm_model import ResponseFormat
 from docling.datamodel.stage_model_specs import (
     VLM_CONVERT_GRANITE_DOCLING,
+    VLM_CONVERT_GRANITE_DOCLING_V2_2B,
     VLM_CONVERT_GRANITE_VISION,
     VLM_CONVERT_NANONETS_OCR2,
     VlmModelSpec,
@@ -37,6 +38,7 @@ Please strictly follow these guidelines to ensure accuracy and consistency in th
 VLM_SPECS: dict[str, VlmModelSpec] = {
     "granite_vision": VLM_CONVERT_GRANITE_VISION.model_spec,
     "granite_docling": VLM_CONVERT_GRANITE_DOCLING.model_spec,
+    "granite_docling_v2_2b": VLM_CONVERT_GRANITE_DOCLING_V2_2B.model_spec,
     "nanonets_ocr2": VLM_CONVERT_NANONETS_OCR2.model_spec,
     "infinity_parser": VlmModelSpec(
         name="Infinity-Parser2-Flash", default_repo_id="infly/Infinity-Parser2-Flash",

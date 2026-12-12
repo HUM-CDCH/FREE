@@ -179,7 +179,7 @@ def test_the_cut_gets_the_layout_choice_and_its_crops_reach_the_transcriber(work
     with patch("kei_exp.kie.stages.ocr.cut_pages", return_value=CROPS) as cutter, rendering(CROPS):
         events = []
         assert convert(resolve(params), emit=events.append) == "complete output"
-        cutter.assert_called_once_with(opened_pdf, [1], 250, layout_model=layout_model)
+        cutter.assert_called_once_with(opened_pdf, [1], 250, layout_model=layout_model, keep_margins=False)
     assert [(page, region, image.size) for page, region, image in fake.calls[-1][1]] == CROPS
     # The cut phase counts pages, and a region says which crop it is, nothing about how many will follow.
     assert {"type": "phase", "name": "cut", "total": 1} in events, events

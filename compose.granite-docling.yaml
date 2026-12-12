@@ -1,0 +1,42 @@
+# Apply after compose.gpu.yaml. Only OCR needs the newer vLLM Transformers
+# backend for Granite Docling's DeepStack vision encoder.
+x-granite-ocr: &granite-ocr
+  KEI_OCR_MODEL: granite_docling_v2_2b
+  KEI_OCR_REVISION: "${KEI_OCR_REVISION:-granite-docling-v2-2b-1188de9c73d1-vllm-0.35.0-626d4b152473}"
+
+services:
+  ocr_model:
+    image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+    command: !override
+      - ibm-granite/granite-docling-v2-2b
+      - --revision
+      - 1188de9c73d1944d15bbd03ea8691fffe9d1ac09
+      - --model-impl
+      - transformers
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --max-model-len
+      - "32768"
+      - --max-num-batched-tokens
+      - "16384"
+      - --limit-mm-per-prompt
+      - '{"image":1}'
+      - --max-num-seqs
+      - "${OCR_MAX_NUM_SEQS:-4}"
+      - --gpu-memory-utilization
+      - "${OCR_GPU_MEMORY_UTILIZATION:-0.4}"
+      - --kv-cache-memory-bytes
+      - "${OCR_KV_CACHE_BYTES:-4G}"
+
+  parsing_service:
+    environment: *granite-ocr
+
+  parsing_worker:
+    environment: *granite-ocr
+
+  studio:
+    environment:
+      # Budget for sequential crops and streams, even when the server can batch whole pages.
+      FREE_PARSING_OCR_PARALLEL: "1"

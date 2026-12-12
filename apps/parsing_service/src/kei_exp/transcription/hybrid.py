@@ -78,8 +78,9 @@ def _reads_table(record: PageRecord) -> bool:
     # no block skipped as one, no `<img`, `![` or `<!-- image -->`. Grid rules, prose and captions are no table read.
     blocks = record.payload.get("blocks") or []
     parts = [record.text, *(b["html"] for b in blocks if not b.get("skipped"))]
-    if any(b.get("skipped") for b in blocks) or any(
-            re.search(r"<img\b|!\[|<!--\s*image\s*-->", part, flags=re.IGNORECASE) for part in parts):
+    # Structured VLM exports can keep a picture only in Markdown. Check it without counting its markup as cell text.
+    picture = re.compile(r"<img\b|!\[|<!--\s*image\s*-->", flags=re.IGNORECASE)
+    if any(b.get("skipped") for b in blocks) or any(picture.search(part) for part in [record.markdown, *parts]):
         return False
     html_cells = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL)
     cells = [cell for part in parts for cell in html_cells.findall(part)]
@@ -106,8 +107,11 @@ def _export(converter, page: PageRecord, supplements: tuple[OcrRecord, ...]) -> 
     regions = []
     for supplement in supplements:
         blocks = supplement.record.payload.get("blocks")
-        regions.append((supplement.anchor, [supplement.record] if blocks is None
-                        else [block["html"] for block in blocks if not block.get("skipped")]))
+        # A structured VLM already exported the crop, including headings and tables. Its blocks are evidence only.
+        if blocks is None or "prediction" in supplement.record.payload:
+            regions.append((supplement.anchor, [supplement.record]))
+        else:
+            regions.append((supplement.anchor, [block["html"] for block in blocks if not block.get("skipped")]))
     markdown, text, errors, pending = [], [], [], []
 
     def flush():

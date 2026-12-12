@@ -280,7 +280,7 @@ class SuryaRequests:
                                   start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
         monkeypatch.setattr(inference, "SuryaInferenceManager", lambda: SimpleNamespace(backend=backend))
         monkeypatch.setattr(openai_client, "_generate_one", self.generate_one)
-        monkeypatch.setattr(cut, "find_regions", lambda page, number, layout_model: [
+        monkeypatch.setattr(cut, "find_regions", lambda page, number, layout_model, **_: [
             Region("page", (0.0, 0.0, *page.get_size()), 0, 1.0)])
         monkeypatch.setattr(runtime, "loaded_model", lambda url: (True, MODELS["surya"].repo))
         monkeypatch.setattr(cancel, "DBOS", SimpleNamespace(workflow_id=WID, get_workflow_status=self.read))

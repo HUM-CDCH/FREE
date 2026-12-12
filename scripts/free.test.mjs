@@ -67,6 +67,16 @@ it('enables the owned OCR model only with Docker GPU access', () => {
   }
 })
 
+it('selects Granite Docling v2 only when this stack serves OCR on a GPU', () => {
+  const model = { KEI_OCR_MODEL: 'granite_docling_v2_2b' }
+  const noProbe = () => assert.fail('This stack must not probe the GPU')
+  assert.deepEqual(parsingGpuComposeArguments({ ...model, FREE_GPU: 'off' }, noProbe), [])
+  assert.deepEqual(parsingGpuComposeArguments({ ...model, FREE_GPU: 'shared' }, noProbe), ['-f', 'compose.use-models.yaml'])
+  assert.deepEqual(parsingGpuComposeArguments(model, () => ({ status: 1 })), [])
+  assert.deepEqual(parsingGpuComposeArguments(model, () => ({ status: 0, stdout: 'GPU 0: NVIDIA' })),
+    ['-f', 'compose.gpu.yaml', '-f', 'compose.granite-docling.yaml'])
+})
+
 function temporarySecretFile() {
   const directory = mkdtempSync(join(tmpdir(), 'free-launcher-'))
   temporaryDirectories.push(directory)
@@ -618,12 +628,13 @@ describe('Compose version preflight', () => {
 })
 
 describe('Docker build context', () => {
-  it('excludes per-machine development secrets', () => {
+  it('excludes per-machine development secrets and local OCR outputs', () => {
     const dockerignore = readFileSync(
       new URL('../.dockerignore', import.meta.url),
       'utf8',
     )
     assert.match(dockerignore, /^\.dev$/m)
+    assert.match(dockerignore, /^apps\/parsing_service\/scratch$/m)
   })
 })
 
