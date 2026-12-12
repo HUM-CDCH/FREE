@@ -394,12 +394,13 @@ function assertOwnedParsingTopology(config, gpu, chunks) {
     // The worker asks for the model each server serves: vLLM's model id is the repo it was started with.
     assert.equal(services.extraction_model.command[0], services.parsing_worker.environment.KEI_EXTRACT_MODEL)
     assert.equal(services.nuextract_model.command[0], services.parsing_worker.environment.KEI_NUEXTRACT_MODEL)
-    // Pi Article requires OpenAI auto tool-calling with Qwen3's coder parser on both FP8 and NVFP4 extraction servers.
+    // Pi Article needs automatic tool calls with the parser for the served instruction model.
     const extractCommand = services.extraction_model.command
     assert.ok(extractCommand.includes('--enable-auto-tool-choice'), 'extraction_model enables auto tool choice')
     const parserIndex = extractCommand.indexOf('--tool-call-parser')
     assert.ok(parserIndex >= 0, 'extraction_model configures --tool-call-parser')
-    assert.equal(extractCommand[parserIndex + 1], 'qwen3_coder')
+    const expectedParser = extractCommand[0].startsWith('Qwen/Qwen4-') ? 'qwen4' : 'qwen3_coder'
+    assert.equal(extractCommand[parserIndex + 1], expectedParser)
     // Surya sends as many OCR requests at once as the OCR server runs; unset, it guesses 32 from a GPU table and a
     // book leaves 28 waiting in vLLM, ahead of any small document's requests.
     const ocrSeqs = services.ocr_model.command[services.ocr_model.command.indexOf('--max-num-seqs') + 1]
