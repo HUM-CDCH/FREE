@@ -198,7 +198,7 @@ def pipeline_class(engine: BaseVlmEngine | None, doclang: dict[int, DocLangPage]
 
         def _finalize_page_document(self, conv_res: ConversionResult, page: Page) -> DoclingDocument:
             document = super()._finalize_page_document(conv_res, page)
-            if self._response_format() == ResponseFormat.DOCLANG:
+            if self._response_format() == ResponseFormat.DOCLANG and 1 in document.pages:
                 # The Page lives in the result. Its number alone is ambiguous: every crop is page 1.
                 # Check boxes before exporting. A page-number filter would drop unlocated text.
                 # Include text printed inside a picture, but no model descriptions or classifications.
@@ -283,19 +283,22 @@ def page_records(results: list[ConversionResult], crops: list[Crop] | None, opti
             usage = (prediction.usage or {}) if prediction is not None else {}
             stop = prediction.stop_reason.value if prediction is not None else None
             payload = {"prediction": prediction.model_dump(mode="json") if prediction is not None else None}
+            errors = [error.error_message for error in result.errors if error.page_no == page.page_no]
             if markdown_format:
                 markdown = FENCE.sub(r"\1", prediction.text.strip()) if prediction is not None else ""
                 text = markdown  # ponytail: the Markdown is the text until a reader needs the markers off
             elif options.model_spec.response_format == ResponseFormat.DOCLANG:
-                if doclang is None or id(page) not in doclang:
-                    raise ConversionError("Missing DocLang page for VLM input")
-                single = doclang.pop(id(page))
-                payload.update(single.evidence(crops[index][2].size if crops else None))
-                markdown, text = single.markdown, single.text
+                single = doclang.pop(id(page), None) if doclang is not None else None
+                if single is None:
+                    markdown = text = ""
+                    if not errors:
+                        errors.append("Missing DocLang page for VLM input")
+                else:
+                    payload.update(single.evidence(crops[index][2].size if crops else None))
+                    markdown, text = single.markdown, single.text
             else:
                 markdown = result.document.export_to_markdown(page_no=page.page_no)
                 text = result.document.export_to_text(page_no=page.page_no)
-            errors = [error.error_message for error in result.errors if error.page_no == page.page_no]
             if (options.model_spec.response_format == ResponseFormat.DOCLANG and prediction is not None
                     and (prediction.text.count("<doclang") > 1 or "<page_break" in prediction.text)):
                 # Docling takes only the first fragment and renumbers every location as page 1.
@@ -356,6 +359,7 @@ class DoclingVlm:
             streams = [png_stream(f"{execution.pdf.stem}-p{page}-r{region.order}.png", image)
                        for page, region, image in crops]
             results = list(assembly.converter.convert_all(streams, raises_on_error=False))
+            expected = [[1]] * len(crops)
         else:  # the PDF itself, this call's pages of it: Docling renders them under the cap
             pages = execution.pages
             if execution.batch:
@@ -364,5 +368,12 @@ class DoclingVlm:
             emit({"type": "phase", "name": "vlm", "total": pages[1] - pages[0] + 1 if pages else None})
             results = [assembly.converter.convert(execution.pdf, raises_on_error=False,
                                                   page_range=pages or DEFAULT_PAGE_RANGE)]
+            first, last = pages or (1, results[0].input.page_count)
+            expected = [list(range(first, last + 1))]
+        # A broken stream can abort a whole batch. Docling reports the error but omits those pages.
+        # Do not shift later records onto earlier inputs or hide the cause behind an ordinal assertion.
+        if [[page.page_no for page in result.pages] for result in results] != expected:
+            reasons = "; ".join(error.error_message for result in results for error in result.errors)
+            raise ConversionError(reasons or "Docling did not return the requested VLM pages")
         emit({"type": "phase", "name": "export", "total": None})
         return transcription_of(assembly.options, results, crops, offset, assembly.doclang)

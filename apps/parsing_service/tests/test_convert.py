@@ -506,6 +506,17 @@ def test_a_doctags_document_is_exported_per_page():
     assert doctags.markdown == "exported 1" and doctags.text == "text 1"  # a DocTags document is exported per page
 
 
+def test_missing_doclang_capture_keeps_the_failed_page_and_never_looks_complete():
+    options = vlm_options(MODELS["granite_docling_v2_2b"], URL, 1200)
+    failed = docling_result(status=ConversionStatus.FAILURE, errors=(STRAY_ERROR.model_copy(update={"page_no": 1}),))
+    failed.pages[0].predictions.vlm_response = None
+    outcome = transcription_of(options, [failed], None, doclang={})
+    assert outcome.incomplete == "page 1: backend down"
+    assert not outcome.pages[0].text and not outcome.pages[0].markdown
+    success = docling_result(status=ConversionStatus.SUCCESS, errors=(), stop_reason=VlmStopReason.END_OF_SEQUENCE)
+    assert transcription_of(options, [success], None, doclang={}).incomplete == "page 1: Missing DocLang page for VLM input"
+
+
 def test_transcription_of_puts_a_pages_error_on_its_record_and_the_backends_facts_in_the_header():
     outcome = transcription_of(MARKDOWN_OPTIONS, [docling_result()], None)
     assert outcome.pages[0].markdown == "# T\n\n76. First"

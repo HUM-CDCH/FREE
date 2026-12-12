@@ -314,6 +314,72 @@ def test_truncated_or_malformed_doclang_is_incomplete(tmp_path, fake, monkeypatc
     assert load_result(directory).manifest.status == "incomplete"
 
 
+@pytest.mark.parametrize("stream,reply,reason", [(False, "error", "HTTP 500"), (True, "error", "500"),
+                                                  (True, "cut", "stream disconnected")])
+def test_doclang_preserves_the_server_failure(tmp_path, fake, monkeypatch, stream, reply, reason):
+    from kei_exp.failures import should_retry
+
+    monkeypatch.setattr("docling.utils.api_image_request._RETRY_TOTAL", 0)
+    monkeypatch.setitem(fake.surya_replies, "<doclang>", [(DOCLANG, reply)])
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  stream=stream, result_dir=directory))
+    with pytest.raises(ConversionError, match=reason) as failure:
+        convert(execution, lambda _: None)
+    assert should_retry(failure.value) == (reply == "cut")
+    if not stream:  # Docling kept a failed page. A disconnected stream instead aborts the entire batch.
+        assert load_result(directory).manifest.status == "incomplete"
+
+
+def test_doclang_never_shifts_a_good_crop_onto_a_failed_input(tmp_path, fake, monkeypatch):
+    def fixed_crop(pages, numbers, dpi, **kwargs):
+        return ocr.whole_pages(pages, numbers, dpi)
+
+    monkeypatch.setattr(ocr, "cut_pages", fixed_crop)
+    monkeypatch.setitem(fake.surya_replies, "<doclang>", [(DOCLANG, "cut"), (DOCLANG, usage(10, 25))])
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), mask(), dpi=72)
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="auto",
+                                  stream=True, result_dir=tmp_path / "result"))
+    with pytest.raises(ConversionError, match="stream disconnected"):
+        convert(execution, lambda _: None)
+
+
+@pytest.mark.parametrize("extra", ["", "<text>Unlocated text</text>",
+                                    '<picture><location value="1"/><location value="1"/>'
+                                    '<location value="12"/><location value="12"/></picture>'],
+                         ids=["located", "coarse", "also a picture"])
+def test_hybrid_reads_an_unreadable_table_through_doclang(tmp_path, fake, monkeypatch, extra):
+    from dataclasses import replace
+    from kei_exp.transcription.types import PageRecord, Transcription
+
+    # Only the native layout detector and the vLLM server are stand-ins. Run the crop through Docling and
+    # publish the hybrid page: a missing location costs the crop its boxes, never its readable table.
+    block = {"label": "Table", "bbox": [20, 20, 240, 150], "error": True, "html": "<table></table>"}
+    native = PageRecord(page=1, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                        stop=None, capped=False, payload={"blocks": [block]}, stats={}, markdown="", text="",
+                        incomplete=None, source_page=1)
+    monkeypatch.setattr(ocr.TRANSCRIBERS["native"], "transcribe", lambda *_: Transcription({}, [native]))
+    monkeypatch.setattr(fake, "doclang", DOCLANG.replace("</doclang>", extra + "</doclang>"))
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = replace(resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                          result_dir=directory)), transcriber="hybrid", ocr_text=True, crop_dpi=144)
+    if "<picture>" in extra:
+        with pytest.raises(ocr.IncompleteConversionError, match="returned no table text"):
+            convert(execution, lambda _: None)
+        assert load_result(directory).manifest.status == "incomplete"
+        return
+    markdown = convert(execution, lambda _: None)
+    page = load_result(directory, require_complete=True).pages[1]
+    table, = [s for s in page.segments if "Anfora" in s.text]
+    assert table.crop == 1 and "1924" in table.text and markdown.count("Anfora") == 1
+    if extra:
+        assert table.extent == "input" and "Unlocated text" in table.text
+    else:
+        assert table.extent == "block" and table.label == "Table"
+
+
 def test_an_output_override_leaves_the_presets_pristine(fake):
     vlm_options(MODELS["nanonets_ocr2"], fake.url, 1200, max_output_tokens=128)
     assert vlm_options(MODELS["nanonets_ocr2"], fake.url, 1200).model_spec.max_new_tokens == 15000  # Presets stay pristine.
