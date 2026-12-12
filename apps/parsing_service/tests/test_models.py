@@ -1,7 +1,6 @@
-"""The model integration checks without a GPU or downloads: every VLM record's Docling run against a fake vLLM
-server, whole and streamed; the Surya adapter over a patched predictor; Surya's real client and RecognitionPredictor
-over canned outputs; the server launcher; the CLI's refusals. Every cut runs the layout model on CPU, so the module
-takes a couple of minutes. Every output and debug directory is under tmp_path: nothing lands in runs/ or scratch/."""
+"""GPU-free model checks. Exercise Docling over a fake vLLM server with whole and streamed responses, Surya over a
+patched predictor or a real client with canned responses, and the CLI's refusals. Only the optional scan fixture
+conversion needs layout weights on CPU. Outputs stay under tmp_path."""
 import json
 import re
 from base64 import b64decode
@@ -18,15 +17,31 @@ import pytest
 from PIL import Image
 
 from kei_exp.convert import main
+from kei_exp.kie import passages
 from kei_exp.kie.runner import convert
+from kei_exp.kie.stages import ocr
 from kei_exp.kie.stages.ocr import resolve
 from kei_exp.models import MODELS
+from kei_exp.pagefile import load_result
 from kei_exp.transcription.specs import VLM_SPECS
 from kei_exp.transcription.surya import ADVICE, KeptOutputs, _InferenceManager, where
 from kei_exp.transcription.types import ConversionError, RunParams
 from kei_exp.transcription.vlm import vlm_options
+from tests.helpers.pdfs import binary_pdf, mask
 
 VLM_RECORDS = [name for name in MODELS if name != "surya"]
+DOCLANG = (
+    '<doclang><heading level="2"><location value="32"/><location value="16"/><location value="256"/>'
+    '<location value="64"/>Kreis Heide</heading>'
+    '<text><location value="32"/><location value="80"/><location value="384"/><location value="128"/>'
+    'Grüße: 76. Adorf.</text>'
+    '<table><location value="32"/><location value="144"/><location value="480"/><location value="320"/>'
+    '<caption><location value="32"/><location value="128"/><location value="256"/><location value="144"/>'
+    'Tab. 1</caption>'
+    '<ched/>Reperto<ched/>Anno<nl/><fcel/>Anfora<fcel/>1924<nl/></table>'
+    '<page_footer><layer value="furniture"/><location value="224"/><location value="448"/>'
+    '<location value="288"/><location value="480"/>47</page_footer></doclang>'
+)
 
 
 class _Server(ThreadingHTTPServer):
@@ -48,6 +63,8 @@ class _Handler(BaseHTTPRequestHandler):
         text = "# Kreis Heide\n\nGrüße: 76. Adorf."
         if payload["model"] == MODELS["granite_docling"].repo:
             text = "<doctag><text><loc_0><loc_0><loc_500><loc_500>Grüße: 76. Adorf.</text></doctag>"
+        elif payload["model"] == MODELS["granite_docling_v2_2b"].repo:
+            text = fake.doclang
         else:
             text += "\n\n76. First site\n\n1. Find\n\n77. Second site"
         if payload["model"] == MODELS["infinity_parser"].repo:
@@ -110,6 +127,7 @@ class FakeVllm:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.finish_reason = "stop"
+        self.doclang = DOCLANG
         self.surya_replies: dict = {}  # prompt or colour -> successive HTTP responses, incl. attempts Surya retries
         self.token_seen = Event()  # set by the streaming sink on stream-early's first piece
         self.early_arrival: list[bool] = []  # whether the server saw that before it sent the rest
@@ -158,7 +176,7 @@ def test_each_vlm_record_converts_the_scan_and_refuses_a_truncated_output(model,
     payload = fake.requests[-1]
     assert payload["model"] == MODELS[model].repo and payload["max_tokens"] == 128
     assert payload["messages"][0]["content"][1]["text"] == vlm_options(MODELS[model], fake.url, 1200).model_spec.prompt
-    if model == "granite_docling":
+    if model in ("granite_docling", "granite_docling_v2_2b"):
         assert payload["skip_special_tokens"] is False
     else:
         assert "76. First site\n\n1. Find\n\n77. Second site" in markdown
@@ -170,6 +188,196 @@ def test_each_vlm_record_converts_the_scan_and_refuses_a_truncated_output(model,
     monkeypatch.setattr(fake, "finish_reason", "length")  # "stop" again at teardown
     assert exit_code(*argv) == 1, "Truncated output accepted"
     assert (output / f"{scan_pdf.stem}.md").read_text(encoding="utf-8") == markdown
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cut", ["none", "auto"])
+def test_granite_docling_v2_reads_the_selected_scan_and_publishes_located_evidence(
+        tmp_path, fake, monkeypatch, stream, cut):
+    # A real PDF and Docling pipeline. A fixed whole-page crop avoids downloading layout weights.
+    def fixed_crop(pages, numbers, dpi, *, layout_model, keep_margins):
+        assert keep_margins
+        return ocr.whole_pages(pages, numbers, dpi)
+
+    monkeypatch.setattr(ocr, "cut_pages", fixed_crop)
+    monkeypatch.setenv("KEI_OCR_REVISION", "test-revision")
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, pages=(2, 2), model="granite_docling_v2_2b", url=fake.url,
+                                  cut=cut, crop_dpi=144, max_image_size=300, stream=stream, result_dir=directory))
+    events = []
+    markdown = convert(execution, events.append)
+    payload = fake.requests[-1]
+    assert payload["model"] == "ibm-granite/granite-docling-v2-2b"
+    image, prompt = payload["messages"][0]["content"]
+    assert image["type"] == "image_url" and prompt == {"type": "text", "text": "<doclang>"}
+    assert payload["max_tokens"] == 16384 and payload["temperature"] == 0
+    assert payload["skip_special_tokens"] is False and payload["include_stop_str_in_output"] is True
+    assert payload["stop"] == ["</doclang>", "<|end_of_text|>"]
+    if stream:
+        assert "".join(e["text"] for e in events if e["type"] == "token" and e["page"] == 2) == DOCLANG
+    assert "## Kreis Heide" in markdown and "Anfora" in markdown and "1924" in markdown
+    assert all(value not in markdown for value in ("<doclang>", "<location", "47"))
+    loaded = load_result(directory, pages=[2], require_complete=True)
+    assert loaded.manifest.recipe["model"] == "granite_docling_v2_2b"
+    assert loaded.manifest.recipe["record"].get("keep_margins", False) == (cut == "auto")
+    assert loaded.manifest.recipe["ocr_revision"] == "test-revision"
+    assert loaded.manifest.tokens == {"input": 50, "output": 25}
+    heading, text, caption, table, footer = loaded.pages[2].segments
+    assert [(s.label, s.text) for s in (heading, text, footer)] == [
+        ("SectionHeader", "Kreis Heide"), ("Text", "Grüße: 76. Adorf."), ("PageFooter", "47")]
+    assert table.label == "Table" and "Anfora\t1924" in table.text and table.table is None
+    assert caption.label == "Caption" and caption.text == "Tab. 1" and "Tab. 1" not in table.text
+    assert caption.bbox_pt == pytest.approx((18.75, 50, 150, 56.25))
+    assert markdown.count("Tab. 1") == 1
+    evidence = passages.load(tmp_path)
+    assert not evidence.withheld and not evidence.order_issues
+    assert all(p.ocr and p.precision == "segment" for p in evidence.passages)
+    assert evidence.by_id("p2_s3").text == table.text and evidence.by_id("p2_s4").text == "47"
+    assert heading.extent == "block" and heading.bbox_pt == pytest.approx((18.75, 6.25, 150, 25))
+    if cut == "auto":  # 600 x 400 crop, shrunk for the request, still mapped through its original transform
+        assert heading.crop == 1 and heading.bbox_px == pytest.approx((37.5, 12.5, 300, 50))
+    else:
+        assert heading.crop is None and heading.bbox_px == heading.bbox_pt
+
+
+@pytest.mark.parametrize("cut", ["none", "auto"])
+def test_doclang_keeps_each_pages_geometry_when_multiple_inputs_share_a_batch(tmp_path, fake, monkeypatch, cut):
+    monkeypatch.setattr(ocr, "cut_pages", lambda pages, numbers, dpi, **_: ocr.whole_pages(pages, numbers, dpi))
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask((256, 512)), mask((512, 256)), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut=cut,
+                                  crop_dpi=144, result_dir=directory))
+    convert(execution, lambda _: None)
+    pages = load_result(directory, pages=[1, 2], require_complete=True).pages
+    for number, bbox in [(1, (16, 16, 128, 64)), (2, (32, 8, 256, 32))]:
+        heading = pages[number].segments[0]
+        assert heading.bbox_pt == pytest.approx(bbox)
+        assert heading.bbox_px == pytest.approx(tuple(v * 2 for v in bbox))
+        assert heading.crop == (number if cut == "auto" else None)
+
+
+@pytest.mark.parametrize("location", ["", '<location value="1"/>' * 4,
+                                      '<location value="0"/>' * 2 + '<location value="520"/>' * 2],
+                         ids=["missing", "zero area", "outside page"])
+def test_unlocated_doclang_text_keeps_the_whole_input_without_fabricating_boxes(tmp_path, fake, monkeypatch, location):
+    text = DOCLANG.replace("</doclang>", f"<text>{location}Unlocated text</text></doclang>")
+    monkeypatch.setattr(fake, "doclang", text)
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  result_dir=directory))
+    convert(execution, lambda _: None)
+    segment, = load_result(directory, require_complete=True).pages[1].segments
+    assert segment.extent == "input" and segment.bbox_px is None
+    assert all(part in segment.text for part in ("Kreis Heide", "Anfora", "47", "Unlocated text"))
+
+
+@pytest.mark.parametrize("coarse", [False, True])
+def test_doclang_keeps_printed_markers_captions_and_picture_text_but_no_model_description(
+        tmp_path, fake, monkeypatch, coarse):
+    location = '<location value="32"/><location value="16"/><location value="256"/><location value="64"/>'
+    reply = (f'<doclang><list class="ordered"><ldiv><marker>76.</marker></ldiv>{location}Adorf.</list>'
+             f'<picture>{location}<description>Generated image description</description>'
+             f'<caption>{location}Fig. 23</caption><text>{"" if coarse else location}Ostia</text></picture></doclang>')
+    monkeypatch.setattr(fake, "doclang", reply)
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  result_dir=directory))
+    markdown = convert(execution, lambda _: None)
+    segments = load_result(directory, require_complete=True).pages[1].segments
+    expected = ["76. Adorf.", "Fig. 23", "Ostia"]
+    for text in (markdown, " ".join(s.text for s in segments)):
+        assert all(part in text for part in expected) and "Generated image description" not in text
+    if coarse:
+        assert len(segments) == 1 and segments[0].extent == "input"
+    else:
+        assert [s.label for s in segments] == ["List-item", "Caption", "Text"]
+        assert [s.text for s in segments] == expected
+
+
+@pytest.mark.parametrize("text,finish", [(DOCLANG, "length"), (DOCLANG.removesuffix("</doclang>"), "stop"),
+                                         (DOCLANG + DOCLANG, "stop"),
+                                         (DOCLANG.replace("<table>", "<page_break/><table>"), "stop"),
+                                         ("<doclang><text>Broken</doclang>", "stop")])
+def test_truncated_or_malformed_doclang_is_incomplete(tmp_path, fake, monkeypatch, text, finish):
+    monkeypatch.setattr(fake, "doclang", text)
+    monkeypatch.setattr(fake, "finish_reason", finish)
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  max_output_tokens=128, result_dir=directory))
+    with pytest.raises(ocr.IncompleteConversionError):
+        convert(execution, lambda _: None)
+    assert fake.requests[-1]["max_tokens"] == 128
+    assert load_result(directory).manifest.status == "incomplete"
+
+
+@pytest.mark.parametrize("stream,reply,reason", [(False, "error", "HTTP 500"), (True, "error", "500"),
+                                                  (True, "cut", "stream disconnected")])
+def test_doclang_preserves_the_server_failure(tmp_path, fake, monkeypatch, stream, reply, reason):
+    from kei_exp.failures import should_retry
+
+    monkeypatch.setattr("docling.utils.api_image_request._RETRY_TOTAL", 0)
+    monkeypatch.setitem(fake.surya_replies, "<doclang>", [(DOCLANG, reply)])
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  stream=stream, result_dir=directory))
+    with pytest.raises(ConversionError, match=reason) as failure:
+        convert(execution, lambda _: None)
+    assert should_retry(failure.value) == (reply == "cut")
+    if not stream:  # Docling kept a failed page. A disconnected stream instead aborts the entire batch.
+        assert load_result(directory).manifest.status == "incomplete"
+
+
+def test_doclang_never_shifts_a_good_crop_onto_a_failed_input(tmp_path, fake, monkeypatch):
+    def fixed_crop(pages, numbers, dpi, **kwargs):
+        return ocr.whole_pages(pages, numbers, dpi)
+
+    monkeypatch.setattr(ocr, "cut_pages", fixed_crop)
+    monkeypatch.setitem(fake.surya_replies, "<doclang>", [(DOCLANG, "cut"), (DOCLANG, usage(10, 25))])
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), mask(), dpi=72)
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="auto",
+                                  stream=True, result_dir=tmp_path / "result"))
+    with pytest.raises(ConversionError, match="stream disconnected"):
+        convert(execution, lambda _: None)
+
+
+@pytest.mark.parametrize("extra", ["", "<text>Unlocated text</text>",
+                                    '<picture><location value="1"/><location value="1"/>'
+                                    '<location value="12"/><location value="12"/></picture>'],
+                         ids=["located", "coarse", "also a picture"])
+def test_hybrid_reads_an_unreadable_table_through_doclang(tmp_path, fake, monkeypatch, extra):
+    from dataclasses import replace
+    from kei_exp.transcription.types import PageRecord, Transcription
+
+    # Only the native layout detector and the vLLM server are stand-ins. Run the crop through Docling and
+    # publish the hybrid page: a missing location costs the crop its boxes, never its readable table.
+    block = {"label": "Table", "bbox": [20, 20, 240, 150], "error": True, "html": "<table></table>"}
+    native = PageRecord(page=1, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                        stop=None, capped=False, payload={"blocks": [block]}, stats={}, markdown="", text="",
+                        incomplete=None, source_page=1)
+    monkeypatch.setattr(ocr.TRANSCRIBERS["native"], "transcribe", lambda *_: Transcription({}, [native]))
+    monkeypatch.setattr(fake, "doclang", DOCLANG.replace("</doclang>", extra + "</doclang>"))
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = replace(resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                          result_dir=directory)), transcriber="hybrid", ocr_text=True, crop_dpi=144)
+    if "<picture>" in extra:
+        with pytest.raises(ocr.IncompleteConversionError, match="returned no table text"):
+            convert(execution, lambda _: None)
+        assert load_result(directory).manifest.status == "incomplete"
+        return
+    markdown = convert(execution, lambda _: None)
+    page = load_result(directory, require_complete=True).pages[1]
+    table, = [s for s in page.segments if "Anfora" in s.text]
+    assert table.crop == 1 and "1924" in table.text and markdown.count("Anfora") == 1
+    if extra:
+        assert table.extent == "input" and "Unlocated text" in table.text
+    else:
+        assert table.extent == "block" and table.label == "Table"
 
 
 def test_an_output_override_leaves_the_presets_pristine(fake):
@@ -628,7 +836,7 @@ def test_where_names_the_source_page_within_a_range():
     assert where(None, (10, 12), 2) == "page 2 (source page 11)" and where(None, None, 3) == "page 3"
 
 
-# --- The server launcher and the CLI's refusals -----------------------------------------------------------------------
+# --- The CLI's refusals --------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("flags", [["--model", "surya", "--max-image-size", "800"],
@@ -768,7 +976,6 @@ def transcribe_over_fake(fake, monkeypatch, execution, crops, replies):
 @pytest.mark.parametrize("stream", [False, True])
 def test_an_empty_recognition_after_suspect_text_is_incomplete_and_its_siblings_are_not(
         fake, monkeypatch, digital_pdf, tmp_path, stream):
-    from kei_exp.pagefile import load_result
     from kei_exp.result import Input, Inventory, Source, write_result
     from kei_exp.geometry import CropTransform
     from kei_exp.regions import Region

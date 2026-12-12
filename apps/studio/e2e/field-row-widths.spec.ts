@@ -618,11 +618,11 @@ test('the workspace refuses a project pilot while its description input is unfin
   await page.getByRole('button', { name: 'Edit description', exact: true }).click()
   await page.getByLabel('What one record is').fill('Unfinished description to retain.')
   await rail(page).getByRole('button', { name: 'Back to chat' }).click()
-  await rail(page).getByRole('button', { name: 'Try on 1 document', exact: true }).click()
-  await expect(rail(page).getByRole('alert')).toContainText('Save or Cancel the open edit first.')
-  expect(admissions).toBe(0)
+  await expect(rail(page).getByRole('button', { name: 'Try on 1 document', exact: true })).toBeDisabled()
+  await expect(rail(page).getByRole('status').filter({ hasText: 'Save or Cancel the open edit first.' })).toBeVisible()
   await openRailView(page, 'Template')
   await expect(page.getByLabel('What one record is')).toHaveValue('Unfinished description to retain.')
+  expect(admissions).toBe(0)
 })
 
 test('Move chooses one parent and position at the minimum rail width @deterministic', async ({ page }, testInfo) => {

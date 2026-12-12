@@ -33,13 +33,15 @@ DEFAULT_URL = os.environ.get("KEI_VLLM_URL", "http://localhost:8000/v1/chat/comp
 # content is an image placeholder no longer counts as text for a replaced block.
 # hybrid 4: repeated empty artwork can retry once with real page context; only text owned by the original
 # artwork is accepted. Surya full-page scans retain their previous policy.
+# hybrid 5: reject a table crop whose picture appears only in the Markdown export.
 # surya 1: OCR HTML exported as UTF-8; a guessed encoding could read superscripts (cm⁻¹) as Shift JIS.
 # surya 2: an input whose full-page generation produced looping or token-capped text and whose final recognition
 # holds no text (before artwork ownership filtering) is incomplete, not an empty success. Hybrid recipes record it.
 # native 5: a learned table grid must agree with native word alignment before it becomes canonical text.
 # native 6: retain native cells absorbed by pictures; exclude text wholly outside a PDF object's clip.
 # native 7: preserve text-clipping documents and visible glyphs even when their Unicode is space-like.
-TEXT_RULES: dict[str, int] = {"native": 7, "hybrid": 4, "surya": 2}
+# native 8: exclude a rejected table's rich fallback paragraphs before OCR, preserving its caption.
+TEXT_RULES: dict[str, int] = {"native": 8, "hybrid": 5, "surya": 2}
 # The RunParams fields each transcriber kind honours beyond pdf, model, url, cut, layout_model, crop_dpi, pages and
 # debug_dir: every adapter's `knobs`, and what the API lists per model without constructing an adapter.
 TRANSCRIBER_KNOBS: dict[str, frozenset[str]] = {
@@ -150,10 +152,10 @@ class PageRecord:
     output_tokens: int | None
     stop: str | None               # VLM stop reason; None for Surya
     capped: bool                   # the kept output used up its token cap
-    payload: dict                  # {"prediction": ...} for VLMs; Surya's blocks and image_bbox
+    payload: dict                  # VLM prediction, plus blocks and image_bbox for located DocLang or Surya
     stats: dict                    # extra page_stats event fields, exactly as rendered today; empty means no event
     markdown: str                  # this input's Markdown, whatever the outcome
-    text: str                      # plain text: block HTML through html_to_text, a DocTags export, a VLM's Markdown as is
+    text: str                      # block HTML through html_to_text, DocTags/DocLang export or a VLM's own Markdown
     incomplete: str | None         # why this input's output is not trustworthy; None when it is
     source_page: int | None        # the backend's page number for a whole page; None for a crop
     ocr: tuple["OcrRecord", ...] = ()  # hybrid supplements; each keeps its own engine space and render transform

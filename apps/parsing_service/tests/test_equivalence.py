@@ -1,4 +1,4 @@
-"""The version 4 writer writes what the version 3 writer wrote, on identical inputs (canonical evidence design §8).
+"""Compare the current writer with the version 3 writer on identical inputs (canonical evidence design §8).
 
 The golden outputs under tests/golden are the version 3 writer's, captured at e5ad72f from the replay of one
 recorded run and four hand-built cases. They now run over the committed synthetic eight-page PDF: its sha was
@@ -9,6 +9,7 @@ Markdown compared verbatim: non-ASCII text, a table block, whole pages under an 
 boxes, an errored block, a capped page and an all-blank cut are among the cases.
 """
 import json
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,7 @@ def played(request, recorded, recorded_digital_pdf, tmp_path) -> tuple[str, Repl
 
 
 @pytest.mark.parametrize("played", [*RECORDED, *cases()], indirect=True)
-def test_version_4_writes_what_version_3_wrote(played):
+def test_current_writer_preserves_the_version_3_content(played):
     case, run = played
     directory = run.execution.result_dir
     write_result(run.outcome, run.execution, run.inventory, run.source, ingest_digest=run.ingest_digest,
@@ -63,7 +64,10 @@ def test_version_4_writes_what_version_3_wrote(played):
     # The recipe names more library versions now (pypdfium2, pillow); compare the ones the golden names.
     recipe = {**manifest.recipe, "versions": {key: value for key, value in manifest.recipe["versions"].items()
                                                if key in golden["recipe"]["versions"]}}
-    assert recipe == {**golden["recipe"], "result_version": RESULT_VERSION, **rules}
+    # Replaying the same recorded blocks uses today's writer. Its recipe must name the installed Docling,
+    # while the original manifest and all page content remain the historical comparison.
+    versions = {**golden["recipe"]["versions"], "docling": version("docling")}
+    assert recipe == {**golden["recipe"], "result_version": RESULT_VERSION, "versions": versions, **rules}
     assert (manifest.status, manifest.incomplete, manifest.tokens, manifest.source_name, manifest.page_count,
             manifest.effective) == (golden["status"], golden["incomplete"], golden["tokens"], golden["source_name"],
                                     golden["page_count"], golden["effective"])

@@ -70,7 +70,17 @@ To deploy for production (Microsoft Entra sign-in, TLS, backups), see
 
 ## Models
 
-FREE uses models for two different jobs, and they're set up differently.
+**Text recognition** uses Surya by default for scans and for parts of digital
+PDFs that need OCR, including embedded images and unreadable text or tables.
+To serve [Granite Docling v2 2B](docs/operations/deployment.md#granite-docling-v2-ocr)
+on an NVIDIA GPU, run the following from the repository root.
+
+```bash
+FREE_GPU=required KEI_OCR_MODEL=granite_docling_v2_2b pnpm dev
+```
+
+Only one OCR model is served at a time. Changing it leaves the extraction
+servers and existing document revisions in place.
 
 **Extraction runs on vLLM.** The Parsing Service needs an OpenAI-compatible
 vLLM server, and it also uses vLLM's `/tokenize` endpoint. With a GPU,
@@ -106,7 +116,7 @@ Log in through Studio as described below; the worker shares that deployment logi
 selected model through isolated, tool-free Codex turns, keeping the existing durable extraction and review path.
 Codex has no preflight tokenizer: FREE uses an explicit conservative UTF-8 budget and checks the reported usage
 before accepting a reply. See the [Parsing Service's policy](apps/parsing_service/README.md#codex-extraction).
-OCR remains a separate service; native text PDFs need no OCR model.
+OCR remains a separate service. PDFs that can be read entirely from the text layer need no OCR model.
 
 **Extraction can use Claude Code the same way.** Create a token with `claude setup-token` and give the full model ID:
 

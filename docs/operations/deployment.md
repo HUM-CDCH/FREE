@@ -73,7 +73,7 @@ document-layout processing runs on CPU so it does not compete with the model
 servers for GPU memory.
 
 The first build installs the Python environment (about 6 GiB, plus build
-caches and image layers). The first GPU start downloads the Surya OCR weights,
+caches and image layers). The first GPU start downloads the selected OCR weights (Surya by default),
 `KEI_NUEXTRACT_MODEL` (default `numind/NuExtract3-FP8`, about 7 GB) and
 `KEI_EXTRACT_MODEL` (default `Qwen/Qwen3.8-27B-FP8`, about 31 GB) into the
 shared Hugging Face cache, which persists in a named volume. Allow enough disk
@@ -257,7 +257,7 @@ that its CUDA kernels or model architecture work. For extraction's
 `Qwen/Qwen3.8-27B-FP8` (the `qwen3_5` architecture), the image must also
 support that architecture and FP8 on the target GPU.
 
-The OCR server runs Surya 2 with its multi-token prediction (MTP) head,
+By default the OCR server runs Surya 2 with its multi-token prediction (MTP) head,
 `--speculative-config` with two speculative tokens, as surya-ocr's own vLLM
 launcher does. On GB10 with vLLM 0.31.0 the measurement showed:
 
@@ -273,7 +273,7 @@ pages. Enabling or disabling MTP is therefore an OCR server change
 ([OCR result reuse](#ocr-result-reuse)).
 
 `OCR_KV_CACHE_BYTES` (default 4G) sizes the OCR server's KV cache; with a cache
-size set, vLLM ignores `OCR_GPU_MEMORY_UTILIZATION`. The context is 24,576
+size set, vLLM ignores `OCR_GPU_MEMORY_UTILIZATION`. Surya's context is 24,576
 tokens with up to `OCR_MAX_NUM_SEQS` (default 4) simultaneous sequences. The
 same value sets the parsing processes' `SURYA_INFERENCE_PARALLEL`, so Surya
 sends no more requests at once than the server runs; otherwise a book's queued
@@ -314,8 +314,7 @@ production overlay. The normal launcher selects it after its GPU probe.
 
 `compose.nvfp4.yaml`, added after `compose.gpu.yaml`, replaces the
 instruction model with `nvidia/Qwen3.8-27B-NVFP4` and multi-token prediction.
-The service name, and so every client address, stays the same. This is the
-DGX Spark deployment's reasoning server. The overlay also sets the worker's
+The service name, and so every client address, stays the same. The overlay also sets the worker's
 `KEI_CATALOG_CHUNKS` to 3 instead of `NUEXTRACT_MAX_NUM_SEQS`: its 8G KV cache
 holds about 118k tokens, and four unified discovery windows of about 29k
 tokens at once fill it, so vLLM preempts them and the first window takes more
@@ -348,6 +347,44 @@ and memory variables of `compose.gpu.yaml` do not apply under it. To roll back,
 start with `compose.nvfp4.yaml` in its place and recreate `extraction_model`,
 `parsing_service`, `parsing_worker` and `studio`.
 
+### Granite Docling v2 OCR
+
+The optional [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
+server replaces Surya in the OCR role. The API and worker use the key
+`granite_docling_v2_2b`. This is independent of the instruction model used
+by the Pi coding agent and of NuExtract.
+
+1. Finish pending conversions before switching models. Set
+   `KEI_OCR_MODEL=granite_docling_v2_2b` and `FREE_GPU=required` in the
+   production `.env` or the development shell. Remove the previous
+   `KEI_OCR_REVISION` to take the overlay's default, or supply a fresh label
+   for a customized runtime.
+2. The launcher adds `compose.granite-docling.yaml` after `compose.gpu.yaml`.
+   With direct Compose commands, add `-f compose.granite-docling.yaml` after
+   `-f compose.gpu.yaml` and keep `-f compose.qwen4.yaml` if already in use.
+   The launcher does not add the Qwen4 overlay. The OCR overlay pins the
+   checkpoint and vLLM 0.35.0 image independently of `VLLM_IMAGE`, uses the
+   Transformers backend, and allows one image and 32,768 context tokens per
+   request. It retains the OCR server's cache and sequence budgets. Studio
+   budgets for sequential crops and streams.
+3. Before admitting scans, check that `/api/ingestion-models` on the internal
+   Parsing Service reports this key as both default and serving. Check a
+   representative scan on the target GPU, including the text, positions and
+   tables in the [canonical result](../../apps/parsing_service/README.md#granite-docling-v2-ocr).
+   Only one OCR model is served. A researcher who pinned Surya needs to clear
+   that choice or select the serving model in Studio.
+
+To restore Surya, finish pending conversions, remove the Granite overlay or
+unset the launcher's OCR model choice, restore the previous OCR revision and
+recreate the OCR server, parsing API, worker and Studio. Switching models does
+not rewrite earlier results. The Docling library version is also part of the
+parse fingerprint, including for native documents.
+
+`FREE_GPU=off` starts no model servers. To use an external OCR service with
+this mode, a deployment overlay must provide a reachable `KEI_VLLM_URL` to
+both parsing processes or make the service reachable as `ocr_model` on the
+application network. The base Compose file fixes that address internally.
+
 ### Sharing model servers between stacks
 
 A second stack on the host, such as a test stack beside production, can use the
@@ -359,10 +396,14 @@ network. A server defined in a host overlay joins it there, with the
 `compose.gpu.yaml` name it replaces as an alias (for example
 `aliases: [extraction_model]`). The using stack starts with `FREE_GPU=shared`,
 which loads `compose.use-models.yaml` in place of `compose.gpu.yaml`. That
-stack starts no model server, and only its parsing processes and Studio join
-`free-models`, so it cannot reach the provider's database or apps. Give it the
-provider's `KEI_EXTRACT_MODEL`, `KEI_NUEXTRACT_MODEL`, `OCR_MAX_NUM_SEQS` and
-`NUEXTRACT_MAX_NUM_SEQS`. Its requests queue on the provider's servers beside the
+stack starts no model server. Its parsing processes, Studio and, with the
+`eval` profile, `eval_watcher` join `free-models`. The provider's database
+and applications stay off that network. Match the provider's effective
+`KEI_EXTRACT_MODEL`, `KEI_NUEXTRACT_MODEL`, `KEI_OCR_MODEL`, `KEI_OCR_REVISION`
+and `NUEXTRACT_MAX_NUM_SEQS`. Match `OCR_MAX_NUM_SEQS` for Surya. For
+Granite Docling v2 set `OCR_MAX_NUM_SEQS=1` on the consuming stack so Studio
+uses the same deadline estimate as the providing stack.
+Its requests queue on the provider's servers beside the
 provider's own, and its OCR and extraction stop whenever those servers stop.
 Run one using stack per host. A second would answer the first one's service
 names on `free-models`.
@@ -656,7 +697,7 @@ The resolved production topology is:
 | Parsing Service API | `app`, port 8001 | none |
 | Parsing worker (DBOS) | `app`; no HTTP listener | none |
 | Phoenix | `app`, port 6006 | TCP 127.0.0.1:6006 (dashboard, through an SSH tunnel) |
-| Surya vLLM server (GPU overlay) | `app`, port 8000 | none |
+| OCR vLLM server (Surya or Granite Docling v2) | `app`, port 8000 | none |
 | NuExtract vLLM server (GPU overlay) | `app`, port 8000 | none |
 | Extraction vLLM server (GPU overlay) | `app`, port 8000 | none |
 

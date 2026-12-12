@@ -98,8 +98,8 @@ def list_extraction_models() -> dict:
 def list_ingestion_models() -> dict:
     """The OCR and layout models a new parse may run on, and the default per role; shaped like
     /api/extraction-models. An OCR model is `serving` only while the OCR server has it loaded, which is what this
-    listing observed, not a promise. Layout detectors run inside this service and are always selectable. A page with
-    a text layer uses neither."""
+    listing observed, not a promise. Layout detectors run inside this service and are always selectable. Native
+    text bypasses OCR except for artwork, undecodable glyphs and unreadable tables on hybrid pages."""
     _, served = loaded_model(VLLM_URL)
     return {
         "defaults": {"ocr": DEFAULT_OCR_MODEL, "layout": DEFAULT_LAYOUT_MODEL},

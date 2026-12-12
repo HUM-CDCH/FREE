@@ -126,6 +126,47 @@ run would lose its result.
 Root Compose runs the model servers. A configured model server is required for
 scanned OCR and Extraction; native parsing uses Docling locally.
 
+## Granite Docling v2 OCR
+
+The optional `granite_docling_v2_2b` record uses
+[IBM Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
+and Docling's DocLang preset. The older `granite_docling` still names the 258M
+DocTags model. The deployment defaults to Surya. See the
+[GPU configuration](../../docs/operations/deployment.md#granite-docling-v2-ocr)
+for the model server, including how to use it alongside Qwen4.
+
+To try a scanned PDF from this directory against an already running local
+server, use its chat completions URL. The Compose server is internal.
+
+```bash
+uv run --no-sync kei-exp scan.pdf --model granite_docling_v2_2b \
+  --url http://127.0.0.1:8000/v1/chat/completions --cut none \
+  --result-dir scratch/granite_docling_v2_2b/result
+```
+
+To check a server with a generated scan before sending any real documents,
+set `KEI_GRANITE_DOCLING_URL` to the same chat completions URL and run
+`uv run --no-sync pytest -q tests/test_granite_docling_live.py`. The test
+checks the served model ID, text, table contents and position on the PDF.
+
+Omit `--cut none` for layout-based crops. If those crops would leave a
+detected header or footer outside, the worker reads that page whole.
+For scans of facing pages, select **Scanned two-page spreads** in Studio
+to split the book pages before [planning crops](docs/ingest-cuts.md).
+The worker sends one image followed by `<doclang>`, with temperature 0 and
+up to 16,384 output tokens. Both streaming and ordinary requests keep special
+tokens and the closing tag. Docling exports the body as Markdown. The canonical segments
+include located headings, text, tables and printed headers and footers,
+mapped back to the original PDF. They keep printed captions and text inside
+pictures, excluding generated descriptions and classifications. If any text
+lacks a usable box, the whole input retains its text as a single coarse
+segment. An OCR table has no independently measured cells.
+Incomplete, unparseable or multi-page responses to one image fail the
+conversion. Native text and hybrid routing still follow the rules below.
+For the optional hybrid check, set `KEI_HYBRID_PDF` to an illustrated
+born-digital PDF, `KEI_HYBRID_OCR_URL` to the chat completions URL and
+`KEI_OCR_MODEL` to the matching record (defaults to `surya`).
+
 ## Article and Catalog review signals
 
 The review job is created when a completed Article or Catalog snapshot is
@@ -241,7 +282,7 @@ the support judgment is `unavailable` if there are Evidence links and
   one generation. Native Docling tables retain cells with row/column spans, raw
   parent-text offsets, and measured page boxes when available. Tables read by
   OCR stay coarse, without cells.
-  Native text rule 5 checks a learned grid against positioned PDF words: words on
+  Since native text rule 5, a learned grid is checked against positioned PDF words: words on
   one printed line must share a logical row, including rowspans. A contradictory
   grid with geometrically separated columns and populated cells on each line is
   rebuilt from the native lines;
@@ -269,7 +310,9 @@ the support judgment is `unavailable` if there are Evidence links and
   readable cells outside an OCR crop (its text printed as small images or
   outlines, a blank grid, or contradictory geometry that cannot be resolved from
   native words) keeps its block for its caption, and a hybrid run
-  OCRs its box as a `figure` crop read just after it. A caption that needs glyph
+  OCRs its box as a `figure` crop read just after it. Since native text rule 8,
+  a rejected grid's original paragraphs in a rich cell are excluded from both the
+  table HTML and the following blocks. A caption that needs glyph
   repair is OCR'd as text in the block's place instead, the table crop still
   following it. The crop counts as read only with a letter or digit inside a
   table cell and no picture in its read. That crop unread, a box of the table
@@ -544,7 +587,7 @@ Linux aarch64 included, keep PyPI's wheels.
 
 | Command after `pnpm --filter parsing-service` | Requirements and effects |
 | --- | --- |
-| `test` | Unit/contract checks; no PostgreSQL, container or model loading |
+| `test` | Unit/contract checks need no database or container. Supplying the optional catalogue scan also runs layout on CPU. |
 | `test:postgres` | Creates and drops guarded `free_test_parsing_*` databases on caller-provisioned PostgreSQL 17, including those for the durable replay mutation checks |
 | `test:durable-replay` | Replays six recorded extractions offline on disposable PostgreSQL 17 and compares SQL histories, snapshots and Studio exports byte for byte. Requires the locked Node workspace dependencies. |
 | `test:live-model` | Real Docling/layout conversions; model weights may download; no PostgreSQL |

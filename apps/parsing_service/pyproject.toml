@@ -8,7 +8,9 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "docling>=2.127.0",
+    "docling>=2.158.0",
+    # whole_page_renders mirrors this parser's inherited CropBox and Rotate handling.
+    "docling-parse>=7.29.1",
     "fastapi>=0.141.1",
     "filelock>=3",
     "ftfy>=6.2",
@@ -42,7 +44,7 @@ link-mode = "copy"
 # docling's rapidocr wants opencv-python while surya-ocr wants the headless
 # build. Both wheels unpack into the same cv2/ package, so whichever installs
 # last leaves a mixed module that fails to import. Keep only the headless one.
-override-dependencies = ["opencv-python; sys_platform == 'never'"]
+exclude-dependencies = ["opencv-python"]
 
 # Layout and native parsing run on the CPU (cut.py) and OCR goes to a model server, so on Linux x86_64 torch comes
 # from PyTorch's CPU index instead of PyPI's CUDA build and its NVIDIA libraries. Other platforms keep PyPI's wheels.

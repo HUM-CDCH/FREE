@@ -13,6 +13,8 @@ The standalone default assumes one concurrent OCR request; GPU/model overlays
 pass their `OCR_MAX_NUM_SEQS` (default four) to Studio as
 `FREE_PARSING_OCR_PARALLEL`. The Codex overlay pins this value and the worker's
 OCR client concurrency to one, regardless of the OCR server's capacity.
+The [Granite Docling v2 overlay](deployment.md#granite-docling-v2-ocr)
+budgets for one request at a time because cuts and streams run sequentially.
 A single-request deployment starts with a
 40-minute minimum and increases the budget for larger or slower documents.
 The admitted deadline survives a worker restart. For long parsing runs, avoid
@@ -52,8 +54,15 @@ leave the running application intact; a failed migration prevents startup.
 On the first run, building the Python image and, with a GPU, downloading the
 models can take several minutes. The model cache is persistent. The model
 servers run only with the GPU overlay (`compose.gpu.yaml`); without it (no GPU,
-or `FREE_GPU=off`) only native PDFs parse. See the README's
-[Run](../../README.md#run) section.
+or `FREE_GPU=off`) only PDFs that need no OCR parse unless a model server
+is provided separately. See the README's [Run](../../README.md#run) section.
+
+For Granite Docling v2 in place of Surya, set the variables in the launching
+shell. Local development ignores the root deployment `.env` for this choice.
+
+```bash
+FREE_GPU=required KEI_OCR_MODEL=granite_docling_v2_2b pnpm dev
+```
 
 Open **https://localhost:8443/free**. Signing in runs the OIDC authorization
 code flow against the local `mock-oidc` service (see below); the local
@@ -298,8 +307,10 @@ entry point.
 Run the release gates on Linux. On Windows, use a checkout and dependencies inside WSL 2 for the unit, safety, service and durable replay suites. The worker uses POSIX file locks, and the sealed replay compares PDF geometry produced by the Linux build.
 
 `pnpm test` is the fast unit/static aggregate. It does not require a running
-FREE stack, PostgreSQL, a browser, or a live model. Run the other checks
-deliberately according to their infrastructure and mutation boundaries:
+FREE stack, PostgreSQL, a browser, or a live model server. If you supply a
+scan via `PARSING_FIXTURE_DIR`, its optional CPU layout tests need model
+weights. Run the other checks according to their infrastructure and
+mutation boundaries.
 
 | Command | Requirements and effects |
 | --- | --- |

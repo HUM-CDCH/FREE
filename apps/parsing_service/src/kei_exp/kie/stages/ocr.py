@@ -424,9 +424,10 @@ def run(execution: Execution, emit: Emit = print_event, *, book: BookPages | Non
                 assert execution.crop_dpi is not None
                 numbers = book.numbers_in(execution.pages) if book is not None else list(range(first, last + 1))
                 if execution.cut == "auto":
-                    assert execution.layout_model is not None
+                    assert execution.layout_model is not None and execution.model is not None
                     emit({"type": "phase", "name": "cut", "total": len(numbers)})
-                    produced = cut_pages(pages, numbers, execution.crop_dpi, layout_model=execution.layout_model)
+                    produced = cut_pages(pages, numbers, execution.crop_dpi, layout_model=execution.layout_model,
+                                         keep_margins=MODELS[execution.model].keep_margins)
                 else:
                     produced = whole_pages(pages, numbers, execution.crop_dpi)
                 plans = []

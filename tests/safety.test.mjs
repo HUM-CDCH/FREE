@@ -273,6 +273,54 @@ test('production: the Qwen4 overlay replaces the instruction model, its image an
   assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
 })
 
+test('Granite Docling v2 changes only OCR alongside the default or the Pi instruction server', () => {
+  const environment = {
+    ...completeProductionEnvironment('/tmp/free-test-client.pem'), OCR_MAX_NUM_SEQS: '3', KEI_OCR_REVISION: '',
+  }
+  for (const instruction of [[], ['-f', 'compose.qwen4.yaml']]) {
+    const base = ['-f', 'compose.gpu.yaml', ...instruction]
+    const before = renderProductionCompose(environment, base).services
+    const after = renderProductionCompose(environment, [...base, '-f', 'compose.granite-docling.yaml']).services
+    for (const name of ['extraction_model', 'nuextract_model']) assert.deepEqual(after[name], before[name])
+    const { command, image } = after.ocr_model
+    assert.deepEqual(after.ocr_model, { ...before.ocr_model, command, image })
+    assert.equal(image, 'vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56')
+    const flag = name => command[command.indexOf(name) + 1]
+    assert.equal(command[0], 'ibm-granite/granite-docling-v2-2b')
+    assert.equal(flag('--revision'), '1188de9c73d1944d15bbd03ea8691fffe9d1ac09')
+    assert.equal(flag('--model-impl'), 'transformers')
+    assert.equal(flag('--max-model-len'), '32768')
+    assert.equal(flag('--max-num-batched-tokens'), '16384')
+    assert.equal(flag('--max-num-seqs'), '3')
+    assert.deepEqual(JSON.parse(flag('--limit-mm-per-prompt')), { image: 1 })
+    assert.equal(command.includes('--trust-remote-code'), false)
+    assert.equal(command.includes('--speculative-config'), false)
+    for (const name of ['parsing_service', 'parsing_worker']) {
+      assert.deepEqual(after[name].environment, {
+        ...before[name].environment,
+        KEI_OCR_MODEL: 'granite_docling_v2_2b',
+        KEI_OCR_REVISION: 'granite-docling-v2-2b-1188de9c73d1-vllm-0.35.0-626d4b152473',
+      })
+    }
+    assert.deepEqual(after.studio.environment, { ...before.studio.environment, FREE_PARSING_OCR_PARALLEL: '1' })
+  }
+})
+
+test('the development launcher pairs Granite OCR with the operator’s revision in both parsing processes', () => {
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  const environment = {
+    ...process.env, FREE_GPU: 'required', KEI_EXTRACT_PROVIDER: '', KEI_OCR_MODEL: 'granite_docling_v2_2b',
+    KEI_OCR_REVISION: 'granite-test-runtime',
+  }
+  const gpu = parsingGpuComposeArguments(environment, () => ({ status: 0, stdout: 'GPU 0: NVIDIA' }))
+  const { services } = renderDevelopmentCompose(profile, null, environment, gpu)
+  assert.equal(services.ocr_model.command[0], 'ibm-granite/granite-docling-v2-2b')
+  for (const name of ['parsing_service', 'parsing_worker']) {
+    assert.equal(services[name].environment.KEI_OCR_MODEL, environment.KEI_OCR_MODEL)
+    assert.equal(services[name].environment.KEI_OCR_REVISION, environment.KEI_OCR_REVISION)
+  }
+})
+
 test('production tracing: enabled by default with content capture off', () => {
   const config = renderProductionCompose({
     ...completeProductionEnvironment('/tmp/free-test-client.pem'),
