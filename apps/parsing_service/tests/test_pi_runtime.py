@@ -117,7 +117,15 @@ def test_ocr_table_rows_keep_one_address_and_count_toward_the_line_limit(tmp_pat
     assert (tmp_path / "pages-002-002.txt").read_text(encoding="utf-8").endswith("@3 Next\n")
 
 
-def test_native_table_row_breaks_preserve_cell_slices_and_canonical_text(tmp_path):
+def test_ocr_table_exceeding_pi_read_line_limit_stays_on_one_page(tmp_path):
+    table = replace(passages(["\n".join(["a"] * runtime._PI_READ_MAX_LINES)])[0], label="Table", ocr=True)
+    ws = runtime.ArticleWorkspace.build(tmp_path, evidence([table]))
+    assert ws.oversized_files == ("pages-001-001.txt",)
+    assert ws.file_pages == {"pages-001-001.txt": [1]}
+
+
+@pytest.mark.parametrize("label", ["Table", "Text"])
+def test_native_table_row_breaks_preserve_cell_slices_and_canonical_text(tmp_path, label):
     from kei_exp.pagefile import PageTable, TableCell
 
     text = "Å\r\nβ\rγ\nδ"
@@ -127,12 +135,13 @@ def test_native_table_row_breaks_preserve_cell_slices_and_canonical_text(tmp_pat
         for i, start in enumerate((0, 3, 5, 7))
     ]
     grid = PageTable(rows=4, columns=1, cells=cells, producer="docling")
-    table = replace(passages([text])[0], label="Table", table=grid)
+    table = replace(passages([text])[0], label=label, table=grid)
     src = evidence([table])
     ws = runtime.ArticleWorkspace.build(tmp_path, src)
     assert ws.has_tables
     content = (tmp_path / "pages-001-001.txt").read_bytes().decode("utf-8")
-    assert content == "=== Page 1 ===\n@1 [Table cells r0_c0[0:1] r1_c0[3:4] r2_c0[5:6] r3_c0[7:8]] Å \nβ\nγ\nδ\n"
+    tag = "Table " if label == "Table" else ""
+    assert content == f"=== Page 1 ===\n@1 [{tag}cells r0_c0[0:1] r1_c0[3:4] r2_c0[5:6] r3_c0[7:8]] Å \nβ\nγ\nδ\n"
     rendered = content.split("]] ", 1)[1].removesuffix("\n")
     assert len(rendered) == len(text)
     tools = runtime.SourceTools(src)
@@ -581,6 +590,7 @@ def test_build_system_prompt_matches_r3_delivery_instructions():
     assert "or update `array[i]`" not in prompt
     assert "hanging-indented" in prompt and "[+Kpt]" in prompt
     assert "Value grammar:" in prompt
+    assert "Table rows continue under the same block ID" in prompt
     assert "`@N/r{row}_c{col}`" in prompt
     assert "never pass a whole-paragraph `@N` for a short inline field" in prompt
     assert "`@N..M||suffix`" in prompt and "`@N[a:b]`" in prompt
@@ -854,6 +864,8 @@ def test_pi_read_and_save_from_a_later_ocr_table_row(tmp_path):
                          "arguments": {"items": [{"path": "year", "value": "@1|2001"}]}}]},
         {"text": "Done."},
     ]
+    if shutil.which("rg"):
+        turns.insert(1, {"tool_calls": [{"id": "find_row", "name": "grep", "arguments": {"pattern": "Amphora"}}]})
     with _MockOpenAIServer(lambda turn, _body: turns[turn]) as server:
         lease = Lease(schema_nodes=[{"id": "year", "name": "year", "type": "integer"}], passages_list=[table])
         lease.state["effective"]["models"]["fields"]["url"] = f"{server.base_url}/chat/completions"
@@ -861,10 +873,15 @@ def test_pi_read_and_save_from_a_later_ocr_table_row(tmp_path):
 
     read, = [m["content"] for m in server.requests[1]["messages"] if m["role"] == "tool"]
     assert f"@1 [Table] {text}" in read
+    if shutil.which("rg"):
+        grep = [m["content"] for m in server.requests[2]["messages"] if m["role"] == "tool"][-1]
+        assert "pages-001-001.txt:4:" in grep and "Amphora\t2001" in grep and "1987" not in grep
     assert result["records"][0]["year"] == 2001
     producer = lease.latest["values"][0]["evidence"][0]["producer"]
     assert producer["segment"] == table.id
     assert producer["location"]["raw"] == "2001"
+    span, = producer["location"]["spans"]
+    assert (span["segment"], span["start"], span["end"]) == (table.id, text.index("2001"), len(text))
 
 
 @pytest.mark.slow

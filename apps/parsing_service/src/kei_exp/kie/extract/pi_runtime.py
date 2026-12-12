@@ -58,10 +58,8 @@ def worker(work_dir: Path | str, *, home_dir: Path | str | None = None):
     node_dir = os.path.dirname(node)
     base_path = os.environ.get("PATH", "")
     path_value = node_dir if not base_path else f"{node_dir}{os.pathsep}{base_path}"
-    env = {
-        k: v for k, v in os.environ.items()
-        if k in ("SystemRoot", "COMSPEC", "PATHEXT", "WINDIR")
-    }
+    # Windows iterates keys in uppercase, but lookup is case-insensitive. Node needs SystemRoot to start.
+    env = {key: os.environ[key] for key in ("SystemRoot", "COMSPEC", "PATHEXT", "WINDIR") if key in os.environ}
     env.update({
         "HOME": str(home_dir or work_dir),
         "PATH": path_value,
