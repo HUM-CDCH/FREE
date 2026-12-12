@@ -222,6 +222,8 @@ def test_native_table_row_breaks_preserve_cell_slices_and_canonical_text(tmp_pat
     for cell in cells:
         assert rendered[cell.start:cell.end] == cell.text
         assert tools.extract(table.id, cell=cell.cell_id)["raw"] == [cell.text]
+    with pytest.raises(ValueError, match="range overlaps a table cell"):
+        pi_values.select_pi_pointer(f"@1[0:{len(text)}]", tools)
     assert table.text == text
 
 
@@ -665,7 +667,8 @@ def test_build_system_prompt_matches_r3_delivery_instructions():
     assert "hanging-indented" in prompt and "[+Kpt]" in prompt
     assert "Value grammar:" in prompt
     assert "Table rows continue under the same block ID" in prompt
-    assert "For text across cells use `@N[a:b]` or `@N|first|last`" in prompt
+    assert "without `cells`, use `@N|exact` for a single value or `@N[a:b]` with both offsets" in prompt
+    assert "select one cell at a time with `@N/r{row}_c{col}`" in prompt
     assert "`@N/r{row}_c{col}`" in prompt
     assert "never pass a whole-paragraph `@N` for a short inline field" in prompt
     assert "`@N..M||suffix`" in prompt and "`@N[a:b]`" in prompt
@@ -924,6 +927,31 @@ def test_apply_save_batch_verbatim_string_exact_substring_scalar_and_append():
     assert links_by_path[("records", 0, "periods", 1)]["location"]["spans"] == [
         {"segment": src.passages[1].id, "start": 0, "end": 8}
     ]
+
+
+def test_gridless_save_uses_original_offsets_across_cells():
+    raw = "\n\nCup\t\n1987\t\n\n\n\nAmphora\t\n2001"
+    table = replace(passages([raw])[0], label="Table", ocr=True)
+    schema = Schema.model_validate({
+        "recordDescription": "Article",
+        "recordScope": "document",
+        "schemaNodes": [{"id": "r", "name": "row", "type": "verbatim-string"}],
+    })
+    compiler = ArticleCompiler(schema, evidence([table]))
+    start, end = raw.index("Amphora"), len(raw)
+    item = {"path": "row", "value": f"@1[{start}:{end}]"}
+    saved = compiler.apply({}, compiler.restore({}), [item])
+    assert not saved.errors
+    assert saved.compiled.fields == {"row": "Amphora\t\n2001"}
+    link, = saved.compiled.links
+    assert link["location"]["spans"] == [{"segment": table.id, "start": start, "end": end}]
+
+    for invalid in (
+        {"path": "row", "value": "Amphora\t 2001", "sources": ["@1"]},
+        {"path": "row", "value": "@1|Amphora|2001"},
+    ):
+        rejected = compiler.apply({}, compiler.restore({}), [invalid])
+        assert 0 in rejected.errors and not rejected.changed
 
 
 @pytest.mark.slow

@@ -499,13 +499,13 @@ def build_system_prompt(
         "Value grammar:\n"
         "Pages start with `=== Page P ===`; blocks start with `@N text` (`[Tag]` for non-body labels like `[Title]`/`[SectionHeader]`/`[Table]`; `[+Kpt]` hanging-indented continuation; `@N [furniture]` auto-skipped by ranges).\n"
         "Table rows continue under the same block ID until the next block or page header.\n"
-        "Spacing between cells can differ from the source. For text across cells use `@N[a:b]` or `@N|first|last`.\n"
-        "ALWAYS pass `@N` / `@N..M` (or `range` for >10 blocks) directly as `value` (omit `sources`) for any field matching a whole block or multi-block span.\n"
-        "ONLY use `{\"value\": \"<exact verbatim substring>\", \"sources\": [\"@N\"]}` (or `@N|first|last`) when extracting a short inline fragment embedded inside a longer paragraph/block (never copy a whole block as a literal, and never pass a whole-paragraph `@N` for a short inline field):\n"
+        "For `[Table]` without `cells`, use `@N|exact` for a single value or `@N[a:b]` with both offsets across cells. Displayed spacing may differ from the source.\n"
+        "For non-table text, ALWAYS pass `@N` / `@N..M` (or `range` for >10 blocks) directly as `value` (omit `sources`) for any field matching a whole block or multi-block span.\n"
+        "ONLY use `{\"value\": \"<exact verbatim substring>\", \"sources\": [\"@N\"]}` (or `@N|first|last` for prose) when extracting a short inline fragment embedded inside a longer paragraph/block (never copy a whole block as a literal, and never pass a whole-paragraph `@N` for a short inline field):\n"
         "- `@N` whole block; `@N..M` range (auto-skips furniture); `@N[a:b]`, `@N[a:]..M`, `@N..M[:b]` code-point slices.\n"
         "- `@N|exact`, `@N|prefix|`, `@N..M||suffix`, `@N..M|first|last` exact boundaries (<=96 chars).\n"
         + (
-            "- `@N/r{row}_c{col}` (with optional `|exact` or `|first|last`) selects a table cell (`cells r0_c0[...]`).\n"
+            "- For blocks listing `cells r0_c0[...]`, select one cell at a time with `@N/r{row}_c{col}` (optional `|exact` or `|first|last` within that cell).\n"
             if has_tables else ""
         )
         + "- `{\"value\": <literal>, \"sources\": [\"@N...\"]}` for normalized/inferred/derived fields (dates, enums, language, summaries) or exact verbatim substrings on `verbatim-string` (must match `@N` verbatim; `@@` escapes `@` on non-verbatim strings only).\n"
