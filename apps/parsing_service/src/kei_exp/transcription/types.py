@@ -228,3 +228,48 @@ def html_to_text(html: str) -> str:
     parser.feed(html)
     parser.close()
     return "".join(parser.parts).rstrip()
+
+
+class _TableView(_TextOf):
+    """Remember formatting whitespace between table tags, keeping cell content and row ends intact."""
+
+    STRUCTURE = frozenset({"table", "caption", "tr", "td", "th"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stack: list[str] = []
+        self.has_rows = False
+        self.padding: list[int] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.STRUCTURE:
+            self.stack.append(tag)
+        super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.STRUCTURE:
+            if not self.stack or self.stack.pop() != tag:
+                raise ValueError("unbalanced table")
+            if tag == "tr":
+                self.has_rows = True
+        super().handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self.stack and self.stack[-1] in ("table", "tr") and not data.strip(" \t\r\n\f"):
+            self.padding.append(len(self.parts))
+        super().handle_data(data)
+
+
+def table_row_view(html: str, text: str) -> str:
+    """Use HTML only to locate indentation in the exact stored text. One space per code point keeps offsets."""
+    parser = _TableView()
+    try:
+        parser.feed(html)
+        parser.close()
+    except (ValueError, AssertionError):  # HTMLParser also rejects invalid marked sections.
+        return text
+    if parser.stack or not parser.has_rows or "".join(parser.parts).rstrip() != text:
+        return text
+    for index in parser.padding:
+        parser.parts[index] = " " * len(parser.parts[index])
+    return "".join(parser.parts)[:len(text)]

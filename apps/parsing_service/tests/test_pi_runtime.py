@@ -117,6 +117,58 @@ def test_ocr_table_rows_keep_one_address_and_count_toward_the_line_limit(tmp_pat
     assert (tmp_path / "pages-002-002.txt").read_text(encoding="utf-8").endswith("@3 Next\n")
 
 
+def test_surya_table_layout_uses_rows_from_the_saved_block(digital_pdf, tmp_path):
+    from kei_exp.kie.passages import load
+    from kei_exp.result import Source, write_result
+    from kei_exp.transcription.types import Transcription
+    from tests.helpers.synthetic import block, execution, record, three_crops
+
+    html = ('<table border="1">\n<tr>\n<td>Reperto</td>\n<td>Anno</td>\n</tr>\n'
+            '<tr>\n<td>Anfora</td>\n<td>1924</td>\n</tr>\n<tr>\n<td>Moneta</td>\n<td>1931</td>\n</tr>\n</table>')
+    raw = "\n\nReperto\t\nAnno\t\n\n\n\nAnfora\t\n1924\t\n\n\n\nMoneta\t\n1931"
+    job = execution(digital_pdf, tmp_path)
+    _, inventory = three_crops()
+    result = Transcription({}, [
+        record(1, blocks=[block((0, 0, 200, 200), html, "Table")], text=raw),
+        record(2, blocks=[]), record(3, blocks=[block((0, 0, 100, 100), "After")]),
+    ])
+    write_result(result, job, inventory, Source.of(job), ingest_digest=None, directory=job.result_dir)
+    src = load(tmp_path)
+    table, after = src.passages
+    ws = runtime.ArticleWorkspace.build(tmp_path, src, max_lines=7)
+    assert ws.file_pages == {"pages-001-002.txt": [1, 2]}
+    body = (tmp_path / "pages-001-002.txt").read_text(encoding="utf-8")
+    shown = body.split("@1 [Table] ", 1)[1].split("\n=== Page 2 ===", 1)[0]
+    assert [row.split() for row in shown.splitlines()] == [
+        ["Reperto", "Anno"], ["Anfora", "1924"], ["Moneta", "1931"],
+    ]
+    assert table.text == raw and after.text == "After"
+    assert len(shown) == len(raw)
+    for word in raw.split():
+        assert shown.index(word) == raw.index(word)
+
+
+def test_ocr_table_keeps_printed_cell_breaks_and_discards_only_tag_indentation():
+    from kei_exp.transcription.types import html_to_text
+
+    html = ("<table>\r\n<tr>\n<th>Å &amp; B<br>2</th>\r\n<th>Year</th>\n</tr>\n"
+            "<tr><td>red\nclay</td><td>1924</td></tr></table>")
+    raw = html_to_text(html)
+    shown = runtime._workspace_table_text(raw, html)
+    assert shown.splitlines() == ["   Å & B", "2\t  Year\t ", " red", "clay\t1924"]
+    assert shown.index("1924") == raw.index("1924")
+
+
+@pytest.mark.parametrize("html", [
+    "<table>\n<tr><td>different text</td></tr></table>",
+    "<table>\n<tr><td>Key</td></tr>",
+    "<table>\n<tr><td>Key</tr></table>",
+    "<table>\nKey</table>",
+])
+def test_unverified_html_cannot_override_the_ocr_text(html):
+    assert runtime._workspace_table_text("\nKey", html) == "\nKey"
+
+
 def test_ocr_table_exceeding_pi_read_line_limit_stays_on_one_page(tmp_path):
     table = replace(passages(["\n".join(["a"] * runtime._PI_READ_MAX_LINES)])[0], label="Table", ocr=True)
     ws = runtime.ArticleWorkspace.build(tmp_path, evidence([table]))
@@ -852,12 +904,18 @@ def test_apply_save_batch_verbatim_string_exact_substring_scalar_and_append():
 
 
 @pytest.mark.slow
-def test_pi_read_and_save_from_a_later_ocr_table_row(tmp_path):
+@pytest.mark.parametrize("indented", [False, True])
+def test_pi_read_and_save_from_a_later_ocr_table_row(tmp_path, indented):
     if shutil.which("node") is None:
         pytest.skip("node binary is required for the Pi session")
 
     text = "Object\tYear\nCup\t1987\nAmphora\t2001"
-    table = replace(passages([text])[0], label="Table", ocr=True)
+    html = None
+    if indented:
+        html = ("<table>\n<tr>\n<th>Object</th>\n<th>Year</th>\n</tr>\n"
+                "<tr>\n<td>Cup</td>\n<td>1987</td>\n</tr>\n<tr>\n<td>Amphora</td>\n<td>2001</td>\n</tr>\n</table>")
+        text = "\n\nObject\t\nYear\t\n\n\n\nCup\t\n1987\t\n\n\n\nAmphora\t\n2001"
+    table = replace(passages([text])[0], label="Table", ocr=True, table_html=html)
     turns = [
         {"tool_calls": [{"id": "read_rows", "name": "read", "arguments": {"path": "pages-001-001.txt"}}]},
         {"tool_calls": [{"id": "save_year", "name": "save",
@@ -872,10 +930,11 @@ def test_pi_read_and_save_from_a_later_ocr_table_row(tmp_path):
         result = runtime.run_article(lease, lease.source, lease.selection, run_dir=tmp_path)
 
     read, = [m["content"] for m in server.requests[1]["messages"] if m["role"] == "tool"]
-    assert f"@1 [Table] {text}" in read
+    shown = "  Object\t Year\t \n  Cup\t 1987\t \n  Amphora\t 2001" if indented else text
+    assert f"@1 [Table] {shown}" in read
     if shutil.which("rg"):
         grep = [m["content"] for m in server.requests[2]["messages"] if m["role"] == "tool"][-1]
-        assert "pages-001-001.txt:4:" in grep and "Amphora\t2001" in grep and "1987" not in grep
+        assert "pages-001-001.txt:4:" in grep and shown.splitlines()[-1].strip() in grep and "1987" not in grep
     assert result["records"][0]["year"] == 2001
     producer = lease.latest["values"][0]["evidence"][0]["producer"]
     assert producer["segment"] == table.id
