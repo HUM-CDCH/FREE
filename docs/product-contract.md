@@ -229,8 +229,21 @@ transaction, or none of them. The Parsing Service's worker runs each attempt
 (`extractDurableV1`) on the Extraction's current pinned input selection and
 calls only the deployment's extraction models; Model Connections, Capability
 Routes and researchers' keys never reach it. An Extraction has no overall
-deadline; each chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
+deadline; each reference chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
 seconds for its reply, or for the next piece of a streamed discovery or structured field reply. During a streamed field call, Studio shows growing text and marks each completed field in a read-only preview. Review and export use published snapshots.
+
+The opt-in Pi Article experiment uses the same canonical source, retained-value,
+Review and export contracts. Pi owns its session, workspace reading, provider,
+32K compaction, and built-in retries, using Node's fixed 300-second HTTP idle
+limit rather than `KEI_EXTRACT_TIMEOUT`; DBOS owns recovery of the attempt step.
+Each start creates a fresh session journal under the durable source run, while
+accepted application state and researcher decisions retain their identities in
+PostgreSQL without journal reopening, `flock` locking, or custom reading/propose/finish
+tools. Natural completion records unsaved fields as absent unless zero pages were
+opened and nothing was saved, which fails the attempt. This experimental admission
+does not replace Studio's reference Article or Catalog methods. Its model
+derivations are readings for Review, not independent semantic verification
+([ADR 0050](adr/0050-native-pi-article-session.md)).
 
 A deployment may select the Codex CLI ([ADR 0021](adr/0021-deployment-owned-codex-extraction.md)) for both extraction roles using its own operator login, with no researcher
 key or Model Connection entering the worker. It uses the same admission, captures, checkpoints, evidence and

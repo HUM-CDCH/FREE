@@ -396,3 +396,116 @@ class SourceTools:
                 "excluded": [p.id for p in passages if p.id in excluded],
                 "before": self._context(selected[0], spans[0]["start"], -1, cell),
                 "after": self._context(selected[-1], spans[-1]["end"], 1, cell)}
+
+    def _citation_scopes(self, citation):
+        """Yield (passage, base_abs, text, cell_or_None) exact search scopes for one validated citation."""
+        table_passage = citation.get("table_passage")
+        if table_passage is not None:
+            if table_passage.status != "ok":
+                raise ValueError("cited table is unreadable")
+            if table_passage.table is None:
+                yield table_passage, 0, table_passage.text, None
+                return
+            at = 0
+            for cell in sorted(table_passage.table.cells, key=lambda c: (c.start, c.end)):
+                if cell.start < at or cell.end > len(table_passage.text) or table_passage.text[cell.start:cell.end] != cell.text:
+                    raise ValueError("cell disagrees with source")
+                if at < cell.start:
+                    yield table_passage, at, table_passage.text[at:cell.start], None
+                yield table_passage, cell.start, cell.text, cell
+                at = cell.end
+            if at < len(table_passage.text):
+                yield table_passage, at, table_passage.text[at:], None
+            return
+        cell = citation.get("cell")
+        if cell is not None:
+            sp = citation["spans"][0]
+            passage = self.passages[self.positions[sp["segment"]]]
+            yield passage, sp["start"], cell.text[sp["start"] - cell.start:sp["end"] - cell.start], cell
+            return
+        for sp in citation["spans"]:
+            passage = self.passages[self.positions[sp["segment"]]]
+            yield passage, sp["start"], passage.text[sp["start"]:sp["end"]], None
+
+    def resolve_exact(self, literal, citations):
+        """Locate one unique exact verbatim substring across validated citations, returning (extracted, cell_or_None)."""
+        if not isinstance(literal, str) or not literal:
+            raise ValueError("verbatim-string literal must be non-empty")
+        candidates = {}
+
+        def record(extracted, cell):
+            key = (tuple((s["segment"], s["start"], s["end"]) for s in extracted["spans"]), cell.cell_id if cell else None)
+            candidates[key] = (extracted, cell)
+
+        for citation in citations:
+            for passage, base_abs, scope_text, cell in self._citation_scopes(citation):
+                pos = scope_text.find(literal)
+                while pos >= 0:
+                    abs_start = base_abs + pos
+                    abs_end = abs_start + len(literal)
+                    extracted = self.extract(
+                        passage.id,
+                        passage.id,
+                        cell=cell.cell_id if cell is not None else None,
+                        start=abs_start,
+                        end=abs_end,
+                        join="tight",
+                    )
+                    record(extracted, cell)
+                    pos = scope_text.find(literal, pos + 1)
+
+        if "\n" in literal:
+            span_lists = [
+                c["spans"] for c in citations
+                if c.get("table_passage") is None and c.get("cell") is None and len(c["spans"]) > 1
+            ]
+            if len(citations) > 1 and all(c.get("table_passage") is None and c.get("cell") is None for c in citations):
+                combined = [sp for c in citations for sp in c["spans"]]
+                if len(combined) > 1:
+                    span_lists.append(combined)
+            for spans in span_lists:
+                pieces, offsets, cursor = [], [], 0
+                for sp in spans:
+                    piece = self.passages[self.positions[sp["segment"]]].text[sp["start"]:sp["end"]]
+                    offsets.append((cursor, cursor + len(piece), sp))
+                    pieces.append(piece)
+                    cursor += len(piece) + 1
+                joined = "\n".join(pieces)
+                pos = joined.find(literal)
+                while pos >= 0:
+                    end_idx = pos + len(literal)
+                    first_entry = next((e for e in offsets if e[0] <= pos < e[1]), None)
+                    last_entry = next((e for e in offsets if e[0] < end_idx <= e[1]), None)
+                    if first_entry is not None and last_entry is not None:
+                        first_span, last_span = first_entry[2], last_entry[2]
+                        try:
+                            extracted = self.extract(
+                                first_span["segment"],
+                                last_span["segment"],
+                                start=first_span["start"] + (pos - first_entry[0]),
+                                end=last_span["start"] + (end_idx - last_entry[0]),
+                                join="tight",
+                            )
+                        except ValueError:
+                            extracted = None
+                        if extracted is not None and "\n".join(extracted["raw"]) == literal:
+                            record(extracted, None)
+                    pos = joined.find(literal, pos + 1)
+
+        if not candidates:
+            raise ValueError(
+                f"verbatim-string value {literal!r} not found verbatim in cited source(s) — "
+                "copy the exact substring from the block or pass a @N / @N..M pointer."
+            )
+        if len(candidates) > 1:
+            cell_ids = sorted({cell.cell_id for _, cell in candidates.values() if cell is not None})
+            if cell_ids:
+                raise ValueError(
+                    f"verbatim-string value {literal!r} is ambiguous across multiple table cells ({', '.join(cell_ids[:4])}) — "
+                    "disambiguate with an explicit cell pointer like @N/r{row}_c{col}."
+                )
+            raise ValueError(
+                f"verbatim-string value {literal!r} appears multiple times in cited source(s) — "
+                "disambiguate with @N|prefix|suffix or @N[start:end]."
+            )
+        return next(iter(candidates.values()))

@@ -307,6 +307,7 @@ def scheduled(monkeypatch, lease, chat, ground, *, chunks, delay):
     """The worker's attempt loop (`extract_workflow`) over the planner: each pending capture is answered on a thread
     after `delay` seconds, up to `chunks` per role at once, as the worker runs its call workflows. Each planning
     round's pending count, how many calls started before the first wait, and the wall time."""
+    monkeypatch.setattr(worker.DBOS, "patch", lambda _: False)  # Replay the existing production step order.
     pending, started, threads, before_wait = [], [], {}, []
 
     def plan(extraction, attempt):

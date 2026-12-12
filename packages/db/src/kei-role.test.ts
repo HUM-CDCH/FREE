@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { ClientBase } from 'pg'
-import { ensureKeiRole, scramSha256Verifier } from './kei-role.js'
+import { EXTRACTION_RUNTIME_ROUTINES, ensureKeiRole, scramSha256Verifier } from './kei-role.js'
 
 test('the verifier is SCRAM-SHA-256 and never contains the password', () => {
   const password = 'p'.repeat(32)
@@ -28,4 +28,10 @@ test('role and schema names must be plain lowercase identifiers', async () => {
     /plain lowercase identifiers/,
   )
   assert.deepEqual(calls, [])
+})
+
+test('extraction runtime allowlist includes read_guidance and excludes retired pi_session', () => {
+  const routines: readonly string[] = EXTRACTION_RUNTIME_ROUTINES
+  assert.ok(routines.includes('read_guidance(uuid,uuid,integer)'))
+  assert.ok(!routines.includes('pi_session(uuid,uuid,integer,text,jsonb)'))
 })

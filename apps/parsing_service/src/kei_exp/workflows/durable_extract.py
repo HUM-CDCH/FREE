@@ -1,7 +1,7 @@
 """kei's Extraction workflows: one durable attempt (`extractDurableV1`) per admitted attempt, on the kei-extract lane.
 
-A planning step yields immutable captures. One child workflow and step per
-provider request preserves outputs across the coordination/DBOS ack gap.
+Pi runs its native session inside one step. The reference Article/Catalog
+readers retain their existing capture workflow and recovery history.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from kei_exp.kie.extract.gliformer import GLiFormerFields
 from kei_exp.kie.extract.captured_provider import CapturedChat, FormatRefused
 from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.unified import UnifiedOptions
-from kei_exp.kie.extract.models import Router, resolve, routes
+from kei_exp.kie.extract.models import Router, check, resolve, routes
 from kei_exp.kie.extract.run import ExtractRequest, dispatch, Options
 from kei_exp.kie.passages import load
 from kei_exp.workflows import config
@@ -139,54 +139,72 @@ def chat_for(provider):
                 max_tokens=provider["maxTokens"])
 
 
-def effective(lease):
-    selected = lease.state["selection"]
-    existing = lease.call("resolve_selection", None)
-    if existing is not None:
-        pinned = existing["configuration"]
-        lease.state["effective"] = pinned
-        # The pinned routes/defaults are authoritative on recovery. Pydantic's
-        # deployment model availability validator is relevant only at admission.
-        from kei_exp.kie.extract.schema import Schema
-        options = Options.model_construct(**pinned["options"])
-        for name, kind in (("article", ArticleOptions), ("unified", UnifiedOptions)):
-            if getattr(options,name) is not None:
-                setattr(options,name,kind.model_validate(getattr(options,name)))
-        request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]),options=options)
-        return request, Router(**{role: chat_for(provider) for role,provider in pinned["models"].items()})
+def provider_for(key):
+    from urllib.parse import urlsplit
+
+    model = resolve(key)
+    client = model.chat()
+    # Deployment endpoints only; no researcher keys/headers reach storage.
+    url = urlsplit(model.url)
+    if url.username or url.password or url.query:
+        raise ValueError("model endpoint credentials cannot enter capture history")
+    provider = {"key": key, "model": model.repo, "adapter": model.adapter, "adapterVersion": 1,
+                "url": model.url, "timeout": client.timeout, "maxTokens": getattr(client, "max_tokens", 0)}
+    if model.adapter == "gliformer":
+        info = client.info()
+        provider["nativeInfo"] = {name: info[name] for name in ("protocol", "model", "identity", "max_input_tokens")}
+    return provider, client
+
+
+def resolve_configuration(selected):
     options = selected["resolved"]["options"]
+    if "pi" in selected.get("method", {}):
+        # Protocol 1 requires both provider slots. The Pi pin selects the same instruction model for both.
+        keys = selected["method"]["models"]
+        check(keys)
+        provider, _ = provider_for(keys["fields"])
+        if provider["adapter"] != "instruct":
+            raise ValueError("Pi Article requires an HTTP instruction provider")
+        return {"models": {"fields": provider, "reasoning": provider}, "planner": 1,
+                "options": {"strategy": "article", "models": keys},
+                "protocols": {"calls": 1, "source": selected["schemaTree"]["recordScope"]}}
     if options.get("strategy") == "article" and "article" not in options:
         # Studio now pins every new reader. An older unresolved selection predates the batch default.
         options = {**options, "article": {"grounding_overflow": "windows"}}
     request = ExtractRequest.model_validate({"schema": selected["schemaTree"], "options": options})
+    from kei_exp.kie.extract.models import admitted_article
+    from kei_exp.kie.extract.token_lineage import capability
     models = {}
     for role, key in routes(request.options).items():
-        model = resolve(key)
-        client = model.chat()
-        from kei_exp.kie.extract.models import admitted_article
+        models[role], client = provider_for(key)
         request.options.article = admitted_article(request.options.article, request.schema_.record_nodes, client)
-        # Deployment endpoints only; no researcher keys/headers reach storage.
-        from urllib.parse import urlsplit
-        url = urlsplit(model.url)
-        if url.username or url.password or url.query:
-            raise ValueError("model endpoint credentials cannot enter capture history")
-        models[role] = {"key": key, "model": model.repo, "adapter": model.adapter, "adapterVersion": 1,
-                        "url": model.url, "timeout": client.timeout, "maxTokens": getattr(client,"max_tokens",0)}
-        if model.adapter=="gliformer":
-            info=client.info()
-            models[role]["nativeInfo"]={name:info[name] for name in ("protocol","model","identity","max_input_tokens")}
     # Nested method serializers own optional fields; exclude_none would remove
     # their keys before Article's serializer can apply its canonical contract.
     frozen_options = {name: value for name, value in request.options.model_dump().items() if value is not None}
-    from kei_exp.kie.extract.token_lineage import capability
     protocols = {"calls": 1, "source": request.record_scope}
     token = capability(models["fields"])
     if token:
         protocols["reviewToken"] = token
-    pinned = lease.call("resolve_selection", {"models": models, "options": frozen_options, "planner": 1,
-                                             "protocols": protocols})
-    lease.state["effective"] = pinned["configuration"]
-    return request, Router(**{role: chat_for(provider) for role, provider in pinned["configuration"]["models"].items()})
+    return {"models": models, "options": frozen_options, "planner": 1, "protocols": protocols}
+
+
+def effective(lease):
+    selected = lease.state["selection"]
+    existing = lease.call("resolve_selection", None)
+    if existing is None:
+        existing = lease.call("resolve_selection", resolve_configuration(selected))
+    pinned = existing["configuration"]
+    lease.state["effective"] = pinned
+    if "pi" in selected.get("method", {}):
+        return None  # Pi uses the pinned deployment provider directly, including on recovery.
+    # Recovery uses the frozen routes even when the local deployment registry has changed.
+    from kei_exp.kie.extract.schema import Schema
+    options = Options.model_construct(**pinned["options"])
+    for name, kind in (("article", ArticleOptions), ("unified", UnifiedOptions)):
+        if getattr(options, name) is not None:
+            setattr(options, name, kind.model_validate(getattr(options, name)))
+    request = ExtractRequest.model_construct(schema_=Schema.model_validate(selected["schemaTree"]), options=options)
+    return request, Router(**{role: chat_for(provider) for role, provider in pinned["models"].items()})
 
 
 class PinnedCounter:
@@ -330,6 +348,8 @@ def planned_source(lease, planner):
 @DBOS.step(name="planExtractionCallsV1")
 def plan_next(extraction: str, attempt: str) -> dict:
     with Lease(coordinator(), extraction, attempt) as lease:
+        if "pi" in lease.state["selection"].get("method", {}):
+            return {"pi": True}
         if lease.state["intent"] != "RUN" and lease.call("resolve_selection",None) is None:
             return {"boundary": True}
         request, router = effective(lease)
@@ -351,6 +371,46 @@ def plan_next(extraction: str, attempt: str) -> dict:
         except Boundary:
             return {"boundary": True}
         return {"result": result, "scopes": planner.scopes}
+
+
+@DBOS.step(name="runPiArticleV2")
+def run_pi_attempt(extraction: str, attempt: str) -> dict | None:
+    """DBOS may repeat inference after a crash; canonical application publication is idempotent."""
+    with Lease(coordinator(), extraction, attempt) as lease:
+        selection = lease.state["selection"]
+        if "pi" not in selection.get("method", {}):
+            return None
+        try:
+            if lease.state["intent"] != "RUN":
+                return {"complete": False, "failure": None}
+            from kei_exp.kie.extract.pi_runtime import run_article
+            from kei_exp.kie.extract.retained import processing_complete
+            pin, options = selection["method"]["pi"], selection["resolved"]["options"]
+            models = selection["method"].get("models")
+            if (not isinstance(pin, dict) or set(pin) != {"version", "sdk", "contextTokens"}
+                    or type(pin.get("version")) is not int or pin["version"] != 3 or pin.get("sdk") != "1.7.0"
+                    or type(pin.get("contextTokens")) is not int or not 1 <= pin["contextTokens"] <= 999_999_999
+                    or selection["ordinal"] != 1 or lease.state["generation"] != 1
+                    or options.get("strategy") != "article" or selection["schemaTree"].get("recordScope") != "document"
+                    or models != {"fields": "instruct", "reasoning": "instruct"} or options.get("models") != models):
+                raise ValueError("unsupported Pi Article selection")
+            effective(lease)
+            source = lease.state["source"]
+            directory = runs.directory_of(source["runId"])
+            if directory is None:
+                raise ValueError("pinned source is unavailable")
+            evidence = load(directory)
+            if evidence.generation != source["generation"] or evidence.digest != source.get("contentDigest"):
+                raise ValueError("Pi Article source content differs from its admission pin")
+            if lease.call("historical_coverage")["snapshot"] is not None or not evidence.passages:
+                raise ValueError("Pi Article requires a complete, nonempty source without historical coverage")
+            result = run_article(lease, evidence, selection, run_dir=directory)
+            if result is None:
+                return {"complete": False, "failure": None}
+            complete = processing_complete(result)
+            return {"complete": complete, "failure": None if complete else {"code": "incomplete_processing"}}
+        except (ValueError, KeyError, TypeError, RuntimeError) as error:
+            return {"complete": False, "failure": {"code": type(error).__name__}}
 
 
 @DBOS.step(name="acknowledgeExtractionV1")
@@ -415,6 +475,10 @@ def extract_workflow(request: dict) -> dict:
         if work.get("historicalOnly"):
             publish_result(extraction, attempt, {"records": [], "completeness": {"processing": True}}, {})
             return {"status": acknowledge(extraction,attempt,True,None)}
+        if work.get("pi") and DBOS.patch("pi-native-session-v2"):
+            outcome = run_pi_attempt(extraction, attempt)
+            if outcome is not None:
+                return {"status": acknowledge(extraction, attempt, outcome["complete"], outcome["failure"])}
         if "result" in work:
             while running:
                 wait()

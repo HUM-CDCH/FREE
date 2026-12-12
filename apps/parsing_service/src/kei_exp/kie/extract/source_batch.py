@@ -165,31 +165,36 @@ def choice_schema(shapes):
     return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
 
-def source_link(path, selection, tools, *, raw=False):
+def source_link(path, selection, tools, *, raw=False, allow_table_fragment=False, contextual=False):
     spans = selection["spans"]
     first = spans[0]
     passages = [tools.passages[tools.positions[s["segment"]]] for s in spans]
     p = passages[0]
     cell = selection.get("cell")
     if cell is None and any(part.table or part.label == "Table" for part in passages):
-        raise ValueError("table evidence needs the cell-aware verifier")
+        if not allow_table_fragment or len(spans) != 1:
+            raise ValueError("table evidence needs the cell-aware verifier")
+        # A non-cell fragment has passage geometry. The canonical selector also rejects overlaps with cells.
+        fragment = tools.extract(p.id, start=first["start"], end=first["end"])
+        if fragment["raw"] != selection["raw"]:
+            raise ValueError("table fragment differs from the canonical text")
     coarse = next((part for part in passages if part.precision != "segment"), None)
     if len(spans) > 1 and coarse is not None and not raw:
         raise ValueError("a continued printing needs segment precision throughout")
     text, base = (cell.text, cell.start) if cell else (p.text, 0)
     a, b = first["start"] - base, first["end"] - base
-    if selection["value"].isdigit() and (len(spans) != 1 or not _bounded(text, a, b) or not _whole_number(text, a, b, False)):
+    if not contextual and selection["value"].isdigit() and (len(spans) != 1 or not _bounded(text, a, b) or not _whole_number(text, a, b, False)):
         raise ValueError("a numeric selection must cover the entire printed number")
     location = {"spans": selection["spans"], "raw": "\n".join(selection["raw"])}
     if raw and len(spans) > 1 and coarse is not None:
         # The text offsets are exact. Only the coarse input's own box can represent the primary anchor.
-        return Link(("records", 0, *path), coarse.id, coarse.page, coarse.bbox_pt, True, "model",
+        return Link(("records", 0, *path), coarse.id, coarse.page, coarse.bbox_pt, not contextual, "model",
                     precision=coarse.precision, context=tuple(spans))
     measured = cell is not None and cell.bbox_pt is not None
-    return Link(("records", 0, *path), p.id, p.page, cell.bbox_pt if measured else p.bbox_pt, True, "model",
+    located = not contextual and (measured or p.precision == "segment")
+    return Link(("records", 0, *path), p.id, p.page, cell.bbox_pt if measured else p.bbox_pt, not contextual, "model",
                 cell=cell.cell_id if measured else None, precision="cell" if measured else p.precision,
-                location=location if measured or p.precision == "segment" else None,
-                context=tuple(spans) if raw and not measured and p.precision != "segment" else ())
+                location=location if located else None, context=tuple(spans) if raw and not located else ())
 
 
 def pointer_end(first, last, bounds):

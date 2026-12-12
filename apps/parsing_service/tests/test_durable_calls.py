@@ -406,6 +406,8 @@ def run_loop(monkeypatch, calls, chunks=2):
         calls.started = workflow_id
         yield
     monkeypatch.setattr(worker.config, "CATALOG_CHUNKS", chunks)
+    # These are the production capture histories preceding the native Pi session step.
+    monkeypatch.setattr(worker.DBOS, "patch", lambda _: False)
     monkeypatch.setattr(worker.DBOS, "start_workflow", calls.start)
     monkeypatch.setattr(worker.DBOS, "wait_first", calls.wait_first)
     monkeypatch.setattr(worker, "SetWorkflowID", named)

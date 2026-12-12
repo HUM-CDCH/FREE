@@ -482,20 +482,35 @@ def _scaled(readings: set[Decimal], exponent: str) -> set[Decimal]:
     return scaled
 
 
-def _readings(number: str) -> set[Decimal]:
-    """What a printed number may mean: `18,0` and `18.00` one value each, `1,000` and `18.000` two (a decimal and a
-    thousands reading), `1,000.5` one (its last separator is the decimal point), and a token neither reads as
-    (`12.3.1937`, a date) each of its parts."""
+def _whole_readings(number: str) -> set[Decimal]:
+    """Values of the complete printing: a decimal, a thousands grouping, both, or neither."""
     separators, groups = re.findall("[.,]", number), re.split("[.,]", number)
     if not separators:
         return {Decimal(number)}
-    parts = {Decimal(group) for group in groups if group}
     grouped = 1 <= len(groups[0]) <= 3 and all(len(group) == 3 for group in groups[1:-1])
     if len(set(separators)) == 2:
         return ({Decimal("".join(groups[:-1]) + "." + groups[-1])}
-                if grouped and separators.count(separators[-1]) == 1 else parts)
+                if grouped and separators.count(separators[-1]) == 1 else set())
     decimal = {Decimal(number.replace(",", "."))} if len(separators) == 1 else set()
-    return (decimal | ({Decimal("".join(groups))} if grouped and len(groups[-1]) == 3 else set())) or parts
+    return decimal | ({Decimal("".join(groups))} if grouped and len(groups[-1]) == 3 else set())
+
+
+def _readings(number: str) -> set[Decimal]:
+    # The locator must also count components of a date or list as competing printings.
+    return _whole_readings(number) or {Decimal(group) for group in re.split("[.,]", number) if group}
+
+
+def parse_number_readings(raw: str) -> tuple[set[Decimal], bool]:
+    """Interpret a selected whole token without promoting date components or joined numbers to unique values."""
+    signed = raw.startswith(tuple(SIGNS + "+"))
+    match = _NUMBER.fullmatch(raw[1:] if signed else raw)
+    if not match or match["exponent"] or any(c in match["number"] for c in JOINERS):
+        return set(), False
+    number = match["number"]
+    readings = _whole_readings(re.sub(r"[\s'\u2019]", "", number))
+    if raw[0] in SIGNS:
+        readings = {reading.copy_negate() for reading in readings}
+    return readings, len(readings) == 1 and not _JOINED.search(number)
 
 
 def date_field_paths(nodes, parent=(), policy="quoted"):
@@ -524,6 +539,25 @@ def _date_printings(value: str) -> re.Pattern:
     year = value[:4]
     return re.compile(rf"{value}|{number}{space}(?:{english}|{italian}){space}{year}|"
                       rf"{english}{space}{number},?{space}{year}", re.IGNORECASE)
+
+
+def parse_supported_date(raw: str) -> str | None:
+    """Normalize exactly the calendar spellings the Article locator can prove."""
+    parts = raw.split()
+    try:
+        if len(parts) == 3:
+            day, month, year = parts
+            if day.isalpha():
+                month, day = day, month.removesuffix(",")
+            ordinal = next(i for names in _MONTHS for i, name in enumerate(names, 1)
+                           if month.casefold() == name.casefold())
+            parsed = date(int(year), ordinal, int(day))
+        else:
+            parsed = date.fromisoformat(raw)
+    except (ValueError, StopIteration):
+        return None
+    iso = parsed.isoformat()
+    return iso if _date_printings(iso).fullmatch(raw) else None
 
 
 def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pattern | None = None) -> dict | None:

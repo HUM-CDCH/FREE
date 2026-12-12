@@ -1,0 +1,29 @@
+[
+  {
+    "id": "extraction-runtime.pi-article-runtime",
+    "invariantId": "extraction-runtime.pi-article-runtime",
+    "label": "Read authorized project guidance",
+    "operationClass": "data",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "function",
+        "name": "read_guidance"
+      }
+    },
+    "precheck": [],
+    "execute": [
+      {
+        "description": "Install fenced read_guidance",
+        "sql": "-- The current Extraction fixes Project ownership; the worker cannot name another Project.\n-- One statement reads the latest corrections. No model request or transcript is duplicated here.\nCREATE OR REPLACE FUNCTION extraction_runtime.read_guidance(p_extraction uuid, p_attempt uuid, epoch integer)\nRETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog\nAS $$\nDECLARE h extraction_runtime.head;\nBEGIN\n  h := extraction_runtime.authorized(p_extraction, p_attempt, epoch);\n  RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id', active.id, 'candidate', active.candidate) ORDER BY active.\"feedbackVersion\" DESC, active.id), '[]'::jsonb)\n    FROM (\n      SELECT DISTINCT ON (r.\"extractionId\", r.\"valueId\") r.*\n      FROM extraction_runtime.correction r WHERE r.\"projectId\" = h.\"projectId\"\n      ORDER BY r.\"extractionId\", r.\"valueId\", r.revision DESC\n    ) active WHERE active.included);\nEND $$;\nALTER FUNCTION extraction_runtime.read_guidance(uuid,uuid,integer) OWNER TO free_extraction_runtime;\nREVOKE ALL ON FUNCTION extraction_runtime.read_guidance(uuid,uuid,integer) FROM PUBLIC;\n"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "read_guidance has the restricted owner, search_path, and no public entry point",
+        "sql": "SELECT EXISTS (SELECT FROM pg_proc p\n          WHERE p.oid = to_regprocedure('extraction_runtime.read_guidance(uuid,uuid,integer)')\n            AND p.proowner = 'free_extraction_runtime'::regrole AND p.prosecdef\n            AND p.proconfig = ARRAY['search_path=pg_catalog']\n            AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a\n                            WHERE a.grantee=0 AND a.privilege_type='EXECUTE')) AS ok"
+      }
+    ]
+  }
+]

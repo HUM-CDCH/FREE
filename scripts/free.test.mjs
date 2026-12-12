@@ -689,7 +689,7 @@ describe('production image revisions', () => {
   // Studio Dockerfile.
   const checkout = (_command, args) => {
     const paths = args.slice(args.indexOf('--') + 1)
-    const parsing = paths.every((path) => path.startsWith('apps/parsing_service'))
+    const parsing = paths.every((path) => BUILD_REVISIONS.FREE_REVISION_PARSING.includes(path))
     if (args[0] === 'log') return { status: 0, stdout: `${parsing ? parsingSha : sha}\n` }
     return { status: 0, stdout: parsing ? '' : ' M apps/studio/Dockerfile\n' }
   }
@@ -719,11 +719,13 @@ describe('production image revisions', () => {
       phoenix: { image: 'arizephoenix/phoenix' },
       studio: { build: { context: root, dockerfile: 'apps/studio/Dockerfile' } },
       eval_watcher: { build: { context: `${root}/apps/parsing_service`, dockerfile: 'Dockerfile.eval-watcher' } },
-      parsing_service: { build: { context: `${root}/apps/parsing_service` } },
+      parsing_service: { build: { context: root, dockerfile: 'apps/parsing_service/Dockerfile' } },
+      parsing_worker: { build: { context: root, dockerfile: 'apps/parsing_service/Dockerfile' } },
     } }), root), [
-      { service: 'studio', paths: ['.', 'apps/studio/Dockerfile'] },
-      { service: 'eval_watcher', paths: ['apps/parsing_service', 'apps/parsing_service/Dockerfile.eval-watcher'] },
-      { service: 'parsing_service', paths: ['apps/parsing_service'] },
+      { service: 'studio', paths: [...BUILD_REVISIONS.FREE_REVISION_STUDIO] },
+      { service: 'eval_watcher', paths: [...BUILD_REVISIONS.FREE_REVISION_PARSING] },
+      { service: 'parsing_service', paths: [...BUILD_REVISIONS.FREE_REVISION_PARSING] },
+      { service: 'parsing_worker', paths: [...BUILD_REVISIONS.FREE_REVISION_PARSING] },
     ])
   })
 
