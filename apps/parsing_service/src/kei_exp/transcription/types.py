@@ -239,6 +239,7 @@ class _TableView(_TextOf):
         super().__init__()
         self.stack: list[str] = []
         self.has_rows = False
+        self.after_caption = False
         self.padding: list[int] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -250,13 +251,16 @@ class _TableView(_TextOf):
         if tag in self.STRUCTURE:
             if not self.stack or self.stack.pop() != tag:
                 raise ValueError("unbalanced table")
+            self.after_caption = tag == "caption"
             if tag == "tr":
                 self.has_rows = True
         super().handle_endtag(tag)
 
     def handle_data(self, data: str) -> None:
-        if self.stack and self.stack[-1] in ("table", "tr") and not data.strip(" \t\r\n\f"):
+        # Unlike </tr>, </caption> adds no break of its own. Preserve a following line break.
+        if not self.after_caption and self.stack and self.stack[-1] in ("table", "tr") and not data.strip(" \t\r\n\f"):
             self.padding.append(len(self.parts))
+        self.after_caption = False
         super().handle_data(data)
 
 

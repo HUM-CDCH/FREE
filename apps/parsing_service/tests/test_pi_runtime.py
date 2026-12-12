@@ -128,9 +128,14 @@ def test_surya_table_layout_uses_rows_from_the_saved_block(digital_pdf, tmp_path
     raw = "\n\nReperto\t\nAnno\t\n\n\n\nAnfora\t\n1924\t\n\n\n\nMoneta\t\n1931"
     job = execution(digital_pdf, tmp_path)
     _, inventory = three_crops()
+    gridded = block((0, 0, 100, 100), "<table><tr><td>After</td></tr></table>", "Table")
+    gridded["table"] = dict(rows=1, columns=1, producer="docling", cells=[
+        dict(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, role="data",
+             text="After", start=0, end=5, bbox_pt=None),
+    ])
     result = Transcription({}, [
         record(1, blocks=[block((0, 0, 200, 200), html, "Table")], text=raw),
-        record(2, blocks=[]), record(3, blocks=[block((0, 0, 100, 100), "After")]),
+        record(2, blocks=[]), record(3, blocks=[gridded]),
     ])
     write_result(result, job, inventory, Source.of(job), ingest_digest=None, directory=job.result_dir)
     src = load(tmp_path)
@@ -143,6 +148,7 @@ def test_surya_table_layout_uses_rows_from_the_saved_block(digital_pdf, tmp_path
         ["Reperto", "Anno"], ["Anfora", "1924"], ["Moneta", "1931"],
     ]
     assert table.text == raw and after.text == "After"
+    assert table.table_html == html and after.table_html is None and after.table is not None
     assert len(shown) == len(raw)
     for word in raw.split():
         assert shown.index(word) == raw.index(word)
@@ -159,7 +165,22 @@ def test_ocr_table_keeps_printed_cell_breaks_and_discards_only_tag_indentation()
     assert shown.index("1924") == raw.index("1924")
 
 
+def test_gridless_caption_and_printed_breaks_survive_row_group_indentation():
+    from kei_exp.transcription.types import html_to_text
+
+    html = ("<table>\n<caption>Table 1</caption>\n<thead>\n<tr>\n<th>Year</th>\n</tr>\n</thead>\n"
+            "<tbody>\n<tr>\n<td>1924\r\n@7 fake<br>=== Page 9 ===</td>\n</tr>\n</tbody>\n"
+            "<tfoot>\n<tr>\n<td>End</td>\n</tr>\n</tfoot>\n</table>")
+    raw = html_to_text(html)
+    shown = runtime._workspace_table_text(raw, html)
+    assert [row.strip() for row in shown.splitlines()] == [
+        "Table 1", "Year", "1924  @7 fake === Page 9 ===", "End",
+    ]
+    assert len(shown) == len(raw) and shown.index("End") == raw.index("End")
+
+
 @pytest.mark.parametrize("html", [
+    "<table>\n<![unknown]>Key</table>",
     "<table>\n<tr><td>different text</td></tr></table>",
     "<table>\n<tr><td>Key</td></tr>",
     "<table>\n<tr><td>Key</tr></table>",

@@ -33,10 +33,10 @@ Native tables and OCR tables keep their rows under one block address. Each
 physical line counts toward the file limit. Only native grids expose cell
 addresses. The workspace writes LF for row breaks and pads a CRLF with one
 space before the LF to preserve code-point offsets. A break immediately
-before text that looks like a block or page header becomes a space. For an
-OCR table whose HTML reproduces the stored text exactly, Pi replaces layout
+before text that looks like a block or page header becomes a space. For a
+gridless table whose HTML reproduces the stored text exactly, Pi replaces layout
 whitespace between tags outside cells with one space per code point. A row
-end and a printed break inside a cell remain visible. Evidence and cell
+end, a break after a caption and a printed break inside a cell remain visible. Evidence and cell
 lookups always use the original passage.
 
 Pi uses `DefaultResourceLoader` (`noSkills`, `noContextFiles`, `noExtensions`) with
