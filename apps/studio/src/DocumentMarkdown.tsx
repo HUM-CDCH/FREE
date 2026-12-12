@@ -15,6 +15,36 @@ type SavedLink = RailMarkState['savedLinks'][number]
 type MarkSpan = { start: number; end: number; anchorId: string; keys: string[]; contextKeys: string[]; focus: boolean; canonicalSpansByKey: ReadonlyMap<string, readonly TextSpan[]> }
 type TableProjection = { source: string; points: string[]; offsets: number[] }
 
+// A slice can start with a literal U+FEFF inside a cell. It is part of the text.
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+
+/** A gridless Surya table can have one tag per line. Its block retains the indentation
+ * as well as a tab after each cell and a newline after each row. Recognize only that
+ * complete rectangular layout, including in archived documents with no HTML. */
+function tablePadding(document: ParsedDocument | null, bytes: Uint8Array) {
+  const ids = new Set(document?.diagnostics?.filter(d => d.code === 'table_cell_evidence_unsupported').map(d => d.detail))
+  const gaps: { start: number; end: number }[] = []
+  if (!ids.size) return gaps
+  for (const block of document?.content_stream ?? []) {
+    if (block.kind !== 'text' || block.parser !== 'kei-exp' || !ids.has(block.block_id) || !block.markdown_span) continue
+    const { start, end } = block.markdown_span
+    if (!block.text.startsWith('\n\n') || block.text.endsWith('\n') || end > bytes.length || start < (gaps.at(-1)?.end ?? 0)
+      || decoder.decode(bytes.subarray(start, end)) !== block.text) continue
+    const rows = block.text.slice(2).split('\t\n\n\n\n')
+    const columns = rows[0]!.split('\t\n').length
+    if (rows.length < 2 || columns < 2 || rows.some(row =>
+      row.split('\t\n').length !== columns || /\t(?!\n)|\t\n\n/.test(row))) continue
+    // Hide the two leading LFs. Keep a tab between cells and one LF between rows.
+    gaps.push({ start, end: start + 2 })
+    for (let at = start + 2; at < end; at++) {
+      if (bytes[at] !== 9) continue
+      const rowEnd = at + 4 < end && bytes[at + 2] === 10
+      gaps.push(rowEnd ? { start: at, end: at + 4 } : { start: at + 1, end: at + 2 })
+    }
+  }
+  return gaps
+}
+
 function sameCanonicalMap(a: ReadonlyMap<string, readonly TextSpan[]>, b: ReadonlyMap<string, readonly TextSpan[]>): boolean {
   if (a.size !== b.size) return false
   for (const [key, value] of a) if (!sameCanonicalSpans(value, b.get(key))) return false
@@ -121,6 +151,7 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   const marks: RailMarkState | null = active && published?.extractionId === extractionId ? published : null
   // Results republishes descriptions and links on selection; only the UTF-8 encoding survives those updates.
   const bytes = useMemo(() => new TextEncoder().encode(markdown ?? ''), [markdown])
+  const padding = useMemo(() => tablePadding(document, bytes), [document, bytes])
   const root = useRef<HTMLPreElement>(null)
   const describe = marks?.describe, savedLinks = marks?.savedLinks
   const shown = markShown(marksShown, false) ? marks?.records : undefined
@@ -187,7 +218,7 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
       <p className="mt-1.5 mb-0 text-compact leading-snug text-ink-muted">Parsed Markdown has not been received for this source document.</p>
     </div>
   )
-  const decoder = new TextDecoder(), decode = (start: number, end: number) => decoder.decode(bytes.subarray(start, end))
+  const decode = (start: number, end: number) => decoder.decode(bytes.subarray(start, end))
   const linksByAnchor = new Map<string, SavedLink[]>()
   const addLinkForAnchor = (anchorId: string, saved: SavedLink) => {
     const links = linksByAnchor.get(anchorId) ?? []
@@ -232,22 +263,38 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
   // As on the page, the passage is outlined only when no selected mark already shows where it is.
   const outlined = (dimmed || Boolean(compareFocus)) && !spans.some(span => span.focus && span.keys.some(key => marks?.selected != null && ownsMark(marks.selected, key)))
   const parts: React.ReactNode[] = []
-  let at = 0, record = 0
+  let at = 0, record = 0, gap = 0
+  // Keep the original text nodes and byte ranges even when an evidence mark splits the table.
+  const display = (from: number, to: number) => {
+    if (gap >= padding.length || padding[gap]!.start >= to) return decode(from, to)
+    const visible: React.ReactNode[] = []
+    for (; gap < padding.length && padding[gap]!.start < to; gap++) {
+      const { start, end } = padding[gap]!
+      const left = Math.max(start, from), right = Math.min(end, to)
+      if (left < right) {
+        visible.push(decode(from, left), <span hidden key={left}>{decode(left, right)}</span>)
+        from = right
+      }
+      if (end > to) break
+    }
+    visible.push(decode(from, to))
+    return visible
+  }
   /** The text of these bytes, each record block's part of it in its highlight; asked for in reading order. */
   const highlighted = (from: number, to: number) => {
     const pieces: React.ReactNode[] = []
     for (; record < records.length && records[record]!.from < to; record += 1) {
       const span = records[record]!, start = Math.max(span.from, from), end = Math.min(span.to, to)
       if (end > start) {
-        pieces.push(decode(from, start), <span key={`record:${start}`} role="group" aria-label={recordBlockName(span.state, span.labels)}
+        pieces.push(display(from, start), <span key={`record:${start}`} role="group" aria-label={recordBlockName(span.state, span.labels)}
           className={`record-block evidence-mark ${span.state}`}
-          data-record-label={start === span.from && (span.first || span.labels.length > 1) ? recordBlockTag(span.labels) : undefined}>{decode(start, end)}</span>)
+          data-record-label={start === span.from && (span.first || span.labels.length > 1) ? recordBlockTag(span.labels) : undefined}>{display(start, end)}</span>)
         from = end
       }
       // The rest of it lies in the text asked for next.
       if (span.to > to) break
     }
-    pieces.push(decode(from, to))
+    pieces.push(display(from, to))
     return pieces
   }
   for (const span of spans) {
