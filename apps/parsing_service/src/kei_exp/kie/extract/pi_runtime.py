@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import UUID
 
+from kei_exp.transcription.types import table_row_view
+
 from .contexts import HEADINGS
 from .durable import _nodes_by_id, adapt_value, select_guidance
 from .pi_values import (
@@ -126,8 +128,10 @@ def validate_evidence_storable(evidence) -> None:
                 require_storable(c.text)
 
 
-def _workspace_table_text(text: str) -> str:
+def _workspace_table_text(text: str, html: str | None = None) -> str:
     """Keep row breaks and canonical cell offsets, including both code points of CRLF."""
+    if html:
+        text = table_row_view(html, text)
     rows = text.replace("\r\n", " \n").replace("\r", "\n")
     # A printed row must not introduce a second workspace address or a page header.
     return re.sub(r"\n(?=@[0-9]+(?:\s|$)|=== Page [0-9]+ ===)", " ", rows)
@@ -142,7 +146,7 @@ def _render_workspace_block(
     seen_furniture: set[str],
     indent_pt: int | None,
 ) -> str:
-    rendered_text = _workspace_table_text(p.text) if p.table or p.label == "Table" else p.text
+    rendered_text = _workspace_table_text(p.text, p.table_html) if p.table or p.label == "Table" else p.text
     if is_furniture:
         stripped = p.text.strip()
         if not stripped or stripped.isdigit() or stripped in seen_furniture:
@@ -495,6 +499,7 @@ def build_system_prompt(
         "Value grammar:\n"
         "Pages start with `=== Page P ===`; blocks start with `@N text` (`[Tag]` for non-body labels like `[Title]`/`[SectionHeader]`/`[Table]`; `[+Kpt]` hanging-indented continuation; `@N [furniture]` auto-skipped by ranges).\n"
         "Table rows continue under the same block ID until the next block or page header.\n"
+        "Spacing between cells can differ from the source. For text across cells use `@N[a:b]` or `@N|first|last`.\n"
         "ALWAYS pass `@N` / `@N..M` (or `range` for >10 blocks) directly as `value` (omit `sources`) for any field matching a whole block or multi-block span.\n"
         "ONLY use `{\"value\": \"<exact verbatim substring>\", \"sources\": [\"@N\"]}` (or `@N|first|last`) when extracting a short inline fragment embedded inside a longer paragraph/block (never copy a whole block as a literal, and never pass a whole-paragraph `@N` for a short inline field):\n"
         "- `@N` whole block; `@N..M` range (auto-skips furniture); `@N[a:b]`, `@N[a:]..M`, `@N..M[:b]` code-point slices.\n"
