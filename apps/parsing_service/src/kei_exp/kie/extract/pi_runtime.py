@@ -8,6 +8,7 @@ from itertools import groupby, pairwise
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -127,6 +128,13 @@ def validate_evidence_storable(evidence) -> None:
                 require_storable(c.text)
 
 
+def _workspace_table_text(text: str) -> str:
+    """Keep row breaks and canonical cell offsets, including both code points of CRLF."""
+    rows = text.replace("\r\n", " \n").replace("\r", "\n")
+    # A printed row must not introduce a second workspace address or a page header.
+    return re.sub(r"\n(?=@[0-9]+(?:\s|$)|=== Page [0-9]+ ===)", " ", rows)
+
+
 def _render_workspace_block(
     i: int,
     p: Any,
@@ -136,12 +144,13 @@ def _render_workspace_block(
     seen_furniture: set[str],
     indent_pt: int | None,
 ) -> str:
+    rendered_text = _workspace_table_text(p.text) if p.table or p.label == "Table" else p.text
     if is_furniture:
         stripped = p.text.strip()
         if not stripped or stripped.isdigit() or stripped in seen_furniture:
             return f"@{i} [furniture]"
         seen_furniture.add(stripped)
-        return f"@{i} [furniture] {p.text}"
+        return f"@{i} [furniture] {rendered_text}"
     tags: list[str] = []
     if p.label not in _DEFAULT_BODY_LABELS:
         tags.append(p.label)
@@ -149,7 +158,7 @@ def _render_workspace_block(
         tags.append(f"+{indent_pt}pt")
     if has_tables and p.table:
         tags.append("cells " + " ".join(f"{c.cell_id}[{c.start}:{c.end}]" for c in p.table.cells))
-    return f"@{i} [{' '.join(tags)}] {p.text}" if tags else f"@{i} {p.text}"
+    return f"@{i} [{' '.join(tags)}] {rendered_text}" if tags else f"@{i} {rendered_text}"
 
 
 def _build_outline(
@@ -487,6 +496,7 @@ def build_system_prompt(
 
         "Value grammar:\n"
         "Pages start with `=== Page P ===`; blocks start with `@N text` (`[Tag]` for non-body labels like `[Title]`/`[SectionHeader]`/`[Table]`; `[+Kpt]` hanging-indented continuation; `@N [furniture]` auto-skipped by ranges).\n"
+        "Table rows continue under the same block ID until the next block or page header.\n"
         "ALWAYS pass `@N` / `@N..M` (or `range` for >10 blocks) directly as `value` (omit `sources`) for any field matching a whole block or multi-block span.\n"
         "ONLY use `{\"value\": \"<exact verbatim substring>\", \"sources\": [\"@N\"]}` (or `@N|first|last`) when extracting a short inline fragment embedded inside a longer paragraph/block (never copy a whole block as a literal, and never pass a whole-paragraph `@N` for a short inline field):\n"
         "- `@N` whole block; `@N..M` range (auto-skips furniture); `@N[a:b]`, `@N[a:]..M`, `@N..M[:b]` code-point slices.\n"

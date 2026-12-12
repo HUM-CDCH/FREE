@@ -29,6 +29,13 @@ distinct from the journal folder. Oversized single-page files exceeding Pi's bui
 `read` truncation cap (2,000 lines / 50 KiB) are tracked so the prompt truthfully
 permits `offset` continuation when truncation is reported.
 
+Native tables and OCR tables keep their rows under one block address. Each
+physical line counts toward the file limit. Only native grids expose cell
+addresses. The workspace writes LF for row breaks and pads a CRLF with one
+space before the LF to preserve code-point offsets. A break immediately
+before text that looks like a block or page header becomes a space. Evidence
+and cell lookups always use the original passage.
+
 Pi uses `DefaultResourceLoader` (`noSkills`, `noContextFiles`, `noExtensions`) with
 an inline extension confining `read` and `grep` to `<tmp>/work`, guarding against
 infinite repeat loops via one-shot `session.steer` after repeated identical
