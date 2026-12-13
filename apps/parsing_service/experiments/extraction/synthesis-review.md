@@ -37,6 +37,46 @@ For each row, record independent boolean judgments keyed by row ID. Omit a row a
 - `judgment_coverage` reports the number of packet rows reviewed. `quality_given_all_premises` reports separate faithfulness and completeness rates among reviewed rows whose premise groups were all hit. Its own judgment coverage shows how many eligible answers remain unreviewed. A zero denominator yields a null rate.
 - `answers` reports how many annotated questions received a value, including any independently unanswerable ones. Deterministic recall and the human judgments should be reported together, with their denominators. Across documents, sum numerator and denominator for a micro-average.
 
+## Comparing section routing
+
+For the experimental candidate call `run.dispatch(..., premise_routing="bm25_sections", chunks=1)` on the same
+verified parse, request, model and token counter used for the baseline. Omit `premise_routing` for the baseline.
+The candidate requires a complete, ordered source, instruction models in both roles, and a `source_spans` Article
+schema containing only top-level derived scalars. Studio admissions do not select this experiment.
+
+The candidate builds windows from canonical section headings and whole passages. At a subdivision it carries the
+active heading. BM25 ranks those windows using each field’s name and description. Ties use source order, and fields
+take turns supplying their preferred windows. Two windows collect premises first. If a field has no premises,
+the following two windows can be read next. The remaining primary blocks are packed into counted requests that
+ask for missing qualifications, contradictions and corrections, with short, non-selectable previews of the initial
+findings. The writer and independent verifier receive the union of selected, canonical passages. A field whose
+window fails or reports uncertainty remains absent. When the evidence does not establish an answer, the reader
+may revisit one ranked section and recheck any field whose set of premises changes. The model can still miss a
+contradiction or select an incomplete passage. Successful coverage means each eligible block was offered to a
+reader; semantic faithfulness and completeness require reference annotations or review.
+
+Use `chunks=2` when the endpoint has two independent request slots. Direct execution overlaps at most two calls
+in one wave, while durable planning captures the same requests without threads. The field collection audit reports
+the canonical IDs actually selected. Match its indices to `value_contexts[0]` for the passages shown and to
+`premise_routing.reads` for the phase and whether a reply succeeded. The section scores record retrieval priority.
+The alternative `premise_routing="budgeted_sections"` counts the complete ID-only collection prompt with the
+served token counter first, reserving 192 output tokens or 112 per field, whichever is larger. A speculative
+count is skipped when the estimated source rendering exceeds eight characters per served context token. The
+estimate includes every passage's address and allows a discontinuity marker for each block. Highly compressible
+text can therefore take the windowed path. The complement uses the same ceiling on speculative batch sizes. Actual
+requests, including indivisible blocks, always undergo token-based admission. If the full request fits, one
+`whole` read collects premises. Otherwise BM25 routes the windows as above. With a single request slot the reader
+combines two ranked sections when they fit together. An oversized section is subdivided by canonical block,
+preserving its heading. A failed indivisible block still prevents publication of each affected field. Both
+experiments use the same writer and independent verification. An uncertain whole-source report abstains,
+including when more than eight blocks are necessary. A valid but empty report permits one targeted revisit.
+
+The newer routing audit reports `whole_input_tokens`, `reply_tokens_reserved` and `context_tokens`.
+A skipped whole-source estimate has `whole_probe="skipped_size"` and `whole_input_tokens=null`.
+Both audits report `unanswered_primary_segments`; a successful request can still return an invalid or uncertain
+field report. Compare input/output tokens, wall time, selected-block and final-interval recall and abstentions on
+the same cases. Timing includes collection, synthesis, independent verification and any agreement checks.
+
 ## One QASPER test case
 
 Paper `1911.04474` in the QASPER v0.3 test archive includes the question “How do they incorporate direction and relative distance in attention?” (ID `aebd1f0d728d0de5f76238844da044a44109f76f`). Its four human annotations select 2, 1, 4 and 5 supporting paragraphs respectively, with nine distinct paragraphs across the annotations. Each appears once in the official full text. The study PDF reflowed the title, abstract, section headings, all full-text paragraphs and captions onto seven pages. Addresses therefore refer to that PDF. The native parser produced 89 canonical passages. Before inference, eight reference paragraphs aligned uniquely under normal source matching and one after removing whitespace. One paragraph crosses a block boundary. Keep each annotator's groups as a separate reference for this single question.

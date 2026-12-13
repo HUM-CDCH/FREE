@@ -17,21 +17,26 @@ def digest(data: bytes) -> str:
 
 
 def read(path: Path):
-    return json.loads(path.read_text())
+    try:
+        return json.loads(path.read_bytes())
+    except UnicodeDecodeError:
+        # Earlier study files used the platform locale.
+        return json.loads(path.read_text())
 
 
 def write_new(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as target:
-        temporary = Path(target.name)
-        try:
+    target = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(target.name)
+    try:
+        with target:
             json.dump(value, target, ensure_ascii=False, indent=2)
             target.write("\n")
             target.flush()
             os.fsync(target.fileno())
-            os.link(temporary, path)  # atomic publication that refuses to replace an existing artifact
-        finally:
-            temporary.unlink(missing_ok=True)
+        os.link(temporary, path)  # Atomic publication without replacing a completed result.
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def pin(path: Path) -> dict:

@@ -97,20 +97,33 @@ def rank_units(contexts: Sequence[Context], value_contexts: Sequence[Context], o
     preferred = {index for index, context in enumerate(contexts)
                  if source_ids & {p.id for p in context.primary}}
     texts = ["\n".join(p.text for p in context.passages) for context in contexts]
-    counts = [Counter(_terms(text)) for text in texts]
-    lengths = [sum(count.values()) for count in counts]
-    average = sum(lengths) / max(1, len(lengths)) or 1
-    frequency = Counter(term for count in counts for term in count)
-    query = set(_terms(description + " " + str(value)))
-    scores = [sum(math.log(1 + (len(counts) - frequency[term] + 0.5) / (frequency[term] + 0.5))
-                  * (count[term] * 2.2) / (count[term] + 1.2 * (0.25 + 0.75 * lengths[index] / average))
-                  for term in sorted(query & count.keys())) for index, count in enumerate(counts)]
+    scores = bm25_scores(texts, description + " " + str(value))
     matches = [contains(text, value) for text in texts]
     order = sorted(range(len(contexts)), key=lambda index:
                    (index not in preferred, not matches[index], -scores[index], index))
     return {"order": order, "origin_units": sorted(preferred),
             "value_match_units": [index for index, matched in enumerate(matches) if matched],
             "lexical_scores": [round(score, 8) for score in scores]}
+
+
+class BM25Index:
+    """Reuse the term frequencies and lengths of the same ordered units across field queries."""
+    def __init__(self, texts):
+        self.counts = [Counter(_terms(text)) for text in texts]
+        lengths = [sum(count.values()) for count in self.counts]
+        average = sum(lengths) / max(1, len(lengths)) or 1
+        self.normalization = [1.2 * (0.25 + 0.75 * length / average) for length in lengths]
+        frequency = Counter(term for count in self.counts for term in count)
+        self.idf = {term: math.log(1 + (len(self.counts) - n + 0.5) / (n + 0.5)) for term, n in frequency.items()}
+
+    def scores(self, question):
+        query = set(_terms(question))
+        return [sum(self.idf[term] * (count[term] * 2.2) / (count[term] + norm)
+                    for term in sorted(query & count.keys())) for count, norm in zip(self.counts, self.normalization)]
+
+
+def bm25_scores(texts, question):
+    return BM25Index(texts).scores(question)
 
 
 OVERFLOW_VERSION = 1  # `grounding_overflow="windows"`: the windows below

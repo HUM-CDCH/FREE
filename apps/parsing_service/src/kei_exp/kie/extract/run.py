@@ -157,7 +157,7 @@ def extract(run_dir: Path, request: ExtractRequest, chat: Chat | Router, *, gene
 
 
 def dispatch(run_dir: Path | None, evidence: Evidence, request: ExtractRequest, chat: Chat | Router, *, counter=None,
-             chunks: int = 1) -> dict:
+             chunks: int = 1, premise_routing: str | None = None) -> dict:
     """The implementation the request's scope and options choose, over `evidence` already read, and its result held
     to the scope's cardinality: a document-scope result that is not exactly one record is a `RecordScopeViolation`,
     never an artifact; a records-scope result may hold any number, none included. Durable execution and the research
@@ -166,8 +166,13 @@ def dispatch(run_dir: Path | None, evidence: Evidence, request: ExtractRequest, 
     fingerprint, which the marks never change."""
     chat = as_router(chat)
     scope = request.record_scope
+    if premise_routing is not None:
+        from kei_exp.kie.extract.premise_routing import VERSIONS
+        if scope != "document" or premise_routing not in VERSIONS:
+            raise ValueError("select a supported experimental premise reader for Article")
     if scope == "document":
-        result = article.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks)
+        extra = {"premise_routing": premise_routing} if premise_routing else {}
+        result = article.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks, **extra)
     else:
         result = unified.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks)
     if scope == "document" and len(result["records"]) != 1:
