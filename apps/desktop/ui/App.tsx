@@ -7,7 +7,7 @@ import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
 import Connections, { providers } from './Connections.tsx'
-import Archive, { type Status } from './Archive.tsx'
+import Archive, { showModal, type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
 import { Session, useSession, explain, type Work } from './session.ts'
@@ -19,10 +19,8 @@ const stateOf = (job: JobSummary) => job.intent === 'PAUSE' && job.state === 'qu
   job.state === 'running' && job.intent !== 'RUN' ? 'Salvataggio…' : states[job.state]
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
-  const ref = useRef<HTMLDialogElement>(null)
   const { busy, error, notice } = useSession()
-  useEffect(() => { const dialog = ref.current!; dialog.showModal(); return () => dialog.close() }, [])
-  return <dialog ref={ref} aria-label={title} onCancel={e => { e.preventDefault(); if (!busy) close() }}>
+  return <dialog ref={showModal} aria-label={title} onCancel={e => { e.preventDefault(); if (!busy) close() }}>
     <header className="row"><h2>{title}</h2><button className="icon" aria-label="Chiudi" disabled={!!busy} onClick={close}>×</button></header>
     <fieldset disabled={!!busy}>{children}</fieldset>
     {(busy || error || notice) && <p className={error ? 'warning' : 'hint'} role={error ? 'alert' : 'status'}>{busy || error || notice}</p>}
@@ -253,6 +251,7 @@ export default function App() {
   if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="placeholder"><p>{error || 'Apertura archivio…'}</p>{error && <button onClick={() => update(v => v + 1)}>Riprova</button>}</main>
   const project = data.projects.find(p => p.id === projectId)
+  const firstRun = !data.projects.length && !data.connections.length
   const choose = (id: string) => { setProject(id); setData(undefined); open(undefined); setError(''); setNotice('') }
   const connect = () => { setError(''); setNotice(''); open('connections') }
   return <Session.Provider value={{ data, busy, error, notice, work, connect }}>
@@ -272,8 +271,14 @@ export default function App() {
     </header>
     {project ? <Board key={project.id} projectId={project.id}/> : <main className="placeholder welcome">
       <img src={logo} width="58" alt=""/><h1>Archivio progetti</h1>
-      <p>Ogni progetto raccoglie i PDF, gli schemi e le revisioni sul tuo dispositivo.</p>
-      <button className="primary" onClick={() => open('new')}>Nuovo progetto</button>
+      <p>{firstRun
+        ? 'Crea un progetto e lavora subito in locale. Puoi configurare le connessioni più avanti.'
+        : 'Ogni progetto raccoglie i PDF, gli schemi e le revisioni sul tuo dispositivo.'}</p>
+      <button className="primary" aria-haspopup="dialog" onClick={() => open('new')}>Nuovo progetto</button>
+      {firstRun && <aside className="actions" aria-label="Connessione facoltativa">
+        <p id="codex-session">Con una sessione di Codex CLI già attiva puoi estrarre dati senza una chiave API.</p>
+        <button aria-haspopup="dialog" aria-describedby="codex-session" onClick={connect}>Configura Codex</button>
+      </aside>}
     </main>}
     <footer><span>{data.active ? 'In elaborazione' : 'Archivio locale'}</span>
       <span className={error ? 'warning' : ''} role={error ? 'alert' : 'status'}>{busy || error || notice}</span>

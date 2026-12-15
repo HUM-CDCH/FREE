@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { call } from './native.ts'
 import Updates from './Updates.tsx'
 import Report from './Report.tsx'
@@ -26,19 +26,19 @@ function message(error: unknown) {
   }
 }
 
+// React detaches this ref before removing the dialog, so close() can restore focus natively.
+export function showModal(dialog: HTMLDialogElement) {
+  dialog.showModal()
+  return () => dialog.close()
+}
+
 export default function Archive({ status, active, close, refresh }: Props) {
   const { recovery, previous, restart } = status
   const modal = !recovery && !restart
-  const dialog = useRef<HTMLDialogElement>(null)
   const lock = useRef(false)
   const [busy, setBusy] = useState('')
   const [updating, setUpdating] = useState(false)
   const [error, setError] = useState(''), [notice, setNotice] = useState('')
-  useEffect(() => {
-    const node = dialog.current
-    node?.showModal()
-    return () => node?.close()
-  }, [modal])
 
   async function run(method: keyof typeof progress) {
     if (lock.current || (active && method !== 'exit')) return
@@ -105,7 +105,7 @@ export default function Archive({ status, active, close, refresh }: Props) {
     <section className="stack" style={{ width: 'min(100%, 34rem)', margin: 'auto' }}>{actions}</section>
   </main>
 
-  return <dialog ref={dialog} aria-label="Archivio" onCancel={event => {
+  return <dialog ref={showModal} aria-label="Archivio" onCancel={event => {
     event.preventDefault()
     if (!lock.current) close()
   }}>

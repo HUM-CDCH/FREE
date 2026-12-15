@@ -59,6 +59,13 @@ svg:not(.pdf-sheet svg) { fill: none; stroke: currentColor; stroke-width: 1.5; s
 .top > select { max-width: min(28vw, 360px); font-weight: 600; border-color: transparent }
 .top .icon { font-size: 11px }
 .top i { flex: 1 }
+@media (max-width: 760px) {
+  .top { gap: 6px; padding-inline: 10px }
+  .top .brand { padding-right: 8px; margin-right: 0 }
+  .top > button { flex: none; padding-inline: 7px }
+  .top > select { flex: 1 }
+  .top > select ~ i { display: none }
+}
 .dot { height: 8px; width: 8px; border-radius: 50%; background: #a7b3bd }
 .dot.active { background: #158168 }
 .workspace { display: grid; min-height: 0; grid-template-columns: clamp(195px, 18vw, 270px) minmax(0, 1fr) clamp(332px, 29vw, 450px) }
@@ -76,9 +83,12 @@ nav p { font-size: 13px; padding: 12px }
 .filename { font-size: 13px; text-align: center; font-weight: 600; background: #fff; padding: 12px 12px 0; flex-shrink: 0 }
 .placeholder { display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; gap: 11px; text-align: center; padding: 32px }
 .placeholder > svg { color: #779098; margin-bottom: 10px }
-.welcome { gap: 14px; background: #f4f7f7 }
-.welcome p { max-width: 40ch }
-.welcome button { margin-top: 10px; padding: 12px 25px }
+.welcome { gap: clamp(8px, 2dvh, 14px); padding-block: min(4dvh, 32px); overflow: auto; justify-content: safe center; background: #f4f7f7 }
+.welcome img { width: min(9dvh, 58px) }
+.welcome p { max-width: 45ch; text-wrap: balance }
+.welcome > button { margin-top: min(1dvh, 10px); padding: 12px 25px }
+.welcome aside { max-width: 100%; justify-content: center; gap: 12px 24px; margin-top: min(2dvh, 16px); padding-top: min(3dvh, 24px); border-top: 1px solid var(--line); text-align: left }
+.welcome aside p { max-width: 38ch }
 .inspector { display: flex; flex-direction: column; background: white; border-left: 1px solid var(--line); min-height: 0 }
 .tabs { display: flex; border-bottom: 1px solid var(--line) }
 .tabs button { flex: 1; padding: 14px; border: 0; border-radius: 0; color: var(--muted) }
