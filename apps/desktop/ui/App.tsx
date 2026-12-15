@@ -4,6 +4,7 @@ import { SCALAR_FIELD_TYPES } from 'extraction/allowed-values'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target, Spec } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
+import Archive, { type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
 import { Session, useSession, explain, type Work } from './session.ts'
@@ -126,7 +127,7 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
       <strong>{send.description}</strong>
       <ul>{send.names.map((name, i) => <li key={i}>{name}</li>)}</ul>
       <p>FREE invierà al modello lo schema e il testo estratto, inclusi i passaggi da verificare. I file PDF restano sul dispositivo.</p>
-      {!!send.unknown && <label className="check warning"><input type="checkbox" required/>Accetto il possibile doppio addebito per {send.unknown} richieste con esito ignoto.</label>}
+      {!!send.unknown && <label className="check warning"><input type="checkbox" required/>Accetto il possibile doppio addebito per {send.unknown} {send.unknown === 1 ? 'richiesta' : 'richieste'} con esito ignoto.</label>}
       <div className="row"><button type="button" onClick={close}>Annulla</button><button className="primary">Conferma invio</button></div>
     </form>
   </Dialog>
@@ -283,7 +284,8 @@ function Board({ projectId }: { projectId: string }) {
 export default function App() {
   const [data, setData] = useState<WorkspaceState>()
   const [projectId, setProject] = useState('')
-  const [dialog, open] = useState<'new' | 'connections' | 'manage'>()
+  const [dialog, open] = useState<'new' | 'connections' | 'manage' | 'archive'>()
+  const [archive, setArchive] = useState<Status>()
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
   const lock = useRef(false)
@@ -299,6 +301,12 @@ export default function App() {
     let alive = true, timer: ReturnType<typeof setTimeout>
     async function read() {
       try {
+        if (!archive) {
+          const status = await call<Status>('archive')
+          if (!alive) return
+          setArchive(status)
+          if (status.recovery || status.restart) return
+        }
         const next = await call<WorkspaceState>('state', projectId ? { projectId } : {})
         if (!alive) return
         if (!next.projects.some(p => p.id === projectId) && next.projects.length) setProject(next.projects.at(-1)!.id)
@@ -309,6 +317,9 @@ export default function App() {
     void read()
     return () => { alive = false; clearTimeout(timer) }
   }, [projectId, revision])
+  const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
+    refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }}/>
+  if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="placeholder"><p>{error || 'Apertura archivio…'}</p>{error && <button onClick={() => update(v => v + 1)}>Riprova</button>}</main>
   const project = data.projects.find(p => p.id === projectId)
   const choose = (id: string) => { setProject(id); setData(undefined); open(undefined); setError(''); setNotice('') }
@@ -324,6 +335,7 @@ export default function App() {
         <button onClick={() => open('new')}>Nuovo progetto</button>
       </>}
       <i/>
+      <button onClick={() => open('archive')} disabled={!!busy}>Archivio</button>
       <button onClick={connect} aria-label="Connessioni"><span className={'dot' + (data.roles.extract ? ' active' : '')}/>Connessioni</button>
       <button className="subtle" onClick={() => void call('exit').catch(e => setError(explain(e)))}>Esci</button>
     </header>
@@ -335,6 +347,7 @@ export default function App() {
     <footer><span>{data.active ? 'In elaborazione' : 'Archivio locale'}</span>
       <span className={error ? 'warning' : ''} role={error ? 'alert' : 'status'}>{busy || error || notice}</span>
       <span>{data.roles.extract?.model ?? 'Modello da configurare'}</span></footer>
+    {dialog === 'archive' && panel}
     {dialog === 'connections' && <Connections close={() => open(undefined)} />}
     {(dialog === 'new' || dialog === 'manage') && <Dialog title={dialog === 'new' ? 'Nuovo progetto' : 'Gestisci progetto'} close={() => open(undefined)}>
       <form className="stack" onSubmit={e => {

@@ -105,7 +105,7 @@ const until = async (check, ms = 120000) => {
   } while (Date.now() < deadline)
   throw Error('Timeout ' + check.toString().slice(0, 120))
 }
-async function boot(tray = true, offline = false) {
+async function boot(tray = true, offline = false, recovery = false) {
   const tmp = createServer()
   const debug = await port(tmp)
   await new Promise((r) => tmp.close(r))
@@ -153,7 +153,7 @@ async function boot(tray = true, offline = false) {
   page.on('console', (m) => {
     if (['warning', 'error'].includes(m.type())) log('console', m.text().slice(0, 130))
   })
-  await button('Nuovo progetto').waitFor()
+  await button(recovery ? 'Ripristina da backup' : 'Nuovo progetto').waitFor()
   log('UI ready', page.url())
 }
 async function exit() {
@@ -245,6 +245,76 @@ async function exportCsv() {
   assert((await page.locator('body').innerText()).includes('1891'))
   assert.match(csv, /A02.*1892/)
   assert.doesNotMatch(csv, /1891/)
+}
+async function verifyBackup() {
+  const picked = join(root, 'Scelta à')
+  mkdirSync(picked, { recursive: true })
+  const projectName = async () => await label('Progetto').locator('option:checked').innerText()
+  const original = await projectName()
+  const originalJob = latest()
+  assert.equal(query('pragma user_version')[0].user_version, 1)
+  await click('Archivio')
+  await click('Crea backup')
+  await os('file', picked)
+  const status = await page.getByText(/^Backup verificato nella cartella/).innerText()
+  const name = status.match(/FREE-\d+/)[0]
+  const path = join(picked, name)
+  log('backup', name)
+  assert(existsSync(join(path, 'archive.sha256')))
+  await shot('backup')
+  await click('Chiudi')
+  await click('Gestisci progetto')
+  await label('Nome progetto').fill('Revisione successiva')
+  await click('Rinomina progetto')
+  await until(async () => (await projectName()) === 'Revisione successiva', 5000)
+  async function restore() {
+    await click('Ripristina da backup')
+    await os('file', path)
+    await os('confirm')
+    await byText('Archivio pronto').waitFor()
+    await exit()
+    await boot()
+    assert.equal(await projectName(), original)
+    await byText('1892').click()
+    await page.locator('canvas').first().waitFor()
+    await page.getByText('Pagina 2 / 2', { exact: false }).first().waitFor()
+    assert((await page.locator('body').innerText()).includes('1891'))
+    const selected = JSON.parse(readFileSync(join(archive, 'selector.json'), 'utf8')).active
+    const recovered = new DatabaseSync(join(archive, selected, 'archive.sqlite'), { readOnly: true })
+    try {
+      assert.deepEqual(
+        recovered.prepare('SELECT id,state,version,epoch,intent,error FROM job ORDER BY rowid DESC LIMIT 1').get(),
+        originalJob,
+      )
+      assert.equal(recovered.prepare('SELECT count(*) n FROM connection').get().n, 0)
+    } finally {
+      recovered.close()
+    }
+    log('restore OK', selected)
+  }
+  await click('Archivio')
+  await restore()
+  await shot('restore')
+  await exportCsv()
+  await click('Archivio')
+  await click('Torna all’archivio precedente')
+  await os('confirm')
+  await byText('Archivio pronto').waitFor()
+  await exit()
+  await boot()
+  assert.equal(await projectName(), 'Revisione successiva')
+  await exit()
+  log('rollback OK')
+  const future = new DatabaseSync(dbPath)
+  future.exec('PRAGMA user_version=101')
+  future.close()
+  await boot(true, true, true)
+  await shot('recovery')
+  assert.equal(await button('Nuovo progetto').count(), 0)
+  await restore()
+  await exit()
+  assert.equal(query('PRAGMA user_version')[0].user_version, 101)
+  log('blocked newer version, recovered')
 }
 async function main() {
   await boot(mode !== 'notray')
@@ -360,7 +430,10 @@ async function main() {
   await wait(500)
   await shot('reopened')
   await exportCsv()
-  await exit()
+  const first = join(root, 'First.csv')
+  renameSync(join(root, 'FREE.csv'), first)
+  await verifyBackup()
+  assert.deepEqual(readFileSync(join(root, 'FREE.csv')), readFileSync(first))
 }
 try {
   await main()

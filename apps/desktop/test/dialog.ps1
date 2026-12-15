@@ -29,7 +29,7 @@ public class FreeTestWindow {
    var title=new StringBuilder(160);GetWindowText(h,title,title.Capacity);
    var name=title.ToString().Replace("&","");
    names+=name+" ";
-   if(confirm ? (name=="Salva ed esci"||name=="OK"||name=="Yes") : (name=="Annulla"||name=="Cancel"||name=="Abbrechen"))button=h;
+   if(confirm ? (name=="Ripristina"||(name.StartsWith("Torna all") && name.EndsWith("archivio precedente"))||name=="Salva ed esci"||name=="OK"||name=="Yes") : (name=="Annulla"||name=="Cancel"||name=="Abbrechen"))button=h;
    return true;
   },IntPtr.Zero);
   if(button!=IntPtr.Zero && PostMessage(button,245,IntPtr.Zero,IntPtr.Zero))return "selected "+names;
@@ -44,6 +44,7 @@ public class FreeTestWindow {
        var c=new StringBuilder(160);GetClassName(h,c,c.Capacity);
        int id=GetDlgCtrlID(h);
        if(c.ToString()=="Edit"){
+        if(id==1001 && System.IO.Directory.Exists(file))field=h;
         if(id==1001 && file.EndsWith(".csv")){
           var txt=new StringBuilder(800);IntPtr value;
           GetField(h,13,new IntPtr(txt.Capacity),txt,2,2000,out value);

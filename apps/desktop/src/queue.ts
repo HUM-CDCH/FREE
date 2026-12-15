@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 
 export type Inputs = {
   projectId: string
@@ -63,34 +64,64 @@ CREATE TABLE IF NOT EXISTS call(
 ) STRICT;
 `
 
+function sorted(value: object) {
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, (value as Record<string, unknown>)[key]]))
+}
+
 function json(value: unknown): string {
   return JSON.stringify(value, (_key, v) =>
-    v && typeof v === 'object' && !Array.isArray(v)
-      ? Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]]))
-      : v,
+    v && typeof v === 'object' && !Array.isArray(v) ? sorted(v) : v,
   )
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 
 export const fingerprint = (value: unknown) => hash(json(value))
 
-// Keep a row for each value (including its Evidence), record, link and coverage entry,
-// valid from "first" up to but excluding "until". Even large histories need no replay.
-function partition({ snapshot, ...meta }: Packet) {
-  const parts = new Map<string, string>()
-  function split(group: Record<string, unknown>, path: string[]) {
-    return Object.fromEntries(Object.entries(group).map(([field, value]) => {
-      if (!value || typeof value !== 'object') return [field, value]
-      for (const [key, entry] of Object.entries(value)) parts.set(json([...path, field, key]), json(entry))
-      return [field, Array.isArray(value) ? [] : {}]
-    }))
+type Part = { body: string; value: unknown }
+
+// The digest covers the canonical JSON of the entire packet, including on replay.
+// Assemble its outer containers from their encoded children without encoding each value twice.
+function render(group: object, encode: (key: string, value: unknown) => string) {
+  if (Array.isArray(group)) return '[' + Array.from(group, (v, i) => encode(String(i), v ?? null)).join(',') + ']'
+  const fields = []
+  for (const [key, value] of Object.entries(sorted(group))) {
+    const body = encode(key, value)
+    if (body !== undefined) fields.push(JSON.stringify(key) + ':' + body)
   }
-  const { coverage, ...data } = snapshot
-  const header = json({
-    ...split(meta, []),
-    snapshot: { ...split(data, ['snapshot']), coverage: split(coverage, ['snapshot', 'coverage']) },
-  })
-  return { header, parts }
+  return '{' + fields.join(',') + '}'
+}
+
+// Keep an interval per value (including its Evidence), record, link and coverage entry.
+function partition(packet: Packet, previous?: Map<string, Part>) {
+  const parts = new Map<string, Part>()
+  function split(group: object, path: string[]) {
+    const header: Record<string, unknown> = Object.create(null)
+    const body = render(group, (field, value) => {
+      header[field] = value
+      if (!value || typeof value !== 'object') return json(value)
+      const next = [...path, field]
+      if ((!path.length && field === 'snapshot') || (path.length === 1 && field === 'coverage')) {
+        const child = split(value, next)
+        header[field] = child.header
+        return child.body
+      }
+      header[field] = Array.isArray(value) ? [] : {}
+      const prefix = JSON.stringify(next).slice(0, -1) + ','
+      return render(value, (key, entry) => {
+        const address = prefix + JSON.stringify(key) + ']'
+        let part = previous?.get(address)
+        if (!part || !isDeepStrictEqual(part.value, entry)) {
+          const body = json(entry)
+          part = { body, value: JSON.parse(body) } // Never retain caller-owned objects.
+        }
+        parts.set(address, part)
+        return part.body
+      })
+    })
+    return { body, header }
+  }
+  const { body, header } = split(packet, [])
+  return { header: json(header), digest: hash(body), parts }
 }
 
 function validate(job: Job, packet: Packet, final: boolean) {
@@ -133,6 +164,7 @@ function checkRetained(value: Value, old: Value | undefined, previous: Packet['s
 export class Queue {
   readonly db: DatabaseSync
   private readonly hook?: Hook
+  #previous?: { id: string; version: number; stamp: unknown; parts: Map<string, Part> }
 
   constructor(db: DatabaseSync, hook?: Hook) {
     this.db = db
@@ -233,10 +265,14 @@ export class Queue {
       const existing = new Map(previous.values.map(value => [value.id, value]))
       for (const value of retained) checkRetained(value, existing.get(value.id), previous)
     }
-    const digest = hash(json(packet))
-    const { header, parts } = partition(packet)
-    const live = new Map(this.db.prepare('SELECT path,body FROM part WHERE job=? AND until IS NULL').all(job.id)
-      .map(row => [String(row.path), String(row.body)]))
+    const cache = this.#previous?.id === job.id ? this.#previous : undefined
+    const { header, digest, parts } = partition(packet, cache?.parts)
+    // Only skip reading current intervals when neither this handle nor another writer changed SQLite.
+    const stamp = this.db.prepare("SELECT total_changes() || ':' || data_version AS stamp FROM pragma_data_version")
+    const live = cache && cache.version === job.version && cache.stamp === stamp.get()?.stamp ? cache.parts :
+      new Map(this.db.prepare('SELECT path,body FROM part WHERE job=? AND until IS NULL').all(job.id)
+        .map(row => [String(row.path), { body: String(row.body) }]))
+    let committed: unknown
     const result = this.write(() => {
       const { state, version, intent } = this.active(job, true)
       if (intent === 'STOP') throw Error('Stopped extraction')
@@ -258,14 +294,17 @@ export class Queue {
         .run(job.id, next, job.inputs.selectionId, job.attempt, seq, digest, header)
       const close = this.db.prepare('UPDATE part SET until=? WHERE job=? AND path=? AND until IS NULL')
       const open = this.db.prepare('INSERT INTO part(job,path,first,body) VALUES(?,?,?,?)')
-      for (const [key, body] of live) if (parts.get(key) !== body) close.run(next, job.id, key)
-      for (const [key, body] of parts) if (live.get(key) !== body) open.run(job.id, key, next, body)
+      for (const [key, { body }] of live) if (parts.get(key)?.body !== body) close.run(next, job.id, key)
+      for (const [key, { body }] of parts) if (live.get(key)?.body !== body) open.run(job.id, key, next, body)
       this.hook?.('snapshot')
       this.db.prepare('UPDATE job SET version=?,state=? WHERE id=?').run(next, final ? 'complete' : 'running', job.id)
       this.hook?.('commit')
+      if (!final) committed = stamp.get()!.stamp
       return { version: next, duplicate: false, intent }
     })
     if (!result) throw Error('Publication conflict')
+    if (!result.duplicate) this.#previous = final || this.db.isTransaction ? undefined :
+      { id: job.id, version: result.version, stamp: committed, parts }
     return result
   }
 

@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { isAbsolute, resolve } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { Connections, pinnedTarget, type ModelConfig } from './connections.ts'
 import { Engine } from './engine.ts'
@@ -12,6 +12,7 @@ import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
 import { complete, probe } from './transport.ts'
 import { start } from './worker.ts'
+import { access } from './vault.ts'
 import { Workspace } from './workspace.ts'
 
 const [profile, python, scripts, source] = process.argv.slice(2)
@@ -50,7 +51,7 @@ function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.
   })
 }
 
-function open(db: DatabaseSync) {
+function open(db: DatabaseSync, profile: string) {
   const q = new Queue(db)
   q.recover()
   const library = new Library(q, profile, (pdfPath, run, ocr) => pdf({ pdf: pdfPath, run, ocr }, manifest))
@@ -77,6 +78,8 @@ function open(db: DatabaseSync) {
 }
 
 const errors = new Set([
+  'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
+  'archive_busy', 'restart_required', 'recovery_required',
   'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'model_not_found', 'incompatible_schema',
   'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'schema_unapproved', 'source_missing',
@@ -139,9 +142,9 @@ async function serve(call: ReturnType<typeof open>) {
 async function main() {
   if (![profile, python, scripts, source].every(path => path && isAbsolute(path))) throw Error()
   mkdirSync(profile, { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(join(profile, 'archive.sqlite'))
-  try { await serve(open(db)) }
-  finally { db.close() }
+  const vault = access(profile, open)
+  try { await serve(vault.call) }
+  finally { vault.close() }
 }
 
 main().catch(() => { process.exitCode = 1 })

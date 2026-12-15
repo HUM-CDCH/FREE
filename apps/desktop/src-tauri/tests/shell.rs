@@ -240,3 +240,39 @@ fn packaged_service() {
         }
     }
 }
+
+#[test]
+fn restored_pdf_reads_only_the_selected_archive() {
+    let allowed = panel::pdf_parent;
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let pdfs = dir.join("pdfs");
+    let selector = dir.join("selector.json");
+    let token = "archive-05e9dea7-3f93-4a43-92da-1774c5ab12cf";
+    let selected = dir.join(token).join("pdfs");
+    fs::create_dir(&pdfs).unwrap();
+    fs::create_dir_all(&selected).unwrap();
+    assert!(allowed(&dir, &pdfs));
+    assert!(!allowed(&dir, &selected));
+    assert!(!allowed(&dir, &dir));
+    let selection = serde_json::to_string(&json!({"active":token,"former":"original"})).unwrap();
+    fs::write(&selector, &selection).unwrap();
+    assert!(allowed(&dir, &selected));
+    assert!(!allowed(&dir, &pdfs));
+    assert!(!allowed(&dir, &selected.join("inner")));
+    for body in [
+        "",
+        "{}",
+        "{\"active\":\"../other\"}",
+        "{\"active\":\"original\",\"hide\":1}",
+        "{\"active\":\"original\",\"former\":\"original\"}",
+        "{\"active\":\"archive-xxxx\"}",
+    ] {
+        fs::write(&selector, body).unwrap();
+        assert!(!allowed(&dir, &pdfs) && !allowed(&dir, &selected), "{body}");
+    }
+    fs::write(&selector, "{\"active\":\"original\"}").unwrap();
+    assert!(allowed(&dir, &pdfs));
+    fs::hard_link(&selector, dir.join("other")).unwrap();
+    assert!(!allowed(&dir, &pdfs));
+}

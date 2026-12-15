@@ -41,7 +41,7 @@ const sourceQuery = `SELECT s.id,s.documentId,d.projectId,d.sha256,d.name,s.gene
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
 
-function flush(path: string, directory = false) {
+export function flush(path: string, directory = false) {
   if (directory && process.platform === 'win32') return
   const fd = openSync(path, directory ? 'r' : 'r+')
   try { fsyncSync(fd) } finally { closeSync(fd) }

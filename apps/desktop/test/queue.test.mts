@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { Queue } from '../src/queue.ts'
+import { Queue, fingerprint } from '../src/queue.ts'
 const inputs = {
   projectId: 'p1',
   sourceRevisionId: 's1',
@@ -252,4 +252,43 @@ test('100 cumulative publications retain all versions', (t) => {
   for (const i of [1, 50, 100]) assert.deepEqual(q.latest(job.id, i), packet(values.slice(0, i)))
   db.exec('pragma wal_checkpoint(TRUNCATE)')
   t.diagnostic('archive bytes ' + statSync(file).size)
+})
+test('reused objects, external publications and rollbacks keep canonical checkpoint history', (t) => {
+  const { db, q } = fixture(t)
+  const { id } = start(q)
+  const second = new Queue(db)
+  const p = packet(structuredClone([a, b]))
+  const saved = []
+  for (let n = 1; n <= 6; n++) {
+    p.snapshot.values.reverse()
+    p.snapshot.values[0].evidence[0].producer.raw += ' ' + n
+    const writer = n === 3 ? second : q
+    if (n === 4) {
+      assert.throws(
+        () =>
+          writer.write(() => {
+            writer.publish(writer.get(id), n, packet([a]))
+            throw Error('rollback')
+          }),
+        /rollback/,
+      )
+    }
+    writer.publish(writer.get(id), n, p)
+    assert.equal(db.prepare('SELECT digest FROM checkpoint WHERE version=?').get(n).digest, fingerprint(p))
+    assert.equal(writer.publish(writer.get(id), n, structuredClone(p)).duplicate, true)
+    saved.push(structuredClone(p))
+  }
+  for (const [index, expected] of saved.entries()) assert.deepEqual(q.latest(id, index + 1), expected)
+  const count = () => db.prepare('SELECT count(*) n FROM part').get().n
+  const n = count()
+  q.publish(q.get(id), 7, p)
+  assert.equal(count(), n)
+  db.prepare("UPDATE part SET body='null' WHERE job=? AND until IS NULL AND path=?").run(
+    id,
+    JSON.stringify(['snapshot', 'values', '0']),
+  )
+  assert.throws(() => q.latest(id), /digest/i)
+  q.publish(q.get(id), 8, p)
+  assert.equal(count(), n + 1)
+  assert.deepEqual(q.latest(id), p)
 })

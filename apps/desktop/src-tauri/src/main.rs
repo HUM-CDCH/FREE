@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod bridge;
+mod panel;
 #[cfg(test)]
 #[path = "../tests/shell.rs"]
 mod tests;
@@ -54,18 +55,10 @@ impl Archive {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let root = root.canonicalize()?;
-        for name in [
-            "archive.lock",
-            "archive.sqlite",
-            "archive.sqlite-shm",
-            "archive.sqlite-wal",
-            "archive.sqlite-journal",
-        ] {
-            match root.join(name).symlink_metadata() {
-                Ok(m) if m.is_file() => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                _ => return Err(io::ErrorKind::InvalidInput.into()),
-            }
+        match root.join("archive.lock").symlink_metadata() {
+            Ok(m) if m.is_file() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
         }
         let lock = File::options()
             .create(true)
@@ -130,7 +123,10 @@ impl Archive {
     fn read_pdf(&self, path: &Path) -> io::Result<Vec<u8>> {
         const MAX: u64 = 100 * 1024 * 1024;
         if !fs::symlink_metadata(path)?.is_file()
-            || path.canonicalize()?.parent() != Some(&self.root.join("pdfs"))
+            || !path
+                .canonicalize()?
+                .parent()
+                .is_some_and(|parent| panel::pdf_parent(&self.root, parent))
             || !path.extension().is_some_and(|s| s == "pdf")
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -241,6 +237,8 @@ async fn api(
             window::exit(&app);
             Ok(Value::Null)
         }
+        "archive" if empty => bridge.call("archive", params).await,
+        "backup" | "restore" | "rollback" if empty => panel::manage(&app, &bridge, &method).await,
         "choosePDF" if empty => {
             let paths = app
                 .dialog()
