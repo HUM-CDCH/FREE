@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { backup, location, migrate, restore, validate } from './archive.ts'
 import { flush } from './library.ts'
+import { report } from './report.ts'
 
 type Call = (method: string, params: unknown) => Promise<unknown>
 const empty = z.strictObject({})
@@ -100,6 +101,10 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
   }
 
   const call: Call = async (method, params) => {
+    if (method === 'report') {
+      empty.parse(params)
+      return report(workspace && !restart ? db : undefined, { restart, error })
+    }
     if (method === 'archive') {
       empty.parse(params)
       return { recovery: !workspace && !restart, previous: !!current.former, restart, ...(!restart && error ? {error} : {}) }

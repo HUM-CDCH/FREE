@@ -244,6 +244,14 @@ async fn api(
             window::exit(&app);
             Ok(Value::Null)
         }
+        "report" if empty => {
+            let text = bridge.call("report", params).await?;
+            Ok(Value::String(format!(
+                "FREE {}\n{}",
+                app.package_info().version,
+                text.as_str().ok_or("invalid_status")?
+            )))
+        }
         "checkUpdate" if empty => update::offer(&app).await,
         "installUpdate" if fields.len() == 1 => {
             window::upgrade(&app, params["version"].as_str().ok_or(INVALID)?).await?;

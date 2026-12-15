@@ -19,6 +19,7 @@ import { Reviews } from '../src/reviews.ts'
 import { Connections } from '../src/connections.ts'
 import { fixture } from './archive.mts'
 import { access } from '../src/vault.ts'
+import { report } from '../src/report.ts'
 const database = (root) => join(root, 'archive.sqlite')
 function testApp(t) {
   const parent = mkdtempSync(join(tmpdir(), 'free-test-'))
@@ -96,6 +97,44 @@ function testApp(t) {
     lib: () => lib,
   }
 }
+test('local report excludes content, rejects caller input and works during recovery', async (t) => {
+  const x = testApp(t)
+  x.boot()
+  await x.call('add', 'private-project')
+  await assert.rejects(x.call('report', { path: x.root() }))
+  const db = x.db()
+  const before = db.prepare('SELECT total_changes() AS n').get().n
+  const report = await x.call('report')
+  assert.match(report, /Archivio pronto\nSchema 2\nLavori\nqueued 0/)
+  for (const field of [process.versions.sqlite, process.versions.node, process.platform, process.arch])
+    assert(report.includes(field))
+  assert(!report.includes('private-project') && !report.includes(x.root()))
+  assert.equal(db.prepare('SELECT total_changes() AS n').get().n, before)
+  db.exec('PRAGMA user_version=999')
+  x.boot()
+  const recovery = await x.call('report')
+  assert.match(recovery, /recupero\nErrore unsupported_version$/)
+  assert(!recovery.includes('Lavori'))
+  assert.equal(x.opened(), 1)
+})
+
+test('local report counts only known job states, even on a malformed archive', () => {
+  const db = new DatabaseSync(':memory:')
+  db.exec("CREATE TABLE job(state TEXT COLLATE NOCASE); INSERT INTO job VALUES ('paused'),('paused'),('running')")
+  const status = { restart: false, error: 'private-error' }
+  assert.match(report(db, status), /running 1\ninterrupted 0\npaused 2/)
+  for (const unknown of ['PAUSED', 'paused\0private', null, Buffer.from('paused'), '__proto__']) {
+    db.prepare('INSERT INTO job VALUES (?)').run(unknown)
+    const result = report(db, status)
+    assert.match(result, /Archivio recupero$/)
+    assert(!result.includes('private') && !result.includes('Lavori'))
+    db.exec('DELETE FROM job WHERE rowid = 4')
+  }
+  db.close()
+  assert.match(report(db, status), /recupero$/)
+  assert.match(report(undefined, { restart: true }), /riavvio$/)
+})
+
 test('new profile, no automatic backup, no paths in status', async (t) => {
   const x = testApp(t)
   x.boot()

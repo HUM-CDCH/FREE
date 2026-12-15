@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { call } from './native.ts'
 import Updates from './Updates.tsx'
+import Report from './Report.tsx'
 
 export type Status = { recovery: boolean; previous: boolean; restart: boolean; error?: string }
 type Props = { status: Status; active: boolean; close: () => void; refresh: () => void }
@@ -94,6 +95,7 @@ export default function Archive({ status, active, close, refresh }: Props) {
         setUpdating(value)
       }}/>}
     </>}
+    <Report/>
     {error && <p role="alert" className="warning">{error}</p>}
     {(busy || notice) && <p role="status">{busy || notice}</p>}
     {!modal && <button className={restart ? 'primary' : undefined} disabled={!!busy} onClick={() => run('exit')}>Esci</button>}
