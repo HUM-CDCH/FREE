@@ -22,6 +22,7 @@ function Editor({ node, initial, cell, save, cancel }: {
   node: SchemaNode; initial: unknown; cell: boolean; save: (v: unknown) => void; cancel: () => void
 }) {
   const [error, setError] = useState('')
+  const Field = node.type === 'verbatim-string' || typeof initial === 'string' && /[\r\n]/.test(initial) ? 'textarea' : 'input'
   return <form className="stack" onSubmit={e => {
     e.preventDefault()
     const input = String(new FormData(e.currentTarget).get('edited'))
@@ -36,7 +37,7 @@ function Editor({ node, initial, cell, save, cancel }: {
     if (cell && next === initial) { setError('Per confermare il valore originale scegli «Approva cella».'); return }
     save(next)
   }}>
-    <label>Nuovo valore<input autoFocus name="edited" required defaultValue={initial == null ? '' : text(initial)}/></label>
+    <label>Nuovo valore<Field autoFocus name="edited" required defaultValue={initial == null ? '' : text(initial)}/></label>
     {error && <span role="alert" className="warning">{error}</span>}
     <div className="actions"><button type="button" onClick={cancel}>Annulla</button><button className="primary">Salva correzione</button></div>
   </form>

@@ -228,6 +228,7 @@ export default function App() {
   }
   useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>
+    let active = !!data?.active
     async function read() {
       try {
         if (!archive) {
@@ -240,12 +241,13 @@ export default function App() {
         if (!alive) return
         if (!next.projects.some(p => p.id === projectId) && next.projects.length) setProject(next.projects.at(-1)!.id)
         else setData(next)
-        if (next.active) timer = setTimeout(read, 1000)
+        active = next.active
       } catch (reason) { if (alive) setError(explain(reason)) }
+      if (alive && (busy || active)) timer = setTimeout(read, 1000)
     }
     void read()
     return () => { alive = false; clearTimeout(timer) }
-  }, [projectId, revision])
+  }, [projectId, revision, busy])
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }}/>
   if (archive?.recovery || archive?.restart) return panel

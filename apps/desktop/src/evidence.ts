@@ -57,7 +57,7 @@ function sourceIndex({ runDir: directory, generation }: Source) {
     for (const span of spans) slice(span)
   }
 
-  function verify(link: Link, value: unknown, scope?: Span[]) {
+  function verify(link: Link, value: NonNullable<ReturnType<typeof scalar>>, scope?: Span[]) {
     const { page, bbox, precision, cell, table } = anchor(link.segment, link.cell, link.value_boxes_pt)
     requireValid(link.page === page && same(link.bbox_pt, bbox) && link.precision === precision)
     const inside = (s: Span) => !scope || link.linked_by === 'verification' || scope.some(r => r.segment === s.segment && r.start <= s.start && s.end <= r.end)
@@ -86,7 +86,12 @@ function sourceIndex({ runDir: directory, generation }: Source) {
       requireValid(spans.length && spans.every(inside))
       const pieces = spans.map(span => slice(span, !index && span.segment === link.segment ? link.cell : undefined))
       if (!index) requireValid(location.raw === pieces.join('\n') || 'spans' in link && location.raw === pieces.join(''))
-      else if (link.verbatim && printed(value, location.raw))
+      if (link.verbatim && value.calendar && !('spans' in link)) {
+        const { segment, start, end } = spans[0]
+        const chars = glyphs.get(segment)!
+        requireValid(pieces.length === 1 && printed(value, pieces[0]) &&
+          !/[\p{L}\p{N}\p{M}]/u.test((chars[start - 1] ?? '') + (chars[end] ?? '')))
+      } else if (index && link.verbatim && printed(value, location.raw))
         requireValid(printed(value, pieces.join('\n')) || printed(value, pieces.join('')))
     }
     for (const group of link.alternative_boxes_pt ?? []) {

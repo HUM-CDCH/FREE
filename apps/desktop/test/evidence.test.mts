@@ -1,5 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { reading } from './reading.mts'
 import { validator } from '../src/evidence.ts'
 import { evidence } from '../src/citations.ts'
@@ -18,7 +21,7 @@ const fixture = (mode = 'catalog') => {
   const job = { id: 'j', version: 0, attempt: 'a', epoch: 1, inputs }
   const packet = { snapshot, answers }
   const check = validator(source)
-  return { job, packet, check, value: packet.snapshot.values.at(-1), first: packet.snapshot.values[0] }
+  return { job, packet, check, source, value: packet.snapshot.values.at(-1), first: packet.snapshot.values[0] }
 }
 for (const mode of ['article', 'catalog'])
   test('authentic ' + mode, () => {
@@ -32,6 +35,37 @@ for (const mode of ['article', 'catalog'])
     assert.deepEqual(link.boxes, value.evidence[0].producer.value_boxes_pt)
     assert.deepEqual(evidence(value, ['records', 3, 'year']), [{ kind: 'none' }])
   })
+test('Article checks every printing of a quoted date against its own source span', (t) => {
+  const { job, packet, value, source } = fixture('article')
+  const dir = mkdtempSync(join(tmpdir(), 'free-date-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = 'result/pages/1.json'
+  const page = JSON.parse(readFileSync(join(source.runDir, file), 'utf8'))
+  const iso = '1975-12-01'
+  const printed = 'December 1, 1975'
+  page.segments[0].text = iso + ' / ' + printed
+  mkdirSync(join(dir, 'result/pages'), { recursive: true })
+  writeFileSync(join(dir, file), JSON.stringify(page))
+  value.node.type = job.inputs.schema.schemaNodes[0].type = 'date'
+  packet.snapshot.records[0].title = value.modelValue = iso
+  const link = value.evidence[0].producer
+  const span = (start, raw) => [{ segment: link.segment, start, end: start + raw.length }]
+  const first = span(0, iso)
+  const second = span(iso.length + 3, printed)
+  const check = validator({ ...source, runDir: dir })
+  for (const [raw, spans, other] of [[iso, first, second], [printed, second, first]]) {
+    link.location = { raw, spans, alternatives: [other] }
+    check(job, packet)
+    assert.deepEqual(evidence(value, value.path).map(c => c.kind), ['exact', 'exact'])
+    link.location.alternatives = [span(0, '1975')]
+    assert.throws(() => check(job, packet))
+  }
+  for (const raw of ['12/01/1975', '2 dicembre 1975', 'December 1, 1976']) {
+    link.location = { raw, spans: first }
+    assert.equal(evidence(value, value.path)[0].kind, 'indirect')
+  }
+})
+
 test('unprocessed and provisional readings', () => {
   const { job, packet, check, value } = fixture()
   packet.snapshot.coverage.processingComplete = false
