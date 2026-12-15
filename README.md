@@ -1,7 +1,7 @@
 # FREE
 
 FREE turns source documents (PDFs of articles, catalogues, reports) into
-structured data for humanities research. You describe the fields you want as a
+structured data. You describe the fields you want as a
 schema, FREE extracts them, and every value points back to the passage it came
 from, so you can check it before you trust it.
 
