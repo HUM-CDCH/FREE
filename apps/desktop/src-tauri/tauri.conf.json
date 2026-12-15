@@ -46,6 +46,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "category": "Productivity"
+    "category": "Productivity",
+    "macOS": { "minimumSystemVersion": "15.0" }
   }
 }

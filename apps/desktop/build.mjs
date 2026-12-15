@@ -111,6 +111,28 @@ function copy(source, destination) {
   copyFileSync(source, destination)
 }
 
+const crt = /^(?:msvcp|vcruntime|vccorlib|concrt)140(?:_\w+)?\.dll$/i
+
+// Resolve both interpreters' release dependencies from one vendor directory.
+export function stageCrt(root, bundle, source = (bundle ? process.env.FREE_DESKTOP_CRT : undefined) ?? dirname(process.execPath)) {
+  if (!source) throw Error('Expected the MSVC redistributable directory.')
+  const folder = resolve(source)
+  for (let dir = folder; dir !== dirname(dir); dir = dirname(dir))
+    if (!lstatSync(dir).isDirectory()) throw Error('Refusing an MSVC runtime directory link.')
+  const files = new Map()
+  for (const name of readdirSync(folder)) {
+    if (!crt.test(name)) continue
+    const path = join(folder, name), info = lstatSync(path)
+    if (!info.isFile() || !info.size || files.has(name.toLowerCase())) throw Error('Invalid MSVC runtime file.')
+    files.set(name.toLowerCase(), path)
+  }
+  if (bundle) for (const name of ['vcruntime140', 'vcruntime140_1', 'vcruntime140_threads', 'msvcp140', 'msvcp140_atomic_wait']) {
+    if (!files.has(name + '.dll')) throw Error('Missing ' + name + '.dll. Set FREE_DESKTOP_CRT to the x64 MSVC redistributable directory.')
+  }
+  for (const [name, path] of files)
+    for (const dir of bundle ? ['node', 'python'] : ['node']) copy(path, join(root, dir, name))
+}
+
 function copyWheels(site, destination, wheels) {
   const source = realpathSync.native(site)
   for (const wheel of wheels) {
@@ -149,6 +171,7 @@ function python(root, bundle, target) {
       if (path === base) return true
       const rel = relative(base, path).split(sep).join('/')
       if (rel === library + '/site-packages' || /(^|\/)(ensurepip|idlelib|venv|tkinter|turtledemo)$/.test(rel)) return false
+      if (bundle && windows && crt.test(rel)) return false
       if (rel !== 'python.exe' && !portable(rel)) return false
       if (!(rel === library || rel.startsWith(library + '/') || /^LICENSE|^licenses(\/|$)/i.test(rel) ||
           (windows ? /^(DLLs(\/|$)|python\.exe$|[^/]+\.dll$)/i : /^(bin|bin\/python3|lib|lib\/[^/]+\.(so(\.\d+)*|dylib))$/).test(rel))) return false
@@ -183,9 +206,6 @@ async function service(root) {
     alias:{'@napi-rs/keyring': binary}, loader:{'.node':'copy'}, assetNames:'[name]', supported:{'dynamic-import':false} })
   const node = dirname(process.execPath)
   copy(process.execPath, join(root,windows ? 'node/node.exe' : 'node/bin/node'))
-  if (windows) for (const dll of readdirSync(node)) {
-    if (/^(msvcp|vcruntime|vccorlib|concrt)140[\w]*\.dll$/i.test(dll)) copy(join(node,dll), join(root,'node',dll))
-  }
   const license = [join(node,'LICENSE'), join(node,'../LICENSE'),join(node,'../share/doc/node/LICENSE'),
     join('.scratch','node-'+process.version+'-LICENSE')].find(p => stat(p)?.isFile())
   if (license) copy(license, join(root,'licenses/node/LICENSE'))
@@ -213,6 +233,7 @@ if (import.meta.main) {
   await publish(async (root, target) => {
     copy('../../LICENSE',join(root,'LICENSE'))
     const versions = { ...await service(root), ...python(root,bundle,target) }
+    if (windows) stageCrt(root, bundle)
     writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))
     if (bundle) {
       const vite = await import('vite')

@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildEnv } from '../bundle.mjs'
 import { notices } from '../notices.mjs'
-import { manifest, portable } from '../build.mjs'
+import { manifest, portable, stageCrt } from '../build.mjs'
 const input = Object.freeze({ PATH: 'kept', LD_LIBRARY_PATH: 'unsafe', secret: 'test-only', NO_STRIP: '0' })
 const tree = (t) => {
   const base = mkdtempSync(join(tmpdir(), 'free release-'))
@@ -16,6 +16,22 @@ const tree = (t) => {
   const site = join(lib, 'python3.13/site-packages')
   return { base, root, lib, site }
 }
+test('Windows bundles use a complete CRT for both executables without relying on global DLLs', (t) => {
+  const { base } = tree(t)
+  const target = join(base, 'next')
+  const names = ['vcruntime140', 'vcruntime140_1', 'vcruntime140_threads', 'msvcp140', 'msvcp140_atomic_wait']
+  for (const name of names) {
+    assert.throws(() => stageCrt(target, true, base), /Missing/)
+    writeFileSync(join(base, name + '.dll'), name)
+  }
+  writeFileSync(join(base, 'unrelated.dll'), 'other')
+  stageCrt(target, true, base)
+  for (const folder of ['python', 'node']) {
+    assert(!existsSync(join(target, folder, 'unrelated.dll')))
+    for (const name of names) assert.equal(readFileSync(join(target, folder, name + '.dll'), 'utf8'), name)
+  }
+})
+
 for (const os of ['win32', 'darwin'])
   test(os + ' unchanged', () => {
     assert.deepEqual(buildEnv('missing', os, input), input)

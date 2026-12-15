@@ -157,6 +157,14 @@ pnpm --filter free-desktop run licenses
 pnpm --filter free-desktop bundle
 ```
 
+For a Windows release, set `FREE_DESKTOP_CRT` to the directory containing
+the complete x64 MSVC 14 redistributable DLLs from an authorized toolchain.
+If unset, the build looks next to Node. Check the supplier, version, signature
+and redistribution terms before bundling. Both Node and Python need those
+libraries on a clean PC. Update both copies by rebuilding the package.
+The candidate minimum for macOS arm64 is 15.0 to match the locked wheels.
+This lower bound does not certify a platform for release.
+
 The licenses command obtains and checks pinned upstream texts missing from
 some package archives. Bundling reads those files offline. Inspect
 `runtime/licenses/THIRD-PARTY.txt` and resolve every `GAP` before release.
