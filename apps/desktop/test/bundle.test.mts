@@ -1,9 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildEnv } from '../bundle.mjs'
+import { manifest } from '../build.mjs'
 const input = Object.freeze({ PATH: 'kept', LD_LIBRARY_PATH: 'unsafe', secret: 'test-only', NO_STRIP: '0' })
 const tree = (t) => {
   const base = mkdtempSync(join(tmpdir(), 'free release-'))
@@ -57,3 +59,32 @@ if (process.platform === 'linux') {
       assert.throws(() => buildEnv(root))
     })
 }
+
+test('bundle reads native wheel paths and never includes parent entries', (t) => {
+  const windows = process.platform === 'win32'
+  const python = join(import.meta.dirname, '../python/.venv', windows ? 'Scripts/python.exe' : 'bin/python3')
+  if (!existsSync(python)) return t.skip('requires the Desktop Python environment')
+  const { base } = tree(t)
+  const site = 'python/.venv/Lib/site-packages'
+  const meta = 'sample-1.dist-info'
+  function file(path: string, text = '') {
+    mkdirSync(dirname(join(base, path)), { recursive: true })
+    writeFileSync(join(base, path), text)
+  }
+  file('python/pdf.py')
+  file('python/reader.py')
+  file('python/pyproject.toml', '[project]\ndependencies=["sample"]')
+  file('python/uv.lock', '[[package]]\nname="sample"\nversion="1"')
+  file(site + '/' + meta + '/METADATA', 'Name: sample\nVersion: 1\n')
+  file(site + '/sample/data')
+  file(site + '/sample/one')
+  file(site + '/../outside')
+  const rows = [meta + '/METADATA', 'sample/data', 'sample\\one', '../outside', 'sample\\..\\..\\outside']
+  file(site + '/' + meta + '/RECORD', rows.map(name => name + ',,\n').join(''))
+  const output = execFileSync(python, ['-I', '-S', '-B', '-c', manifest, 'Lib', 'bundle'], {
+    cwd: base, encoding: 'utf8', windowsHide: true,
+  })
+  const expected = [meta + '/METADATA', 'sample/data']
+  if (windows) expected.push('sample/one')
+  assert.deepEqual(JSON.parse(output).wheels, [expected])
+})

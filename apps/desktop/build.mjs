@@ -53,8 +53,8 @@ const executable = join(venv, windows ? 'Scripts/python.exe' : 'bin/python3')
 
 // Discover the shared reader's import closure, including local imports inside functions.
 // The distributable site-packages set comes only from the locked wheels' installation records.
-const manifest = String.raw`
-import ast, json, re, sys, tomllib
+export const manifest = String.raw`
+import ast, json, os, re, sys, tomllib
 from pathlib import Path
 from importlib.metadata import distributions
 if sys.version_info[:2] != (3,13): sys.exit("Python 3.13 required")
@@ -88,8 +88,11 @@ for dist in distributions(path=[str(site)]):
     if (name,version) not in locked: sys.exit("Unpinned package in desktop Python environment")
     installed[name] = version
     if sys.argv[2] == "bundle":
-        wheels.append(sorted({f.as_posix() for f in dist.files or []
-            if f.parts and not f.anchor and ".." not in f.parts and not re.search(r"[:\\\x00-\x1f]", f.as_posix())}))
+        # Some Windows wheels mix separators in RECORD. PackagePath always uses POSIX semantics.
+        wheels.append(sorted({f.as_posix() for f in map(Path, dist.files or [])
+            if f.parts and not f.anchor and ".." not in f.parts
+            and not re.search(r"[:\\\x00-\x1f\x7f]", f.as_posix())
+            and (os.name != "nt" or not os.path.isreserved(f))}))
 required = tomllib.loads(Path("python/pyproject.toml").read_text())["project"]["dependencies"]
 if any(re.match(r"[\w.-]+",p)[0] not in installed for p in required): sys.exit("Missing desktop Python packages")
 print(json.dumps(dict(prefix=sys.base_prefix, python=sys.version.split()[0], modules=modules, packages=installed, wheels=wheels)))
