@@ -89,6 +89,7 @@ class Replay(CapturePlanner):
         super().__init__(Publication(inputs))
         self.binding = digest([inputs, source_digest])
         self.answered = answered
+        self.rejected = set()
         self.budget = (CodexCounter(inputs["model"], inputs["contextTokens"])
                        if inputs["target"]["provider"] == "codex-cli" else
                        Budget("desktop-json-bytes-v1", inputs["model"], inputs["contextTokens"]))
@@ -103,24 +104,26 @@ class Replay(CapturePlanner):
             raise ValueError("context_exceeded")
         request = {"stage": stage, "system": system, "user": user, "schema": schema, "max_tokens": min(limit, available)}
         key = digest([self.binding, record if unit is None else unit, source_only, request])
-        if key not in self.answered:
-            self.pending[key] = {"key": key, **request}
-            raise NeedsCall()
-        reply = self.answered[key]
-        try:
-            parsed = llm.parse_json(reply["text"])
-            used, sent = reply["inputTokens"], reply["outputTokens"]
-            if (type(used) is not int or not 0 <= used <= counter.context_tokens - request["max_tokens"]
-                    or type(sent) is not int or not 0 <= sent <= request["max_tokens"]
-                    or not Draft202012Validator(schema).is_valid(parsed)):
-                raise ValueError()
-        except (KeyError, TypeError, ValueError, RecursionError):
-            raise ValueError("invalid_answer") from None
-        return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
-                             request["max_tokens"])]
+        if key in self.answered:
+            reply = self.answered[key]
+            try:
+                parsed = llm.parse_json(reply["text"])
+                used, sent = reply["inputTokens"], reply["outputTokens"]
+                if (type(used) is not int or not 0 <= used <= counter.context_tokens - request["max_tokens"]
+                        or type(sent) is not int or not 0 <= sent <= request["max_tokens"]
+                        or not Draft202012Validator(schema).is_valid(parsed)):
+                    raise ValueError()
+            except (KeyError, TypeError, ValueError, RecursionError):
+                # Leave this call pending so the native reader can still publish its peers.
+                self.rejected.add(key)
+            else:
+                return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
+                                     request["max_tokens"])]
+        self.pending[key] = {"key": key, **request}
+        raise NeedsCall()
 
 
-def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None) -> dict:
+def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=()) -> dict:
     limit, context = inputs["maxTokens"], inputs["contextTokens"]
     if type(limit) is not int or type(context) is not int or not 0 < limit < context:
         raise ValueError("invalid_budget")
@@ -150,10 +153,13 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None)
         if not replay.pending:
             raise ValueError("missing_call") from None
         result = None
+    if replay.rejected and (not replay.rejected.issubset(fresh) or len(replay.rejected) == len(fresh)):
+        raise ValueError("invalid_answer")
     if result is not None and pdf is not None:
         from kei_exp.kie.extract.value_mark import place_links
         place_links(result.get("evidence", []), evidence.passages, pdf)
     return {"pending": list(replay.pending.values()), "done": result is not None,
+            "rejected": sorted(replay.rejected),
             "snapshot": replay.lease.snapshot(result)}
 
 if __name__ == "__main__":
@@ -164,8 +170,9 @@ if __name__ == "__main__":
         settings = inputs["target"]
         inputs.update(maxTokens=settings["maxTokens"], contextTokens=settings["contextTokens"])
         answers = job["answers"]
+        replies = {}
         while True:
-            state = step(inputs, Path(job["directory"]), answers, Path(job["pdf"]))
+            state = step(inputs, Path(job["directory"]), answers, Path(job["pdf"]), replies)
             print(json.dumps(state, allow_nan=False, separators=(",", ":")), flush=True)
             line = sys.stdin.buffer.readline()
             if not line or state["done"]:

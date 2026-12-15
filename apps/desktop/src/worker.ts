@@ -5,7 +5,7 @@ import type { Source } from './library.ts'
 
 import type { Request } from './transport.ts'
 type Ask = (request: Request & {key:string}, signal: AbortSignal) => Promise<Packet['answers'][string]>
-type Frame = { snapshot: Packet['snapshot']; pending: (Request & {key:string})[]; done: boolean }
+type Frame = { snapshot: Packet['snapshot']; pending: (Request & {key:string})[]; done: boolean; rejected: string[] }
 const failures = new Set([
   'credential_missing', 'connection_changed', 'connection_missing', 'keyring_unavailable',
   'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
@@ -13,21 +13,23 @@ const failures = new Set([
 ])
 
 function frame(line: Buffer, answers: Packet['answers'], generation: string): Frame {
-  const { snapshot, pending, done, error } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
+  const { snapshot, pending, done, error, rejected = [] } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
   if (error) throw Error(error)
-  if (!Array.isArray(pending) || done !== !pending.length || !Array.isArray(snapshot?.values) ||
-      !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== generation ||
+  if (!Array.isArray(rejected) || rejected.length > 4 || !Array.isArray(pending) || done !== !pending.length ||
+      !Array.isArray(snapshot?.values) || !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== generation ||
       typeof snapshot.coverage.processingComplete !== 'boolean' ||
       !done && snapshot.coverage.processingComplete) throw Error('reader_failed')
   const keys = new Set<string>()
   for (const p of pending) {
-    if (!p || typeof p.key !== 'string' || !/^[a-f0-9]{64}$/.test(p.key) || keys.has(p.key) || Object.hasOwn(answers, p.key) ||
+    if (!p || typeof p.key !== 'string' || !/^[a-f0-9]{64}$/.test(p.key) || keys.has(p.key) ||
+        Object.hasOwn(answers, p.key) !== rejected.includes(p.key) ||
         typeof p.stage !== 'string' || typeof p.system !== 'string' || typeof p.user !== 'string' ||
         !p.schema || typeof p.schema !== 'object' || Array.isArray(p.schema) ||
         !Number.isSafeInteger(p.max_tokens) || p.max_tokens < 1) throw Error('reader_failed')
     keys.add(p.key)
   }
-  return { snapshot, pending, done }
+  if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
+  return { snapshot, pending, done, rejected }
 }
 
 export function start(q: Queue, job: Job, source: Source, authorize: () => Promise<Ask>, child: ChildProcessWithoutNullStreams,
@@ -92,13 +94,19 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
     let answers = job.version && q.selectionAt(id, job.version) === inputs.selectionId
       ? q.latest(id, job.version)!.answers : {}
     let message: unknown = { inputs, directory: source.runDir, pdf: source.pdf, answers }
-    let answered: string[] = [], failure: string | undefined
+    const answered = new Map<string, string>()
+    let failure: string | undefined
     for (;;) {
-      const { snapshot, pending, done } = await exchange(message, answers)
+      const { snapshot, pending, done, rejected } = await exchange(message, answers)
       const command = intent()
       if (!command || command === 'STOP') return
+      for (const key of rejected) {
+        if (!answered.delete(key) || !answered.size) throw Error('reader_failed')
+        delete answers[key]
+        failure ??= 'invalid_answer'
+      }
       const complete = done && !missing && snapshot.coverage.processingComplete && command === 'RUN' && !failure
-      if (done || answered.length) {
+      if (done || answered.size) {
         if (!complete) {
           snapshot.coverage.processingComplete = false
           snapshot.coverage.incomplete = true
@@ -106,7 +114,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
         }
         const packet = { snapshot, answers }
         validate(cursor, packet)
-        const ack = save(() => q.publish(cursor, ++sequence, packet, complete, answered))
+        const ack = save(() => q.publish(cursor, ++sequence, packet, complete, [...answered.values()]))
         cursor = { ...cursor, version: ack.version }
       }
       draining = false
@@ -117,7 +125,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       // Independent requests share one publication. A failing peer must not discard a valid reply.
       draining = true
       const replies: Packet['answers'] = Object.create(null)
-      answered = []
+      answered.clear()
       await Promise.all(pending.slice(0, concurrency).map(async request => {
         const call = randomUUID()
         try {
@@ -132,14 +140,14 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
               !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
             throw Error('invalid_answer')
           replies[request.key] = { text, inputTokens, outputTokens }
-          answered.push(call)
+          answered.set(request.key, call)
         } catch (error) {
           failure ??= error instanceof SyntaxError ? 'invalid_answer' :
             error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
         }
       }))
       const active = intent()
-      if (abort.signal.aborted || !answered.length || !active || active === 'STOP') return failure
+      if (abort.signal.aborted || !answered.size || !active || active === 'STOP') return failure
       answers = { ...answers, ...replies }
       message = replies
     }

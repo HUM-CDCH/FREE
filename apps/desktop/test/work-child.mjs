@@ -11,7 +11,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     console.log('not json secret')
     break
   }
-  const count = mode === 'two' ? 2 : mode === 'empty' ? 0 : 1
+  const first = '1'.repeat(64)
+  const rejected = mode === 'mixed' && answers[first]?.text === '{"x":1}' ? [first] : []
+  for (const key of rejected) delete answers[key]
+  const count = mode === 'two' || mode === 'mixed' ? 2 : mode === 'empty' ? 0 : 1
   const pending = Array.from({ length: count }, (_, i) => ({
     key: String(i + 1).repeat(64),
     stage: 'entry',
@@ -24,6 +27,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const done = pending.length === 0
   const packet = {
     pending,
+    rejected,
     done,
     snapshot: {
       records: Object.keys(answers).map(() => ({})),

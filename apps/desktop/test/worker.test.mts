@@ -19,7 +19,7 @@ function setup(t, mode = 'one', hook?) {
     model: 'test',
     strategy: 'CATALOG',
     generation: 'g',
-    catalogConcurrency: mode === 'two' ? 2 : 1,
+    catalogConcurrency: mode === 'two' || mode === 'mixed' ? 2 : 1,
   }
   const { id } = q.admit('req', inputs)
   const asks = []
@@ -78,22 +78,24 @@ test('pause last response and resume', async (t) => {
   assert.equal(q.get(id).state, 'complete')
   assert.equal(asks.length, 1)
 })
-test('mixed response keeps successful part', async (t) => {
-  const { id, q, startJob, asks } = setup(t, 'two')
-  const { worker } = startJob(async (r) => {
-    if (r.key.startsWith('1')) throw Error('credential_rejected')
-    return reply
+for (const mode of ['two', 'mixed'])
+  test('retry only the failed peer after ' + (mode === 'two' ? 'transport' : 'schema') + ' failure', async (t) => {
+    const { id, q, startJob, asks } = setup(t, mode)
+    const { worker } = startJob(async (r) => {
+      if (r.key.startsWith('2')) return reply
+      if (mode === 'two') throw Error('credential_rejected')
+      return { ...reply, text: '{"x":1}' }
+    })
+    await worker.finished
+    assert.equal(q.get(id).state, 'failed')
+    assert.equal(q.get(id).version, 1)
+    assert.deepEqual(Object.keys(q.latest(id).answers), ['2'.repeat(64)])
+    assert.equal(q.unknown(id).length, 1)
+    q.resume(id)
+    await startJob().worker.finished
+    assert.equal(q.get(id).state, 'complete')
+    assert.deepEqual(asks.map((key) => key[0]).sort(), ['1', '1', '2'])
   })
-  await worker.finished
-  assert.equal(q.get(id).state, 'failed')
-  assert.equal(q.get(id).version, 1)
-  assert.equal(Object.keys(q.latest(id).answers).length, 1)
-  assert.equal(q.unknown(id).length, 1)
-  q.resume(id)
-  await startJob().worker.finished
-  assert.equal(q.get(id).state, 'complete')
-  assert.equal(asks.length, 3)
-})
 test('stop aborts pending request', async (t) => {
   const { id, q, startJob } = setup(t)
   const { worker } = startJob(
