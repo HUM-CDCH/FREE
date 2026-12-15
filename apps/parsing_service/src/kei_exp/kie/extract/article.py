@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, artifact, document_values, ground_records,
+from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, artifact, document_values, field_batches, ground_records,
                                           grounding_accounting, link_json)
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, partition,
@@ -89,9 +89,89 @@ def _read_in(found, groups):
         for alternative in entry["alternatives"]]} for entry in found]
 
 
+def _combine_fields(readings):
+    """Retain a single root and one ordered source partition even if only one field group needed halves."""
+    from kei_exp.kie.extract.token_lineage import Reading
+    if len(readings) == 1:
+        return readings[0][1]
+    parts = [part for _, part in readings]
+    # The groups start with identical windows and may only refine them via contexts.halves.
+    # A reading of an unsplit parent owns every one of its terminal windows.
+    finest = {}
+    for part in parts:
+        for unit in part.value_contexts[0]:
+            key = (unit.primary[0].page, unit.primary[0].index) if unit.primary else (0, 0)
+            if key not in finest or len(unit.primary) < len(finest[key].primary):
+                finest[key] = unit
+    units = [finest[key] for key in sorted(finest)]
+    owner = {p.id: i for i, unit in enumerate(units) for p in unit.primary}
+    fields, sources, origins = {}, {}, []
+    for part in parts:
+        row = part.slices[0][1]
+        fields.update(row)
+        if isinstance(row, Reading):
+            sources.update(row.sources)
+        positions = [list(dict.fromkeys(owner[p.id] for p in unit.primary)) or [0] for unit in part.value_contexts[0]]
+        for origin in part.origins[0]:
+            locations = [{**s, "unit": i} for s in origin["sources"] for i in positions[s["unit"]]]
+            origins.append({**origin, "sources": locations})
+    lineage = any(isinstance(part.slices[0][1], Reading) for part in parts)
+    root = Reading(fields, sources) if lineage else fields
+    return Records(parts[0].identities, [(parts[0].slices[0][0], root)],
+                   [c for part in parts for c in part.calls], [i for part in parts for i in part.issues],
+                   [c for part in parts for c in part.conflicts], [units], [origins],
+                   [d for part in parts for d in part.disagreements],
+                   {path: ids for part in parts for path, ids in part.item_segments.items()})
+
+
 def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
     """Validate a context's reading of the document root before assembly."""
     return validated_reading(answer, nodes, record=0)
+
+
+def _record_projection(passages, schema, windows, method):
+    if windows:
+        return windows.request(passages)
+    source = structured_source(passages) if method.rendering == "structured" else text_of(passages)
+    return record_request(source, schema)
+
+
+def _record_batches(evidence, schema, windows, counter, method, contexts=None):
+    """Preserve the accepted projection. Shrink the schema when shrinking the source cannot make a request fit."""
+    if not method.document_overflow or len(schema.record_nodes) < 2:
+        return [(schema, windows)]
+    from kei_exp.kie.extract.premise_windows import PremiseWindows
+    from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields
+
+    def view(group):
+        if group is schema or windows is None:
+            return windows
+        archive = archive_fields(group.record_nodes)
+        if isinstance(windows, PremiseWindows):
+            derived = {(n.name,): n for n in group.record_nodes if (n.name,) in windows.derived}
+            if derived:
+                return PremiseWindows(evidence, group, archive, derived)
+        if archive:
+            return ArchiveWindows(evidence, group, archive)
+
+    def fits(passages, group, bounded=True):
+        count = counter.request_tokens(*_record_projection(passages, group, view(group), method))
+        return count + (max(REPLY_TOKENS, count) if bounded else REPLY_TOKENS) <= counter.context_tokens
+
+    full = method.context == "full"
+    empty = schema.model_copy(update={"nodes": []})
+    if contexts is not None:
+        # A whole passage can need a smaller group than the empty-window estimate.
+        targets = [c.passages for c in contexts if not fits(c.passages, schema) and fits(c.passages, empty)]
+    elif fits((), schema) or full and not fits(evidence.passages, empty, False):
+        return [(schema, windows)]
+    else:
+        targets = [evidence.passages if full else ()]
+
+    def all_fit(group):
+        return all(fits(passages, group, not full) for passages in targets)
+
+    return [(g, view(g)) for g, _ in field_batches(schema, schema.record_nodes, all_fit)]
 
 
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter: dict | None = None,
@@ -168,15 +248,15 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     elif archive and batch_root is None:
         windows = ArchiveWindows(evidence, schema, archive)
     fallback = None
+    batches = [(schema, windows)]
     if batch_root is None and method.context == "full":
-        if windows:
-            projection = windows.request(evidence.passages)
-        else:
-            source = (structured_source(evidence.passages) if method.rendering == "structured"
-                      else text_of(evidence.passages))
-            projection = record_request(source, schema)
-        counted = counter["fields"].request_tokens(*projection)
+        counted = counter["fields"].request_tokens(*_record_projection(evidence.passages, schema, windows, method))
         served = counter["fields"].context_tokens
+        if counted + REPLY_TOKENS > served:
+            batches = _record_batches(evidence, schema, windows, counter["fields"], method)
+            if len(batches) > 1:
+                counted = max(counter["fields"].request_tokens(*_record_projection(evidence.passages, group, view, method))
+                              for group, view in batches)
         if counted + REPLY_TOKENS > served:
             # A document too long for one root call is read in bounded parts of the served context instead of failing.
             method = method.model_copy(update={"context": "bounded", "grouping": None,
@@ -186,13 +266,17 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                              f"in bounded parts of {method.context_tokens} tokens")
     if method.context == "bounded":
         counter = {role: LimitedCounter(each, method.context_tokens) for role, each in counter.items()}
-        contexts = source_contexts(evidence.passages, schema, method, counter["fields"], windows)
+        batches = _record_batches(evidence, schema, windows, counter["fields"], method)
+        contexts = source_contexts(evidence.passages, schema, method, counter["fields"], windows, batches)
+        batches = _record_batches(evidence, schema, windows, counter["fields"], method, contexts)
     from kei_exp.kie.extract.retained import plan_records
     plan_records(chat, "article-contexts", [context.dumped() for context in contexts])
     document, document_conflicts, calls, issues = document_values(evidence, contexts, schema, chat,
         counter=counter["fields"], method=method)
     if fallback is not None:
         issues.append(fallback)
+    if len(batches) > 1:
+        issues.append(Issue("record_fields_partitioned", f"Read record fields in {len(batches)} schema batches.", 0))
     issues += batch_issues
     if generated and batch_root is None and (not premise_windows or generated.keys() != scalar_derived.keys()):
         issues.append(Issue("derived_unavailable", "the literal fallback could not verify all derived fields", 0))
@@ -229,15 +313,29 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         # The claim AND its attribution context must still be what the model verified.
         return early.links if first is not None and early_scalars(root) == first[0] else []
 
+    readings = []
     if batch_root is not None:
         extracted = Records([_document_identity(evidence.passages)], [(list(evidence.passages), batch_root)],
             [], [], [], [contexts], [value_origins([batch_root], batch_root)], item_segments=batch_segments)
     else:
         try:
-            extracted = document_root(evidence.passages, schema, chat, counters=counter,
-                method=method, contexts=contexts, start_page=options.start_page, without_generated=generated, windows=windows,
-                on_context=retained_context if durable or method.grounding == "semantic" else None)
+            waiting = False
+            progress = len(batches) == 1 and (durable or method.grounding == "semantic")
+            for group, view in batches:
+                try:
+                    part = document_root(evidence.passages, group, chat, counters=counter,
+                        method=method, contexts=contexts, start_page=options.start_page, without_generated=generated,
+                        windows=view, on_context=retained_context if progress else None)
+                    readings.append((view, part))
+                except NeedsCall:
+                    waiting = True
+            if waiting:
+                raise NeedsCall()
+            extracted = _combine_fields(readings)
         except (NeedsCall, Boundary):
+            if durable and any(call.ok for _, part in readings for call in part.calls):
+                done = _combine_fields(readings)
+                retain(done.slices[0][1], done.disagreements, done.item_segments)
             if latest is not None:
                 early = GroundingResult()
                 try:
@@ -268,9 +366,16 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     calls += early.calls
     root = extracted.slices[0][1]
     if windows:
-        batch_links.extend(windows.links(extracted.origins[0], extracted.value_contexts[0]))
-    if premise_windows:
-        batch_links.extend(premise_windows.finish(root, extracted.value_contexts[0], chat, counter, calls, issues))
+        from kei_exp.kie.extract.premise_windows import PremiseWindows
+        reports = []
+        for view, part in readings:
+            if view is None:
+                continue
+            units = part.value_contexts[0]
+            batch_links.extend(view.links(part.origins[0], units))
+            if isinstance(view, PremiseWindows):
+                batch_links.extend(view.finish(root, units, chat, counter, calls, issues))
+                reports.extend(view.audit(units)["fields"])
     accepted = [*batch_links, *matching(root, early)]
     grounded = list(accepted)
     reused = frozenset(link.path for link in grounded)
@@ -281,7 +386,9 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             if not route["supported"] and route["attempted"] == [0] and not route["refused"]
             and tuple(route["path"]) not in incomplete)
     value_contexts = extracted.value_contexts[0]
-    if len(value_contexts) > 1:
+    if len(batches) > 1:
+        primary = _primary_ranges(evidence.passages) if all(c.ok or c.recovered for c in extracted.calls) else []
+    if len(value_contexts) > 1 or len(batches) > 1:
         retain(root, extracted.disagreements, extracted.item_segments, grounded, primary)
     try:
         support = ground_records(extracted.slices, schema, chat,
@@ -320,7 +427,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         disabled=method.grounding == "off", disagreeing=disagreeing)
     result["method_version"] = 1
     if premise_windows:
-        result["premise_collection"] = premise_windows.audit(value_contexts)
+        result["premise_collection"] = {**premise_windows.audit([]), "fields": reports}
     elif full_premises is not None and batch_calls:
         if batch_root is None and not full_premises:
             full_premises = {path: {"index": 0, "state": "failed", "segments": []} for path in scalar_derived}
@@ -390,8 +497,8 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                   on_context: Callable[..., None] | None = None, without_generated=None, windows=None) -> Records:
     """The document's one root, from each of its value contexts, assembled; grounding belongs to the shared path.
 
-    The whole document is the object: no identity is inventoried or bound, and every record field is asked of every
-    value context under `stages.DOCUMENT`. With bounded contexts the source is partitioned (with its overlap) to fit
+    The document has one root. Each value context reads every record field in the supplied group
+    under `stages.DOCUMENT`. With bounded contexts the source is partitioned (with its overlap) to fit
     that request. Invalid fields become null and invalid array members are dropped
     from the context's answer (`_typed_reading`). Several contexts' answers are
     assembled by `contexts.assemble_document`: every array item kept in context order, an equal item that contexts
@@ -498,13 +605,17 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
 
 
 def source_contexts(passages: Sequence[Passage], schema: Schema, method: ArticleOptions,
-                    counter: TokenCounter, windows=None) -> list[Context]:
-    def fits(group):
-        if windows:
-            counted = counter.request_tokens(*windows.request(group))
-            return counted + max(REPLY_TOKENS, counted) <= counter.context_tokens
-        source = structured_source(group) if method.rendering == "structured" else text_of(group)
-        counted = counter.request_tokens(*record_request(source, schema))
+                    counter: TokenCounter, windows=None, batches=None) -> list[Context]:
+    def fits_batch(group, batch, view):
+        counted = counter.request_tokens(*_record_projection(group, batch, view, method))
         return counted + max(REPLY_TOKENS, counted) <= counter.context_tokens
+
+    readers = batches or [(schema, windows)]
+    if len(readers) > 1:
+        # An indivisible oversized field cannot force every sibling to read one passage at a time.
+        readers = [(s, w) for s, w in readers if fits_batch((), s, w)]
+
+    def fits(group):
+        return all(fits_batch(group, s, w) for s, w in readers)
     return partition(passages, fits, overlap=method.overlap_passages,
                      structural=method.grouping == "structural") or [Context(())]

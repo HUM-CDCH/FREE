@@ -93,8 +93,10 @@ FREE's normative product and safety contract is:
    address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
    valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
    spellings in `location.alternatives`) and preserves its raw text and offsets.
-   Unsupported dates remain ungrounded. New admissions split an oversized document-metadata schema into field batches.
-   An oversized source or single field is read over whole passage windows. With the new default, a record field explicitly marked
+   Unsupported dates remain ungrounded. With `document_overflow: "batches"`, oversized metadata and record
+   schemas split separately at top-level field boundaries. All record groups read the same source and contribute
+   to one root. Each field keeps its evidence, reconciliation and verification rules. An oversized source or
+   single field is read over whole passage windows. With the new default, a record field explicitly marked
    `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
    only after a separate check against its cited premises. Numeric record fields may declare a binary `calculation`.
    On input overflow the new reader collects premises for top-level derived scalars while reading the ordinary windows.

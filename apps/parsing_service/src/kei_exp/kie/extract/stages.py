@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from kei_exp.kie.extract.calls import complete
+from kei_exp.kie.extract.calls import complete, refused_call
 from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.rendering import structured_source
 from kei_exp.kie.extract.schema import Node, Schema, conform, json_schema, notes, typed_reading
@@ -124,10 +124,13 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
         request = record_request(source, schema)
     system, user, reply_schema = request
     counted = counter.request_tokens(system, user, reply_schema)
-    minimum_reply_tokens = max(REPLY_TOKENS, counted) if bounded_document else REPLY_TOKENS
-    max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)
+    remaining = (counter.context_tokens or 0) - counted
+    if remaining < REPLY_TOKENS:
+        # Refuse before durable capture, so the sibling groups can still be saved.
+        return _value_reply(None, [refused_call("record", record, counted, counter.context_tokens, REPLY_TOKENS)], nodes)
+    minimum_reply_tokens = min(remaining, max(REPLY_TOKENS, counted)) if bounded_document else REPLY_TOKENS
     answer, attempts = complete(chat, stage="record", record=record, system=system, user=user,
-                                schema=reply_schema, counter=counter, max_tokens=max_tokens,
+                                schema=reply_schema, counter=counter, max_tokens=remaining,
                                 minimum_reply_tokens=minimum_reply_tokens, page=page, require_object=True)
     return _value_reply(answer, attempts, nodes, read_fields=read_fields)
 
