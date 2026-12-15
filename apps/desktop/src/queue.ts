@@ -124,6 +124,38 @@ function partition(packet: Packet, previous?: Map<string, Part>) {
   return { header: json(header), digest: hash(body), parts }
 }
 
+function place(group: Record<string, unknown>, path: string[], value: unknown, limit = Infinity) {
+  for (let i = 0; i < path.length - 1; i++) {
+    if (!Object.hasOwn(group, path[i])) throw Error('Invalid checkpoint path')
+    group = group[path[i]] as Record<string, unknown>
+  }
+  const key = path[path.length - 1]
+  if (Array.isArray(group) && Number(key) >= limit) throw Error('Invalid checkpoint index')
+  Object.defineProperty(group, key, { value, enumerable: true, configurable: true, writable: true })
+}
+
+// Check every revision, decoding each interval once. Reuse the writer's canonical encoding.
+export function verifyCheckpoints(db: DatabaseSync) {
+  const history = db.prepare('SELECT job,version,header,digest FROM checkpoint ORDER BY job,version')
+  const added = db.prepare('SELECT path,body,until FROM part WHERE job=? AND first=?')
+  const active = new Map<string, Part & { path: string[]; until: unknown }>()
+  for (const row of history.iterate()) {
+    if (row.version === 1) active.clear()
+    for (const [key, part] of active) if (part.until === row.version) active.delete(key)
+    for (const part of added.iterate(row.job, row.version)) {
+      const key = String(part.path), path = JSON.parse(key)
+      const body = String(part.body), value = JSON.parse(body)
+      if (active.has(key) || !Array.isArray(path) || !path.length || path.some(k => typeof k !== 'string') ||
+          JSON.stringify(path) !== key || json(value) !== body) throw Error('Invalid checkpoint part')
+      active.set(key, { path, body, value, until: part.until })
+    }
+    const packet = JSON.parse(String(row.header))
+    for (const part of active.values()) place(packet, part.path, part.value, active.size)
+    const { digest, header, parts } = partition(packet, active)
+    if (digest !== row.digest || header !== row.header || parts.size !== active.size) throw Error('Checkpoint digest mismatch')
+  }
+}
+
 function validate(job: Job, packet: Packet, final: boolean) {
   const { values, records, coverage } = packet.snapshot
   if (coverage.processingComplete !== final || !Array.isArray(records) || !packet.answers || Array.isArray(packet.answers) || typeof packet.answers !== 'object')
@@ -226,18 +258,8 @@ export class Queue {
     if (!row || row.format !== 1) throw Error('Missing or incompatible checkpoint')
     const packet = JSON.parse(String(row.header))
     const parts = this.db.prepare(`SELECT path,body FROM part WHERE job=? AND first<=? AND (until IS NULL OR until>?)`)
-    for (const part of parts.iterate(id, version, version)) {
-      const path: string[] = JSON.parse(String(part.path))
-      const key = path.pop()!
-      let group = packet
-      for (const step of path) {
-        if (!Object.hasOwn(group, step)) throw Error('Invalid checkpoint path')
-        group = group[step]
-      }
-      Object.defineProperty(group, key, {
-        value: JSON.parse(String(part.body)), enumerable: true, configurable: true, writable: true,
-      })
-    }
+    for (const part of parts.iterate(id, version, version))
+      place(packet, JSON.parse(String(part.path)), JSON.parse(String(part.body)))
     if (hash(json(packet)) !== row.digest) throw Error('Checkpoint digest mismatch')
     return packet
   }

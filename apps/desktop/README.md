@@ -94,7 +94,8 @@ close the application.
 
 Choose **Archivio** when work is idle. Save a backup to a protected folder
 outside the live archive. A backup includes the PDFs, source revisions, jobs
-and decisions, plus local conversations, in plain text. It omits connection settings and credentials.
+and decisions, plus local conversations, in plain text. Saved jobs retain their model
+and destination for provenance. Credentials and reusable connections are excluded.
 SHA-256 checks detect damage. Only open backups from a trusted source.
 
 Restoring makes a new copy. Exit and restart to open it. **Torna all’archivio

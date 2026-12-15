@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { tables as advice } from './advice.ts'
 import { ddl as connections } from './connections.ts'
 import { tables as library, flush, isDocumentName, verify } from './library.ts'
-import { schema as queue } from './queue.ts'
+import { schema as queue, verifyCheckpoints } from './queue.ts'
 import { tables as reviews } from './reviews.ts'
 
 class ArchiveError extends Error {}
@@ -37,7 +37,8 @@ function catalog(db: DatabaseSync, opening = false) {
   return { version, initialized, hasConnections }
 }
 
-function check(db: DatabaseSync, opening = false) {
+function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
+  const opening = mode === 'open'
   const { version, initialized, hasConnections } = catalog(db, opening)
   if (initialized && db.prepare(`SELECT 1 FROM document d WHERE instr(name,char(0))
       OR NOT EXISTS (SELECT 1 FROM source_revision WHERE documentId=d.id)`).get()) invalid()
@@ -55,7 +56,12 @@ function check(db: DatabaseSync, opening = false) {
     if (initialized && db.prepare(`SELECT 1 FROM job j LEFT JOIN checkpoint c ON c.job=j.id GROUP BY j.id
         HAVING count(c.version)<>j.version OR min(c.version)<>1 OR max(c.version)<>j.version
       UNION ALL SELECT 1 FROM checkpoint WHERE format<>1 OR NOT json_valid(header) OR json_type(header)<>'object' OR length(digest)<>64
-      UNION ALL SELECT 1 FROM part WHERE NOT json_valid(path) OR json_type(path)<>'array' OR NOT json_valid(body) OR until<=first`).get()) invalid()
+      UNION ALL SELECT 1 FROM part WHERE NOT json_valid(path) OR json_type(path)<>'array' OR NOT json_valid(body)
+        OR until<=first OR until>(SELECT version FROM job WHERE id=part.job)`).get()) invalid()
+    // Hash only the stable snapshot after VACUUM INTO, never twice during a backup.
+    if (initialized && mode !== 'copy') {
+      try { verifyCheckpoints(db) } catch { invalid() }
+    }
   }
   return { version, initialized, hasConnections, rows }
 }
@@ -127,7 +133,7 @@ function assets(rows: ReturnType<typeof check>['rows'], source: string, destinat
 export function migrate(db: DatabaseSync) {
   try {
     if (db.isTransaction) invalid()
-    const { version, initialized, rows } = check(db, true)
+    const { version, initialized, rows } = check(db, 'open')
     const path = db.location()
     if (path) {
       const root = location(dirname(path))
@@ -171,7 +177,7 @@ function install(source: string, destination: string, live?: DatabaseSync) {
     const snapshot = join(stage, 'archive.sqlite')
     if (live) {
       if (relative(file(join(source, 'archive.sqlite')), realpathSync.native(live.location() ?? ''))) invalid()
-      check(live)
+      check(live, 'copy')
       live.prepare('VACUUM INTO ?').run(snapshot)
     } else {
       const expected = readFileSync(file(join(source, 'archive.sha256'), 64), 'utf8')

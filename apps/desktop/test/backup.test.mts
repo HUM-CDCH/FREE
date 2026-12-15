@@ -330,7 +330,16 @@ for (const n of [0, 1])
         db.close()
       }
     })
-for (const kind of ['malformed part', 'hole', 'absolute name', 'path escape', 'digest', 'malformed header'])
+for (const kind of [
+  'malformed part',
+  'hole',
+  'absolute name',
+  'path escape',
+  'digest',
+  'malformed header',
+  'future interval',
+  'old body',
+])
   test('broken history ' + kind, async (t) => {
     const { db, s, q, root, copy } = await original(t)
     new Connections(q, root)
@@ -345,14 +354,20 @@ for (const kind of ['malformed part', 'hole', 'absolute name', 'path escape', 'd
       model: 'test',
     })
     const job = q.claim()
+    q.publish(job, 1, {
+      answers: {},
+      snapshot: { records: [{ a: 0 }], values: [], coverage: { processingComplete: false } },
+    })
     q.publish(
-      job,
-      1,
+      q.get(job.id),
+      2,
       { answers: {}, snapshot: { records: [{ a: 1 }], values: [], coverage: { processingComplete: true } } },
       true,
     )
     const sql = {
       'malformed part': "UPDATE part SET body='bad'",
+      'future interval': 'UPDATE part SET until=40 WHERE first=2',
+      'old body': `UPDATE part SET body='{"a":2}' WHERE first=1`,
       hole: 'UPDATE job SET version=4',
       'absolute name': "UPDATE document SET name='/tmp/forbidden.pdf'",
       'path escape': "UPDATE document SET name='../alternate.pdf'",
@@ -360,6 +375,7 @@ for (const kind of ['malformed part', 'hole', 'absolute name', 'path escape', 'd
       'malformed header': "UPDATE checkpoint SET header='{'",
     }[kind]
     db.exec(sql)
+    if (kind === 'old body') assert.deepEqual(q.latest(job.id).snapshot.records, [{ a: 1 }])
     assert.throws(() => migrate(db))
     assert.equal(version(db), 0)
     assert.throws(() => backup(q.db, root, copy))
