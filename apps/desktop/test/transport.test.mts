@@ -43,6 +43,10 @@ const server = createServer(async (req, res) => {
     ],
     usage: { prompt_tokens: 107, completion_tokens: 24 },
   }
+  if (action === 'echo') {
+    const secret = JSON.stringify(req.headers.authorization.slice('Bearer '.length)).replace('opaque', '\\u006fpaque')
+    answer.choices[0].message.content = '{"title":[' + secret + '],"title":"Atlante"}'
+  }
   if (action === 'static') answer.choices[0].message.content = text
   if (action === 'duplicate')
     answer.choices[0].message.content = '{"title":"Wrong",' + answer.choices[0].message.content.slice(1)
@@ -79,6 +83,16 @@ test('single request, mandatory format, no discovery, hidden annotations', async
   assert.equal(body.response_format.type, 'json_schema')
   assert.ok(!JSON.stringify(body).includes(key))
   assert.ok(!JSON.stringify(body).includes('x-free-'))
+})
+test('a provider cannot echo an escaped key in a shadowed field of the persisted reply', async () => {
+  action = 'echo'
+  try {
+    await assert.rejects(complete({ ...config, apiKey: 'opaque"\\credential' }, request), /incompatible_schema/)
+    assert.equal(seen.length, 1)
+  } finally {
+    action = undefined
+    seen = []
+  }
 })
 test('probe plus unkeyed server', async () => {
   await probe({ ...config, apiKey: undefined })

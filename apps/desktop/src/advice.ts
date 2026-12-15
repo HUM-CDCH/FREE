@@ -7,7 +7,7 @@ import {
 import { z } from 'zod'
 import { pinnedTarget, type Connections, type Target } from './connections.ts'
 import type { Queue } from './queue.ts'
-import { complete } from './transport.ts'
+import { complete, rejectEcho } from './transport.ts'
 
 export const tables = `
 CREATE TABLE IF NOT EXISTS advice(
@@ -42,9 +42,10 @@ function decode({ role, scope }: TurnInput, text: string, key?: string) {
   try {
     if (typeof text !== 'string') throw Error()
     const value = JSON.parse(text, (name, v) => {
-      if (name === '__proto__' || (key && typeof v === 'string' && v.includes(key))) throw Error()
+      if (name === '__proto__') throw Error()
       return v
     })
+    rejectEcho(text, key)
     if (role === 'chat') return chat.parse(value)
     const { answer, description, fields } = proposal.parse(value)
     const schema = parseBatchSuggestionDefinition({

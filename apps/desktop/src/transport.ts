@@ -12,6 +12,17 @@ type Reply = { text: string; inputTokens: number; outputTokens: number }
 class Failure extends Error {}
 function reject(code = 'incompatible_schema'): never { throw new Failure(code) }
 
+// Scan validated JSON strings, including field names and overwritten duplicate fields.
+export function rejectEcho(text: string, key?: string) {
+  if (!key) return
+  if (text.includes(key)) reject()
+  if (text.includes('\\')) {
+    for (const [literal] of text.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
+      if (literal.includes('\\') && JSON.parse(literal).includes(key)) reject()
+    }
+  }
+}
+
 function object(text: string) {
   if (typeof text !== 'string') reject()
   let value
@@ -167,7 +178,7 @@ export async function complete(config: ModelConfig, request: Request, signal?: A
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()
     const result = object(reply.text)
-    if (config.apiKey && (reply.text.includes(config.apiKey) || JSON.stringify(result).includes(config.apiKey))) reject()
+    rejectEcho(reply.text, config.apiKey)
     if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
     if (schema.additionalProperties === false && Object.keys(result).some(k => !Object.hasOwn(schema.properties ?? {}, k))) reject()
     return reply
