@@ -8,6 +8,7 @@
     "db:reset": "pnpm --filter db db:reset",
     "setup": "pnpm --filter db db:init",
     "start": "pnpm dev",
+    "desktop": "pnpm --filter free-desktop dev",
     "dev": "node scripts/free.mjs local",
     "dev:wifi": "node scripts/free.mjs local --wifi",
     "dev:wifi:revoke": "node scripts/free.mjs local --revoke-wifi-access",

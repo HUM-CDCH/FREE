@@ -1,0 +1,242 @@
+use super::*;
+use tempfile::tempdir;
+
+#[test]
+fn archive_lock_lasts_until_release() {
+    let dir = tempdir().unwrap();
+    let first = Archive::open(dir.path().into()).unwrap();
+    assert!(Archive::open(dir.path().into()).is_err());
+    drop(first);
+    Archive::open(dir.path().into()).unwrap();
+}
+
+#[test]
+fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
+    let dir = tempdir().unwrap();
+    let archive = Archive::open(dir.path().join("archive")).unwrap();
+    let private = archive.root.join("inside.pdf");
+    let source = dir.path().join("Atlante à.PDF");
+    let other = dir.path().join("secret.txt");
+    for path in [&private, &source, &other] {
+        fs::write(path, b"%PDF-1.6").unwrap();
+    }
+    let tickets = archive.offer(&[private, source.clone(), other]);
+    assert_eq!(tickets, json!([{"name":"Atlante à.PDF","ticket":1}]));
+    assert_eq!(archive.consume(1).unwrap(), source.canonicalize().unwrap());
+    assert!(archive.consume(1).is_err());
+    let latest = archive.offer(&vec![source; LIMIT]);
+    let first = latest[0]["ticket"].as_u64().unwrap();
+    let extra = dir.path().join("another.pdf");
+    fs::write(&extra, b"%PDF-1.6").unwrap();
+    archive.offer(&[extra]);
+    assert!(archive.consume(first).is_err());
+    archive
+        .tickets
+        .lock()
+        .unwrap()
+        .files
+        .get_mut(&(first + 1))
+        .unwrap()
+        .0 -= TTL;
+    assert!(archive.consume(first + 1).is_err());
+}
+
+#[test]
+fn documents_and_exports_stay_on_their_own_side_of_the_archive() {
+    let dir = tempdir().unwrap();
+    let archive = Archive::open(dir.path().join("archive")).unwrap();
+    let pdfs = archive.root.join("pdfs");
+    fs::create_dir(&pdfs).unwrap();
+    let outside = dir.path().join("other.pdf");
+    let managed = pdfs.join("saved.pdf");
+    for path in [&outside, &managed] {
+        fs::write(path, b"%PDF-1.6").unwrap();
+    }
+    assert!(archive.read_pdf(&outside).is_err());
+    assert_eq!(archive.read_pdf(&managed).unwrap(), b"%PDF-1.6");
+    assert!(
+        archive
+            .save(&archive.root.join("manifest.json"), "json", b"x")
+            .is_err()
+    );
+    assert!(archive.save(&outside, "json", b"x").is_err());
+    let target = dir.path().join("Export.CSV");
+    let data = b"cell\r\n\xff";
+    archive.save(&target, "csv", data).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), data);
+    let implicit = dir.path().join("fresh");
+    archive.save(&implicit, "csv", data).unwrap();
+    assert!(archive.save(&implicit, "csv", b"no").is_err());
+    assert_eq!(fs::read(implicit.with_extension("csv")).unwrap(), data);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, dir.path().join("alias.csv")).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&target, dir.path().join("alias.csv")).is_err() {
+        return;
+    }
+    assert!(
+        archive
+            .save(&dir.path().join("alias.csv"), "csv", b"oops")
+            .is_err()
+    );
+    assert_eq!(fs::read(&target).unwrap(), data);
+}
+
+#[test]
+fn local_navigation_only() {
+    assert_eq!(
+        local(&"tauri://localhost/index.html".parse().unwrap()),
+        cfg!(unix)
+    );
+    assert_eq!(
+        local(&"http://tauri.localhost/".parse().unwrap()),
+        cfg!(windows)
+    );
+    for value in [
+        "https://tauri.localhost/",
+        "http://user@tauri.localhost/",
+        "tauri://user@localhost/",
+        "tauri://localhost:9000/",
+        "https://example.test/",
+        "https://tauri.localhost.evil/",
+        "file:///tmp/x",
+        "javascript:alert(1)",
+        "https://user@tauri.localhost/",
+        "http://localhost:3000/",
+    ] {
+        assert!(!local(&value.parse().unwrap()));
+    }
+}
+
+#[test]
+fn group_kills_a_helper_left_alive_by_the_service() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let temp = tempdir().unwrap();
+    let pulse = temp.path().join("pulse");
+    let mut command = Command::new("node");
+    command.arg("-e").arg(r#"
+        require('node:child_process').spawn(process.execPath,['-e',
+          "setInterval(()=>require('node:fs').appendFileSync(process.argv[1],'x'),25);setTimeout(()=>process.exit(),5000)",
+          process.argv[1]], {stdio:'ignore'}).unref();
+        process.stdin.resume().on('end',()=>process.exit());
+    "#).arg(&pulse);
+    let bridge = Bridge::spawn(command).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !pulse.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25))
+    }
+    assert!(pulse.exists());
+    drop(bridge);
+    thread::sleep(Duration::from_millis(100));
+    let bytes = fs::read(&pulse).unwrap();
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(fs::read(&pulse).unwrap(), bytes);
+}
+
+#[test]
+fn operations() {
+    for name in [
+        "state",
+        "weights",
+        "review",
+        "keyring",
+        "addConnection",
+        "assign",
+        "forget",
+        "probe",
+        "createProject",
+        "renameProject",
+        "deleteProject",
+        "reprocess",
+        "saveSchema",
+        "approveSchema",
+        "admit",
+        "control",
+        "resume",
+        "decide",
+        "finalize",
+    ] {
+        assert!(forwarded(name), "{name}");
+    }
+}
+#[test]
+fn private_operations() {
+    for name in [
+        "",
+        "prepareExit",
+        "drain",
+        "cancelExit",
+        "pdf",
+        "importPDF",
+        "choosePDF",
+        "exit",
+        "export",
+        "load",
+        "set",
+        "sql",
+        "constructor",
+        "__proto__",
+        "state ",
+        "state\0",
+        "launch",
+        "shell",
+    ] {
+        assert!(!forwarded(name), "{name}");
+    }
+}
+#[test]
+fn exporter() {
+    assert_eq!(
+        export_bytes("AP+A8J+Mjw==").unwrap(),
+        &[0u8, 255, 128, 240, 159, 140, 143]
+    );
+    for data in ["AA!=", "AA==\n", "AA==x", "==", "AA=A", "AB=="] {
+        assert!(export_bytes(data).is_err());
+    }
+}
+#[test]
+fn packaged_service() {
+    let root = std::env::temp_dir().join("Ü space");
+    let profile = std::env::temp_dir().join("dati è");
+    let cmd = service_command(&profile, &root);
+    let args: Vec<_> = cmd.get_args().map(Path::new).collect();
+    assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
+    let node = if cfg!(windows) {
+        "node/node.exe"
+    } else {
+        "node/bin/node"
+    };
+    let python = if cfg!(windows) {
+        "python/python.exe"
+    } else {
+        "python/bin/python3"
+    };
+    assert_eq!(Path::new(cmd.get_program()), root.join(node));
+    assert_eq!(
+        args,
+        [
+            root.join("service/server.cjs"),
+            profile,
+            root.join(python),
+            root.join("service/python"),
+            root.join("service/src")
+        ]
+    );
+    for (key, value) in cmd.get_envs() {
+        if value.is_some() {
+            assert!(
+                ![
+                    "NODE_OPTIONS",
+                    "OPENAI_API_KEY",
+                    "KEI_EXTRACT_URL",
+                    "PYTHONPATH",
+                    "NODE_PATH"
+                ]
+                .contains(&key.to_str().unwrap())
+            )
+        }
+    }
+}

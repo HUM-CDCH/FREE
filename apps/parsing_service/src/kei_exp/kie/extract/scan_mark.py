@@ -218,6 +218,8 @@ class Scan:
 def available() -> bool:
     """Whether the reader is installed with its language models, asked once. Without it nothing here runs and every
     link keeps what it had."""
+    if os.environ.get("FREE_DESKTOP") == "1":
+        return False  # The standalone reader never launches executables from PATH.
     try:
         listed = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=SECONDS)
     except (OSError, subprocess.TimeoutExpired):

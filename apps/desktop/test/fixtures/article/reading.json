@@ -1,0 +1,146 @@
+{
+  "inputs": {
+    "strategy": "ARTICLE",
+    "sourceRevisionId": "9f2f2cca-0415-4875-8a34-fc2df60842bb",
+    "selectionId": "14d581b7-569e-49fa-ab3e-6f5a2a057ab3",
+    "schemaRevisionId": "d8bd8af6-6350-47fa-8c84-ceaf41825197",
+    "target": {
+      "provider": "codex-cli",
+      "model": "test-model",
+      "baseUrl": "codex://local",
+      "contextTokens": 128000,
+      "maxTokens": 8192
+    },
+    "model": "test-model",
+    "schema": {
+      "recordScope": "document",
+      "recordDescription": "Article",
+      "schemaNodes": [
+        {
+          "id": "title",
+          "name": "title",
+          "type": "string"
+        }
+      ]
+    },
+    "generation": "20261215T133740.063738Z-76a83dd3",
+    "sourceSha256": "62f238ffd79d203a6e1a59d2e806954d9e4e8cbac410ae99ee13b23d8bb2fffa",
+    "sourceDigest": "588a6a5d708d5e3e2afe5b0900eb6b78ff105d0c1fe7627ebcdcb912aa75886d",
+    "sourceName": "article.pdf",
+    "incompletePages": [],
+    "options": {
+      "strategy": "article",
+      "article": {
+        "context": "full",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding": "semantic",
+        "grounding_overflow": "windows",
+        "reading": "source_spans",
+        "document_overflow": "batches"
+      }
+    },
+    "projectId": "ce613691-24fd-4876-8ca1-7f6ec6760e14"
+  },
+  "snapshot": {
+    "values": [
+      {
+        "id": "94d9ff123dffe03a1413adadd9b9ae1840c6ffea0d11baddfe219ddd815e6891",
+        "recordId": "1cb58d26d6931faca12bdddd293627cb3bffe1cb3138ebd030af94378c8a565d",
+        "fieldId": "title",
+        "path": [
+          "records",
+          0,
+          "title"
+        ],
+        "selectionId": "14d581b7-569e-49fa-ab3e-6f5a2a057ab3",
+        "schemaRevisionId": "d8bd8af6-6350-47fa-8c84-ceaf41825197",
+        "node": {
+          "id": "title",
+          "name": "title",
+          "type": "string"
+        },
+        "modelValue": "Atlante",
+        "evidence": [
+          {
+            "anchorId": "a_p1_s0",
+            "occurrenceIds": [],
+            "producer": {
+              "path": [
+                "records",
+                0,
+                "title"
+              ],
+              "segment": "p1_s0",
+              "page": 1,
+              "bbox_pt": [
+                72,
+                64.10199999999998,
+                106.24300000000002,
+                74.27700000000004
+              ],
+              "verbatim": true,
+              "linked_by": "model",
+              "cell": null,
+              "precision": "segment",
+              "location": {
+                "spans": [
+                  {
+                    "segment": "p1_s0",
+                    "start": 0,
+                    "end": 7
+                  }
+                ],
+                "raw": "Atlante"
+              },
+              "value_boxes_pt": [
+                [
+                  72,
+                  64.12,
+                  105.79,
+                  72.12
+                ]
+              ]
+            }
+          }
+        ],
+        "grounding": "grounded",
+        "processing": "saved",
+        "lineage": []
+      }
+    ],
+    "records": [
+      {
+        "title": "Atlante"
+      }
+    ],
+    "recordScopes": {
+      "0": "document"
+    },
+    "coverage": {
+      "sourceGeneration": "20261215T133740.063738Z-76a83dd3",
+      "recordScope": "document",
+      "completedScopes": {
+        "dd63d254a837a597552fffb679f017b70e0e3d4613782f346af5eab01c3d7bed": {
+          "scope": "document",
+          "primary": [
+            {
+              "segment": "p1_s0",
+              "start": 0,
+              "end": 7
+            },
+            {
+              "segment": "p1_s1",
+              "start": 0,
+              "end": 43
+            }
+          ]
+        }
+      },
+      "completedDocumentFields": {},
+      "incompletePages": [],
+      "processingComplete": true,
+      "incomplete": false
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "free-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.16" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.mts",
+    "build": "node build.mjs && vite build",
+    "dev": "pnpm build && cargo run --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol",
+    "bundle": "node build.mjs --bundle && vite build && tauri build --config src-tauri/tauri.release.conf.json",
+    "checkpoints": "node --import tsx test/checkpoints.mts",
+    "test:shell": "cargo test --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "@napi-rs/keyring": "2.1.2",
+    "@tauri-apps/api": "2.13.0",
+    "extraction": "workspace:*",
+    "extraction-result-export": "workspace:*",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1",
+    "@tauri-apps/cli": "2.13.1",
+    "@types/node": "^24.13.2",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "fflate": "^0.8.3",
+    "esbuild": "0.28.1",
+    "tsx": "^4.23.4",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.12"
+  }
+}

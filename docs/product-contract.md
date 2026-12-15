@@ -6,8 +6,31 @@ getting-started guide; the [deployment](operations/deployment.md) and
 [local development](operations/local-development.md) runbooks cover running
 FREE.
 
-FREE lets an authenticated humanities researcher turn source documents into
-structured, evidence-grounded extraction results and review them.
+FREE lets humanities researchers turn source documents into structured,
+evidence-grounded extraction results and review them.
+
+## FREE Desktop
+
+The installed desktop application serves one researcher in a local OS profile.
+Tauri locks its private archive and starts one TypeScript writer over inherited
+pipes. There is no HTTP listener for project data. The local writer uses SQLite
+with WAL and full synchronization. A committed turn binds the attempt, input
+selection, result version, values, evidence and coverage. Following an unclean
+exit the researcher must request resumption. A request with an unknown outcome
+requires confirmation before retry. A stopped extraction cannot be resumed.
+
+The desktop uses the same Article and Unified Catalog readers, schema and
+durable value contracts as the web service. Source files are copied locally.
+Layout and optional OCR run locally. Only the selected provider may receive the
+approved inputs. The desktop uses an existing Codex session or credentials
+provided for the selected connection. API keys stay in memory by default.
+Remembered credentials require the persistent system keychain and are bound
+to the local profile, connection, provider and endpoint. Project data, history
+and exports must never contain a credential. The desktop does not use OIDC,
+PostgreSQL or DBOS. It does not import, expose or synchronize web projects.
+
+The rules below govern the web deployment. Its authentication, ownership and
+durable execution requirements continue to apply independently.
 
 ## Product contract
 

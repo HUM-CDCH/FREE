@@ -1,0 +1,437 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+mod bridge;
+#[cfg(test)]
+#[path = "../tests/shell.rs"]
+mod tests;
+mod window;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bridge::Bridge;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tauri::{
+    AppHandle, DragDropEvent, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent,
+    ipc::{Channel, Response},
+    webview::NewWindowResponse,
+};
+use tauri_plugin_dialog::DialogExt;
+
+const INVALID: &str = "invalid_request";
+const LIMIT: usize = 256;
+const TTL: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct Tickets {
+    next: u64,
+    files: BTreeMap<u64, (Instant, PathBuf)>,
+    drop_channel: Option<Channel<Value>>,
+}
+
+struct Archive {
+    root: PathBuf,
+    _lock: File,
+    tickets: Mutex<Tickets>,
+}
+
+impl Archive {
+    fn open(root: PathBuf) -> io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&root)?;
+        if !fs::symlink_metadata(&root)?.is_dir() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let root = root.canonicalize()?;
+        for name in [
+            "archive.lock",
+            "archive.sqlite",
+            "archive.sqlite-shm",
+            "archive.sqlite-wal",
+            "archive.sqlite-journal",
+        ] {
+            match root.join(name).symlink_metadata() {
+                Ok(m) if m.is_file() => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            }
+        }
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("archive.lock"))?;
+        lock.try_lock()?;
+        Ok(Self {
+            root,
+            _lock: lock,
+            tickets: Mutex::default(),
+        })
+    }
+
+    fn external_pdf(&self, path: &Path) -> Option<PathBuf> {
+        if !path.is_absolute()
+            || !path.extension()?.eq_ignore_ascii_case("pdf")
+            || !fs::symlink_metadata(path).ok()?.is_file()
+        {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        (!path.starts_with(&self.root) && path.to_str().is_some()).then_some(path)
+    }
+
+    fn offer(&self, paths: &[PathBuf]) -> Value {
+        let now = Instant::now();
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets.files.retain(|_, (born, _)| born.elapsed() < TTL);
+        let mut items = Vec::new();
+        for path in paths
+            .iter()
+            .filter_map(|path| self.external_pdf(path))
+            .take(LIMIT)
+        {
+            if tickets.files.len() == LIMIT {
+                tickets.files.pop_first();
+            }
+            tickets.next += 1;
+            let ticket = tickets.next;
+            items.push(json!({"ticket":ticket, "name":path.file_name().unwrap().to_str()}));
+            tickets.files.insert(ticket, (now, path));
+        }
+        Value::Array(items)
+    }
+
+    fn consume(&self, ticket: u64) -> Result<PathBuf, String> {
+        let (born, path) = self
+            .tickets
+            .lock()
+            .unwrap()
+            .files
+            .remove(&ticket)
+            .ok_or("invalid_ticket")?;
+        if born.elapsed() >= TTL || self.external_pdf(&path).as_ref() != Some(&path) {
+            return Err("invalid_ticket".into());
+        }
+        Ok(path)
+    }
+
+    fn read_pdf(&self, path: &Path) -> io::Result<Vec<u8>> {
+        const MAX: u64 = 100 * 1024 * 1024;
+        if !fs::symlink_metadata(path)?.is_file()
+            || path.canonicalize()?.parent() != Some(&self.root.join("pdfs"))
+            || !path.extension().is_some_and(|s| s == "pdf")
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?.take(MAX + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX || !bytes.starts_with(b"%PDF-") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    fn save(&self, path: &Path, extension: &str, data: &[u8]) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?;
+        if parent.starts_with(&self.root)
+            || path
+                .extension()
+                .is_some_and(|s| !s.eq_ignore_ascii_case(extension))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let path = parent.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        if fs::symlink_metadata(&path).is_ok_and(|s| !s.is_file()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
+        tmp.write_all(data)?;
+        tmp.as_file().sync_all()?;
+        if path.extension().is_none() {
+            // A name added after the native dialog cannot carry overwrite consent.
+            tmp.persist_noclobber(path.with_extension(extension))?;
+        } else {
+            tmp.persist(path)?;
+        }
+        Ok(())
+    }
+}
+
+fn forwarded(method: &str) -> bool {
+    matches!(
+        method,
+        "state"
+            | "weights"
+            | "review"
+            | "keyring"
+            | "addConnection"
+            | "assign"
+            | "forget"
+            | "probe"
+            | "createProject"
+            | "renameProject"
+            | "deleteProject"
+            | "reprocess"
+            | "saveSchema"
+            | "approveSchema"
+            | "admit"
+            | "control"
+            | "resume"
+            | "decide"
+            | "finalize"
+    )
+}
+
+fn export_bytes(data: &str) -> Result<Vec<u8>, String> {
+    STANDARD.decode(data).map_err(|_| "invalid_export".into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Import {
+    project_id: String,
+    ocr: bool,
+    ticket: u64,
+}
+
+#[tauri::command]
+fn on_drop(archive: State<'_, Archive>, channel: Channel<Value>) {
+    archive.tickets.lock().unwrap().drop_channel = Some(channel);
+}
+
+#[tauri::command]
+async fn pdf(
+    archive: State<'_, Archive>,
+    bridge: State<'_, Bridge>,
+    id: String,
+) -> Result<Response, String> {
+    let path = bridge.call("pdf", json!({ "id": id })).await?;
+    let bytes = archive
+        .read_pdf(Path::new(path.as_str().ok_or("invalid_source")?))
+        .map_err(|_| "invalid_source")?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn api(
+    app: AppHandle,
+    archive: State<'_, Archive>,
+    bridge: State<'_, Bridge>,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    let empty = params.as_object().ok_or(INVALID)?.is_empty();
+    match method.as_str() {
+        "exit" if empty => {
+            window::exit(&app);
+            Ok(Value::Null)
+        }
+        "choosePDF" if empty => {
+            let paths = app
+                .dialog()
+                .file()
+                .add_filter("PDF", &["pdf"])
+                .blocking_pick_files()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|file| file.into_path().ok())
+                .collect::<Vec<_>>();
+            Ok(archive.offer(&paths))
+        }
+        "importPDF" => {
+            let import: Import = serde_json::from_value(params).map_err(|_| INVALID)?;
+            let path = archive.consume(import.ticket)?;
+            bridge
+                .call(
+                    "importPDF",
+                    json!({"path":path,"projectId":import.project_id,"ocr":import.ocr}),
+                )
+                .await
+        }
+        "export" => {
+            let format = match params["format"].as_str() {
+                Some("csv") => "csv",
+                Some("xlsx") => "xlsx",
+                Some("json") => "json",
+                _ => return Err(INVALID.into()),
+            };
+            let Some(file) = app
+                .dialog()
+                .file()
+                .add_filter(format.to_uppercase(), &[format])
+                .set_file_name(format!("FREE.{format}"))
+                .blocking_save_file()
+            else {
+                return Ok(json!(false));
+            };
+            let path = file.into_path().map_err(|_| "save_failed")?;
+            let data = bridge.call("export", params).await?;
+            let bytes = export_bytes(data.as_str().ok_or("invalid_export")?)?;
+            archive
+                .save(&path, format, &bytes)
+                .map_err(|_| "save_failed")?;
+            Ok(json!(true))
+        }
+        name if forwarded(name) => {
+            let result = bridge.call(name, params).await?;
+            if name == "state" {
+                window::status(&app, result["active"].as_bool().ok_or("invalid_status")?);
+            }
+            Ok(result)
+        }
+        _ => Err(INVALID.into()),
+    }
+}
+
+fn service_command(profile: &Path, root: &Path) -> Command {
+    let (node, python) = if cfg!(windows) {
+        ("node/node.exe", "python/python.exe")
+    } else {
+        ("node/bin/node", "python/bin/python3")
+    };
+    let mut command = Command::new(root.join(node));
+    command
+        .current_dir(root)
+        .arg(root.join("service/server.cjs"))
+        .arg(profile)
+        .arg(root.join(python))
+        .arg(root.join("service/python"))
+        .arg(root.join("service/src"))
+        .env_clear();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "CODEX_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DOCLING_ARTIFACTS_PATH",
+        "DOCLING_CACHE_DIR",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HUGGINGFACE_HUB_CACHE",
+        "TORCH_HOME",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+fn local(url: &tauri::Url) -> bool {
+    let origin = if cfg!(windows) {
+        ("http", Some("tauri.localhost"))
+    } else {
+        ("tauri", Some("localhost"))
+    };
+    url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (url.scheme(), url.host_str()) == origin
+}
+
+fn main() {
+    // Construct the one local webview ourselves so navigation is guarded from its very first load.
+    let mut context = tauri::generate_context!();
+    let config = std::mem::take(&mut context.config_mut().app.windows)
+        .into_iter()
+        .find(|window| window.label == "main")
+        .unwrap_or_default();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            window::show(app)
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![api, pdf, on_drop])
+        .setup(move |app| {
+            let profile = app.path().app_data_dir()?.join("archive");
+            #[cfg(debug_assertions)]
+            let profile = env::var_os("FREE_DESKTOP_PROFILE")
+                .map(PathBuf::from)
+                .unwrap_or(profile);
+            #[cfg(debug_assertions)]
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("runtime");
+            #[cfg(not(debug_assertions))]
+            let root = app.path().resource_dir()?.join("runtime");
+            let archive = Archive::open(profile)?;
+            let bridge = Bridge::spawn(service_command(&archive.root, &root))?;
+            app.manage(archive);
+            app.manage(bridge);
+            let tray = !cfg!(debug_assertions) || env::var_os("FREE_DESKTOP_NO_TRAY").is_none();
+            window::install(app.handle(), tray)?;
+            WebviewWindowBuilder::from_config(app, &config)?
+                .on_navigation(local)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_download(|_, _| false)
+                .build()?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    window::close(window.app_handle());
+                }
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    let app = window.app_handle().clone();
+                    let paths = paths.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let archive = app.state::<Archive>();
+                        let channel = archive.tickets.lock().unwrap().drop_channel.clone();
+                        if let Some(channel) = channel {
+                            let _ = channel.send(archive.offer(&paths));
+                        }
+                    });
+                }
+                _ => {}
+            }
+        })
+        .build(context)
+        .unwrap_or_else(|_| std::process::exit(1));
+    app.run(|app, event| match event {
+        RunEvent::ExitRequested { api, .. } if !window::exiting(app) => {
+            api.prevent_exit();
+            window::exit(app);
+        }
+        RunEvent::Exit => app.state::<Bridge>().shutdown(),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => window::show(app),
+        _ => {}
+    });
+}

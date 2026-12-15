@@ -1,0 +1,86 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { reading } from './reading.mts'
+import { validator } from '../src/evidence.ts'
+import { evidence } from '../src/citations.ts'
+const fixture = (mode = 'catalog') => {
+  const { inputs, directory, answers, snapshot } = reading(mode)
+  const source = {
+    id: inputs.sourceRevisionId,
+    generation: inputs.generation,
+    name: inputs.sourceName,
+    runDir: directory,
+    projectId: inputs.projectId,
+    sha256: inputs.sourceSha256,
+    digest: inputs.sourceDigest,
+    info: { incompletePages: [] },
+  }
+  const job = { id: 'j', version: 0, attempt: 'a', epoch: 1, inputs }
+  const packet = { snapshot, answers }
+  const check = validator(source)
+  return { job, packet, check, value: packet.snapshot.values.at(-1), first: packet.snapshot.values[0] }
+}
+for (const mode of ['article', 'catalog'])
+  test('authentic ' + mode, () => {
+    const { job, packet, check, value } = fixture(mode)
+    check(job, packet)
+    check(job, structuredClone(packet))
+    const [link] = evidence(value, value.path)
+    assert.equal(link.kind, 'exact')
+    assert.equal(link.page, mode === 'article' ? 1 : 2)
+    assert.equal(link.text, mode === 'article' ? 'Atlante' : '1891')
+    assert.deepEqual(link.boxes, value.evidence[0].producer.value_boxes_pt)
+    assert.deepEqual(evidence(value, ['records', 3, 'year']), [{ kind: 'none' }])
+  })
+test('unprocessed and provisional readings', () => {
+  const { job, packet, check, value } = fixture()
+  packet.snapshot.coverage.processingComplete = false
+  packet.snapshot.coverage.incomplete = true
+  value.grounding = 'provisional'
+  check(job, packet)
+  value.evidence = []
+  value.grounding = 'ungrounded'
+  check(job, packet)
+  assert.deepEqual(evidence(value, value.path), [{ kind: 'none' }])
+})
+test('no spurious cell certainty', () => {
+  const { value } = fixture()
+  value.path = ['records', 1, 'items']
+  value.fieldId = 'items'
+  value.node = { id: 'items', name: 'items', type: 'array', children: [{ id: 'y', name: 'year', type: 'integer' }] }
+  value.modelValue = [{ year: 1891 }, { year: 1891 }]
+  value.evidence[0].producer.path = [...value.path, 0, 'year']
+  assert.equal(evidence(value, [...value.path, 0, 'year'])[0].kind, 'exact')
+  assert.deepEqual(evidence(value, [...value.path, 1, 'year']), [{ kind: 'none' }])
+})
+for (const [name, mutate] of Object.entries({
+  selection: ({ value: v }) => (v.selectionId = '12345678-0000-4000-8000-000000000000'),
+  schema: ({ value: v }) => (v.schemaRevisionId = '12345678-0000-4000-8000-000000000000'),
+  source: ({ packet: p }) => (p.snapshot.coverage.sourceGeneration = 'another'),
+  'record id': ({ value: v }) => (v.recordId = '0'.repeat(64)),
+  'value id': ({ value: v }) => (v.id = '0'.repeat(64)),
+  duplicate: ({ value: v, packet: p }) => p.snapshot.values.push(v),
+  'record own path': ({ value: v }) => (v.path[1] = 0),
+  'wire type': ({ value: v, packet: p }) => (p.snapshot.records[1].year = v.modelValue = '1891'),
+  'node type': ({ value: v }) => (v.node.type = 'number'),
+  projection: ({ packet: p }) => (p.snapshot.records[1].year = 1702),
+  'foreign producer': ({ value: v }) => (v.evidence[0].producer.path[1] = 0),
+  'wrong page': ({ value: v }) => (v.evidence[0].producer.page = 1),
+  raw: ({ value: v }) => (v.evidence[0].producer.raw = '1886'),
+  span: ({ value: v }) => (v.evidence[0].producer.spans[0].start = 25),
+  'wrong segment': ({ value: v }) => (v.evidence[0].producer.segment = 'p1_s0'),
+  'spoofed cell': ({ value: v }) => (v.evidence[0].producer.cell = 'r0_c5'),
+  'wrong anchor': ({ value: v }) => (v.evidence[0].anchorId = 'a_p1_s0'),
+  'wrong bbox': ({ value: v }) => (v.evidence[0].producer.bbox_pt = [10, 20, 30, 40]),
+  'off page': ({ value: v }) => (v.evidence[0].producer.value_boxes_pt = [[100, 850, 102, 890]]),
+  'record swapped': ({ value: v, packet: p }) => {
+    v.evidence[0] = structuredClone(p.snapshot.values[1].evidence[0])
+    v.evidence[0].producer.path[1] = 1
+  },
+})) {
+  test('reject ' + name, () => {
+    const example = fixture()
+    mutate(example)
+    assert.throws(() => example.check(example.job, example.packet))
+  })
+}

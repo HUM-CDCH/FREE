@@ -1,0 +1,405 @@
+{
+  "inputs": {
+    "strategy": "CATALOG",
+    "sourceRevisionId": "c283e39f-1783-4f4e-bc30-095c6f140ade",
+    "selectionId": "2ce67aeb-dfbe-464d-946b-612c4f3c1cde",
+    "schemaRevisionId": "d644e362-de4b-44c7-af03-670e1e1c9c95",
+    "target": {
+      "provider": "codex-cli",
+      "model": "test-model",
+      "baseUrl": "codex://local",
+      "contextTokens": 128000,
+      "maxTokens": 8192
+    },
+    "model": "test-model",
+    "schema": {
+      "recordScope": "records",
+      "recordDescription": "Catalog entry",
+      "schemaNodes": [
+        {
+          "id": "id",
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "id": "year",
+          "name": "year",
+          "type": "integer"
+        }
+      ]
+    },
+    "generation": "20261215T133743.614458Z-577ce898",
+    "sourceSha256": "56aa04e3abbb4a3b50b8b124ea0f71575ecefd0b7e47af2b6f16be2dc51dc808",
+    "sourceDigest": "8b4200046efd6af62f347e49931a8a7bd36990b3eda2331277e8e09dede91bc1",
+    "sourceName": "catalog.pdf",
+    "incompletePages": [],
+    "options": {
+      "strategy": "catalog",
+      "unified": {
+        "defaults": 12,
+        "entry_version": 12
+      }
+    },
+    "projectId": "ce613691-24fd-4876-8ca1-7f6ec6760e14"
+  },
+  "snapshot": {
+    "values": [
+      {
+        "id": "0fc5de6f72912f1d535d5fbd81e1dda2db020185fe0ca4fb3ea42175ec7513bc",
+        "recordId": "07917f1de6cd6a9cf46617f38ca20b64319e010af070cccb0201d355156dbf11",
+        "fieldId": "id",
+        "path": [
+          "records",
+          0,
+          "id"
+        ],
+        "selectionId": "2ce67aeb-dfbe-464d-946b-612c4f3c1cde",
+        "schemaRevisionId": "d644e362-de4b-44c7-af03-670e1e1c9c95",
+        "node": {
+          "id": "id",
+          "name": "id",
+          "type": "string"
+        },
+        "modelValue": "A01",
+        "evidence": [
+          {
+            "anchorId": "a_p1_s0",
+            "occurrenceIds": [],
+            "producer": {
+              "path": [
+                "records",
+                0,
+                "id"
+              ],
+              "segment": "p1_s0",
+              "page": 1,
+              "bbox_pt": [
+                72,
+                64.10199999999998,
+                172.27600000000004,
+                88.27700000000004
+              ],
+              "cell": null,
+              "precision": "segment",
+              "spans": [
+                {
+                  "segment": "p1_s0",
+                  "start": 16,
+                  "end": 19
+                }
+              ],
+              "alternatives": [],
+              "raw": "A01",
+              "verbatim": true,
+              "support": "literal",
+              "linked_by": "lexical",
+              "item": null,
+              "context": [
+                {
+                  "segment": "p1_s0",
+                  "start": 0,
+                  "end": 30
+                }
+              ],
+              "value_boxes_pt": [
+                [
+                  152.71,
+                  64.09,
+                  170.26,
+                  72.12
+                ]
+              ]
+            }
+          }
+        ],
+        "grounding": "grounded",
+        "processing": "saved",
+        "lineage": []
+      },
+      {
+        "id": "7575621ac80b5cd2a3745c6a17147b993b49db1393df545568e7b6efa5ec7b65",
+        "recordId": "07917f1de6cd6a9cf46617f38ca20b64319e010af070cccb0201d355156dbf11",
+        "fieldId": "year",
+        "path": [
+          "records",
+          0,
+          "year"
+        ],
+        "selectionId": "2ce67aeb-dfbe-464d-946b-612c4f3c1cde",
+        "schemaRevisionId": "d644e362-de4b-44c7-af03-670e1e1c9c95",
+        "node": {
+          "id": "year",
+          "name": "year",
+          "type": "integer"
+        },
+        "modelValue": 1870,
+        "evidence": [
+          {
+            "anchorId": "a_p1_s0",
+            "occurrenceIds": [],
+            "producer": {
+              "path": [
+                "records",
+                0,
+                "year"
+              ],
+              "segment": "p1_s0",
+              "page": 1,
+              "bbox_pt": [
+                72,
+                64.10199999999998,
+                172.27600000000004,
+                88.27700000000004
+              ],
+              "cell": null,
+              "precision": "segment",
+              "spans": [
+                {
+                  "segment": "p1_s0",
+                  "start": 26,
+                  "end": 30
+                }
+              ],
+              "alternatives": [],
+              "raw": "1870",
+              "verbatim": true,
+              "support": "literal",
+              "linked_by": "lexical",
+              "item": null,
+              "context": [
+                {
+                  "segment": "p1_s0",
+                  "start": 0,
+                  "end": 30
+                }
+              ],
+              "value_boxes_pt": [
+                [
+                  102.55,
+                  78.09,
+                  125.28,
+                  86.12
+                ]
+              ]
+            }
+          }
+        ],
+        "grounding": "grounded",
+        "processing": "saved",
+        "lineage": []
+      },
+      {
+        "id": "53116346a1d6140ec346ac648cb006832fe3ddd9bac41718c0ef698b3dddc594",
+        "recordId": "cac0aa1294edfeb5688c4a671cdb4a4091058b4c26d688fe5d6a950d6c91db9c",
+        "fieldId": "id",
+        "path": [
+          "records",
+          1,
+          "id"
+        ],
+        "selectionId": "2ce67aeb-dfbe-464d-946b-612c4f3c1cde",
+        "schemaRevisionId": "d644e362-de4b-44c7-af03-670e1e1c9c95",
+        "node": {
+          "id": "id",
+          "name": "id",
+          "type": "string"
+        },
+        "modelValue": "A02",
+        "evidence": [
+          {
+            "anchorId": "a_p2_s0",
+            "occurrenceIds": [],
+            "producer": {
+              "path": [
+                "records",
+                1,
+                "id"
+              ],
+              "segment": "p2_s0",
+              "page": 2,
+              "bbox_pt": [
+                72,
+                64.10199999999998,
+                172.27600000000004,
+                88.27700000000004
+              ],
+              "cell": null,
+              "precision": "segment",
+              "spans": [
+                {
+                  "segment": "p2_s0",
+                  "start": 16,
+                  "end": 19
+                }
+              ],
+              "alternatives": [],
+              "raw": "A02",
+              "verbatim": true,
+              "support": "literal",
+              "linked_by": "lexical",
+              "item": null,
+              "context": [
+                {
+                  "segment": "p2_s0",
+                  "start": 0,
+                  "end": 30
+                }
+              ],
+              "value_boxes_pt": [
+                [
+                  152.71,
+                  64.09,
+                  171.69,
+                  72.12
+                ]
+              ]
+            }
+          }
+        ],
+        "grounding": "grounded",
+        "processing": "saved",
+        "lineage": []
+      },
+      {
+        "id": "e72d787bda71bb702ff16103c5b93673ee0fee59efad528f498df9523335b6e3",
+        "recordId": "cac0aa1294edfeb5688c4a671cdb4a4091058b4c26d688fe5d6a950d6c91db9c",
+        "fieldId": "year",
+        "path": [
+          "records",
+          1,
+          "year"
+        ],
+        "selectionId": "2ce67aeb-dfbe-464d-946b-612c4f3c1cde",
+        "schemaRevisionId": "d644e362-de4b-44c7-af03-670e1e1c9c95",
+        "node": {
+          "id": "year",
+          "name": "year",
+          "type": "integer"
+        },
+        "modelValue": 1891,
+        "evidence": [
+          {
+            "anchorId": "a_p2_s0",
+            "occurrenceIds": [],
+            "producer": {
+              "path": [
+                "records",
+                1,
+                "year"
+              ],
+              "segment": "p2_s0",
+              "page": 2,
+              "bbox_pt": [
+                72,
+                64.10199999999998,
+                172.27600000000004,
+                88.27700000000004
+              ],
+              "cell": null,
+              "precision": "segment",
+              "spans": [
+                {
+                  "segment": "p2_s0",
+                  "start": 26,
+                  "end": 30
+                }
+              ],
+              "alternatives": [],
+              "raw": "1891",
+              "verbatim": true,
+              "support": "literal",
+              "linked_by": "lexical",
+              "item": null,
+              "context": [
+                {
+                  "segment": "p2_s0",
+                  "start": 0,
+                  "end": 30
+                }
+              ],
+              "value_boxes_pt": [
+                [
+                  102.55,
+                  78.09,
+                  123.8,
+                  86.12
+                ]
+              ]
+            }
+          }
+        ],
+        "grounding": "grounded",
+        "processing": "saved",
+        "lineage": []
+      }
+    ],
+    "records": [
+      {
+        "id": "A01",
+        "year": 1870
+      },
+      {
+        "id": "A02",
+        "year": 1891
+      }
+    ],
+    "recordScopes": {
+      "0": [
+        {
+          "segment": "p1_s0",
+          "start": 0,
+          "end": 30
+        }
+      ],
+      "1": [
+        {
+          "segment": "p2_s0",
+          "start": 0,
+          "end": 30
+        }
+      ]
+    },
+    "coverage": {
+      "sourceGeneration": "20261215T133743.614458Z-577ce898",
+      "recordScope": "records",
+      "completedScopes": {
+        "45e3c8f8bdcb898ca727fb0f5acf1abd6ec712b0b7d81acc93d16dd98ba18efa": {
+          "scope": [
+            {
+              "segment": "p1_s0",
+              "start": 0,
+              "end": 30
+            }
+          ],
+          "primary": [
+            {
+              "segment": "p1_s0",
+              "start": 0,
+              "end": 30
+            }
+          ]
+        },
+        "f45c85f7ede5221c354d16c88936b4cfd6f60aa930cc961971fb985d14f8f487": {
+          "scope": [
+            {
+              "segment": "p2_s0",
+              "start": 0,
+              "end": 30
+            }
+          ],
+          "primary": [
+            {
+              "segment": "p2_s0",
+              "start": 0,
+              "end": 30
+            }
+          ]
+        }
+      },
+      "completedDocumentFields": {},
+      "incompletePages": [],
+      "processingComplete": true,
+      "incomplete": false
+    }
+  }
+}

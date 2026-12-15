@@ -1,0 +1,21 @@
+{
+  "page": 1,
+  "generation": "20261215T133743.614458Z-577ce898",
+  "size_pt": [
+    595,
+    842
+  ],
+  "segments": [
+    {
+      "text": "Catalogue entry A01 Year: 1870",
+      "bbox_pt": [
+        72,
+        64.10199999999998,
+        172.27600000000004,
+        88.27700000000004
+      ],
+      "extent": "block",
+      "status": "ok"
+    }
+  ]
+}

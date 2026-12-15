@@ -13,7 +13,7 @@ import secrets
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Literal
 
@@ -92,7 +92,13 @@ def fingerprint(recipe: dict) -> str:
 def versions() -> dict[str, str]:
     """The packages whose behaviour the output depends on: the parsers, and the PDF renderer and image library every
     crop passes through."""
-    return {name: version(name) for name in ("docling", "surya-ocr", "pypdfium2", "pillow")}
+    installed = {name: version(name) for name in ("docling", "pypdfium2", "pillow")}
+    try:
+        installed["surya-ocr"] = version("surya-ocr")
+    except PackageNotFoundError:
+        # Desktop uses the same canonical writer without the server's Surya client.
+        installed["transformers"] = version("transformers")
+    return installed
 
 
 def new_generation() -> str:
