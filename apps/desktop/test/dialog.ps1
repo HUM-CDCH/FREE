@@ -35,6 +35,8 @@ public class FreeTestWindow {
   if(button!=IntPtr.Zero && PostMessage(button,245,IntPtr.Zero,IntPtr.Zero))return "selected "+names;
   return "unavailable "+names;
  }
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr GetField(IntPtr h,uint msg,IntPtr w,StringBuilder text,uint flags,uint timeout,out IntPtr result);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW")] static extern IntPtr SelectAll(IntPtr h,uint msg,IntPtr w,IntPtr end,uint flags,uint timeout,out IntPtr result);
  public static bool Fill(IntPtr win,string file) {
     IntPtr field=IntPtr.Zero,ok=IntPtr.Zero;
     EnumChildWindows(win,delegate(IntPtr h,IntPtr arg){
@@ -42,7 +44,11 @@ public class FreeTestWindow {
        var c=new StringBuilder(160);GetClassName(h,c,c.Capacity);
        int id=GetDlgCtrlID(h);
        if(c.ToString()=="Edit"){
-        if(id==1001 && file.EndsWith(".csv"))field=h;
+        if(id==1001 && file.EndsWith(".csv")){
+          var txt=new StringBuilder(800);IntPtr value;
+          GetField(h,13,new IntPtr(txt.Capacity),txt,2,2000,out value);
+          if(txt.ToString()=="FREE" || txt.ToString()=="FREE.csv")field=h;
+        }
         for(var p=h;p!=IntPtr.Zero && p!=win;p=GetParent(p)){
           int current=GetDlgCtrlID(p);
           if(current==1148 || current==1152)field=h;
@@ -52,7 +58,12 @@ public class FreeTestWindow {
     },IntPtr.Zero);
     if(field==IntPtr.Zero||ok==IntPtr.Zero)return false;
     IntPtr result;
-    if(SendMessageTimeout(field,12,IntPtr.Zero,file,2,2000,out result)==IntPtr.Zero)return false;
+    if(SelectAll(field,177,IntPtr.Zero,new IntPtr(-1),2,2000,out result)==IntPtr.Zero)return false;
+    if(SendMessageTimeout(field,194,new IntPtr(1),file,2,2000,out result)==IntPtr.Zero)return false;
+    var text=new StringBuilder(1600);
+    GetField(field,13,new IntPtr(text.Capacity),text,2,2000,out result);
+    if(text.ToString()!=file)return false;
+    System.Threading.Thread.Sleep(430);
     return PostMessage(ok,245,IntPtr.Zero,IntPtr.Zero);
  }
  public static IntPtr Find(int pid,bool dialog) {
