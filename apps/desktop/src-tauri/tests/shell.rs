@@ -145,6 +145,8 @@ fn operations() {
         "keyring",
         "addConnection",
         "reauthorize",
+        "conversation",
+        "ask",
         "assign",
         "forget",
         "probe",

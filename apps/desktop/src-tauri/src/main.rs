@@ -177,6 +177,8 @@ fn forwarded(method: &str) -> bool {
             | "keyring"
             | "addConnection"
             | "reauthorize"
+            | "conversation"
+            | "ask"
             | "assign"
             | "forget"
             | "probe"

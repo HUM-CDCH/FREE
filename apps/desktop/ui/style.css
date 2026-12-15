@@ -36,7 +36,18 @@ svg:not(.pdf-sheet svg) { fill: none; stroke: currentColor; stroke-width: 1.5; s
 .actions:empty { display: none }
 .stack { display: grid; gap: 15px; align-content: start; grid-template-columns: minmax(0, 1fr) }
 .pair, .field { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
-.field { grid-template-columns: 1.25fr 1fr auto; align-items: end }
+.field { align-items: end; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 7px }
+.field > textarea, .schema-fields .schema-fields { grid-column: 1 / -1 }
+.field > textarea { height: auto; min-height: 2.85em; max-height: 12em; field-sizing: content; font-size: 13px }
+.schema-fields .schema-fields { padding-inline-start: 10px; border-inline-start: 2px solid var(--line) }
+.schema-fields > button { justify-self: start }
+.schema-editor .row { flex-wrap: wrap }
+.schema-editor .row small { flex: 1 1 200px }
+.schema-editor input, .schema-editor select { height: auto }
+@media (max-width: 500px) {
+  .field { grid-template-columns: minmax(0, 1fr) auto }
+  .field > label:first-child { grid-column: 1 / -1 }
+}
 .icon, .subtle, .link { background: transparent; border-color: transparent }
 .icon { width: 34px; font-size: 20px; padding: 4px }
 .link { font-size: 13px; color: var(--primary); justify-content: start; padding: 3px 0 }
@@ -78,13 +89,13 @@ nav p { font-size: 13px; padding: 12px }
 .field-summary small { flex: none }
 .job-info { display: grid; gap: 5px; padding: 14px var(--pad); border-bottom: 1px solid var(--line); max-height: 36%; overflow: auto }
 .empty { padding: var(--pad) }
-.review { flex: 1; padding: 14px var(--pad); overflow: auto }
+.review { flex: 1; overflow-wrap: anywhere; padding: 14px var(--pad); overflow: auto }
 .history { color: var(--muted); font-size: 13px; margin-bottom: 16px }
 .history form { padding: 10px 0 }
 .section-title { margin: 18px 0 7px }
 .value { border: 1px solid var(--line); border-radius: 7px; margin-bottom: 7px }
 .value.chosen { border-color: #60a193; box-shadow: 0 0 0 1px #60a193 }
-.reading { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 4px; background: transparent; border: 0; padding: 10px 12px; text-align: left; font-size: 13px; color: var(--muted) }
+.reading { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; background: transparent; border: 0; padding: 10px 12px; text-align: left; font-size: 13px; color: var(--muted) }
 .reading strong { grid-column: 1 / -1; color: var(--ink); font-size: 15px; font-weight: 600; white-space: pre-wrap }
 .details { display: grid; gap: 8px; padding: 0 12px 12px; grid-template-columns: minmax(0, 1fr) }
 .details p { font-size: 13px }

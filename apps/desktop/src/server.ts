@@ -74,7 +74,7 @@ function open(db: DatabaseSync, profile: string) {
       return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]))
     }, child, validator(document))
   })
-  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, ocr => pdf({ ocr }, ready))
+  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, ocr => pdf({ ocr }, ready), shutdown.signal)
   return app.call.bind(app)
 }
 
@@ -83,7 +83,7 @@ const errors = new Set([
   'archive_busy', 'restart_required', 'recovery_required',
   'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'model_not_found', 'incompatible_schema',
-  'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'schema_unapproved', 'source_missing',
+  'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
   'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction',

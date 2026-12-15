@@ -3,8 +3,9 @@ import {
   closeSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { tables as advice } from './advice.ts'
 import { ddl as connections } from './connections.ts'
 import { tables as library, flush, verify } from './library.ts'
 import { schema as queue } from './queue.ts'
@@ -13,10 +14,10 @@ import { tables as reviews } from './reviews.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-// Recreate the M1 schema in memory so columns, constraints and triggers are checked together.
-function check(db: DatabaseSync, opening = false) {
+// Compare the declared version against its complete schema, including indexes and triggers.
+function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1) throw new ArchiveError('unsupported_version')
+  if (version !== 0 && version !== 1 && version !== 2) throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
     "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type<>'table' OR name NOT IN ('sqlite_stat1','sqlite_stat4') ORDER BY type,name"
@@ -25,13 +26,19 @@ function check(db: DatabaseSync, opening = false) {
   const initialized = !!actual.length, hasConnections = actual.some(row => row.name === 'connection')
   const expected = new DatabaseSync(':memory:')
   try {
-    if (!opening || initialized) {
+    if (!opening || initialized || version !== 0) {
       expected.exec(queue + library)
+      if (version === 2) expected.exec(advice)
       if (hasConnections) expected.exec(connections)
       if (actual.some(row => row.name === 'correction')) expected.exec(reviews)
     }
     if (JSON.stringify(actual) !== JSON.stringify(schema(expected))) invalid()
   } finally { expected.close() }
+  return { version, initialized, hasConnections }
+}
+
+function check(db: DatabaseSync, opening = false) {
+  const { version, initialized, hasConnections } = catalog(db, opening)
   if (initialized && db.prepare(`SELECT 1 FROM document d WHERE name IN ('','.','..')
       OR instr(name,'/') OR instr(name,char(92)) OR instr(name,char(0)) OR name GLOB '[a-zA-Z]:*'
       OR NOT EXISTS (SELECT 1 FROM source_revision WHERE documentId=d.id)`).get()) invalid()
@@ -43,7 +50,7 @@ function check(db: DatabaseSync, opening = false) {
         !/^[a-f0-9]{64}$/.test(String(row.sha256))) invalid()
   }
   // Only moves and upgrades scan history. A unique (job,version) and these bounds prove contiguity.
-  if (!opening || version === 0) {
+  if (!opening || version !== 2) {
     if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok' ||
         db.prepare('PRAGMA foreign_key_check').get()) invalid()
     if (initialized && db.prepare(`SELECT 1 FROM job j LEFT JOIN checkpoint c ON c.job=j.id GROUP BY j.id
@@ -111,7 +118,7 @@ function assets(rows: ReturnType<typeof check>['rows'], source: string, destinat
     if (destination) mkdirSync(join(output, pages), { recursive: true, mode: 0o700 })
     transfer(manifest, 32 * 1024 * 1024)
     const count = JSON.parse(readFileSync(join(output, manifest), 'utf8')).page_count
-    if (!Number.isInteger(count) || count < 1 || count > 2000) invalid()
+    if (!Number.isInteger(count) || count < 1 || count > 2000 || readdirSync(join(source, pages)).length !== count) invalid()
     for (let n = 1; n <= count; n++) transfer(join(pages, n + '.json'), 128 * 1024 * 1024)
     if (verify({ runDir: join(output, run), pdf: join(output, pdf), sha256, generation: String(row.generation),
       digest: String(row.digest), info: JSON.parse(String(row.info)) }, !!destination) !== row.manifest) invalid()
@@ -128,14 +135,28 @@ export function migrate(db: DatabaseSync) {
       const database = lstatSync(path)
       if (!database.isFile() || database.nlink !== 1) invalid()
       // A missing database beside old files is not a new profile. Reconcile would delete them.
-      for (const name of ['pdfs', 'runs', 'staging']) {
+      const directories = ['pdfs', 'runs', 'staging']
+      if (!initialized && readdirSync(root).some(name =>
+        name !== basename(path) && name !== 'archive.lock' && !directories.includes(name))) invalid()
+      for (const name of directories) {
         const dir = join(root, name), stat = lstatSync(dir, { throwIfNoEntry: false })
         if (stat && (!stat.isDirectory() || !initialized && readdirSync(dir).length)) invalid()
       }
-      if (version === 0) assets(rows, root)
+      if (version !== 2) assets(rows, root)
     }
-    // One atomic header update, only after validating the complete legacy archive.
-    if (version === 0) db.exec('PRAGMA user_version=1')
+    if (version === 2) return
+    // Queue does not own the writer yet. Publish the entire schema and version together.
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      if (!db.isTransaction) invalid()
+      if (!initialized) db.exec(queue + library)
+      db.exec(advice)
+      db.exec('PRAGMA user_version=2')
+      // Check the actual result even if SQLite ignored a statement without reporting an error.
+      if (catalog(db).version !== 2) invalid()
+      db.exec('COMMIT')
+      if (db.isTransaction) invalid()
+    } finally { if (db.isTransaction) db.exec('ROLLBACK') }
   } catch (error) { throw error instanceof ArchiveError ? error : Error('migration_failed') }
 }
 

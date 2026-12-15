@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
-import { parseSavedSchemaDefinition, strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
-import { SCALAR_FIELD_TYPES } from 'extraction/allowed-values'
+import { strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
+import Advice from './Advice.tsx'
+import Editor, { fieldTypes } from './Editor.tsx'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
@@ -12,7 +13,6 @@ import { Session, useSession, explain, type Work } from './session.ts'
 import logo from '../src-tauri/icons/128x128.png'
 import './style.css'
 
-const fieldTypes = { 'verbatim-string': 'Testo letterale', string: 'Testo', number: 'Numero', integer: 'Intero', boolean: 'Sì / No', date: 'Data', array: 'Lista', object: 'Oggetto' }
 const states = { queued: 'In coda', running: 'In corso', interrupted: 'Interrotta', complete: 'Completata', failed: 'Errore', stopped: 'Fermata', paused: 'In pausa' }
 const stateOf = (job: JobSummary) => job.intent === 'PAUSE' && job.state === 'queued' ? 'In pausa' :
   job.state === 'running' && job.intent !== 'RUN' ? 'Salvataggio…' : states[job.state]
@@ -26,36 +26,6 @@ function Dialog({ title, close, children }: { title: string; close: () => void; 
     <fieldset disabled={!!busy}>{children}</fieldset>
     {(busy || error || notice) && <p className={error ? 'warning' : 'hint'} role={error ? 'alert' : 'status'}>{busy || error || notice}</p>}
   </dialog>
-}
-
-function SchemaEditor({ projectId, close, select }: { projectId: string; close: () => void; select: (id: string) => void }) {
-  const [ids, setIds] = useState(() => [crypto.randomUUID()])
-  const { work } = useSession()
-  return <Dialog title="Nuovo schema" close={close}>
-    <form className="stack" onSubmit={event => {
-      event.preventDefault()
-      const f = new FormData(event.currentTarget)
-      work('Salvataggio…', async () => {
-        const schemaNodes = ids.map(id => ({ id, name: String(f.get(id)).trim(), type: f.get('type' + id), description: String(f.get('note' + id)).trim() || undefined }))
-        if (new Set(schemaNodes.map(n => n.name)).size !== ids.length) throw Error('duplicate')
-        const definition = parseSavedSchemaDefinition({ recordScope: f.get('scope'), recordDescription: f.get('description'), schemaNodes })
-        const { id } = await call<{ id: string }>('saveSchema', { projectId, definition })
-        select(id); close()
-      })
-    }}>
-      <label>Tipo di schema<select name="scope"><option value="document">Article · Un oggetto per documento</option>
-        <option value="records">Catalog · Una scheda per voce</option></select></label>
-      <label>Descrizione<textarea name="description" rows={2} placeholder="Quali dati vuoi estrarre?" required maxLength={1000}/></label>
-      {ids.map(id => <div key={id} className="field">
-        <label>Nome campo<input name={id} required /></label>
-        <label>Tipo campo<select name={'type' + id} defaultValue="string">{SCALAR_FIELD_TYPES.map(type =>
-          <option value={type} key={type}>{fieldTypes[type]}</option>)}</select></label>
-        <button type="button" className="icon" aria-label="Elimina campo" disabled={ids.length === 1} onClick={() => setIds(ids.filter(i => i !== id))}>×</button>
-        <input style={{gridColumn:'1/-1'}} name={'note' + id} aria-label="Indicazioni per il campo" placeholder="Indicazioni facoltative per l’estrazione" />
-      </div>)}
-      <div className="row"><button type="button" onClick={() => setIds([...ids, crypto.randomUUID()])}>Aggiungi campo</button><button className="primary">Salva schema</button></div>
-    </form>
-  </Dialog>
 }
 
 type Send = { target: Target; names: string[]; description: string; unknown?: number; perform: (replace: boolean) => Promise<void> }
@@ -81,7 +51,8 @@ function Board({ projectId }: { projectId: string }) {
   const { data: { jobs, schemas, sources, roles }, busy, work, connect } = useSession()
   const [reading, setReading] = useState(!!jobs.length)
   const [schemaId, setSchema] = useState(''), [jobId, setJob] = useState(''), [sourceId, setSource] = useState('')
-  const [ocr, setOcr] = useState(false), [edit, setEdit] = useState(false), [stop, setStop] = useState(false)
+  const [ocr, setOcr] = useState(false), [stop, setStop] = useState(false)
+  const [dialog, open] = useState<'new' | 'chat' | SavedSchemaDefinition>()
   const [send, setSend] = useState<Send>(), [mark, setMark] = useState<Mark>()
   const schema = schemas.find(s => s.id === schemaId) ?? schemas.at(-1)
   const definition = schema?.definition as SavedSchemaDefinition | undefined
@@ -129,7 +100,10 @@ function Board({ projectId }: { projectId: string }) {
       description: (jobSchema?.definition as SavedSchemaDefinition)?.recordDescription,
       perform: replace => call('resume', { id: job.id, confirmedUnknown: !!job.unknown, target: replace ? target : undefined }) })
   }
-  const approve = (id: string) => <button onClick={() => work('Approvazione…', () => call('approveSchema', { id }))}>Approva schema</button>
+  const approve = (id: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
+    j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0) ?
+    <button onClick={() => work('Approvazione…', () => call('approveSchema', { id }))}>Approva schema</button> :
+    <small>Prova questa bozza su un PDF per poterla approvare.</small>
   const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !['complete','stopped'].includes(j.state))
   const blocked = !source || unavailable(source.id)
   return <main className="workspace">
@@ -173,7 +147,11 @@ function Board({ projectId }: { projectId: string }) {
         <button aria-pressed={reading} disabled={!job} onClick={() => job && selectJob(job)}>Revisione</button>
       </div>
       {!reading ? <section className="stack setup">
-        <div className="row"><h2>Schema</h2><button onClick={() => setEdit(true)}>Nuovo schema</button></div>
+        <div className="row"><h2>Schema</h2><button onClick={() => open('new')}>Nuovo schema</button></div>
+        <div className="actions">
+          <button onClick={() => open('chat')}>Chat e suggerimenti</button>
+          {definition && <button onClick={() => open(definition)}>Modifica schema</button>}
+        </div>
         {schema && definition ? <>
           <select aria-label="Schema" value={schema.id} onChange={e => setSchema(e.target.value)}>
             {schemas.map((s, i) => <option key={s.id} value={s.id}>v{i + 1} · {(s.definition as SavedSchemaDefinition).recordDescription}</option>)}
@@ -214,7 +192,12 @@ function Board({ projectId }: { projectId: string }) {
         <Review key={job.id} job={job} mark={setMark}/>
       </>}
     </aside>
-    {edit && <SchemaEditor projectId={projectId} close={() => setEdit(false)} select={id => { setSchema(id); setReading(false) }} />}
+    {dialog === 'chat' ? <Dialog title="Chat e suggerimenti" close={() => open(undefined)}>
+      <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
+    </Dialog> : dialog && <Dialog title={dialog === 'new' ? 'Nuovo schema' : 'Modifica schema'} close={() => open(undefined)}>
+      <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}
+        select={id => { setSchema(id); setReading(false); open(undefined) }}/>
+    </Dialog>}
     {send && <Consent send={send} close={() => setSend(undefined)}/>}
     {stop && job && <Dialog title="Fermare l’estrazione?" close={() => setStop(false)}>
       <p>Manterrai i risultati già salvati. Lo stop è definitivo.</p>

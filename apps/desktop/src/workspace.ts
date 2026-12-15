@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { isRecord, parseSavedSchemaDefinition } from 'extraction/schema'
+import { isRecord } from 'extraction/schema'
+import { approveSample, parseDraft } from './definition.ts'
+import { Advice } from './advice.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import type { Library, Source } from './library.ts'
@@ -35,6 +37,7 @@ type Probe = (config: ModelConfig) => Promise<void>
 type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
 
 export class Workspace {
+  private readonly advice: Advice
   private readonly pending = new Set<Promise<unknown>>()
   private closing = false
   private drain?: Promise<null>
@@ -48,7 +51,10 @@ export class Workspace {
     private readonly probe: Probe,
     private readonly render: Render,
     private readonly weights: (ocr: boolean) => Promise<{ ready: true }>,
-  ) {}
+    private readonly shutdown?: AbortSignal,
+  ) {
+    this.advice = new Advice(q, connections)
+  }
 
   private active() {
     return this.pending.size > 0 || !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
@@ -119,6 +125,11 @@ export class Workspace {
   private execute(method: string, params: Record<string, unknown>) {
     const { library, connections, engine, reviews } = this
     switch (method) {
+      case 'conversation': return this.advice.list(z.strictObject({ projectId: uuid }).parse(params).projectId)
+      case 'ask': {
+        const timeout = AbortSignal.timeout(180_000)
+        return this.advice.ask(params, this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout)
+      }
       case 'weights': return this.weights(z.strictObject({ ocr: z.boolean() }).parse(params).ocr)
       case 'keyring':
         empty.parse(params)
@@ -152,11 +163,9 @@ export class Workspace {
       }
       case 'saveSchema': {
         const p = z.strictObject({ projectId: uuid, definition: z.unknown() }).parse(params)
-        const schema = parseSavedSchemaDefinition(p.definition)
-        if (!schema.recordScope || !schema.schemaNodes.length) throw Error('invalid_schema')
-        return library.saveSchema(p.projectId, schema)
+        return library.saveSchema(p.projectId, parseDraft(p.definition))
       }
-      case 'approveSchema': return library.approve(byId.parse(params).id)
+      case 'approveSchema': return approveSample(this.q, library, byId.parse(params).id)
       case 'admit':
         this.consent(params.target)
         return engine.admit(params as Request).map(job => job.id)

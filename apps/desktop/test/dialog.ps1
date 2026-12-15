@@ -45,10 +45,10 @@ public class FreeTestWindow {
        int id=GetDlgCtrlID(h);
        if(c.ToString()=="Edit"){
         if(id==1001 && System.IO.Directory.Exists(file))field=h;
-        if(id==1001 && file.EndsWith(".csv")){
+        if(id==1001 && (file.EndsWith(".csv") || file.EndsWith(".xlsx") || file.EndsWith(".json"))){
           var txt=new StringBuilder(800);IntPtr value;
           GetField(h,13,new IntPtr(txt.Capacity),txt,2,2000,out value);
-          if(txt.ToString()=="FREE" || txt.ToString()=="FREE.csv")field=h;
+          if(txt.ToString()=="FREE" || txt.ToString()=="FREE"+System.IO.Path.GetExtension(file))field=h;
         }
         for(var p=h;p!=IntPtr.Zero && p!=win;p=GetParent(p)){
           int current=GetDlgCtrlID(p);

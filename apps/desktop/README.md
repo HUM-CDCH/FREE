@@ -35,6 +35,27 @@ Check the model, endpoint, document names and schema before confirming.
 A remote model receives extracted text and source excerpts. Provider fees can
 apply. FREE will ask before repeating an unanswered extraction call after a crash.
 
+## Schemas and review
+
+Use **Nuovo schema** for a manual definition or **Chat e suggerimenti** to
+request advice. Each message has a separate preview. The selected provider
+receives only the approved message and instructions. **Riprendi messaggio**
+copies the chosen exchange into the draft. The local history belongs to the
+project. Delete the project to remove the history from the active archive.
+
+**Apri bozza** loads a proposal into the editor. Edits to a saved schema create
+a new revision. Run **Prova schema** on one PDF. Check the sample and choose
+**Approva schema** to enable the full extraction or a batch. A completed
+Catalog sample can contain zero entries.
+
+Select a value or a cell to inspect the supporting passage. Only a literal
+match on the selected path is shown as an exact citation. For conflicting
+readings choose a value for every disputed part before approving, or correct
+or reject the whole field. A table can be reviewed cell by cell. Undo cell
+decisions before deciding on the entire field. In a field containing both a
+table and other data, use a whole-field decision to finish the review.
+Open the results and decisions header to read or export an earlier version.
+
 Docling layout weights must be available locally for import. Optional OCR uses
 Granite Docling v2 2B. The PDF reader runs offline. Missing weights do not
 prevent reading existing results, reviewing evidence or exporting.
@@ -46,7 +67,7 @@ export. Use **Esci** to suspend active work and close the application.
 
 Choose **Archivio** when work is idle. Save a backup to a protected folder
 outside the live archive. A backup includes the PDFs, source revisions, jobs
-and decisions in plain text. It omits connection settings and credentials.
+and decisions, plus local conversations, in plain text. It omits connection settings and credentials.
 SHA-256 checks detect damage. Only open backups from a trusted source.
 
 Restoring makes a new copy. Exit and restart to open it. **Torna all’archivio
@@ -68,15 +89,18 @@ pnpm --filter free-desktop checkpoints
 
 The optional native tests run in an interactive Windows session with the
 development build closed. The tests create separate directories under
-`apps/desktop/.scratch`. The two model tests send only generated examples to
+`apps/desktop/.scratch`. The model tests send only generated examples to
 Codex. They require a signed-in CLI and cached Docling weights. In PowerShell,
 set `FREE_TEST_MODEL` to an accessible model ID before running them.
+For `advice` also set `FREE_TEST_CHAT_MODEL` and `FREE_TEST_SCHEMA_MODEL`.
+Choose three different Codex model IDs for this test.
 
 ```powershell
 Set-Location apps/desktop
 cargo build --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
 python/.venv/Scripts/python.exe test/fixtures.py .scratch/fixtures
 node test/windows.mjs m1
+node test/windows.mjs advice
 node test/windows.mjs quit
 node test/windows.mjs notray
 node --import tsx test/native-keyring.mts

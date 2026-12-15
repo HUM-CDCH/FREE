@@ -102,7 +102,7 @@ test('committed WAL, duplicate PDF across projects and generations, decisions, c
   try {
     assert.equal(version(db2), 0)
     migrate(db2)
-    assert.equal(version(db2), 1)
+    assert.equal(version(db2), 2)
     const q2 = new Queue(db2)
     const lib2 = new Library(q2, recovered, parse)
     const reviews2 = new Reviews(q2)
@@ -154,7 +154,7 @@ test('migrations are idempotent and reject incompatible data without writes', as
   const s = await lib.importPDF(lib.create('project').id, file)
   migrate(db)
   migrate(db)
-  assert.equal(version(db), 1)
+  assert.equal(version(db), 2)
   assert.equal(lib.source(s.id).digest, s.digest)
   db.exec('PRAGMA user_version=9')
   assert.throws(() => migrate(db), /unsupported_version/)
@@ -166,7 +166,7 @@ test('migrations are idempotent and reject incompatible data without writes', as
   const fresh = new DatabaseSync(':memory:')
   try {
     migrate(fresh)
-    assert.equal(version(fresh), 1)
+    assert.equal(version(fresh), 2)
     fresh.exec('PRAGMA user_version=0; CREATE TABLE foreign_db(v); INSERT INTO foreign_db VALUES(1);')
     assert.throws(() => migrate(fresh), /invalid_archive/)
     assert.equal(version(fresh), 0)
@@ -191,7 +191,7 @@ test('a failed migration and an empty database alongside existing files cannot t
   assert.equal(lib.source(s.id).projectId, p.id)
   db.exec('PRAGMA query_only=OFF')
   migrate(db)
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1)
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
   assert.equal(lib.source(s.id).projectId, p.id)
 })
 
@@ -340,14 +340,14 @@ for (const kind of ['malformed part', 'hole', 'absolute name', 'path escape', 'd
     assert.throws(() => backup(q.db, root, copy))
     assert(!existsSync(copy))
   })
-test('actual version and SQL are preserved on v1 after backup, restore and re-open', async (t) => {
+test('actual version and SQL are preserved on v2 after backup, restore and re-open', async (t) => {
   const { db, s, q, root, copy, out } = await original(t)
   migrate(db)
   backup(q.db, root, copy)
   restore(copy, out)
   const reopened = new DatabaseSync(join(out, 'archive.sqlite'))
   try {
-    assert.equal(version(reopened), 1)
+    assert.equal(version(reopened), 2)
     migrate(reopened)
     assert.equal(reopened.prepare('SELECT generation FROM source_revision').get().generation, s.generation)
   } finally {

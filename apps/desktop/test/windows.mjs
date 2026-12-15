@@ -1,3 +1,4 @@
+import { strFromU8, unzipSync } from 'fflate'
 import { chromium } from '@playwright/test'
 import { mkdirSync, mkdtempSync, readFileSync, copyFileSync, renameSync, existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,7 +13,7 @@ const run = promisify(execFile),
 const exe = resolve('src-tauri/target/debug/free-desktop.exe')
 const mode = process.argv[2]
 const model = process.env.FREE_TEST_MODEL
-assert(process.platform === 'win32' && ['m1', 'quit', 'notray'].includes(mode))
+assert(process.platform === 'win32' && ['m1', 'quit', 'notray', 'advice'].includes(mode))
 if (mode !== 'notray') assert(model, 'Set FREE_TEST_MODEL to run the synthetic PDFs against your signed-in Codex CLI.')
 mkdirSync('.scratch', { recursive: true })
 const root = mkdtempSync(resolve('.scratch', 'windows-'))
@@ -198,7 +199,7 @@ async function schema(article) {
     .filter({ has: page.locator('option[value="records"]') })
     .first()
   await select.selectOption(article ? 'document' : 'records')
-  await label('Descrizione').fill(article ? 'Article' : 'Catalog entry')
+  await page.getByRole('textbox', { name: 'Descrizione', exact: true }).fill(article ? 'Article' : 'Catalog entry')
   const fields = page.getByLabel('Nome campo', { exact: true })
   const types = page.locator('select').filter({ has: page.locator('option[value="integer"]') })
   await fields.first().fill(article ? 'title' : 'id')
@@ -252,7 +253,7 @@ async function verifyBackup() {
   const projectName = async () => await label('Progetto').locator('option:checked').innerText()
   const original = await projectName()
   const originalJob = latest()
-  assert.equal(query('pragma user_version')[0].user_version, 1)
+  assert.equal(query('pragma user_version')[0].user_version, 2)
   await click('Archivio')
   await click('Crea backup')
   await os('file', picked)
@@ -316,9 +317,124 @@ async function verifyBackup() {
   assert.equal(query('PRAGMA user_version')[0].user_version, 101)
   log('blocked newer version, recovered')
 }
+async function suggestion() {
+  const chat = process.env.FREE_TEST_CHAT_MODEL
+  const schema = process.env.FREE_TEST_SCHEMA_MODEL
+  assert(
+    chat && schema && new Set([chat, schema, model]).size === 3,
+    'Set distinct FREE_TEST_CHAT_MODEL, FREE_TEST_SCHEMA_MODEL and FREE_TEST_MODEL',
+  )
+  await project()
+  await importFile('catalog')
+  await click('Connessioni')
+  const combo = (name) => page.getByRole('combobox', { name, exact: true })
+  for (const name of [chat, schema]) {
+    await page.locator('input[name="model"]').fill(name)
+    await click('Salva connessione')
+    await combo('Estrazione').locator('option').filter({ hasText: name }).waitFor({ state: 'attached' })
+  }
+  for (const [role, name] of [
+    ['Chat', chat],
+    ['Suggerimento schema', schema],
+    ['Estrazione', model],
+  ]) {
+    const select = combo(role)
+    const id = await select.locator('option').filter({ hasText: name }).getAttribute('value')
+    await select.selectOption(id)
+    await until(async () => (await select.inputValue()) === id)
+  }
+  await shot('roles')
+  await click('Chiudi')
+  await page.evaluate(() => (document.documentElement.style.zoom = '136%'))
+  await click('Chat e suggerimenti')
+  await combo('Tipo di schema').selectOption('records')
+  for (const [i, [buttonName, target, question]] of [
+    [
+      'Invia alla chat',
+      chat,
+      'Voglio estrarre il codice e l’anno di ciascuna scheda di un catalogo. Quali tipi di campo consigli? Rispondi in una frase.',
+    ],
+    [
+      'Suggerisci schema',
+      schema,
+      'Proponi esattamente due campi per ogni scheda di catalogo, in questo ordine. id di tipo string per il codice della voce, year di tipo integer per l’anno della voce.',
+    ],
+  ].entries()) {
+    await label('Messaggio').fill(question)
+    await button(buttonName).press('Enter')
+    await button('Conferma invio').waitFor()
+    const consent = await page.getByRole('dialog').innerText()
+    assert(consent.includes(target) && consent.includes('codex://local') && consent.includes(question))
+    await button('Conferma invio').press('Enter')
+    await page.getByRole('log').locator('article').nth(i).waitFor({ timeout: 180000 })
+    const rows = query('SELECT body FROM advice ORDER BY ordinal')
+    assert.equal(rows.length, i + 1)
+    assert.equal(JSON.parse(rows[i].body).target.model, target)
+    assert.equal(query('SELECT * FROM schema_revision').length, 0)
+    log('T5a', buttonName)
+  }
+  await shot('proposal')
+  await button('Apri bozza').press('Enter')
+  await page.getByRole('textbox', { name: 'Descrizione', exact: true }).fill('A single catalogue entry')
+  const names = page.getByLabel('Nome campo', { exact: true })
+  assert.deepEqual(await names.evaluateAll((nodes) => nodes.map((i) => i.value)), ['id', 'year'])
+  await shot('draft')
+  await button('Salva schema').press('Enter')
+  await byText('Bozza').waitFor()
+  assert.equal(await button('Approva schema').count(), 0)
+  assert(await button('Estrai').isDisabled())
+  await button('Prova schema').press('Enter')
+  await button('Conferma invio').waitFor()
+  assert((await page.getByRole('dialog').innerText()).includes(model))
+  await button('Conferma invio').press('Enter')
+  await button('Approva schema').waitFor({ timeout: 200000 })
+  assert.equal(latest().state, 'complete')
+  await button('Approva schema').press('Enter')
+  await until(() => query('SELECT approved FROM schema_revision')[0].approved === 1)
+  log('T5a approved sample', latest().version)
+  await clickEvidence()
+  await exit()
+  renameSync(join(root, 'catalog.pdf'), join(root, 'catalog.pdf.moved'))
+  await boot(true, true)
+  await page.evaluate(() => (document.documentElement.style.zoom = '136%'))
+  await byText('1891').waitFor()
+  await clickEvidence()
+  await button('Correggi').press('Enter')
+  await label('Nuovo valore').fill('1892')
+  await button('Salva correzione').press('Enter')
+  await byText('1892').waitFor()
+  await shot('corrected')
+  await exportCsv()
+  for (const format of ['xlsx', 'json']) {
+    const file = join(root, 'FREE.' + format)
+    await combo('Formato').selectOption(format)
+    await button('Esporta').press('Enter')
+    await os('file', file)
+    await until(() => existsSync(file))
+  }
+  const report = JSON.parse(readFileSync(join(root, 'FREE.json'), 'utf8'))
+  assert.equal(report.version, latest().version)
+  assert.equal(report.revision, 1)
+  assert.deepEqual(report.records, [
+    { id: 'A01', year: 1870 },
+    { id: 'A02', year: 1892 },
+  ])
+  const book = unzipSync(readFileSync(join(root, 'FREE.xlsx')))
+  assert.match(strFromU8(book['xl/worksheets/sheet1.xml']), /<v>1892<\/v>/)
+  assert.match(strFromU8(book['xl/worksheets/sheet3.xml']), /<v>1891<\/v>/)
+  await click('Schema')
+  await click('Chat e suggerimenti')
+  await button('Apri bozza').waitFor()
+  assert.equal(await page.getByRole('log').locator('article').count(), 2)
+  await click('Chiudi')
+  await exit()
+  log('T5a corrected and exported', report.version, report.revision)
+}
+
 async function main() {
   await boot(mode !== 'notray')
   await shot('start')
+  if (mode === 'advice') return suggestion()
   if (mode === 'notray') {
     assert.match(await os('close'), /minimized=True/)
     await restoreWindow()
@@ -383,7 +499,10 @@ async function main() {
   await page.locator('input[name="model"]').fill('forbidden')
   await page.locator('input[name="url"]').fill(url)
   await click('Salva connessione')
-  await page.getByText(/forbidden/).first().waitFor({ state: 'attached' })
+  await page
+    .getByText(/forbidden/)
+    .first()
+    .waitFor({ state: 'attached' })
   await click('Chiudi')
   await click('Riprendi')
   await button('Conferma invio').waitFor()

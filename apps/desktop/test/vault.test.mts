@@ -101,7 +101,7 @@ test('new profile, no automatic backup, no paths in status', async (t) => {
   x.boot()
   assert.deepEqual(await x.status(), { recovery: false, restart: false, previous: false })
   assert.deepEqual(x.automatic(), [])
-  assert.equal(x.db().prepare('PRAGMA user_version').get().user_version, 1)
+  assert.equal(x.db().prepare('PRAGMA user_version').get().user_version, 2)
   await x.call('add', 'one')
   x.boot()
   assert.deepEqual(await x.call('state'), ['one'])

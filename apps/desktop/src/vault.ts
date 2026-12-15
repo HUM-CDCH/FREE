@@ -46,7 +46,8 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
   }
 
   // Never create a database in a selected archive. Only the original empty root may be new.
-  function connect(token: string, first = false, readOnly = false) {
+  function connect(token: string, mode: 'active' | 'restore' | 'verify' = 'active') {
+    const first = mode === 'active' && original === undefined, readOnly = mode === 'verify'
     const profile = directory(token), path = join(profile, 'archive.sqlite')
     if (!lstatSync(profile).isDirectory()) throw Error('invalid_archive')
     const stat = regular(path)
@@ -68,7 +69,8 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
         const version = handle.prepare('PRAGMA user_version').get()?.user_version
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
         if (!populated && !first) throw Error('invalid_archive')
-        if (populated && version === 0)
+        // A newly restored copy already has a verified backup at its source.
+        if (mode === 'active' && populated && (version === 0 || version === 1))
           backup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
         migrate(handle)
       }
@@ -83,7 +85,7 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
       if (JSON.stringify(parsed) !== original) throw Error('invalid_archive')
       current = parsed
     }
-    db = connect(current.active, original === undefined)
+    db = connect(current.active)
     workspace = open(db, directory(current.active))
   } catch (reason) {
     db?.close()
@@ -130,12 +132,12 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
         const {source} = z.strictObject({source: z.string()}).parse(params)
         const active = 'archive-' + randomUUID()
         restore(outside(source), directory(active))
-        connect(active).close()
+        connect(active, 'restore').close()
         publish({ active, former: workspace ? current.active : current.former })
       } else {
         empty.parse(params)
         if (!current.former) throw Error('invalid_archive')
-        connect(current.former, false, true).close()
+        connect(current.former, 'verify').close()
         publish({ active: current.former, former: current.active })
       }
       return null

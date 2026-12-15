@@ -130,6 +130,7 @@ test('target must match full consent and assignment', async (t) => {
 })
 test('sample vs approved and state summaries', async (t) => {
   const { call, projectId, target, schemaId, request, engine, starts, q } = await project(t)
+  await assert.rejects(call('approveSchema', { id: schemaId }), /sample_required/)
   await assert.rejects(call('admit', { ...request, mode: 'single' }))
   const ids = await call('admit', request)
   await engine.idle()
