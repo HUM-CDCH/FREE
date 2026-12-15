@@ -3,7 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import type { ModelConfig } from './connections.ts'
+import { format } from './format.ts'
+import { validateConfig, type ModelConfig } from './connections.ts'
 
 export type Request = { stage: string; system: string; user: string; schema: Record<string, unknown>; max_tokens: number }
 type Reply = { text: string; inputTokens: number; outputTokens: number }
@@ -19,25 +20,8 @@ function object(text: string) {
   return value
 }
 
-// Strip FREE annotations, preserving field names even when they equal annotation keywords.
-function plain(value: unknown, codex = false, properties = false): unknown {
-  if (Array.isArray(value)) return value.map(v => plain(v, codex))
-  if (!value || typeof value !== 'object') return value
-  const output = Object.fromEntries(Object.entries(value)
-    .filter(([k]) => properties || (k !== 'x-free-type' && k !== 'x-free-hidden'))
-    .map(([k, v]) => [k, plain(v, codex, !properties && k === 'properties')]))
-  // Codex decoding has no positional tuple keyword. Preserve the exact tuple
-  // in the instructions and native reader validation, constrain the item types here.
-  if (codex && !properties && Array.isArray(output.prefixItems) && output.items === false) {
-    output.items = { anyOf: output.prefixItems }
-    delete output.prefixItems
-  }
-  return output
-}
-
 async function http(config: ModelConfig, request: Request, signal?: AbortSignal): Promise<Reply> {
   const { id, apiKey, baseUrl } = config
-  if (config.providerId === 'openai' && baseUrl !== 'https://api.openai.com/v1') reject('credential_rejected')
   const { system, user, schema, max_tokens } = request
   const response = await fetch(baseUrl + '/chat/completions', {
     method: 'POST', redirect: 'error', signal,
@@ -131,7 +115,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
           if (!result.thread.id || !result.thread.ephemeral || result.instructionSources?.length ||
               result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) reject()
           thread = result.thread.id
-          send('turn/start', 5, { threadId: thread, model, effort: 'low', environments: [], outputSchema: plain(request.schema, true),
+          send('turn/start', 5, { threadId: thread, model, effort: 'low', environments: [], outputSchema: request.schema,
             input: [{ type: 'text', text: request.user, text_elements: [] }] })
         } else if (id === 5 && result?.turn?.id) turn = result.turn.id
         else reject()
@@ -162,16 +146,19 @@ async function codex(model: string, request: Request, cwd: string, executable: s
 }
 
 export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable = ['codex']): Promise<Reply> {
+  config = { ...config }
+  validateConfig(config)
+  // Keep the exact native constraints in the prompt and the Python validator.
+  const schema = format(request.schema)
+  const decoding = config.providerId === 'openai-compatible' ? schema : format(schema, true)
   try {
     signal?.throwIfAborted()
     const { max_tokens } = request
     if (!Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > config.maxTokens || max_tokens >= config.contextTokens) reject()
-    const schema = plain(request.schema) as Request['schema']
     const system = request.system + (request.schema['x-free-hidden'] ? '' : '\nReply JSON schema:\n' + JSON.stringify(schema))
-    const body = { ...request, schema, system }
+    const body = { ...request, schema: decoding, system }
     let reply: Reply
     if (config.providerId === 'codex-cli') {
-      if (config.baseUrl !== 'codex://local' || config.apiKey) reject('credential_rejected')
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
       try { reply = await codex(config.id, body, cwd, executable, signal) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
@@ -189,14 +176,4 @@ export async function complete(config: ModelConfig, request: Request, signal?: A
     if (error instanceof Failure) throw error
     reject('provider_unavailable')
   }
-}
-
-export async function probe(config: ModelConfig, signal?: AbortSignal): Promise<void> {
-  const result = await complete(config, {
-    stage: 'probe', system: 'Extract the title. Return only the JSON object.', user: 'Title: Atlante',
-    schema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false },
-    max_tokens: Math.min(config.maxTokens, 1024),
-  }, signal)
-  const response = object(result.text)
-  if (Object.keys(response).length !== 1 || response.title !== 'Atlante') reject()
 }

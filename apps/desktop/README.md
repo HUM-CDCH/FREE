@@ -19,10 +19,21 @@ pnpm desktop
 Open a project, import a PDF and create an Article or Unified Catalog schema.
 Select a connection before testing a sample. Choose a model ID available to
 your provider. Codex uses the signed-in local CLI. Sign in with
-`codex login` if necessary. A probe sends a synthetic example. For a real
-reading check the model, endpoint, document names and schema before confirming.
-A remote model receives document text and source excerpts. Provider fees can
-apply. FREE will ask before repeating an unanswered request after a crash.
+`codex login` if necessary. **Connessioni** also accepts OpenAI and an
+OpenAI-compatible Chat Completions endpoint with a manual model ID. Use HTTPS
+for a remote key. The server must support structured JSON, token usage and the
+requested model ID. There is no model discovery or tokenizer endpoint requirement.
+Set the three role selectors separately or select **Usa per tutto**.
+
+Keys are session-only by default. **Ricorda** uses the OS keychain and is
+disabled when persistent storage is unavailable. Re-enter a session key for
+the same saved destination after restart. **Dimentica** revokes the connection.
+The connection test sends “Title: Atlante” and a random challenge in the output
+schema. It verifies a real save and readback using an isolated in-memory SQLite
+database. This test precedes every extraction, including a resumed one.
+Check the model, endpoint, document names and schema before confirming.
+A remote model receives extracted text and source excerpts. Provider fees can
+apply. FREE will ask before repeating an unanswered extraction call after a crash.
 
 Docling layout weights must be available locally for import. Optional OCR uses
 Granite Docling v2 2B. The PDF reader runs offline. Missing weights do not
@@ -30,6 +41,20 @@ prevent reading existing results, reviewing evidence or exporting.
 The desktop stores an independent PDF copy. A reviewer can keep the extracted
 value, correct it or reject it. Choose the result and decision versions before
 export. Use **Esci** to suspend active work and close the application.
+
+## Backups and recovery
+
+Choose **Archivio** when work is idle. Save a backup to a protected folder
+outside the live archive. A backup includes the PDFs, source revisions, jobs
+and decisions in plain text. It omits connection settings and credentials.
+SHA-256 checks detect damage. Only open backups from a trusted source.
+
+Restoring makes a new copy. Exit and restart to open it. **Torna all’archivio
+precedente** switches back after another restart. Changes to the two copies
+remain separate. Suspended work requires explicit resumption. After a restore,
+configure a connection and explicitly select it when resuming. An incompatible
+archive stays locked against writes. You can restore a verified backup from
+the recovery screen without discarding the original.
 
 ## Verify the build
 

@@ -9,6 +9,7 @@ const errors: Record<string, string> = {
   project_busy: 'Il progetto è in uso. Attendi la fine delle operazioni.',
   source_changed: 'La copia locale è cambiata. Verifica il documento originale.',
   source_incomplete: 'Lettura parziale. Controlla le pagine segnalate e ripeti con OCR.',
+  cancelled: 'Operazione annullata.', connection_missing: 'Seleziona una connessione prima di inviare.',
   invalid_connection: 'Controlla indirizzo, identificativo del modello e credenziale.',
   credential_missing: 'Credenziale assente. Configura di nuovo la connessione.',
   credential_rejected: 'Accesso rifiutato. Verifica la chiave o accedi nuovamente a Codex.',

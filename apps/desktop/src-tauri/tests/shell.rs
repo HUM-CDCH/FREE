@@ -144,6 +144,7 @@ fn operations() {
         "review",
         "keyring",
         "addConnection",
+        "reauthorize",
         "assign",
         "forget",
         "probe",

@@ -383,7 +383,7 @@ async function main() {
   await page.locator('input[name="model"]').fill('forbidden')
   await page.locator('input[name="url"]').fill(url)
   await click('Salva connessione')
-  await page.getByText('forbidden', { exact: true }).first().waitFor({ state: 'attached' })
+  await page.getByText(/forbidden/).first().waitFor({ state: 'attached' })
   await click('Chiudi')
   await click('Riprendi')
   await button('Conferma invio').waitFor()

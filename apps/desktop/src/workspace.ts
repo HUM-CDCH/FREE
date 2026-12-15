@@ -63,8 +63,10 @@ export class Workspace {
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => summary.parse({ ...row, inputs: JSON.parse(String(row.inputs)) })) : []
+    const targets = connections.list()
     return {
-      projects: library.projects(), jobs, active: this.active(), connections: connections.list(),
+      projects: library.projects(), jobs, active: this.active(), connections: targets,
+      sessionMissing: connections.missingSessions(targets),
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
       sources: projectId ? library.sources(projectId).map(visible) : [],
       schemas: projectId ? library.schemas(projectId) : [],
@@ -122,6 +124,10 @@ export class Workspace {
         empty.parse(params)
         return connections.availability()
       case 'addConnection': return connections.add(params as Spec)
+      case 'reauthorize': {
+        const p = z.strictObject({ target: pinnedTarget, apiKey: z.string() }).parse(params)
+        return connections.reauthorize(p.target, p.apiKey)
+      }
       case 'assign': return connections.assign(params)
       case 'forget': return connections.forget(byId.parse(params).id)
       case 'probe': {

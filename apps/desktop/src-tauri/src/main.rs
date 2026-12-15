@@ -176,6 +176,7 @@ fn forwarded(method: &str) -> bool {
             | "review"
             | "keyring"
             | "addConnection"
+            | "reauthorize"
             | "assign"
             | "forget"
             | "probe"

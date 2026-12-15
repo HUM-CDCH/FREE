@@ -47,30 +47,57 @@ function storage<T>(fn: () => T) {
   catch { throw Error('invalid_connection') }
 }
 
-function destination({ provider, baseUrl, model, apiKey, remember }: Spec) {
+function destination({ provider, baseUrl, model, apiKey, remember }: Spec, withKey = !!apiKey) {
   if (model.includes('://') || (remember && !apiKey) || (apiKey && model.includes(apiKey))) throw Error('invalid_connection')
   if (provider === 'codex-cli') {
-    if (apiKey || (baseUrl !== undefined && baseUrl !== 'codex://local') || !/^[\w.:-]{1,122}$/.test(model)) throw Error('invalid_connection')
+    if (withKey || (baseUrl !== undefined && baseUrl !== 'codex://local') || !/^[\w.:-]{1,122}$/.test(model)) throw Error('invalid_connection')
     return 'codex://local'
   }
   if (provider === 'openai') {
-    if (!apiKey) throw Error('credential_missing')
-    if (baseUrl !== undefined && !/^https:\/\/api\.openai\.com\/v1\/?$/.test(baseUrl)) throw Error('invalid_connection')
-    return 'https://api.openai.com/v1'
+    if (!withKey) throw Error('credential_missing')
+    const url = 'https://api.openai.com/v1'
+    if ((apiKey && url.includes(apiKey)) || (baseUrl !== undefined && baseUrl !== url && baseUrl !== url + '/')) throw Error('invalid_connection')
+    return url
   }
   if (!baseUrl || !/^https?:\/\/[^/]/i.test(baseUrl) || /[\s\p{Cc}\\?#@%]/u.test(baseUrl)) throw Error('invalid_connection')
   const url = URL.parse(baseUrl)
   if (!url || url.port === '0' || url.username || url.password) throw Error('invalid_connection')
   const loopback = /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(url.hostname)
-  if (apiKey && ((!loopback && url.protocol === 'http:') || baseUrl.includes(apiKey) || url.href.includes(apiKey))) throw Error('invalid_connection')
-  return url.href.replace(/\/chat\/completions\/?$/i, '').replace(/\/+$/, '')
+  if ((withKey && !loopback && url.protocol === 'http:') || (apiKey && (baseUrl.includes(apiKey) || url.href.includes(apiKey)))) throw Error('invalid_connection')
+  return url.origin + url.pathname.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
+}
+
+// Apply the same restrictions at admission and immediately before the transport uses a key.
+export function validateConfig({ providerId: provider, id: model, apiKey, baseUrl, contextTokens, maxTokens }: ModelConfig) {
+  try {
+    const input = spec.parse({ provider, model, apiKey, baseUrl: decodeURI(baseUrl) })
+    if (destination(input) === baseUrl && Number.isSafeInteger(contextTokens) && Number.isSafeInteger(maxTokens) &&
+        maxTokens > 0 && maxTokens < contextTokens) return
+  } catch { /* Do not include rejected URL or credential data in errors. */ }
+  throw Error('invalid_connection')
+}
+
+function targetFor(id: string, input: Spec, credential: Target['credential']): Target {
+  const { provider, model } = input
+  return { id, provider, model, baseUrl: destination(input, credential !== 'none'), credential,
+    contextTokens: provider === 'openai-compatible' ? 32768 : 128000, maxTokens: 8192 }
+}
+
+// Reject extra fields and non-canonical destinations before exposing stored data or consulting the keyring.
+function decode(row: Record<string, unknown>) {
+  return storage(() => {
+    const t = pinnedTarget.parse(JSON.parse(String(row.target)))
+    const restored = targetFor(t.id, { ...t, baseUrl: decodeURI(t.baseUrl) }, t.credential)
+    if (t.id !== row.id || !isDeepStrictEqual(t, restored)) throw Error('connection_changed')
+    return t as Target
+  })
 }
 
 export class Connections {
   private readonly q: Queue
   private readonly profile: string
   private readonly entry: Factory
-  readonly #session = new Map<string, string>()
+  readonly #session = new Map<string, { account: string; apiKey: string }>()
   private tail = Promise.resolve()
 
   constructor(q: Queue, profile: string, entry: Factory = nativeEntry) {
@@ -103,11 +130,17 @@ export class Connections {
 
   private stored(id: string) {
     if (!z.uuid().safeParse(id).success) throw Error('connection_missing')
-    const row = storage(() => this.q.db.prepare('SELECT target,state FROM connection WHERE profile=? AND id=?').get(this.profile, id))
+    const row = storage(() => this.q.db.prepare('SELECT id,target,state FROM connection WHERE profile=? AND id=?').get(this.profile, id))
     if (!row) throw Error('connection_missing')
-    const target: Target = JSON.parse(String(row.target))
-    if (target.id !== id) throw Error('connection_changed')
-    return { target, state: row.state }
+    return { target: decode(row), state: row.state }
+  }
+
+  private active(expected: Target) {
+    const { target, state } = this.stored(expected.id)
+    const session = this.#session.get(target.id)
+    if (state !== 'active' || !isDeepStrictEqual(expected, target) ||
+        session && (target.credential !== 'session' || session.account !== this.account(target))) throw Error('connection_changed')
+    return target
   }
 
   async availability(): Promise<'available' | 'locked' | 'missing'> {
@@ -122,8 +155,8 @@ export class Connections {
   }
 
   list(): Target[] {
-    return storage(() => this.q.db.prepare("SELECT target,state FROM connection WHERE profile=? AND state<>'forgotten' ORDER BY rowid").all(this.profile)).map(row => {
-      const target: Target = JSON.parse(String(row.target))
+    return storage(() => this.q.db.prepare("SELECT id,target,state FROM connection WHERE profile=? AND state<>'forgotten' ORDER BY rowid").all(this.profile)).map(row => {
+      const target = decode(row)
       if (row.state !== 'active') target.credential = 'forgotten'
       return target
     })
@@ -132,12 +165,8 @@ export class Connections {
   async add(input: Spec): Promise<Target> {
     const parsed = spec.safeParse(input)
     if (!parsed.success) throw Error('invalid_connection')
-    const { provider, model, apiKey, remember } = parsed.data
-    const t: Target = {
-      id: randomUUID(), provider, model, baseUrl: destination(parsed.data),
-      credential: remember ? 'remembered' : apiKey ? 'session' : 'none',
-      contextTokens: provider === 'openai-compatible' ? 32768 : 128000, maxTokens: 8192,
-    }
+    const { apiKey, remember } = parsed.data
+    const t = targetFor(randomUUID(), parsed.data, remember ? 'remembered' : apiKey ? 'session' : 'none')
     return this.serial(async () => {
       // Record the account before its password. A crash between stores leaves
       // a disabled reference that can still be removed, never an orphaned key.
@@ -147,8 +176,23 @@ export class Connections {
         await this.keyring(t, e => e.setPassword(apiKey))
         if (!this.write(() => this.q.db.prepare("UPDATE connection SET state='active' WHERE profile=? AND id=? AND state='pending'")
           .run(this.profile, t.id)).changes) throw Error('connection_changed')
-      } else if (apiKey) this.#session.set(this.account(t), apiKey)
+      } else if (apiKey) this.#session.set(t.id, { account: this.account(t), apiKey })
       return t
+    })
+  }
+
+  missingSessions(targets = this.list()) {
+    return targets.filter(t => t.credential === 'session' && !this.#session.has(t.id)).map(t => t.id)
+  }
+
+  async reauthorize(expected: Target, apiKey: string): Promise<void> {
+    if (!key.safeParse(apiKey).success) throw Error('invalid_connection')
+    const pinned = { ...expected }
+    return this.serial(async () => {
+      const t = this.active(pinned)
+      if (t.credential !== 'session' || this.#session.has(t.id)) throw Error('connection_changed')
+      destination({ ...t, baseUrl: decodeURI(t.baseUrl), apiKey })
+      this.#session.set(t.id, { account: this.account(t), apiKey })
     })
   }
 
@@ -162,7 +206,7 @@ export class Connections {
         this.q.db.prepare('UPDATE connection SET state=? WHERE profile=? AND id=?')
           .run(remembered ? 'revoked' : 'forgotten', this.profile, id)
       })
-      this.#session.delete(this.account(target))
+      this.#session.delete(target.id)
       if (remembered) {
         await this.keyring(target, e => e.deleteCredential())
         this.write(() => this.q.db.prepare("UPDATE connection SET state='forgotten' WHERE profile=? AND id=?").run(this.profile, id))
@@ -195,14 +239,13 @@ export class Connections {
   async load(pinned: Target): Promise<ModelConfig> {
     const expected = { ...pinned }
     return this.serial(async () => {
-      const { target, state } = this.stored(expected.id)
-      if (state !== 'active' || !isDeepStrictEqual(expected, target)) throw Error('connection_changed')
+      const target = this.active(expected)
       const { provider, baseUrl, model, credential, contextTokens, maxTokens } = target
       const config = { providerId: provider, id: model, baseUrl, contextTokens, maxTokens }
       if (credential === 'none') return config
-      const apiKey = credential === 'remembered' ? await this.keyring(target, e => e.getPassword()) : this.#session.get(this.account(target))
+      const apiKey = credential === 'remembered' ? await this.keyring(target, e => e.getPassword()) : this.#session.get(target.id)?.apiKey
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
-      if (!isDeepStrictEqual(this.stored(target.id), { target, state })) throw Error('connection_changed')
+      this.active(target)
       return { ...config, apiKey }
     })
   }

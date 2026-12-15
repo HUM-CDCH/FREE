@@ -38,6 +38,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     })
   } else if (method === 'turn/start') {
     if (!p.outputSchema || !JSON.stringify(p.input).includes('Atlante')) process.exit(5)
+    output.check = p.outputSchema.properties.check?.enum?.[0]
     reply({ turn: { id: 'u' } })
     if (mode === 'action') note('item/started', { item: { type: 'commandExecution' } })
     if (mode === 'reroute') note('model/rerouted', {})

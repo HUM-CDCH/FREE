@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import { probe, complete } from '../src/transport.ts'
+import { Queue } from '../src/queue.ts'
+import { probe } from '../src/probe.ts'
+import { complete } from '../src/transport.ts'
 const key = randomUUID()
 const request = {
   stage: 'record',
@@ -33,11 +35,17 @@ const server = createServer(async (req, res) => {
   if (action === 'wait') return
   if (action === 'redirect') return send(307, {}, { location: '/leak' })
   if (typeof action === 'number') return send(action, { error: { message: key } })
+  const check = payload.response_format.json_schema.schema.properties.check?.enum?.[0]
   const answer = {
     model: 'requested',
-    choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+    choices: [
+      { message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check }) }, finish_reason: 'stop' },
+    ],
     usage: { prompt_tokens: 107, completion_tokens: 24 },
   }
+  if (action === 'static') answer.choices[0].message.content = text
+  if (action === 'duplicate')
+    answer.choices[0].message.content = '{"title":"Wrong",' + answer.choices[0].message.content.slice(1)
   if (action === 'wrong') answer.model = 'other'
   if (action === 'action') answer.choices[0].message.tool_calls = [{ type: 'function' }]
   if (action === 'cut') answer.choices[0].finish_reason = 'length'
@@ -77,7 +85,14 @@ test('probe plus unkeyed server', async () => {
   assert.equal(seen.length, 1)
   const [, auth, body] = seen.pop()
   assert.equal(auth, undefined)
-  assert.ok(JSON.stringify(body.messages).includes('Atlante'))
+  assert.equal(body.messages[1].content, 'Title: Atlante')
+  const schema = body.response_format.json_schema.schema
+  const [check] = schema.properties.check.enum
+  assert.match(check, /^[a-f0-9]{32}$/)
+  assert(!JSON.stringify(body.messages).includes(check))
+  assert(!JSON.stringify(schema).includes('Atlante'))
+  await probe(config)
+  assert.notEqual(seen.pop()[2].response_format.json_schema.schema.properties.check.enum[0], check)
 })
 for (const [act, msg] of [
   [401, 'credential_rejected'],
@@ -86,6 +101,8 @@ for (const [act, msg] of [
   [422, 'incompatible_schema'],
   [429, 'provider_unavailable'],
   [500, 'provider_unavailable'],
+  ['static', 'incompatible_schema'],
+  ['duplicate', 'incompatible_schema'],
   ['wrong', 'model_not_found'],
   ['action', 'incompatible_schema'],
   ['budget', 'incompatible_schema'],
@@ -106,6 +123,90 @@ for (const [act, msg] of [
     assert.equal(seen.length, 1)
   })
 }
+test('OpenAI uses a closed wire schema while keeping the exact tuple instructions and literal field names', async (t) => {
+  const tuple = {
+    type: 'array',
+    prefixItems: [{ type: 'string', enum: ['label1', 'label2'] }, { type: ['string', 'null'] }],
+    items: false,
+    minItems: 1,
+    maxItems: 2,
+  }
+  const properties = {
+    places: { type: 'array', items: tuple },
+    type: { enum: ['choice', null] },
+    'x-free-hidden': { type: 'string', const: 'rows' },
+    'x-free-type': { type: 'string', 'x-free-type': 'string' },
+  }
+  const schema = { type: 'object', properties, required: Object.keys(properties), additionalProperties: false }
+  const original = structuredClone(schema)
+  let sent
+  const output = JSON.stringify({
+    places: [['label1', 'ref']],
+    type: 'choice',
+    'x-free-hidden': 'rows',
+    'x-free-type': 'title',
+  })
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    sent = { url, body: JSON.parse(options.body), auth: options.headers.Authorization, redirect: options.redirect }
+    return Response.json({
+      model: config.id,
+      choices: [{ message: { content: output }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 110, completion_tokens: 45 },
+    })
+  })
+  const openai = { ...config, providerId: 'openai', baseUrl: 'https://api.openai.com/v1' }
+  await assert.rejects(complete(openai, { ...request, schema: { ...schema, required: [] } }), /incompatible_schema/)
+  assert.equal(sent, undefined)
+  assert.equal((await complete(openai, { ...request, schema })).text, output)
+  assert.deepEqual(schema, original)
+  assert.equal(sent.url, 'https://api.openai.com/v1/chat/completions')
+  assert(sent.auth === 'Bearer ' + key)
+  assert.equal(sent.redirect, 'error')
+  assert.equal(sent.body.store, false)
+  assert.equal(sent.body.max_completion_tokens, 256)
+  assert.equal(sent.body.max_tokens, undefined)
+  assert(!JSON.stringify(sent.body).includes(key))
+  const p = sent.body.response_format.json_schema.schema.properties
+  assert.deepEqual(p.places.items, { type: 'array', items: { type: ['string', 'null'] }, minItems: 1, maxItems: 2 })
+  assert.deepEqual(p.type, { enum: ['choice', null], type: ['string', 'null'] })
+  assert.deepEqual(p['x-free-type'], { type: 'string' })
+  assert.deepEqual(p['x-free-hidden'], { type: 'string', enum: ['rows'] })
+  assert(sent.body.messages[0].content.includes(JSON.stringify(tuple)))
+  await complete(config, { ...request, schema })
+  assert.deepEqual(sent.body.response_format.json_schema.schema.properties.places.items, tuple)
+})
+test('a provider response alone cannot confirm a successful probe', async (t) => {
+  action = null
+  const previous = Queue.prototype.latest
+  let saved
+  t.mock.method(Queue.prototype, 'latest', function (...args) {
+    const packet = previous.apply(this, args)
+    if (packet) {
+      saved = structuredClone(packet)
+      packet.snapshot.records = []
+    }
+    return packet
+  })
+  await assert.rejects(probe(config), /save_failed/)
+  assert.deepEqual(saved.snapshot.records, [{ title: 'Atlante' }])
+  assert.equal(saved.snapshot.values[0].grounding, 'ungrounded')
+  const check = seen.at(-1)[2].response_format.json_schema.schema.properties.check.enum[0]
+  for (const token of [key, check, config.baseUrl]) assert(!JSON.stringify(saved).includes(token))
+})
+test('invalid targets fail before any request', async () => {
+  seen = []
+  for (const change of [
+    { providerId: 'openai' },
+    { providerId: 'unexpected' },
+    { providerId: 'codex-cli' },
+    { id: 'model#1' },
+    { baseUrl: config.baseUrl + '?token=forbidden' },
+    { baseUrl: config.baseUrl + '/chat/completions' },
+    { apiKey: 'A b' },
+  ])
+    await assert.rejects(probe({ ...config, ...change }), /invalid_connection/)
+  assert.equal(seen.length, 0)
+})
 process.env.OPENAI_API_KEY = process.env.FREE_EXAMPLE_PASSWORD = key
 process.env.KEI_EXTRACT_URL = 'https://example.invalid'
 const cli = { ...config, providerId: 'codex-cli', apiKey: undefined, baseUrl: 'codex://local' }

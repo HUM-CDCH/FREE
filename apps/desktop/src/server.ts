@@ -10,7 +10,8 @@ import { render } from './export.ts'
 import { Library } from './library.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete, probe } from './transport.ts'
+import { complete } from './transport.ts'
+import { probe } from './probe.ts'
 import { start } from './worker.ts'
 import { access } from './vault.ts'
 import { Workspace } from './workspace.ts'
@@ -80,7 +81,7 @@ function open(db: DatabaseSync, profile: string) {
 const errors = new Set([
   'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
   'archive_busy', 'restart_required', 'recovery_required',
-  'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
+  'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'model_not_found', 'incompatible_schema',
   'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'schema_unapproved', 'source_missing',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',

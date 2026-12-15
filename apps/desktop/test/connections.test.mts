@@ -215,3 +215,51 @@ test('forgotten remembered key cannot be reselected or sent anonymously', async 
   if (item) await assert.rejects(() => c.load(item))
   assert.throws(() => c.assign({ extract: a.id }))
 })
+test('only an empty session at its original target can be authorized again', async (t) => {
+  const { c, open } = store(t)
+  const target = await c.add({ ...local, apiKey: key })
+  const chat = await c.add(codex)
+  c.assign({ extract: target.id, chat: chat.id })
+  assert.deepEqual(c.missingSessions(), [])
+  const second = open()
+  assert.deepEqual(second.missingSessions(), [target.id])
+  await assert.rejects(open('other').reauthorize(target, key))
+  for (const change of [
+    { extra: true },
+    { baseUrl: 'https://example.invalid' },
+    { credential: 'none' },
+    { provider: 'openai' },
+    { model: 'other' },
+    { id: randomUUID() },
+  ])
+    await assert.rejects(second.reauthorize({ ...target, ...change }, key))
+  for (const k of ['', ' ', 'a\nb', null, 7, target.model]) await assert.rejects(second.reauthorize(target, k))
+  const attempts = await Promise.allSettled([second.reauthorize(target, key), second.reauthorize(target, 'other')])
+  assert.deepEqual(
+    attempts.map((r) => r.status),
+    ['fulfilled', 'rejected'],
+  )
+  assert.deepEqual(second.missingSessions(), [])
+  assert.equal((await second.load(target)).apiKey, key)
+  assert.deepEqual(second.current('extract'), target)
+  assert.deepEqual(second.current('chat'), chat)
+  for (const other of [chat, await c.add(local), await c.add({ ...spec, remember: true })])
+    await assert.rejects(second.reauthorize(other, key))
+  await second.forget(target.id)
+  await assert.rejects(second.reauthorize(target, key))
+  await assert.rejects(c.load(target))
+})
+test('only strip an endpoint suffix from the URL path, preserving its host', async (t) => {
+  const { c, open } = store(t)
+  for (const [baseUrl, canonical] of [
+    ['https://chat/completions', 'https://chat/completions'],
+    ['https://example.invalid/v1/chat/completions/', 'https://example.invalid/v1'],
+    ['https://münchen.example.invalid/v1', new URL('https://münchen.example.invalid/v1').href],
+  ]) {
+    const target = await c.add({ ...local, baseUrl, apiKey: key })
+    assert.equal(target.baseUrl, canonical)
+    const second = open()
+    await second.reauthorize(target, key)
+    assert.equal((await second.load(target)).baseUrl, canonical)
+  }
+})

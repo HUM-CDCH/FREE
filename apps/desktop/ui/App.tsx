@@ -2,8 +2,9 @@ import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'rea
 import { parseSavedSchemaDefinition, strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
 import { SCALAR_FIELD_TYPES } from 'extraction/allowed-values'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
-import type { Target, Spec } from '../src/connections.ts'
+import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
+import Connections, { providers } from './Connections.tsx'
 import Archive, { type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
@@ -11,12 +12,10 @@ import { Session, useSession, explain, type Work } from './session.ts'
 import logo from '../src-tauri/icons/128x128.png'
 import './style.css'
 
-const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'Compatibile con OpenAI' }
 const fieldTypes = { 'verbatim-string': 'Testo letterale', string: 'Testo', number: 'Numero', integer: 'Intero', boolean: 'Sì / No', date: 'Data', array: 'Lista', object: 'Oggetto' }
 const states = { queued: 'In coda', running: 'In corso', interrupted: 'Interrotta', complete: 'Completata', failed: 'Errore', stopped: 'Fermata', paused: 'In pausa' }
 const stateOf = (job: JobSummary) => job.intent === 'PAUSE' && job.state === 'queued' ? 'In pausa' :
   job.state === 'running' && job.intent !== 'RUN' ? 'Salvataggio…' : states[job.state]
-const unlock = (t: Target) => ({ none: 'Senza chiave', session: 'Sessione', remembered: 'Portachiavi', forgotten: 'Revocata' })[t.credential]
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -27,61 +26,6 @@ function Dialog({ title, close, children }: { title: string; close: () => void; 
     <fieldset disabled={!!busy}>{children}</fieldset>
     {(busy || error || notice) && <p className={error ? 'warning' : 'hint'} role={error ? 'alert' : 'status'}>{busy || error || notice}</p>}
   </dialog>
-}
-
-function Connections({ close }: { close: () => void }) {
-  const { data, work } = useSession()
-  const [provider, setProvider] = useState<Spec['provider']>('codex-cli')
-  const [ring, setRing] = useState(''), [removing, setRemoving] = useState('')
-  useEffect(() => {
-    if (provider !== 'codex-cli') void call<string>('keyring').then(setRing, () => setRing('missing'))
-  }, [provider])
-  return <Dialog title="Connessioni" close={close}>
-    {!!data.connections.length && <section>
-      <p>La prova invia solo un titolo di esempio al modello indicato.</p>
-      {data.connections.map(t => <div className="connection" key={t.id}>
-        <strong>{providers[t.provider]} · {t.model}</strong>
-        <small>{t.baseUrl} · {unlock(t)}</small>
-        <div className="actions">
-          {data.roles.extract?.id === t.id ? <b className="badge">In uso</b> : t.credential !== 'forgotten' &&
-            <button onClick={() => work('Selezione…', () => call('assign', { extract: t.id }))}>Usa per estrarre</button>}
-          {t.credential !== 'forgotten' && <button onClick={() => work('Verifica in corso…', async () => {
-            await call('probe', { id: t.id }); return 'Prova riuscita con ' + t.model + '.'
-          })}>Prova connessione</button>}
-          <button className="danger" onClick={() => removing === t.id
-            ? work('Rimozione…', () => call('forget', { id: t.id })) : setRemoving(t.id)}>
-            {removing === t.id ? 'Conferma rimozione' : 'Dimentica'}</button>
-        </div>
-      </div>)}
-    </section>}
-    <form className="stack" onSubmit={e => {
-      e.preventDefault()
-      const form = e.currentTarget, values = new FormData(form)
-      work('Salvataggio…', async () => {
-        const target = await call<Target>('addConnection', { provider, model: String(values.get('model')).trim(),
-          baseUrl: values.get('url') || undefined, apiKey: values.get('key') || undefined, remember: values.has('remember') })
-        form.reset()
-        await call('assign', { extract: target.id })
-        return 'Connessione salvata e attiva per le nuove estrazioni.'
-      })
-    }}>
-      <h3>Nuova connessione</h3>
-      <div className="pair">
-        <label>Provider<select value={provider} onChange={e => setProvider(e.target.value as Spec['provider'])}>
-          {Object.entries(providers).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
-        </select></label>
-        <label>Modello<input key={provider} name="model" placeholder="ID del modello" required maxLength={256}/></label>
-      </div>
-      {provider === 'codex-cli' ? <p>Usa la sessione locale di Codex. L’elaborazione del modello avviene tramite il tuo account.</p> :
-        <section key={provider} className="stack">
-          {provider === 'openai-compatible' && <label>URL di base<input name="url" type="url" placeholder="https://…/v1" required /></label>}
-          <label>Chiave API{provider !== 'openai' && ' (facoltativa)'}<input name="key" type="password" autoComplete="off" required={provider === 'openai'}/></label>
-          <label className="check"><input name="remember" type="checkbox" disabled={ring !== 'available'}/>Ricorda nel portachiavi di sistema</label>
-          <small>{ring === 'locked' ? 'Portachiavi bloccato. Sbloccalo e riprova.' : ring === 'missing' ? 'Portachiavi non disponibile.' : ''} Per impostazione iniziale la chiave dura una sessione.</small>
-        </section>}
-      <button className="primary">Salva connessione</button>
-    </form>
-  </Dialog>
 }
 
 function SchemaEditor({ projectId, close, select }: { projectId: string; close: () => void; select: (id: string) => void }) {
@@ -126,7 +70,7 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
       <section className="connection"><strong>{providers[target.provider]} · {target.model}</strong><small>{target.baseUrl}</small></section>
       <strong>{send.description}</strong>
       <ul>{send.names.map((name, i) => <li key={i}>{name}</li>)}</ul>
-      <p>FREE invierà al modello lo schema e il testo estratto, inclusi i passaggi da verificare. I file PDF restano sul dispositivo.</p>
+      <p>Per ogni documento, FREE verifica prima la connessione con «Title: Atlante» e uno schema JSON con un codice casuale. Se la prova riesce, invia lo schema e il testo estratto, inclusi i passaggi da verificare. I PDF restano sul dispositivo.</p>
       {!!send.unknown && <label className="check warning"><input type="checkbox" required/>Accetto il possibile doppio addebito per {send.unknown} {send.unknown === 1 ? 'richiesta' : 'richieste'} con esito ignoto.</label>}
       <div className="row"><button type="button" onClick={close}>Annulla</button><button className="primary">Conferma invio</button></div>
     </form>
@@ -348,7 +292,7 @@ export default function App() {
       <span className={error ? 'warning' : ''} role={error ? 'alert' : 'status'}>{busy || error || notice}</span>
       <span>{data.roles.extract?.model ?? 'Modello da configurare'}</span></footer>
     {dialog === 'archive' && panel}
-    {dialog === 'connections' && <Connections close={() => open(undefined)} />}
+    {dialog === 'connections' && <Dialog title="Connessioni" close={() => open(undefined)}><Connections/></Dialog>}
     {(dialog === 'new' || dialog === 'manage') && <Dialog title={dialog === 'new' ? 'Nuovo progetto' : 'Gestisci progetto'} close={() => open(undefined)}>
       <form className="stack" onSubmit={e => {
         e.preventDefault()
