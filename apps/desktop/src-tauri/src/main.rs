@@ -8,6 +8,7 @@ mod panel;
 #[path = "../tests/shell.rs"]
 mod tests;
 mod update;
+mod verify;
 mod window;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -419,7 +420,18 @@ fn main() {
             #[cfg(not(debug_assertions))]
             let root = app.path().resource_dir()?.join("runtime");
             let archive = Archive::open(profile)?;
-            let bridge = Bridge::spawn(service_command(&archive.root, &root))?;
+            let mut command = service_command(&archive.root, &root);
+            let updater = app.config().plugins.0.get("updater");
+            if let Some(spec) = updater.and_then(|config| {
+                verify::verified(
+                    config.get("pubkey")?.as_str()?,
+                    option_env!("FREE_CUDA_DESCRIPTOR")?,
+                    option_env!("FREE_CUDA_SIGNATURE")?,
+                )
+            }) {
+                command.env("FREE_CUDA", spec);
+            }
+            let bridge = Bridge::spawn(command)?;
             app.manage(archive);
             app.manage(bridge);
             let tray = !cfg!(debug_assertions) || env::var_os("FREE_DESKTOP_NO_TRAY").is_none();

@@ -1,4 +1,4 @@
-// Pinned public snapshots. Only these files can be requested by the desktop service.
+// Pinned public weights. The optional CUDA runtime has a separate signed descriptor.
 export const models = {
   layout: {
     repo: 'docling-project/docling-layout-heron-101', revision: '2e4993cf6bb211112084a2f80938f26138008917',

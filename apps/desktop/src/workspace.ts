@@ -76,6 +76,7 @@ export class Workspace {
     return {
       projects: library.projects(), jobs, active: this.active(), connections: targets,
       sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
+      cuda: this.preparation?.cuda ?? null,
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
       sources: projectId ? library.sources(projectId).map(visible) : [],
       schemas: projectId ? library.schemas(projectId) : [],

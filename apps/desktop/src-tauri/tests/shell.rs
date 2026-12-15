@@ -316,3 +316,50 @@ fn secret_service() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+#[ignore = "uses the Tauri CLI to generate and discard a test signing key"]
+fn cuda_descriptor() {
+    let dir = tempdir().unwrap();
+    let signer = |args: &[&str]| {
+        let cli = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("node_modules/@tauri-apps/cli/tauri.js");
+        let status = Command::new("node")
+            .current_dir(dir.path())
+            .env_remove("TAURI_SIGNING_PRIVATE_KEY")
+            .env_remove("TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
+            .arg(cli)
+            .arg("signer")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    signer(&["generate", "--ci", "-w", "fixture"]);
+    let key = fs::read_to_string(dir.path().join("fixture.pub")).unwrap();
+    let sign = |name: &str, data: &str| {
+        fs::write(dir.path().join(name), data).unwrap();
+        signer(&["sign", "-f", "fixture", "--app-version", "1.0.0", name]);
+        fs::read_to_string(dir.path().join(format!("{name}.sig"))).unwrap()
+    };
+    // Only the signed purpose belongs to the host. Node validates the component schema.
+    let spec = r#"{"format":"free-cuda-1"}"#;
+    let sig = sign("component.json", spec);
+    assert_eq!(verify::verified(&key, spec, &sig), Some(spec));
+    assert_eq!(verify::verified("", spec, &sig), None);
+    assert_eq!(verify::verified(&key, spec, ""), None);
+    assert_eq!(verify::verified(&key, &format!("{spec} "), &sig), None);
+    let other = r#"{"format":"other"}"#;
+    assert_eq!(
+        verify::verified(&key, other, &sign("other.json", other)),
+        None
+    );
+    let extra = STANDARD.encode(format!(
+        "{}\nextra",
+        String::from_utf8(STANDARD.decode(sig.trim()).unwrap()).unwrap()
+    ));
+    assert_eq!(verify::verified(&key, spec, &extra), None);
+}

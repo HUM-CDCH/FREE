@@ -1010,6 +1010,7 @@ dependencies = [
  "base64 0.23.1",
  "dbus",
  "libc",
+ "minisign-verify",
  "reqwest",
  "rustls",
  "semver",

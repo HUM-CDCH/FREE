@@ -18,7 +18,6 @@ import { access } from './vault.ts'
 import { Workspace } from './workspace.ts'
 
 const [profile, python, scripts, source] = process.argv.slice(2)
-const preparation = new Preparation(profile + '-models')
 const shutdown = new AbortController()
 const inherited = ['PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
   'TMP', 'TEMP', 'TMPDIR', 'XDG_CACHE_HOME', 'LANG', 'LC_ALL', 'DOCLING_ARTIFACTS_PATH',
@@ -34,14 +33,43 @@ const isolated = {
 
 const manifest = z.looseObject({ generation: z.string().min(1), digest: z.string().regex(/^[a-f0-9]{64}$/) })
 const ready = z.strictObject({ ready: z.literal(true) })
+const cudaScript = ['-B', '-u', '-S', resolve(scripts, 'free_cuda.py')]
+const preparation = new Preparation(profile + '-models', undefined, process.env.FREE_CUDA, (folder, spec, signal) =>
+  new Promise<void>((accept, reject) => {
+    const stop = AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(1_800_000)])
+    stop.throwIfAborted()
+    const child = execFile(python, [...cudaScript, 'install', folder], {
+      ...isolated, env: { ...isolated.env, FREE_CUDA: spec, FREE_CUDA_WATCH: '1' },
+    }, error => {
+      stop.removeEventListener('abort', cancel)
+      if (error || stop.aborted) reject(Error('installation_failed'))
+      else accept()
+    })
+    // Close this private, empty pipe to let the installer unwind and stop its probe.
+    const cancel = () => child.stdin!.destroy()
+    stop.addEventListener('abort', cancel, { once: true })
+    child.stdin!.on('error', cancel)
+  }))
 
-function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.ZodType<T>): Promise<T> {
+function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
+  const gpu = request.pdf && !retry ? preparation.runtime : null
+  const args = gpu ? [...cudaScript, 'run', gpu.folder] : ['-u', resolve(scripts, 'pdf.py')]
+  const env = gpu ? { ...isolated.env, FREE_CUDA: gpu.spec }
+    : retry ? { ...isolated.env, FREE_CUDA_FAILED: '1' } : isolated.env
   return new Promise((accept, reject) => {
-    const child = execFile(python, ['-u', resolve(scripts, 'pdf.py')], {
-      ...isolated, encoding: 'utf8', signal: shutdown.signal, killSignal: 'SIGKILL',
-      maxBuffer: 1024 * 1024, timeout: request.pdf ? 3_600_000 : 120_000,
-    }, (error, output) => {
+    const limit = 1024 * 1024
+    let marker = '', sent = false
+    const child = execFile(python, args, {
+      ...isolated, env, encoding: 'buffer', signal: shutdown.signal, killSignal: 'SIGKILL',
+      maxBuffer: limit + (gpu ? 7 : 0), timeout: request.pdf ? 3_600_000 : 120_000,
+    }, async (error, bytes) => {
+      // execFile can report an error before all of the child's pipes have closed.
+      await closed
+      if (shutdown.signal.aborted) return reject(Error('conversion_failed'))
+      if (gpu && !sent && !marker && !bytes.length && !error?.killed) return accept(pdf(request, shape, true))
       try {
+        if (!sent || bytes.length - marker.length > limit) throw Error()
+        const output = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(marker.length))
         if (!/^[^\n\r]+\r?\n$/.test(output)) throw Error()
         const data = JSON.parse(output)
         if (!error) return accept(shape.parse(data))
@@ -50,7 +78,19 @@ function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.
       } catch { /* Python diagnostics are private. */ }
       reject(Error('conversion_failed'))
     })
-    child.stdin!.on('error', () => child.kill('SIGKILL')).end(JSON.stringify({ ...request, local: preparation.local }) + '\n')
+    const closed = new Promise<void>(done => child.once('close', () => done()))
+    child.stdin!.on('error', () => child.kill('SIGKILL'))
+    const send = () => {
+      sent = true
+      child.stdin!.end(JSON.stringify({ ...request, local: preparation.local }) + '\n')
+    }
+    if (!gpu) send()
+    else child.stdout!.on('data', (chunk: Buffer) => {
+      if (sent || shutdown.signal.aborted) return
+      marker += chunk.toString('latin1')
+      if (marker === 'READY\n' || marker === 'READY\r\n') send()
+      else if (!'READY\n'.startsWith(marker) && !'READY\r\n'.startsWith(marker)) child.kill('SIGKILL')
+    })
   })
 }
 

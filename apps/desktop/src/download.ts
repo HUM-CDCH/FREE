@@ -1,21 +1,23 @@
 import { createHash } from 'node:crypto'
 import { constants, lstatSync, mkdirSync, renameSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, normalize, parse, sep } from 'node:path'
 
 export type Asset = { repo: string; revision: string; name: string; size: number; sha256: string }
 
-function destination(root: string, asset: Asset) {
+export function destination(root: string, asset: Asset, create = true) {
   const names = asset.name.split('/')
   const repo = asset.repo.split('/')
   if (!isAbsolute(root) || repo.length !== 2 || [...repo, asset.revision, ...names].some(
     s => !/^[\w.-]+$/.test(s) || s.endsWith('.'))) throw Error()
-  let folder = root
-  for (const component of ['', asset.revision, repo.join('--'), ...names.slice(0, -1)]) {
+  // Checking an optional executable site must include the ancestors of the cache.
+  let folder = create ? root : parse(root).root
+  const parents = create ? [''] : normalize(root).slice(folder.length).split(sep)
+  for (const component of [...parents, asset.revision, repo.join('--'), ...names.slice(0, -1)]) {
     folder = join(folder, component)
     const stat = lstatSync(folder, { throwIfNoEntry: false })
-    if (!stat) mkdirSync(folder, { mode: 0o700 })
-    else if (!stat.isDirectory()) throw Error()
+    if (stat && !stat.isDirectory()) throw Error()
+    if (!stat && create) mkdirSync(folder, { mode: 0o700 })
   }
   return join(folder, names.at(-1)!)
 }

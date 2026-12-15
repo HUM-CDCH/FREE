@@ -16,7 +16,8 @@ uv sync --frozen --no-dev --managed-python --project apps/desktop/python
 pnpm desktop
 ```
 
-Open a project, import a PDF and create an Article or Unified Catalog schema.
+Choose **Nuovo progetto** to begin locally, or **Configura Codex** to open
+the connection settings. Import a PDF and create an Article or Unified Catalog schema.
 Select a connection before testing a sample. Choose a model ID available to
 your provider. Codex uses the signed-in local CLI. Sign in with
 `codex login` if necessary. **Connessioni** also accepts OpenAI and an
@@ -74,6 +75,13 @@ their own PDF and evidence. **Dettagli lettura** shows the recorded model,
 version, device and reason for CPU fallback. A compatible accelerator is used
 only if the installed runtime supports it.
 
+**Prepara CUDA** appears only on Windows and Linux x64 builds that include
+a verified offer. Confirm the download after checking both the compressed
+and installed sizes. FREE checks the files and tests the device before use.
+If installation fails, CPU reading remains available. Check free space and
+the NVIDIA driver, then try again. An interrupted installation can reuse
+the verified ZIP and the partial files left by a crash.
+
 FREE stores an independent PDF copy. Reading, reviewing and exporting existing
 results need no weights or network. For offline extraction, supply a local
 OpenAI-compatible model and select its loopback endpoint. No extraction model
@@ -129,7 +137,8 @@ The keyring command writes a temporary synthetic key in the system keychain,
 checks access after restart and removes the entry. No test needs an existing
 API key. Never point a test at a researcher’s archive.
 
-Run `python/.venv/Scripts/python.exe test/test_pdf.py` from `apps/desktop`
+Run `python/.venv/Scripts/python.exe test/test_cuda.py` and
+`python/.venv/Scripts/python.exe test/test_pdf.py` from `apps/desktop`
 (or `python/.venv/bin/python` on Unix). Set `FREE_TEST_WEIGHTS=1` to include
 the actual synthetic PDFs with pre-cached external models. Network attempts
 fail the test.
@@ -160,3 +169,42 @@ The release build stages Node, the SQLite writer, the CPU Python environment, th
 and required libraries separately from model weights. Development builds
 reference the local Python environment and must not be distributed. A
 successful local build alone does not grant release approval.
+
+### Optional NVIDIA runtime for release builds
+
+Build on Windows x64 or Linux x64. Keep the CPU project as the source of
+truth. Use a disposable second checkout of the same commit, prepare its
+frontend and license inputs, and set `stage` to its absolute `apps/desktop`
+path. From the CPU checkout's `apps/desktop` directory, set `os` to `win32`
+or `linux` and use CPython 3.13.
+
+```sh
+python -BES python/cuda_release.py project "$os" > "$stage/python/pyproject.toml"
+uv lock --project "$stage/python"
+python -BES python/cuda_release.py check "$os" "$stage/python"
+uv lock --check --offline --project "$stage/python"
+uv sync --frozen --no-dev --no-build --managed-python --project "$stage/python"
+(cd "$stage" && node build.mjs --bundle)
+python -BES python/cuda_release.py pack "$stage" cuda.zip
+```
+
+Review and retain the generated project, lock and license report. Reuse
+the reviewed lock for rebuilds. Keep the staged files private and free of
+concurrent writers. Only the ZIP of wheel contents is a component. It runs
+with the CPU package's interpreter and a separate import path. Test the
+driver, layout and OCR on the actual target before authorizing a release.
+
+After approval, use the public Hugging Face repository and immutable commit
+of the uploaded component to produce its descriptor. The helper is offline.
+
+```sh
+python -BES python/cuda_release.py describe cuda.zip "$repo" "$revision"
+cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored --exact tests::cuda_descriptor
+```
+
+Sign the exact bytes of `cuda.json` using the Tauri updater signing process.
+Set the corresponding public key in `plugins.updater.pubkey` and supply the
+contents of `cuda.json` and `cuda.json.sig` as `FREE_CUDA_DESCRIPTOR` and
+`FREE_CUDA_SIGNATURE` when compiling the CPU release. The native host checks
+the signature before exposing the offer. Keep signing keys outside the build.
+With no verified descriptor the optional download stays disabled.

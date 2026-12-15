@@ -75,7 +75,8 @@ def _phase(operation, *args):
     device = None
     try:
         device = decide_device("auto")
-        return operation(device, *args), device, "cpu_only" if device == "cpu" else None
+        reason = "unsupported_device" if os.environ.get("FREE_CUDA_FAILED") else "cpu_only"
+        return operation(device, *args), device, reason if device == "cpu" else None
     except Exception as error:
         if device == "cpu":
             raise
@@ -329,7 +330,7 @@ def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None) -> dict:
     return {**summary, "incompletePages": [n for n, entry in manifest.pages.items() if not entry.complete]}
 
 
-if __name__ == "__main__":
+def main():
     from kei_exp.pagefile import load_result
     try:
         request = json.loads(sys.stdin.readline())
@@ -348,3 +349,7 @@ if __name__ == "__main__":
         reason = str(error) if str(error) in ("layout_missing", "ocr_missing") else "conversion_failed"
         print(json.dumps({"error": reason}))
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
