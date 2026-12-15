@@ -5,7 +5,7 @@ import { approveSample, parseDraft } from './definition.ts'
 import { Advice } from './advice.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
-import type { Library, Source } from './library.ts'
+import { displayName, type Library, type Source } from './library.ts'
 import type { Preparation } from './preparation.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
@@ -16,9 +16,8 @@ const name = z.string().trim().min(1).max(1000)
 const pair = byId.extend({ version, revision })
 const device = z.object({ model: z.string(), device: z.string(), version: z.string().optional(), fallback: z.string().optional() })
 const info = z.object({ layout: device.optional(), ocr: device.nullish(), incompletePages: z.array(version).default([]) })
-const fileName = (value: string) => value.split(/[\\/]/).at(-1)!
 function visible({ id, documentId, projectId, name, generation, sha256, digest, info: data }: Source) {
-  return { id, documentId, projectId, name: fileName(name), generation, sha256, digest, info: info.parse(data) }
+  return { id, documentId, projectId, name: displayName(name), generation, sha256, digest, info: info.parse(data) }
 }
 
 const summary = z.object({
@@ -26,7 +25,7 @@ const summary = z.object({
   version: revision, epoch: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
   error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
   inputs: z.object({
-    sourceName: z.string().transform(fileName), sourceRevisionId: uuid, schemaRevisionId: uuid,
+    sourceName: z.string().transform(displayName), sourceRevisionId: uuid, schemaRevisionId: uuid,
     selectionId: uuid, strategy: z.enum(['ARTICLE', 'CATALOG']), mode: z.enum(['single', 'batch', 'sample']),
     target: pinnedTarget.strip(), incompletePages: z.array(version), batchId: uuid.optional(),
     catalogConcurrency: z.int().positive().optional(),

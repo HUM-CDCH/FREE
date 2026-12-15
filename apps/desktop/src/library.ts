@@ -3,7 +3,7 @@ import {
   closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync,
   readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, resolve, win32 } from 'node:path'
 import type { Queue } from './queue.ts'
 
 export type Project = { id: string; name: string }
@@ -40,6 +40,15 @@ const sourceQuery = `SELECT s.id,s.documentId,d.projectId,d.sha256,d.name,s.gene
   FROM source_revision s JOIN document d ON d.id=s.documentId`
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
+
+// Stored names are labels, never paths. POSIX labels can contain a colon or a backslash.
+export function isDocumentName(name: string) {
+  return !!name && !/[\0/]|^\\|^[a-z]:[^\\]*\\|(?:^|\\)\.{1,2}(?:\\|$)/i.test(name)
+}
+
+export function displayName(name: string) {
+  return isDocumentName(name) ? name : win32.basename(name)
+}
 
 export function flush(path: string, directory = false) {
   if (directory && process.platform === 'win32') return
@@ -204,6 +213,8 @@ export class Library {
   private async ingest(projectId: string, path: string, ocr: boolean, prior?: Source): Promise<Source> {
     const { db } = this.q
     if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
+    const name = prior?.name ?? basename(path)
+    if (!isDocumentName(name)) throw Error('Invalid PDF')
     const id = randomUUID(), stage = join(this.root, 'staging', id)
     const copy = join(stage, 'source.pdf'), run = join(stage, 'run')
     mkdirSync(stage, { mode: 0o700 })
@@ -221,7 +232,7 @@ export class Library {
       if (concurrent) return this.sourceRow(concurrent, true)
       const { generation, digest } = info
       const manifest = verify({ pdf: copy, runDir: run, generation, digest, sha256, info }, true)
-      const name = prior?.name ?? basename(path), documentId = prior?.documentId ?? randomUUID()
+      const documentId = prior?.documentId ?? randomUUID()
       const pdf = join(this.root, 'pdfs', sha256 + '.pdf'), runDir = join(this.root, 'runs', id)
       if (existsSync(pdf)) {
         if (pdfHash(pdf) !== sha256) throw Error('Stored PDF changed')

@@ -1,4 +1,4 @@
-import { win32 } from 'node:path'
+import { displayName } from './library.ts'
 import { parseSavedSchemaDefinition } from 'extraction/schema'
 import {
   buildDurableDisagreementsTable, buildDurableEvidenceTable, buildExportTable, buildIdentityTable,
@@ -31,7 +31,7 @@ export async function render(job: Job, page: ReturnType<Reviews['read']>, format
   const { values, version, revision, finalized } = page
   const schema = parseSavedSchemaDefinition(inputs.schema)
   const registry = createFieldRegistry(values, schema.schemaNodes)
-  const sourceDocument = win32.basename(String(inputs.sourceName))
+  const sourceDocument = displayName(String(inputs.sourceName))
   const revisions = values.length ? [...new Set(values.map(v => v.schemaRevisionId))] : [inputs.schemaRevisionId]
   const selections = values.length ? [...new Set(values.map(v => v.selectionId))] : [inputs.selectionId]
   const model = selections.length === 1 && selections[0] === inputs.selectionId ? inputs.model : undefined

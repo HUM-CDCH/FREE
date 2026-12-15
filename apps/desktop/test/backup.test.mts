@@ -21,6 +21,31 @@ import { Reviews } from '../src/reviews.ts'
 import { Connections } from '../src/connections.ts'
 import { backup, restore, migrate } from '../src/archive.ts'
 
+for (const name of ['Q: 2026.pdf', 'Atlas\\Medical.pdf'])
+  test('preserves a POSIX document name across backup and restore: ' + name, async (t) => {
+    const { lib, root, db, file, parse } = fixture(t)
+    migrate(db)
+    const folder = dirname(root)
+    const path = process.platform === 'win32' ? file : join(folder, name)
+    if (path !== file) renameSync(file, path)
+    const source = await lib.importPDF(lib.create('Atlas').id, path)
+    // An archive copied from POSIX can have a label that is not a valid Windows filename.
+    if (process.platform === 'win32') db.prepare('UPDATE document SET name=?').run(name)
+    const copy = join(folder, 'copy')
+    const out = join(folder, 'restored')
+    backup(db, root, copy)
+    restore(copy, out)
+    const restored = new DatabaseSync(join(out, 'archive.sqlite'))
+    try {
+      migrate(restored)
+      const library = new Library(new Queue(restored), out, parse)
+      assert.equal(library.source(source.id).name, name)
+      assert.deepEqual(readFileSync(library.source(source.id).pdf), readFileSync(path))
+    } finally {
+      restored.close()
+    }
+  })
+
 async function original(t) {
   const data = fixture(t)
   const { lib, root, file } = data

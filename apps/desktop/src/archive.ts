@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:
 import { DatabaseSync } from 'node:sqlite'
 import { tables as advice } from './advice.ts'
 import { ddl as connections } from './connections.ts'
-import { tables as library, flush, verify } from './library.ts'
+import { tables as library, flush, isDocumentName, verify } from './library.ts'
 import { schema as queue } from './queue.ts'
 import { tables as reviews } from './reviews.ts'
 
@@ -39,14 +39,13 @@ function catalog(db: DatabaseSync, opening = false) {
 
 function check(db: DatabaseSync, opening = false) {
   const { version, initialized, hasConnections } = catalog(db, opening)
-  if (initialized && db.prepare(`SELECT 1 FROM document d WHERE name IN ('','.','..')
-      OR instr(name,'/') OR instr(name,char(92)) OR instr(name,char(0)) OR name GLOB '[a-zA-Z]:*'
+  if (initialized && db.prepare(`SELECT 1 FROM document d WHERE instr(name,char(0))
       OR NOT EXISTS (SELECT 1 FROM source_revision WHERE documentId=d.id)`).get()) invalid()
   // Validate the keep set before Library.reconcile can discard anything, including at a normal startup.
-  const rows = initialized ? db.prepare(`SELECT s.id,s.generation,s.info,s.digest,s.manifest,d.sha256
+  const rows = initialized ? db.prepare(`SELECT s.id,s.generation,s.info,s.digest,s.manifest,d.sha256,d.name
     FROM source_revision s LEFT JOIN document d ON d.id=s.documentId`).all() : []
   for (const row of rows) {
-    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(String(row.id)) ||
+    if (!isDocumentName(String(row.name)) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(String(row.id)) ||
         !/^[a-f0-9]{64}$/.test(String(row.sha256))) invalid()
   }
   // Only moves and upgrades scan history. A unique (job,version) and these bounds prove contiguity.
