@@ -16,6 +16,8 @@ const EXITING: u8 = 2;
 
 struct WindowState {
     label: Option<MenuItem<Wry>>,
+    #[cfg(target_os = "linux")]
+    visibility: std::sync::atomic::AtomicUsize,
     active: AtomicBool,
     phase: AtomicU8,
     updates: Arc<Semaphore>,
@@ -58,6 +60,8 @@ pub fn install(app: &AppHandle, allow_tray: bool) -> tauri::Result<()> {
         .and_then(|icon| tray(app, icon).ok());
     app.manage(WindowState {
         label,
+        #[cfg(target_os = "linux")]
+        visibility: Default::default(),
         active: AtomicBool::new(false),
         phase: AtomicU8::new(OPEN),
         updates: Arc::new(Semaphore::new(1)),
@@ -67,22 +71,84 @@ pub fn install(app: &AppHandle, allow_tray: bool) -> tauri::Result<()> {
 
 pub fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "linux")]
+        app.state::<WindowState>().visibility.fetch_add(1, SeqCst);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
 
-pub fn close(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        // Linux desktops can accept a tray icon without displaying it.
-        if cfg!(target_os = "linux")
-            || app.state::<WindowState>().label.is_none()
-            || window.hide().is_err()
-        {
-            let _ = window.minimize();
+#[cfg(target_os = "linux")]
+fn registered() -> Option<()> {
+    use dbus::arg::prop_cast;
+    use dbus::blocking::{Connection, stdintf::org_freedesktop_dbus::Properties};
+    use std::time::Duration;
+
+    const BUS: &str = "org.freedesktop.DBus";
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    const WAIT: Duration = Duration::from_millis(100);
+
+    // Neither launch a bus nor activate a missing watcher. Read both properties together.
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+    let bus = Connection::new_address(address.split(';').find(|s| s.starts_with("unix:"))?).ok()?;
+    let broker = bus.with_proxy(BUS, "/org/freedesktop/DBus", WAIT);
+    let (owner,): (String,) = broker.method_call(BUS, "GetNameOwner", (WATCHER,)).ok()?;
+    let properties = bus
+        .with_proxy(owner, "/StatusNotifierWatcher", WAIT)
+        .get_all(WATCHER)
+        .ok()?;
+    if !*prop_cast::<bool>(&properties, "IsStatusNotifierHostRegistered")? {
+        return None;
+    }
+    for item in prop_cast::<Vec<String>>(&properties, "RegisteredStatusNotifierItems")? {
+        let (name, path) = item.split_once('/').unwrap_or((item, "StatusNotifierItem"));
+        let owner: Result<(String,), _> = broker.method_call(BUS, "GetNameOwner", (name,));
+        let Ok((owner,)) = owner else { continue };
+        let pid: Result<(u32,), _> =
+            broker.method_call(BUS, "GetConnectionUnixProcessID", (owner.as_str(),));
+        if pid.ok() == Some((std::process::id(),)) {
+            let path = dbus::Path::new(format!("/{path}")).ok()?;
+            let status: String = bus
+                .with_proxy(owner, path, WAIT)
+                .get("org.kde.StatusNotifierItem", "Status")
+                .ok()?;
+            return matches!(status.as_str(), "Active" | "NeedsAttention").then_some(());
         }
     }
+    None
+}
+
+pub fn close(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let close = move |hide: bool| {
+        if !hide || window.hide().is_err() {
+            let _ = window.minimize();
+        }
+    };
+    let state = app.state::<WindowState>();
+    let tray = state.label.is_some();
+    #[cfg(target_os = "linux")]
+    if tray {
+        // The GTK thread must be free to serve the indicator. A newer open or close wins.
+        let request = state.visibility.fetch_add(1, SeqCst).wrapping_add(1);
+        let app = app.clone();
+        async_runtime::spawn(async move {
+            let limit = std::time::Duration::from_millis(300);
+            let check = tokio::task::spawn_blocking(registered);
+            let hide = matches!(tokio::time::timeout(limit, check).await, Ok(Ok(Some(()))));
+            let current = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if current.state::<WindowState>().visibility.load(SeqCst) == request {
+                    close(hide);
+                }
+            });
+        });
+        return;
+    }
+    close(tray);
 }
 
 pub fn status(app: &AppHandle, active: bool) {
