@@ -4,6 +4,7 @@ import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, 
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { build } from 'esbuild'
+import { notices } from './notices.mjs'
 
 const windows = process.platform === 'win32'
 const ownership = 'FREE Desktop runtime v1\n'
@@ -98,7 +99,9 @@ if any(re.match(r"[\w.-]+",p)[0] not in installed for p in required): sys.exit("
 print(json.dumps(dict(prefix=sys.base_prefix, python=sys.version.split()[0], modules=modules, packages=installed, wheels=wheels)))
 `
 
-function portable(path) {
+export function portable(path) {
+  // PyTorch lists third-party licenses below paths such as fbgemm_gpu/test/.
+  if (/^[^/]+\.dist-info\/licenses\/(?:[\w-][\w.+-]*\/)*LICENSE(?:\.(?:txt|md|rst))?$/i.test(path)) return true
   return !/(^|\/)(?:__pycache__|test|tests|examples|demos|benchmarks|\.agents|\.env[^/]*|\.git|sitecustomize\.py|usercustomize\.py)($|\/)/i.test(path) &&
     !/(?:\.(?:py[co]|pdb|pdf|safetensors|onnx|pt|pth|exe|whl|sqlite|key)|\/(?:direct_url\.json|uv_cache\.json|RECORD|INSTALLER|REQUESTED))$/i.test(path)
 }
@@ -211,5 +214,12 @@ if (import.meta.main) {
     copy('../../LICENSE',join(root,'LICENSE'))
     const versions = { ...await service(root), ...python(root,bundle,target) }
     writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))
+    if (bundle) {
+      const vite = await import('vite')
+      await vite.build({ build: { license: { fileName: '.vite/license.json' } } })
+      const report = notices(root)
+      writeFileSync(join(root, 'licenses/THIRD-PARTY.txt'), report)
+      if (/^\w+ .*\|.*\bGAP\b/m.test(report)) console.warn('Check missing license data in runtime/licenses/THIRD-PARTY.txt before distribution.')
+    }
   })
 }

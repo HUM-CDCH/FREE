@@ -136,8 +136,27 @@ fail the test.
 
 ## Packaging
 
-Run `pnpm --filter free-desktop bundle` on the target OS. The release build
-stages Node, the SQLite writer, the CPU Python environment, the native readers
+On the target OS, install the locked environments above and fetch the native
+Rust dependencies for the host. A full Node distribution with its matching
+LICENSE is required. If the executable was installed without the text, put
+the matching official file at `apps/desktop/.scratch/node-v<version>-LICENSE`.
+For example, Node 24.22.1 uses `node-v24.22.1-LICENSE`.
+
+```sh
+cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+pnpm --filter free-desktop run licenses
+pnpm --filter free-desktop bundle
+```
+
+The licenses command obtains and checks pinned upstream texts missing from
+some package archives. Bundling reads those files offline. Inspect
+`runtime/licenses/THIRD-PARTY.txt` and resolve every `GAP` before release.
+It covers Node, SQLite, CPython, installed wheels, bundled JavaScript and
+normal Cargo dependencies on the build host. Check the original terms,
+embedded native libraries, installer, optional components and model downloads
+separately. A package inventory alone cannot establish redistribution rights.
+
+The release build stages Node, the SQLite writer, the CPU Python environment, the native readers
 and required libraries separately from model weights. Development builds
 reference the local Python environment and must not be distributed. A
 successful local build alone does not grant release approval.

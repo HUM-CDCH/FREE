@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildEnv } from '../bundle.mjs'
-import { manifest } from '../build.mjs'
+import { notices } from '../notices.mjs'
+import { manifest, portable } from '../build.mjs'
 const input = Object.freeze({ PATH: 'kept', LD_LIBRARY_PATH: 'unsafe', secret: 'test-only', NO_STRIP: '0' })
 const tree = (t) => {
   const base = mkdtempSync(join(tmpdir(), 'free release-'))
@@ -87,4 +88,40 @@ test('bundle reads native wheel paths and never includes parent entries', (t) =>
   const expected = [meta + '/METADATA', 'sample/data']
   if (windows) expected.push('sample/one')
   assert.deepEqual(JSON.parse(output).wheels, [expected])
+})
+
+test('bundle keeps third-party wheel licenses even below upstream test directories', () => {
+  const part = 'torch-2.dist-info/licenses/third_party/fbgemm/test/quantize/'
+  for (const file of ['LICENSE', 'LICENSE.txt', 'LICENSE.md', 'LICENSE.rst']) assert(portable(part + file))
+  for (const file of ['test.py', 'LICENSE.exe', '.env', '../LICENSE']) assert(!portable(part + file))
+  assert(!portable('torch/test/LICENSE'))
+})
+
+test('inventory uses only packaged license texts and reports missing, linked and invalid entries', (t) => {
+  const { base } = tree(t)
+  const root = join(base, 'staged')
+  const site = process.platform === 'win32' ? 'Lib' : 'lib/python3.13'
+  const dir = 'python/' + site + '/site-packages/dummy-1.dist-info'
+  function file(path: string, text: string) {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), text)
+  }
+  file('versions.json', JSON.stringify({
+    node: process.version, python: '3.13', packages: { dummy: '1', missing: '2' },
+    npm: { app: { version: '1', license: 'MIT' }, bad: { version: '1', license: 'file:///home/person' } },
+  }))
+  file('licenses/app/LICENSE', 'MIT')
+  file('licenses/node/LICENSE', 'Node')
+  file('python/lib/python3.13/LICENSE.txt', 'PSF')
+  file(dir + '/METADATA', 'Name: dummy\r\nVersion: 1\r\nLicense-Expression: MIT\r\nLicense-File: nested/refs.md\r\nLicense-File: ../../../../outside\r\n\r\n')
+  file(dir + '/licenses/nested/refs.md', 'Notice')
+  symlinkSync(join(root, 'licenses/app'), join(root, 'licenses/bad'), process.platform === 'win32' ? 'junction' : 'dir')
+  const report = notices(root)
+  assert.match(report, /dummy .*licenses\/nested\/refs.md.*GAP|dummy .*GAP.*licenses\/nested\/refs.md/)
+  assert.match(report, /missing .*GAP/)
+  assert.match(report, /app .*licenses\/app\/LICENSE/)
+  assert.match(report, /CPython .*python\/lib\/python3.13\/LICENSE.txt/)
+  assert.match(report, /bad .*GAP/)
+  assert(!report.includes(base) && !report.includes('licenses/bad/LICENSE'))
+  assert(!report.includes('/home/person') && !report.includes('../../../../outside'))
 })
