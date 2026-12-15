@@ -81,19 +81,18 @@ while todo:
 modules = sorted(p.relative_to(root).as_posix() for p in seen if p.is_relative_to(root))
 site = Path("python/.venv", sys.argv[1], "site-packages")
 locked = {(p["name"], p["version"]) for p in tomllib.loads(Path("python/uv.lock").read_text())["package"]}
-installed, files = {}, set()
+installed, wheels = {}, []
 for dist in distributions(path=[str(site)]):
     name = re.sub("[-_.]+","-",dist.name).lower()
     version = dist.version
     if (name,version) not in locked: sys.exit("Unpinned package in desktop Python environment")
     installed[name] = version
     if sys.argv[2] == "bundle":
-        for f in dist.files or []:
-            if f.anchor or ".." in f.parts: continue
-            files.add(f.as_posix())
+        wheels.append(sorted({f.as_posix() for f in dist.files or []
+            if f.parts and not f.anchor and ".." not in f.parts and not re.search(r"[:\\\x00-\x1f]", f.as_posix())}))
 required = tomllib.loads(Path("python/pyproject.toml").read_text())["project"]["dependencies"]
 if any(re.match(r"[\w.-]+",p)[0] not in installed for p in required): sys.exit("Missing desktop Python packages")
-print(json.dumps(dict(prefix=sys.base_prefix, python=sys.version.split()[0], modules=modules, packages=installed, files=sorted(files))))
+print(json.dumps(dict(prefix=sys.base_prefix, python=sys.version.split()[0], modules=modules, packages=installed, wheels=wheels)))
 `
 
 function portable(path) {
@@ -106,6 +105,24 @@ function copy(source, destination) {
   copyFileSync(source, destination)
 }
 
+function copyWheels(site, destination, wheels) {
+  const source = realpathSync.native(site)
+  for (const wheel of wheels) {
+    const files = wheel.filter(file => portable(file) || ['pywin32.pth', 'distutils-precedence.pth'].includes(file))
+    const metadata = files.find(file => /^[^/]+\.dist-info\/METADATA$/.test(file))
+    if (!metadata) throw Error('A desktop wheel is missing package metadata.')
+    for (const file of files) {
+      const path = realpathSync.native(join(site, file))
+      if (!path.startsWith(source + sep)) throw Error('An installed Python file points outside the desktop environment.')
+      copy(path, join(destination, file))
+    }
+    // importlib.metadata.files() locates native libraries (e.g. rtree.libs) via the installed RECORD.
+    const record = dirname(metadata) + '/RECORD'
+    const rows = [...files, record].map(file => '"' + file.replaceAll('"', '""') + '",,\n')
+    writeFileSync(join(destination, record), rows.join(''))
+  }
+}
+
 function python(root, bundle, target) {
   if (!stat(executable)) throw Error('Create python/.venv with uv sync --frozen in python/.')
   let info
@@ -113,7 +130,7 @@ function python(root, bundle, target) {
     info = JSON.parse(execFileSync(executable, ['-I', '-S', '-B', '-c', manifest, library, bundle ? 'bundle' : 'dev'],
       { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore','pipe','pipe'] }))
   } catch { throw Error('Python 3.13, the frozen desktop environment and the parsing_service sources are required.') }
-  const { prefix, modules, files, packages } = info
+  const { prefix, modules, wheels, packages } = info
   const base = realpathSync(prefix)
   for (const file of ['pdf.py', 'reader.py']) copy(join('python',file), join(root,'service/python',file))
   for (const name of modules) {
@@ -142,13 +159,7 @@ function python(root, bundle, target) {
     writeFileSync(join(destination, 'desktop-dev.pth'),
       'import os, site, sys; site.addsitedir(os.path.join(sys.prefix, ' + JSON.stringify(packages) + '))\n')
   } else {
-    const source = realpathSync.native(site)
-    for (const file of files) {
-      if (!portable(file) && !['pywin32.pth', 'distutils-precedence.pth'].includes(file)) continue
-      const path = realpathSync.native(join(site, file))
-      if (!path.startsWith(source + sep)) throw Error('An installed Python file points outside the desktop environment.')
-      copy(path, join(destination, file))
-    }
+    copyWheels(site, destination, wheels)
   }
   return { python: info.python, packages }
 }

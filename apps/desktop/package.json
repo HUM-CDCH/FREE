@@ -9,7 +9,7 @@
     "test": "node --import tsx --test test/*.test.mts",
     "build": "node build.mjs && vite build",
     "dev": "pnpm build && cargo run --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol",
-    "bundle": "node build.mjs --bundle && vite build && tauri build --config src-tauri/tauri.release.conf.json",
+    "bundle": "node build.mjs --bundle && vite build && node bundle.mjs",
     "checkpoints": "node --import tsx test/checkpoints.mts",
     "test:shell": "cargo test --locked --manifest-path src-tauri/Cargo.toml"
   },
