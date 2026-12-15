@@ -438,6 +438,12 @@ async function main() {
   if (mode === 'notray') {
     assert.match(await os('close'), /minimized=True/)
     await restoreWindow()
+    await click('Archivio')
+    await byText('Aggiornamenti').click()
+    await click('Verifica aggiornamenti')
+    await page.getByText('Gli aggiornamenti non sono configurati', { exact: false }).waitFor()
+    assert.equal(await page.getByRole('button', { name: /Scarica e installa/ }).count(), 0)
+    await click('Chiudi')
     await exit()
     return
   }

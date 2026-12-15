@@ -1,5 +1,6 @@
 use crate::bridge::Bridge;
 use serde_json::Value;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
 use tauri::{
     AppHandle, Manager, Wry, async_runtime,
@@ -7,6 +8,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tokio::sync::Semaphore;
 
 const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
@@ -16,6 +18,7 @@ struct WindowState {
     label: Option<MenuItem<Wry>>,
     active: AtomicBool,
     phase: AtomicU8,
+    updates: Arc<Semaphore>,
 }
 
 fn tray(app: &AppHandle, icon: &tauri::image::Image<'_>) -> tauri::Result<MenuItem<Wry>> {
@@ -57,6 +60,7 @@ pub fn install(app: &AppHandle, allow_tray: bool) -> tauri::Result<()> {
         label,
         active: AtomicBool::new(false),
         phase: AtomicU8::new(OPEN),
+        updates: Arc::new(Semaphore::new(1)),
     });
     Ok(())
 }
@@ -101,11 +105,79 @@ pub async fn drain(bridge: &Bridge, confirm: impl FnOnce() -> bool) -> Result<bo
         },
         _ => Err("invalid_status".into()),
     };
-    bridge
-        .call("cancelExit", serde_json::json!({}))
-        .await
-        .map_err(|_| "save_failed")?;
+    cancel_exit(bridge).await?;
     result
+}
+
+async fn cancel_exit(bridge: &Bridge) -> Result<(), String> {
+    match bridge.call("cancelExit", serde_json::json!({})).await {
+        Ok(Value::Null | Value::Bool(true)) => Ok(()),
+        _ => Err("save_failed".into()),
+    }
+}
+
+fn confirm(app: &AppHandle, title: &str, message: &str, action: &str) -> bool {
+    show(app);
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            action.into(),
+            "Annulla".into(),
+        ))
+        .blocking_show()
+}
+
+async fn apply(
+    phase: &AtomicU8,
+    bridge: &Bridge,
+    confirm: impl FnOnce() -> bool,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    phase
+        .compare_exchange(OPEN, DRAINING, SeqCst, SeqCst)
+        .map_err(|_| "update_busy")?;
+    let result = match drain(bridge, confirm).await {
+        Ok(true) if install().is_ok() => Ok(()),
+        Ok(true) => cancel_exit(bridge).await.and(Err("update_failed".into())),
+        Ok(false) => Err("cancelled".into()),
+        Err(code) if code == "service_unavailable" => Err(code),
+        Err(_) => Err("save_failed".into()),
+    };
+    phase.store(if result.is_ok() { EXITING } else { OPEN }, SeqCst);
+    result
+}
+
+pub async fn upgrade(app: &AppHandle, expected: &str) -> Result<(), String> {
+    let state = app.state::<WindowState>();
+    if state.phase.load(SeqCst) != OPEN {
+        return Err("update_busy".into());
+    }
+    // A single download slot, independent of the exit path until verification succeeds.
+    let slot = state
+        .updates
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "update_busy")?;
+    let (release, bytes) = crate::update::download(app, expected).await?;
+    let app = app.clone();
+    async_runtime::spawn_blocking(move || {
+        let _slot = slot;
+        let phase = &app.state::<WindowState>().phase;
+        let bridge = app.state::<Bridge>();
+        let ask = || confirm(
+            &app,
+            "Aggiornare FREE?",
+            "Ci sono lavori in corso. FREE salverà i progressi e sospenderà i lavori prima di installare l’aggiornamento.",
+            "Salva e aggiorna",
+        );
+        let install = || release.install(&bytes).map_err(|_| "update_failed".into());
+        async_runtime::block_on(apply(phase, &bridge, ask, install))?;
+        bridge.shutdown();
+        app.exit(0);
+        Ok(())
+    }).await.map_err(|_| "update_failed")?
 }
 
 pub fn exiting(app: &AppHandle) -> bool {
@@ -126,20 +198,10 @@ pub fn exit(app: &AppHandle) {
     async_runtime::spawn_blocking(move || {
         let phase = &app.state::<WindowState>().phase;
         let bridge = app.state::<Bridge>();
-        let confirm = |message: &str, action: &str| {
-            show(&app);
-            app.dialog()
-                .message(message)
-                .title("Uscire da FREE?")
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom(
-                    action.into(),
-                    "Annulla".into(),
-                ))
-                .blocking_show()
-        };
         let result = async_runtime::block_on(drain(&bridge, || {
             confirm(
+                &app,
+                "Uscire da FREE?",
                 "Ci sono lavori in corso. FREE salverà i progressi e sospenderà i lavori prima di uscire.",
                 "Salva ed esci",
             )
@@ -147,6 +209,8 @@ pub fn exit(app: &AppHandle) {
         let quit = match result {
             Ok(saved) => saved,
             Err(error) if error == "service_unavailable" => confirm(
+                &app,
+                "Uscire da FREE?",
                 "Il servizio locale non risponde. I progressi non salvati potrebbero andare persi.",
                 "Esci comunque",
             ),

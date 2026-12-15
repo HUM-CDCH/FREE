@@ -5,6 +5,7 @@ mod panel;
 #[cfg(test)]
 #[path = "../tests/shell.rs"]
 mod tests;
+mod update;
 mod window;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -236,10 +237,16 @@ async fn api(
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    let empty = params.as_object().ok_or(INVALID)?.is_empty();
+    let fields = params.as_object().ok_or(INVALID)?;
+    let empty = fields.is_empty();
     match method.as_str() {
         "exit" if empty => {
             window::exit(&app);
+            Ok(Value::Null)
+        }
+        "checkUpdate" if empty => update::offer(&app).await,
+        "installUpdate" if fields.len() == 1 => {
+            window::upgrade(&app, params["version"].as_str().ok_or(INVALID)?).await?;
             Ok(Value::Null)
         }
         "archive" if empty => bridge.call("archive", params).await,
@@ -375,6 +382,7 @@ fn main() {
             window::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![api, pdf, on_drop])
         .setup(move |app| {
             let profile = app.path().app_data_dir()?.join("archive");

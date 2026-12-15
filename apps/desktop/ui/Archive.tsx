@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { call } from './native.ts'
+import Updates from './Updates.tsx'
 
 export type Status = { recovery: boolean; previous: boolean; restart: boolean; error?: string }
 type Props = { status: Status; active: boolean; close: () => void; refresh: () => void }
@@ -30,6 +31,7 @@ export default function Archive({ status, active, close, refresh }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const lock = useRef(false)
   const [busy, setBusy] = useState('')
+  const [updating, setUpdating] = useState(false)
   const [error, setError] = useState(''), [notice, setNotice] = useState('')
   useEffect(() => {
     const node = dialog.current
@@ -66,7 +68,7 @@ export default function Archive({ status, active, close, refresh }: Props) {
         <p>FREE ha bloccato le modifiche all’archivio attuale. Puoi uscire o aprire una copia verificata.</p>
       </>}
       {active && <p className="warning" role="status">{message('archive_busy')}</p>}
-      <fieldset className="stack" disabled={active || !!busy}>
+      <fieldset className="stack" disabled={active || !!busy || updating}>
         {modal && <>
           <section className="stack">
             <h3>Copia di sicurezza</h3>
@@ -87,6 +89,10 @@ export default function Archive({ status, active, close, refresh }: Props) {
         </>}
       </fieldset>
       <small>I lavori sospesi si riprendono manualmente.</small>
+      {modal && <Updates disabled={!!busy || updating} lock={value => {
+        lock.current = value
+        setUpdating(value)
+      }}/>}
     </>}
     {error && <p role="alert" className="warning">{error}</p>}
     {(busy || notice) && <p role="status">{busy || notice}</p>}
@@ -101,7 +107,7 @@ export default function Archive({ status, active, close, refresh }: Props) {
     event.preventDefault()
     if (!lock.current) close()
   }}>
-    <header className="row"><h2>Archivio</h2><button disabled={!!busy} onClick={close}>Chiudi</button></header>
+    <header className="row"><h2>Archivio</h2><button disabled={!!busy || updating} onClick={close}>Chiudi</button></header>
     <div className="stack">{actions}</div>
   </dialog>
 }

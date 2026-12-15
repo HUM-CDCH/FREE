@@ -30,6 +30,13 @@
       ]
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "endpoints": []
+    }
+  },
   "bundle": {
     "active": true,
     "icon": [
