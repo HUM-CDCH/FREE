@@ -10,7 +10,9 @@ export async function probe(config: ModelConfig, signal?: AbortSignal): Promise<
   const model = config.id
   const check = randomBytes(16).toString('hex')
   const { text } = await complete(config, {
-    stage: 'probe', system: 'Extract the title. Return only the requested JSON object.', user: 'Title: Atlante',
+    stage: 'probe', user: 'Title: Atlante',
+    system: 'Return one JSON object with two double-quoted string fields. ' +
+      'Copy the text after the colon and space exactly into "title", then supply "check" as required by the schema.',
     max_tokens: Math.min(config.maxTokens, 1024),
     schema: {
       // Keep the challenge out of the system prompt and user text.
@@ -51,7 +53,7 @@ export async function probe(config: ModelConfig, signal?: AbortSignal): Promise<
         coverage: { recordScope: 'document', sourceGeneration: 'probe', incompletePages: [], processingComplete: true },
       },
     }
-    q.publish(job, 1, packet, true)
+    q.publish(job, 1, structuredClone(packet), true)
     if (q.get(job.id).state !== 'complete' || !isDeepStrictEqual(q.latest(job.id), packet)) throw Error()
   } catch { throw Error('save_failed') }
 }

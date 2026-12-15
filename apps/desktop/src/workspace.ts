@@ -6,6 +6,7 @@ import { Advice } from './advice.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import type { Library, Source } from './library.ts'
+import type { Preparation } from './preparation.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 
@@ -52,12 +53,14 @@ export class Workspace {
     private readonly render: Render,
     private readonly weights: (ocr: boolean) => Promise<{ ready: true }>,
     private readonly shutdown?: AbortSignal,
+    private readonly preparation?: Preparation,
   ) {
     this.advice = new Advice(q, connections)
   }
 
   private active() {
-    return this.pending.size > 0 || !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
+    return this.pending.size > 0 || this.preparation?.read()?.state === 'downloading' ||
+      !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
   }
 
   private state(projectId?: string) {
@@ -72,7 +75,7 @@ export class Workspace {
     const targets = connections.list()
     return {
       projects: library.projects(), jobs, active: this.active(), connections: targets,
-      sessionMissing: connections.missingSessions(targets),
+      sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
       sources: projectId ? library.sources(projectId).map(visible) : [],
       schemas: projectId ? library.schemas(projectId) : [],
@@ -95,7 +98,8 @@ export class Workspace {
       case 'drain':
         empty.parse(params)
         this.closing = true
-        return this.drain ??= Promise.allSettled([this.engine.drain(), ...this.pending]).then(results => {
+        this.preparation?.cancel()
+        return this.drain ??= Promise.allSettled([this.engine.drain(), this.preparation?.finish(), ...this.pending]).then(results => {
           if (results.some(r => r.status === 'rejected')) throw Error('save_failed')
           return null
         })
@@ -130,6 +134,12 @@ export class Workspace {
         const timeout = AbortSignal.timeout(180_000)
         return this.advice.ask(params, this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout)
       }
+      case 'downloadWeights':
+        if (!this.preparation) throw Error('invalid_request')
+        return this.preparation.start(params)
+      case 'cancelDownload':
+        empty.parse(params)
+        return this.preparation?.cancel()
       case 'weights': return this.weights(z.strictObject({ ocr: z.boolean() }).parse(params).ocr)
       case 'keyring':
         empty.parse(params)

@@ -8,8 +8,10 @@ import { Engine } from '../src/engine.ts'
 import { Reviews } from '../src/reviews.ts'
 import { render } from '../src/export.ts'
 import { Workspace } from '../src/workspace.ts'
+import { Preparation } from '../src/preparation.ts'
+import { models } from '../src/models.ts'
 const key = 'private-secret-0101'
-function start(t, action?) {
+function start(t, action?, preparation?) {
   const { q, lib, root, file } = fixture(t, action)
   const probes = [],
     starts = []
@@ -45,6 +47,8 @@ function start(t, action?) {
     },
     render,
     async () => ({ ready: true }),
+    undefined,
+    preparation,
   )
   const call = (m, p = {}) => app.call(m, p)
   return { call, q, lib, file, root, c, engine, probes, starts, reviews }
@@ -236,4 +240,39 @@ test('failed save does not claim successful shutdown', async (t) => {
   await assert.rejects(call('drain'))
   await call('cancelExit')
   assert.ok((await call('createProject', { name: 'retry' })).id)
+})
+test('exit confirmation counts a transfer, cancellation of exit keeps it running and draining waits for disk', async (t) => {
+  const { promise, resolve } = Promise.withResolvers()
+  let controller
+  const preparation = new Preparation('private-directory', async (dir, files, signal, progress) => {
+    controller = signal
+    progress(1600)
+    await promise
+  })
+  const { call } = start(t, undefined, preparation)
+  const request = { kind: 'layout', revision: models.layout.revision }
+  assert.equal((await call('state')).preparation, null)
+  await assert.rejects(call('downloadWeights', { ...request, url: 'https://other.invalid' }))
+  await call('downloadWeights', request)
+  const status = await call('state')
+  assert.equal(status.active, true)
+  assert.equal(status.preparation.bytes, 1600)
+  assert(!JSON.stringify(status).includes('private-directory'))
+  await assert.rejects(call('cancelDownload', { kind: 'layout' }))
+  assert.equal(await call('prepareExit'), true)
+  await call('cancelExit')
+  assert(!controller.aborted)
+  await assert.rejects(call('downloadWeights', request), /download_busy/)
+  assert.equal(await call('prepareExit'), true)
+  let done = false
+  const drain = call('drain').then(() => { done = true })
+  await new Promise(setImmediate)
+  assert.equal(done, false)
+  assert(controller.aborted)
+  await assert.rejects(call('downloadWeights', request), /draining/)
+  resolve()
+  await drain
+  const ended = await call('state')
+  assert.equal(ended.active, false)
+  assert.equal(ended.preparation.state, 'cancelled')
 })

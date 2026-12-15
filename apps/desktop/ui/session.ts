@@ -2,8 +2,9 @@ import { createContext, useContext } from 'react'
 import type { WorkspaceState } from '../src/workspace.ts'
 
 const errors: Record<string, string> = {
-  layout_missing: 'Mancano i pesi locali per il layout Docling. Installali prima di importare.',
-  ocr_missing: 'Manca il modello Granite Docling. Installa i pesi locali o disattiva l’OCR.',
+  download_busy: 'Un download è già in corso. Controlla «Modelli PDF».',
+  layout_missing: 'Mancano i pesi del layout Docling. Apri «Modelli PDF» e scegli «Prepara layout».',
+  ocr_missing: 'Manca Granite Docling. In «Modelli PDF» scegli «Prepara OCR» oppure disattiva l’OCR.',
   conversion_failed: 'Lettura del PDF interrotta. Verifica che il file si apra e riprova.',
   invalid_pdf: 'Scegli un documento PDF valido.', invalid_pdf_size: 'Il PDF deve essere inferiore a 100 MB.',
   project_busy: 'Il progetto è in uso. Attendi la fine delle operazioni.',

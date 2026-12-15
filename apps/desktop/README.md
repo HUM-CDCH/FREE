@@ -56,12 +56,31 @@ decisions before deciding on the entire field. In a field containing both a
 table and other data, use a whole-field decision to finish the review.
 Open the results and decisions header to read or export an earlier version.
 
-Docling layout weights must be available locally for import. Optional OCR uses
-Granite Docling v2 2B. The PDF reader runs offline. Missing weights do not
-prevent reading existing results, reviewing evidence or exporting.
-The desktop stores an independent PDF copy. A reviewer can keep the extracted
-value, correct it or reject it. Choose the result and decision versions before
-export. Use **Esci** to suspend active work and close the application.
+## PDF models and offline work
+
+Open **Modelli PDF** in a project. **Prepara layout** offers
+[Heron](https://huggingface.co/docling-project/docling-layout-heron-101)
+(307 MB). **Prepara OCR** offers
+[Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
+(5.38 GB). Check the source, revision and size, then confirm each download.
+Repeat that action to resume an interrupted transfer. FREE verifies SHA-256
+against the bundled list before using these files. Weights live beside the
+archive, outside backups. A compatible existing Docling or Hugging Face cache
+also works. The reader itself runs offline.
+
+Select **OCR locale** for scans. If it is off, FREE identifies unread pages.
+Choose **Rileggi con OCR** to create a new source revision. Earlier jobs keep
+their own PDF and evidence. **Dettagli lettura** shows the recorded model,
+version, device and reason for CPU fallback. A compatible accelerator is used
+only if the installed runtime supports it.
+
+FREE stores an independent PDF copy. Reading, reviewing and exporting existing
+results need no weights or network. For offline extraction, supply a local
+OpenAI-compatible model and select its loopback endpoint. No extraction model
+is bundled. Choose **Estrai tutti i PDF** after approving the schema. Each
+document has independent pause, stop and resume controls. Pause waits for
+pending answers. Stop is permanent. Use **Esci** to suspend active work and
+close the application.
 
 ## Backups and recovery
 
@@ -106,9 +125,14 @@ node test/windows.mjs notray
 node --import tsx test/native-keyring.mts
 ```
 
-The last command writes a temporary synthetic key in the system keychain,
+The keyring command writes a temporary synthetic key in the system keychain,
 checks access after restart and removes the entry. No test needs an existing
 API key. Never point a test at a researcher’s archive.
+
+Run `python/.venv/Scripts/python.exe test/test_pdf.py` from `apps/desktop`
+(or `python/.venv/bin/python` on Unix). Set `FREE_TEST_WEIGHTS=1` to include
+the actual synthetic PDFs with pre-cached external models. Network attempts
+fail the test.
 
 ## Packaging
 

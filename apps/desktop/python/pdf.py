@@ -2,7 +2,10 @@
 import gc
 import json
 import os
+import re
+import stat
 import sys
+from contextlib import suppress
 from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
@@ -16,11 +19,13 @@ from docling.datamodel.base_models import ConversionStatus, InputFormat
 from docling.datamodel.pipeline_options import LayoutObjectDetectionOptions, PdfPipelineOptions
 from docling.datamodel.settings import settings
 from docling.document_converter import DocumentConverter, PdfFormatOption
+from docling.exceptions import AcceleratorDeviceNotAvailableError
 from docling.utils.accelerator_utils import decide_device
 from docling_core.transforms.deserializer.doclang import DocLangDocDeserializer
 from docling_core.transforms.serializer.plain_text import PlainTextDocSerializer, PlainTextParams
 from huggingface_hub.constants import HF_HUB_CACHE
 from kei_exp import weights
+from kei_exp.canonical import sha256_file
 from kei_exp.cut import artwork_crops, render_region
 from kei_exp.files import publish
 from kei_exp.kie.stages.ocr import inventory, unreadable_blocks
@@ -38,33 +43,80 @@ from kei_exp.transcription.vlm import DocLangPage
 OCR = "granite_docling_v2_2b"
 REPO = MODELS[OCR].repo
 DPI = 144
+OCR_FILES = ("config.json", "model.safetensors", "processor_config.json", "tokenizer.json", "chat_template.jinja")
+
+
+def _failure(error):
+    # Docling wraps some torch failures in a page status and preserves only their text.
+    if isinstance(error, torch.OutOfMemoryError):
+        return "gpu_oom"
+    if isinstance(error, AcceleratorDeviceNotAvailableError):
+        return "unsupported_device"
+    message = str(error).casefold()
+    if isinstance(error, (MemoryError, FileNotFoundError, PermissionError)) or "cpuallocator" in message:
+        return None
+    gpu = re.search(r"\b(?:cuda|mps|mpsgraph|xpu|gpu|cublas|cudnn|nvidia|hip)(?:\b|_)", message)
+    if (gpu and ("out of memory" in message or "status_alloc_failed" in message)
+            or message == "out of memory"):
+        return "gpu_oom"
+    if ("unsupported device" in message or "no kernel image" in message or
+            re.search(r"not implemented for ['\"]?(?:bfloat16|half|float16)\b", message) or
+            gpu and any(reason in message for reason in (
+                "unsupported", "not supported", "not implemented", "not currently implemented",
+                "does not support", "doesn't support", "does not have support", "could not run",
+                "not available", "unavailable", "not compiled", "not built", "invalid device",
+                "driver version is insufficient", "no nvidia driver", "initialization failed"))):
+        return "unsupported_device"
+    if error.__cause__:
+        return _failure(error.__cause__)
 
 
 def _phase(operation, *args):
-    device = decide_device("auto")
+    device = None
     try:
-        return operation(device, *args), device
+        device = decide_device("auto")
+        return operation(device, *args), device, "cpu_only" if device == "cpu" else None
     except Exception as error:
-        message = str(error).lower()
-        if device == "cpu" or not (isinstance(error, torch.OutOfMemoryError) or any(
-                reason in message for reason in ("out of memory", "not implemented for", "no kernel image",
-                                                  "unsupported device", "not supported on mps"))):
+        if device == "cpu":
+            raise
+        reason = _failure(error)
+        if not reason:
             raise
     # Release the failed pipeline and its traceback before allocating a CPU copy.
     gc.collect()
-    backend = getattr(torch, device.split(":")[0], None)
-    if hasattr(backend, "empty_cache"):
-        backend.empty_cache()
-    return operation("cpu", *args), "cpu"
+    if device:
+        # A driver failure can make even cache cleanup unavailable.
+        with suppress(AttributeError, RuntimeError, AssertionError, OSError):
+            getattr(torch, device.split(":")[0]).empty_cache()
+    return operation("cpu", *args), "cpu", reason
+
+
+def _layout_dir(layout):
+    # Match PageBoundPipeline's weights.local and Docling's explicit artifacts fallback.
+    root = Path(settings.artifacts_path or settings.cache_dir / "models" / version("docling"))
+    spec = layout.model_spec.get_engine_config(layout.engine_options.engine_type)
+    return root / spec.repo_id.replace("/", "--")
+
+
+def _version(folder, files):
+    if folder.parent.name == "snapshots" and re.fullmatch("[0-9a-f]{40}", folder.name):
+        return folder.name
+    return "sha256:" + fingerprint({name: sha256_file(folder / name) for name in files})
+
+
+def _info(model, revision, device, reason):
+    info = {"model": model, "version": revision, "device": device}
+    if reason:
+        info["fallback"] = reason
+    return info
 
 
 def _layout_weights():
-    root = Path(settings.artifacts_path or settings.cache_dir / "models" / version("docling"))
     layout = LayoutObjectDetectionOptions.from_preset(DEFAULT_LAYOUT_MODEL)
-    if not all((root / layout.model_spec.repo_id.replace("/", "--") / name).is_file()
-               for name in weights._LAYOUT_FILES):
+    folder = _layout_dir(layout)
+    if not all((folder / name).is_file() for name in weights._LAYOUT_FILES):
         raise FileNotFoundError("layout_missing")
-    table_path = root / weights.TableStructureModel._model_repo_folder
+    table_path = folder.parent / weights.TableStructureModel._model_repo_folder
     tables = all((table_path / name).is_file() for name in weights._TABLE_FILES)
     return layout, tables
 
@@ -73,7 +125,7 @@ def _layout(device, pdf, source):
     layout, tables = _layout_weights()
     options = PdfPipelineOptions(do_ocr=False, force_backend_text=True, do_table_structure=tables,
         accelerator_options=AcceleratorOptions(device=device),
-        layout_options=layout)
+        layout_options=layout, artifacts_path=_layout_dir(layout).parent)
     try:
         converter = DocumentConverter(format_options={InputFormat.PDF:
             PdfFormatOption(pipeline_cls=PageBoundPipeline, pipeline_options=options)})
@@ -116,13 +168,56 @@ def _weights():
     root = Path(HF_HUB_CACHE) / ("models--" + folder)
     revision = root / "refs" / "main"
     snapshots = root / "snapshots"
-    paths = [snapshots / revision.read_text().strip()] if revision.is_file() else list(snapshots.glob("*"))
     if settings.artifacts_path and (Path(settings.artifacts_path) / folder).is_dir():
         paths = [Path(settings.artifacts_path) / folder]
-    files = ("config.json", "model.safetensors", "processor_config.json", "tokenizer.json", "chat_template.jinja")
-    if len(paths) != 1 or not all((paths[0] / name).is_file() for name in files):
+    elif revision.is_file():
+        commit = revision.read_text().strip()
+        if not re.fullmatch("[0-9a-f]{40}", commit):
+            raise FileNotFoundError("ocr_missing")
+        paths = [snapshots / commit]
+    else:
+        paths = list(snapshots.glob("*"))
+    if len(paths) != 1 or not all((paths[0] / name).is_file() for name in OCR_FILES):
         raise FileNotFoundError("ocr_missing")
     return paths[0]
+
+
+def _verified(folder, files):
+    # Docling can also load TableFormer from a sibling folder. Managed snapshots are closed sets.
+    try:
+        for path in (folder.parent.parent, folder.parent, folder):
+            if not path.is_dir(follow_symlinks=False) or path.is_junction():
+                return False
+        if set(folder.parent.iterdir()) != {folder}:
+            return False
+        names = {path.name for path in folder.iterdir() if not path.name.endswith(".part")}
+        if names != {item["name"] for item in files}:
+            return False
+        for item in files:
+            info = (folder / item["name"]).lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != item["size"]:
+                return False
+        return all(sha256_file(folder / item["name"]) == item["sha256"] for item in files)
+    except OSError:
+        return False
+
+
+def _select(local, kind):
+    if local:
+        root = Path(local["root"])
+        package = local["models"][kind]
+        revision = package["revision"]
+        name = (REPO.replace("/", "--") if kind == "ocr"
+                else _layout_dir(LayoutObjectDetectionOptions.from_preset(DEFAULT_LAYOUT_MODEL)).name)
+        folder = root / revision / name
+        if (root.is_absolute() and re.fullmatch("[0-9a-f]{40}", revision)
+                and name == package["repo"].replace("/", "--") and _verified(folder, package["files"])):
+            return folder, revision
+    folder = _weights() if kind == "ocr" else _layout_dir(_layout_weights()[0])
+    # A legacy setting pointing back into a failed managed snapshot must not bypass verification.
+    if local and folder.resolve().is_relative_to(root.resolve()):
+        raise FileNotFoundError(kind + "_missing")
+    return folder, None
 
 
 def _recognize(device, pdf, native, regions, path):
@@ -185,22 +280,36 @@ def _recognize(device, pdf, native, regions, path):
     return native
 
 
-def convert(pdf: Path, run: Path, ocr: bool = False) -> dict:
+def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None) -> dict:
+    folder, layout_revision = _select(local, "layout")
     with PdfPages(pdf) as pages:
         if not 1 <= pages.count <= 2000:
             raise ValueError("Invalid page count")
         for number in range(1, pages.count + 1):
             check_render_size(*pages.page(number).render_size(DPI), number, DPI)
-    path = _weights() if ocr else None
+    path, ocr_revision = _select(local, "ocr") if ocr else (None, None)
     execution = Execution(pdf=pdf, transcriber="native", model=None, repo=None, url=None, cut="none",
         layout_model=DEFAULT_LAYOUT_MODEL, crop_dpi=None, max_image_size=None, max_output_tokens=None,
         stream=False, pages=None, debug_dir=None, result_dir=run / "result", page_source="pdf", ingest_dir=None)
     source = Source.of(execution)
-    (native, regions, tables), layout_device = _phase(_layout, pdf, source)
-    summary = {"layout": {"model": DEFAULT_LAYOUT_MODEL, "device": layout_device}, "ocr": None}
+    layout_version = layout_revision or _version(folder, weights._LAYOUT_FILES)
+    # PageBoundPipeline consults the global setting. Scope it to layout only, including a CPU retry.
+    previous = settings.artifacts_path
+    try:
+        settings.artifacts_path = folder.parent
+        (native, regions, tables), device, reason = _phase(_layout, pdf, source)
+    finally:
+        settings.artifacts_path = previous
+    summary = {"layout": _info(DEFAULT_LAYOUT_MODEL, layout_version, device, reason), "ocr": None}
+    revision = None
     if regions and path:
-        native, device = _phase(_recognize, pdf, native, regions, path)
-        summary["ocr"] = {"model": REPO, "device": device}
+        # Recognition replaces entries in the page list. A failed attempt must not change its retry input.
+        def recognize(device):
+            return _recognize(device, pdf, replace(native, pages=native.pages.copy()), regions, path)
+
+        revision = ocr_revision or _version(path, OCR_FILES)
+        native, device, reason = _phase(recognize)
+        summary["ocr"] = _info(REPO, revision, device, reason)
         execution = replace(execution, transcriber="hybrid", model=OCR, repo=REPO, crop_dpi=DPI,
                             ocr_regions=tuple(region for region, _, _ in regions))
     elif regions:
@@ -210,7 +319,8 @@ def convert(pdf: Path, run: Path, ocr: bool = False) -> dict:
 
     manifest = write_result(native, execution, inventory(list(source.sizes), None, None), source,
                             ingest_digest=None, directory=run / "result")
-    manifest.recipe.update(desktop=1, table_structure=tables, ocr_revision=path.name if summary["ocr"] else None)
+    manifest.recipe.update(desktop=1, table_structure=tables, layout_revision=layout_version,
+                           ocr_revision=revision)
     manifest.recipe["versions"].update(transformers=version("transformers"), torch=version("torch"))
     manifest.fingerprint = fingerprint(manifest.recipe)
     manifest.effective.update(summary)
@@ -221,18 +331,18 @@ def convert(pdf: Path, run: Path, ocr: bool = False) -> dict:
 
 if __name__ == "__main__":
     from kei_exp.pagefile import load_result
-    from kei_exp.canonical import sha256_file
     try:
         request = json.loads(sys.stdin.readline())
-        _layout_weights()
-        if request["ocr"]:
-            _weights()
+        local = request.get("local")
         if "pdf" in request:
             pdf, run = Path(request["pdf"]), Path(request["run"])
-            info = convert(pdf, run, request["ocr"])
+            info = convert(pdf, run, request["ocr"], local=local)
             checked = load_result(run / "result", source_sha256=sha256_file(pdf))
             print(json.dumps({**info, "generation": checked.manifest.generation, "digest": checked.manifest.digest}))
         else:
+            _select(local, "layout")
+            if request["ocr"]:
+                _select(local, "ocr")
             print(json.dumps({"ready": True}))
     except Exception as error:
         reason = str(error) if str(error) in ("layout_missing", "ocr_missing") else "conversion_failed"

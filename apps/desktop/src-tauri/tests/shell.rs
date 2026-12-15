@@ -141,6 +141,8 @@ fn operations() {
     for name in [
         "state",
         "weights",
+        "downloadWeights",
+        "cancelDownload",
         "review",
         "keyring",
         "addConnection",

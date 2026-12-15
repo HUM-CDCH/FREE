@@ -150,7 +150,7 @@ export async function complete(config: ModelConfig, request: Request, signal?: A
   validateConfig(config)
   // Keep the exact native constraints in the prompt and the Python validator.
   const schema = format(request.schema)
-  const decoding = config.providerId === 'openai-compatible' ? schema : format(schema, true)
+  const decoding = format(schema, true)
   try {
     signal?.throwIfAborted()
     const { max_tokens } = request

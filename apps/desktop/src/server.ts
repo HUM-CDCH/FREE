@@ -8,6 +8,7 @@ import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
 import { Library } from './library.ts'
+import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
 import { complete } from './transport.ts'
@@ -17,6 +18,7 @@ import { access } from './vault.ts'
 import { Workspace } from './workspace.ts'
 
 const [profile, python, scripts, source] = process.argv.slice(2)
+const preparation = new Preparation(profile + '-models')
 const shutdown = new AbortController()
 const inherited = ['PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
   'TMP', 'TEMP', 'TMPDIR', 'XDG_CACHE_HOME', 'LANG', 'LC_ALL', 'DOCLING_ARTIFACTS_PATH',
@@ -48,7 +50,7 @@ function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.
       } catch { /* Python diagnostics are private. */ }
       reject(Error('conversion_failed'))
     })
-    child.stdin!.on('error', () => child.kill('SIGKILL')).end(JSON.stringify(request) + '\n')
+    child.stdin!.on('error', () => child.kill('SIGKILL')).end(JSON.stringify({ ...request, local: preparation.local }) + '\n')
   })
 }
 
@@ -74,7 +76,7 @@ function open(db: DatabaseSync, profile: string) {
       return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]))
     }, child, validator(document))
   })
-  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, ocr => pdf({ ocr }, ready), shutdown.signal)
+  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, ocr => pdf({ ocr }, ready), shutdown.signal, preparation)
   return app.call.bind(app)
 }
 
@@ -83,7 +85,7 @@ const errors = new Set([
   'archive_busy', 'restart_required', 'recovery_required',
   'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'model_not_found', 'incompatible_schema',
-  'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
+  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
   'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction',

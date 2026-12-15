@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
 import { strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
 import Advice from './Advice.tsx'
+import Models, { Details } from './Models.tsx'
 import Editor, { fieldTypes } from './Editor.tsx'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
@@ -48,11 +49,11 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
 }
 
 function Board({ projectId }: { projectId: string }) {
-  const { data: { jobs, schemas, sources, roles }, busy, work, connect } = useSession()
+  const { data: { jobs, schemas, sources, roles, preparation }, busy, work, connect } = useSession()
   const [reading, setReading] = useState(!!jobs.length)
   const [schemaId, setSchema] = useState(''), [jobId, setJob] = useState(''), [sourceId, setSource] = useState('')
   const [ocr, setOcr] = useState(false), [stop, setStop] = useState(false)
-  const [dialog, open] = useState<'new' | 'chat' | SavedSchemaDefinition>()
+  const [dialog, open] = useState<'new' | 'chat' | 'models' | SavedSchemaDefinition>()
   const [send, setSend] = useState<Send>(), [mark, setMark] = useState<Mark>()
   const schema = schemas.find(s => s.id === schemaId) ?? schemas.at(-1)
   const definition = schema?.definition as SavedSchemaDefinition | undefined
@@ -113,6 +114,7 @@ function Board({ projectId }: { projectId: string }) {
         <button className="wide" disabled={!!busy} onClick={() => importFiles()}>
           <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20"><path d="M10 13V3m-5 5 5-5 5 5M3 12v5h14v-5"/></svg>Importa PDF</button>
         <label className="check"><input type="checkbox" checked={ocr} onChange={e => setOcr(e.target.checked)}/>OCR locale</label>
+        <button disabled={!!busy} onClick={() => open('models')}>Modelli PDF{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}</button>
       </section>
       <nav aria-label="Documenti del progetto">
         {sources.map(s => <button key={s.id} aria-pressed={s.id === pdfId} title={s.name} onClick={() => {
@@ -165,6 +167,7 @@ function Board({ projectId }: { projectId: string }) {
         <hr/>
         <h3>Modello di estrazione</h3>
         <button className="endpoint" onClick={connect}>{target ? <><strong>{target.model}</strong><small>{target.baseUrl}</small></> : 'Configura una connessione'}</button>
+        {source && <Details info={source.info}/>}
         {source && !!source.info.incompletePages.length && <div className="stack warning">Pagine incomplete · {source.info.incompletePages.join(', ')}
           <button onClick={() => work('Lettura con OCR…', async () => {
             await call('weights',{ocr:true})
@@ -192,7 +195,8 @@ function Board({ projectId }: { projectId: string }) {
         <Review key={job.id} job={job} mark={setMark}/>
       </>}
     </aside>
-    {dialog === 'chat' ? <Dialog title="Chat e suggerimenti" close={() => open(undefined)}>
+    {dialog === 'models' ? <Dialog title="Modelli PDF" close={() => open(undefined)}><Models/></Dialog> :
+      dialog === 'chat' ? <Dialog title="Chat e suggerimenti" close={() => open(undefined)}>
       <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
     </Dialog> : dialog && <Dialog title={dialog === 'new' ? 'Nuovo schema' : 'Modifica schema'} close={() => open(undefined)}>
       <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}

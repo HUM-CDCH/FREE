@@ -123,7 +123,7 @@ for (const [act, msg] of [
     assert.equal(seen.length, 1)
   })
 }
-test('OpenAI uses a closed wire schema while keeping the exact tuple instructions and literal field names', async (t) => {
+test('Both API transports use a closed wire schema while keeping the exact tuple instructions and literal field names', async (t) => {
   const tuple = {
     type: 'array',
     prefixItems: [{ type: 'string', enum: ['label1', 'label2'] }, { type: ['string', 'null'] }],
@@ -173,7 +173,8 @@ test('OpenAI uses a closed wire schema while keeping the exact tuple instruction
   assert.deepEqual(p['x-free-hidden'], { type: 'string', enum: ['rows'] })
   assert(sent.body.messages[0].content.includes(JSON.stringify(tuple)))
   await complete(config, { ...request, schema })
-  assert.deepEqual(sent.body.response_format.json_schema.schema.properties.places.items, tuple)
+  assert.deepEqual(sent.body.response_format.json_schema.schema.properties, p)
+  assert(sent.body.messages[0].content.includes(JSON.stringify(tuple)))
 })
 test('a provider response alone cannot confirm a successful probe', async (t) => {
   action = null

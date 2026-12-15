@@ -173,6 +173,8 @@ fn forwarded(method: &str) -> bool {
         method,
         "state"
             | "weights"
+            | "downloadWeights"
+            | "cancelDownload"
             | "review"
             | "keyring"
             | "addConnection"
