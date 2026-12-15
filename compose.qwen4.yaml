@@ -1,0 +1,64 @@
+# Opt-in after compose.gpu.yaml: the instruction model runs as Qwen/Qwen4-35B-A3B-FP8 (a mixture of experts with
+# about 3B active parameters) on vLLM's qwen4 image, under the same service name, so every client address stays the
+# same. This is the reasoning server the DGX Spark deployment runs; compose.nvfp4.yaml remains its rollback.
+# Unlike the other servers it runs code from the model repository (--trust-remote-code: the Qwen4 tokenizer, chat
+# encoding, processor and tool-call detector), bounded by the commit and image digest pinned here
+# (docs/adr/0010-serve-extraction-models-from-vllm.md, amendment of 2026-12-07).
+services:
+  extraction_model:
+    image: vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
+    environment:
+      VLLM_USE_RUST_FRONTEND: "1"
+    command: !override
+      - Qwen/Qwen4-35B-A3B-FP8
+      - --revision
+      - 4d35041fcd017a5608bd83bb65388757919d029c
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --language-model-only
+      - --trust-remote-code
+      - --enable-prefix-caching
+      - --tensor-parallel-size
+      - "1"
+      - --max-model-len
+      - "32768"
+      - --max-num-seqs
+      - "2"
+      - --disable-flashinfer-autotune
+      - --attention-config.indexer_kv_dtype
+      - fp8
+      - --kv-cache-dtype
+      - fp8
+      - --gpu-memory-utilization
+      - "0.62"
+      # OpenAI-compatible tool calls, as the Pi coding agent sends them; Qwen4's own reasoning parser.
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen4
+      - --reasoning-parser
+      - qwen4
+      - --default-chat-template-kwargs
+      - '{"enable_thinking":false}'
+      - --speculative-config
+      - '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+
+  parsing_service:
+    environment:
+      KEI_EXTRACT_MODEL: Qwen/Qwen4-35B-A3B-FP8
+
+  parsing_worker:
+    environment:
+      KEI_EXTRACT_MODEL: Qwen/Qwen4-35B-A3B-FP8
+      # This server keeps vLLM's arrival-order scheduling (no --scheduling-policy priority), so the worker sends a
+      # call's priority to NuExtract only.
+      KEI_PRIORITY_URLS: "${KEI_PRIORITY_URLS-http://nuextract_model:8000/v1/chat/completions}"
+
+  studio:
+    environment:
+      FREE_DEPLOYMENT_INSTRUCT_MODEL: Qwen/Qwen4-35B-A3B-FP8
+
+  eval_watcher:
+    environment:
+      KEI_EXTRACT_MODEL: Qwen/Qwen4-35B-A3B-FP8

@@ -6,14 +6,14 @@ import { expect, test, type Page } from '@playwright/test'
 import { STUDIO_BOOT_HEADER } from '../shared/studioBoot.js'
 import { plantedKey } from '../test/support/plantedKey.js'
 import { E2E_ORIGIN, e2eStudioPath } from './auth.js'
-import { prepareInteractiveDocument, type InteractiveDocument } from './interactiveStack.js'
+import { openRailView, workspaceRail } from './rail.js'
+import { EDIT_INTENT, prepareInteractiveDocument, RENAME_TITLE, type InteractiveDocument } from './interactiveStack.js'
 import { killStudio } from './studioRestart.js'
 
 // One restartable Studio (playwright.recovery.config.ts): the specs kill it under an open page, one at a time.
 test.describe.configure({ mode: 'serial' })
 
 const TEMPLATE = '{"_description":"One catalogue entry.","heading":"string","year_of_record":"integer"}'
-const RENAME_TITLE = '{"fields":{"title":{"name":"heading","type":"string","removed":false},"year":{"name":"year","type":"integer","removed":false}},"additions":[]}'
 const STILL_WORKING = (instruction: string) => `Still working on an earlier request: “${instruction}”`
 const pathOf = (url: string) => new URL(url).pathname
 
@@ -26,17 +26,19 @@ test.afterEach(async () => {
 })
 
 async function regenerate(page: Page, instruction: string) {
-  await page.getByRole('button', { name: 'Schema actions' }).click()
+  // The menu is the Template view's; a message sent from it has returned the rail to the chat.
+  await openRailView(page, 'Template')
+  await page.getByRole('button', { name: 'Template actions' }).click()
   await page.getByRole('menuitem', { name: 'Regenerate from the document…' }).click()
   const dialog = page.getByRole('dialog', { name: 'Regenerate from the document' })
   const input = dialog.getByPlaceholder(/Add a generation instruction/)
   await input.fill(instruction)
   await input.press('Enter')
-  await dialog.getByRole('button', { name: /Regenerate schema/ }).click()
+  await dialog.getByRole('button', { name: /Regenerate template/ }).click()
 }
 
 async function requestEdit(page: Page, instruction: string) {
-  const input = page.getByPlaceholder('Describe a change to the schema…')
+  const input = page.getByPlaceholder(/^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/)
   await input.fill(instruction)
   await input.press('Enter')
 }
@@ -58,6 +60,7 @@ test('a Studio restart with the page open resends the keys, and the recovered ge
   stack = await prepareInteractiveDocument(page, { hasKey: true, key })
   const requests = recordApiRequests(page)
   await stack.open()
+  await openRailView(page, 'Template')
   // Two held replies: the call the dead Studio made, and the recovered step's call on the new one.
   stack.model.reply({ text: TEMPLATE, hold: true }, { text: TEMPLATE, hold: true })
 
@@ -81,6 +84,8 @@ test('a Studio restart with the page open resends the keys, and the recovered ge
   expect(recovered.authorization === `Bearer ${key}`, 'the recovered call carried the resent key').toBe(true)
   stack.model.release()
 
+  // The restarted dev server reloads the page, which lands on the chat; the template's fields are in its view.
+  await openRailView(page, 'Template')
   await expect(page.getByText('heading', { exact: true }).first()).toBeVisible({ timeout: 60_000 })
   await expect.poll(revisionCount, { timeout: 30_000 }).toBe(2)
   await expect(page.getByRole('alert')).toHaveCount(0)
@@ -90,10 +95,11 @@ test('a Studio restart between two polls: the reloaded page sees the new boot ID
   const key = plantedKey()
   stack = await prepareInteractiveDocument(page, { hasKey: true, key })
   await stack.open()
-  stack.model.reply({ text: RENAME_TITLE, hold: true }, { text: RENAME_TITLE, hold: true })
+  await openRailView(page, 'Template')
+  stack.model.reply(EDIT_INTENT, { ...RENAME_TITLE, hold: true }, EDIT_INTENT, { ...RENAME_TITLE, hold: true })
 
   await requestEdit(page, 'Rename title to heading')
-  const first = await stack.model.waitForCall(1, 30_000)
+  const first = await stack.model.waitForCall(2, 30_000)
   expect(first.authorization === `Bearer ${key}`, 'the first call carried the key').toBe(true)
 
   // The reloaded page polls the running proposal; every poll answers with the Studio process's boot ID.
@@ -105,7 +111,8 @@ test('a Studio restart between two polls: the reloaded page sees the new boot ID
   // The workspace finishes loading its document before Studio goes: a load cut mid-way is the page's bounded
   // "could not be opened" failure, which is not what this spec is about.
   await expect(page.getByText('/ 6', { exact: true })).toBeVisible({ timeout: 20_000 })
-  await expect(page.getByText('title', { exact: true }).first()).toBeVisible({ timeout: 20_000 })
+  // Its template too: the chat's Template line counts the loaded template's fields.
+  await expect(workspaceRail(page).getByRole('button', { name: /^Open template: [1-9]\d* fields?/ })).toBeVisible({ timeout: 20_000 })
   await page.waitForTimeout(3_000) // the PDF worker and the rest of the document's loads (the polls never go idle)
   const requests = recordApiRequests(page)
 
@@ -120,11 +127,12 @@ test('a Studio restart between two polls: the reloaded page sees the new boot ID
   expect(rebooted.headers()[STUDIO_BOOT_HEADER.toLowerCase()]).not.toBe(firstBoot)
   await expect.poll(() => requests.includes('PUT /api/model-keys'), { timeout: 20_000 }).toBe(true)
 
-  const recovered = await stack.model.waitForCall(2, 90_000)
+  const recovered = await stack.model.waitForCall(4, 90_000)
   expect(recovered.authorization === `Bearer ${key}`, 'the recovered call carried the resent key').toBe(true)
   stack.model.release()
 
   await expect(page.getByRole('button', { name: 'Apply changes' })).toBeVisible({ timeout: 60_000 })
+  await openRailView(page, 'Template')
   await expect(page.getByText('heading', { exact: true }).first()).toBeVisible()
 })
 
@@ -152,6 +160,7 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   const refusal = { status: 401, body: '{"error":"{{authorization}}"}', headers: echo }
   stack = await prepareInteractiveDocument(page, { hasKey: false })
   await stack.open()
+  await openRailView(page, 'Template')
 
   // The key is typed into the Model Configuration page for the scripted connection: the page probes with it (the
   // provider refuses the first probe, echoing the key back) and hands it to Studio; the configuration itself records
@@ -184,15 +193,17 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   expect(keyedProbes.length).toBeGreaterThanOrEqual(2)
   for (const probe of keyedProbes) expect(probe.authorization === `Bearer ${key}`, 'every probe after the key was typed carried it').toBe(true)
 
-  // An edit proposal on the seeded schema (whose field IDs the scripted envelope names): refused once, then proposed
-  // and discarded.
-  stack.model.reply(refusal, { text: RENAME_TITLE, headers: echo })
+  // Both requests classify as edits. The first proposal is refused and the second can be applied.
+  const classifyEdit = { ...EDIT_INTENT, headers: echo }
+  stack.model.reply(classifyEdit, refusal, classifyEdit, { ...RENAME_TITLE, headers: echo })
   await requestEdit(page, 'Rename title to heading')
   await expect(page.getByText(/^(Request failed|Error):/).first()).toBeVisible({ timeout: 30_000 })
   await requestEdit(page, 'Rename title to heading')
   await expect(page.getByRole('button', { name: 'Apply changes' })).toBeVisible({ timeout: 30_000 })
-  expect(stack.model.calls()).toHaveLength(2)
-  // The proposal stays open: Discard would delete its history before the sweep inspects it.
+  expect(stack.model.calls()).toHaveLength(4)
+  // Apply releases proposal ownership and preserves its workflow for the sweep; Discard would delete that history.
+  await page.getByRole('button', { name: 'Apply changes' }).click()
+  await expect.poll(revisionCount, { timeout: 20_000 }).toBe(2)
 
   // A generation: refused once (a new operation follows), then answered.
   stack.model.reply(refusal, { text: TEMPLATE, headers: echo })
@@ -200,8 +211,8 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   await expect(page.getByRole('alert').filter({ hasText: 'Regeneration failed' })).toBeVisible({ timeout: 30_000 })
   await regenerate(page, 'Catalog entries')
   await expect(page.getByText('heading', { exact: true }).first()).toBeVisible({ timeout: 30_000 })
-  await expect.poll(revisionCount, { timeout: 20_000 }).toBe(2)
-  expect(stack.model.calls()).toHaveLength(4)
+  await expect.poll(revisionCount, { timeout: 20_000 }).toBe(3)
+  expect(stack.model.calls()).toHaveLength(6)
 
   // A Batch Schema Suggestion over one document: refused once, then answered. A lone source needs no merge call.
   stack.model.reply(refusal, { text: TEMPLATE, headers: echo })
@@ -225,7 +236,7 @@ test('a planted key reaches no pg_dump, data volume or Studio log after a genera
   expect((await suggestion()).proposal).not.toBeNull()
 
   // Every model call carried the key, which is the only place it belongs on the server side of this test.
-  expect(stack.model.calls()).toHaveLength(6)
+  expect(stack.model.calls()).toHaveLength(8)
   for (const call of stack.model.calls()) expect(call.authorization === `Bearer ${key}`, 'every model call carried the key').toBe(true)
 
   // The operations whose history the sweep must see: both edits (the refused one is a typed failure in a SUCCESS

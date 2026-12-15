@@ -116,9 +116,9 @@ services:
     profiles: ["eval"]
     init: true
     environment:
-      # The application principal, the same one Studio migrates with: the
-      # watcher reads projects and writes only evaluationRound.
-      DATABASE_URL: "postgresql://postgres:${FREE_POSTGRES_PASSWORD:-postgres}@db:5432/free"
+      # DATABASE_URL comes from the overlay: Studio's restricted runtime role,
+      # never the administrative one. The watcher reads projects and writes
+      # only evaluationRound.
       KEI_RUNS: /app/runs
       KEI_EXTRACT_URL: "${KEI_EXTRACT_URL:-http://extraction_model:8000/v1/chat/completions}"
       KEI_EXTRACT_MODEL: "${KEI_EXTRACT_MODEL:-Qwen/Qwen3.8-27B-FP8}"
@@ -138,8 +138,10 @@ services:
       - parsing-runs:/app/runs
       - parsing-models:/models
       - eval-out:/app/eval-out
+    # A healthy Studio has finished the migrations the watcher's first query
+    # reads; the launcher stops the watcher with Studio before migrating.
     depends_on:
-      db:
+      studio:
         condition: service_healthy
     networks:
       - app
@@ -155,6 +157,8 @@ services:
       NODE_ENV: production
       # Parsing and extraction use the service built from this checkout.
       KEI_EXP_URL: http://parsing_service:8001
+      # Deadline calibration starts conservatively for a standalone OCR server. GPU/model overlays match its capacity.
+      FREE_PARSING_OCR_PARALLEL: "${OCR_MAX_NUM_SEQS:-1}"
       STUDIO_ORIGIN: "${STUDIO_ORIGIN:-https://localhost:8443}"
       STUDIO_BASE_PATH: "${STUDIO_BASE_PATH:-/free}"
       FREE_STUDIO_PROXY: trusted-proxy
@@ -164,9 +168,6 @@ services:
       # on this server's own CLI login and billing, so none is enabled unless
       # the operator sets it; the development overlay enables both.
       FREE_DEPLOYMENT_CLI_PROVIDERS: "${FREE_DEPLOYMENT_CLI_PROVIDERS:-}"
-      # `unified` admits new Catalog Extractions on the unified Catalog method; unset keeps the legacy generic and
-      # recipe Catalog. Set it only after the unified method passes a held-out evaluation (docs/operations/deployment.md).
-      FREE_CATALOG_METHOD: "${FREE_CATALOG_METHOD:-}"
       # Developer-only evaluation: `1` exposes the read-only round panel and
       # (with the production launcher) starts the eval_watcher profile.
       FREE_DEVELOPER_EVAL: "${FREE_DEVELOPER_EVAL:-}"
@@ -227,7 +228,7 @@ services:
     environment:
       PHOENIX_WORKING_DIR: /mnt/data
     ports:
-      - "127.0.0.1:6006:6006"
+      - "127.0.0.1:${FREE_PHOENIX_PORT:-6006}:6006"
     volumes:
       - phoenix-data:/mnt/data
     networks:
@@ -246,8 +247,9 @@ volumes:
 
 networks:
   app:
-  # Fixed subnet: it is the FREE_STUDIO_PROXY_ADDRESS trust block above.
+  # Fixed subnet: it is the FREE_STUDIO_PROXY_ADDRESS trust block above. A second stack on
+  # the same host sets FREE_PROXY_SUBNET_PREFIX (and FREE_PHOENIX_PORT) so neither takes the other's.
   proxy:
     ipam:
       config:
-        - subnet: 172.30.0.0/24
+        - subnet: "${FREE_PROXY_SUBNET_PREFIX:-172.30.0}.0/24"

@@ -22,7 +22,7 @@ import { suggestionResearcherStore } from '../test/support/suggestionWorkflow.js
 import { deploymentModels } from './_deployment_models.js'
 import { generateSchemaWithModel } from './_schema_suggestion.js'
 import { createModelKeyCache } from './_model_keys.js'
-import { generateSchemaEditJson, proposeSchemaEdit } from './_schema_edit.js'
+import { proposeSchemaEdit } from './_schema_edit.js'
 import { registerSchemaEditWorkflow, type SchemaEditPorts } from './_schema_edit_workflow.js'
 import { registerSchemaGenerationWorkflow, type SchemaGenerationPorts } from './_schema_generation_workflow.js'
 import { createPostEditSchema } from './edit_schema.js'
@@ -35,7 +35,8 @@ const packages = createCanonicalPackageStore(join(scratch, 'packages'))
 const schemas = testSchemas()
 const scopes: InteractiveScope[] = []
 const TEMPLATE = '{"_description":"One catalogue entry.","title":"string"}'
-const ENVELOPE = '{"fields":{},"additions":[]}'
+// The seeded base schema, unchanged: an edit that proposes nothing.
+const ENVELOPE = '{"_description":"One catalogue entry."}'
 const PROPOSED = { status: 'proposed', fields: {}, additions: [], issues: [] }
 
 let server: ScriptedModelServer
@@ -50,10 +51,10 @@ const generationPorts: SchemaGenerationPorts = {
 const editPorts: SchemaEditPorts = {
   steps: dbosSteps,
   readSchemaTree: (schemaId, revisionId) => worker.readSchemaRevisionTree(schemaId, revisionId),
-  readMarkdown: (id) => worker.readRevisionMarkdown(id),
+  readSource: (id) => worker.readRevisionSchemaSource(id),
   propose: proposeSchemaEdit,
-  generateJson: (caller, prompt, temperature, signal, target) =>
-    generateSchemaEditJson(caller, prompt, temperature, signal, target, { keys, keyWaitMs: 400, deployment: deploymentModels({}) }),
+  generate: (caller, input) =>
+    generateSchemaWithModel(caller, input, undefined, { keys, keyWaitMs: 400, deployment: deploymentModels({}) }),
 }
 
 type Base = { extractionSchemaId: string; schemaRevisionId: string }
@@ -142,6 +143,7 @@ beforeAll(async () => {
   server = await startScriptedModelServer()
   await launchStudioDbos({
     databaseUrl: url,
+    keiDatabaseUrl: url,
     ...schemas,
     register: () => {
       registerSchemaGenerationWorkflow(() => generationPorts)
@@ -181,7 +183,7 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     expect(listed).toEqual([{
       kind: 'generation', workflowId, operationId: workflowId.slice('suggestion:'.length), status: 'SUCCEEDED',
       instruction: 'Catalog entries', createdAt: expect.any(String), failure: null, baseSchemaRevisionId: null,
-      template: { _description: 'One catalogue entry.', title: 'string' }, sourceCoverage: { complete: true },
+      template: { _description: 'One catalogue entry.', title: 'string' }, fieldDescriptions: [], sourceCoverage: { complete: true },
     }])
     expect(await operations(scope.accountId, scope.projectContextId, base.extractionSchemaId)).toEqual([])
   })
@@ -213,7 +215,7 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     const ids: string[] = []
     for (const target of [base, base, base, other]) {
       const operationId = randomUUID()
-      server.reply({ text: ENVELOPE })
+      server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
       const response = await propose(scope, target, operationId)
       expect(response.status).toBe(200)
       await expect(response.json()).resolves.toEqual(PROPOSED)
@@ -241,7 +243,7 @@ describe('GET and DELETE /api/model-operations on PostgreSQL', () => {
     const ids: string[] = []
     for (let i = 0; i < 2; i += 1) {
       const operationId = randomUUID()
-      server.reply({ text: ENVELOPE })
+      server.reply({ text: '{"intent":"edit"}' }, { text: ENVELOPE })
       expect((await propose(scope, base, operationId)).status).toBe(200)
       ids.push(`edit:${operationId}`)
     }

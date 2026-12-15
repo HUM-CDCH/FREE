@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { stableJson } from 'db'
-import { schemaNodesToZod, type SchemaNode } from './schema.js'
-import { blockForAnchor, tableForAnchor, type ParsedDocument } from './parsed-document.js'
+import { schemaNodesToZod, schemaPathNames, isRecord, type SchemaNode } from './schema.js'
+import { anchorText, type ParsedDocument } from './parsed-document.js'
 import type { DurableValue } from './durable-contract.js'
 
 /** Immutable examples contain source material, not just application IDs. Links
@@ -13,24 +13,26 @@ export function correctionSourceContext(document: ParsedDocument, markdown: stri
   const excerpts=selected.flatMap(link=> {
     const anchor=document.evidence_index.anchors.find(each=>each.anchor_id===link.anchorId)
     if(!anchor)return []
-    let text: string | undefined
-    if(anchor.kind==='text') {
-      const block=blockForAnchor(document,anchor)
-      if(block && 'text' in block)text=block.text
-      else if(block?.kind==='list')text=block.items.join('\n')
-    } else text=tableForAnchor(document,anchor)?.cells.find(cell=>cell.cell_id===anchor.cell_id)?.text
+    const text=anchorText(document,anchor)
     return text===undefined?[]:[{anchorId:link.anchorId,occurrenceIds:link.occurrenceIds,text}]
   })
   return {
     source:excerpts.length?{scope:evidence.length?'correction-anchors':'model-anchors',excerpts}:{scope:'document',text:markdown},
-    correctionEvidence:evidence,modelEvidence:value.evidence,modelGrounding:value.grounding,
+    // Display locations and value marks never enter correction guidance.
+    correctionEvidence:evidence,modelEvidence:value.evidence.map(link=> {
+      if(!('location' in link.producer)&&!('value_boxes_pt' in link.producer)&&!('alternative_boxes_pt' in link.producer))return link
+      const {location:_location,value_boxes_pt:_boxes,alternative_boxes_pt:_altBoxes,...producer}=link.producer as typeof link.producer&{location?:unknown;value_boxes_pt?:unknown;alternative_boxes_pt?:unknown}
+      return {...link,producer}
+    }),modelGrounding:value.grounding,
   }
 }
 
 /** Names are presentation. Identity and meaning/type/constraints determine
- * compatibility; reinterpreting a field deliberately changes this digest. */
+ * compatibility; reinterpreting a field deliberately changes this digest. A suggested note never reaches
+ * extraction, so it counts as no note. */
 export function fieldMeaning(node: SchemaNode): string {
-  const { id: _id, name: _name, children, ...meaning } = node
+  const { id: _id, name: _name, children, descriptionSource, recordIdentity: _recordIdentity, ...meaning } = node
+  if(descriptionSource==='suggested') delete meaning.description
   if(children) Object.assign(meaning,{children:children.map(child=>[child.id,fieldMeaning(child)]).sort((a,b)=>Buffer.compare(Buffer.from(String(a[0])),Buffer.from(String(b[0]))))})
   return createHash('sha256').update(stableJson(meaning)).digest('hex')
 }
@@ -58,26 +60,28 @@ export function adaptedCorrection(source:SchemaNode,target:SchemaNode,value:unkn
 export function correctionValueFits(node: SchemaNode, value: unknown): boolean {
   return value !== undefined && schemaNodesToZod([node]).safeParse({ [node.name]: value }).success
 }
-export type FeedbackExample = {
-  id: string; fieldId: string; meaning: string; value: unknown; sourceContext: string; grounded: boolean; node: SchemaNode
-}
-export function selectFeedback(input: {
-  nodes: readonly SchemaNode[]; candidates: readonly FeedbackExample[];
-  fits: (examples: readonly FeedbackExample[]) => boolean
-}): { examples: FeedbackExample[]; omissions: { id: string; reason: 'incompatible' | 'budget' }[] } {
-  const target = new Map<string, SchemaNode>()
-  const visit = (nodes: readonly SchemaNode[]) => {
-    for (const node of nodes) { target.set(node.id, node); if (node.children) visit(node.children) }
+
+const hash = (body: unknown) => createHash('sha256').update(stableJson(body)).digest('hex')
+/** What a decision reviewed: the model value and, for a Value Disagreement, each place's set of readings, never where
+ *  they were read. A plain value keeps its digest. */
+export const modelDigest = (value: DurableValue) => hash([value.selectionId,value.node,value.modelValue,
+  ...value.disagreement ? [value.disagreement.map(entry=>stableJson([entry.path,entry.alternatives.map(a=>stableJson(a.value)).sort()])).sort()] : []])
+
+/** The model value with the reading chosen at each disagreeing place: exactly one of each place's own readings, or
+ *  undefined. Never infer a winner from order. */
+export function resolvedValue(value: DurableValue, choices: readonly {path: readonly string[]; value: unknown}[]): unknown {
+  if(!value.disagreement || choices.length!==value.disagreement.length) return undefined
+  let resolved=structuredClone(value.modelValue)
+  for(const entry of value.disagreement) {
+    const chosen=choices.filter(choice=>stableJson(choice.path)===stableJson(entry.path))
+    const alternative=chosen.length===1 ? entry.alternatives.find(a=>stableJson(a.value)===stableJson(chosen[0].value)) : undefined
+    const names=schemaPathNames(value.node,entry.path)
+    if(!alternative || !names) return undefined
+    if(!names.length) { resolved=alternative.value; continue }
+    let parent=resolved
+    for(const name of names.slice(0,-1)) parent=isRecord(parent)?parent[name]:undefined
+    if(!isRecord(parent)) return undefined
+    parent[names.at(-1)!]=alternative.value
   }
-  visit(input.nodes)
-  const examples: FeedbackExample[] = [], omissions: { id: string; reason: 'incompatible' | 'budget' }[] = []
-  for (const candidate of input.candidates) {
-    const node = target.get(candidate.fieldId)
-    if (!node || fieldMeaning(node) !== candidate.meaning || adaptedCorrection(candidate.node,node,candidate.value)===undefined) {
-      omissions.push({ id: candidate.id, reason: 'incompatible' }); continue
-    }
-    if (!input.fits([...examples, candidate])) { omissions.push({ id: candidate.id, reason: 'budget' }); continue }
-    examples.push(candidate)
-  }
-  return { examples, omissions }
+  return resolved
 }

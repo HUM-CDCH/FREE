@@ -1,3 +1,4 @@
+import { testSchemaPersistence } from './test/schemaPersistence'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RecordScope, SchemaDefinition, SchemaNode } from 'extraction/schema'
 import type {
@@ -10,7 +11,7 @@ import type { AcknowledgedSchemaRevision, SchemaSaveState } from './schemaSaveCo
 import {
   createSchemaEditorController,
   durableSchemaPersistence,
-  localSchemaPersistence,
+  templateRunBlocker,
 } from './currentSchemaRevision'
 
 const node = (name: string): SchemaNode => ({
@@ -58,6 +59,7 @@ function setupDurable(options: {
   initial?: AcknowledgedSchemaRevision | null
   debounceMs?: number
   normalizeAcknowledgement?: (definition: SchemaDefinition) => SchemaDefinition
+  historical?: SchemaRevision
 } = {}) {
   const edits: SchemaDefinition[] = []
   const events: string[] = []
@@ -103,10 +105,14 @@ function setupDurable(options: {
       events.push('initialize')
       initialized.push(recordScope)
       headScope = recordScope ?? null
-      return { ...revision(1, sent.schemaNodes[0]!.name), recordScope: headScope }
+      return {
+        ...revision(1, sent.schemaNodes[0]!.name),
+        ...sent,
+        recordScope: headScope,
+      }
     },
     listRevisions: async () => [...history],
-    getRevision: async () => revision(1, 'historical'),
+    getRevision: async () => options.historical ?? revision(1, 'historical'),
   })
 
 
@@ -173,7 +179,7 @@ describe('editor gate', () => {
 
     const result = controller.commit(
       (current) => [...current, { ...node('site'), id: 'id-other' }],
-      '✎ Schema updated',
+      '✎ Template updated',
     )
 
     expect(result).toEqual({
@@ -197,11 +203,11 @@ describe('editor gate', () => {
 
     const result = setup.controller.commit(
       (current) => [...current, node('year')],
-      '✎ Schema updated',
+      '✎ Template updated',
     )
 
     expect(result).toEqual({ ok: true })
-    expect(setup.messages).toEqual(['✎ Schema updated'])
+    expect(setup.messages).toEqual(['✎ Template updated'])
     // The extractable revision drops because the draft has not been acknowledged.
     expect(setup.controller.snapshot().extractableSchemaRevisionId).toBeNull()
     expect(setup.saveState()).toBe('dirty')
@@ -240,7 +246,7 @@ describe('editor gate', () => {
       }),
     })
 
-    setup.controller.setRecordDescription('One site record. ')
+    setup.controller.beginInput('description', 'One site record. ', recordDescription => ({ ...setup.controller.snapshot().draft!, recordDescription })).save()
     await vi.advanceTimersByTimeAsync(0)
 
     expect(setup.saveState()).toBe('saved')
@@ -288,13 +294,13 @@ describe('editor gate', () => {
     })
   })
 
-  it('setRecordDescription is a no-op when nothing changed', () => {
+  it('description editing saves through the authoritative input', () => {
     const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 0 })
 
-    setup.controller.setRecordDescription('One site record.')
+    setup.controller.beginInput('description', 'One site record.', recordDescription => ({ ...setup.controller.snapshot().draft!, recordDescription })).save()
 
-    expect(setup.edits).toHaveLength(0)
-    expect(setup.messages).toHaveLength(0)
+    expect(setup.edits).toHaveLength(1)
+    expect(setup.messages).toHaveLength(1)
   })
 
   it('distinguishes a missing draft from a duplicate-name rejection', async () => {
@@ -320,12 +326,12 @@ describe('record scope', () => {
     expect(setup.events).not.toContain('edit')
     setup.controller.setRecordScope('records')
     expect(setup.controller.snapshot()).toMatchObject({ recordScope: 'records', extractableSchemaRevisionId: null })
-    expect(setup.messages).toEqual(['✎ Strategy changed to Catalog'])
+    expect(setup.messages).toEqual(['✎ Changed to many records per document'])
     await setup.controller.flush()
     expect(setup.appends).toEqual([{ expected: 1, definition: definition('site'), recordScope: 'records' }])
     expect(setup.controller.snapshot()).toMatchObject({ recordScope: 'records', extractableSchemaRevisionId: 'rev-2' })
 
-    setup.controller.setRecordDescription('One renamed record.')
+    setup.controller.beginInput('description', 'One renamed record.', recordDescription => ({ ...setup.controller.snapshot().draft!, recordDescription })).save()
     await setup.controller.flush()
     expect(setup.appends[1]).not.toHaveProperty('recordScope')
     expect(setup.controller.snapshot()).toMatchObject({ recordScope: 'records', extractableSchemaRevisionId: 'rev-3' })
@@ -371,14 +377,14 @@ describe('record scope', () => {
 
   it('keeps a failed scope save visible and unextractable until a retry flush saves it', async () => {
     const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 1500 })
-    setup.failNextAppendWith(new Error('Could not save the Current Schema Revision.'))
+    setup.failNextAppendWith(new Error('Could not save the Current Template Revision.'))
     setup.controller.setRecordScope('records')
     await vi.advanceTimersByTimeAsync(0)
 
     expect(setup.controller.snapshot()).toMatchObject({
       recordScope: 'records',
       extractableSchemaRevisionId: null,
-      save: { status: 'error', error: new Error('Could not save the Current Schema Revision.') },
+      save: { status: 'error', error: new Error('Could not save the Current Template Revision.') },
     })
     // Choosing the same scope again changes nothing; the retry is a flush.
     setup.controller.setRecordScope('records')
@@ -423,11 +429,11 @@ describe('flush-before-extract', () => {
 
   it('propagates save failures to the flush caller and keeps the editor open', async () => {
     const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 0 })
-    setup.failNextAppendWith(new Error('Could not save the Current Schema Revision.'))
+    setup.failNextAppendWith(new Error('Could not save the Current Template Revision.'))
 
     setup.controller.commit((current) => [...current, node('year')], 'edit')
     await expect(setup.controller.flush()).rejects.toThrow(
-      'Could not save the Current Schema Revision.',
+      'Could not save the Current Template Revision.',
     )
     expect(setup.controller.snapshot().draft!.schemaNodes).toHaveLength(2)
   })
@@ -466,7 +472,7 @@ describe('generation lifecycle', () => {
     expect(initialize).toHaveBeenCalledWith(imported, undefined, null, undefined)
     controller.dispose()
   })
-  it('initializes a fresh Extraction Schema on first generation', async () => {
+  it('initializes a fresh Extraction Template on first generation', async () => {
     const setup = setupDurable()
 
     const done = setup.controller.generate(async () => ({
@@ -486,6 +492,17 @@ describe('generation lifecycle', () => {
     )
   })
 
+  it('saves a first generation with the Record Scope chosen before it, or restored with the one it was made for', async () => {
+    const chosen = setupDurable()
+    chosen.controller.setRecordScope('records')
+    await chosen.controller.generate(async () => ({ _description: 'One entry.', place: 'string' }))
+    expect(chosen.controller.snapshot().recordScope).toBe('records')
+
+    const restored = setupDurable()
+    expect(await restored.controller.restoreGeneration({ _description: 'One entry.', place: 'string' }, null, null, [], 'document')).toBe(true)
+    expect(restored.controller.snapshot().recordScope).toBe('document')
+  })
+
   it('joins the existing revision chain on later generations', async () => {
     const setup = setupDurable({ initial: revision(4, 'site'), debounceMs: 0 })
 
@@ -501,7 +518,7 @@ describe('generation lifecycle', () => {
     )
   })
 
-  it('keeps the acknowledged schema mounted and extractable until regeneration is saved', async () => {
+  it('keeps the acknowledged template mounted and extractable until regeneration is saved', async () => {
     const setup = setupDurable({ initial: revision(4, 'site'), debounceMs: 0 })
     let resolveRequest!: (value: unknown) => void
     const request = new Promise<unknown>((resolve) => {
@@ -533,7 +550,7 @@ describe('generation lifecycle', () => {
     )
   })
 
-  it('reports failures without discarding the previous schema', async () => {
+  it('reports failures without discarding the previous template', async () => {
     const setup = setupDurable({ initial: revision(4, 'site'), debounceMs: 0 })
 
     await setup.controller.generate(async () => {
@@ -664,7 +681,7 @@ describe('generation lifecycle', () => {
     expect(setup.controller.snapshot().sourceCoverage).toBeNull()
   })
 
-  it('drops the declaration when a regeneration save conflict adopts a competing revision, and keeps it through a failure', async () => {
+  it('keeps the draft on a regeneration conflict until explicit reload', async () => {
     const setup = setupDurable({ initial: revision(4, 'site'), debounceMs: 0 })
     await setup.controller.generate(async (_signal, declareSourceCoverage) => {
       declareSourceCoverage(EXCERPTED)
@@ -686,6 +703,8 @@ describe('generation lifecycle', () => {
       return { _description: 'One late record.', late: 'string' }
     })
     expect(setup.controller.snapshot().generationError).not.toBeNull()
+    expect(setup.controller.snapshot().draft!.recordDescription).toBe('One regenerated record.')
+    setup.controller.reloadCurrent()
     expect(setup.controller.snapshot().draft).toEqual(definition('elsewhere'))
     expect(setup.controller.snapshot().sourceCoverage).toBeNull()
   })
@@ -696,6 +715,81 @@ describe('generation lifecycle', () => {
     await setup.controller.restoreGeneration({ _description: 'One restored record.', restored: 'string' }, 'rev-1', EXCERPTED)
 
     expect(setup.controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
+  })
+
+  it.each(['generate', 'restoreGeneration'] as const)('%s preserves researcher notes only at the same path with the same text', async (method) => {
+    const initial = revision(1, 'entry')
+    initial.schemaNodes = [
+      { id: 'group', name: 'items', type: 'array', description: ' One item. ', children: [
+        { ...node('name'), description: 'Printed name.' },
+        { ...node('place'), description: 'Place as printed.', descriptionSource: 'suggested' },
+        { ...node('year'), description: 'Printed year.' },
+      ] },
+    ]
+    const setup = setupDurable({ initial, debounceMs: 0 })
+    const template = { _description: 'One entry.', items: [{ _description: 'One item.', name: 'string', place: 'string', year: 'integer' }], 'items.name': 'string' }
+    const notes = [
+      { path: ['items', 'name'], description: ' Printed name. ' },
+      { path: ['items', 'place'], description: 'Place as printed.' },
+      { path: ['items', 'year'], description: 'Year of publication.' },
+      { path: ['items.name'], description: 'Printed name.' },
+    ]
+    if (method === 'generate') {
+      await setup.controller.generate(async (_signal, _coverage, declareNotes) => {
+        declareNotes(notes)
+        return template
+      })
+    } else {
+      expect(await setup.controller.restoreGeneration(template, 'rev-1', null, notes)).toBe(true)
+    }
+    const [group, dotted] = setup.appends[0].definition.schemaNodes
+    expect([group, ...group.children!, dotted].map(({ description, descriptionSource }) => [description, descriptionSource])).toEqual([
+      ['One item.', undefined],
+      ['Printed name.', undefined],
+      ['Place as printed.', 'suggested'],
+      ['Year of publication.', 'suggested'],
+      ['Printed name.', 'suggested'],
+    ])
+  })
+
+  it('a generation and a restored generation save their declared field notes as the fields\' notes', async () => {
+    const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 0 })
+
+    await setup.controller.generate(async (_signal, _declareCoverage, declareFieldDescriptions) => {
+      declareFieldDescriptions([{ path: ['place'], description: 'The find place as printed.' }])
+      return { _description: 'One generated record.', place: 'string' }
+    })
+    expect(setup.controller.snapshot().draft!.schemaNodes[0]).toMatchObject({ name: 'place', description: 'The find place as printed.', descriptionSource: 'suggested' })
+
+    await setup.controller.restoreGeneration({ _description: 'One restored record.', restored: 'string' }, 'rev-2', null,
+      [{ path: ['restored'], description: 'The restored value.' }])
+    expect(setup.controller.snapshot().draft!.schemaNodes[0]).toMatchObject({ name: 'restored', description: 'The restored value.', descriptionSource: 'suggested' })
+  })
+
+  it('preserves existing field node IDs across regenerate and confirmDefinition at matching paths', async () => {
+    const initial = revision(1, 'title')
+    const existingTitleId = initial.schemaNodes[0]!.id
+    const setup = setupDurable({ initial, debounceMs: 0 })
+
+    await setup.controller.generate(async () => ({
+      _description: 'One generated record.',
+      title: 'string',
+      subtitle: 'string',
+    }))
+    const afterGen = setup.controller.snapshot().draft!.schemaNodes
+    expect(afterGen[0]).toMatchObject({ id: existingTitleId, name: 'title' })
+    expect(afterGen[1]!.id).not.toBe(existingTitleId)
+
+    await setup.controller.confirmDefinition({
+      recordDescription: 'Imported record.',
+      schemaNodes: [
+        { id: 'brand-new-import-id', name: 'title', type: 'string' },
+        { id: 'brand-new-added-id', name: 'author', type: 'string' },
+      ],
+    })
+    const afterImport = setup.controller.snapshot().draft!.schemaNodes
+    expect(afterImport[0]).toMatchObject({ id: existingTitleId, name: 'title' })
+    expect(afterImport[1]).toMatchObject({ id: 'brand-new-added-id', name: 'author' })
   })
 
   it('restoreGeneration saves onto a clean base and drops on a conflict without an error', async () => {
@@ -750,7 +844,7 @@ describe('generation lifecycle', () => {
     expect(running.appends).toHaveLength(0)
   })
 
-  it('restoreGeneration initializes the first schema only while none exists', async () => {
+  it('restoreGeneration initializes the first template only while none exists', async () => {
     const setup = setupDurable()
 
     await expect(setup.controller.restoreGeneration({ _description: 'One first record.', place: 'string' }, null)).resolves.toBe(true)
@@ -775,18 +869,17 @@ describe('generation lifecycle', () => {
     held.resolve({ _description: 'One generated record.', place: 'string' })
     await generation
 
-    expect(setup.appends.map((append) => append.expected)).toEqual([1, 2])
+    expect(setup.appends.map((append) => append.expected)).toEqual([1])
     expect(setup.saveState()).toBe('saved')
-    expect(setup.controller.snapshot()).toMatchObject({ generating: false, generationError: null, extractableSchemaRevisionId: 'rev-3' })
+    expect(setup.controller.snapshot().generationError).toContain('changed during generation')
+    expect(setup.controller.snapshot()).toMatchObject({ generating: false, extractableSchemaRevisionId: 'rev-2' })
   })
 
-  it('operationScope names the durable project and schema, and is null for a local draft', () => {
+  it('operationScope names the durable project and template, including before its first revision', () => {
     const durable = setupDurable({ initial: revision(1, 'site') })
     expect(durable.controller.operationScope()).toEqual({ projectContextId: 'project-1', extractionSchemaId: 'schema-1' })
     const fresh = setupDurable()
     expect(fresh.controller.operationScope()).toEqual({ projectContextId: 'project-1', extractionSchemaId: null })
-    const local = createSchemaEditorController(localSchemaPersistence({ onEdit: () => {} }))
-    expect(local.operationScope()).toBeNull()
   })
 
   it('keeps durable identity when cancelled initialization still acknowledges', async () => {
@@ -854,7 +947,7 @@ describe('generation lifecycle', () => {
   })
 })
 
-describe('create Current Schema Revision from history', () => {
+describe('create Current Template Revision from history', () => {
   it('previews a historical revision without editing or flushing', async () => {
     const setup = setupDurable({
       initial: revision(2, 'current'),
@@ -885,71 +978,25 @@ describe('create Current Schema Revision from history', () => {
 
     expect(created.recordDescription).toBe('One historical record.')
     expect(setup.events).toEqual(['flush', 'edit', 'append', 'flush'])
-    expect(setup.messages).toEqual(['Created from Schema Revision 1'])
+    expect(setup.messages).toEqual(['Created from Template Revision 1'])
     expect(setup.controller.snapshot().draft!.schemaNodes[0]!.name).toBe(
       'historical',
     )
   })
 })
 
-describe('local persistence adapter', () => {
-  function setupLocal() {
-    const forwarded: SchemaDefinition[] = []
-    const persistence = localSchemaPersistence({
-      onEdit: (definition) => forwarded.push(definition),
-    })
-    const controller = createSchemaEditorController(persistence, {
-      initialDraft: definition('suggested'),
-    })
-    return { controller, forwarded }
-  }
-
-  it('forwards committed edits and never claims durability', () => {
-    const { controller, forwarded } = setupLocal()
-
-    const result = controller.commit(
-      (current) => [...current, node('extra')],
-      'ignored message',
-    )
-    expect(forwarded).toEqual([
-      {
-        recordDescription: 'One suggested record.',
-        schemaNodes: [node('suggested'), node('extra')],
-      },
-    ])
-    expect(result).toEqual({ ok: true })
-    expect(controller.snapshot().save).toBeNull()
-    expect(controller.snapshot().history).toEqual([])
-    expect(controller.snapshot().currentRevisionNumber).toBeUndefined()
+it('creates a revision from history that differs from the current one only in a note\'s provenance', async () => {
+  const noted = (revisionNumber: number, source?: 'suggested'): SchemaRevision => ({
+    ...revision(revisionNumber, 'historical'),
+    schemaNodes: [{ ...node('historical'), description: 'Note.', ...(source && { descriptionSource: source }) }],
   })
+  const setup = setupDurable({ initial: noted(2), historical: noted(1, 'suggested'), debounceMs: 0 })
 
-  it('keeps durable-only capabilities structurally unavailable', async () => {
-    const { controller } = setupLocal()
+  await setup.controller.createCurrentRevisionFromHistory('rev-1')
 
-    await expect(controller.requestModelEdit()).resolves.toBeNull()
-    await expect(
-      controller.previewHistoricalRevision('rev-1'),
-    ).rejects.toThrow('Revision history is unavailable for this draft.')
-    await expect(
-      controller.createCurrentRevisionFromHistory('rev-1'),
-    ).rejects.toThrow('Revision history is unavailable for this draft.')
-    await expect(controller.flush()).resolves.toBeNull()
-    const persistence = localSchemaPersistence({ onEdit: () => {} })
-    expect('flush' in persistence).toBe(false)
-    expect('getRevision' in persistence).toBe(false)
-    expect('initialize' in persistence).toBe(false)
-  })
-
-  it('clears through the gate and adopts external drafts without forwarding', () => {
-    const { controller, forwarded } = setupLocal()
-
-    expect(controller.clearDraft('Cleared fields')).toEqual({ ok: true })
-    expect(forwarded.at(-1)?.schemaNodes).toEqual([])
-
-    controller.adoptDraft(definition('retried'))
-    expect(controller.snapshot().draft).toEqual(definition('retried'))
-    expect(forwarded).toHaveLength(1)
-  })
+  expect(setup.appends.map(({ definition }) => definition.schemaNodes[0])).toEqual([
+    { ...node('historical'), description: 'Note.', descriptionSource: 'suggested' },
+  ])
 })
 
 describe('durable persistence adapter', () => {
@@ -1035,7 +1082,7 @@ const generated = (name: string, coverage: SourceCoverage) =>
   }
 
 describe('the source declaration across a reopen', () => {
-  it('an initial generation saves its declaration, and the reopened schema shows it', async () => {
+  it('an initial generation saves its declaration, and the reopened template shows it', async () => {
     const server = revisionChain()
     await server.open().generate(generated('site', EXCERPTED))
 
@@ -1043,7 +1090,7 @@ describe('the source declaration across a reopen', () => {
     expect(server.open().snapshot().sourceCoverage).toEqual(EXCERPTED)
   })
 
-  it('a regeneration saves its declaration and the reopened schema shows it; a whole-source one clears it', async () => {
+  it('a regeneration saves its declaration and the reopened template shows it; a whole-source one clears it', async () => {
     const server = revisionChain('site')
     await server.open().generate(generated('place', EXCERPTED))
     expect(server.open().snapshot().sourceCoverage).toEqual(EXCERPTED)
@@ -1064,7 +1111,7 @@ describe('the source declaration across a reopen', () => {
     const server = revisionChain('site')
     const tab = server.open()
     await tab.generate(generated('place', EXCERPTED))
-    tab.commit((nodes) => [...nodes, node('year')], '✎ Schema updated')
+    tab.commit((nodes) => [...nodes, node('year')], '✎ Template updated')
     await tab.flush()
     expect(server.chain).toHaveLength(3)
     expect(server.open().snapshot().sourceCoverage).toEqual(EXCERPTED)
@@ -1084,10 +1131,599 @@ describe('the source declaration across a reopen', () => {
     await tab.generate(generated('late', { complete: true }))
     expect(tab.snapshot().generationError).not.toBeNull()
     expect(tab.snapshot().sourceCoverage).toBeNull()
-    tab.commit((nodes) => [...nodes, node('year')], '✎ Schema updated')
+    tab.reloadCurrent()
+    tab.commit((nodes) => [...nodes, node('year')], '✎ Template updated')
     await tab.flush()
 
     expect(server.chain.map((saved) => saved.sourceCoverage)).toEqual([null, EXCERPTED, EXCERPTED])
     expect(server.open().snapshot().sourceCoverage).toEqual(EXCERPTED)
+  })
+})
+
+it('drops the prior source notice when recovered generation loses to a different revision', async () => {
+  const server = revisionChain()
+  await server.open().generate(generated('excerpted', EXCERPTED))
+  const tab = server.open()
+  await server.open().generate(generated('complete', { complete: true }))
+
+  await expect(tab.restoreGeneration({ _description: 'Late generation.', late: 'string' }, 'rev-1', EXCERPTED)).resolves.toBe(false)
+
+  expect(tab.snapshot().draft?.schemaNodes[0]?.name).toBe('complete')
+  expect(tab.snapshot().sourceCoverage).toBeNull()
+  expect(server.open().snapshot().sourceCoverage).toBeNull()
+})
+
+describe('exclusive authoring and acknowledged use', () => {
+  it.each(['field', 'description', 'json'] as const)('retains %s input and blocks writes and use until Save or Cancel', async kind => {
+    const { controller, appends } = setupDurable({ initial: revision(1, 'site'), debounceMs: 10_000 })
+    const handle = controller.beginInput(kind, 'unfinished', value => ({ ...definition('site'), recordDescription: value }))
+    expect(() => controller.beginInput('json', '{}', () => definition('other'))).toThrow('Save or Cancel')
+    expect(controller.commit(() => [], 'delete').ok).toBe(false)
+    expect(() => controller.setRecordScope('records')).toThrow('Save or Cancel')
+    await expect(controller.prepareUse()).rejects.toThrow('Save or Cancel')
+    expect(appends).toHaveLength(0)
+    handle.update('One saved record.')
+    expect(handle.save()).toBe(true)
+    const used = await controller.prepareUse()
+    expect(controller.snapshot().draft?.recordDescription).toBe('One saved record.')
+    expect(Object.keys(used).sort()).toEqual(['extractionSchemaId', 'recordScope', 'schemaRevisionId'])
+    expect(used.schemaRevisionId).toBe('rev-2')
+    expect(Object.isFrozen(used)).toBe(true)
+    handle.update('late')
+    expect(handle.save()).toBe(false)
+    expect(controller.snapshot().input).toBeNull()
+  })
+
+
+
+  it('a normal acknowledgement keeps input valid, canonicalization preserves it as stale', async () => {
+    for (const normalize of [false, true]) {
+      const { controller } = setupDurable({ initial: revision(1, 'site'), debounceMs: 10_000,
+        normalizeAcknowledgement: sent => normalize ? { ...sent, recordDescription: 'Canonical record.' } : sent })
+      controller.commit(nodes => [...nodes, node('year')], 'edit')
+      const base = controller.snapshot().draft!
+      const handle = controller.beginInput('description', 'My text', value => ({ ...base, recordDescription: value }))
+      await controller.flush()
+      expect(controller.snapshot().input?.stale).toBe(normalize)
+      expect(controller.snapshot().input?.value).toBe('My text')
+      expect(handle.save()).toBe(!normalize)
+      handle.cancel()
+    }
+  })
+
+  it('reserves use synchronously, refuses concurrent use and releases after failure or disposal', async () => {
+    const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 10_000 })
+    setup.controller.commit(nodes => [...nodes, node('year')], 'edit')
+    const release = setup.holdNextAppend()
+    const use = setup.controller.prepareUse()
+    await expect(setup.controller.prepareUse()).rejects.toThrow('being prepared')
+    expect(setup.controller.commit(() => [], 'delete').ok).toBe(false)
+    setup.controller.dispose()
+    release()
+    await expect(use).rejects.toThrow('could not be prepared')
+    expect(setup.controller.snapshot().useBlockedReason).toBe('This editor is closed.')
+  })
+
+  it('proposal ownership cannot be released by an older token and preserves input on arrival', async () => {
+    const { controller } = setupDurable({ initial: revision(1, 'site') })
+    const handle = controller.beginInput('description', 'unfinished', () => definition('changed'))
+    const old = controller.markProposal()
+    const current = controller.markProposal()
+    old.release()
+    expect(current.apply(() => [], 'proposal').ok).toBe(false)
+    expect(controller.snapshot().input?.value).toBe('unfinished')
+    handle.cancel()
+    await expect(controller.prepareUse()).rejects.toThrow('pending proposal')
+    expect(controller.commit(() => [], 'manual').ok).toBe(false)
+    expect(current.apply(() => [], 'proposal').ok).toBe(true)
+    expect(controller.snapshot().useBlockedReason).toBeNull()
+  })
+
+  it('keeps invalid input without a commit', () => {
+    const { controller, appends } = setupDurable({ initial: revision(1, 'site') })
+    const handle = controller.beginInput('json', 'broken', () => { throw new Error('Invalid JSON') })
+    expect(handle.save()).toBe(false)
+    expect(controller.snapshot().input).toMatchObject({ value: 'broken', error: 'Invalid JSON' })
+    expect(appends).toHaveLength(0)
+  })
+})
+
+
+
+
+
+it('an acknowledgement that changes evidence policy invalidates the open input', async () => {
+  const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 10_000,
+    normalizeAcknowledgement: sent => ({ ...sent, schemaNodes: sent.schemaNodes.map(node => ({ ...node, evidencePolicy: 'derived' })) }) })
+  setup.controller.commit(nodes => [...nodes, node('year')], 'edit')
+  const base = setup.controller.snapshot().draft!
+  const handle = setup.controller.beginInput('description', 'my text', value => ({ ...base, recordDescription: value }))
+  await setup.controller.flush()
+  expect(setup.controller.snapshot().input).toMatchObject({ stale: true, value: 'my text' })
+  expect(handle.save()).toBe(false)
+})
+
+it('concurrent historical previews keep the latest request even when older responses arrive last', async () => {
+  const older = Promise.withResolvers<SchemaRevision>()
+  const newer = Promise.withResolvers<SchemaRevision>()
+  const controller = createSchemaEditorController(testSchemaPersistence({ getRevision: id => id === 'older' ? older.promise : newer.promise }), { initialDraft: definition('site') })
+  const a = controller.previewHistoricalRevision('older')
+  const b = controller.previewHistoricalRevision('newer')
+  newer.resolve(revision(3, 'newer'))
+  await b
+  older.resolve(revision(2, 'older'))
+  await a
+  expect(controller.snapshot().historicalPreview?.schemaRevisionId).toBe('rev-3')
+  expect(controller.snapshot().draft).toEqual(definition('site'))
+})
+
+it.each(['network', 'conflict'])('prepareUse preserves work and releases its reservation on %s failure', async failure => {
+  const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 10_000 })
+  setup.controller.commit(nodes => [...nodes, node('year')], 'edit')
+  setup.failNextAppendWith(failure === 'conflict' ? new SchemaRevisionConflictError(revision(3, 'elsewhere')) : new Error('network'))
+  await expect(setup.controller.prepareUse()).rejects.toThrow()
+  expect(setup.controller.snapshot().draft?.schemaNodes.map(node => node.name)).toEqual(['site', 'year'])
+  expect(setup.controller.snapshot().useBlockedReason).toBeNull()
+  expect(setup.controller.snapshot().extractableSchemaRevisionId).toBeNull()
+})
+
+it('replacement invalidates authority even when it keeps the same content, and an old handle cannot touch the next input', () => {
+  const setup = setupDurable({ initial: revision(1, 'site') })
+  const old = setup.controller.beginInput('description', 'copyable', () => definition('changed'))
+  setup.controller.reloadCurrent()
+  expect(setup.controller.snapshot().input).toMatchObject({ value: 'copyable', stale: true })
+  expect(old.save()).toBe(false)
+  old.cancel()
+  const next = setup.controller.beginInput('description', 'next', () => definition('next'))
+  old.cancel(); old.update('late')
+  expect(old.save()).toBe(false)
+  expect(setup.controller.snapshot().input?.value).toBe('next')
+  next.cancel()
+})
+
+it('recovered edits retain source provenance through save and a real revision-chain reopen', async () => {
+  const server = revisionChain('site')
+  await server.open().generate(generated('place', EXCERPTED))
+  const recovered = server.open()
+  const base = recovered.snapshot().draft!
+  recovered.replaceDraft({ ...base, recordDescription: 'Recovered description.' }, 'Recovered unsaved draft')
+  expect(recovered.snapshot().sourceCoverage).toEqual(EXCERPTED)
+  await recovered.flush()
+  expect(recovered.snapshot().sourceCoverage).toEqual(EXCERPTED)
+  expect(server.chain.at(-1)?.sourceCoverage).toEqual(EXCERPTED)
+  expect(server.open().snapshot().sourceCoverage).toEqual(EXCERPTED)
+  recovered.reloadCurrent()
+  expect(recovered.snapshot().sourceCoverage).toEqual(EXCERPTED)
+})
+
+it('proposal validity distinguishes temporary History blocking, stale authority and validation failures', async () => {
+  const setup = setupDurable({ initial: revision(2, 'site'), debounceMs: 10_000 })
+  const release = setup.holdNextAppend()
+  const creating = setup.controller.createCurrentRevisionFromHistory('rev-1')
+  const marker = setup.controller.markProposal()
+  expect(marker.validity()).toMatchObject({ ok: false, reason: 'blocked', message: 'A historical revision is being applied.' })
+  expect(marker.apply(() => [], 'proposal')).toMatchObject({ ok: false, reason: 'blocked' })
+  await vi.advanceTimersByTimeAsync(0)
+  release()
+  await creating
+  expect(marker.validity()).toMatchObject({ ok: false, reason: 'stale' })
+  expect(marker.apply(() => [], 'proposal')).toMatchObject({ ok: false, reason: 'stale' })
+  marker.release()
+  const valid = setup.controller.markProposal()
+  expect(valid.validity()).toEqual({ ok: true })
+  expect(valid.apply(nodes => [...nodes, { ...nodes[0]!, id: 'duplicate' }], 'proposal')).toMatchObject({ ok: false, reason: 'duplicate-name' })
+  expect(valid.validity()).toEqual({ ok: true })
+  expect(valid.apply(() => [{ id: 'g', name: 'group', type: 'object', children: [{ ...node('nested'), valueSource: 'source-filename' }] }], 'proposal')).toMatchObject({ ok: false, reason: 'validation', message: 'valueSource is allowed only on top-level fields.' })
+  expect(valid.validity()).toEqual({ ok: true })
+  valid.release()
+})
+
+describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
+  it('surfaces recoverable conflict state on direct or reconciled first-schema conflict while keeping draft null', async () => {
+    const rival = revision(1, 'rival')
+    const directPersistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: null,
+      initialize: async () => {
+        throw new SchemaRevisionConflictError(rival)
+      },
+      append: async () => rival,
+      listRevisions: async () => [],
+      getRevision: async () => rival,
+    })
+    const directController = createSchemaEditorController(directPersistence)
+    directController.setRecordScope('records')
+    await expect(
+      directController.confirmDefinition(definition('mine')),
+    ).rejects.toBeInstanceOf(SchemaRevisionConflictError)
+
+    expect(directController.snapshot().draft).toBeNull()
+    expect(directController.snapshot().save).toMatchObject({
+      status: 'conflict',
+      acknowledged: rival,
+      draft: definition('mine'),
+      recordScope: 'records',
+      currentRevision: rival,
+    })
+    expect(templateRunBlocker(directController.snapshot())).toEqual({
+      kind: 'conflict',
+      message: 'The template changed elsewhere. Reload it first.',
+    })
+
+    expect(directController.reloadCurrent()).toEqual(rival)
+    expect(directController.snapshot().draft).toEqual(definition('rival'))
+    expect(directController.snapshot().save?.status).toBe('saved')
+    expect(directController.snapshot().extractableSchemaRevisionId).toBe(
+      rival.schemaRevisionId,
+    )
+    directController.dispose()
+
+    // Uncertain init followed by reconcileInitialization conflict also sets pendingConflict.
+    const uncertainPersistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: null,
+      initialize: vi.fn().mockRejectedValueOnce(new TypeError('network lost')),
+      reconcileInitialization: vi.fn().mockResolvedValueOnce(rival),
+      append: async () => rival,
+      listRevisions: async () => [],
+      getRevision: async () => rival,
+    })
+    const uncertainController = createSchemaEditorController(uncertainPersistence)
+    await expect(
+      uncertainController.confirmDefinition(definition('mine')),
+    ).rejects.toThrow('network lost')
+    await expect(
+      uncertainController.confirmDefinition(definition('mine')),
+    ).rejects.toBeInstanceOf(SchemaRevisionConflictError)
+    expect(uncertainController.snapshot().draft).toBeNull()
+    expect(uncertainController.snapshot().save?.status).toBe('conflict')
+    expect(uncertainController.reloadCurrent()).toEqual(rival)
+    expect(uncertainController.snapshot().draft).toEqual(definition('rival'))
+    uncertainController.dispose()
+
+    // reloadFromServer recovers from pre-init conflict when server has rival, and resets cleanly if server returns null.
+    const fetchCurrent = vi
+      .fn<() => Promise<{ revision: SchemaRevision; name: string } | null>>()
+      .mockResolvedValueOnce({ revision: rival, name: 'Rival Template' })
+      .mockResolvedValueOnce(null)
+    const serverConflictPersistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: null,
+      initialize: async () => {
+        throw new SchemaRevisionConflictError(rival)
+      },
+      append: async () => rival,
+      listRevisions: async () => [],
+      getRevision: async () => rival,
+      fetchCurrent,
+    })
+    const serverCtrl = createSchemaEditorController(serverConflictPersistence)
+    await expect(
+      serverCtrl.confirmDefinition(definition('mine')),
+    ).rejects.toBeInstanceOf(SchemaRevisionConflictError)
+    expect(serverCtrl.snapshot().save?.status).toBe('conflict')
+
+    await expect(serverCtrl.reloadFromServer()).resolves.toEqual(rival)
+    expect(serverCtrl.snapshot().draft).toEqual(definition('rival'))
+    expect(serverCtrl.snapshot().schemaName).toBe('Rival Template')
+    expect(serverCtrl.snapshot().save?.status).toBe('saved')
+    serverCtrl.dispose()
+
+    const deletedConflictCtrl = createSchemaEditorController(
+      durableSchemaPersistence({
+        projectContextId: 'project-1',
+        initial: null,
+        initialize: async () => {
+          throw new SchemaRevisionConflictError(rival)
+        },
+        append: async () => rival,
+        listRevisions: async () => [],
+        getRevision: async () => rival,
+        fetchCurrent: async () => null,
+      }),
+    )
+    await expect(
+      deletedConflictCtrl.confirmDefinition(definition('mine')),
+    ).rejects.toBeInstanceOf(SchemaRevisionConflictError)
+    await expect(deletedConflictCtrl.reloadFromServer()).resolves.toBeNull()
+    expect(deletedConflictCtrl.snapshot().save).toBeNull()
+    expect(deletedConflictCtrl.snapshot().draft).toBeNull()
+    deletedConflictCtrl.dispose()
+  })
+
+  it('reconcileServerState adopts pre-init heads, guards regressions/proposals, and handles null resets', () => {
+    const freshPersistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: null,
+      initialize: async () => revision(1, 'init'),
+      append: async () => revision(2, 'append'),
+      listRevisions: async () => [],
+      getRevision: async () => revision(1, 'init'),
+    })
+    const controller = createSchemaEditorController(freshPersistence)
+
+    // Null -> null when nothing exists is a noop.
+    expect(controller.reconcileServerState(null)).toBe('noop')
+
+    // Pre-init scope clears once server head is adopted cleanly.
+    controller.setRecordScope('records')
+    const serverRev2: SchemaRevision = {
+      ...revision(2, 'server'),
+      recordScope: 'document',
+      stabilisedAt: '2026-08-02T12:00:00.000Z',
+    }
+    expect(
+      controller.reconcileServerState({ ...serverRev2, name: 'Remote Template' }),
+    ).toBe('adopted')
+    expect(controller.snapshot()).toMatchObject({
+      draft: definition('server'),
+      recordScope: 'document',
+      schemaName: 'Remote Template',
+      extractableSchemaRevisionId: serverRev2.schemaRevisionId,
+    })
+
+    // Backwards regression and omitted stabilisedAt are noops.
+    expect(controller.reconcileServerState(revision(1, 'older'))).toBe('noop')
+    expect(
+      controller.reconcileServerState({
+        schemaRevisionId: serverRev2.schemaRevisionId,
+        extractionSchemaId: serverRev2.extractionSchemaId,
+        revisionNumber: serverRev2.revisionNumber,
+        recordDescription: serverRev2.recordDescription,
+        recordScope: serverRev2.recordScope,
+        schemaNodes: serverRev2.schemaNodes,
+      }),
+    ).toBe('noop')
+    expect(controller.snapshot().save?.acknowledged.stabilisedAt).toBe(
+      '2026-08-02T12:00:00.000Z',
+    )
+
+    // Active proposal blocks adoption and surfaces conflict without clobbering proposal/draft.
+    const proposal = controller.markProposal()
+    expect(controller.reconcileServerState(revision(3, 'ahead'))).toBe('conflict')
+    expect(controller.snapshot().save?.status).toBe('conflict')
+    expect(controller.snapshot().draft).toEqual(definition('server'))
+    proposal.release()
+    controller.reloadCurrent()
+    expect(controller.snapshot().draft).toEqual(definition('ahead'))
+
+    // Clean external deletion resets controller; dirty deletion marks error.
+    expect(controller.reconcileServerState(null)).toBe('reset')
+    expect(controller.snapshot()).toMatchObject({
+      draft: null,
+      schemaName: null,
+      extractionSchemaId: null,
+      extractableSchemaRevisionId: null,
+    })
+    controller.dispose()
+  })
+
+  it('sync() coalesces a trailing re-fetch and waits for in-flight saves; reloadFromServer handles null and errors', async () => {
+    const rev1 = revision(1, 'site')
+    const rev2 = revision(2, 'saved')
+    const rev2Approved: SchemaRevision = {
+      ...rev2,
+      stabilisedAt: '2026-08-03T12:00:00.000Z',
+    }
+    const saveGate = Promise.withResolvers<SchemaRevision>()
+    const firstFetch = Promise.withResolvers<{ revision: SchemaRevision; name: string } | null>()
+    let fetchCalls = 0
+    const fetchCurrent = vi.fn(() => {
+      fetchCalls += 1
+      if (fetchCalls === 1) return firstFetch.promise
+      return Promise.resolve({ revision: rev2Approved, name: 'Approved Template' })
+    })
+
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async () => saveGate.promise,
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+      fetchCurrent,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('site'),
+      initialRevisionNumber: 1,
+    })
+
+    // Start an in-flight save, then call sync() twice while fetchCurrent is pending.
+    controller.commit((nodes) => [...nodes, node('year')], 'edit')
+    const firstSync = controller.sync()
+    await Promise.resolve()
+    expect(fetchCurrent).not.toHaveBeenCalled()
+
+    saveGate.resolve(rev2)
+    await vi.waitFor(() => expect(fetchCurrent).toHaveBeenCalledTimes(1))
+
+    // A second sync arrives mid-fetch -> queues 1 trailing re-sync.
+    const secondSync = controller.sync()
+    expect(secondSync).toBe(firstSync)
+
+    firstFetch.resolve({ revision: rev2, name: 'Site Template' })
+    await expect(firstSync).resolves.toBe('adopted')
+    expect(fetchCurrent).toHaveBeenCalledTimes(2)
+    expect(controller.snapshot().save?.acknowledged.stabilisedAt).toBe(
+      '2026-08-03T12:00:00.000Z',
+    )
+    expect(controller.snapshot().schemaName).toBe('Approved Template')
+
+    // reloadFromServer clears open input/conflict and adopts server head; handles null cleanly.
+    controller.beginInput('description', 'unfinished', () => definition('x'))
+    fetchCurrent.mockResolvedValueOnce({ revision: revision(3, 'fresh'), name: 'Fresh' })
+    await expect(controller.reloadFromServer()).resolves.toMatchObject({
+      revisionNumber: 3,
+    })
+    expect(controller.snapshot().input).toBeNull()
+    expect(controller.snapshot().draft).toEqual(definition('fresh'))
+    expect(controller.snapshot().schemaName).toBe('Fresh')
+
+    fetchCurrent.mockResolvedValueOnce(null)
+    await expect(controller.reloadFromServer()).resolves.toBeNull()
+    expect(controller.snapshot().draft).toBeNull()
+    controller.dispose()
+  })
+
+  it('templateRunBlocker blocks conflict/error/missing/preview/input but never dirty or saving', async () => {
+    const held = Promise.withResolvers<SchemaRevision>()
+    const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 1500 })
+
+    expect(templateRunBlocker(setup.controller.snapshot())).toBeNull()
+
+    // Dirty and saving are never blocked.
+    setup.controller.commit((nodes) => [...nodes, node('year')], 'edit')
+    expect(setup.saveState()).toBe('dirty')
+    expect(templateRunBlocker(setup.controller.snapshot())).toBeNull()
+
+    const persistenceSaving = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: revision(1, 'site'),
+      debounceMs: 0,
+      initialize: async () => revision(1, 'site'),
+      append: () => held.promise,
+      listRevisions: async () => [],
+      getRevision: async () => revision(1, 'site'),
+    })
+    const savingCtrl = createSchemaEditorController(persistenceSaving, {
+      initialDraft: definition('site'),
+    })
+    savingCtrl.commit((nodes) => [...nodes, node('year')], 'edit')
+    expect(savingCtrl.snapshot().save?.status).toBe('saving')
+    expect(templateRunBlocker(savingCtrl.snapshot())).toBeNull()
+    held.resolve(revision(2, 'year'))
+    await persistenceSaving.waitForInFlight?.()
+    savingCtrl.dispose()
+
+    // Open input & historical preview & conflict & error are blocked.
+    const handle = setup.controller.beginInput('description', 'x', () => definition('x'))
+    expect(templateRunBlocker(setup.controller.snapshot())).toEqual({
+      kind: 'open-input',
+      message: 'Save or Cancel the open edit first.',
+    })
+    handle.cancel()
+
+    setup.failNextAppendWith(new SchemaRevisionConflictError(revision(5, 'rival')))
+    await expect(setup.controller.flush()).rejects.toBeInstanceOf(SchemaRevisionConflictError)
+    expect(templateRunBlocker(setup.controller.snapshot())).toEqual({
+      kind: 'conflict',
+      message: 'The template changed elsewhere. Reload it first.',
+    })
+
+    setup.controller.reloadCurrent()
+    setup.failNextAppendWith(new Error('Save broke'))
+    setup.controller.commit((nodes) => [...nodes, node('year')], 'edit')
+    await expect(setup.controller.flush()).rejects.toThrow('Save broke')
+    expect(templateRunBlocker(setup.controller.snapshot())).toEqual({
+      kind: 'save-error',
+      message: 'Save broke',
+    })
+  })
+
+  it('ignores cross-schema reconcileServerState unless allowSchemaSwitch is clean, and updates extractionSchemaId consistently on switch', () => {
+    const setup = setupDurable({ initial: revision(1, 'site'), debounceMs: 1500 })
+    const otherSchemaRev: SchemaRevision = {
+      ...revision(1, 'other'),
+      extractionSchemaId: 'schema-2',
+      schemaRevisionId: 'other-rev-1',
+    }
+
+    // Without allowSchemaSwitch, a foreign schema never overwrites or conflicts with the open schema.
+    expect(setup.controller.reconcileServerState(otherSchemaRev)).toBe('noop')
+    expect(setup.controller.snapshot()).toMatchObject({
+      extractionSchemaId: 'schema-1',
+      extractableSchemaRevisionId: 'rev-1',
+      save: { status: 'saved' },
+    })
+
+    // With allowSchemaSwitch on a dirty editor, foreign schema is still ignored.
+    setup.controller.commit((nodes) => [...nodes, node('year')], 'edit')
+    expect(
+      setup.controller.reconcileServerState(otherSchemaRev, { allowSchemaSwitch: true }),
+    ).toBe('noop')
+    expect(setup.controller.snapshot().extractionSchemaId).toBe('schema-1')
+    expect(setup.saveState()).toBe('dirty')
+
+    // When clean with allowSchemaSwitch, both controller and persistence extractionSchemaId switch together.
+    setup.controller.reloadCurrent()
+    expect(
+      setup.controller.reconcileServerState(
+        { ...otherSchemaRev, name: 'Second Template' },
+        { allowSchemaSwitch: true },
+      ),
+    ).toBe('adopted')
+    expect(setup.persistence.extractionSchemaId()).toBe('schema-2')
+    expect(setup.controller.snapshot()).toMatchObject({
+      extractionSchemaId: 'schema-2',
+      extractableSchemaRevisionId: 'other-rev-1',
+      schemaName: 'Second Template',
+      draft: definition('other'),
+    })
+  })
+
+  it('invokes onServerHeadApplied only when reloadFromServer or sync applies or resets a server head', async () => {
+    const rev1 = revision(1, 'site')
+    const rev2 = revision(2, 'updated')
+    let serverHead: { revision: SchemaRevision; name?: string | null } | null = {
+      revision: rev1,
+      name: 'Sites',
+    }
+    const onServerHeadApplied = vi.fn()
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 1500,
+      initialize: async () => rev1,
+      append: async () => rev2,
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+      fetchCurrent: async () => serverHead,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('site'),
+      initialRevisionNumber: 1,
+      initialSchemaName: 'Sites',
+      onServerHeadApplied,
+    })
+
+    // Unchanged head -> sync() is 'noop', no broadcast.
+    expect(await controller.sync()).toBe('noop')
+    expect(onServerHeadApplied).not.toHaveBeenCalled()
+
+    // New head while clean -> sync() adopts and broadcasts.
+    serverHead = { revision: rev2, name: 'Sites v2' }
+    expect(await controller.sync()).toBe('adopted')
+    expect(onServerHeadApplied).toHaveBeenLastCalledWith(
+      { revision: rev2, name: 'Sites v2' },
+      'schema-1',
+    )
+
+    // Dirty edit + newer head -> sync() surfaces conflict without broadcasting.
+    const rev3 = revision(3, 'conflict')
+    onServerHeadApplied.mockClear()
+    controller.commit((nodes) => [...nodes, node('year')], 'edit')
+    serverHead = { revision: rev3, name: 'Sites v3' }
+    expect(await controller.sync()).toBe('conflict')
+    expect(onServerHeadApplied).not.toHaveBeenCalled()
+
+    // reloadFromServer() adopts rev3 and broadcasts.
+    await controller.reloadFromServer()
+    expect(onServerHeadApplied).toHaveBeenLastCalledWith(
+      { revision: rev3, name: 'Sites v3' },
+      'schema-1',
+    )
+
+    // Deleted schema on server -> sync() resets and broadcasts null with previous schemaId.
+    onServerHeadApplied.mockClear()
+    serverHead = null
+    expect(await controller.sync()).toBe('reset')
+    expect(onServerHeadApplied).toHaveBeenLastCalledWith(null, 'schema-1')
+
+    // Subsequent reloadFromServer() when already null does not re-broadcast delete.
+    onServerHeadApplied.mockClear()
+    await controller.reloadFromServer()
+    expect(onServerHeadApplied).not.toHaveBeenCalled()
+    controller.dispose()
   })
 })

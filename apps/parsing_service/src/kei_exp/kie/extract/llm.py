@@ -1,18 +1,19 @@
 """One text-in, JSON-out chat completion against an OpenAI-compatible vLLM server, and how its reply is read.
 
-A call asks for a reply constrained to a JSON schema through `response_format`, with thinking switched off in the
-chat template. Only a refusal that positively says structured output is unsupported is asked once more without it
+A call shows the reply JSON schema in its system message and constrains decoding through `response_format`, with
+thinking switched off in the chat template. Only an explicit refusal of structured output is asked once more without it
 (the prompt's own "return only the JSON object" then has to do); a malformed schema, an overlong input or any other
 refusal surfaces unchanged. The refused attempt is kept on the reply, so the artifact records every call. `finish`
 is the server's finish_reason: "length" means the reply was cut off, which the caller treats as a failed call
 rather than a short answer. `tokenize_body` is the same request as vLLM's `/tokenize` counts it. A chat `bounded` to a
 whitespace limit sends the schema instead as xgrammar's grammar for it admitting at most that much whitespace between
-JSON tokens (`bounded_grammar`), never falling back to unconstrained generation; only the version 1 Catalog's
-recovery of a record call that looped on whitespace uses it.
+JSON tokens (`bounded_grammar`), never falling back to unconstrained generation; recovery of a record or entry call
+that already looped on whitespace uses it.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -63,7 +64,11 @@ UNSUPPORTED = re.compile(r"(?is)(response_format|json_schema|structured output|g
 THINKING_OFF = {"enable_thinking": False}
 
 
-def _messages(system: str, user: str) -> list[dict]:
+def _messages(system: str, user: str, schema: dict | None) -> list[dict]:
+    """Show the reply shape as well as constraining it; tokenization counts exactly these messages. A schema marked
+    `x-free-hidden` (a stage whose instruction already states its reply's shape) constrains without being shown."""
+    if schema is not None and not schema.get("x-free-hidden"):
+        system += "\nReply JSON schema:\n" + json.dumps(_plain(schema), ensure_ascii=False, separators=(",", ":"))
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -83,14 +88,14 @@ class OpenAIChat:
     max_whitespace: int | None = None   # set: the schema goes as a bounded grammar (`bounded_grammar`)
 
     def tokenize_body(self, *, system: str, user: str, schema: dict | None = None) -> dict:
-        """The body vLLM's /tokenize renders into exactly the prompt `complete` sends (the schema does not enter it)."""
-        return {"model": self.model, "add_generation_prompt": True, "messages": _messages(system, user),
+        """The body vLLM's /tokenize renders into exactly the prompt `complete` sends, including the reply schema."""
+        return {"model": self.model, "add_generation_prompt": True, "messages": _messages(system, user, schema),
                 "chat_template_kwargs": dict(THINKING_OFF)}
 
     def request_body(self, *, system: str, user: str, schema: dict | None, max_tokens: int | None = None) -> dict:
         payload: dict[str, Any] = {
             "model": self.model, "temperature": 0, "max_tokens": max_tokens or self.max_tokens,
-            "messages": _messages(system, user), "chat_template_kwargs": dict(THINKING_OFF),
+            "messages": _messages(system, user, schema), "chat_template_kwargs": dict(THINKING_OFF),
         }
         if schema is None:
             constrained = payload
@@ -163,10 +168,12 @@ class NuExtractChat:
         return _reply(requests.post(self.url, json=payload, headers=self.headers, timeout=self.timeout), started, ())
 
 
-def _reply(response, started: float, attempts: tuple[str, ...]) -> Reply:
+def _reply(response, started: float, attempts: tuple[str, ...], *, on_content=None) -> Reply:
     response.raise_for_status()
     body = response.json()
     choice = body["choices"][0]
+    if on_content is not None:
+        on_content(choice["message"].get("content") or "", choice.get("logprobs"))
     usage = body.get("usage") or {}
     return Reply(text=choice["message"].get("content") or "", input_tokens=usage.get("prompt_tokens"),
                  output_tokens=usage.get("completion_tokens"), finish=choice.get("finish_reason"),
@@ -174,7 +181,7 @@ def _reply(response, started: float, attempts: tuple[str, ...]) -> Reply:
 
 
 # The annotations FREE writes into a reply schema (`schema.json_schema`); constrained decoding never sees them.
-_FREE_ANNOTATIONS = frozenset({"x-free-type"})
+_FREE_ANNOTATIONS = frozenset({"x-free-type", "x-free-hidden"})
 
 
 def _plain(schema: Any) -> Any:
@@ -186,6 +193,23 @@ def _plain(schema: Any) -> Any:
     if isinstance(schema, list):
         return [_plain(item) for item in schema]
     return schema
+
+
+def composed_order(value: Any) -> Any:
+    """`value` with every object schema's `properties` back in its `required` order. A captured request is stored as
+    PostgreSQL jsonb, which sorts object keys (shortest first) but keeps array order, and under constrained decoding a
+    schema's property order is the reply's generation order: replayed unsorted, a reply would fill `year` before
+    `title`. `schema.json_schema` requires every field in field order; an object whose `required` does not name exactly
+    its properties is left as it is."""
+    if isinstance(value, list):
+        return [composed_order(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    restored = {key: composed_order(item) for key, item in value.items()}
+    properties, required = restored.get("properties"), restored.get("required")
+    if isinstance(properties, dict) and isinstance(required, list) and sorted(required) == sorted(properties):
+        restored["properties"] = {name: properties[name] for name in required}
+    return restored
 
 
 def nuextract_template(schema: dict) -> Any:
@@ -223,25 +247,47 @@ def _free_leaf(free_type: str) -> str:
     if free_type in _SAME:
         return free_type
     if free_type == "date":
-        # Grounding matches printed dates; it has no ISO-date normalisation.
+        # Template readers copy printed dates. The source_spans instruction reader can also verify normalized days.
         return "verbatim-string"
     raise TemplateError(f"FREE field type {free_type!r} has no NuExtract type")
 
 
-_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
-_FENCE = re.compile(r"\A```(?:json)?\s*|\s*```\Z")
+_THINK = re.compile(r"\A[ \t\r\n]*<think>.*?</think>[ \t\r\n]*", re.DOTALL)
+_FENCE = re.compile(r"\A```(?:json)?[ \t\r\n]*|[ \t\r\n]*```\Z")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _no_constant(token: str):
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _finite_float(token: str) -> float:
+    parsed = float(token)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite JSON number {token}")
+    return parsed
 
 
 def parse_json(text: str) -> Any:
     """Read a reply without rewriting copied source strings.
 
-    Permit literal control characters inside strings (the decoder's sole extension
-    to JSON syntax). Tables and native PDF text can contain them. This preserves
-    their exact value, like their escaped JSON spelling; malformed structure still
-    raises. Never repair missing delimiters or a truncated response.
+    Literal control characters inside strings are the only extension to RFC 8259
+    syntax. Preserve them exactly as copied from tables and native PDF text.
+    Reject NaN, infinities, numbers that overflow to infinity, and unpaired surrogates.
     """
-    cleaned = _FENCE.sub("", _THINK.sub("", text).strip()).strip()
+    cleaned = _FENCE.sub("", _THINK.sub("", text).strip(" \t\r\n"))
     try:
-        return json.loads(cleaned, strict=False)
-    except json.JSONDecodeError as error:
+        decoded = json.loads(cleaned, strict=False, parse_constant=_no_constant, parse_float=_finite_float)
+        pending = [decoded]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str) and _SURROGATE.search(value):
+                raise ValueError("unpaired surrogate in JSON string")
+            if isinstance(value, dict):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+        return decoded
+    except (ValueError, RecursionError) as error:
         raise ModelOutputError(f"the model did not return JSON ({error}): {text[:500]!r}") from error

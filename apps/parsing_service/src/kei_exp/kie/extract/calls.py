@@ -1,24 +1,22 @@
 """Extraction call execution: one model call from a finished request to its JSON answer and its artifact diagnostics.
 
-`complete` is the one seam every extraction model call goes through — Article inventory, Catalog discovery,
-document and record values, grounding, and the recipe Catalog's entry and arbitration calls. Its callers own
-everything purpose-specific: the source they render, the prompt and reply schema, what the answer means,
-conformance to the schema, reconciliation and grounding, and cancellation checks, which they make before calling.
+`complete` runs extraction model calls, including Article document reads and grounding, and unified Catalog
+discovery, entry reads and independent checks of inherited values. Callers own the rendered source, prompt, reply
+schema, interpretation, conformance, reconciliation and grounding.
 This module owns only what every call shares:
 
 - routing: a `models.Router` sends the call to the chat serving its stage's role (`models.ROLE`);
-- served-context admission: with a counter, the request is counted on the serving endpoint first, and one that does
-  not fit beside its output allowance is a failed call that is never sent;
+- served-context admission: a counted request must fit beside its output allowance. Reported input usage must match
+  an exact count, or be positive and within the reservation for a counter that supplies an upper bound;
 - invocation through the chat adapter (`llm.OpenAIChat`, `llm.NuExtractChat`), whose protocol, output-format
   fallback and HTTP request are its own;
-- reading the reply: a cut-off reply (`finish_reason` length) or text `llm.parse_json` cannot read is a failed call
-  and a null answer, never repaired; a counted request whose served prompt count differs is a failed call too;
+- reading the reply: truncation and unreadable JSON fail the call. Article value stages also set `require_object`
+  to reject non-object JSON for an object schema. Other stages interpret the parsed reply;
 - accounting: every attempt, in order, as a `Call`, the artifact's record of a model call. A failed call's `error`
   may quote the start of the server's refusal or of the unreadable reply; it never carries the request.
 
-It makes no retries of its own; the adapter's single output-format fallback is its only second attempt. The version 1
-Catalog's one recovery of a record call that looped on whitespace (`looped`) is its caller's (`catalog.py`), made as a
-second `complete`.
+The chat adapter can retry the output format once. Unified Catalog can retry an entry call after a whitespace loop
+(`looped`). Durable execution captures that retry separately.
 
 Each call is also a trace span (Phoenix, docs/operations/local-development.md) under the extraction's DBOS step, with
 its model, tokens, outcome and refused attempts; each request it sends is a child span when the worker instruments
@@ -44,7 +42,7 @@ from kei_exp.kie.extract.tokens import BudgetUnavailable, TokenCounter
 @dataclass(frozen=True)
 class Call:
     """One model call as the artifact reports it."""
-    stage: str                          # a `models.ROLE` stage, or the recipe Catalog's tokenizer_probe
+    stage: str                          # a stage in `models.ROLE`
     record: int | None
     input_tokens: int | None
     output_tokens: int | None
@@ -55,22 +53,39 @@ class Call:
     counted_input_tokens: int | None = None
     context_tokens: int | None = None
     max_output_tokens: int | None = None
-    recovered: bool = False             # a failed call whose one recovery call was read: it cost tokens, lost no value
+    recovered: bool = False             # a failed call handled by recovery or retained-value fallback: lost no value
 
 
 _TRACER = trace.get_tracer("kei")
+TRUNCATED_REPLY = "the reply was cut off (finish_reason length)"
 WHITESPACE_LOOP = "the reply ran into a whitespace loop"
+# The measured recovery bound: normal calls keep their original decoding policy.
+MAX_WHITESPACE = 16
 CAPTURE = set(os.environ.get("FREE_TRACE_CAPTURE", "").split(","))
 
 
 def _cut_off(text: str) -> str:
-    """A reply the server cut at max_tokens: a whitespace loop when at least half of it is trailing whitespace (constrained
-    decoding admits unlimited whitespace between JSON tokens, and a looping model spends the whole allowance on it)."""
+    """Name whitespace-dominated truncation between JSON tokens, including before a later token.
+    Whitespace inside copied strings is source content, never evidence of a decoding loop."""
+    whitespace, quoted, escaped = 0, False, False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in " \t\r\n":
+            whitespace += 1
     trailing = len(text) - len(text.rstrip())
-    if text and trailing * 2 >= len(text):
-        return (f"{WHITESPACE_LOOP} ({trailing} of {len(text)} characters trailing whitespace; "
-                "finish_reason length)")
-    return "the reply was cut off (finish_reason length)"
+    if text and whitespace * 2 >= len(text):
+        detail = (f"{trailing} of {len(text)} characters trailing whitespace" if trailing * 2 >= len(text) else
+                  f"{whitespace} of {len(text)} characters whitespace outside JSON strings")
+        return f"{WHITESPACE_LOOP} ({detail}; finish_reason length)"
+    return TRUNCATED_REPLY
 
 
 def looped(call: Call) -> bool:
@@ -80,17 +95,21 @@ def looped(call: Call) -> bool:
 
 def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str, user: str, schema: dict,
              max_tokens: int | None = None, counter: TokenCounter | None = None,
-             minimum_reply_tokens: int | None = None) -> tuple[Any, list[Call]]:
-    """One call, read as JSON; a truncated or unreadable reply is a failed call and a null answer. The calls are the
-    attempts in order, the last one the call whose reply this is: a refused earlier attempt is a failed call too.
-    A router sends the call to the model serving the stage's role."""
+             minimum_reply_tokens: int | None = None, unit: str | None = None,
+             page: int | None = None, require_object: bool = False, source_only: bool = False) -> tuple[Any, list[Call]]:
+    """One call, read as JSON. A truncated or unreadable reply yields a failed call and a null answer.
+    With `require_object`, an object schema also requires a JSON object. Attempts are returned in order.
+    The last owns the reply, and a refused earlier attempt is recorded as a failed call too.
+    A router sends the call to the model serving the stage's role. `unit` names the record the call reads apart from
+    its number, for a durable run's capture identity, and `page` the page it reads, for the call's priority
+    (`durable.CapturePlanner.complete`); nothing else reads them."""
     runtime = chat.runtime if isinstance(chat, Router) else None
     if isinstance(chat, Router):
         chat = chat.for_stage(stage)
     if runtime is not None:
         return runtime.complete(chat, stage=stage, record=record, system=system, user=user,
                                 schema=schema, max_tokens=max_tokens, counter=counter,
-                                minimum_reply_tokens=minimum_reply_tokens)
+                                minimum_reply_tokens=minimum_reply_tokens, unit=unit, page=page, source_only=source_only)
     # Errors can quote source text or a provider's credentials. Capture only their type, including exceptions the
     # OTel context manager would otherwise record automatically; raw model replies have their own capture below.
     with _TRACER.start_as_current_span(stage, attributes={"openinference.span.kind": "LLM",
@@ -98,9 +117,13 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
                                        record_exception=False, set_status_on_exception=False) as span:
         try:
             if "prompts" in CAPTURE:
+                # The reply schema declares each field's shape; without it a trace cannot tell a text field from a group.
                 span.set_attributes({"input.value": json.dumps({"system": system, "user": user}, ensure_ascii=False),
-                                     "input.mime_type": "application/json"})
-            parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span)
+                                     "input.mime_type": "application/json",
+                                     "llm.invocation_parameters": json.dumps(
+                                         {"response_schema": schema, "max_tokens": max_tokens}, ensure_ascii=False)})
+            parsed, calls = _complete(chat, stage, record, system, user, schema, max_tokens, counter, span,
+                                      require_object=require_object)
             _trace(span, parsed, calls)
             return parsed, calls
         except Exception as error:
@@ -115,7 +138,7 @@ def _trace(span: Span, parsed: Any, calls: list[Call]) -> None:
         span.add_event("refused attempt", {"attempt": attempt})
     span.set_attributes({key: value for key, value in {
         "llm.token_count.prompt": last.input_tokens, "llm.token_count.completion": last.output_tokens,
-        "free.record": last.record}.items() if value is not None})
+        "free.record": last.record, "free.finish": last.finish}.items() if value is not None})
     if not last.ok:
         span.set_status(StatusCode.ERROR)
     if parsed is not None and "parsed" in CAPTURE:
@@ -124,11 +147,11 @@ def _trace(span: Span, parsed: Any, calls: list[Call]) -> None:
 
 
 def structure(backend, *, record: int, text: str, schema: dict, identity: dict,
-              counted: int, context: int) -> tuple[dict, Call]:
-    """A native encoder call: no generated reply budget, JSON repair or value conversion."""
+              counted: int, context: int, unit: str | None = None) -> tuple[dict, Call]:
+    """A native encoder call: no generated reply budget, JSON repair or value conversion. `unit` as for `complete`."""
     if getattr(backend,"runtime",None) is not None:
         return backend.runtime.structure(backend,record=record,text=text,schema=schema,identity=identity,
-                                         counted=counted,context=context)
+                                         counted=counted,context=context,unit=unit)
     with _TRACER.start_as_current_span("entry", attributes={"openinference.span.kind": "LLM",
                                                            "llm.model_name": backend.model},
                                        record_exception=False, set_status_on_exception=False) as span:
@@ -155,7 +178,7 @@ def structure(backend, *, record: int, text: str, schema: dict, identity: dict,
 
 
 def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str, schema: dict, max_tokens: int | None,
-              counter: TokenCounter | None, span: Span) -> tuple[Any, list[Call]]:
+              counter: TokenCounter | None, span: Span, *, require_object: bool = False) -> tuple[Any, list[Call]]:
     counted = None
     if counter is not None:
         assert max_tokens is not None
@@ -167,10 +190,12 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
             return None, [Call(stage, record, None, None, 0.0, None, False,
                 f"{counted} input + {max_tokens} output tokens exceed the served context {context}; "
                 "complete source was not sent", counted, context, max_tokens)]
+    started = time.monotonic()
     try:
         reply = chat.complete(system=system, user=user, schema=schema, max_tokens=max_tokens)
-    except ModelOutputError as error:  # a fake or a client that already judged the reply
-        return None, [Call(stage, record, None, None, 0.0, None, False, str(error),
+    except ModelOutputError as error:  # a fake or a client that already judged the reply; a closed loop reads as length
+        return None, [Call(stage, record, None, None, time.monotonic() - started, getattr(error, "finish", None),
+                           False, str(error),
                            counted, counter.context_tokens if counter else None, max_tokens)]
     if "responses" in CAPTURE:
         span.set_attributes({"llm.output_messages.0.message.role": "assistant",
@@ -185,7 +210,15 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
             parsed = parse_json(reply.text)
         except ModelOutputError as exc:
             error = str(exc)
-    if error is None and counted is not None and reply.input_tokens != counted:
-        error = f"counted {counted} input tokens but the server reported {reply.input_tokens}"
-    return parsed, [*refused, Call(stage, record, reply.input_tokens, reply.output_tokens, reply.seconds,
+    if (error is None and require_object and isinstance(schema, dict) and schema.get("type") == "object"
+            and not isinstance(parsed, dict)):
+        error = f"the reply is not a JSON object ({type(parsed).__name__})"
+    if error is None and counted is not None:
+        upper_bound = getattr(counter, "upper_bound", False)
+        if upper_bound:
+            if type(reply.input_tokens) is not int or not 0 < reply.input_tokens <= counted:
+                error = f"input usage {reply.input_tokens} exceeds the reserved upper bound {counted}"
+        elif reply.input_tokens != counted:
+            error = f"counted {counted} input tokens but the server reported {reply.input_tokens}"
+    return parsed if error is None else None, [*refused, Call(stage, record, reply.input_tokens, reply.output_tokens, reply.seconds,
         reply.finish, error is None, error, counted, counter.context_tokens if counter else None, max_tokens)]

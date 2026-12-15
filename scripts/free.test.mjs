@@ -48,6 +48,9 @@ it('enables the owned OCR model only with Docker GPU access', () => {
   assert.deepEqual(parsingGpuComposeArguments({ FREE_GPU: 'off' }, () => {
     assert.fail('Disabled GPU access must skip the probe')
   }), [])
+  assert.deepEqual(parsingGpuComposeArguments({ FREE_GPU: 'shared' }, () => {
+    assert.fail('Shared model servers must skip the probe')
+  }), ['-f', 'compose.use-models.yaml'])
   assert.throws(() => parsingGpuComposeArguments({ FREE_GPU: 'maybe' }), /FREE_GPU must be/)
   const gpu = parsingGpuComposeArguments({}, (command, args, options) => {
     assert.equal(command, 'docker')
@@ -62,6 +65,16 @@ it('enables the owned OCR model only with Docker GPU access', () => {
     assert.deepEqual(parsingGpuComposeArguments({}, () => result), [])
     assert.throws(() => parsingGpuComposeArguments({ FREE_GPU: 'required' }, () => result), /GPU access was required/)
   }
+})
+
+it('selects Granite Docling v2 only when this stack serves OCR on a GPU', () => {
+  const model = { KEI_OCR_MODEL: 'granite_docling_v2_2b' }
+  const noProbe = () => assert.fail('This stack must not probe the GPU')
+  assert.deepEqual(parsingGpuComposeArguments({ ...model, FREE_GPU: 'off' }, noProbe), [])
+  assert.deepEqual(parsingGpuComposeArguments({ ...model, FREE_GPU: 'shared' }, noProbe), ['-f', 'compose.use-models.yaml'])
+  assert.deepEqual(parsingGpuComposeArguments(model, () => ({ status: 1 })), [])
+  assert.deepEqual(parsingGpuComposeArguments(model, () => ({ status: 0, stdout: 'GPU 0: NVIDIA' })),
+    ['-f', 'compose.gpu.yaml', '-f', 'compose.granite-docling.yaml'])
 })
 
 function temporarySecretFile() {
@@ -106,13 +119,21 @@ describe('ordered Compose startup', () => {
     { FREE_NGINX: 'container' },
     ['-f', 'compose.gpu.yaml'],
   )
+  const evaluationProduction = productionComposeArguments({ FREE_DEVELOPER_EVAL: '1' })
 
   it('never asks development Compose for --no-build, which it rejects with --watch', () => {
     // `docker compose up --no-build --watch` fails: "--no-build and --watch are incompatible".
     assert.ok(local.includes('--watch') && !local.includes('--no-build'))
   })
 
-  for (const [target, up] of [['development', local], ['production', production], ['production with GPU', gpuProduction]]) {
+  // An nginx container resolves Studio's address only when it starts, so it stops with Studio and starts after the
+  // replacement is healthy; the evaluation watcher reads the schema, so it never runs across a migration.
+  for (const [target, up, alsoStopped] of [
+    ['development', local, ['nginx', 'eval_watcher']],
+    ['production', production, ['eval_watcher']],
+    ['production with GPU and the bundled nginx', gpuProduction, ['nginx', 'eval_watcher']],
+    ['production with developer evaluation', evaluationProduction, ['eval_watcher']],
+  ]) {
     it(`builds before stopping schema consumers and starting ${target}`, async () => {
       const environment = { FREE_SESSION_SECRET: 'test-only' }
       for (const existing of [false, true]) {
@@ -131,15 +152,44 @@ describe('ordered Compose startup', () => {
           return child
         })
         const prefix = up.slice(0, up.indexOf('up'))
+        // The stop selects the evaluation profile once, whether or not the next start enables it.
+        const stopPrefix = up === evaluationProduction ? prefix : ['compose', '--profile', 'eval', ...prefix.slice(1)]
         assert.equal(status, 0)
         assert.deepEqual(calls, [
           [...prefix, 'build'],
-          [...prefix, 'stop', '--timeout', '60', 'studio', 'parsing_service', 'parsing_worker'],
+          [...stopPrefix, 'stop', '--timeout', '60', 'studio', 'parsing_service', 'parsing_worker', ...alsoStopped],
           up,
         ])
       }
     })
   }
+
+  // Compose's stop walks only the services of the project it loaded, so a service whose profile that command leaves
+  // disabled is skipped even when named; an existing container is not an orphan either, so `up` leaves it running.
+  it('stops a watcher left running by an evaluation-enabled start when evaluation is now disabled', async () => {
+    for (const [target, up] of [['development', local], ['production', production]]) {
+      assert.ok(!up.includes('eval'), `${target} starts without the evaluation profile`)
+      for (const previous of [['eval_watcher'], []]) {
+        const running = new Set(['studio', 'parsing_service', 'parsing_worker', 'nginx', ...previous])
+        const calls = []
+        const status = await startComposeStack(up, {}, (_command, args) => {
+          calls.push(args)
+          const subcommand = args.findIndex((argument) => ['build', 'stop', 'up'].includes(argument))
+          const evaluation = args.some((argument, index) => args[index - 1] === '--profile' && argument === 'eval')
+          if (args[subcommand] === 'stop')
+            for (const service of args.slice(subcommand + 3))
+              if (service !== 'eval_watcher' || evaluation) running.delete(service)
+          if (args[subcommand] === 'up')
+            assert.ok(!running.has('eval_watcher'), `${target}: the watcher cannot run across the migration`)
+          const child = new EventEmitter()
+          queueMicrotask(() => child.emit('exit', 0))
+          return child
+        })
+        assert.equal(status, 0)
+        assert.deepEqual(calls.at(-1), up, 'the next start keeps its own profile choice')
+      }
+    }
+  })
 
   it('stops after any failed command, preserving its exit status', async () => {
     for (const outcomes of [[12], [0, 17], [0, 0, 23]]) {
@@ -318,6 +368,8 @@ describe('development launcher profiles', () => {
     assert.equal(environment.FREE_POSTGRES_PASSWORD, 'postgres')
     // Studio's entrypoint creates kei's role with this password and kei's worker connects with it.
     assert.equal(environment.FREE_KEI_POSTGRES_PASSWORD, 'kei-development')
+    assert.equal(environment.FREE_STUDIO_POSTGRES_PASSWORD, 'studio-development')
+    assert.equal(environment.FREE_KEI_QUEUE_POSTGRES_PASSWORD, 'kei-queue-development')
     assert.equal(environment.STUDIO_BASE_PATH, '/free')
     assert.equal(environment.STUDIO_ORIGIN, 'https://localhost:8443')
     assert.equal(environment.FREE_NGINX_BIND, '127.0.0.1')
@@ -576,12 +628,13 @@ describe('Compose version preflight', () => {
 })
 
 describe('Docker build context', () => {
-  it('excludes per-machine development secrets', () => {
+  it('excludes per-machine development secrets and local OCR outputs', () => {
     const dockerignore = readFileSync(
       new URL('../.dockerignore', import.meta.url),
       'utf8',
     )
     assert.match(dockerignore, /^\.dev$/m)
+    assert.match(dockerignore, /^apps\/parsing_service\/scratch$/m)
   })
 })
 
@@ -591,6 +644,8 @@ const productionEnvironment = {
   FREE_SESSION_SECRET: Buffer.alloc(32, 7).toString('base64'),
   FREE_POSTGRES_PASSWORD: 'a'.repeat(64),
   FREE_KEI_POSTGRES_PASSWORD: 'd'.repeat(64),
+  FREE_STUDIO_POSTGRES_PASSWORD: 'e'.repeat(64),
+  FREE_KEI_QUEUE_POSTGRES_PASSWORD: 'f'.repeat(64),
   FREE_ENTRA_TENANT_ID: '00000000-0000-4000-8000-000000000001',
   FREE_ENTRA_CLIENT_ID: '00000000-0000-4000-8000-000000000002',
   FREE_ENTRA_CLIENT_CERT_THUMBPRINT: 'AB'.repeat(32),
@@ -720,6 +775,8 @@ describe('production environment validation', () => {
       ...SHARED_STUDIO_CONFIGURATION_FIELDS,
       'FREE_POSTGRES_PASSWORD',
       'FREE_KEI_POSTGRES_PASSWORD',
+      'FREE_STUDIO_POSTGRES_PASSWORD',
+      'FREE_KEI_QUEUE_POSTGRES_PASSWORD',
     ])
       assert.ok(
         errors.some((error) => error.includes(`${name} is required`)),
@@ -792,7 +849,7 @@ describe('production environment validation', () => {
   })
 
   it('rejects weak or URL-unsafe passwords for every database role', () => {
-    for (const field of ['FREE_POSTGRES_PASSWORD', 'FREE_KEI_POSTGRES_PASSWORD']) {
+    for (const field of ['FREE_POSTGRES_PASSWORD', 'FREE_KEI_POSTGRES_PASSWORD', 'FREE_STUDIO_POSTGRES_PASSWORD', 'FREE_KEI_QUEUE_POSTGRES_PASSWORD']) {
       const errors = validateProductionEnvironment(
         { ...productionEnvironment, [field]: 'p@ss word' },
         () => true,
@@ -901,4 +958,32 @@ describe('shared nginx behavior rendering', () => {
       'proxy_set_header X-Real-IP $remote_addr;',
     )
   })
+})
+
+
+it('selects the Codex overlay explicitly and never starts the large GPU extraction models with it', () => {
+  const environment = { KEI_EXTRACT_PROVIDER: 'codex-cli', FREE_GPU: 'off' }
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  assert.deepEqual(developmentComposeFiles(profile, environment), [
+    'compose.yaml', 'compose.override.yaml', 'compose.codex.yaml',
+  ])
+  assert.deepEqual(productionComposeFiles(environment), [
+    'compose.yaml', 'compose.prod.yaml', 'compose.codex.yaml',
+  ])
+  assert.deepEqual(parsingGpuComposeArguments(environment, () => assert.fail('GPU probe is disabled')), [])
+  assert.throws(() => parsingGpuComposeArguments({ KEI_EXTRACT_PROVIDER: 'codex-cli' }), /requires FREE_GPU=off/)
+})
+
+
+it('selects the Claude Code overlay explicitly and never starts the large GPU extraction models with it', () => {
+  const environment = { KEI_EXTRACT_PROVIDER: 'claude-code', FREE_GPU: 'off' }
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  assert.deepEqual(developmentComposeFiles(profile, environment), [
+    'compose.yaml', 'compose.override.yaml', 'compose.claude.yaml',
+  ])
+  assert.deepEqual(productionComposeFiles(environment), [
+    'compose.yaml', 'compose.prod.yaml', 'compose.claude.yaml',
+  ])
+  assert.deepEqual(parsingGpuComposeArguments(environment, () => assert.fail('GPU probe is disabled')), [])
+  assert.throws(() => parsingGpuComposeArguments({ KEI_EXTRACT_PROVIDER: 'claude-code' }), /Claude Code extraction requires FREE_GPU=off/)
 })

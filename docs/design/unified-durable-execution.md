@@ -103,12 +103,13 @@ db (postgres:17), database free
   extraction_runtime  durable Extraction coordination; Studio-owned, the kei
                       role has USAGE and EXECUTE on named routines only
   dbos                Studio's DBOS system schema               Studio role
-  kei_dbos            kei's DBOS system schema                  kei role only
+  kei_dbos            kei-owned DBOS schema                     Studio queue login for workflow handoff
 
 studio           web server and DBOS in one process: every Studio workflow and
                  schedule on queues studio, suggest and gc, plus clients for
                  Studio admission and kei handoff. The entrypoint runs the
-                 database migrations and the idempotent kei role/schema setup.
+                 database migrations and prepares the worker, Studio runtime and
+                 queue roles. Studio's queue login has access only to kei_dbos.
 parsing_service  read-only HTTP API (manifests, pages, model listings); no
                  database
 parsing_worker   kei DBOS worker: convert on kei-convert-large/-small, durable
@@ -129,9 +130,11 @@ service is added. `submitToKei` retries until kei has migrated `kei_dbos`.
 | `ingestSource` | `ingest:<projectContextId>:<attemptId>` | workflow-first on `studio`; active dedup by project/SHA-256 | Source Document and revision IDs, or a typed failure |
 | `reprocessSource` | `reprocess:<sourceDocumentId>:<requestKey>` | workflow-first on `studio` | revision ID, or a typed failure |
 | `reconcileDurableExtractions` | `durable-dispatch:<extractionId>` at admission; `studio:durable-reconcile:<extractionId>:<controlVersion>` after a control; a schedule every minute | same transaction as Extraction admission, on `studio` | — (enqueues durable attempts and history cleanup) |
-| `suggestSchemaBatch` | `suggest:<batchId>:<attempt>` | same transaction as create/retry, on `suggest` | merged proposal/draft, or a typed failure |
+| `suggestSchemaBatch` | `suggest:<batchId>:<attempt>` | same transaction as create/retry, on `suggest` | merged proposal and retained result, or a typed failure |
 | `suggestSchema` | `suggestion:<operationId>` | workflow-first on `studio` | template and base revision, or a typed failure |
-| `proposeSchemaEdit` | `edit:<operationId>` | workflow-first on `studio` | proposal and base revision, or a typed failure |
+| `proposeSchemaEdit` | `edit:<operationId>` | workflow-first on `studio` | proposal (or a question's answer) and base revision, or a typed failure |
+| `answerSchemaChat` | `chat:<operationId>` | workflow-first on `studio` | a question's answer or `instruction`, or a typed failure |
+| `proposeResultCorrections` | `correct:<operationId>` | workflow-first on `studio` | proposed corrections of one result snapshot, or a typed failure |
 | `collectGarbage` | 10-minute schedule on `gc` | — | sweep summary |
 | kei `convert` | `kei-convert:<parent workflow ID>` | enqueued by `submitToKei` on the lane fixed at admission | manifest summary |
 | kei `extractDurableV1` | `kei-durable:<extractionId>:<attemptId>` | enqueued by the reconciler on `kei-extract`, priority 1 (interactive) or 10 (batch) | the attempt's acknowledgement |
@@ -228,16 +231,15 @@ FKs. There is no job or member table.
 
 **`suggestSchemaBatch(batchId, attempt)`** runs on queue `suggest` (global 1).
 - A suggestion keeps its membership pins, the attempt number, merged
-  proposal/draft, draft version and terminal outcome; no per-source execution
-  state.
+  proposal and retained result (`draft`), the schema that result was saved as,
+  and terminal outcome; no per-source execution state. Nothing but a
+  publication writes the retained result.
 - Admission snapshots all current member revision pins in sorted order into
-  workflow input in the same transaction as enqueue. Past patch
-  `batch-schema-suggestion-windows`, each source is suggested one window per
-  step (`suggestSource:<id>:window:<n>`) and its window suggestions are
+  workflow input in the same transaction as enqueue. Each source is suggested
+  one window per step (`suggestSource:<id>:window:<n>`) and its window suggestions are
   combined in `suggestSource:<id>:reduce:<level>:<group>` steps; the merge
   then intersects the sources level by level in `merge:reduce:<level>:<group>`
-  steps. Before the patch, one `suggestSource:<id>` step per source and one
-  `merge` step. One conditional transaction publishes the final proposal and
+  steps. One conditional transaction publishes the final proposal and
   draft. Recovery reuses those checkpoints.
 - All terminal writes require the current attempt and no terminal outcome.
   A step first checks whether its attempt was interrupted or its scope was
@@ -246,15 +248,22 @@ FKs. There is no job or member table.
   `model_key_required`. An explicit retry resends browser keys, increments the
   attempt and enqueues a new workflow over **all surviving pins**, never
   reusing a prior attempt's source checkpoints. It is allowed only after a
-  terminal attempt and before confirmation. Retry carries `expectedAttempt`:
+  terminal attempt, and clears the saved-schema pointer: the schema saved
+  from an earlier result stays the researcher's. Retry carries `expectedAttempt`:
   under the row lock it advances once; a replay finding exactly that successor
   returns it, and a later attempt is a conflict, so an uncertain POST cannot
   launch another whole batch.
-- An existing draft is kept while retry runs, with editing and Run disabled
-  until the attempt settles. A successful retry replaces the proposal and
-  draft and increments draftVersion once; a failed/interrupted attempt
-  preserves them. Run requires a valid draft, at least one surviving member
-  and no active attempt.
+- The retained result is kept while retry runs. A successful retry replaces
+  the proposal and the result; a failed/interrupted attempt preserves them.
+- `POST …/apply` saves the retained result as an ordinary Extraction Schema:
+  under the project and suggestion locks it requires the attempt the client
+  read, phase READY, a valid result and no active attempt, then creates the
+  schema and its revision 1 (origin SUGGESTION, no Record Scope) with IDs keyed
+  by the suggestion and the result's semantic tree, so a repeated or
+  concurrent apply returns the same schema. It starts no workflow and no
+  batch: that schema is then edited and run like any other, and Batch
+  Extraction admission pins its members' current revisions. A spreadsheet
+  suggestion's template is saved in the transaction that creates the row.
 
 **`ingestSource`** has no ingestion key. Upload validation checks ownership,
 MIME type, magic bytes and the 100 MiB limit, and `(projectContextId,
@@ -278,7 +287,9 @@ contentSha256)` is unique.
 - Then `submitToKei` (the admitted conversion lane), `pollKei`, verify
   manifest and pages, translate/package, and commit under the ownership and
   content constraints. A replayed commit returns the same document/revision.
-  The workflow deletes its own staging file; GC handles the rest.
+  The workflow deletes its own staging file on success; a failure keeps it, so `POST
+  …/source-ingestions/<id>/retry` can admit the same bytes again (ADR 0014,
+  4); Retry, dismissal or GC removes it. GC handles the rest.
 
 **`reprocessSource`** keeps its separate request key, fingerprint and
 expected-head checks, before start and at commit. It shares conversion and
@@ -294,11 +305,9 @@ user action carries a client-minted ID (*Client IDs*).
 
 - **Generation (`suggestSchema`).** `generate_schema` takes an
   `operation_id` and the base Schema Revision it starts from (none for a
-  first generation). Past patch `schema-suggestion-windows`, each window of
-  the source is suggested in its own step (`suggestWindow:<n>`), and the
+  first generation). Each window of the source is suggested in its own step (`suggestWindow:<n>`), and the
   window suggestions are combined level by level in `reduce:<level>:<group>`
-  steps. Before the patch, one `generateSchema` step wraps
-  `generateSchemaWithModel`.
+  steps.
   - A live tab saves the result through `generate()` and the save
     coordinator, so the usual conflict rules apply: the save uses the tab's
     acknowledged head, and editing during a regeneration is allowed.
@@ -311,9 +320,30 @@ user action carries a client-minted ID (*Client IDs*).
     acknowledgement, and would repeat after a crash between its commit and
     its checkpoint.
 - **Edit proposals (`proposeSchemaEdit`).** `edit_schema` takes an
-  `operation_id`. One step wraps `proposeSchemaEdit` with its bounded repair.
-  The output is the proposal and its base Schema Revision. Nothing is saved
-  until the researcher applies it through the revision path.
+  `operation_id`. One step wraps `proposeSchemaEdit`'s Schema Suggestion call
+  (ADR 0022). The output is the proposal and its base Schema Revision. Nothing is saved
+  until the researcher applies it through the revision path. The message may ask a question instead (ADR 0023): the
+  output is its answer, and a long source's question, first answered from
+  excerpts, is answered again in `answerWindow:<n>` steps and combined in a
+  `combineAnswers` step. The message may also ask for the extraction to run
+  (ADR 0027): the output is `requested` with the action `extract`, nothing is
+  proposed, and the page offers what may run. The step sequence is unchanged.
+- **Chat messages before the first schema (`answerSchemaChat`).**
+  `schema_chat` takes an `operation_id`. One `answerIfQuestion` step answers a
+  question or replies `instruction`; a long source's question is answered
+  again across its windows, as above. The page keeps an instruction for
+  generation. These are not model operations: a reload neither lists nor
+  reopens them.
+- **Chat corrections of results (`proposeResultCorrections`).** `result_chat`
+  takes an `operation_id` and pins the snapshot and Decision Version in the
+  input (ADR 0035). The values and the pinned source are read outside any
+  step; one `proposeCorrections` step asks the model. Nothing is saved: the
+  researcher saves the proposal through the correction path. Like `chat:`
+  workflows, a reload neither lists nor reopens them; Stop cancels one.
+- **Chat history.** `edit_schema` and `schema_chat` also take `history`, the
+  conversation before the message as JSON. The workflow input records it beside
+  the instruction (chat text, like the instruction itself, never document text
+  or keys), and every request of the operation reads it.
 - **Typed results.** Model steps return expected failures (`ApiError`s) as
   typed results instead of throwing, so the handlers answer with the same
   status codes. DBOS revives a recorded error only as a plain `Error`.
@@ -342,6 +372,12 @@ user action carries a client-minted ID (*Client IDs*).
     once more and show one more proposal. That costs one model call and
     loses nothing, so no dismissal record is kept.
   - A client abort only detaches.
+- **Deleting a schema.** `DELETE /api/extraction-schemas/<id>` first deletes
+  the project's finished first generations (`suggestion:`, recorded on
+  `extractionSchemaId: null`, status `SUCCESS`), then the schema. A first
+  generation outlives the schema it made, and a panel on a project with no
+  schema would save it again; once a schema has existed, each has been saved or
+  dropped. A first generation still running is left to finish.
 - **Browser.** `src/api.ts` repeats a POST that starts model work after a
   network failure, or a 502/503/504 that is not one of Studio's confirmed
   failures, at most three more times, 1, 2 and 4 s apart. The keys go first
@@ -467,7 +503,9 @@ the scope unreadable immediately; execution and file cleanup can finish later.
   project/attempt workflow is absent or terminal. This includes crashes after
   staging but before enqueue and losing dedup candidates. Protect active
   attempts and their kei children; filenames never identify a shared file by
-  content alone.
+  content alone. A failed upload attempt keeps its file for Retry while its
+  history lasts (ADR 0014, 4): dismissal, a deleted project and history
+  retention remove that history, and the file goes after it.
 - **Orphaned execution:** cancel live workflows whose scope disappeared, live
   Studio workflows with a terminal domain outcome, and live kei children of
   terminal Studio parents. No workflow may publish into a deleted scope.
@@ -544,10 +582,23 @@ queue.
   `registerQueue` defaults to `always_update` and would overwrite kei's
   configuration.
 - **kei deadlines.** `workflowTimeoutMS` applies to kei `convert` only,
-  measured from kei dequeue: `max(10 min, 60 s + 18.9 s × pages)` (M0R 4),
-  counting 2000 pages for a PDF that pdf.js could not count. The budget is per
-  page because cutting (2.7 s per page on the CPU) and OCR (about 2 s per
-  crop) grow with the document: a 2000-page scan takes roughly 3.5 h. Studio
+  measured from kei dequeue and fixed when submitted. The four-request Spark
+  reference is `max(10 min, 60 s + 18.9 s × pages)` (M0R 4). Studio scales
+  its floor and per-page seed by `max(1, 4 / FREE_PARSING_OCR_PARALLEL)`;
+  standalone deployments assume one request, and the GPU/model overlays use
+  `OCR_MAX_NUM_SEQS` (default four). The Codex overlay pins both Studio's
+  capacity and the worker's `SURYA_INFERENCE_PARALLEL` to one, even when the
+  OCR server permits more requests. The per-page cost can grow to the 90th
+  percentile of matching conversions among the latest 50 successes, comparing
+  requested OCR, layout, page source, ingest and cut settings and using
+  execution time only.
+  Fast native/reused results never lower the static seed, but can lower a
+  previously learned allowance as they dominate the rolling sample; this policy
+  does not retain a slow-scan allowance indefinitely. The deadline is three times
+  the resulting expected cost, with the scaled ten-minute floor, counting
+  2000 pages for a PDF that pdf.js could not count. History is read inside the
+  existing submission step: checkpoints and DBOS keep an admitted deadline
+  through recovery, and queue wait is excluded. Studio
   parents have no deadline; they end with their child. A durable Extraction
   attempt has none either; each provider call keeps its own timeout
   (`KEI_EXTRACT_TIMEOUT`).
@@ -605,40 +656,68 @@ queue.
     document injected while a book was being cut finished in 33.8 s, against
     32.8 s alone.
   - Each conversion has its own run directory.
-- **Parallel Catalog chunks.** A recipe Catalog extraction sending one request
-  at a time would leave 3 of the fields server's 4 slots idle, so it runs its
-  entries in `KEI_CATALOG_CHUNKS` contiguous chunks at once.
-  - **Setting.** Compose derives `KEI_CATALOG_CHUNKS` from the same
-    `NUEXTRACT_MAX_NUM_SEQS` (default 4) as `nuextract_model`'s
-    `--max-num-seqs`, as for OCR.
-  - **Once for the whole document:** the segmentation, the budget checks, the
-    bindings and the document-level fields. `_document` makes its one call
-    when the schema has document fields, and every chunk's records merge the
-    same result.
-  - **Per chunk:** a thread with its own `_Run`, because `_Run.call` mutates
-    run state. Every chunk keeps the full headings and glossary. Entries keep
-    their document-wide index, so issues and calls name the right record.
-  - **Merge** in entry order: records, evidence, proposals, rejections,
-    competitors, calls and issues. The run is refused if any chunk refused.
-    Coverage comes from the segmentation once. The result records the chunk
-    count.
-  - **Calls.** Chunking runs inside the durable planner, so each chunk's
-    provider requests are captured and run as `extractionCallV1` children
-    like any other call; Pause and Stop act at lease boundaries. Article and
-    generic Catalog extraction are not chunked.
-  - **Evidence** (200-entry Catalog): 106 s against 434 s. The same chunks run
-    one after another gave records identical to the unsplit run. Run in
-    parallel, they changed 19–21 borderline `fundart` values, against 0–1
-    between two unsplit runs. The cause is vLLM batching (*Risks*).
-  - **With two extraction slots,** two chunked Catalogs send up to 8 requests
-    to a 4-slot server. vLLM queues the rest in arrival order, so a small
-    extraction's request waits behind those already queued, about one round.
-  - **Unified Catalog** (`FREE_CATALOG_METHOD=unified`) uses
-    `KEI_CATALOG_CHUNKS` without contiguous chunks. Discovery asks its windows
-    that many at a time, so a planning round yields at most that many
-    discovery calls.
-    Entries then run that many at a time, nearest the start page first, and
-    are assembled in source order.
+- **Catalog concurrency.**
+  - **Unified Catalog** uses
+    `KEI_CATALOG_CHUNKS` without contiguous chunks: it bounds how many of its
+    calls execute at once per model role. Entries are read nearest the start page first and
+    assembled in source order.
+    - **Defaults 1 and 2.** Discovery asks its windows that many at a time,
+      so a planning round yields at most that many discovery calls; the
+      entries are read once discovery has ended.
+    - **Defaults 3 and 4 (pipelined).** Discovery keeps that many windows asked, a
+      failed window's halves at once. Meanwhile each round reads the entries
+      that the windows already read decide, lists them under
+      `unified-prefix:<attempt>:<count>` and shows their candidates;
+      verification waits until discovery has ended, so the reasoning model
+      reads discovery's windows first.
+    - **Defaults 6 (single pass).** Verification is off, so nothing waits for
+      discovery: an entry's checked values are final once its own entry calls,
+      and any arbitration between disagreeing located values, have returned.
+    - **Defaults 8 and 9 (children pass).** One more discovery reading carves
+      the records printed inside a record out of it, which changes that
+      record's ranges and the numbers of the records after it. No entry is
+      read or listed before the whole discovery and its children windows,
+      which are asked one per planning round.
+    - **Defaults 10 (children pass, pipelined).** The discovery and entry
+      readings of defaults 9. Each round carves the records the windows
+      already read settle, and reads and lists an entry once nothing can
+      change it. No children window crosses the entries one discovery window
+      settles, so nothing found later changes a window already asked; an
+      entry is final once every children window up to its last line is
+      answered, and a table entry also once the notes after its table are
+      read. A children call is admitted before the next discovery window, and
+      the windows that wait are asked together. The first records wait for
+      the first discovery window alone.
+    - **Durable planning reads in turn.** A planning round never waits on a
+      model: each call replays its saved reply or is captured and raises
+      `NeedsCall`. The round visits every known entry in start-page priority,
+      preserving that order when admitting captured calls. An entry waiting
+      for verification does not block another entry's extraction. Discovery
+      keeps its bounded frontier; the workflow alone limits executing calls,
+      up to that many per role at once. Planning more entries can finalize
+      more inputs and their correction examples before execution. A run that
+      is not durable waits on every call, so it reads that many windows and
+      entries at once on threads.
+    - **Article verification.** Each planning round captures all independent
+      grounding batches or routed source units for the record. The workflow's
+      existing per-role limit bounds the calls it runs. A dependent fallback
+      round waits for all replies needed to form its unchanged requests.
+      Available links are saved as one union when the round yields or finishes;
+      a control boundary leaves the preceding saved cut intact.
+    - **Finished-entry reuse while retained.** An entry whose record a
+      round saved is kept in the planning process (`tokens.compiled`): later
+      rounds at the same key list it without repeating its capture lookups,
+      checks and publication. Discovery's completion is another phase
+      (verification), and another served tokenizer fingerprint is another
+      key, so those entries are read again. Forgetting the attempt, work-cache
+      eviction or a fresh process also reads them again, from saved replies.
+      The work cache keeps the last `CACHED_ATTEMPTS` (8) attempts accessed
+      for work, independently of the count cache's LRU and byte cap. Count
+      eviction does not evict compiled work; work eviction leaves counts.
+      `tokens.forget` drops both. Within a retained attempt there is no byte
+      or version bound: distinct keys, including successive tokenizer
+      fingerprints, accumulate, not just before/after-verification versions.
+      Nothing kept is authoritative: the saved replies are.
 - **Read API.** Five routes, with their path confinement and manifest, page
   and hash checks. Saved Extraction values are never served here.
   - `GET /api/models` (Compose health);
@@ -795,9 +874,10 @@ synthetic documents.
    `updated_at` from the database clock, and a repeated cancel of a cancelled
    workflow moves its `updated_at` again. `deleteRuns` leaves a run with a
    cancelled workflow alone until a kei restart. Priorities, FIFO ties and
-   dequeue-relative deadlines hold. The conversion budget is
-   `max(600_000, 3 × (20_000 + 6_300 × pages))` ms (6.3 s per page measured, a
-   factor of 3, a 10-minute floor), provisional until a run near 2000 pages.
+   dequeue-relative deadlines hold. The four-request reference budget is
+   `max(600_000, 3 × (20_000 + 6_300 × pages))` ms; admission scales it for
+   OCR concurrency and slower matching history as specified under *kei
+   deadlines*.
 5. **Model calls.** `DBOS.stepStatus.cancelSignal` reaches a wrapper model
    inside a step and fires about 1 s after the cancel, before any provider
    call.

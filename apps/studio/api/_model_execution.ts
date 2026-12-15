@@ -6,7 +6,6 @@ import {
   generateText,
 } from 'ai'
 import { z } from 'zod'
-import type { DocumentFilePart } from './_pdf.js'
 import {
   ApiError,
   asModelOperationError,
@@ -17,6 +16,7 @@ import type { ModelConfig } from '../shared/modelConfig.contract.js'
 import { captures, inSpan } from '../server/tracing.js'
 import {
   appendProviderResource,
+  readBoundedBody,
   resolveCapabilityRoute,
   type ExecutionTarget,
   THINKING_OFF,
@@ -27,8 +27,14 @@ import {
 } from './_provider.js'
 
 const NON_THINKING_TEMPERATURE = 0.2
+const NUEXTRACT_MAX_TOKENS = 8192
+/**
+ * The largest chat completion read for one NuExtract call: a fixed 4 MiB policy. `max_tokens` asks the server to stop;
+ * this cap stops reading if it does not, so a misbehaving endpoint cannot make the transport buffer an unbounded body.
+ */
+const MAX_NUEXTRACT_RESPONSE_BYTES = 4 * 1024 * 1024
 
-export type DocumentContentPart = DocumentFilePart | { readonly type: 'text'; readonly text: string }
+export type DocumentContentPart = { readonly type: 'text'; readonly text: string }
 type NuExtractMode = 'template-generation'
 /** Whose configuration and keys a model call uses: the Project Context's owner. Background and (from M4/M5) workflow
  *  calls carry only this ID and resolve the rest when the call runs. */
@@ -178,10 +184,10 @@ async function generateWithNuExtract(
   const url = appendProviderResource(target.baseUrl, 'chat/completions')
   const requestBody = JSON.stringify({
     model: target.modelId,
-    messages: [{ role: 'user', content: input.documentParts.map(chatContentPart) }],
+    messages: [{ role: 'user', content: input.documentParts }],
     chat_template_kwargs: { mode: input.mode, ...THINKING_OFF },
     temperature: input.temperature ?? NON_THINKING_TEMPERATURE,
-    max_tokens: 8192,
+    max_tokens: NUEXTRACT_MAX_TOKENS,
   })
   // The AI SDK traces the general path; this span is the same record for NuExtract's raw chat completion.
   const attributes = { 'openinference.span.kind': 'LLM', 'llm.model_name': target.modelId }
@@ -202,13 +208,23 @@ async function generateWithNuExtract(
       throw asModelOperationError(error, 'NuExtract generation failed.')
     }
 
-    const bodyText = await response.text()
     if (!response.ok) {
+      // The error body is never read, so a failing server cannot make Studio hold it.
+      await response.body?.cancel().catch(() => undefined)
       throw new ApiError(502, 'model_operation_failed', 'NuExtract generation failed.')
+    }
+    let bounded: Awaited<ReturnType<typeof readBoundedBody>>
+    try {
+      bounded = await readBoundedBody(response, MAX_NUEXTRACT_RESPONSE_BYTES)
+    } catch (error) {
+      throw asModelOperationError(error, 'NuExtract generation failed.')
+    }
+    if (bounded.exceeded) {
+      throw new ApiError(502, 'invalid_model_output', 'NuExtract returned a chat completion larger than 4 MiB.')
     }
     let body: unknown
     try {
-      body = JSON.parse(bodyText)
+      body = JSON.parse(new TextDecoder().decode(bounded.bytes))
     } catch (cause) {
       throw new ApiError(502, 'invalid_model_output', 'NuExtract returned an invalid chat completion.', { cause })
     }
@@ -229,14 +245,6 @@ async function generateWithNuExtract(
   })
 }
 
-function chatContentPart(part: DocumentContentPart) {
-  if (part.type === 'text') return { type: 'text', text: part.text }
-  const data = typeof part.data === 'string'
-    ? (part.data.split(',', 2)[1] ?? part.data)
-    : Buffer.from(part.data).toString('base64')
-  return { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${data}` } }
-}
-
 const chatCompletionSchema = z.object({
   choices: z.tuple([z.object({
     message: z.object({ content: z.string() }),
@@ -247,31 +255,3 @@ const chatCompletionSchema = z.object({
     completion_tokens: z.number().int().nonnegative().optional(),
   }).optional(),
 })
-
-/** The request signal and DBOS cancellation are composed at the provider/key boundary. */
-export async function executeEditPrompt(
-  caller: ModelCaller,
-  prompt: string,
-  temperature?: number,
-  signal?: AbortSignal,
-  target?: ExecutionTarget,
-  dependencies: ModelDependencies = {},
-): Promise<{ text: string; finishReason: string }> {
-  const resolved = await resolveModelTarget('schema-edit', temperature, target, caller, dependencies)
-  if (resolved.profile !== 'general') {
-    throw new ApiError(409, 'invalid_model_config', 'The Interaction Route must use general execution.')
-  }
-  try {
-    const result = await generateWithRouteOutput(resolved, {
-      model: resolved.model,
-      ...(resolved.jsonOutput === 'native' ? { output: Output.json() } : {}),
-      reasoning: 'none',
-      messages: [{ role: 'user', content: prompt }],
-      ...(temperature === undefined ? {} : { temperature }),
-      abortSignal: signal,
-    })
-    return { text: result.text, finishReason: result.finishReason }
-  } catch (error) {
-    throw asModelOperationError(error)
-  }
-}

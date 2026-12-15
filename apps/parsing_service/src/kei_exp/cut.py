@@ -1,8 +1,8 @@
 """Layout-aware cuts: Docling layout boxes -> X-Y cut -> ink-profile snap -> region crops.
 
 See docs/ingest-cuts.md. Coordinates are source page points. Page sources own rendering and resource
-lifetimes; this module owns only layout preparation and its errors, not canonical post-OCR KIE layout. The regions
-and crops it yields, and the layout models it may run, are data in `kei_exp.regions`.
+lifetimes; this module owns only layout preparation and its errors, not canonical post-OCR KIE layout. The planned
+crops it yields, and the layout models it may run, are data in `kei_exp.regions`.
 """
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
@@ -20,12 +20,17 @@ from docling.datamodel.pipeline_options import (
     PdfPipelineOptions,
 )
 from docling.document_converter import DocumentConverter, ImageFormatOption
-from PIL import Image
+from PIL import Image, ImageOps
 
-from kei_exp.geometry import PointBox
-from kei_exp.pages import PageSource, RenderablePage
-from kei_exp.regions import DEFAULT_LAYOUT_MODEL, LAYOUT_MODELS, Crop, Region
+from kei_exp import weights
+from kei_exp.geometry import CropTransform, PointBox
+from kei_exp.pages import PageSource, RenderablePage, check_render_size
+from kei_exp.regions import DEFAULT_LAYOUT_MODEL, LAYOUT_MODELS, CropPlan, Region
 
+# Surya reads no block in text cut flush to its glyphs: a native block's crop gets this much white around it, whatever
+# its size. On 594 real crops at 250 dpi (#239) a read with 13 pt of margin or more came back empty only for one crop
+# no margin made readable; 15% of the long side gave a short word or number almost none (10 empty).
+TEXT_MARGIN = 24          # pt
 LAYOUT_DPI = 100          # The layout detector resizes to 640 px; 100 dpi keeps the ink profile usable.
 # ponytail: fixed thresholds tuned on the Bauer scan (9 pt column gaps, 90 pt gutter);
 # derive them from the document's median line pitch if another corpus fails the checks.
@@ -36,6 +41,10 @@ PAD = 4                   # pt around every crop
 INK_FREE = 0.005          # max ink fraction for a profile column/row to count as blank
 RETRY_COVERAGE = 0.9      # below this, retry layout on smaller views; ink may also be decoration or scan noise
 COLUMN_COVERAGE = 0.97    # a few missing lines matter even when the rest of a column is complete
+# ponytail: a scan of an empty page still has dust, specks and show-through dark enough to count as ink. At layout
+# resolution one line of 8 pt text is about 0.2% of an A4 page and a page number well under 0.01%; calibrate on real
+# blank scans if this ever drops a page with content.
+BLANK_INK = 0.001         # max ink fraction of a page the layout finds nothing on to count as blank
 MARGIN_LABELS = {"page_header", "page_footer"}
 TEXT_LABELS = {"text", "list_item", "section_header"}
 
@@ -57,6 +66,10 @@ class Box(NamedTuple):
     def extent(self, axis: int) -> Span:
         return (self.l, self.r) if axis == 0 else (self.t, self.b)
 
+    def fits(self, bounds: PointBox) -> bool:
+        l, t, r, b = bounds
+        return l <= self.l and t <= self.t and self.r <= r and self.b <= b
+
 
 @lru_cache(maxsize=1)
 def _layout_converter(layout_model: str) -> DocumentConverter:
@@ -66,6 +79,7 @@ def _layout_converter(layout_model: str) -> DocumentConverter:
                                  accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU),
                                  layout_options=LayoutObjectDetectionOptions.from_preset(
                                      layout_model, keep_empty_clusters=True))
+    options.artifacts_path = weights.local(options)  # or Docling asks the hub for the model's revision
     return DocumentConverter(format_options={InputFormat.IMAGE: ImageFormatOption(pipeline_options=options)})
 
 
@@ -233,7 +247,12 @@ class _Page:
             margins = [box[:4] for box in self.boxes if box.label in MARGIN_LABELS]
             if self.ink_share(*margins) >= RETRY_COVERAGE:
                 return [self.region("page", self.bounds)]
-            raise CutError(f"page {self.number}: layout found no body blocks after tiled layout")
+            # A scanned blank page: too little ink for a line of text, so specks the layout rightly ignored.
+            if self.ink.mean() < BLANK_INK:
+                return []
+            # Show-through, stamps or faint marks the layout cannot classify: transcribe the whole page rather
+            # than fail the document; OCR returns little or nothing for a page without text.
+            return [self.region("page", self.bounds)]
         return recovered if recovered_coverage > coverage else regions
 
     def _extend_column(self, region: Region, yspan: Span) -> Region:
@@ -272,8 +291,7 @@ class _Page:
                 # every running head or page number that fits between the cuts around the leaf, so those are
                 # transcribed.
                 cl, cr = max(cl, min(b.l for b in boxes) - REACH), min(cr, max(b.r for b in boxes) + REACH)
-                inside = boxes + [b for b in self.boxes if b.label in MARGIN_LABELS
-                                  and cl <= b.l and b.r <= cr and ct <= b.t and b.b <= cb]
+                inside = boxes + [b for b in self.boxes if b.label in MARGIN_LABELS and b.fits((cl, ct, cr, cb))]
                 bbox = (max(cl - PAD, self.bounds[0]), max(min(b.t for b in inside) - PAD, self.bounds[1]),
                         min(cr + PAD, self.bounds[2]), min(max(b.b for b in inside) + PAD, self.bounds[3]))
                 region = self.region(kind, bbox)
@@ -282,29 +300,59 @@ class _Page:
                 regions.append(region)
         return regions
 
-    def regions(self) -> list[Region]:
+    def regions(self, *, keep_margins: bool = False) -> list[Region]:
         """Reading-ordered crop regions: columns, bands around spanning blocks, figures, or the whole page."""
         regions = self._candidate_regions()
         regions = self.policy(regions, self.ink_share(*(region.bbox for region in regions)))
+        # A centred page number can fall between two columns even at 99% ink coverage. A model that
+        # locates furniture on a full page can recover it in one input, without overlapping crops.
+        if regions and keep_margins:
+            for box in self.boxes:
+                if box.label in MARGIN_LABELS and not any(box.fits(region.bbox) for region in regions):
+                    return [self.region("page", self.bounds)]
         return [replace(region, order=order) for order, region in enumerate(regions)]
 
-def find_regions(page: RenderablePage, number: int, layout_model: str = DEFAULT_LAYOUT_MODEL) -> list[Region]:
+
+def find_regions(page: RenderablePage, number: int, layout_model: str = DEFAULT_LAYOUT_MODEL, *,
+                 keep_margins: bool = False) -> list[Region]:
     """Reading-ordered regions of one source page: columns of its pages, bands around spanning blocks, figures."""
-    return _Page(page, number, layout_model).regions()
+    return _Page(page, number, layout_model).regions(keep_margins=keep_margins)
 
 
 def render_region(page: RenderablePage, region: Region, dpi: int) -> Image.Image:
-    """Only rendering geometry errors become cut failures; layout exceptions keep their identity."""
+    """The crop of a planned region (`cut_pages`, `whole_pages`, `artwork_crops`) at its plan's size: its box
+    rendered, a native text block's inside its white margin. Only rendering geometry errors become cut failures;
+    layout exceptions keep their identity."""
     try:
-        return page.render(dpi, region.bbox)
+        image = page.render(dpi, region.bbox)
     except ValueError as error:
         raise CutError(str(error)) from error
+    if region.kind != "text":
+        return image
+    assert region.transform is not None
+    try:
+        return ImageOps.expand(image, _margin(region.transform), fill="white")
+    finally:
+        image.close()  # the unmargined render, released as soon as the margined copy exists (`with` would not)
+
+
+def _plan(page: RenderablePage, number: int, region: Region, dpi: int) -> CropPlan:
+    """A region with its crop's render transform and exact size at dpi; ConversionError, before anything renders it,
+    for a crop over the render budget (`pages.MAX_RENDER_PIXELS`)."""
+    try:
+        region = replace(region, transform=page.crop_transform(dpi, region.bbox))
+        size = page.render_size(dpi, region.bbox)
+    except ValueError as error:
+        raise CutError(str(error)) from error
+    check_render_size(*size, number, dpi)
+    return number, region, size
 
 
 def cut_pages(pages: PageSource, numbers: list[int], dpi: int, *,
-              layout_model: str = DEFAULT_LAYOUT_MODEL) -> Iterator[Crop]:
-    """Cut the selected document pages in the supplied order, one crop at a time as it is rendered, so the caller
-    can say what it has before the last page is cut; the caller owns the source and exhausts this inside its life."""
+              layout_model: str = DEFAULT_LAYOUT_MODEL, keep_margins: bool = False) -> Iterator[CropPlan]:
+    """Cut the selected document pages in the supplied order, one planned crop at a time as its page is cut, so the
+    caller can say what it has before the last page is cut; nothing is rendered at dpi (`render_region`). The caller
+    owns the source and exhausts this inside its life."""
     if layout_model not in LAYOUT_MODELS:
         raise CutError(f"unknown layout model {layout_model!r}")
     for number in numbers:
@@ -312,28 +360,53 @@ def cut_pages(pages: PageSource, numbers: list[int], dpi: int, *,
             page = pages.page(number)
         except IndexError as error:
             raise CutError(str(error)) from error
-        for region in find_regions(page, number, layout_model):
-            rendered = replace(region, transform=page.crop_transform(dpi, region.bbox))
-            yield number, rendered, render_region(page, region, dpi)
+        for region in find_regions(page, number, layout_model, keep_margins=keep_margins):
+            yield _plan(page, number, region, dpi)
 
 
-def whole_pages(pages: PageSource, numbers: list[int], dpi: int) -> Iterator[Crop]:
-    """One crop per book page for uncut image input, as each is rendered; whole-PDF transcription keeps its
-    backend path."""
+def whole_pages(pages: PageSource, numbers: list[int], dpi: int) -> Iterator[CropPlan]:
+    """One planned crop per book page for uncut image input; whole-PDF transcription keeps its backend path."""
     for number in numbers:
         page = pages.page(number)
-        region = Region("page", (0.0, 0.0, *page.get_size()), 0, 1.0, page.crop_transform(dpi))
-        yield number, region, render_region(page, region, dpi)
+        yield _plan(page, number, Region("page", (0.0, 0.0, *page.get_size()), 0, 1.0), dpi)
 
 
-def artwork_crops(pages: PageSource, regions: Iterable[tuple[int, PointBox, int]], dpi: int) -> Iterator[Crop]:
-    """One figure crop per (page, box, reading order) of a born-digital page's textless artwork, as each is
-    rendered. The box needs no layout: it is the embedded object's own. Ink is the cut's measure (gray < 128)
-    on a 72 dpi preview of the whole page, which has no scanner border to measure within."""
-    for number, bbox, order in regions:
+def artwork_crops(pages: PageSource, regions: Iterable[tuple[int, PointBox, int, str]], dpi: int,
+                  *, context_pt: float = 0) -> Iterator[CropPlan]:
+    """One planned figure crop per (page, box, reading order) of a born-digital page's textless artwork. The box
+    needs no layout: it is the embedded object's own. Ink is the cut's measure (gray < 128) on a 72 dpi preview of
+    the whole page, which has no scanner border to measure within. A recovery may request real page context around
+    figures; the box and transform describe those actual pixels, clipped to the page. A native text block's crop is
+    planned inside its white margin (`TEXT_MARGIN`)."""
+    for number, bbox, order, kind in regions:
         page = pages.page(number)
+        if kind == "figure" and context_pt:
+            bbox = context_box(page, bbox, context_pt)
         with page.render(72) as preview, preview.crop(bbox) as inside:
             total = sum(preview.histogram()[:128])
             ink = sum(inside.histogram()[:128]) / total if total else 0.0
-        region = Region("figure", bbox, order, ink, page.crop_transform(dpi, bbox))
-        yield number, region, render_region(page, region, dpi)
+        number, region, (width, height) = _plan(page, number, Region(kind, bbox, order, ink), dpi)
+        if kind == "text":
+            # White around the crop, not more of the page, which would read neighbouring text twice; the transform
+            # moves its origin out by the margin so the crop's pixels still map to page points.
+            transform = region.transform
+            assert transform is not None and transform.source_px is None  # a pdfium crop: no native raster rectangle
+            pad = _margin(transform)
+            region = replace(region, transform=transform._replace(
+                origin_x=transform.origin_x - pad * transform.pt_per_px_x,
+                origin_y=transform.origin_y - pad * transform.pt_per_px_y))
+            width, height = width + 2 * pad, height + 2 * pad
+            check_render_size(width, height, number, dpi)  # the crop as it is allocated, margin included
+        yield number, region, (width, height)
+
+
+def context_box(page: RenderablePage, bbox: PointBox, context_pt: float) -> PointBox:
+    """`bbox` with `context_pt` of real page around it, clipped to the page."""
+    width, height = page.get_size()
+    x0, y0, x1, y1 = bbox
+    return (max(0, x0 - context_pt), max(0, y0 - context_pt), min(width, x1 + context_pt), min(height, y1 + context_pt))
+
+
+def _margin(transform: CropTransform) -> int:
+    """The white margin of a native text block's crop, in its pixels."""
+    return round(TEXT_MARGIN / transform.pt_per_px_x)

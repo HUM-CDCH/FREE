@@ -1,0 +1,104 @@
+[
+  {
+    "op": "schedule",
+    "chunks": 1,
+    "priorityRoles": [
+      "fields",
+      "instruction"
+    ]
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "fec35194-1fb4-56f3-a66e-38efe55a261b"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "fec35194-1fb4-56f3-a66e-38efe55a261b",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "b4e74134-0b6f-5eab-b242-2b54df1d3031"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "b4e74134-0b6f-5eab-b242-2b54df1d3031",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "7f1dcd53-2cdf-55d7-a623-d0068ea4a8a2",
+      "b2a9bf57-2fd6-5aa2-9db7-d00bc718a2e1",
+      "0463a17b-f68c-5683-a22c-d2da7c26cd8b",
+      "035d6af5-e825-500f-ba9b-fb4c6fb0a91a"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "7f1dcd53-2cdf-55d7-a623-d0068ea4a8a2",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "b2a9bf57-2fd6-5aa2-9db7-d00bc718a2e1",
+      "0463a17b-f68c-5683-a22c-d2da7c26cd8b",
+      "035d6af5-e825-500f-ba9b-fb4c6fb0a91a"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "b2a9bf57-2fd6-5aa2-9db7-d00bc718a2e1",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "0463a17b-f68c-5683-a22c-d2da7c26cd8b",
+      "035d6af5-e825-500f-ba9b-fb4c6fb0a91a"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "0463a17b-f68c-5683-a22c-d2da7c26cd8b",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "035d6af5-e825-500f-ba9b-fb4c6fb0a91a"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "035d6af5-e825-500f-ba9b-fb4c6fb0a91a",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "eecc2cb1-f411-561f-9232-6bbefe54178e"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "eecc2cb1-f411-561f-9232-6bbefe54178e",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": []
+  },
+  {
+    "op": "publish"
+  },
+  {
+    "op": "acknowledge",
+    "status": "COMPLETED"
+  }
+]

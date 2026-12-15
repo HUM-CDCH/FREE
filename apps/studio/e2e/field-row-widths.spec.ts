@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { DEVELOPMENT_ENTRA_TENANT_ID } from '../server/entraIdentityProvider.js'
 import { loginResearcher } from './auth.js'
+import { openRailView } from './rail.js'
 
-// §6 field rows at the rail's minimum (264px) and default (344px) widths, measured in a real browser: every row's name,
+// §6 field rows at the rail's minimum (264px) and default (368px at the test viewport) widths, measured in a real browser: every row's name,
 // pills and three 28px actions sit inside the schema list, nothing scrolls sideways, Tab reaches the actions, a pointer on
 // a pill reaches the pill, and at rest the hidden actions take no hits. Also the panel's other narrow-rail surfaces: the
 // record description's rows, the history preview banner and the Undo toast.
@@ -18,7 +19,7 @@ const schemaNodes = [
   { id: 'findings', name: 'findings', type: 'array', children: [
     { id: 'kind', name: 'kind', type: 'string', allowedValues: SIX('pottery bone metal glass stone wood') },
     { id: 'deposit', name: 'deposit', type: 'object', children: [
-      { id: 'layer', name: 'layer', type: 'string', allowedValues: SIX('topsoil fill floor cut natural unknown') },
+      { id: 'layer', name: 'layer', type: 'string', description: 'The layer named in the report.', allowedValues: SIX('topsoil fill floor cut natural unknown') },
     ] },
   ] },
 ] as const
@@ -85,11 +86,11 @@ async function openSchema(page: Page) {
   await page.route(`${representation}/source**`, (route) => route.fulfill({ body: parsedDocument, contentType: 'application/json' }))
   await loginResearcher(page, id.object)
   await page.goto(`/projects/${id.project}/documents/${id.document}`)
-  await page.getByRole('tab', { name: /^Schema/ }).click()
+  await openRailView(page, 'Template')
   await expect(page.getByRole('listitem', { name: 'layer' })).toBeVisible({ timeout: 20_000 })
 }
 
-const rail = (page: Page) => page.getByRole('complementary', { name: 'Evidence, schema and results' })
+const rail = (page: Page) => page.getByRole('complementary', { name: 'Chat, template and results' })
 
 async function resizeRail(page: Page, width: number) {
   // The rail's handle, not the project navigation's (that one is a separator).
@@ -123,12 +124,12 @@ const actionsOf = (row: Locator, name: string) => [
 const opacity = (locator: Locator) => locator.evaluate((element) => getComputedStyle(element).opacity)
 
 async function checkRows(page: Page, width: number) {
-  const list = page.getByRole('list', { name: 'Schema fields' })
+  const list = page.getByRole('list', { name: 'Template fields' })
   const listBox = (await list.boundingBox())!
   // Sideways only: the list scrolls vertically in the panel, and at 264px its wrapped rows run below the viewport.
   const railBox = (await rail(page).boundingBox())!
-  expect(listBox.x, `${width}px: the schema list in the rail: left edge`).toBeGreaterThanOrEqual(railBox.x - 0.5)
-  expect(listBox.x + listBox.width, `${width}px: the schema list in the rail: right edge`).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5)
+  expect(listBox.x, `${width}px: the template list in the rail: left edge`).toBeGreaterThanOrEqual(railBox.x - 0.5)
+  expect(listBox.x + listBox.width, `${width}px: the template list in the rail: right edge`).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5)
   // Neither the list nor the panel's scroll container scrolls sideways.
   const overflow = await list.evaluate((element) => ({
     list: [element.scrollWidth, element.clientWidth],
@@ -199,6 +200,8 @@ async function checkRows(page: Page, width: number) {
     const kindActions = actionsOf(kind, 'kind')
     await kind.focus()
     await page.keyboard.press('Tab')
+    await expect(kind.getByRole('button', { name: 'Move kind' })).toBeFocused()
+    await page.keyboard.press('Tab')
     await page.keyboard.press('Tab')
     await expect(kind.getByTitle(/^Allowed values/), `${width}px, kind: its last pill focused`).toBeFocused()
     await page.keyboard.press('Tab')
@@ -208,13 +211,6 @@ async function checkRows(page: Page, width: number) {
     expectInside(editBox, (await kind.boundingBox())!, `${width}px, kind: the focused Edit inside its row`)
     expect(editBox.height, `${width}px, kind: the focused Edit 28px tall`).toBe(28)
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
-  }
-  if (width >= 344) {
-    // Rows are 30px at rest when their pills fit beside the name, clear of the actions' 140px: at 344px the top level
-    // keeps 123px for them, so `title · string` does (`sex · string · 6 values`, 137px, wraps its values pill).
-    const titleLine = page.getByRole('listitem', { name: 'title', exact: true }).locator('> div').first()
-    expect((await titleLine.boundingBox())!.height, `${width}px: title row height`).toBe(30)
-  } else {
     // A row line under 296px would leave its pills under 110px beside the name: at 264px every row's pills start on the
     // line below the name, at its left edge, and the name's line holds the name alone.
     for (const name of rows) {
@@ -225,12 +221,6 @@ async function checkRows(page: Page, width: number) {
       expect(Math.abs(first.x - nameBox.x), `${width}px, ${name}: pills start under the name`).toBeLessThanOrEqual(0.5)
     }
   }
-  // A note starts where its field's name starts.
-  const title = page.getByRole('listitem', { name: 'title', exact: true })
-  const nameStart = (await title.getByText('title', { exact: true }).boundingBox())!.x
-  const noteStart = await title.getByRole('button', { name: 'The report title as printed on its cover page.' }).evaluate((element) =>
-    element.getBoundingClientRect().left + parseFloat(getComputedStyle(element).paddingLeft))
-  expect(Math.abs(noteStart - nameStart), `${width}px: the note starts under the name (${noteStart} vs ${nameStart})`).toBeLessThanOrEqual(0.5)
 }
 
 /** Every row's type and values pills, clicked at their right edge with the row hovered, as a pointer would: the click
@@ -309,27 +299,27 @@ async function checkKeyboard(page: Page, width: number) {
     }
   }
   expect(reached, `${width}px: Tab order from the row`).toEqual([
-    expect.stringMatching(/^Type: string/), expect.stringMatching(/^Allowed values/), 'Edit archaeological_context',
+    'Move archaeological_context', expect.stringMatching(/^Type: string/), expect.stringMatching(/^Allowed values/), 'Edit archaeological_context',
   ])
   await expect(actions[0]!).toBeFocused()
   await expect.poll(() => opacity(actions[0]!.locator('..')), `${width}px: actions shown on focus`).toBe('1')
-  expectInside(await actions[0]!.boundingBox(), (await page.getByRole('list', { name: 'Schema fields' }).boundingBox())!,
+  expectInside(await actions[0]!.boundingBox(), (await page.getByRole('list', { name: 'Template fields' }).boundingBox())!,
     `${width}px: focused Edit`)
   await page.keyboard.press('Tab')
   await page.keyboard.press('Tab')
   await expect(actions[2]!).toBeFocused()
-  expectInside(await actions[2]!.boundingBox(), (await page.getByRole('list', { name: 'Schema fields' }).boundingBox())!,
+  expectInside(await actions[2]!.boundingBox(), (await page.getByRole('list', { name: 'Template fields' }).boundingBox())!,
     `${width}px: focused Delete`)
 }
 
-test('field rows fit the rail at 344px and 264px @deterministic', async ({ page }, testInfo) => {
+test('field rows fit the rail at 368px and 264px @deterministic', async ({ page }, testInfo) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  await checkRows(page, 344)
-  await checkKeyboard(page, 344)
-  await page.screenshot({ path: testInfo.outputPath('field-rows-344px.png') })
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await checkRows(page, 368)
+  await checkKeyboard(page, 368)
+  await page.screenshot({ path: testInfo.outputPath('field-rows-368px.png') })
   await resizeRail(page, 264)
   await checkRows(page, 264)
   await checkKeyboard(page, 264)
@@ -338,17 +328,60 @@ test('field rows fit the rail at 344px and 264px @deterministic', async ({ page 
   await page.getByRole('button', { name: 'Collapse findings' }).click()
   const findings = page.getByRole('listitem', { name: 'findings' })
   await findings.hover()
-  const listBox = (await page.getByRole('list', { name: 'Schema fields' }).boundingBox())!
+  const listBox = (await page.getByRole('list', { name: 'Template fields' }).boundingBox())!
   expectInside(await findings.getByTitle('Type: list of objects · 2 fields — click to edit').boundingBox(), listBox, '264px: collapsed findings pill')
   for (const action of actionsOf(findings, 'findings')) expectInside(await action.boundingBox(), listBox, '264px: collapsed findings action')
 })
 
-test('a pointer on a pill\'s right edge reaches the pill, never the actions, at 344px and 264px @deterministic', async ({ page }) => {
+test('a field note fits beside its type or wraps under its name, and expands in full @deterministic', async ({ page }) => {
+  test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
+  await openSchema(page)
+  const title = page.getByRole('listitem', { name: 'title', exact: true })
+  const type = title.getByTitle(/^Type:/)
+  const note = title.getByRole('button', { name: 'The report title as printed on its cover page.' })
+  const starts = new Map<number, {x: number; y: number}>()
+
+  for (const width of [344, 264, 560]) {
+    await resizeRail(page, width)
+    await expect(note).toHaveAttribute('aria-expanded', 'false')
+    const preview = (await note.boundingBox())!
+    const pill = (await type.boundingBox())!
+    const lineHeight = await note.evaluate((element) => parseFloat(getComputedStyle(element).lineHeight))
+    expect(preview.height, `${width}px: a single preview line`).toBeCloseTo(lineHeight)
+    expectInside(preview, (await title.boundingBox())!, `${width}px: closed note inside the row`)
+    expect(preview.x, `${width}px: note follows the type pill`).toBeGreaterThanOrEqual(pill.x + pill.width)
+    expect(preview.y + preview.height / 2, `${width}px: note shares the pill's line`).toBeGreaterThan(pill.y)
+    expect(preview.y + preview.height / 2, `${width}px: note shares the pill's line`).toBeLessThan(pill.y + pill.height)
+    starts.set(width, {x: preview.x - pill.x, y: preview.y - pill.y})
+    if (width === 264) {
+      const layer = page.getByRole('listitem', { name: 'layer', exact: true })
+      const wrapped = (await layer.getByRole('button', { name: 'The layer named in the report.' }).boundingBox())!
+      const values = (await layer.getByTitle(/^Allowed values/).boundingBox())!
+      expect(wrapped.y, '264px: nested note wraps below the pills').toBeGreaterThanOrEqual(values.y + values.height)
+      expect(wrapped.x, '264px: wrapped note starts under the field name').toBeCloseTo((await layer.getByText('layer', {exact:true}).boundingBox())!.x)
+    }
+  }
+
+  await note.click()
+  await expect(note).toHaveAttribute('aria-expanded', 'true')
+  for (const [width, start] of starts) {
+    await resizeRail(page, width)
+    expect(await note.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight),
+      `${width}px: full note displayed without clipping`).toBe(true)
+    const box = (await note.boundingBox())!
+    const pill = (await type.boundingBox())!
+    expect(box.x - pill.x, `${width}px: expanded note keeps its horizontal position`).toBeCloseTo(start.x)
+    expect(box.y - pill.y, `${width}px: expanded note keeps its first line`).toBeCloseTo(start.y)
+    expectInside(box, (await title.boundingBox())!, `${width}px: expanded note inside the row`)
+  }
+})
+
+test('a pointer on a pill\'s right edge reaches the pill, never the actions, at 368px and 264px @deterministic', async ({ page }) => {
   test.setTimeout(120_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  await clickPillEdges(page, 344)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await clickPillEdges(page, 368)
   await resizeRail(page, 264)
   await clickPillEdges(page, 264)
 })
@@ -360,7 +393,7 @@ test('a nested row\'s pills sit below the actions overlay, and a click at a pill
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
+  await resizeRail(page, 344)
   const pills = [
     { title: /^Type: /, focused: () => page.getByPlaceholder('field_name') },
     { title: /^Allowed values/, focused: () => page.getByLabel('Add allowed value') },
@@ -399,8 +432,8 @@ test('a nested row\'s pills sit below the actions overlay, and a click at a pill
       await expect(row, `${what}: the row is back`).toBeVisible()
     }
   }
-  // The taller name line still ellipsizes a name longer than its line (its full text is its title): a copy of layer's
-  // name, made long, in the same line and with the same classes.
+  // A name longer than its line wraps and shows in full, never ellipsized: a copy of layer's name, made long, in the
+  // same line and with the same classes.
   const layerName = page.getByRole('listitem', { name: 'layer', exact: true }).getByText('layer', { exact: true })
   const long = await layerName.evaluate((element) => {
     const copy = element.cloneNode() as HTMLElement
@@ -408,48 +441,49 @@ test('a nested row\'s pills sit below the actions overlay, and a click at a pill
     element.after(copy)
     const style = getComputedStyle(copy)
     const reading = {
-      display: style.display, textOverflow: style.textOverflow, overflowX: style.overflowX, whiteSpace: style.whiteSpace,
+      textOverflow: style.textOverflow, whiteSpace: style.whiteSpace,
       clipped: copy.scrollWidth > copy.clientWidth,
       inside: copy.getBoundingClientRect().right <= element.parentElement!.getBoundingClientRect().right + 0.5,
-      height: copy.getBoundingClientRect().height,
+      wrapped: copy.getBoundingClientRect().height > 28,
     }
     copy.remove()
     return reading
   })
-  expect(long).toEqual({ display: 'block', textOverflow: 'ellipsis', overflowX: 'hidden', whiteSpace: 'nowrap', clipped: true, inside: true, height: 28 })
+  expect(long).toEqual({ textOverflow: 'clip', whiteSpace: 'normal', clipped: false, inside: true, wrapped: true })
 })
 
-test('at rest the hidden row actions take no hits, at 344px and 264px @deterministic', async ({ page }) => {
+test('at rest the hidden row actions take no hits, at 368px and 264px @deterministic', async ({ page }) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  await checkRestingHits(page, 344)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await checkRestingHits(page, 368)
   await resizeRail(page, 264)
   await checkRestingHits(page, 264)
 })
 
 test.describe('on a touch screen', () => {
   test.use({ hasTouch: true })
-  test('a tap at rest where Delete sits focuses the row and deletes nothing, at 344px and 264px @deterministic', async ({ page }) => {
+  test('a tap at rest where Delete sits focuses the row and deletes nothing, at 368px and 264px @deterministic', async ({ page }) => {
     test.setTimeout(90_000)
     test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
     await openSchema(page)
-    await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-    for (const width of [344, 264]) {
-      if (width !== 344) await resizeRail(page, width)
+    await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+    for (const width of [368, 264]) {
+      if (width !== 368) await resizeRail(page, width)
       const row = page.getByRole('listitem', { name: 'sex', exact: true })
       await row.scrollIntoViewIfNeeded()
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
       const remove = actionsOf(row, 'sex')[2]!
       await expect.poll(() => opacity(remove.locator('..')), `${width}px: actions hidden at rest`).toBe('0')
-      // Where Delete sits: in the overlay (344px), or on the actions' own line below the pills (264px).
+      // Where Delete sits: in the overlay (368px), or on the actions' own line below the pills (264px).
       const box = (await remove.boundingBox())!
       await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
       // The tap lands on the row, which takes focus and so reveals its actions for a second tap; nothing is deleted.
       await expect(row, `${width}px: the tap focused the row`).toBeFocused()
       await expect(page.getByText('Field removed'), `${width}px: nothing deleted`).toHaveCount(0)
       await expect.poll(() => opacity(remove.locator('..')), `${width}px: the actions shown after the tap`).toBe('1')
+      await remove.tap({ trial: true })
     }
   })
 })
@@ -460,6 +494,7 @@ test('the record description grows with its text, and the code view scrolls long
   await openSchema(page)
   await resizeRail(page, 264)
   // §5: two rows at rest, growing with its wrapped text (not only its line breaks) to six, without hiding any of it.
+  await page.getByRole('button', { name: 'Edit description' }).click()
   const description = page.getByLabel('What one record is')
   const fit = () => description.evaluate((element: HTMLTextAreaElement) =>
     ({ rows: element.rows, hidden: element.scrollHeight > element.clientHeight + 1 }))
@@ -472,6 +507,7 @@ test('the record description grows with its text, and the code view scrolls long
   expect(grown.hidden).toBe(false)
   await description.fill('One grave. '.repeat(60))
   expect((await fit()).rows).toBe(6)
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
   await page.getByRole('button', { name: 'Code', exact: true }).click()
   const code = rail(page).locator('pre')
   const reading = await code.evaluate((element) => ({
@@ -481,9 +517,9 @@ test('the record description grows with its text, and the code view scrolls long
   expect(reading).toEqual({ overflowX: 'auto', whiteSpace: 'pre', scrolls: true })
   // The code view's commands are the shared Button, at least 24px tall (§10).
   expect((await rail(page).getByRole('button', { name: 'Edit', exact: true }).boundingBox())!.height).toBeGreaterThanOrEqual(24)
-  await page.getByRole('button', { name: 'Schema actions' }).click()
+  await page.getByRole('button', { name: 'Template actions' }).click()
   await page.getByRole('menuitem', { name: 'Edit as code' }).click()
-  const editor = page.getByRole('textbox', { name: 'Schema code' })
+  const editor = page.getByRole('textbox', { name: 'Template code' })
   const editing = await editor.evaluate((element) => ({
     overflowX: getComputedStyle(element).overflowX, whiteSpace: getComputedStyle(element).whiteSpace,
     scrolls: element.scrollWidth > element.clientWidth,
@@ -491,20 +527,28 @@ test('the record description grows with its text, and the code view scrolls long
   expect(editing).toEqual({ overflowX: 'auto', whiteSpace: 'pre', scrolls: true })
   for (const name of ['Save', 'Cancel'])
     expect((await rail(page).getByRole('button', { name, exact: true }).boundingBox())!.height, name).toBeGreaterThanOrEqual(24)
+  const input = await editor.inputValue()
+  await editor.fill(input + ' ')
+  await editor.press('Escape')
+  await expect(editor).toBeVisible()
+  await expect(editor).toHaveValue(input + ' ')
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Template actions' })).toBeFocused()
   const panel = await rail(page).evaluate((element) => [element.scrollWidth, element.clientWidth])
   expect(panel[0]).toBeLessThanOrEqual(panel[1]!)
 })
 
-test('the record description re-measures its rows when the rail is resized or the Schema tab is shown again @deterministic', async ({ page }) => {
+test('the record description re-measures its rows when the rail is resized or the Template tab is shown again @deterministic', async ({ page }) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  await page.getByRole('button', { name: 'Edit description' }).click()
   const description = page.getByLabel('What one record is')
   const fit = () => description.evaluate((element: HTMLTextAreaElement) =>
     ({ rows: element.rows, hidden: element.scrollHeight > element.clientHeight + 1 }))
   // Filled wide; no keystroke after this.
-  await description.fill('One excavation report and what it found, as the report itself describes the site, its layers and its finds.')
+  await description.fill('One excavation report and what it found, as the report itself describes the site, its layers and its finds. Include the date and depth of every find.')
   const wide = (await fit()).rows
   expect(wide).toBeGreaterThanOrEqual(2)
   await resizeRail(page, 264)
@@ -512,12 +556,16 @@ test('the record description re-measures its rows when the rail is resized or th
   const narrow = await fit()
   expect(narrow.rows).toBeLessThanOrEqual(6)
   expect(narrow.hidden, 'narrowed: no text hidden').toBe(false)
-  await resizeRail(page, 344)
+  await resizeRail(page, 368)
   await expect.poll(async () => (await fit()).rows, 'widened: back to its rows').toBe(wide)
-  // Narrowed while the Schema tab is hidden: measured once it shows again.
-  await page.getByRole('tab', { name: /^Results/ }).click()
+  await expect(page.getByRole('combobox', { name: 'Record scope' })).toBeDisabled()
+  await rail(page).getByRole('button', { name: 'Back to chat' }).click()
+  await expect(rail(page).getByRole('button', { name: 'Extract this document', exact: true })).toBeDisabled()
+  await expect(rail(page).getByRole('button', { name: 'Generate the template again from the document', exact: true })).toBeDisabled()
+  // Narrowed while the Schema view is hidden: measured once it shows again.
+  await openRailView(page, 'Results')
   await resizeRail(page, 264)
-  await page.getByRole('tab', { name: /^Schema/ }).click()
+  await openRailView(page, 'Template')
   await expect.poll(async () => (await fit()).rows, 'shown again: narrow rows').toBe(narrow.rows)
   expect((await fit()).hidden).toBe(false)
 })
@@ -527,15 +575,15 @@ test('a history preview at 264px reads across the panel, its commands beneath an
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
   await resizeRail(page, 264)
-  await page.getByRole('button', { name: 'Schema actions' }).click()
+  await page.getByRole('button', { name: 'Template actions' }).click()
   await page.getByRole('menuitem', { name: 'History' }).click()
-  await page.getByRole('dialog', { name: 'Schema history' }).getByRole('button', { name: /^Revision 1/ }).click()
-  const banner = rail(page).getByRole('status').filter({ hasText: 'Viewing historical Schema Revision 1' })
+  await page.getByRole('dialog', { name: 'Template history' }).getByRole('button', { name: /^Revision 1/ }).click()
+  const banner = rail(page).getByRole('status').filter({ hasText: 'Viewing historical Template Revision 1' })
   await expect(banner).toBeVisible()
   const railBox = (await rail(page).boundingBox())!
   const bannerBox = (await banner.boundingBox())!
   expectInside(bannerBox, railBox, '264px: the banner in the rail')
-  const text = banner.getByText(/^Viewing historical Schema Revision 1/)
+  const text = banner.getByText(/^Viewing historical Template Revision 1/)
   const textBox = (await text.boundingBox())!
   expectInside(textBox, bannerBox, '264px: the banner text')
   // Its whole width, not a word a line beside the commands.
@@ -544,29 +592,131 @@ test('a history preview at 264px reads across the panel, its commands beneath an
     return element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
   })
   expect(textBox.width, '264px: the banner text spans the banner').toBeGreaterThanOrEqual(inner - 1)
-  for (const name of ['Close preview', 'Create Current Schema Revision']) {
+  for (const name of ['Close preview', 'Create Current Template Revision']) {
     const box = (await banner.getByRole('button', { name }).boundingBox())!
     expectInside(box, bannerBox, `264px: ${name}`)
     expect(box.y, `264px: ${name} beneath the text`).toBeGreaterThanOrEqual(textBox.y + textBox.height)
   }
   const overflow = await rail(page).evaluate((element) => [element.scrollWidth, element.clientWidth])
   expect(overflow[0]).toBeLessThanOrEqual(overflow[1]!)
+  const code = rail(page).getByRole('button', { name: 'Code', exact: true })
+  await expect(code, 'History shares the panel presentation selector').toHaveCount(1)
+  await code.click()
+  await expect(rail(page).locator('pre')).toContainText('One excavation report.')
+  await expect(rail(page).getByRole('list', { name: 'Template fields' })).toHaveCount(0)
+  await rail(page).getByRole('button', { name: 'Fields', exact: true }).click()
+  await expect(rail(page).getByRole('listitem', { name: 'title', exact: true })).toBeVisible()
 })
 
-test('the Undo toast sits clear of the composer and the footer at 344px and 264px @deterministic', async ({ page }) => {
+test('the workspace refuses a project pilot while its description input is unfinished @deterministic', async ({ page }) => {
+  test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
+  let admissions = 0
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/api/batch-extractions')) admissions += 1
+  })
+  await openSchema(page)
+  await page.getByRole('button', { name: 'Edit description', exact: true }).click()
+  await page.getByLabel('What one record is').fill('Unfinished description to retain.')
+  await rail(page).getByRole('button', { name: 'Back to chat' }).click()
+  await expect(rail(page).getByRole('button', { name: 'Try on 1 document', exact: true })).toBeDisabled()
+  await expect(rail(page).getByRole('status').filter({ hasText: 'Save or Cancel the open edit first.' })).toBeVisible()
+  await openRailView(page, 'Template')
+  await expect(page.getByLabel('What one record is')).toHaveValue('Unfinished description to retain.')
+  expect(admissions).toBe(0)
+})
+
+test('Move chooses one parent and position at the minimum rail width @deterministic', async ({ page }, testInfo) => {
+  test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
+  await openSchema(page)
+  await resizeRail(page, 264)
+  const grip = page.getByRole('button', { name: 'Move sex', exact: true })
+  await expect(grip).toHaveText('⠿')
+  expect((await grip.boundingBox())!.width).toBeGreaterThanOrEqual(24)
+  await grip.focus()
+  await grip.press('Enter')
+  const moveDialog = page.getByRole('dialog', { name: 'Move field', exact: true })
+  const parent = moveDialog.getByLabel('Destination parent')
+  await expect(parent).toBeFocused()
+  const parentBox = (await parent.boundingBox())!
+  const positionBox = (await moveDialog.getByLabel('Insertion position').boundingBox())!
+  expect(positionBox.y).toBeGreaterThan(parentBox.y + parentBox.height)
+  expect((await moveDialog.getByRole('button', { name: 'Cancel' }).boundingBox())!.y).toBeGreaterThan(positionBox.y + positionBox.height)
+  await page.screenshot({ path: testInfo.outputPath('move-dialog.png') })
+  await parent.press('Escape')
+  await expect(moveDialog).toBeHidden()
+  await expect(grip).toBeFocused()
+  const order = () => page.getByRole('list', { name: 'Template fields' }).getByRole('listitem').evaluateAll(
+    elements => elements.map(element => element.getAttribute('aria-label')),
+  )
+  for (const [position, expected] of [
+    ['Before title', ['sex', 'title', 'archaeological_context', 'findings', 'kind', 'deposit', 'layer']],
+    ['Before findings', rows],
+  ] as const) {
+    await page.getByRole('button', { name: 'Move sex', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Move field', exact: true })
+    await expect(dialog).toHaveCount(1)
+    await dialog.getByLabel('Destination parent').selectOption({ label: 'Root' })
+    await dialog.getByLabel('Insertion position').selectOption({ label: position })
+    await dialog.getByRole('button', { name: 'Move', exact: true }).click()
+    await expect(dialog).toBeHidden()
+    await expect.poll(order).toEqual(expected)
+  }
+})
+
+test('field and note edits stay beside their fields and return focus after Cancel @deterministic', async ({ page }) => {
+  test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
+  await openSchema(page)
+  await resizeRail(page, 264)
+  const layer = page.getByRole('listitem', { name: 'layer', exact: true })
+  await layer.hover()
+  await layer.getByRole('button', { name: 'Edit layer', exact: true }).click()
+  const field = page.getByRole('textbox', { name: 'Field name', exact: true })
+  await expect(field).toBeFocused()
+  await expect(page.locator('[data-schema-node-id="layer"]').getByRole('textbox', { name: 'Field name', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel field edit' }).click()
+  await expect(layer).toBeFocused()
+  const title = page.getByRole('listitem', { name: 'title', exact: true })
+  await title.hover()
+  await title.getByRole('button', { name: 'Add note to title', exact: true }).click()
+  await expect(page.locator('[data-schema-node-id="title"]').getByRole('textbox', { name: 'Field notes' })).toBeFocused()
+  await expect(field).toHaveCount(0)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(title).toBeFocused()
+})
+
+test('batch preparation blocks Strategy and Run while an edit is unfinished @deterministic', async ({ page }) => {
+  test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
+  await loginResearcher(page, id.object)
+  await page.goto(`/projects/${id.project}/extractions`)
+  await page.getByRole('button', { name: 'Custom Batch Extraction', exact: true }).click()
+  const strategy = page.getByRole('combobox', { name: 'Batch extraction strategy', exact: true })
+  const run = page.getByRole('button', { name: 'Run 1 Source Document', exact: true })
+  await expect(strategy).toBeEnabled()
+  await expect(run).toBeEnabled()
+  const editor = page.getByRole('region', { name: 'Extraction Template fields', exact: true })
+  await editor.getByRole('button', { name: 'Edit description', exact: true }).click()
+  await expect(strategy).toBeDisabled()
+  await expect(run).toBeDisabled()
+  await expect(strategy).toHaveAccessibleDescription('Save or Cancel the open edit first.')
+  await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(strategy).toBeEnabled()
+  await expect(run).toBeEnabled()
+})
+
+test('the Undo toast sits clear of the composer and the footer at 368px and 264px @deterministic', async ({ page }) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
   await openSchema(page)
-  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(344)
-  for (const width of [344, 264]) {
-    if (width !== 344) await resizeRail(page, width)
+  await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
+  for (const width of [368, 264]) {
+    if (width !== 368) await resizeRail(page, width)
     const row = page.getByRole('listitem', { name: 'sex', exact: true })
     await row.hover()
     await row.getByRole('button', { name: 'Delete sex', exact: true }).click()
     const toast = page.getByText('Field removed').locator('..')
     await expect(toast).toBeVisible()
     const toastBox = (await toast.boundingBox())!
-    const composer = (await page.getByPlaceholder('Describe a change to the schema…').locator('..').boundingBox())!
+    const composer = (await page.getByPlaceholder(/^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/).locator('xpath=ancestor::*[contains(concat(" ", normalize-space(@class), " "), " chat-composer ")][1]').boundingBox())!
     const footer = (await rail(page).locator('footer').boundingBox())!
     expect(overlaps(toastBox, composer), `${width}px: the toast clear of the composer`).toBe(false)
     expect(overlaps(toastBox, footer), `${width}px: the toast clear of the footer`).toBe(false)
@@ -579,7 +729,7 @@ test('the Undo toast sits clear of the composer and the footer at 344px and 264p
 
 /** Every row's box and its actions span's box and visibility, by field name, in document order. */
 async function rowGeometry(page: Page) {
-  return page.getByRole('list', { name: 'Schema fields' }).evaluate((list) =>
+  return page.getByRole('list', { name: 'Template fields' }).evaluate((list) =>
     Array.from(list.querySelectorAll<HTMLElement>('[role="listitem"]')).map((row) => {
       const box = row.getBoundingClientRect()
       const actions = row.querySelector<HTMLElement>('[data-row-actions]')
@@ -612,7 +762,7 @@ function expectRowsInPlace(now: RowGeometry, rest: RowGeometry, what: string, on
 async function dragAbove(page: Page, name: string, above: string, rest: RowGeometry) {
   const order = rest.map((row) => row.name)
   const before = order.slice(0, order.indexOf(name))
-  const grip = (await page.getByRole('listitem', { name, exact: true }).locator('span', { hasText: '⠿' }).boundingBox())!
+  const grip = (await page.getByRole('listitem', { name, exact: true }).getByRole('button', { name: `Move ${name}`, exact: true }).boundingBox())!
   // The slot above a row is the first child of the row's wrapper.
   const slot = (await page.locator(`[data-schema-node-id="${idOf(above)}"] > div`).first().boundingBox())!
   const x = grip.x + grip.width / 2
@@ -625,7 +775,7 @@ async function dragAbove(page: Page, name: string, above: string, rest: RowGeome
     expect(row.actions!.visibility, `264px, ${name}'s grip pressed: ${row.name}'s actions hidden`).toBe('hidden')
     expect(row.actions!.inert, `264px, ${name}'s grip pressed: ${row.name}'s actions inert`).toBe(true)
   }
-  await expect(page.getByRole('button', { name: /^(Edit|Add note to|Delete) / }), 'no row action is in the accessibility tree during a drag')
+  await expect(page.getByRole('list', { name: 'Template fields' }).getByRole('button', { name: /^(Edit|Add note to|Delete) / }), 'no row action is in the accessibility tree during a drag')
     .toHaveCount(0)
   const targetY = slot.y + slot.height / 2
   const startY = grip.y + grip.height / 2
@@ -656,8 +806,30 @@ const idOf = (name: string) => {
 test('pressing and dragging a grip at 264px moves no row, and the drop lands where the pointer was @deterministic', async ({ page }) => {
   test.setTimeout(90_000)
   test.skip(withoutDatabase, 'Requires the disposable PostgreSQL stack.')
+  // Room for the gesture: at 720px the rail chat below the list leaves sex's grip under it or within the list's 60px
+  // auto-scroll edge, and a scroll moves every row.
+  await page.setViewportSize({ width: 1280, height: 1000 })
   await openSchema(page)
   await resizeRail(page, 264)
+  // A pointer held within 60px of the fields' scroll box's top or bottom edge scrolls the list 7px a frame from the
+  // press on, which moves every row by design. So bring sex's grip to the middle of the box before measuring the rows at
+  // rest, and check that both gestures start and end clear of those edges.
+  const grip = (name: string) => page.getByRole('listitem', { name, exact: true }).getByRole('button', { name: `Move ${name}`, exact: true })
+  await grip('sex').evaluate((element) => element.scrollIntoView({ block: 'center' }))
+  const scroller = await page.getByRole('list', { name: 'Template fields' }).evaluate((list) => {
+    let element = list.parentElement
+    while (element && getComputedStyle(element).overflowY !== 'auto') element = element.parentElement
+    const box = element!.getBoundingClientRect()
+    return { top: box.top, bottom: box.bottom }
+  })
+  const expectClearOfScrollEdges = async (name: string, above: string) => {
+    const pressed = (await grip(name).boundingBox())!
+    const slot = (await page.locator(`[data-schema-node-id="${idOf(above)}"] > div`).first().boundingBox())!
+    for (const [what, y] of [[`${name}'s grip`, pressed.y + pressed.height / 2], [`the slot above ${above}`, slot.y + slot.height / 2]] as const) {
+      expect(y, `264px: ${what} clear of the scroll box's top edge`).toBeGreaterThan(scroller.top + 60)
+      expect(y, `264px: ${what} clear of the scroll box's bottom edge`).toBeLessThan(scroller.bottom - 60)
+    }
+  }
   await page.mouse.move(0, 0)
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   const rest = await rowGeometry(page)
@@ -668,6 +840,7 @@ test('pressing and dragging a grip at 264px moves no row, and the drop lands whe
     expect(row.actions!.inert, `264px, ${row.name}: actions not inert at rest`).toBe(false)
   }
 
+  await expectClearOfScrollEdges('sex', 'archaeological_context')
   await dragAbove(page, 'sex', 'archaeological_context', rest)
   const moved = ['title', 'sex', 'archaeological_context', 'findings', 'kind', 'deposit', 'layer']
   await expect.poll(async () => (await rowGeometry(page)).map((row) => row.name), 'sex dropped above archaeological_context').toEqual(moved)
@@ -687,6 +860,7 @@ test('pressing and dragging a grip at 264px moves no row, and the drop lands whe
 
   // The seed is shared with the other tests: put the field back, by the same gesture.
   await page.mouse.move(0, 0)
+  await expectClearOfScrollEdges('archaeological_context', 'sex')
   await dragAbove(page, 'archaeological_context', 'sex', after)
   await expect.poll(async () => (await rowGeometry(page)).map((row) => row.name), 'the original order restored').toEqual(rows)
 })

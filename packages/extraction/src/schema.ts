@@ -1,6 +1,5 @@
 import { z } from 'zod'
 import {
-  coerceAllowedValue,
   isAllowedValues,
   isScalarFieldType,
   NON_STRING_SCALAR_FIELD_TYPES,
@@ -13,12 +12,23 @@ type SchemaNodeBase = {
   id: string
   name: string
   description?: string
+  descriptionSource?: 'suggested'
   valueSource?: ValueSource
   evidencePolicy?: EvidencePolicy
+  calculation?: 'sum' | 'difference' | 'product' | 'ratio'
+  recordIdentity?: true
 }
 
 export type ValueSource = 'document' | 'source-filename'
 export type EvidencePolicy = 'quoted' | 'derived' | 'unverified'
+export const RECORD_IDENTITY_FIELD_TYPES = ['verbatim-string', 'string', 'integer', 'number', 'date'] as const
+export type RecordIdentityFieldType = (typeof RECORD_IDENTITY_FIELD_TYPES)[number]
+
+export const isRecordIdentityFieldType = (type: SchemaNode['type']): type is RecordIdentityFieldType =>
+  (RECORD_IDENTITY_FIELD_TYPES as readonly string[]).includes(type)
+
+export const recordIdentityNode = (nodes: readonly SchemaNode[]): SchemaNode | null =>
+  nodes.find((node) => node.recordIdentity === true) ?? null
 
 export type SchemaNode =
   | (SchemaNodeBase & { type: 'string'; allowedValues?: string[]; itemType?: never; children?: never })
@@ -30,8 +40,11 @@ const schemaNodeBaseShape = {
   id: z.string().min(1),
   name: z.string().trim().min(1),
   description: z.string().min(1).optional(),
+  descriptionSource: z.literal('suggested').optional(),
   valueSource: z.enum(['document', 'source-filename']).optional(),
   evidencePolicy: z.enum(['quoted', 'derived', 'unverified']).optional(),
+  calculation: z.enum(['sum', 'difference', 'product', 'ratio']).optional(),
+  recordIdentity: z.literal(true).optional(),
 }
 
 export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
@@ -66,12 +79,30 @@ export const schemaNodeSchema: z.ZodType<SchemaNode> = z.lazy(() =>
         children: z.array(schemaNodeSchema),
       })
       .strict(),
-  ]),
+  ]).refine(node => !node.calculation || ((node.type === 'number' || node.type === 'integer') && node.evidencePolicy === 'derived'),
+    { message: 'calculation requires an integer or number field with evidencePolicy derived' }),
 )
 
+export function hasCalculation(node: SchemaNode): boolean {
+  return Boolean(node.calculation || node.children?.some(hasCalculation))
+}
+
 export const schemaNodesSchema = z.array(schemaNodeSchema).superRefine((nodes, context) => {
+  if (nodes.some(node => node.valueSource && hasCalculation(node)))
+    context.addIssue({ code: 'custom', message: 'calculation is allowed only on record fields' })
   if (nodes.some((node) => node.children?.some(hasNestedValueSource)))
     context.addIssue({ code: 'custom', message: 'valueSource is allowed only on top-level schema fields' })
+  if (nodes.some((node) => node.children?.some(hasNestedRecordIdentity)))
+    context.addIssue({ code: 'custom', message: 'recordIdentity is allowed only on top-level schema fields' })
+  if (nodes.some((node) => node.recordIdentity && node.valueSource !== undefined))
+    context.addIssue({ code: 'custom', message: 'recordIdentity cannot be combined with valueSource' })
+  if (nodes.some((node) => node.recordIdentity && !isRecordIdentityFieldType(node.type)))
+    context.addIssue({
+      code: 'custom',
+      message: 'recordIdentity is allowed only on verbatim-string, string, integer, number, or date fields',
+    })
+  if (nodes.filter((node) => node.recordIdentity).length > 1)
+    context.addIssue({ code: 'custom', message: 'at most one schema field may be marked as recordIdentity' })
 })
 export const recordDescriptionSchema = z.string().trim().min(1).max(1_000)
 export const schemaDefinitionSchema = z
@@ -158,82 +189,8 @@ function hasNestedValueSource(node: SchemaNode): boolean {
   return node.valueSource !== undefined || Boolean(node.children?.some(hasNestedValueSource))
 }
 
-export type SchemaNodePartition = {
-  documentNodes: SchemaNode[]
-  recordNodes: SchemaNode[]
-  packageNodes: SchemaNode[]
-}
-
-/** Partition complete top-level subtrees without changing their order. */
-export function partitionSchemaNodes(nodes: readonly SchemaNode[]): SchemaNodePartition {
-  const partition: SchemaNodePartition = {
-    documentNodes: [],
-    recordNodes: [],
-    packageNodes: [],
-  }
-  for (const node of nodes) {
-    if (node.valueSource === 'document') partition.documentNodes.push(node)
-    else if (node.valueSource === 'source-filename') partition.packageNodes.push(node)
-    else partition.recordNodes.push(node)
-  }
-  return partition
-}
-
-/** The schema node a result path names; `records[i]` prefixes and array
- *  indexes are skipped. Null when the path leaves the schema. */
-export function schemaNodeAtPath(
-  nodes: readonly SchemaNode[],
-  resultPath: readonly (string | number)[],
-): SchemaNode | null {
-  const path =
-    resultPath[0] === 'records' && typeof resultPath[1] === 'number'
-      ? resultPath.slice(2)
-      : resultPath
-  let candidates = nodes
-  let current: SchemaNode | null = null
-  for (const segment of path) {
-    if (typeof segment === 'number') {
-      if (current?.type !== 'array') return null
-      continue
-    }
-    current = candidates.find((node) => node.name === segment) ?? null
-    if (!current) return null
-    candidates = current.children ?? []
-  }
-  return current
-}
-
-/** Restore model values to schema order while rejecting unknown keys by default. */
-export function restoreSchemaNodeOrder(
-  value: unknown,
-  nodes: readonly SchemaNode[],
-  options: Readonly<{ ignoreUnknownKeys?: boolean }> = {},
-): Record<string, unknown> {
-  if (!isRecord(value)) throw new Error('Model output records must be objects.')
-  const byName = new Map(nodes.map((node) => [node.name, node]))
-  for (const key of Object.keys(value))
-    if (!options.ignoreUnknownKeys && !byName.has(key))
-      throw new Error(`Unexpected model key: ${key}`)
-
-  const restored: Record<string, unknown> = {}
-  for (const node of nodes) {
-    if (!Object.hasOwn(value, node.name)) continue
-    let item = value[node.name]
-    if (node.allowedValues) item = coerceAllowedValue(item, node.allowedValues)
-    if (node.children && item !== null) {
-      if (node.type === 'array') {
-        if (!Array.isArray(item)) throw new Error(`Model output field ${node.name} must be an array.`)
-        restored[node.name] = item.map((entry) =>
-          restoreSchemaNodeOrder(entry, node.children, options),
-        )
-      } else {
-        restored[node.name] = restoreSchemaNodeOrder(item, node.children, options)
-      }
-    } else {
-      restored[node.name] = item
-    }
-  }
-  return restored
+function hasNestedRecordIdentity(node: SchemaNode): boolean {
+  return node.recordIdentity !== undefined || Boolean(node.children?.some(hasNestedRecordIdentity))
 }
 
 export type EnumeratedField = {
@@ -241,11 +198,6 @@ export type EnumeratedField = {
   key: string
   path: readonly string[]
   node: SchemaNode
-}
-
-export type SchemaMetadataCount = {
-  descriptions: number
-  allowedValues: number
 }
 
 function fieldPathKey(path: readonly string[]): string {
@@ -282,13 +234,30 @@ export function templateToNodes(value: unknown): SchemaNode[] {
     })
 }
 
-export function templateToSchemaDefinition(value: unknown): SchemaDefinition {
+/** A scalar field's note by its exact field-name path from the root (no array indexes): a compact template's type
+ *  tokens cannot hold one, so a Schema Suggestion returns its notes beside the template. */
+export type FieldNote = { path: string[]; description: string }
+
+/** A Schema Suggestion supplies its sidecar, even when empty, to mark both scalar and group notes as suggested. */
+export function templateToSchemaDefinition(value: unknown, suggestedNotes?: readonly FieldNote[]): SchemaDefinition {
   if (!isRecord(value) || typeof value._description !== 'string')
     throw new Error('The Extraction Schema requires a root record description.')
+  const nodes = templateToNodes(value)
   return parseSchemaDefinition({
     recordDescription: value._description,
-    schemaNodes: templateToNodes(value),
+    schemaNodes: suggestedNotes ? withSuggestedNotes(nodes, suggestedNotes) : nodes,
   })
+}
+
+function withSuggestedNotes(nodes: SchemaNode[], notes: readonly FieldNote[]): SchemaNode[] {
+  const byPath = new Map(notes.map(({ path, description }) => [fieldPathKey(path), description.trim()]))
+  const apply = (level: SchemaNode[], parent: readonly string[]): SchemaNode[] => level.map((node) => {
+    const path = [...parent, node.name]
+    const described = node.children ? { ...node, children: apply(node.children, path) } : node
+    const description = node.children ? node.description : byPath.get(fieldPathKey(path))
+    return description ? { ...described, description, descriptionSource: 'suggested' } : described
+  })
+  return apply(nodes, [])
 }
 
 /** The template of a definition's tree; a saved definition's record scope is not part of the template. */
@@ -349,9 +318,8 @@ function schemaNodeToZod(node: SchemaNode): z.ZodType {
 
 /**
  * A schema-constrained-generation counterpart to `nodesToTemplate`: every
- * object level is `.strict()` so an extra model-generated key (the failure
- * mode `restoreSchemaNodeOrder` rejects post-hoc) is instead excluded by the
- * generation contract itself. Fields stay nullable/optional — a value the
+ * object level is `.strict()` so extra model-generated keys are excluded by
+ * the generation contract. Fields stay nullable/optional — a value the
  * model can't find in the source must remain omissible, not fabricated.
  */
 export function schemaNodesToZod(nodes: readonly SchemaNode[]): z.ZodType {
@@ -384,44 +352,21 @@ export function duplicateFieldKeys(fields: readonly EnumeratedField[]): string[]
   return [...duplicates]
 }
 
-export function countSchemaMetadata(nodes: readonly SchemaNode[]): SchemaMetadataCount {
-  let descriptions = 0
-  let allowedValues = 0
-  for (const { node } of enumerateFieldPaths(nodes)) {
-    if (node.description) descriptions++
-    if (node.allowedValues) allowedValues++
-  }
-  return { descriptions, allowedValues }
-}
-
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-
-export type ExtractionSchemaDefinition = SchemaDefinition
 export const parseExtractionSchema = parseSchemaDefinition
 
-export function stripDescriptions(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripDescriptions)
-  if (!isRecord(value)) return value
-  const result: Record<string, unknown> = {}
-  for (const [key, child] of Object.entries(value))
-    if (key !== '_description') result[key] = stripDescriptions(child)
-  return result
-}
-
-/** The instruction lines of a values call: the record description, then every
- *  described field on its path, scalar fields and nested groups alike. */
-export function compileInstructions(root: string, recordDescription: string, nodes: readonly SchemaNode[]): string {
-  const lines = [`- ${root}: ${recordDescription}`]
-  const visit = (level: readonly SchemaNode[], prefix: string) => {
-    for (const node of level) {
-      const path = `${prefix}.${node.name}`
-      if (node.description) lines.push(`- ${path}: ${node.description}`)
-      if (node.children) visit(node.children, path)
-    }
+/** Resolve a Value Disagreement's child IDs, only through object fields. */
+export function schemaPathNames(node: SchemaNode, ids: readonly string[]): string[] | undefined {
+  const names: string[] = []
+  for (const id of ids) {
+    if (node.type !== 'object') return undefined
+    const child = node.children?.find(each => each.id === id)
+    if (!child) return undefined
+    names.push(child.name)
+    node = child
   }
-  visit(nodes, root)
-  return lines.join('\n')
+  return names
 }

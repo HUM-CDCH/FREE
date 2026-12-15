@@ -8,11 +8,11 @@ import {
 } from './e2e/playwrightStack.js'
 
 const stack = configurePlaywrightStack({
-  applicationPort: 41_751,
+  applicationPort: 30_751,
   composeProject: 'free-studio-e2e-base-path',
   databaseName: 'free_test_studio_base_path',
-  oidcPort: 41_752,
-  postgresPort: 45_433,
+  oidcPort: 30_752,
+  postgresPort: 31_433,
 })
 const port = stack.applicationPort
 const origin = `http://localhost:${port}`
@@ -28,6 +28,8 @@ process.env.FREE_PLAYWRIGHT_KEI_EXP_URL = keiExpUrl
 process.env.FREE_PLAYWRIGHT_SOURCE_INBOX ??= mkdtempSync(join(tmpdir(), 'free-e2e-source-inbox-'))
 
 export default defineConfig({
+  // CI never runs a suite narrowed by a committed test.only.
+  forbidOnly: Boolean(process.env.CI),
   testDir: './e2e',
   testMatch: 'schema-order-lifecycle.spec.ts',
   workers: 1,

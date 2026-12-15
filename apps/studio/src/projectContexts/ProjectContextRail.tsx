@@ -1,13 +1,14 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { ReprocessSourceModal } from './ReprocessSourceModal'
 import GearIcon from '../GearIcon'
+import { DisclosureGlyph, DocumentGlyph, PinGlyph } from '../ui/icons'
 import PlusIcon from '../PlusIcon'
 import PanelToggleIcon from '../PanelToggleIcon'
 import type { NavigableRoute } from '../projectNavigation'
 import { SessionControls } from '../auth/AuthForms.tsx'
 import { DeleteDialog, Overline } from '../ui'
 import { CreateProjectModal } from './CreateProjectModal'
-import { useProjectContexts } from './useProjectContexts'
+import { pendingSources, useProjectContexts } from './useProjectContexts'
 import { sourceName } from '../sourceIngestionMachine'
 
 /**
@@ -131,8 +132,11 @@ export function ProjectContextRail({
     createProject,
     addSources,
     ingestingSources,
+    ingestions,
     deleteProject,
     deleteSourceDocument,
+    pinned,
+    togglePin,
   } = useProjectContexts()
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [collapsedRouted, setCollapsedRouted] = useState<ReadonlySet<string>>(
@@ -266,22 +270,22 @@ export function ProjectContextRail({
   return (
     <div className="flex h-full min-h-0 flex-col" ref={railRef}>
       {/* The collapse toggle sits on the logo row above this rail. */}
-      <header className="flex shrink-0 items-center justify-between py-4 pl-4 pr-3">
+      <header className="flex shrink-0 items-center justify-between pb-5 pt-4 pl-6 pr-3">
         <Overline as="h2">Projects</Overline>
         <button
           ref={createTrigger}
-          className="cursor-pointer rounded-sm p-1 text-green outline-none transition-colors hover:bg-green-soft"
+          className="inline-flex cursor-pointer items-center gap-2 rounded-control bg-green px-3 py-1.5 text-secondary font-semibold text-white shadow-control hover:brightness-110"
           type="button"
           aria-label="Create project"
           title="Create project"
           onClick={() => setCreating(true)}
         >
-          <PlusIcon />
+          <PlusIcon /> New
         </button>
       </header>
 
       <nav
-        className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto pb-3 pl-3 pr-2"
+        className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3 pb-3"
         aria-label="Projects"
       >
         {listState.status === 'loading' && (
@@ -290,7 +294,7 @@ export function ProjectContextRail({
           </p>
         )}
         {listState.status === 'error' && (
-          <p className="py-6 pr-2 text-xs leading-relaxed text-danger">
+          <p className="py-6 pr-2 text-xs leading-relaxed text-danger [overflow-wrap:anywhere]">
             {listState.failure.message}{' '}
             <button
               className="font-semibold underline"
@@ -312,18 +316,35 @@ export function ProjectContextRail({
             const isExpanded = visibleExpanded.has(projectContextId)
             const active = projectContextId === activeProjectContextId
             const branch = branches[projectContextId]
-            const queued = ingestingSources.filter(
-              (source) => source.projectContextId === projectContextId,
+            // One list: an upload's row never disappears before parsing ends.
+            const { queued, listed } = pendingSources(
+              { ingestingSources, ingestions },
+              projectContextId,
             )
+            const pending = [
+              ...queued.map((source) => ({
+                key: source.itemId,
+                name: sourceName(source),
+                status:
+                  source.status === 'failed' || source.status === 'parsing'
+                    ? source.status
+                    : 'queued',
+              })),
+              ...listed.map((row) => ({
+                key: row.workflowId,
+                name: row.name,
+                status: row.status,
+              })),
+            ]
             return (
-              <li key={projectContextId} className="py-1.5">
+              <li key={projectContextId} className="py-0.5">
                 {/* The chevron and the name are one control: either discloses
                     Source Documents. Opening the Project Context page and
                     adding to it live in the row's own menu. */}
-                <div className="flex items-center gap-0.5">
+                <div className="group/row flex items-center gap-0.5">
                   <button
                     data-project-row
-                    className={`flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-sm py-1 pl-1 pr-1 text-left outline-none transition-colors hover:bg-accent-ghost focus-visible:bg-accent-ghost ${
+                    className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-control py-1.5 pl-2.5 pr-1 text-left outline-none transition-colors hover:bg-accent-ghost focus-visible:bg-accent-ghost ${
                       active ? 'text-accent' : 'text-ink-faint hover:text-ink'
                     }`}
                     type="button"
@@ -332,22 +353,24 @@ export function ProjectContextRail({
                     aria-label={`${
                       isExpanded ? 'Collapse' : 'Expand'
                     } Source Documents in ${project.name}`}
+                    aria-description={pinned.has(projectContextId) ? 'Pinned project' : undefined}
                     onClick={() => toggle(projectContextId)}
                   >
-                    <span aria-hidden="true" className="text-accent">
-                      {isExpanded ? '▾' : '▸'}
-                    </span>
+                    <DisclosureGlyph open={isExpanded} />
                     <span
-                      className={`min-w-0 flex-1 break-words text-[11px] font-bold uppercase tracking-[0.07em] ${
-                        active ? 'text-accent' : 'text-ink-muted'
+                      className={`min-w-0 flex-1 break-words text-[13.5px] font-semibold ${
+                        active ? 'text-accent' : 'text-ink'
                       }`}
                     >
                       <WrappedName name={project.name} />
                     </span>
+                    {pinned.has(projectContextId) && (
+                      <PinGlyph filled className="text-ink-faint" />
+                    )}
                   </button>
                   <details className="relative shrink-0">
                     <summary
-                      className="flex size-6 cursor-pointer list-none items-center justify-center rounded-sm text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink [&::-webkit-details-marker]:hidden"
+                      className="flex size-6 cursor-pointer list-none [@media(hover:hover)]:opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 in-open:opacity-100 items-center justify-center rounded-sm text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink [&::-webkit-details-marker]:hidden"
                       role="button"
                       aria-label={`Actions for ${project.name}`}
                     >
@@ -373,6 +396,19 @@ export function ProjectContextRail({
                       >
                         Open project
                       </button>
+                      <button
+                        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none"
+                        type="button"
+                        onClick={(event) => {
+                          const menu = event.currentTarget.closest('details')
+                          menu?.removeAttribute('open')
+                          menu?.querySelector('summary')?.focus()
+                          togglePin(projectContextId)
+                        }}
+                      >
+                        <PinGlyph filled={pinned.has(projectContextId)} />
+                        {pinned.has(projectContextId) ? 'Unpin project' : 'Pin project'}
+                      </button>
                       <AddSourceDocumentsControl
                         projectContextId={projectContextId}
                         projectName={project.name}
@@ -396,33 +432,31 @@ export function ProjectContextRail({
                 </div>
 
                 {isExpanded && (
-                  <div className="ml-1.5">
+                  <div className="ml-6">
                     {/* In-flight first: an added Source Document is visible
                         here, grayed out, before its parsing finishes. */}
-                    {queued.map((source) => (
+                    {pending.map((row) => (
                       <div
                         className={`flex items-center border-l pl-3 ${
-                          source.status === 'failed'
+                          row.status === 'failed'
                             ? 'border-danger/40'
                             : 'border-line'
                         }`}
-                        key={source.itemId}
+                        key={row.key}
                       >
                         <span
                           className={`min-w-0 flex-1 break-words py-1.5 pr-1 text-xs font-medium leading-snug ${
-                            source.status === 'failed'
+                            row.status === 'failed'
                               ? 'text-danger'
                               : 'text-ink-faint'
                           }`}
-                          aria-label={`${sourceName(source)} (${
-                            source.status === 'failed'
+                          aria-label={`${row.name} (${
+                            row.status === 'failed'
                               ? 'failed to parse'
-                              : source.status === 'parsing'
-                                ? 'parsing'
-                                : 'queued'
+                              : row.status
                           })`}
                         >
-                          <WrappedName name={sourceName(source)} />
+                          <WrappedName name={row.name} />
                         </span>
                       </div>
                     ))}
@@ -447,7 +481,7 @@ export function ProjectContextRail({
                     )}
                     {branch?.status === 'ready' &&
                       branch.detail.sourceDocuments.length === 0 &&
-                      queued.length === 0 && (
+                      pending.length === 0 && (
                         <p
                           className={`py-1 pr-1 text-[11px] leading-snug text-ink-muted ${guide}`}
                         >
@@ -460,15 +494,15 @@ export function ProjectContextRail({
                           document.sourceDocumentId === activeSourceDocumentId
                         return (
                           <div
-                            className={`flex items-center border-l pl-3 ${
-                              documentActive ? 'border-accent' : 'border-line'
+                            className={`flex items-center rounded-control px-2 ${
+                              documentActive ? 'bg-accent-soft text-accent' : 'text-ink-muted hover:bg-surface-muted'
                             }`}
                             key={document.sourceDocumentId}
                           >
                             <button
-                              className={`min-w-0 flex-1 cursor-pointer break-words rounded-sm py-1.5 pr-1 text-left text-xs leading-snug outline-none transition-colors ${
+                              className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 break-words rounded-control py-1.5 pr-1 text-left text-secondary leading-snug outline-none transition-colors ${
                                 documentActive
-                                  ? 'font-bold text-ink'
+                                  ? 'font-bold text-accent'
                                   : 'font-medium text-ink-muted hover:text-ink'
                               }`}
                               type="button"
@@ -494,7 +528,7 @@ export function ProjectContextRail({
                                 })
                               }}
                             >
-                              <WrappedName name={document.name} />
+                              <DocumentGlyph /><span className="min-w-0"><WrappedName name={document.name} /></span>
                             </button>
                           </div>
                         )
@@ -507,7 +541,7 @@ export function ProjectContextRail({
         </ul>
       </nav>
 
-      <footer className="shrink-0 border-t border-line px-3 py-2.5">
+      <footer className="mx-4 shrink-0 border-t border-line py-4">
         <div className="flex items-center">
           <SessionControls />
           <button
@@ -525,7 +559,7 @@ export function ProjectContextRail({
       {sourceContextMenu && (
         <div
           ref={contextMenuRef}
-          className="fixed z-20 w-40 rounded-2xl border border-line bg-surface p-1.5 text-xs shadow-lg"
+          className="fixed z-30 w-40 rounded-2xl border border-line bg-surface p-1.5 text-xs shadow-lg"
           style={{ left: sourceContextMenu.x, top: sourceContextMenu.y }}
         >
           <button
@@ -579,10 +613,10 @@ export function ProjectContextRail({
         <DeleteDialog
           title="Delete Source Document"
           description={
-            <>
+            <span className="[overflow-wrap:anywhere]">
               Deleting “{deletingSource.name}” permanently removes its
               annotations and extractions. This cannot be undone.
-            </>
+            </span>
           }
           onConfirm={() =>
             deleteSourceDocument(
@@ -599,11 +633,11 @@ export function ProjectContextRail({
         <DeleteDialog
           title="Delete project"
           description={
-            <>
+            <span className="[overflow-wrap:anywhere]">
               Deleting “{deletingProject.name}” permanently removes its Source
-              Documents, Annotations, Extraction Schema, Extractions, and
+              Documents, Annotations, Extraction Template, Extractions, and
               Review Decisions. This cannot be undone.
-            </>
+            </span>
           }
           onConfirm={async () => {
             const rejected = await deleteProject(

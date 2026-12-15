@@ -8,14 +8,28 @@ OIDC identity provider, the certificates come from `mkcert`, and nginx always
 runs as a container, rendering the same
 `docker/nginx/free-studio-locations.inc.template` as production.
 
+Parsing deadlines adapt to OCR capacity and recent matching conversion times.
+The standalone default assumes one concurrent OCR request; GPU/model overlays
+pass their `OCR_MAX_NUM_SEQS` (default four) to Studio as
+`FREE_PARSING_OCR_PARALLEL`. The Codex overlay pins this value and the worker's
+OCR client concurrency to one, regardless of the OCR server's capacity.
+The [Granite Docling v2 overlay](deployment.md#granite-docling-v2-ocr)
+budgets for one request at a time because cuts and streams run sequentially.
+A single-request deployment starts with a
+40-minute minimum and increases the budget for larger or slower documents.
+The admitted deadline survives a worker restart. For long parsing runs, avoid
+editing the watched service checkout: a source reload repeats the unfinished
+conversion step and consumes that same deadline.
+
 ## Prerequisites
 
 - Node.js 24, pnpm and `uv`, as in the README's
   [requirements](../../README.md#requirements). `pnpm install` at the root
   also syncs the Parsing Service's Python environment through `uv`.
-  `FREE_SKIP_PYTHON=1` is CI-only: it makes `pnpm install` skip the parsing
-  service's `uv sync --frozen`, because the CUDA PyTorch wheels do not fit
-  GitHub's hosted runner. Leave it unset on development and deployment hosts.
+  `FREE_SKIP_PYTHON=1` is for Node-only work: it makes `pnpm install` skip
+  the parsing service's `uv sync --frozen`. CI does not set it. Parsing
+  Service execution requires its Python environment: install without the skip
+  or run `uv sync --frozen` from `apps/parsing_service`.
 - Docker Engine or Docker Desktop with Docker Compose v2.40.0 or later
   (Compose Watch, optional profile dependencies, `!reset`, and `gw_priority`
   are used). The launcher checks this before starting the host stack.
@@ -32,22 +46,29 @@ pnpm dev
 ```
 
 The launcher generates `.certs/studio.crt`/`.certs/studio.key` with `mkcert`
-when missing, builds the images, then stops Studio and the parsing API/worker
-with a 60-second grace period. It runs
+when missing, builds the images, then stops Studio, the parsing API/worker
+and the nginx container with a 60-second grace period. It runs
 `docker compose --profile mock-oidc up --watch` after they stop, so no old
 process overlaps its replacement. Failed builds
 leave the running application intact; a failed migration prevents startup.
 On the first run, building the Python image and, with a GPU, downloading the
 models can take several minutes. The model cache is persistent. The model
 servers run only with the GPU overlay (`compose.gpu.yaml`); without it (no GPU,
-or `FREE_GPU=off`) only native PDFs parse. See the README's
-[Run](../../README.md#run) section.
+or `FREE_GPU=off`) only PDFs that need no OCR parse unless a model server
+is provided separately. See the README's [Run](../../README.md#run) section.
+
+For Granite Docling v2 in place of Surya, set the variables in the launching
+shell. Local development ignores the root deployment `.env` for this choice.
+
+```bash
+FREE_GPU=required KEI_OCR_MODEL=granite_docling_v2_2b pnpm dev
+```
 
 Open **https://localhost:8443/free**. Signing in runs the OIDC authorization
 code flow against the local `mock-oidc` service (see below); the local
 Researcher Account is created on first sign-in. Migrations replay in the
 Studio container's entrypoint before the dev server starts; the entrypoint
-then creates the Parsing Service's database role, DBOS launches with the dev
+then prepares the Parsing Service worker login and Studio's two database roles. DBOS launches with the dev
 server, and the worker starts once Studio is healthy and migrates its own
 schema.
 
@@ -70,6 +91,18 @@ Stop with Ctrl+C. Data lives in named Docker volumes and survives restarts;
 the parsing run volume and the source inbox are durable inputs to future
 extraction. `docker compose down --volumes` destroys all of these volumes and
 is never needed for ordinary restarts.
+
+The development stack is the Compose project `free-dev` (`compose.override.yaml`),
+never production's `free`, so a `docker compose` command in a clone cannot reach a
+production stack on the same host. A stack started before this name was set is the
+project `free`, with its data in `free_*` volumes: on your own machine stop it with
+`docker compose -p free stop` and, to keep that data, export
+`COMPOSE_PROJECT_NAME=free`. Never do either on a host that runs production. To run
+beside another stack on one host, give each its own `COMPOSE_PROJECT_NAME`,
+`FREE_PHOENIX_PORT` (default 6006) and `FREE_PROXY_SUBNET_PREFIX`, the first three
+octets of its `/24` proxy network (default `172.30.0`, production's).
+`FREE_GPU=shared` uses the other stack's model servers instead of starting a second
+set ([sharing model servers](deployment.md#sharing-model-servers-between-stacks)).
 
 ## Development identity
 
@@ -218,6 +251,28 @@ in the shell, because Compose interpolates the whole development overlay;
 `db` itself does not use the secret. After a first `pnpm dev`, use the
 launcher's secret: `export FREE_SESSION_SECRET=$(cat .dev/session-secret)`.
 
+- After `pnpm db:generate`, plan a migration with
+  `pnpm --filter db db:migration plan --name <slug>`. Prisma Next 0.16 copies
+  the predecessor's end contract into each new migration as `start-contract.*`;
+  the script replaces that copy with imports of the existing `end-contract.*`.
+  It also shares copies after `migration new`. Other migration subcommands pass
+  through without editing files; without arguments it only shares copies already
+  on disk. Historical snapshots stay intact; `pnpm --filter db test` rejects a
+  shareable start copy in a new migration.
+  Upgrading to Prisma Next 0.17's snapshot store also changes contract and
+  migration hashes. Its layout migrator recognizes only `./start-contract`
+  imports, so restore those import paths before that upgrade; the migrator
+  reconstructs missing start snapshots from preceding end snapshots.
+- A data-only migration with an unchanged contract is a self-edge (`from === to`)
+  whose data operation provides an `invariantId`; keep that invariant in
+  `migrations/app/refs/db.json`. `db:init` targets `--to db` so it applies the
+  invariant even when the contract hash is already current. `prisma-next ref set`,
+  `migrate --advance-ref`, and `db init`/`db update` without `--db` write
+  `invariants: []`: restore the invariants after running them. The migration
+  chain guard test names any missing invariant. While the self-edge is the tip,
+  `migration new` and a snapshot-based `migration plan` need `--from <hash>`;
+  otherwise `findLeaf` throws `MIGRATION.NO_TARGET`, as does migrate's
+  marker-mismatch branch. The next ordinary contract migration clears this.
 - `pnpm --filter db db:init` replays authored forward migrations against
   `DATABASE_URL`. It does not reset or seed data and may deliberately target a
   deployment database.
@@ -228,9 +283,13 @@ launcher's secret: `export FREE_SESSION_SECRET=$(cat .dev/session-secret)`.
   user `postgres`, explicit port `5432`, database `free`, and a loopback host.
 - Disposable PostgreSQL integration targets must use user `postgres`, explicit
   port `5432`, a loopback host, and a database named `free_test_*`.
-- Startup replays `pnpm --filter db db:init` and creates the Parsing Service's
-  role (`pnpm --filter db db:kei-role`); each DBOS process migrates its own
-  schema at launch. None of these resets data.
+- Studio's container startup replays `pnpm --filter db db:init` as
+  `postgres`, then prepares the Parsing Service's `kei` role, Studio's
+  restricted `free_studio` role and its separate `free_kei_queue` login
+  (`pnpm --filter db db:roles`). Studio starts as `free_studio` and uses
+  `free_kei_queue` for the Parsing Service queue; each DBOS process migrates
+  its own schema at launch.
+  None of these resets data. Host-run tooling keeps using `postgres`.
 
 The Parsing Service's API, worker and model servers are private to the
 Compose network. For service commands use `docker compose exec
@@ -245,20 +304,25 @@ entry point.
 
 ## Verification
 
+Run the release gates on Linux. On Windows, use a checkout and dependencies inside WSL 2 for the unit, safety, service and durable replay suites. The worker uses POSIX file locks, and the sealed replay compares PDF geometry produced by the Linux build.
+
 `pnpm test` is the fast unit/static aggregate. It does not require a running
-FREE stack, PostgreSQL, a browser, or a live model. Run the other checks
-deliberately according to their infrastructure and mutation boundaries:
+FREE stack, PostgreSQL, a browser, or a live model server. If you supply a
+scan via `PARSING_FIXTURE_DIR`, its optional CPU layout tests need model
+weights. Run the other checks according to their infrastructure and
+mutation boundaries.
 
 | Command | Requirements and effects |
 | --- | --- |
 | `pnpm test:safety` | Requires pnpm, Git, and a working Docker engine. It checks destructive-target rejection, deployment/Compose configuration, secrets policy, and nginx rendering without a running FREE stack. It uses temporary files and a throwaway nginx container but does not mutate a database. |
-| `pnpm test:postgres` | Requires caller-created and migrated disposable databases. Set `PROJECT_STORE_POSTGRES_URL` and `EXTRACTION_TEST_DATABASE_URL` to separate fresh targets such as `postgresql://postgres:postgres@localhost:5432/free_test_cascade` and `postgresql://postgres:postgres@localhost:5432/free_test_extraction`. `DATABASE_URL` must equal `EXTRACTION_TEST_DATABASE_URL` for Studio's DBOS tier, which creates and drops its own `dbos_t_*`/`kei_dbos_t_*` schemas. Also set `PARSING_TEST_DATABASE_URL` to an existing `postgres` loopback:5432 `free_test_parsing` database. The Parsing Service creates and drops fresh `free_test_parsing_*` databases for individual cases. The checks write and delete integration fixtures; a failed run may leave data, so do not reuse that database as if it were fresh. |
-| `pnpm test:e2e` | Requires Docker and Playwright's browser. By default it removes any prior `free-studio-e2e` test stack, creates isolated PostgreSQL and interactive mock-OIDC containers, migrates the test database, starts Studio on a test loopback port, and removes the stack and volumes afterward. Browser sign-in runs through that mock OIDC service; kei is a TypeScript stand-in speaking kei's workflow contract, and the default development stack is not used. |
-| `pnpm test:service` | Creates its own PostgreSQL and mock-OIDC stack and starts the real Python API and DBOS worker. Exercises native conversion recovery and reuse, durable Article/Catalog controls, retained corrections after reload and export, deletion and garbage collection. Model responses are scripted by default; the first native conversion may download Docling weights. Set both `FREE_REAL_EXTRACT_URL` and `FREE_REAL_EXTRACT_MODEL` for the separate real-provider checks. |
-| `pnpm test:all` | Runs typecheck, lint, unit, safety, PostgreSQL integration, E2E, and `test:service` sequentially. The caller must provide the Docker/browser prerequisites and three fresh PostgreSQL targets (the two Studio targets must be migrated) required by `test:postgres`. |
-| `pnpm test:all:node` | Runs typecheck, lint, the Node unit tiers, safety, the `db` and `extraction` PostgreSQL integration tiers, and E2E sequentially: `test:all` without the Parsing Service tiers and `test:service`, so it needs no Python environment. The caller must provide the Docker/browser prerequisites and the two fresh, migrated Studio PostgreSQL targets (`PROJECT_STORE_POSTGRES_URL` and `EXTRACTION_TEST_DATABASE_URL`). |
-| `pnpm test:ci` | Requires `CI=true` and the fixed CI URLs `free_test_project_store` and `free_test_extraction` on PostgreSQL at `127.0.0.1:5432`. It also requires the fixed `free_test_parsing` URL unless `FREE_SKIP_PYTHON=1`; a parsing URL that is present is always validated. It requires `DATABASE_URL` to equal `EXTRACTION_TEST_DATABASE_URL`, migrates both Studio targets (a migration failure stops the run), then runs each step of `test:all:node` when `FREE_SKIP_PYTHON=1` (GitHub's `verify` job) and of `test:all` otherwise. A failing step does not stop the later ones; a PASS/FAIL summary follows and the command fails if any step failed. |
-| `pnpm test:live-model` | Studio's check requires a vLLM server at `FREE_LIVE_VLLM_URL` (default `http://127.0.0.1:8002/v1`) serving `FREE_LIVE_VLLM_MODEL` (default `Qwen/Qwen3.8-27B-FP8`); its NuExtract case runs only when `FREE_LIVE_NUEXTRACT_URL` is set (`FREE_LIVE_NUEXTRACT_MODEL` defaults to `numind/NuExtract3-FP8`). The Parsing Service's checks run the real Docling conversion, which may download models into the local cache; its real-model cases run only when `FREE_REAL_EXTRACT_URL` and `FREE_REAL_EXTRACT_MODEL` (or the `KEI_*` test URLs) are set. |
+| `pnpm test:postgres` | Requires caller-created and migrated disposable databases. Set `PROJECT_STORE_POSTGRES_URL` and `EXTRACTION_TEST_DATABASE_URL` to separate fresh targets such as `postgresql://postgres:postgres@localhost:5432/free_test_cascade` and `postgresql://postgres:postgres@localhost:5432/free_test_extraction`. `DATABASE_URL` must equal `EXTRACTION_TEST_DATABASE_URL` for Studio's DBOS tier, which creates and drops its own `dbos_t_*`/`kei_dbos_t_*` schemas. Also set `PARSING_TEST_DATABASE_URL` to an existing `postgres` loopback:5432 `free_test_parsing` database on PostgreSQL 17 for the durable replay mutation checks. The Parsing Service creates and drops fresh `free_test_parsing_*` databases for individual cases. The checks write and delete integration fixtures; a failed run may leave data, so do not reuse that database as if it were fresh. |
+| `pnpm test:durable-replay` | Requires the locked Node and Parsing Service dependencies and a disposable PostgreSQL 17 server. Set `PARSING_TEST_DATABASE_URL` to an existing `free_test_*` database as `postgres` on loopback port 5432. Each case creates, migrates and drops its own database and restricted worker role. The tier replays recorded model traffic offline and compares SQL history, snapshots and exports byte for byte. |
+| `pnpm test:e2e` | Requires Docker and Playwright's browser. It runs the default browser suite, then the recovery, durable and `/free` base-path suites (Catalog coverage is in the default suite), each on its own test stack. Under `CI` every suite refuses a committed `test.only`. By default each removes any prior test stack of its own, creates isolated PostgreSQL and interactive mock-OIDC containers, migrates the test database, starts Studio on a test loopback port, and removes the stack and volumes afterward. Browser sign-in runs through that mock OIDC service; kei is a TypeScript stand-in speaking kei's workflow contract, and the default development stack is not used. |
+| `pnpm test:service` | Creates its own PostgreSQL and mock-OIDC stack and starts the real Python API and DBOS worker. Exercises native conversion recovery and reuse, durable Article/Catalog controls, retained corrections after reload and export, deletion and garbage collection. Model responses are scripted by default; the first native conversion may download Docling weights. Set both `FREE_REAL_EXTRACT_URL` and `FREE_REAL_EXTRACT_MODEL` for the separate real-provider checks. Then it runs the Parsing Service's native service smoke (`tests/test_service_smoke.py`): a real worker on `PARSING_TEST_DATABASE_URL`, a generated born-digital PDF and no model server. |
+| `pnpm test:all` | Runs typecheck, lint, the production build (`pnpm build`), unit, safety, PostgreSQL integration, `test:durable-replay`, E2E, and `test:service` sequentially. The caller must provide the Docker/browser prerequisites and three fresh PostgreSQL targets (the two Studio targets must be migrated) required by `test:postgres`. |
+| `pnpm test:all:node` | Runs typecheck, lint, the production build, the Node unit tiers, safety, the `db` and `extraction` PostgreSQL integration tiers, and E2E sequentially: `test:all` without the Parsing Service tiers and `test:service`, so it needs no Python environment. The caller must provide the Docker/browser prerequisites and the two fresh, migrated Studio PostgreSQL targets (`PROJECT_STORE_POSTGRES_URL` and `EXTRACTION_TEST_DATABASE_URL`). |
+| `pnpm test:ci` | Requires `CI=true` and the fixed CI URLs `free_test_project_store` and `free_test_extraction` on PostgreSQL at `127.0.0.1:5432`. It also requires the fixed `free_test_parsing` URL unless `FREE_SKIP_PYTHON=1`; a parsing URL that is present is always validated. It requires `DATABASE_URL` to equal `EXTRACTION_TEST_DATABASE_URL`, migrates both Studio targets (a migration failure stops the run), then runs each step of `test:all:node` when `FREE_SKIP_PYTHON=1` and of `test:all` otherwise (GitHub's `verify` job). A failing step does not stop the later ones; a PASS/FAIL summary follows and the command fails if any step failed. |
+| `pnpm test:live-model` | Studio's check requires a vLLM server at `FREE_LIVE_VLLM_URL` (default `http://127.0.0.1:8002/v1`) serving `FREE_LIVE_VLLM_MODEL` (default `Qwen/Qwen3.8-27B-FP8`); its NuExtract case runs only when `FREE_LIVE_NUEXTRACT_URL` is set (`FREE_LIVE_NUEXTRACT_MODEL` defaults to `numind/NuExtract3-FP8`). The same server classifies the chat's labelled messages (`api/_chat_intent.live.test.ts`, ADR 0034), printing every misread one; it fails below `FREE_CHAT_INTENT_MIN_ACCURACY` (default `0.8`). The Parsing Service's checks run the real Docling conversion, which may download models into the local cache; its real-model cases run only when `FREE_REAL_EXTRACT_URL` and `FREE_REAL_EXTRACT_MODEL` (or the `KEI_*` test URLs) are set. |
 | `pnpm test:system` | Requires Docker and `mkcert` (or an existing local certificate pair). It builds an isolated Compose project with a disposable PostgreSQL volume and scripted external extraction-model responses, then checks authentication, upload, Schema Suggestion, durable Article admission/completion, saved values, whole-stack restart persistence, deletion and garbage collection over HTTPS. It does not assert producer Evidence or a correction write. It removes its own project and volume afterward; the development stack and its database are outside this test's scope. |
 | `pnpm typecheck` | Runs the workspace TypeScript checks without services or data mutation. |
 | `pnpm lint` | Runs ESLint over Studio without services or data mutation. |
@@ -266,12 +330,15 @@ deliberately according to their infrastructure and mutation boundaries:
 The extraction PostgreSQL tier also runs Python-backed durable lifecycle and
 process-recovery checks unless `FREE_SKIP_PYTHON=1`. They require a built
 `free-parsing_worker` image (or `DURABLE_TEST_WORKER_IMAGE` naming an
-equivalent image), Docker and the guarded disposable PostgreSQL target. The
-Node-only CI tier skips these two checks; full-host verification must run them.
+equivalent image), Docker and the guarded disposable PostgreSQL target. CI
+builds `free-parsing_worker` and runs them.
 
 `test:live-model` and `test:system` are intentionally excluded from the three
 aggregates (`test:all`, `test:all:node`, and `test:ci`) because the former needs
 an external model and the latter builds and restarts a full Docker stack. The
-GitHub `verify` workflow runs `test:ci` on Linux for pull requests into `main`
-(the merge PRs from `dev`) and pushes to `main`, so the POSIX session-secret
-permission check is part of the required deterministic gate.
+GitHub `verify` workflow runs `test:ci` on Linux only for pull requests into
+`main` (the merge PRs from `dev`), pushes to `main` and `main`'s merge queue,
+so the POSIX session-secret permission check is part of the required
+deterministic gate. `dev` has no automatic CI: before review, run
+`pnpm typecheck`, `pnpm lint` and `pnpm test:unit` locally, plus the tiers
+your change touches.

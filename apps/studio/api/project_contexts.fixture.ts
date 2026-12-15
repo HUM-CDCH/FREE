@@ -34,13 +34,15 @@ export function projectContextFixture(): ProjectStoreReads {
           ...project,
           sourceDocumentCount: 1,
           summary: {
-            phase: 'chat' as const,
+            phase: 'schema' as const,
             extractionCount: 0,
             extractedSourceDocumentCount: 0,
             reviewedSourceDocumentCount: 0,
             staleSourceDocumentCount: 0,
-            schemaDraftCount: 0,
+            pendingExtractionSourceDocumentCount: 1,
+            currentSchemaRevisionId: null,
             schemaStabilised: false,
+            currentSchemaRevisionReviewed: false,
             lastActivityAt: sourceDocument.createdAt,
             runningBatch: null,
           },
@@ -76,10 +78,11 @@ export function projectContextFixture(): ProjectStoreReads {
           revisionNumber: 2,
           createdAt: new Date('2026-07-31T12:02:00.000Z'),
         },
-        annotationSet: null,
+
         extractionSchema: null,
         latestAttempt: null,
         latestReviewed: null,
+        newestAttempt: null,
       }
     },
     async getSourceRepresentation(projectContextId, sourceRepresentationId) {

@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
 from kei_exp.kie.extract.stages import occurrences
+from kei_exp.kie.extract.schema import Node
+from kei_exp.kie.extract.durable import canonical
 from kei_exp.kie.passages import Passage
 
 GROUPING_VERSION = 1
@@ -53,6 +56,27 @@ def _structural_ends(passages: Sequence[Passage]) -> list[int]:
     return sorted(ends)
 
 
+def halves(group: Context, overlap: int, structural: bool) -> tuple[Context, ...]:
+    """Two smaller reads of a truncated context, with the same structural boundaries and optional orientation."""
+    primary = group.primary
+    ends = _structural_ends(primary)[:-1] if structural else range(1, len(primary))
+    if not ends:
+        return ()
+    middle = min(ends, key=lambda end: abs(2 * end - len(primary)))
+    left = Context(primary[:middle], group.overlap, group.heading)
+    heading = None
+    if structural and primary[middle].label not in HEADINGS:
+        heading = next((p for p in reversed(left.primary) if p.label in HEADINGS), group.heading)
+    before = (*group.overlap, *left.primary)
+    extra = before[-overlap:] if overlap else ()
+    right = Context(primary[middle:], extra, heading)
+    # A two-passage parent with overlap cannot be retried as the identical input.
+    while extra and len(right.passages) >= len(group.passages):
+        extra = extra[1:]
+        right = Context(primary[middle:], extra, heading)
+    return left, right
+
+
 def partition(passages: Sequence[Passage], fits: Callable[[Sequence[Passage]], bool], *, overlap: int = 0,
               structural: bool = False
               ) -> list[Context]:
@@ -91,41 +115,6 @@ def partition(passages: Sequence[Passage], fits: Callable[[Sequence[Passage]], b
     return contexts
 
 
-def reconcile_values(values: Sequence[dict]) -> tuple[dict, list[dict]]:
-    """Exact array union; recursively merge objects; retain scalar conflicts separately and return null.
-
-    No 'first wins' or last-write rule can quietly turn contradictory units into a fact. The union drops equal list
-    items, genuine occurrences included, so production assembly is `assemble_document`; this stays for the research
-    replays of captured version 1 studies (`article.extract_records`, `experiments/extraction/fixed_upstream.py`).
-    """
-    conflicts = []
-
-    def combine(items, path):
-        present = [v for v in items if v is not None]
-        if not present:
-            return None
-        if all(isinstance(v, dict) for v in present):
-            keys = dict.fromkeys(k for v in present for k in v)
-            return {k: combine([v.get(k) for v in present], [*path, k]) for k in keys}
-        unique = []
-        for value in present:
-            if value not in unique:
-                unique.append(value)
-        if all(isinstance(v, list) for v in unique):
-            merged = []
-            for group in unique:
-                for item in group:
-                    if item not in merged:
-                        merged.append(item)
-            return merged
-        if len(unique) == 1:
-            return unique[0]
-        conflicts.append({"path": path, "candidates": unique})
-        return None
-
-    return combine(values, []) or {}, conflicts
-
-
 def printed_once_in(item, text: str) -> bool:
     """Whether `text` shows a list item as exactly one occurrence: every string and number of it printed as a bounded
     token (`stages.occurrences`: case and spacing aside, never inside a longer word or number), and at least one of them
@@ -153,11 +142,19 @@ def sharing(units: Sequence[Context]) -> Callable[[int, int, object], bool]:
     return shared
 
 
+def scalar_key(value):
+    """Compare numbers by the decimal value PostgreSQL reads from JSON. Keep other JSON types distinct."""
+    if type(value) is float:
+        return Decimal(str(value))
+    return value if type(value) is int else canonical(value)
+
+
 def assemble_document(values: Sequence[dict],
-                      shared: Callable[[int, int, object], bool] = lambda first, second, item: False
+                      shared: Callable[[int, int, object], bool] = lambda first, second, item: False, *,
+                      item_sources: dict[tuple, list[dict]] | None = None
                       ) -> tuple[dict, list[dict], list[dict], list[dict]]:
     """One document root from its readings' answers, in reading order: the root, its conflicts, the possible repeats
-    and the joined overlap items. Not `reconcile_values`, whose exact array union would collapse equal items into one.
+    and the joined overlap items. Every list occurrence is preserved unless joined through shared source.
 
     A list keeps every item one reading returned, equal ones included: they are separate occurrences. An item equal
     to one an earlier reading returned is that same occurrence only when the two readings were shown source in common
@@ -166,11 +163,15 @@ def assemble_document(values: Sequence[dict],
     two equal items printed in shared source are not two occurrences. Equal items kept from different readings are named (`{"path", "contexts",
     "indices"}`) as possible repeats, never merged. Objects merge field by field; a missing or null contribution never
     erases another reading's value. Equal scalars are one value; different ones are null, with their conflict
-    (`{"path", "candidates"}`) as `reconcile_values` reports it. Order is reading order, then each reply's own order.
+    (`{"path", "candidates"}`). Order is reading order, then each reply's own order.
+    When supplied, `item_sources` records each assembled list item's conformed reading and item path. Nested lists
+    stay inside their whole item, so their original positions remain unchanged.
     """
     conflicts: list[dict] = []
     repeats: list[dict] = []
     joined: list[dict] = []
+    if item_sources is not None:
+        item_sources.clear()
 
     def combine(items, path):
         present = [(context, v) for context, v in items if v is not None]
@@ -182,14 +183,17 @@ def assemble_document(values: Sequence[dict],
         if all(isinstance(v, list) for _, v in present):
             kept: list[tuple[int, object, list[int]]] = []  # origin, item, every reading that returned it
             for context, v in present:
-                for item in v:
+                for position, item in enumerate(v):
                     match = next((index for index, (_, other, readers) in enumerate(kept) if other == item
                                   and context not in readers and any(shared(reader, context, item) for reader in readers)),
                                  None)
                     if match is None:
+                        match = len(kept)
                         kept.append((context, item, [context]))
                     else:
                         kept[match][2].append(context)
+                    if item_sources is not None:
+                        item_sources.setdefault((*path, match), []).append({"unit": context, "path": [*path, position]})
             joined.extend({"path": path, "contexts": readers, "index": index}
                           for index, (_, _, readers) in enumerate(kept) if len(readers) > 1)
             seen: list = []
@@ -202,13 +206,38 @@ def assemble_document(values: Sequence[dict],
                 if len(sources) > 1:
                     repeats.append({"path": path, "contexts": sources, "indices": indices})
             return [item for _, item, _ in kept]
-        unique = []
+        by_value = {}
         for _, value in present:
-            if value not in unique:
-                unique.append(value)
+            by_value.setdefault(scalar_key(value), value)
+        unique = list(by_value.values())
         if len(unique) == 1:
             return unique[0]
         conflicts.append({"path": path, "candidates": unique})
         return None
 
     return combine(list(enumerate(values)), []) or {}, conflicts, repeats, joined
+
+
+def value_disagreements(readings: Sequence[dict], conflicts: Sequence[dict], nodes: Sequence[Node]) -> list[dict]:
+    """Each nulled scalar's distinct readings (already typed, `article._typed_reading`), by child IDs and reading
+    indices; never enter lists."""
+    found = []
+    for conflict in conflicts:
+        node, ids, children = None, [], nodes
+        for name in conflict["path"]:
+            node = next((n for n in children if n.name == name), None)
+            if node is None:
+                break
+            ids.append(node.id)
+            children = node.children or []
+        if node is None or node.type in ("object", "array"):
+            continue
+        groups = {}
+        for index, reading in enumerate(readings):
+            value = reading
+            for name in conflict["path"]:
+                value = value.get(name) if isinstance(value, dict) else None
+            if value is not None:
+                groups.setdefault(scalar_key(value), {"value": value, "readings": []})["readings"].append(index)
+        found.append({"path": ids, "names": conflict["path"], "alternatives": list(groups.values())})
+    return found

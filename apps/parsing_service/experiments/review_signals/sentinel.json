@@ -1,0 +1,61 @@
+{
+  "seed": 20261129,
+  "documents": [
+    {
+      "id": "sentinel-catalog",
+      "template": "catalog",
+      "locale": "en",
+      "seed": 201,
+      "records": 8,
+      "similar_neighbors": true,
+      "ocr_substitutions": 15
+    },
+    {
+      "id": "sentinel-article",
+      "template": "article",
+      "locale": "da",
+      "seed": 202,
+      "records": 3,
+      "contradiction": true
+    }
+  ],
+  "providers": [
+    {
+      "id": "qwen27b",
+      "base_url_env": "FREE_BENCH_BASE_URL",
+      "model": "nvidia/Qwen3.8-27B-NVFP4",
+      "context_tokens": 32768,
+      "timeout": 300,
+      "max_tokens": 4096,
+      "logprobs": true
+    },
+    {
+      "id": "qwen27b-nolp",
+      "base_url_env": "FREE_BENCH_BASE_URL",
+      "model": "nvidia/Qwen3.8-27B-NVFP4",
+      "context_tokens": 32768,
+      "timeout": 300,
+      "max_tokens": 4096,
+      "logprobs": false
+    }
+  ],
+  "methods": [
+    {
+      "id": "article-full",
+      "options": {
+        "strategy": "article",
+        "article": {
+          "context": "full",
+          "grounding": "semantic"
+        }
+      }
+    },
+    {
+      "id": "catalog",
+      "options": {
+        "strategy": "catalog"
+      }
+    }
+  ],
+  "repeats": 2
+}

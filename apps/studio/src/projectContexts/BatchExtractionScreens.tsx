@@ -3,12 +3,18 @@ import type { ExportChoices, ExportFormat } from 'extraction-result-export'
 import type { SchemaNode } from 'extraction/schema'
 import ExtractionResultExportControl from '../ExtractionResultExportControl'
 import {
-  PILOT_BATCH_SELECTION_LIMIT,
   batchExtractionProgress,
+  byMostMissing,
+  currentBatch,
+  reviewableMember,
+  supersededMember,
   type BatchExtraction,
 } from '../../shared/batchExtraction.contract'
 import { Button, Pill } from '../ui'
 import { memberStatus, type StatusTone } from './batchExtractionStatus'
+import { liveBatchEstimateFragment } from './ingestionEstimate'
+import { batchStoppable } from '../stopBatchExtraction'
+import { RECORD_SCOPE_WORDS } from '../../shared/recordScopeWords'
 
 const statusInk: Record<StatusTone, string> = {
   neutral: 'text-ink-muted',
@@ -28,13 +34,26 @@ function StatusDot() {
 }
 
 /** Bare dot-plus-label status text (the pill-less rendering). */
-function StatusLine({ tone, label }: { tone: StatusTone; label: string }) {
+function StatusLine({
+  tone,
+  label,
+  estimate = null,
+}: {
+  tone: StatusTone
+  label: string
+  estimate?: string | null
+}) {
   return (
     <span
-      className={`flex items-center gap-1.5 text-[11px] font-semibold ${statusInk[tone]}`}
+      className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-semibold ${statusInk[tone]}`}
     >
       <StatusDot />
-      {label}
+      <span>{label}</span>
+      {estimate && (
+        <span aria-live="off" className="text-compact font-normal text-ink-muted">
+          · {estimate}
+        </span>
+      )}
     </span>
   )
 }
@@ -55,6 +74,14 @@ function RerunIcon() {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+    </svg>
+  )
+}
+
+function GridIcon() {
+  return (
+    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 20 20" fill="none">
+      <path d="M3 3.5h14v13H3zM3 8h14M3 12.5h14M8 3.5v13" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
     </svg>
   )
 }
@@ -115,11 +142,11 @@ function batchStatus(batch: BatchExtraction): {
 }
 
 function batchSchemaLine(batch: BatchExtraction): string {
-  return `${batch.extractionSchemaName} · Schema Revision ${batch.schemaRevisionNumber}`
+  return `${batch.extractionSchemaName} · Template Revision ${batch.schemaRevisionNumber}`
 }
 
 /** The batch's one spreadsheet: every member's saved values, one row per record, through the shared export options. */
-function RetainedBatchExport({disabled,schemaNodes,onExport}:{disabled:boolean;schemaNodes:readonly SchemaNode[];onExport:(format:ExportFormat,choices:ExportChoices)=>Promise<void>}) {
+function RetainedBatchExport({disabled,primary=false,schemaNodes,onExport}:{disabled:boolean;primary?:boolean;schemaNodes:readonly SchemaNode[];onExport:(format:ExportFormat,choices:ExportChoices)=>Promise<void>}) {
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null)
   const trigger=useRef<HTMLButtonElement>(null)
   const download=async(format:ExportFormat,choices:ExportChoices)=> {
@@ -130,36 +157,51 @@ function RetainedBatchExport({disabled,schemaNodes,onExport}:{disabled:boolean;s
     finally {setBusy(false)}
   }
   return <div className="space-y-1">
-    <Button ref={trigger} disabled={disabled||busy} aria-busy={busy} aria-expanded={open} aria-haspopup="dialog" onClick={()=>setOpen(true)}>{busy?'Exporting…':'Export'}</Button>
+    <Button ref={trigger} variant={primary?'positive':'secondary'} disabled={disabled||busy} aria-busy={busy} aria-expanded={open} aria-haspopup="dialog" onClick={()=>setOpen(true)}>{busy?'Exporting…':'Export'}</Button>
     <ExtractionResultExportControl open={open} schemaNodes={schemaNodes} returnFocusRef={trigger} onDismiss={()=>setOpen(false)} onExport={(format,choices)=>void download(format,choices)}/>
-    {error&&<p role="alert" className="text-secondary text-danger">{error}</p>}
+    {error&&<p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{error}</p>}
   </div>
 }
 
 function selectionLine(batch: BatchExtraction): string {
   const count = batch.members.length
-  const strategy = batch.strategy === 'CATALOG' ? 'Catalog' : 'Article'
-  return `${count} Source Document${count === 1 ? '' : 's'} · ${strategy}`
+  const records = RECORD_SCOPE_WORDS[batch.strategy === 'CATALOG' ? 'records' : 'document'].short.toLowerCase()
+  return `${count} Source Document${count === 1 ? '' : 's'} · ${records} each`
 }
 
-function isPilotRound(batch: BatchExtraction): boolean {
-  // One limit decides what a pilot is, here as in the gate, the completion
-  // dialog and the review guidance.
-  return batch.members.length <= PILOT_BATCH_SELECTION_LIMIT
+/** Where a settled batch stands for the researcher: what is left before it is done, or that it is. Null while it runs
+ *  and for a pilot round, whose end is the schema's approval (the chat's review step leads there). */
+function batchOutcome(batch: BatchExtraction, newest: ReadonlySet<string> | null): { done: boolean; title: string; detail: string } | null {
+  if (batch.trial || batchStatus(batch).running) return null
+  // A document run again since is that run's to review: its member here no longer holds the outcome back.
+  const progress = batchExtractionProgress(currentBatch(batch, newest))
+  const notExtracted = progress.total - progress.extracted
+  const empty = progress.unreviewable > 0
+    ? ` ${progress.unreviewable} ${progress.unreviewable === 1 ? 'document has' : 'documents have'} no values to review.` : ''
+  if (notExtracted > 0)
+    return { done: false, title: `${notExtracted} of ${progress.total} documents not extracted`,
+      detail: `Open a failed or stopped document to see why, or Run again. The rest can be reviewed meanwhile.${empty}` }
+  if (progress.needsReview > 0)
+    return { done: false, title: `${progress.reviewed} of ${progress.reviewable} documents reviewed`,
+      detail: `Open each document not yet marked Reviewed, check its values against the source, and mark it as reviewed. Then export.${empty}` }
+  return { done: true, title: 'Batch Extraction complete',
+    detail: `Every document is extracted and reviewed. Export the saved values as your dataset.${empty}` }
 }
 
 export function BatchExtractionHistory({
   batches,
+  now,
   onOpen,
 }: {
   batches: readonly BatchExtraction[]
+  now?: number
   onOpen(batch: BatchExtraction): void
 }) {
   if (batches.length === 0)
     return (
       <p className="py-6 text-center text-xs text-ink-muted">
-        No Batch Extractions yet. Start with "Pilot Extraction" above — it
-        picks a small first selection so you can catch a schema issue before
+        No Batch Extractions yet. Once the template is ready, the chat tries it
+        on a few documents first, so you can catch a template issue before
         committing to the whole collection.
       </p>
     )
@@ -184,13 +226,13 @@ export function BatchExtractionHistory({
                   <strong className="text-[12.5px] font-semibold text-ink">
                     <time dateTime={batch.createdAt}>{stamp(batch.createdAt)}</time>
                   </strong>
-                  {isPilotRound(batch) && (
+                  {batch.trial && (
                     <span className="rounded-full bg-accent-soft px-1.5 py-0.5 text-[9.5px] font-semibold text-accent">
-                      Pilot
+                      Trial
                     </span>
                   )}
                 </span>
-                <span className="mt-1 block text-[11px] text-ink-muted">
+                <span className="mt-1 block truncate text-[11px] text-ink-muted" title={batchSchemaLine(batch)}>
                   {batchSchemaLine(batch)}
                 </span>
                 <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-ink-faint">
@@ -200,7 +242,11 @@ export function BatchExtractionHistory({
               </span>
               {status.running ? (
                 <span className="w-full">
-                  <StatusLine tone={status.tone} label={status.label} />
+                  <StatusLine
+                    tone={status.tone}
+                    label={status.label}
+                    estimate={liveBatchEstimateFragment(batch, now)}
+                  />
                   {/* Same square-ended hard-stop track as PhaseProgress. */}
                   <span
                     aria-hidden="true"
@@ -231,6 +277,7 @@ export function BatchExtractionHistory({
 
 export function BatchExtractionMembers({
   batch,
+  now,
   pinnedSchemaFailure,
   hasSuccessfulResult,
   coverageMessage,
@@ -243,9 +290,14 @@ export function BatchExtractionMembers({
   onExport,
   onRetrySchema,
   onRunAgain,
+  onOpenGridReview,
   onOpenMember,
+  onStop,
+  stopping = false,
+  newest = null,
 }: {
   batch: BatchExtraction
+  now?: number
   pinnedSchemaFailure: string | null
   hasSuccessfulResult: boolean
   /** The pinned Schema Revision's fields, for the export's Rows represent choices; empty while it is unread. */
@@ -262,19 +314,43 @@ export function BatchExtractionMembers({
   onExport(format: ExportFormat, choices: ExportChoices): Promise<void>
   onRetrySchema(): void
   onRunAgain(): void
-  onOpenMember(sourceDocumentId: string, extractionId: string): void
+  /** Opens the review grid: every reviewable member's values, one row per record. */
+  onOpenGridReview(): void
+  /** Opens a member's document: on the member's own Extraction, or on its newest when none is named. */
+  onOpenMember(sourceDocumentId: string, extractionId?: string): void
+  /** The Extraction each of the project's documents shows (its newest); null when the server does not say. */
+  newest?: ReadonlySet<string> | null
+  /** Stops every member still at work; offered while one is. */
+  onStop?(): void
+  stopping?: boolean
 }) {
   const status = batchStatus(batch)
+  const outcome = batchOutcome(batch, newest)
   const runAgainRefusalId = useId()
   return (
     <>
       <div className="mb-5 flex flex-col gap-3 rounded-card border border-line bg-surface px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="min-w-0 text-[11px] text-ink-faint">
+        <p className="min-w-0 text-[11px] text-ink-faint [overflow-wrap:anywhere]">
           {batchSchemaLine(batch)} · {selectionLine(batch)}
         </p>
         <div className="flex shrink-0 flex-wrap items-center gap-3">
-          <StatusLine tone={status.tone} label={status.label} />
-          <RetainedBatchExport disabled={!hasSuccessfulResult} schemaNodes={exportSchemaNodes} onExport={onExport}/>
+          <StatusLine
+            tone={status.tone}
+            label={status.label}
+            estimate={status.running ? liveBatchEstimateFragment(batch, now) : null}
+          />
+          {onStop && batchStoppable(batch) && (
+            <Button size="sm" variant="danger" disabled={stopping} onClick={onStop}
+              title="Stop every document still being extracted; finished ones keep their results">
+              {stopping ? 'Stopping…' : '■ Stop'}
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" disabled={!hasSuccessfulResult} onClick={onOpenGridReview}
+            title="Review every document's saved values side by side, one row per record">
+            <GridIcon />
+            Review in grid
+          </Button>
+          <RetainedBatchExport disabled={!hasSuccessfulResult} primary={outcome?.done ?? false} schemaNodes={exportSchemaNodes} onExport={onExport}/>
           <Button
             size="sm"
             variant="secondary"
@@ -287,25 +363,34 @@ export function BatchExtractionMembers({
           </Button>
         </div>
       </div>
+      {outcome && (
+        <div role="status" aria-label="Batch Extraction outcome"
+          className={`mb-5 rounded-card border px-4 py-3 ${outcome.done ? 'border-green/40 bg-green-soft' : 'border-accent/30 bg-accent-ghost'}`}>
+          <p className={`m-0 text-[12.5px] font-bold ${outcome.done ? 'text-green' : 'text-ink'}`}>
+            {outcome.done && <span aria-hidden="true">✓ </span>}{outcome.title}
+          </p>
+          <p className="m-0 mt-1 text-[11.5px] leading-snug text-ink-muted">{outcome.detail}</p>
+        </div>
+      )}
       {runAgainRefusal && (
-        <p id={runAgainRefusalId} className="mb-4 text-[11.5px] leading-snug text-ink-muted">
+        <p id={runAgainRefusalId} className="mb-4 text-[11.5px] leading-snug text-ink-muted [overflow-wrap:anywhere]">
           {runAgainRefusal}
         </p>
       )}
       <div className="mb-4">{runAgainMethod}</div>
       {pinnedSchemaFailure && (
         <div className="mb-4 flex flex-wrap items-center gap-3">
-          <p className="text-[11.5px] leading-snug text-danger" role="alert">
+          <p className="min-w-0 text-[11.5px] leading-snug text-danger [overflow-wrap:anywhere]" role="alert">
             {pinnedSchemaFailure}
           </p>
           <Button size="sm" variant="secondary" onClick={onRetrySchema}>
-            Retry Schema Revision
+            Retry Template Revision
           </Button>
         </div>
       )}
       {coverageMessage && (
         <p
-          className="mb-4 text-[11.5px] leading-snug text-ink-muted"
+          className="mb-4 text-[11.5px] leading-snug text-ink-muted [overflow-wrap:anywhere]"
           role="status"
         >
           {coverageMessage}
@@ -320,8 +405,11 @@ export function BatchExtractionMembers({
         <span className="hidden w-3 sm:block" />
       </div>
       <ul className="divide-y divide-line" aria-label="Batch Extraction members">
-        {batch.members.map((member) => {
+        {byMostMissing(batch.members).map((member) => {
           const memberState = memberStatus(member)
+          // A document run again since: said here, and opened on that newer run, the one to review.
+          const superseded = supersededMember(member, newest)
+          const message = superseded ? 'This document has a newer run. Open it to review that one.' : memberState.message
           return (
             <li key={member.sourceDocumentId}>
               {/* `-mx-2 px-2`: hover fill wider than the text, text still flush
@@ -329,20 +417,23 @@ export function BatchExtractionMembers({
               <button
                 className="-mx-2 grid w-[calc(100%+1rem)] grid-cols-[1fr_auto] items-center gap-6 rounded-xs px-2 py-3.5 text-left outline-none hover:bg-line/20 disabled:cursor-default disabled:hover:bg-transparent sm:grid-cols-[1fr_13rem_auto]"
                 type="button"
-                onClick={() => onOpenMember(member.sourceDocumentId, member.extractionId)}
+                onClick={() => onOpenMember(member.sourceDocumentId, superseded ? undefined : member.extractionId)}
               >
                 <span className="min-w-0">
                   <span className="flex min-w-0 items-center gap-2 text-ink-faint">
                     <DocumentIcon />
-                    <span className="min-w-0 truncate text-[12.5px] font-semibold text-ink">
+                    <span className="min-w-0 truncate text-[12.5px] font-semibold text-ink" title={documentName(member.sourceDocumentId)}>
                       {documentName(member.sourceDocumentId)}
                     </span>
+                    {member.missingCount > 0 && reviewableMember(member) && (
+                      <span className="shrink-0 text-[11px] text-ink-muted">{member.missingCount} missing</span>
+                    )}
                   </span>
-                  {memberState.message && (
+                  {message && (
                     <span
-                      className={`mt-1 block pl-[21px] text-[11px] leading-snug ${statusInk[memberState.tone]}`}
+                      className={`mt-1 block pl-[21px] text-[11px] leading-snug [overflow-wrap:anywhere] ${superseded ? 'text-ink-muted' : statusInk[memberState.tone]}`}
                     >
-                      {memberState.message}
+                      {message}
                     </span>
                   )}
                 </span>

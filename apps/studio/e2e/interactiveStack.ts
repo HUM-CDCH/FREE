@@ -3,11 +3,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import type { ParsedDocument } from 'extraction/parsed-document'
+import type { RecordScope } from 'extraction/schema'
 import { createCanonicalPackageStore, packCanonicalPackage } from '../../../packages/db/src/artifact-store.js'
 import { db } from '../../../packages/db/src/prisma/db.js'
 import { DEVELOPMENT_ENTRA_TENANT_ID } from '../server/entraIdentityProvider.js'
 import { startScriptedModelServer } from '../test/support/scriptedModelServer.js'
 import { e2eStudioPath, loginResearcher } from './auth.js'
+import { workspaceRail } from './rail.js'
 
 const sha256 = (value: Uint8Array) => createHash('sha256').update(value).digest('hex')
 
@@ -35,6 +37,10 @@ export async function canonicalPackage(
     sourceHash,
   }
 }
+
+export const EDIT_INTENT = { text: '{"intent":"edit"}' }
+/** Both seeded fields appear in the suggestion, so the edit needs no repair call. */
+export const RENAME_TITLE = { text: '{"_description":"One interactive record.","heading":"string","year":"integer"}' }
 
 export const INTERACTIVE_SCHEMA_NODES = [
   { id: 'title', name: 'title', type: 'string' },
@@ -65,7 +71,7 @@ export type InteractiveDocument = {
  */
 export async function prepareInteractiveDocument(
   page: Page,
-  options: { hasKey: boolean; key?: string; schema?: 'seeded' | 'none'; sourceDocument?: ParsedDocument },
+  options: { hasKey: boolean; key?: string; schema?: 'seeded' | 'none'; sourceDocument?: ParsedDocument; recordScope?: RecordScope | null },
 ): Promise<InteractiveDocument> {
   const model = await startScriptedModelServer()
   const accountId = randomUUID()
@@ -112,14 +118,14 @@ export async function prepareInteractiveDocument(
     parserVersion: '1',
   })
   if (extractionSchemaId) {
-    await db.orm.public.ExtractionSchema.create({ id: extractionSchemaId, projectContextId, name: 'Interactive schema' })
+    await db.orm.public.ExtractionSchema.create({ id: extractionSchemaId, projectContextId, name: 'Interactive template' })
     await db.orm.public.SchemaRevision.create({
       id: randomUUID(),
       extractionSchemaId,
       revisionNumber: 1,
       origin: 'RESEARCHER_EDIT',
       schemaTree: { recordDescription: 'One interactive record.', schemaNodes: INTERACTIVE_SCHEMA_NODES },
-      recordScope: 'document',
+      recordScope: options.recordScope === undefined ? 'document' : options.recordScope,
     })
   }
 
@@ -136,7 +142,11 @@ export async function prepareInteractiveDocument(
       await target.goto(url)
       await expect(target).toHaveURL(url)
       await expect(target.getByText('/ 6', { exact: true })).toBeVisible({ timeout: 20_000 })
-      if (extractionSchemaId) await expect(target.getByText('title', { exact: true }).first()).toBeVisible({ timeout: 20_000 })
+      // The rail lands on the chat (ADR 0026), whose Template line counts the current template's fields once it loads
+      // (a spec may have saved a later revision than the seeded one).
+      if (extractionSchemaId) await expect(workspaceRail(target).getByRole('button', {
+        name: /^Open template: [1-9]\d* fields?( · (one record|many records))?$/,
+      })).toBeVisible({ timeout: 20_000 })
     },
     async schemaRevisions() {
       const schemaId = extractionSchemaId

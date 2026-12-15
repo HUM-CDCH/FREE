@@ -1,0 +1,963 @@
+{
+  "version": 1,
+  "namespace": "0cae20ae-73b9-4b74-9f14-3192bde7bb05",
+  "cropOcr": true,
+  "events": [
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "798c4067c0d7f35aff3606bde01ba500bc02f757f074554ae9809d053c935f57",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "7ca43a624fb01dc3e30cbdf46c630cfc9ec7d7c369e3b82a032e06fb4171ad76"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "6fbda1854fa8498dbe135990eae13a70e008515cd0a90a9033738a9cf20fd940",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "e1143465331671ff118e7165b6cf5a685c0475e22f7122e8ed7c818b063b03d4"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "537f7f92c0376bc5f2075232d923dc74d4b877679d1eece2264b7e9c904a6142",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "5e842b66eeaba6feb660d929faeee8199baa9cc0736b93f6ffe55183f042c59d"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "1e0322327aef80c1cfee4cd9f09714fd6bbf6a66fa9021da77aa5a3ef1ff601b",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "02107df8597a5fe539d9879a16d18009b77c7c2a6cb623c04eb69b3f26c2dd35"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "4a60b734823c3503de58a79a23ac5cabe167db443d484baaae5893b2584f3d17",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "323f3d72a41d6e25e93204e0beea5a25daaa39ed646e6c25fa74f36d2970e94a"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "65433c57f7cbdc1e3087904234448b84359119b4e0ee1c251cf85c8f76411a40",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "33d09471b2ba1d75c834ceecf72c5783d6fad1878fd02677b978268cfc9c32ee"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "1162c58431ad067a9d857ad996443af279297f0efb2c3819fe1791cf915d827d",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "7d3c3432875d618bb3652d41a7b21124ac8dd9e25dff1da3ef20173e74d6735b"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "ff8699cc4a686c30351f0bdf288672d63385bad2c426a0289dae1bf22cff6af1",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "22748e303aa7864f83bdad1ba13e6de95dfe61ae90a2be06ab4dcc3fa7ba2438"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "0140af9b595e0cffe004c77d35d6027aa1f22348ca060a943d5587a51570aee8",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "b5443dec34bf446aacbf1d023e7f98f4ee1a41f56e3358e45c447ef6ade154ca"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "ef8268dc5bac89b7ede610a2cea53b903e741c4e38c46221f82d3511dbb8dc97",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "74b08e6cb1501ac5aec2900d07391b0518c90565431934b5f43c79f0a2065737"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "2f717be796b516adf515c17a7194eb449da5eaa95b702475f866ac28c2c7de52",
+        "stream": true
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "text/event-stream; charset=utf-8",
+      "encoding": "utf-8",
+      "reply": "5f5e57db0fe3b374423cf8978326e56cd1da2bd4968dd19f8b23d47348c28252"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "2cc6294d2cd077755b29463512b003f06b5aa852509a84abe12b8207e0e7e256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "5434b8e2a0059b85bfeebf0ffcafa7dac5834db0c497854a1f325c09ecd2a811"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8776c04dd188003d40e13cf9c871fc57bdeb1bd1ee8da90ec99c2d19d6c258e1",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "3d0814dbd500e3a69d6c8f70a6dd66e7fd200f58275cd75ef4983f4735d3d426"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "b18bbd8879f70ecf26a1680dabdd605148ee0c7ac0b9259f644fcfa3796f1ea6",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "159af92eac969caef6292fb011d42a4ff662d1d229b9e26f2b5ec3b5ddd25ef8"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "41b0d9e47a431588ac45fbe730b1ff1a8efbf95e47af7915480d56daf7ffb051",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "42d72cb453d71aa544d4977f3aa423c37e233045b961acd825af50ce61124597"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "72e95fe7a02eaa90eb4273560ee2555b0491911cddf331335897db8be68e478f",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "433c7eb95c99ef0713347dd7c1d8cfe0b9ec13ecb0be2f1e84aac9d88a4ee459"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "d23e57f648992c77c0a884843f22defb64ccab6310498d3729c041b8045c6c82",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "e5e955a94525a2ea50b3955c16593e81e0dc7fdc6c7251a972d10e88bfc99aa4"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "fc4d223fbd287cd3dd655e810074562d3392fa9c3e64d7557fceb9bacfcf66ea",
+        "stream": true
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "text/event-stream; charset=utf-8",
+      "encoding": "utf-8",
+      "reply": "8cff57c3019b5e4a4c0fec89ce1cd5a8239bd3d91a1148402303ba8552aa6eec"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "ec6d9a3793dd57c760e953790d62bb193cf4e3ba0a382f09c67aac3a2003199c",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "b94cb6e10e205fc9636f49cc8f4299a8c84f8e0a657069014d9ae0793379a5cb"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "1230327194d4111b5f7a6cb97c4403c91747cf74ae7ae63f4d2163dc049b6804",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "ddda11fc6aed231094eb154d4df6a07b79ebce3901b8fcf8f6c59f8d1287c56c"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "5cd6623e00c731a1785702c6335cee9cd170a315e4d5185a8c157f624b08a269",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "212e047a55d33bbeec5095d8878a7b9e9e28be8ed10ff2763d64f7aa721dfb83"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "1e13e43ad9f9a3b73095cca7f39c8c8ef33fed512e6cc3dbf1d028d75ac9f97d",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "b1469a07e814869fe4fd6d9e292e6a210bdf9496af60167ffb1c090ab3fc8aa1"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "bdefe1d454dd77bd5135598d339ce43c92ad8b7837be98e1098dca7ae37bff5a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "5cd89c08fccda28e8b650108c0707cc0943734f8b044c0b2b19ff08403a2beb0"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "0067aeec41bfe6ec4040bf4c3b2d04d4ce9f78a5abe78791c7d93c8e2e425617",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "c519dbb7a14ce1a302bbc107f43e2e4e0662becf27eba4c6850bf8db5eaab384"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "a7069287bc5a57f700d0d09417fd73ac800ec04a36b1b1f0a88988c382ac775c",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "f9319d006ab5fdb342ad5899e1721b10ee4b77280fcea21adaaa77e4dd582e47"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "cb6e2a64ac1c7de60d7cd7be3ebd638630ccc96ea4d0a6124f97157f67c96309",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "bc3ee1b0849ddd21f8ea60657b6647e27c19e917ac285560ac90b4e7afa3cdc6"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "3234c1bad0e2693549d4902da7aa4c8e09c13f28311fd5d130e38e59a661cd40",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "814bb6929f25b6a44770fb888b45a791a84d9398631f253f1e29319b54ed28d3"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fd3b60a52e59db74220c174cb06b92afe294da77a7e81767f28591a25e08e504",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "0fb86e89687194b646369586ace1c88f0698d2ea94adfdd69892318298492142"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "49b67c524bf54223794badf56335fdc9526ca332a696e0019b6be9c550617360",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "c59a82d19350e217475ad502284c91474d7a70ad280247ad95c41db1798d9fff"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "506be42325ce91226e407eb92b55df18e386e64b5e5028e95032505b8d241310",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "5e992a9a25822f6774a495cf87659ee57f44638ad0f1a26fe0be769234d042e2"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "a55477a63967b3cbd2564a3ca449da569142501fb65e702e9f28b7e643e05df1",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "519f00318c76a120643bbc86b7879fb6445c7bc2837dc1104f101b98ae3c636c"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "14fd54c962da95878b860df2e4d5fd7e2727c20f7d07c88ad2d7f9c2822fa239",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "ecd76799f2d9c7c54b2a39c9e5b00fbb48242eea1e41f2f6ef567f4db42fd651"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "2545ad22ba67d5819846eef49b58ca48bfafb4da3852e5b65c6faca2de23960a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "e12afd1aa143fc93f4e9544c2c028b170b7588ff309e7838c50a552861b4db6d"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "06708986762dacc5bc10a6eef9ce8ae1857ed005266e904c2b3d2d8afa3ec3d9",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "b071557b5979f71c0ff54b091a29e377b76721694f83e2dbf23eda49f283dc3b"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "6ae9428b9c5027efaa2405ceca66ae17c36af5467634769715556bb644db4220",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "709e5f33635c0a2eaac4542532149004564ae09ba74d995ecf56d89a8aea1132"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "2ef0aadd9466a562280774ab67a4563fabc4f6f68019dfaf6416d7cc3ddd3b7c",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "a9342e29af6f32eab721fc7c2d2cd123382c8f507b4e6974241856ac775a9a50"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "d97b077bf6b813d297dd8c0dbe7782e977f65d61af1a569073c9c76995ecdd8e",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "4133aea43d481d03ef4d8a5bd5d339712d1820abc82f18b2952839faad4bdc0d"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "3d6d1c50d0140f2cd8907e53d1a319c12f97926f8054a638ac70b28eecd65777",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "790131b5b6e5435d5413576c9f264bb0800d2a59724af7de6d34c9d184dc531a"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "ebd4dbce9b51d797a35d588d9a941a382058ca7dc96b499df3e2348eb7609ca1",
+        "stream": true
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "text/event-stream; charset=utf-8",
+      "encoding": "utf-8",
+      "reply": "3d37386301c1e4b9ef8f4b2b530d8fef28d3d3ac977d61392d6d35158ef8435c"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "32d389b08971672d815d3b011a0030617ec592e329f70dfa2410b40aaf5bf7fc",
+        "stream": true
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "text/event-stream; charset=utf-8",
+      "encoding": "utf-8",
+      "reply": "169fe62a7b02942b3659b1e6c9891ec447a735f6dde45bc95a8ba1d9d222f28a"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "0431b9c727f84d6ea456ba37f85b18e439ef05b57370a8296c0443096a60f1ec",
+        "stream": true
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "text/event-stream; charset=utf-8",
+      "encoding": "utf-8",
+      "reply": "bbb73a768d537a20d090df028aa9b400a251da60f176efe2bda1dab8cad5df3a"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "efc4319e548f0f4b1929472d33a28540b1017b8fe5d56bdb5443d898a3be614f",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "90bdf02454283f81f5f07e6041c887873ac17cfc2b60cc945d804e410b8bc7cd"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "ebe2a5949807af7118cab43d58092ad098e620f2765ef56cd0cdfb34226af804",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "c9013adfeb5b7262f381a156130dad4d7732a03626a513a8fad2fdd15aaf79b1"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "f4a9b38640bb1e99ad65c5389a7e27e92b0a691a5143d4dafa5bc09edf21312b",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "60bf6844b15b5655032476066987cc46d25ef4f69e8eaf2e48842371afd9e87a"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "a0cbab551cab19e7a5557824f4689bbf1530f7eb4c4ebdb3c1e5a43a7f53d3ed",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "ad49f495468c2eb28f86013b333cbc561c8474292f1d6ccca5ab1beb0ce245a4"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "eac63036e791a038827743f27a6772e36a393f578d9c375ef87e552b815e2a81",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "958188b6a3cc07aec94f9676b24b7a2a2ab42d630b26c6188fd127d19f836436"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "530e80e93b16df750b0a0481311529a455b429110e2a68cf75c511d94405522c",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "67a2d302faa33e18310d7112f9c24b4260e3a2c393206caad00e3d29ed608b00"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "1e28e8d2d33a111b23c0d4e60f87270898275ea04ccd5da98e2f248f2eff6b6a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "1e4c702f73b484de8c734002c3d59b18c41e2a6e2f39646c8652e6c742eba25c"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "6c4e16b38e5950b57095f8928be33b2c3d8bdf14a4a856c1bfe2879ef4a97e2d",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "16da431402ca2889afb396c576441e0fb868f67f5394d70c1356172edbc78fa1"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "895116792a1b4cb5319bda1877dc9e27de97f195f1669fd9ac2521e85de88f90",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "ea8c6f3bf5c098761454a9e9b0d4987c9e54835b8c99041191d4951c1005b4d0"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "ba4d58c00a7ce8ebbd2b3d8be83c61a5fbd772f3ac3a6e9ef7313396ce5c857c",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "65a106658f7ebcee36e2b7dc6f46e09f69c2399458b4cafe5885fdc13de2b096"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "5b2866cda3378a8fab2f97356de750eb7f6ffd08682081502918d9ba9af75545",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "06257188ef469378a99a1940a32fc30ed7a79af603e0cd3080fb3faca0a1ae72"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "bc3af83458087fb392612ce73ded877d99a1688728d02dd56f7e08fb4fa3b101",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "d3da2297336b1759f3be4993501f86fe3895f641fed23915a1d7471045562fae"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/v1/chat/completions",
+        "method": "POST",
+        "body": "f01febb1643e7608defb753806be154fcdff1a30cdef0a5ec6a9499544dfc0a7",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "7db209102a012477b1a87ec5d665777094018b5887386e016d95c363b11b5efe"
+    },
+    {
+      "request": {
+        "role": "fields",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "fc1a10e56b7d46c03781fa0bc901cf6b93f5f44f5712e953e6d8379d7679d256",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "678b715d51a2725eb93b2f7678594c8e0f7458374ed32b12efb1c1fbe7fdbf12"
+    },
+    {
+      "request": {
+        "role": "instruction",
+        "path": "/tokenize",
+        "method": "POST",
+        "body": "8a1cb7b1c3454fa1ebeebc60fde63e62db6e3aeee68633ed842c1efd3c3bfd2a",
+        "stream": false
+      },
+      "status": 200,
+      "reason": "OK",
+      "media": "application/json",
+      "encoding": "utf-8",
+      "reply": "eb02b0d7996f84071e0667468e84dee204f9a01ff0466cff49ac3c3f08c8d33e"
+    }
+  ],
+  "determinism": {
+    "uuidCount": 60,
+    "clockTicks": 67
+  }
+}

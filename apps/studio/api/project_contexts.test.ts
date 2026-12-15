@@ -32,6 +32,22 @@ function write(url: string, method: 'POST' | 'PATCH', name: string): Request {
 }
 
 describe('Project Context routes', () => {
+  it('lists every project by default while preserving an explicitly requested limit', async () => {
+    const fixture = projectContextFixture()
+    const [first] = await fixture.listProjectContexts()
+    const projects = Array.from({length: 51}, (_, index) => ({...first,
+      projectContextId: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`}))
+    const listProjectContexts = vi.fn(async (limit?: number) => projects.slice(0, limit))
+    const GET = createGetProjectContexts({...fixture, listProjectContexts})
+    const response = await GET(new Request('http://test/api/project-contexts'))
+    const body = projectContextListResponseSchema.parse(await response.json())
+    expect(body.projectContexts).toHaveLength(51)
+    expect(body.projectContexts.at(-1)?.projectContextId).toBe(projects.at(-1)?.projectContextId)
+    expect(listProjectContexts).toHaveBeenLastCalledWith(undefined)
+    const limited = await GET(new Request('http://test/api/project-contexts?limit=20'))
+    expect((await limited.json()).projectContexts).toHaveLength(20)
+  })
+
   it('shares one name limit between the contract and durable storage', () => {
     expect(projectContextNameLimit).toBe(PROJECT_CONTEXT_NAME_LIMIT)
   })
@@ -55,12 +71,13 @@ describe('Project Context routes', () => {
           sourceDocumentCount: 1,
           // The per-project summary is part of the shipped list contract.
           summary: {
-            phase: 'chat',
+            phase: 'schema',
             extractionCount: 0,
             extractedSourceDocumentCount: 0,
             reviewedSourceDocumentCount: 0,
             staleSourceDocumentCount: 0,
-            schemaDraftCount: 0,
+            pendingExtractionSourceDocumentCount: 1,
+            currentSchemaRevisionId: null,
             lastActivityAt: '2026-07-31T12:01:00.000Z',
             runningBatch: null,
           },
@@ -358,6 +375,88 @@ describe('Project Context routes', () => {
     expect(collection.first).toHaveBeenCalledWith({
       id: DEMO_PROJECT_ID,
       researcherAccountId: RESEARCHER_ACCOUNT_ID,
+    })
+  })
+
+  it('enriches runningBatch with optional ETA when DBOS enrichment is provided and degrades gracefully on failure', async () => {
+    const fixture = projectContextFixture()
+    const [base] = await fixture.listProjectContexts()
+    const batchId = '00000000-0000-4000-8000-000000000099'
+    const runningProject = {
+      ...base!,
+      summary: {
+        ...base!.summary,
+        runningBatch: { batchExtractionId: batchId, completedMemberCount: 1, memberCount: 4 },
+      },
+    }
+    const store = {
+      ...fixture,
+      listProjectContexts: vi.fn(async () => [runningProject]),
+    }
+
+    const enrich = vi.fn(async () =>
+      new Map([
+        [
+          DEMO_PROJECT_ID,
+          {
+            estimatedCompletionAt: '2026-07-31T12:15:00.000Z',
+            estimateBasis: 'calibration' as const,
+          },
+        ],
+      ]),
+    )
+    const GET = createGetProjectContexts(store, undefined, enrich)
+    const enriched = projectContextListResponseSchema.parse(
+      await (await GET(new Request('http://test/api/project-contexts'))).json(),
+    )
+    expect(enrich).toHaveBeenCalledWith([runningProject])
+    expect(enriched.projectContexts[0]?.summary.runningBatch).toEqual({
+      completedMemberCount: 1,
+      memberCount: 4,
+      estimatedCompletionAt: '2026-07-31T12:15:00.000Z',
+      estimateBasis: 'calibration',
+    })
+
+    // Paused runningBatch reports null estimatedCompletionAt and 'paused' basis
+    const GETPaused = createGetProjectContexts(
+      store,
+      undefined,
+      vi.fn(async () =>
+        new Map([
+          [
+            DEMO_PROJECT_ID,
+            {
+              estimatedCompletionAt: null,
+              estimateBasis: 'paused' as const,
+            },
+          ],
+        ]),
+      ),
+    )
+    const paused = projectContextListResponseSchema.parse(
+      await (await GETPaused(new Request('http://test/api/project-contexts'))).json(),
+    )
+    expect(paused.projectContexts[0]?.summary.runningBatch).toEqual({
+      completedMemberCount: 1,
+      memberCount: 4,
+      estimatedCompletionAt: null,
+      estimateBasis: 'paused',
+    })
+
+    // Graceful fallback when DBOS enrichment throws (internal batchExtractionId stays stripped)
+    const GETFallback = createGetProjectContexts(
+      store,
+      undefined,
+      vi.fn(async () => {
+        throw new Error('DBOS unavailable')
+      }),
+    )
+    const fallback = projectContextListResponseSchema.parse(
+      await (await GETFallback(new Request('http://test/api/project-contexts'))).json(),
+    )
+    expect(fallback.projectContexts[0]?.summary.runningBatch).toEqual({
+      completedMemberCount: 1,
+      memberCount: 4,
     })
   })
 })

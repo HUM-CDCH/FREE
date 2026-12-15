@@ -1,12 +1,14 @@
-"""The model integration checks without a GPU or downloads: every VLM record's Docling run against a fake vLLM
-server, whole and streamed; the Surya adapter over a patched predictor; Surya's real client and RecognitionPredictor
-over canned outputs; the server launcher; the CLI's refusals. Every cut runs the layout model on CPU, so the module
-takes a couple of minutes. Every output and debug directory is under tmp_path: nothing lands in runs/ or scratch/."""
+"""GPU-free model checks. Exercise Docling over a fake vLLM server with whole and streamed responses, Surya over a
+patched predictor or a real client with canned responses, and the CLI's refusals. Only the optional scan fixture
+conversion needs layout weights on CPU. Outputs stay under tmp_path."""
 import json
 import re
+from base64 import b64decode
 from collections.abc import Iterator
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Thread
+from threading import Event, Lock, Thread, current_thread
+from time import sleep
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -15,15 +17,31 @@ import pytest
 from PIL import Image
 
 from kei_exp.convert import main
+from kei_exp.kie import passages
 from kei_exp.kie.runner import convert
+from kei_exp.kie.stages import ocr
 from kei_exp.kie.stages.ocr import resolve
 from kei_exp.models import MODELS
+from kei_exp.pagefile import load_result
 from kei_exp.transcription.specs import VLM_SPECS
-from kei_exp.transcription.surya import KeptOutputs, _InferenceManager, where
+from kei_exp.transcription.surya import ADVICE, KeptOutputs, _InferenceManager, where
 from kei_exp.transcription.types import ConversionError, RunParams
 from kei_exp.transcription.vlm import vlm_options
+from tests.helpers.pdfs import binary_pdf, mask
 
 VLM_RECORDS = [name for name in MODELS if name != "surya"]
+DOCLANG = (
+    '<doclang><heading level="2"><location value="32"/><location value="16"/><location value="256"/>'
+    '<location value="64"/>Kreis Heide</heading>'
+    '<text><location value="32"/><location value="80"/><location value="384"/><location value="128"/>'
+    'Grüße: 76. Adorf.</text>'
+    '<table><location value="32"/><location value="144"/><location value="480"/><location value="320"/>'
+    '<caption><location value="32"/><location value="128"/><location value="256"/><location value="144"/>'
+    'Tab. 1</caption>'
+    '<ched/>Reperto<ched/>Anno<nl/><fcel/>Anfora<fcel/>1924<nl/></table>'
+    '<page_footer><layer value="furniture"/><location value="224"/><location value="448"/>'
+    '<location value="288"/><location value="480"/>47</page_footer></doclang>'
+)
 
 
 class _Server(ThreadingHTTPServer):
@@ -45,14 +63,27 @@ class _Handler(BaseHTTPRequestHandler):
         text = "# Kreis Heide\n\nGrüße: 76. Adorf."
         if payload["model"] == MODELS["granite_docling"].repo:
             text = "<doctag><text><loc_0><loc_0><loc_500><loc_500>Grüße: 76. Adorf.</text></doctag>"
+        elif payload["model"] == MODELS["granite_docling_v2_2b"].repo:
+            text = fake.doclang
         else:
             text += "\n\n76. First site\n\n1. Find\n\n77. Second site"
         if payload["model"] == MODELS["infinity_parser"].repo:
             text = "```markdown\n" + text + "\n```"
         usage = {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75}
+        finish_reason = fake.finish_reason
         prompt = payload["messages"][0]["content"][1]["text"]
+        first = payload["messages"][0]["content"][0]
+        if prompt not in fake.surya_replies and first.get("type") == "image_url":
+            # Surya's own prompts are the same for every input: route by the input's colour instead
+            with Image.open(BytesIO(b64decode(first["image_url"]["url"].split(",", 1)[1]))) as image:
+                prompt = image.convert("RGB").getpixel((0, 0))
         if prompt in fake.surya_replies:
-            text, usage = fake.surya_replies[prompt].pop(0)
+            text, usage, *finish = fake.surya_replies[prompt].pop(0)
+            finish_reason = finish[0] if finish else finish_reason
+        if usage == "error":  # a transport failure before any completion
+            self.send_response(500)
+            self.end_headers()
+            return
         self.send_response(200)
         # Text goes out in pieces, with a logprob per piece when the request asks for them, so the streamed and
         # the whole completion carry the same information.
@@ -73,14 +104,14 @@ class _Handler(BaseHTTPRequestHandler):
                     fake.early_arrival.append(fake.token_seen.wait(5))
             if usage == "cut":
                 return  # the connection closes with no finish reason, usage or [DONE]
-            self.wfile.write(sse({"choices": [{"delta": {}, "finish_reason": fake.finish_reason}]}))
+            self.wfile.write(sse({"choices": [{"delta": {}, "finish_reason": finish_reason}]}))
             self.wfile.write(sse({"choices": [], "usage": usage}))
             self.wfile.write(b"data: [DONE]\n\n")
         else:
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             choice = {"index": 0, "message": {"role": "assistant", "content": text},
-                      "finish_reason": fake.finish_reason}
+                      "finish_reason": finish_reason}
             if logprobs:
                 choice["logprobs"] = {"content": logprobs}
             self.wfile.write(json.dumps({"id": "test", "created": 0, "choices": [choice], "usage": usage}).encode())
@@ -89,13 +120,15 @@ class _Handler(BaseHTTPRequestHandler):
 class FakeVllm:
     """A vLLM stand-in on a free port: one canned completion per record, whole or streamed, and the state the tests
     read and turn. `requests` is every payload it saw; `finish_reason` is what every completion reports;
-    `surya_replies` scripts the answers to Surya's prompts; `token_seen` and `early_arrival` are the stream-early
+    `surya_replies` scripts the answers to Surya's prompts, or to an input's RGB colour for Surya's own prompts, each
+    `(text, usage[, finish_reason])` with usage "error" for an HTTP 500 and "cut" for a broken stream; `token_seen` and `early_arrival` are the stream-early
     hand-off between the streaming sink and the server."""
 
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.finish_reason = "stop"
-        self.surya_replies: dict[str, list] = {}  # prompt -> successive HTTP responses, incl. attempts Surya retries
+        self.doclang = DOCLANG
+        self.surya_replies: dict = {}  # prompt or colour -> successive HTTP responses, incl. attempts Surya retries
         self.token_seen = Event()  # set by the streaming sink on stream-early's first piece
         self.early_arrival: list[bool] = []  # whether the server saw that before it sent the rest
         self.server = _Server(("127.0.0.1", 0), _Handler)
@@ -143,7 +176,7 @@ def test_each_vlm_record_converts_the_scan_and_refuses_a_truncated_output(model,
     payload = fake.requests[-1]
     assert payload["model"] == MODELS[model].repo and payload["max_tokens"] == 128
     assert payload["messages"][0]["content"][1]["text"] == vlm_options(MODELS[model], fake.url, 1200).model_spec.prompt
-    if model == "granite_docling":
+    if model in ("granite_docling", "granite_docling_v2_2b"):
         assert payload["skip_special_tokens"] is False
     else:
         assert "76. First site\n\n1. Find\n\n77. Second site" in markdown
@@ -155,6 +188,196 @@ def test_each_vlm_record_converts_the_scan_and_refuses_a_truncated_output(model,
     monkeypatch.setattr(fake, "finish_reason", "length")  # "stop" again at teardown
     assert exit_code(*argv) == 1, "Truncated output accepted"
     assert (output / f"{scan_pdf.stem}.md").read_text(encoding="utf-8") == markdown
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cut", ["none", "auto"])
+def test_granite_docling_v2_reads_the_selected_scan_and_publishes_located_evidence(
+        tmp_path, fake, monkeypatch, stream, cut):
+    # A real PDF and Docling pipeline. A fixed whole-page crop avoids downloading layout weights.
+    def fixed_crop(pages, numbers, dpi, *, layout_model, keep_margins):
+        assert keep_margins
+        return ocr.whole_pages(pages, numbers, dpi)
+
+    monkeypatch.setattr(ocr, "cut_pages", fixed_crop)
+    monkeypatch.setenv("KEI_OCR_REVISION", "test-revision")
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, pages=(2, 2), model="granite_docling_v2_2b", url=fake.url,
+                                  cut=cut, crop_dpi=144, max_image_size=300, stream=stream, result_dir=directory))
+    events = []
+    markdown = convert(execution, events.append)
+    payload = fake.requests[-1]
+    assert payload["model"] == "ibm-granite/granite-docling-v2-2b"
+    image, prompt = payload["messages"][0]["content"]
+    assert image["type"] == "image_url" and prompt == {"type": "text", "text": "<doclang>"}
+    assert payload["max_tokens"] == 16384 and payload["temperature"] == 0
+    assert payload["skip_special_tokens"] is False and payload["include_stop_str_in_output"] is True
+    assert payload["stop"] == ["</doclang>", "<|end_of_text|>"]
+    if stream:
+        assert "".join(e["text"] for e in events if e["type"] == "token" and e["page"] == 2) == DOCLANG
+    assert "## Kreis Heide" in markdown and "Anfora" in markdown and "1924" in markdown
+    assert all(value not in markdown for value in ("<doclang>", "<location", "47"))
+    loaded = load_result(directory, pages=[2], require_complete=True)
+    assert loaded.manifest.recipe["model"] == "granite_docling_v2_2b"
+    assert loaded.manifest.recipe["record"].get("keep_margins", False) == (cut == "auto")
+    assert loaded.manifest.recipe["ocr_revision"] == "test-revision"
+    assert loaded.manifest.tokens == {"input": 50, "output": 25}
+    heading, text, caption, table, footer = loaded.pages[2].segments
+    assert [(s.label, s.text) for s in (heading, text, footer)] == [
+        ("SectionHeader", "Kreis Heide"), ("Text", "Grüße: 76. Adorf."), ("PageFooter", "47")]
+    assert table.label == "Table" and "Anfora\t1924" in table.text and table.table is None
+    assert caption.label == "Caption" and caption.text == "Tab. 1" and "Tab. 1" not in table.text
+    assert caption.bbox_pt == pytest.approx((18.75, 50, 150, 56.25))
+    assert markdown.count("Tab. 1") == 1
+    evidence = passages.load(tmp_path)
+    assert not evidence.withheld and not evidence.order_issues
+    assert all(p.ocr and p.precision == "segment" for p in evidence.passages)
+    assert evidence.by_id("p2_s3").text == table.text and evidence.by_id("p2_s4").text == "47"
+    assert heading.extent == "block" and heading.bbox_pt == pytest.approx((18.75, 6.25, 150, 25))
+    if cut == "auto":  # 600 x 400 crop, shrunk for the request, still mapped through its original transform
+        assert heading.crop == 1 and heading.bbox_px == pytest.approx((37.5, 12.5, 300, 50))
+    else:
+        assert heading.crop is None and heading.bbox_px == heading.bbox_pt
+
+
+@pytest.mark.parametrize("cut", ["none", "auto"])
+def test_doclang_keeps_each_pages_geometry_when_multiple_inputs_share_a_batch(tmp_path, fake, monkeypatch, cut):
+    monkeypatch.setattr(ocr, "cut_pages", lambda pages, numbers, dpi, **_: ocr.whole_pages(pages, numbers, dpi))
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask((256, 512)), mask((512, 256)), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut=cut,
+                                  crop_dpi=144, result_dir=directory))
+    convert(execution, lambda _: None)
+    pages = load_result(directory, pages=[1, 2], require_complete=True).pages
+    for number, bbox in [(1, (16, 16, 128, 64)), (2, (32, 8, 256, 32))]:
+        heading = pages[number].segments[0]
+        assert heading.bbox_pt == pytest.approx(bbox)
+        assert heading.bbox_px == pytest.approx(tuple(v * 2 for v in bbox))
+        assert heading.crop == (number if cut == "auto" else None)
+
+
+@pytest.mark.parametrize("location", ["", '<location value="1"/>' * 4,
+                                      '<location value="0"/>' * 2 + '<location value="520"/>' * 2],
+                         ids=["missing", "zero area", "outside page"])
+def test_unlocated_doclang_text_keeps_the_whole_input_without_fabricating_boxes(tmp_path, fake, monkeypatch, location):
+    text = DOCLANG.replace("</doclang>", f"<text>{location}Unlocated text</text></doclang>")
+    monkeypatch.setattr(fake, "doclang", text)
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  result_dir=directory))
+    convert(execution, lambda _: None)
+    segment, = load_result(directory, require_complete=True).pages[1].segments
+    assert segment.extent == "input" and segment.bbox_px is None
+    assert all(part in segment.text for part in ("Kreis Heide", "Anfora", "47", "Unlocated text"))
+
+
+@pytest.mark.parametrize("coarse", [False, True])
+def test_doclang_keeps_printed_markers_captions_and_picture_text_but_no_model_description(
+        tmp_path, fake, monkeypatch, coarse):
+    location = '<location value="32"/><location value="16"/><location value="256"/><location value="64"/>'
+    reply = (f'<doclang><list class="ordered"><ldiv><marker>76.</marker></ldiv>{location}Adorf.</list>'
+             f'<picture>{location}<description>Generated image description</description>'
+             f'<caption>{location}Fig. 23</caption><text>{"" if coarse else location}Ostia</text></picture></doclang>')
+    monkeypatch.setattr(fake, "doclang", reply)
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  result_dir=directory))
+    markdown = convert(execution, lambda _: None)
+    segments = load_result(directory, require_complete=True).pages[1].segments
+    expected = ["76. Adorf.", "Fig. 23", "Ostia"]
+    for text in (markdown, " ".join(s.text for s in segments)):
+        assert all(part in text for part in expected) and "Generated image description" not in text
+    if coarse:
+        assert len(segments) == 1 and segments[0].extent == "input"
+    else:
+        assert [s.label for s in segments] == ["List-item", "Caption", "Text"]
+        assert [s.text for s in segments] == expected
+
+
+@pytest.mark.parametrize("text,finish", [(DOCLANG, "length"), (DOCLANG.removesuffix("</doclang>"), "stop"),
+                                         (DOCLANG + DOCLANG, "stop"),
+                                         (DOCLANG.replace("<table>", "<page_break/><table>"), "stop"),
+                                         ("<doclang><text>Broken</doclang>", "stop")])
+def test_truncated_or_malformed_doclang_is_incomplete(tmp_path, fake, monkeypatch, text, finish):
+    monkeypatch.setattr(fake, "doclang", text)
+    monkeypatch.setattr(fake, "finish_reason", finish)
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  max_output_tokens=128, result_dir=directory))
+    with pytest.raises(ocr.IncompleteConversionError):
+        convert(execution, lambda _: None)
+    assert fake.requests[-1]["max_tokens"] == 128
+    assert load_result(directory).manifest.status == "incomplete"
+
+
+@pytest.mark.parametrize("stream,reply,reason", [(False, "error", "HTTP 500"), (True, "error", "500"),
+                                                  (True, "cut", "stream disconnected")])
+def test_doclang_preserves_the_server_failure(tmp_path, fake, monkeypatch, stream, reply, reason):
+    from kei_exp.failures import should_retry
+
+    monkeypatch.setattr("docling.utils.api_image_request._RETRY_TOTAL", 0)
+    monkeypatch.setitem(fake.surya_replies, "<doclang>", [(DOCLANG, reply)])
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                  stream=stream, result_dir=directory))
+    with pytest.raises(ConversionError, match=reason) as failure:
+        convert(execution, lambda _: None)
+    assert should_retry(failure.value) == (reply == "cut")
+    if not stream:  # Docling kept a failed page. A disconnected stream instead aborts the entire batch.
+        assert load_result(directory).manifest.status == "incomplete"
+
+
+def test_doclang_never_shifts_a_good_crop_onto_a_failed_input(tmp_path, fake, monkeypatch):
+    def fixed_crop(pages, numbers, dpi, **kwargs):
+        return ocr.whole_pages(pages, numbers, dpi)
+
+    monkeypatch.setattr(ocr, "cut_pages", fixed_crop)
+    monkeypatch.setitem(fake.surya_replies, "<doclang>", [(DOCLANG, "cut"), (DOCLANG, usage(10, 25))])
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), mask(), dpi=72)
+    execution = resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="auto",
+                                  stream=True, result_dir=tmp_path / "result"))
+    with pytest.raises(ConversionError, match="stream disconnected"):
+        convert(execution, lambda _: None)
+
+
+@pytest.mark.parametrize("extra", ["", "<text>Unlocated text</text>",
+                                    '<picture><location value="1"/><location value="1"/>'
+                                    '<location value="12"/><location value="12"/></picture>'],
+                         ids=["located", "coarse", "also a picture"])
+def test_hybrid_reads_an_unreadable_table_through_doclang(tmp_path, fake, monkeypatch, extra):
+    from dataclasses import replace
+    from kei_exp.transcription.types import PageRecord, Transcription
+
+    # Only the native layout detector and the vLLM server are stand-ins. Run the crop through Docling and
+    # publish the hybrid page: a missing location costs the crop its boxes, never its readable table.
+    block = {"label": "Table", "bbox": [20, 20, 240, 150], "error": True, "html": "<table></table>"}
+    native = PageRecord(page=1, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                        stop=None, capped=False, payload={"blocks": [block]}, stats={}, markdown="", text="",
+                        incomplete=None, source_page=1)
+    monkeypatch.setattr(ocr.TRANSCRIBERS["native"], "transcribe", lambda *_: Transcription({}, [native]))
+    monkeypatch.setattr(fake, "doclang", DOCLANG.replace("</doclang>", extra + "</doclang>"))
+    pdf = binary_pdf(tmp_path / "scan.pdf", mask(), dpi=72)
+    directory = tmp_path / "result"
+    execution = replace(resolve(RunParams(pdf=pdf, model="granite_docling_v2_2b", url=fake.url, cut="none",
+                                          result_dir=directory)), transcriber="hybrid", ocr_text=True, crop_dpi=144)
+    if "<picture>" in extra:
+        with pytest.raises(ocr.IncompleteConversionError, match="returned no table text"):
+            convert(execution, lambda _: None)
+        assert load_result(directory).manifest.status == "incomplete"
+        return
+    markdown = convert(execution, lambda _: None)
+    page = load_result(directory, require_complete=True).pages[1]
+    table, = [s for s in page.segments if "Anfora" in s.text]
+    assert table.crop == 1 and "1924" in table.text and markdown.count("Anfora") == 1
+    if extra:
+        assert table.extent == "input" and "Unlocated text" in table.text
+    else:
+        assert table.extent == "block" and table.label == "Table"
 
 
 def test_an_output_override_leaves_the_presets_pristine(fake):
@@ -323,7 +546,7 @@ class SuryaClient:
         self.fake.surya_replies.update({prompt: list(attempts)
                                         for prompt, attempts in {**REPLIES, **STREAMED_ONLY}.items()})
         with OpenAI(base_url=self.fake.url.removesuffix("/chat/completions"), api_key="test") as client, \
-                patch("kei_exp.transcription.surya.sleep"):
+                patch("kei_exp.transcription.surya.RETRY_BACKOFF", 0):
             backend = SimpleNamespace(_client=client, _client_parallel=lambda: 4,
                                       start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
             with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
@@ -355,6 +578,9 @@ def test_the_kept_usage_logprobs_and_confidence_do_not_depend_on_the_stream_knob
         assert [(manager.kept(index).input_tokens, manager.kept(index).tokens) for index in range(4)] == [
             (11, 7), (0, 3), (None, 5), (None, 0),
         ], live
+        # Both looping first attempts generated text and stay marked by original input, though a valid retry replaced
+        # their usage; the broken stream before stream-cut's answer is a transport failure, not suspect text.
+        assert manager.failed_text == {0, 3}, live
     assert (manager.kept(4).input_tokens, manager.kept(4).tokens) == (5, 2)
     whole, streamed = outputs[False], outputs[True][:4]
     assert [o.raw for o in streamed] == [o.raw for o in whole]
@@ -382,6 +608,71 @@ def test_the_sink_sees_every_attempt_and_the_first_piece_before_the_reply_is_com
     assert {e["stop_reason"] for e in ends.values()} == {"end_of_sequence"} and ends[5]["output_tokens"] == 2
     assert text(2) == "zero prompt answer" and text(5) == "half an answerwhole answer", (text(2), text(5))
     assert fake.early_arrival == [True], fake.early_arrival
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_repeated_empty_artwork_stops_before_retry_and_reports_every_original_input(fake, monkeypatch, live):
+    # Two regions on the same PDF page are separate inputs. Neither partial response may reach recognition,
+    # and every concurrent request must finish before the coordinator can replace its images.
+    from openai import OpenAI
+    from surya.inference.schema import BatchInputItem
+
+    figure = '<div data-bbox="0 0 1000 1000" data-label="Figure"><img/></div>'
+    replies = {f"figure-loop-{n}": [(figure * 24, usage(50, 16384))] * 4 for n in range(2)}
+    monkeypatch.setattr(fake, "surya_replies", replies)
+    before = len(fake.requests)
+    events = []
+    with OpenAI(base_url=fake.url.removesuffix("/chat/completions"), api_key="test") as client, \
+            Image.new("RGB", (16, 16)) as image:
+        backend = SimpleNamespace(_client=client, _client_parallel=lambda: 2,
+                                  start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
+        with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
+            manager = _InferenceManager(events.append if live else None)
+        manager.artwork_count = 2
+        batch = [BatchInputItem(image=image, prompt_type="high_accuracy_bbox", prompt=f"figure-loop-{n}",
+                                max_tokens=16384, metadata={"page_idx": n}) for n in range(2)]
+        with pytest.raises(ConversionError, match="context") as raised:
+            manager.generate(batch)
+    assert raised.value.ordinals == (1, 2)
+    requests = fake.requests[before:]
+    assert len(requests) == 2 and all(request["stream"] for request in requests)
+    assert all(request["max_tokens"] == 16384 for request in requests)
+    assert all(request["temperature"] == 0 and request["top_p"] == 0.1 for request in requests)
+    if live:
+        assert sorted(e["page"] for e in events if e["type"] == "page_end") == [1, 2]
+        assert all(e["stop_reason"] == "error" for e in events if e["type"] == "page_end")
+
+
+def test_the_scheduler_keeps_its_parallelism_full_and_returns_the_batch_in_order(monkeypatch):
+    """A finished request's slot is refilled at once, never more than the backend's parallelism run together, the
+    calling thread is asked before every refill, and the outputs keep batch order whatever order they finished in."""
+    from surya.inference.backends import openai_client
+    from surya.inference.schema import BatchInputItem
+
+    lock, running, peak, finished, checks = Lock(), [0], [0], [], []
+
+    def generate_one(item, *, client, **options):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        sleep(0.02 * (8 - item.metadata["page_idx"]))  # the first page is the slowest
+        with lock:
+            running[0] -= 1
+            finished.append(item.metadata["page_idx"])
+        client.finish_reason = "stop"
+        return SimpleNamespace(raw=f"page {item.metadata['page_idx']}", token_count=2, error=False,
+                               mean_token_prob=1.0, logprobs=None)
+    monkeypatch.setattr(openai_client, "_generate_one", generate_one)
+    backend = SimpleNamespace(_client=object(), _client_parallel=lambda: 3,
+                              start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
+    with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
+        manager = _InferenceManager(check=lambda: checks.append(current_thread()))
+    with Image.new("RGB", (16, 16)) as image:
+        outputs = manager.generate([BatchInputItem(image=image, prompt_type="high_accuracy_bbox", prompt="p",
+                                                   metadata={"page_idx": n}) for n in range(8)])
+    assert [output.raw for output in outputs] == [f"page {n}" for n in range(8)] and finished != sorted(finished)
+    assert peak[0] == 3 and len(finished) == 8
+    assert 1 < len(checks) and set(checks) == {current_thread()}
 
 
 # --- The token guard: Surya's real RecognitionPredictor over a fake inference manager with canned outputs ----------
@@ -545,7 +836,7 @@ def test_where_names_the_source_page_within_a_range():
     assert where(None, (10, 12), 2) == "page 2 (source page 11)" and where(None, None, 3) == "page 3"
 
 
-# --- The server launcher and the CLI's refusals -----------------------------------------------------------------------
+# --- The CLI's refusals --------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("flags", [["--model", "surya", "--max-image-size", "800"],
@@ -556,3 +847,221 @@ def test_invalid_cli_flags_are_refused(flags, fake, scan_pdf, tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)  # the default output directory is scratch/MODEL, relative to here; never reached
     flags = [flag.format(url=fake.url) for flag in flags]
     assert exit_code(str(scan_pdf), *flags) == 2, f"Invalid CLI flags accepted: {flags}"
+
+
+@pytest.mark.parametrize("crossing", ["", "<p>Mixed native and artwork text</p>",
+                                      "<table><tr><td>Mixed table text</td></tr></table>"])
+def test_recovered_artwork_drops_only_disjoint_blocks_and_refuses_mixed_text(fake, digital_pdf, crossing):
+    from dataclasses import replace
+    from surya.recognition.schema import BlockOCRResult, PageOCRResult
+    from kei_exp.geometry import CropTransform
+    from kei_exp.regions import Region
+    from kei_exp.transcription.surya import SuryaOcr
+    from kei_exp.transcription.types import OcrRegion
+
+    execution = replace(resolve(RunParams(pdf=digital_pdf)), transcriber="hybrid", model="surya", url=fake.url,
+                        ocr_regions=(OcrRegion(1, (24, 24, 76, 76)),))
+    def result(label, box, html, *, skipped=False):
+        x0, y0, x1, y1 = box
+        return BlockOCRResult(label=label, polygon=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                              reading_order=0, html=html, skipped=skipped)
+
+    blocks = [result("Text", (0, 0, 200, 200), "<p>Neighbouring native paragraph</p>"),
+              result("Text", (300, 300, 500, 500), "<p>Inside artwork</p>"),
+              result("Picture", (0, 0, 1000, 1000), "", skipped=True)]
+    if crossing:
+        blocks.append(result("Table" if "<table>" in crossing else "Text", (100, 100, 500, 500), crossing))
+    page = PageOCRResult(blocks=blocks, image_bbox=[0, 0, 1000, 1000])
+    with Image.new("RGB", (1000, 1000)) as image, \
+            patch("kei_exp.transcription.surya._InferenceManager", return_value=FakeSurya({})), \
+            patch("surya.recognition.RecognitionPredictor", return_value=lambda images: [page]):
+        crop = (1, Region("figure", (0, 0, 100, 100), 0, 1, CropTransform(0, 0, .1, .1, None)), image)
+        outcome = SuryaOcr().transcribe(execution, [crop], lambda _: None)
+        record, = outcome.pages
+        assert record.image is image and record.payload["image_bbox"] == [0, 0, 1000, 1000]
+        assert record.region["bbox"] == (0, 0, 100, 100)
+        assert "Neighbouring" not in record.text and "Inside artwork" in record.text
+        assert len(record.payload["blocks"]) == 2 + bool(crossing)
+        assert bool(record.incomplete) == bool(crossing)
+        if crossing:
+            assert "ownership is ambiguous" in record.incomplete
+            assert "Mixed" in record.text, "mixed text must remain available for diagnostics"
+
+
+@pytest.mark.parametrize("case", ["text-before-figures", "different-picture-boxes", "repeated-table-rows",
+                                  "scan", "native-text-replacement", "layout-block"])
+def test_artwork_recovery_does_not_replace_existing_text_table_scan_or_block_retries(fake, monkeypatch, case):
+    from openai import OpenAI
+    from surya.inference.schema import BatchInputItem
+
+    figure = '<div data-bbox="0 0 1000 1000" data-label="Figure"><img/></div>'
+    text = figure * 24
+    if case == "text-before-figures":
+        text = html("Visible source text") + text
+    elif case == "different-picture-boxes":
+        text = (figure + figure.replace("0 0 1000 1000", "0 0 500 500")) * 24
+    elif case == "repeated-table-rows":
+        text = '<div data-bbox="0 0 1000 1000" data-label="Table"><table>' + '<tr><td>1</td></tr>' * 80 + '</table></div>'
+    monkeypatch.setattr(fake, "surya_replies", {case: [(text, usage(50, 16000))] * 4})
+    before = len(fake.requests)
+    with OpenAI(base_url=fake.url.removesuffix("/chat/completions"), api_key="test") as client, \
+            Image.new("RGB", (16, 16)) as image:
+        backend = SimpleNamespace(_client=client, _client_parallel=lambda: 1,
+                                  start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
+        with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
+            manager = _InferenceManager(artwork_count=0 if case == "scan" else 1)
+        output, = manager.generate([BatchInputItem(image=image, prompt_type="block" if case == "layout-block"
+                                                   else "high_accuracy_bbox", prompt=case, max_tokens=16384,
+                                                   metadata={"page_idx": 1 if case == "native-text-replacement" else 0})])
+    assert output.raw == text and not output.error
+    assert len(fake.requests[before:]) >= 1
+    assert not output.metadata["artwork_context"]
+
+
+@pytest.mark.parametrize("tail,closing", [
+    ('<div data-bbox="0 0 1000 1000" data-label="Text"><p>Real map label', '</p></div>'),
+    ('<div data-bbox="0 0 1000 1000" data-label="Table"><table><tr><td>Real table cell', '</td></tr></table></div>'),
+    ('<div data-bbox="0 0 1000 1000" data-label="Text">', '<p>Real map label</p></div>'),
+    ('<div data-bbox="0 0 1000 1000" data-label="', 'Text"><p>Real map label</p></div>'),
+])
+def test_artwork_loop_detection_does_not_discard_a_trailing_unfinished_block(tail, closing):
+    from kei_exp.transcription.surya import _collect_completion
+
+    figures = '<div data-bbox="0 0 1000 1000" data-label="Figure"><img/></div>' * 24
+    def chunk(text, finish=None):
+        return SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=SimpleNamespace(content=text),
+                                                                   logprobs=None, finish_reason=finish)])
+    response = _collect_completion([chunk(figures + tail), chunk(closing, "stop")], None, watch_artwork=True)
+    assert not response.figure_loop
+    assert response.choices[0].message.content == figures + tail + closing
+
+
+# --- The empty-retry guard: SuryaOcr over Surya's real predictor and client against the fake server -----------------
+
+
+def picture(box="0 0 1000 1000", inner="<img/>") -> str:
+    return f'<div data-bbox="{box}" data-label="Image">{inner}</div>'
+
+
+def inked(colour, size) -> Image.Image:
+    """A synthetic input the fake routes by its top-left colour, ruled below that corner so Surya does not drop its
+    text blocks as blank (Surya takes a uniform colour for blank)."""
+    image = Image.new("RGB", size, colour)
+    for y in range(size[1] // 10, size[1], 6):
+        image.paste((0, 0, 0), (0, y, size[0], y + 2))
+    return image
+
+
+SUSPECT = html("Repeated heading") * 40  # text that loops, as a failed generation of real or hallucinated text does
+
+
+def transcribe_over_fake(fake, monkeypatch, execution, crops, replies):
+    """SuryaOcr.transcribe through Surya's real RecognitionPredictor, inference retries and OpenAI client, the fake
+    answering each input by its colour: concurrent inputs, the SDK's own prompts and its layout/block fallback."""
+    from openai import OpenAI
+    from kei_exp.transcription.surya import SuryaOcr
+
+    monkeypatch.setattr(fake, "surya_replies", {colour: list(attempts) for colour, attempts in replies.items()})
+    events = []
+    with OpenAI(base_url=fake.url.removesuffix("/chat/completions"), api_key="test", max_retries=0) as client, \
+            patch("kei_exp.transcription.surya.RETRY_BACKOFF", 0):
+        backend = SimpleNamespace(_client=client, _client_parallel=lambda: 4,
+                                  start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
+        with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
+            outcome = SuryaOcr().transcribe(execution, crops, events.append)
+    assert not any(fake.surya_replies.values()), fake.surya_replies  # every scripted attempt was asked for
+    return outcome
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_empty_recognition_after_suspect_text_is_incomplete_and_its_siblings_are_not(
+        fake, monkeypatch, digital_pdf, tmp_path, stream):
+    from kei_exp.result import Input, Inventory, Source, write_result
+    from kei_exp.geometry import CropTransform
+    from kei_exp.regions import Region
+    from tests.helpers.synthetic import NOMINAL, execution as made
+
+    cases = {  # by input ordinal: (colour, attempts)
+        1: ((200, 40, 40), [(html("Healthy title"), usage(10, 5), "stop")]),
+        # The captured shape: two capped loops of text, then a normal stop with nothing but an empty picture.
+        2: ((40, 200, 40), [(SUSPECT, usage(10, 16384), "length")] * 2 + [(picture(), usage(10, 25), "stop")]),
+        # Each trigger alone: a loop that stops normally; text cut at the budget without any loop. A textless photograph
+        # whose first reading hallucinated prose is refused the same way: the policy cannot tell it from loss.
+        3: ((40, 40, 200), [(SUSPECT, usage(10, 300), "stop"), (picture(), usage(10, 25), "stop")]),
+        4: ((200, 200, 40), [(picture(inner="<p>Caption cut off</p>"), usage(10, 900), "length")]),
+        # A transport failure carries no text: the empty picture after it is a legitimate empty reading.
+        5: ((200, 40, 200), [("", "error"), (picture(), usage(10, 25), "stop")]),
+        # A suspect page rebuilt from layout and blocks, as the second input of the fallback subset is not.
+        6: ((40, 200, 200), [(SUSPECT, usage(900, 16384), "length")] * 4 + [
+            (LAYOUT, usage(20, 500), "stop"), ("<p>Recovered paragraph</p>", usage(30, 200), "stop")]),
+        # Text the budget cut keeps its existing cap refusal and gains no other reason.
+        7: ((120, 120, 120), [(html("Long page"), usage(10, 16384), "length")]),
+        # Rebuilt from a layout holding only a picture: the layout replaces the usage, not the suspicion.
+        8: ((160, 90, 40), [(SUSPECT, usage(900, 16384), "length")] * 4 + [(PICTURE, usage(20, 500), "stop")]),
+    }
+    crops = [(1 if ordinal <= 4 else 2, Region("column", (50.0 * ordinal, 100.0, 50.0 * ordinal + 100 * NOMINAL,
+                                                         100.0 + 100 * NOMINAL), ordinal, 0.5,
+                                                  CropTransform(50.0 * ordinal, 100.0, NOMINAL, NOMINAL, None)),
+              inked(colour, (100, 100))) for ordinal, (colour, _) in cases.items()]
+    execution = made(digital_pdf, tmp_path, url=fake.url, stream=stream, pages=(1, 2))
+    outcome = transcribe_over_fake(fake, monkeypatch, execution, crops,
+                                   {colour: attempts for colour, attempts in cases.values()})
+
+    unresolved = "empty recognition remains unresolved after an unreliable text-bearing generation"
+    records = {record.page: record for record in outcome.pages}
+    assert records[1].text == "Healthy title" and records[1].incomplete is None
+    for ordinal in (2, 3, 4, 8):
+        assert records[ordinal].text == "" and records[ordinal].incomplete == (
+            f"page {ordinal} (source page {crops[ordinal - 1][0]}, region {ordinal}): {unresolved}"), ordinal
+        assert "Repeated" not in records[ordinal].text and "Caption" not in records[ordinal].text  # never promoted
+    assert records[5].text == "" and records[5].incomplete is None
+    assert records[6].text == "Recovered paragraph" and records[6].incomplete is None
+    assert (records[6].input_tokens, records[6].output_tokens, records[6].capped) == (50, 700, False)
+    assert (records[2].output_tokens, records[2].capped) == (25, False)  # the kept, final output's usage
+    assert (records[8].input_tokens, records[8].output_tokens, records[8].capped) == (20, 500, False)
+    assert records[7].incomplete == "page 7 (source page 2, region 7) stopped at its full page request's 16384-token cap"
+    assert outcome.incomplete and outcome.incomplete.endswith(ADVICE) and "could not be confirmed" in ADVICE
+
+    inventory = Inventory([1, 2], [Input(ordinal, page, 0, (page, region, image.size))
+                                   for ordinal, (page, region, image) in enumerate(crops, 1)], None)
+    written = write_result(outcome, execution, inventory, Source.of(execution), ingest_digest=None,
+                           directory=tmp_path / "result")
+    loaded = load_result(tmp_path / "result")
+    assert written.status == loaded.manifest.status == "incomplete" and unresolved in loaded.manifest.incomplete
+    assert not loaded.pages[1].complete and "Healthy title" in [segment.text for segment in loaded.pages[1].segments]
+    assert "Recovered paragraph" in [segment.text for segment in loaded.pages[2].segments]
+
+    # A fresh transcription of the same inputs, all answered cleanly, inherits nothing from this one.
+    clean = transcribe_over_fake(fake, monkeypatch, execution, crops,
+                                 {colour: [(picture(), usage(10, 25), "stop")] for colour, _ in cases.values()})
+    assert clean.incomplete is None and all(record.incomplete is None for record in clean.pages)
+
+
+@pytest.mark.parametrize("final,accepted", [
+    # The suspect loop repeated the neighbour's text; the final reading holds that neighbour and a textless picture,
+    # and ownership rightly drops the neighbour: the empty target is accepted. This is also the guard's limit: had
+    # the target's own text been lost while the neighbour's survived, the same reading would pass.
+    (html("Neighbouring native paragraph").replace("0 0 1000 1000", "0 0 200 200") + picture(), True),
+    (picture(), False),  # nothing at all in the expanded input's final reading: no blanket artwork exemption
+], ids=["neighbour-and-picture", "entirely-empty"])
+def test_the_guard_reads_recovered_artwork_before_ownership_filtering(fake, monkeypatch, digital_pdf, final, accepted):
+    from dataclasses import replace
+    from kei_exp.geometry import CropTransform
+    from kei_exp.regions import Region
+    from kei_exp.transcription.types import OcrRegion
+
+    execution = replace(resolve(RunParams(pdf=digital_pdf)), transcriber="hybrid", model="surya", url=fake.url,
+                        ocr_regions=(OcrRegion(1, (24, 24, 76, 76)),))
+    colour = (90, 60, 30)
+    crop = (1, Region("figure", (0, 0, 100, 100), 0, 1, CropTransform(0, 0, .1, .1, None)),
+            inked(colour, (1000, 1000)))
+    suspect = html("Neighbouring native paragraph") * 40
+    outcome = transcribe_over_fake(fake, monkeypatch, execution, [crop], {colour: [
+        (suspect, usage(10, 16384), "length"), (final, usage(10, 40), "stop")]})
+    record, = outcome.pages
+    assert record.text == "" and "Neighbouring" not in record.text
+    if accepted:
+        assert record.incomplete is None and outcome.incomplete is None
+        assert len(record.payload["blocks"]) == 1  # the neighbour was recognised, then dropped as not the target's
+    else:
+        assert record.incomplete and "empty recognition remains unresolved" in record.incomplete

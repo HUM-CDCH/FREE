@@ -23,7 +23,7 @@ from kei_exp.geometry import CropTransform, PointBox
 from kei_exp.models import MODELS
 import kei_exp.pagefile as pagefile
 from kei_exp.pages import BookPages, PdfPages
-from kei_exp.regions import Crop, splice
+from kei_exp.regions import CropPlan, splice
 from kei_exp.transcription.specs import VLM_SPECS
 from kei_exp.transcription.types import TEXT_RULES, Execution, PageRecord, Transcription, html_to_text
 
@@ -34,7 +34,7 @@ class Input:
     ordinal: int
     page: int                          # PDF page
     unit: int                          # 0 for the page itself; the book page index over the ingest
-    crop: Crop | None                  # None for a whole-page input
+    crop: CropPlan | None              # its region, transform and image size; None for a whole-page input
 
 
 @dataclass(frozen=True)
@@ -62,10 +62,12 @@ def recipe(execution: Execution, source_sha256: str, ingest_digest: str | None) 
             "max_new_tokens": record.max_new_tokens, "context": record.context, "params": record.params,
             "scale": record.scale, "spec": spec.name if spec else None,
             "prompt": spec.prompt if spec else None,
+            **({"keep_margins": True} if record.keep_margins and execution.cut == "auto" else {}),
         },
         "versions": versions(),
         **({"ocr_regions": [{"page": region.page, "bbox": list(region.bbox)} for region in execution.ocr_regions]}
            if execution.ocr_regions else {}),
+        **({"ocr_text": True} if execution.ocr_text else {}),
         # What the deployment says its model server is: a served model's weights and server can change under the same
         # repo name, which nothing here can see. Unset, the recipe is as it was.
         **({"ocr_revision": revision} if execution.model and (revision := os.environ.get("KEI_OCR_REVISION")) else {}),
@@ -124,7 +126,7 @@ def _status(block: dict) -> Literal["ok", "error", "skipped"]:
 
 def _segments(unit: int, ordinal: int | None, record: PageRecord, transform: CropTransform,
               to_page: Callable[[PointBox], PointBox], bbox_pt: PointBox) -> list[pagefile.PageSegment]:
-    """The segments of one record: the engine's blocks one each (Surya's, or Docling's items on a native page),
+    """The segments of one record: the engine's blocks one each (Surya, native Docling or DocLang),
     else one coarse segment covering the whole input."""
     blocks = record.payload.get("blocks")
     if blocks is None:
@@ -266,15 +268,15 @@ def publish_pages(directory: Path, pages: Iterable[pagefile.PageResult]) -> dict
     return entries
 
 
-def _crop_result(ordinal: int, crop: Crop, record: PageRecord,
+def _crop_result(ordinal: int, crop: CropPlan, record: PageRecord,
                  to_page: Callable[[PointBox], PointBox]) -> pagefile.CropResult:
-    _, region, image = crop
+    _, region, image_px = crop
     assert region.transform is not None
     return pagefile.CropResult(
         crop=ordinal, kind=region.kind, order=region.order, bbox_pt=to_page(region.bbox), ink=region.ink,
         origin_pt=(region.transform.origin_x, region.transform.origin_y),
         pt_per_px=(region.transform.pt_per_px_x, region.transform.pt_per_px_y),
-        source_px=region.transform.source_px, image_px=image.size,
+        source_px=region.transform.source_px, image_px=image_px,
         input_tokens=record.input_tokens, output_tokens=record.output_tokens, seconds=record.seconds,
         stop=record.stop, capped=record.capped, incomplete=record.incomplete,
     )

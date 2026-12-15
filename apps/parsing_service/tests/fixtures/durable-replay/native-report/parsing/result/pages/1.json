@@ -1,0 +1,74 @@
+{
+  "generation": "20261129T211511.460802Z-11b95c84",
+  "page": 1,
+  "size_pt": [
+    595.2760009765625,
+    841.8900146484375
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2760009765625,
+        841.8900146484375
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "Synthetic field report Test Author 0000, Café Research Unit 1 Scope",
+      "html": "<p>Synthetic field report Test Author 0000, Café Research Unit 1 Scope</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        72.0,
+        63.99200999999994,
+        260.91400000000016,
+        102.16701
+      ],
+      "bbox_pt": [
+        72.0,
+        63.99200999999994,
+        260.91400000000016,
+        102.16701
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "This document is synthetic. It stands in for a born-digital report in tests.",
+      "html": "<p>This document is synthetic. It stands in for a born-digital report in tests.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        72.0,
+        105.99200999999994,
+        416.20099999999985,
+        116.16701
+      ],
+      "bbox_pt": [
+        72.0,
+        105.99200999999994,
+        416.20099999999985,
+        116.16701
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "Synthetic field report Test Author 0000, Café Research Unit 1 Scope\n\nThis document is synthetic. It stands in for a born-digital report in tests.",
+  "complete": true,
+  "warnings": []
+}

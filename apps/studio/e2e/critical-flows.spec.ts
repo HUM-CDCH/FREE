@@ -7,6 +7,7 @@ import { projectContextFixture } from '../api/project_contexts.fixture.js'
 import { gotoAuthenticated } from './auth.js'
 import { activateWithKeyboard } from './accessibility.js'
 import { openBundledDocument, routeBundledDocument } from './bundledDocument.js'
+import { openRailView } from './rail.js'
 
 const sourcePdf = fileURLToPath(
   new URL('./fixtures/Beretning_Elmbrooke_8_13.pdf', import.meta.url),
@@ -36,7 +37,7 @@ test('bundled parsed document renders its page-scoped PDF @deterministic', async
   await expect(page.locator('.pdfViewer .page')).toHaveCount(6)
 })
 
-test('schema instruction editor retains clipboard ownership in a reopened Source Document @deterministic', async ({
+test('template instruction editor retains clipboard ownership in a reopened Source Document @deterministic', async ({
   page,
 }) => {
   const store = projectContextFixture()
@@ -72,6 +73,9 @@ test('schema instruction editor retains clipboard ownership in a reopened Source
   )
   await page.route('**/api/generate_schema', (route) =>
     route.fulfill({ json: schemaResponse }),
+  )
+  await page.route('**/api/schema_chat', (route) =>
+    route.fulfill({ json: { kind: 'instruction' } }),
   )
   await page.route('**/api/schema-revisions', (route) => {
     const { recordDescription, recordScope, schemaNodes } = route.request().postDataJSON() as {
@@ -128,8 +132,9 @@ test('schema instruction editor retains clipboard ownership in a reopened Source
   await page.mouse.up()
   await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toContain('Unit 7')
 
+  // The composer's own hint, or the Generate template step's, whose card carries it.
   const chatInput = page.getByPlaceholder(
-    /Add a generation instruction/,
+    /Add a generation instruction|Tell me what to focus on, or ask about the document…/,
   )
   const canceled = await chatInput.evaluate((target) =>
     ['copy', 'cut', 'paste'].map((type) => {
@@ -149,11 +154,19 @@ test('schema instruction editor retains clipboard ownership in a reopened Source
   await chatInput.focus()
   await page.keyboard.type('Extract the grave name')
   await page.keyboard.press('Enter')
-  await expect(page.getByText('Extract the grave name', { exact: true })).toBeVisible()
+  await expect(page.getByRole('note', { name: 'Instruction 1', exact: true })).toContainText('Extract the grave name')
   await activateWithKeyboard(
     page,
-    page.getByRole('button', { name: 'Generate schema' }),
+    page.getByRole('region', { name: 'One record or many?' }).getByRole('button', { name: /^One record per document/ }),
   )
+  const generated = page.waitForRequest('**/api/generate_schema')
+  await activateWithKeyboard(
+    page,
+    page.getByRole('button', { name: 'Generate template (1 instruction)', exact: true }),
+  )
+  expect((await generated).postData()).toContain('Extract the grave name')
+  // The generated template's fields show in its view, opened from the chat (ADR 0026).
+  await openRailView(page, 'Template')
   await expect(page.getByText('graves', { exact: true })).toBeVisible()
 
   await expect(page.locator('.highlightEditor')).toHaveCount(0)

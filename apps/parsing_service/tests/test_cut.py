@@ -93,6 +93,16 @@ def test_running_head_and_page_number_join_the_outermost_regions():
     margins = SPANNING + [(50, 10, 200, 25, "page_header"), (50, 760, 80, 775, "page_footer")]
     regions = fake_page(margins).regions()
     assert regions[0].bbox[1] <= 10 and regions[1].bbox[3] >= 775 and regions[2].bbox[3] < 760, regions
+    assert fake_page(margins).regions(keep_margins=True) == regions
+
+
+@pytest.mark.parametrize("margin", [(290, 760, 310, 775, "page_footer"), (50, 10, 550, 25, "page_header")])
+def test_reading_detected_furniture_between_columns_uses_one_whole_page_only_when_requested(margin):
+    page = fake_page([*SPANNING[1:], margin])
+    regions = page.regions()
+    assert [region.kind for region in regions] == ["column", "column"]
+    assert 0.97 < page.ink_share(*(region.bbox for region in regions)) < 1
+    assert page.regions(keep_margins=True) == [Region("page", page.bounds, 0, 1.0)]
 
 
 def test_a_short_last_line_does_not_split_its_column():
@@ -264,14 +274,13 @@ def test_useful_recovery_is_accepted_below_the_retry_threshold():
     assert 0.8 < decorated.ink_share(*(r.bbox for r in regions)) < 0.9
 
 
-def test_no_body_blocks_at_either_resolution_is_a_cut_error():
-    # Finding no body blocks at either resolution still fails explicitly.
+def test_no_body_blocks_at_either_resolution_transcribes_the_whole_page():
+    # Ink the layout cannot classify at either resolution is transcribed whole, not dropped or fatal.
     unfound = fake_page([], unboxed=[(320, 40, 550, 700)])
     with patch("kei_exp.cut._layout", return_value=[]) as layout:
-        with pytest.raises(CutError) as failure:  # an unsuccessful layout retry must fail
-            unfound.regions()
-        assert "page 9" in str(failure.value) and "after tiled layout" in str(failure.value), failure.value
+        regions = unfound.regions()
         assert layout.call_count == 4
+    assert [(r.kind, r.bbox, r.ink) for r in regions] == [("page", unfound.bounds, 1)]
 
 
 @pytest.mark.parametrize("found_initially", [True, False])
@@ -284,10 +293,19 @@ def test_a_numbered_blank_page_keeps_its_furniture(found_initially):
     assert len(regions) == 1 and regions[0].bbox == page.bounds and regions[0].ink == 1
 
 
+def test_a_scanned_blank_page_with_specks_yields_no_crops():
+    # Dust on an empty scan is ink the layout rightly ignores; it must not abort the whole document.
+    specks = [(x, y, x + 2, y + 2) for x, y in [(100, 100), (300, 500), (450, 700), (520, 60)]]
+    page = fake_page([], unboxed=specks)
+    with patch("kei_exp.cut._layout", return_value=[]):
+        assert page.regions() == []
+
+
 def test_a_footer_does_not_hide_unrecognized_body_content():
     page = fake_page([(520, 760, 535, 780, "page_footer")], unboxed=[(50, 40, 550, 700)])
-    with patch("kei_exp.cut._layout", return_value=[]), pytest.raises(CutError, match="no body blocks"):
-        page.regions()
+    with patch("kei_exp.cut._layout", return_value=[]):
+        regions = page.regions()
+    assert [(r.kind, r.bbox) for r in regions] == [("page", page.bounds)]
 
 
 def test_good_cuts_and_blank_pages_need_no_more_inference():
@@ -337,7 +355,7 @@ def test_crops_come_out_as_each_page_is_cut(scan_pdf):
     # a later page surfaces from the iteration as the same CutError.
     cut_calls = []
 
-    def regions_of(page, number, layout_model=DEFAULT_LAYOUT_MODEL):
+    def regions_of(page, number, layout_model=DEFAULT_LAYOUT_MODEL, **kwargs):
         cut_calls.append(number)
         if len(cut_calls) == 2:
             raise CutError("forced on the second page")

@@ -15,14 +15,18 @@ const SOURCE_DOCUMENT_REOPEN_ROUTE =
 
 const PARAMETERIZED: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/api\/extractions\/[^/]+\/durable(?:\/[^/]+){0,2}$/, 'durable_extractions'],
+  [/^\/api\/extractions\/[^/]+\/durable\/values\/[^/]+\/cells$/, 'durable_extractions'],
   [/^\/api\/project-contexts\/[^/]+\/feedback$/, 'durable_extractions'],
+  [/^\/api\/source-document-search$/, 'source_document_search'],
   [SOURCE_DOCUMENT_ROUTE, 'source_documents'],
   [SOURCE_DOCUMENT_REOPEN_ROUTE, 'document_reopen'],
+  [/^\/api\/project-contexts\/[^/]+\/source-documents\/[^/]+\/history(?:\/value)?$/, 'durable_extractions'],
   [
     /^\/api\/project-contexts\/[^/]+\/source-documents\/[^/]+\/reprocess$/,
     'source_reprocess',
   ],
-  [/^\/api\/project-contexts\/[^/]+\/source-ingestions(?:\/[^/]+)?$/, 'source_ingestions'],
+  [/^\/api\/project-contexts\/[^/]+\/source-ingestions(?:\/[^/]+(?:\/retry)?)?$/, 'source_ingestions'],
+  [/^\/api\/project-contexts\/[^/]+\/chat(?:\/[^/]+)?$/, 'project_chat'],
   [/^\/api\/project-contexts(?:\/[^/]+)?$/, 'project_contexts'],
   [/^\/api\/schema-revisions(?:\/[^/]+)?$/, 'schema_revisions'],
   [/^\/api\/extraction-schemas(?:\/[^/]+)?$/, 'extraction_schemas'],
@@ -31,11 +35,19 @@ const PARAMETERIZED: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/api\/model-keys$/, 'model_keys'],
   [/^\/api\/extractions(?:\/[^/]+)?$/, 'extractions'],
   [
+    /^\/api\/batch-extractions\/estimate$/,
+    'batch_extractions',
+  ],
+  [
+    /^\/api\/batch-extractions\/compare$/,
+    'batch_extractions',
+  ],
+  [
     /^\/api\/batch-extractions(?:\/[^/]+)?$/,
     'batch_extractions',
   ],
   [
-    /^\/api\/batch-schema-suggestions(?:\/[^/]+)?(?:\/(?:draft|run|retry|from-spreadsheet))?$/,
+    /^\/api\/batch-schema-suggestions(?:\/[^/]+)?(?:\/(?:apply|retry|stop|from-spreadsheet))?$/,
     'batch_schema_suggestions',
   ],
   [/^\/api\/project-spreadsheets$/, 'project_spreadsheets'],

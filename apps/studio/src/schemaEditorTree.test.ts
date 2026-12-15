@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SchemaNode } from 'extraction/schema'
-import { moveSchemaNodes, removeSchemaNode, restoreSchemaNode, schemaDragMode } from './schemaEditorTree'
+import { moveSchemaNodes, newSchemaTreeViolation, removeSchemaNode, restoreSchemaNode, schemaDragMode } from './schemaEditorTree'
 
 const field = (id: string): SchemaNode => ({ id, name: id, type: 'string' })
 const group = (id: string, children: SchemaNode[]): SchemaNode => ({
@@ -10,7 +10,7 @@ const group = (id: string, children: SchemaNode[]): SchemaNode => ({
   children,
 })
 
-describe('schema editor drag geometry', () => {
+describe('template editor drag geometry', () => {
   it('classifies horizontal intent without treating diagonal movement as indenting', () => {
     expect(schemaDragMode(49, 0)).toBe('indent')
     expect(schemaDragMode(-49, 0)).toBe('outdent')
@@ -31,7 +31,7 @@ describe('schema editor drag geometry', () => {
     ).toEqual(['b', 'c', 'a'])
   })
 
-  it('indents into the previous sibling while preserving scalar-array repetition', () => {
+  it('refuses implicit conversion of a scalar array while indenting', () => {
     const array: SchemaNode = {
       id: 'dates',
       name: 'dates',
@@ -45,14 +45,7 @@ describe('schema editor drag geometry', () => {
       60,
       0,
     )
-    expect(moved).toEqual([
-      {
-        id: 'dates',
-        name: 'dates',
-        type: 'array',
-        children: [field('title')],
-      },
-    ])
+    expect(moved).toBeNull()
   })
 
   it('outdents after its parent when no explicit grandparent slot is active', () => {
@@ -142,22 +135,22 @@ describe('moving into a group keeps the group', () => {
     expect(moveSchemaNodes(nodes, { id: 'title', parentId: null, isGroup: false }, { type: 'group', id: 'g' }, 0, 30))
       .toStrictEqual([{ ...nodes[0], children: [field('depth'), field('title')] }])
   })
-  it('a field dropped onto a scalar with allowed values makes it a group without them', () => {
+  it('refuses to convert a scalar with allowed values to a group', () => {
     const nodes: SchemaNode[] = [
       { id: 'sex', name: 'sex', type: 'string', allowedValues: ['f', 'm'], evidencePolicy: 'quoted' },
       field('title'),
     ]
     expect(moveSchemaNodes(nodes, { id: 'title', parentId: null, isGroup: false }, { type: 'group', id: 'sex' }, 0, 30))
-      .toStrictEqual([{ id: 'sex', name: 'sex', type: 'object', evidencePolicy: 'quoted', children: [field('title')] }])
+      .toBeNull()
   })
-  it('a field dropped onto a scalar read from the file name makes a group without that value source', () => {
+  it('refuses to convert a scalar with a value source to a group', () => {
     // A scalar's valueSource says where its one value comes from; a new group has no value of its own to read.
     const nodes: SchemaNode[] = [
       { id: 'file', name: 'file', type: 'string', valueSource: 'source-filename', description: 'The scan.' },
       field('title'),
     ]
     expect(moveSchemaNodes(nodes, { id: 'title', parentId: null, isGroup: false }, { type: 'group', id: 'file' }, 0, 30))
-      .toStrictEqual([{ id: 'file', name: 'file', type: 'object', description: 'The scan.', children: [field('title')] }])
+      .toBeNull()
   })
   it('a group that already was one keeps its value source when a field is dropped into it', () => {
     const nodes: SchemaNode[] = [
@@ -167,4 +160,25 @@ describe('moving into a group keeps the group', () => {
     expect(moveSchemaNodes(nodes, { id: 'title', parentId: null, isGroup: false }, { type: 'group', id: 'g' }, 0, 30))
       .toStrictEqual([{ ...nodes[0], children: [field('depth'), field('title')] }])
   })
+})
+
+it('Undo refuses an identity reused by a newer independent field', () => {
+  const current: SchemaNode[] = [{ id: 'reused', name: 'new', type: 'string' }]
+  expect(restoreSchemaNode(current, { id: 'reused', name: 'old', type: 'string' }, null, 0)).toBeNull()
+  expect(current[0].name).toBe('new')
+})
+
+it('refuses moving a recordIdentity field into a group and flags nested or duplicate recordIdentity violations', () => {
+  const nodes: SchemaNode[] = [
+    { id: 'g', name: 'grave', type: 'object', children: [field('depth')] },
+    { id: 'rid', name: 'record_id', type: 'string', recordIdentity: true },
+  ]
+  expect(moveSchemaNodes(nodes, { id: 'rid', parentId: null, isGroup: false }, { type: 'group', id: 'g' }, 0, 30)).toBeNull()
+  expect(newSchemaTreeViolation(nodes, [
+    { id: 'g', name: 'grave', type: 'object', children: [field('depth'), { id: 'rid', name: 'record_id', type: 'string', recordIdentity: true }] },
+  ])).toMatchObject({ reason: 'validation', message: 'recordIdentity is allowed only on top-level fields.' })
+  expect(newSchemaTreeViolation(nodes, [
+    { id: 'rid', name: 'record_id', type: 'string', recordIdentity: true },
+    { id: 'r2', name: 'other_id', type: 'string', recordIdentity: true },
+  ])).toMatchObject({ reason: 'validation', message: 'At most one field may be marked as recordIdentity.' })
 })

@@ -1,3 +1,4 @@
+import { REFERENCE_ARTICLE, activeSettings } from 'extraction/extraction-method'
 import { expect,test,type Page } from '@playwright/test'
 import { createHash,randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -9,11 +10,130 @@ import type { DurableValue } from 'extraction/durable-contract'
 import { decodeParsedDocument } from 'extraction/parsed-document'
 import { prepareInteractiveDocument,INTERACTIVE_SCHEMA_NODES } from './interactiveStack.js'
 import { E2E_ORIGIN,loginResearcher } from './auth.js'
+import { savedCorrectionHref } from '../src/durableReviewLinks.js'
 import { savedBatchSource,savedExtraction } from './durableFixtures.js'
+import { openRailView } from './rail.js'
 
 test.beforeEach(({page})=> {
   page.on('pageerror',error=>console.error('durable browser error:',error.message))
   page.on('requestfailed',request=>console.error('durable browser request failed:',request.url(),request.failure()?.errorText))
+})
+
+for(const strategy of ['ARTICLE','CATALOG'] as const)test(`early ${strategy} previews mark the source without saving Evidence`,async({page},testInfo)=>{
+  const source=decodeParsedDocument(JSON.parse(await readFile(new URL('../src/assets/parsed_document.v2.json',import.meta.url),'utf8')))
+  // The synthetic PDF's Unit 7 text, measured from its printed text layer.
+  const bbox={x0:72,y0:64.102,x1:100.732,y1:74.277}
+  source.content_stream[0]!.bbox=bbox
+  source.evidence_index.anchors[0]!.producer_observations[0]!.bbox=bbox
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false,sourceDocument:source})
+  try {
+    if(strategy==='ARTICLE') {
+      const {id}=await savedExtraction(fixture,['title','next'].map(name=>({id:name,name,type:'string'})),[],'RUNNING',{empty:true})
+      await page.route(`**/api/extractions/${id}/durable`,async route=>{
+        const response=await route.fetch()
+        await route.fulfill({response,json:{...await response.json(),fieldPreview:[{capture:'fields',record:0,values:{title:'Unit 7',next:'Unit 7'},open:[['next']]}]}})
+      })
+      await page.goto(`${fixture.url}?extractionId=${id}`)
+      await openRailView(page,'Results')
+      const mark=page.getByRole('button',{name:'title (preview, not verified): Unit 7',exact:true})
+      await expect(mark).toBeVisible()
+      await page.locator('.pdf-viewer').evaluate(view=>view.scrollTo({top:view.scrollHeight,behavior:'instant'}))
+      await expect(mark).not.toBeInViewport()
+      await page.getByRole('button',{name:'Preview source for title'}).click()
+      await expect(mark).toBeInViewport()
+      await expect(page.getByRole('button',{name:'Preview source for next'})).toHaveCount(0)
+      expect((await (await page.request.get(`/api/extractions/${id}/durable/values`)).json()).values).toEqual([])
+    }
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],['Unit 7'],'RUNNING',
+      {provisional:true,...(strategy==='CATALOG'?{records:[['Unit 7']]}:{})})
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    await openRailView(page,'Results')
+    await expect(page.getByText('Preview highlights show matching text. Citations are still being checked.')).toBeVisible()
+    const preview=page.getByRole('button',{name:'title (preview, not verified): Unit 7',exact:true})
+    await expect(preview).toBeVisible()
+    await expect(preview).toHaveClass(/preview/)
+    await page.screenshot({path:testInfo.outputPath('pdf-preview.png')})
+    await page.getByRole('group',{name:'Document view'}).getByRole('button',{name:'Markdown',exact:true}).click()
+    await expect(page.getByLabel('Parsed Markdown').getByRole('button',{name:'title (preview, not verified): Unit 7'})).toBeVisible()
+    await page.screenshot({path:testInfo.outputPath('markdown-preview.png')})
+    await page.reload();await openRailView(page,'Results')
+    await expect(preview).toBeVisible()
+    const saved=await (await page.request.get(`/api/extractions/${id}/durable/values`)).json()
+    expect(saved.values[0].evidence).toEqual([])
+    expect(saved.values[0].links).toEqual([])
+    expect(saved.values[0].grounding).toBe('provisional')
+    expect(saved.values[0].correction).toBeNull()
+    await pool.query(`UPDATE extraction_runtime.head SET acknowledgement='FAILED' WHERE id=$1`,[id])
+    await expect(preview).toHaveCount(0)
+  } finally {await fixture.close()}
+})
+
+test('results identify an older template and a new Article admission survives reload',async({page},testInfo)=>{
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const catalog=[{id:'reference',name:'reference_number',type:'string' as const}]
+    const article=[{id:'title',name:'title',type:'string' as const}]
+    const old=await savedExtraction(fixture,catalog,['Old reference 17'],'COMPLETED',{records:[['Old reference 17']]})
+    const revision=randomUUID()
+    await pool.query(`INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope")
+      VALUES ($1,$2,3,'RESEARCHER_EDIT',$3,'document')`,[revision,fixture.extractionSchemaId,{recordDescription:'One article.',schemaNodes:article}])
+    await page.goto(`${fixture.url}?extractionId=${old.id}`)
+    await openRailView(page,'Results')
+    await expect(page.getByText('These results use template revision 2 (many records).')).toBeVisible()
+    await expect(page.getByText('The current template is revision 3 (one record).')).toBeVisible()
+    await expect(page.getByText('Old reference 17',{exact:true})).toBeVisible()
+    await page.screenshot({path:testInfo.outputPath('schema-mismatch-desktop.png')})
+    await page.setViewportSize({width:390,height:844})
+    // The open rail overlays the document inside the viewport, wide enough to read (it was 0 wide in the chat column).
+    const railBox=(await page.getByRole('complementary',{name:'Chat, template and results'}).boundingBox())!
+    expect(railBox.x).toBeGreaterThanOrEqual(0)
+    expect(railBox.x+railBox.width).toBeLessThanOrEqual(391)
+    expect(railBox.width).toBeGreaterThan(390/2)
+    const schemaNotice=page.getByLabel('Results template')
+    await expect(schemaNotice).toBeVisible()
+    const bounds=await schemaNotice.boundingBox()
+    expect(bounds!.x).toBeGreaterThanOrEqual(0)
+    expect(bounds!.x+bounds!.width).toBeLessThanOrEqual(391)
+    await page.screenshot({path:testInfo.outputPath('schema-mismatch-narrow.png')})
+    // The project navigation opened over it dims the rail too: a click there closes the navigation, not a rail control.
+    await page.getByRole('button',{name:'Open project navigation'}).click()
+    const outside={x:railBox.x+railBox.width-8,y:railBox.y+railBox.height/2}
+    expect(await page.evaluate(({x,y})=>!!document.elementFromPoint(x,y)?.closest('[aria-label="Chat, template and results"]'),outside)).toBe(false)
+    await page.mouse.click(outside.x,outside.y)
+    await expect(page.getByRole('button',{name:'Open project navigation'})).toBeVisible()
+    await page.setViewportSize({width:1440,height:900})
+    await page.getByRole('button',{name:'Open Template',exact:true}).click()
+    await expect(page.getByRole('heading',{level:2,name:'Template',exact:true})).toBeVisible()
+    // Admission is stood in; saved state, values, schema labels and routed reopening use the real owned API.
+    let admitted=''
+    await page.route('**/api/extractions',async route=>{
+      if(route.request().method()!=='POST')return route.continue()
+      const body=route.request().postDataJSON()
+      expect(body.strategy).toBe('ARTICLE')
+      expect(body.schemaRevisionId).toBe(revision)
+      expect(body.id).not.toBe(old.id)
+      const fresh=await savedExtraction(fixture,article,['New article metadata'],'COMPLETED',{schemaRevisionId:revision,extractionId:body.id})
+      admitted=fresh.id
+      await route.fulfill({status:201,json:{extractionId:fresh.id,sourceDocumentId:fixture.sourceDocumentId,
+        sourceRepresentationRevisionId:fixture.sourceRepresentationRevisionId,schemaRevisionId:revision,strategy:'ARTICLE', 
+        requestedModels:null,requestedSettings:{ article: REFERENCE_ARTICLE },executionStatus:'COMPLETED',finalizedReview:null,batchExtractionId:null,createdAt:new Date().toISOString()}})
+    })
+    await page.getByRole('button',{name:'Re-run extraction',exact:true}).click()
+    await expect(page.getByText('New article metadata',{exact:true})).toBeVisible()
+    await expect(page.getByText('Old reference 17',{exact:true})).toHaveCount(0)
+    await expect(page).toHaveURL(new RegExp(`extractionId=${admitted}`))
+    await page.getByRole('button',{name:'More result actions',exact:true}).click()
+    await expect(page.getByRole('menuitem',{name:'Template revision 3',exact:true})).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.reload()
+    await openRailView(page,'Results')
+    await expect(page.getByText('New article metadata',{exact:true})).toBeVisible()
+    await expect(page.getByText('Old reference 17',{exact:true})).toHaveCount(0)
+    await page.getByRole('button',{name:'More result actions',exact:true}).click()
+    await expect(page.getByRole('menuitem',{name:'Template revision 3',exact:true})).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.screenshot({path:testInfo.outputPath('new-article-after-reload.png')})
+  } finally {await fixture.close()}
 })
 
 test('every durable API rejects unauthenticated and foreign owners, wrong origins and oversized writes',async({page,browser})=>{
@@ -36,7 +156,7 @@ test('every durable API rejects unauthenticated and foreign owners, wrong origin
     const reads=[root,`${root}/source`,`${root}/history`,`${root}/values`,`${root}/values/title`,feedback,`${feedback}?target=${id}`]
     const writes:[string,object][]=[
       [`${root}/control`,{id:randomUUID(),expectedVersion:state.controlVersion,action:'pause'}],
-      [`${root}/selection`,{expectedVersion:state.controlVersion,schemaRevisionId,method:{models:null,settings:{article:null}}}],
+      [`${root}/selection`,{expectedVersion:state.controlVersion,schemaRevisionId,method:{models:null,settings:{article: REFERENCE_ARTICLE}}}],
       [`${root}/adopt`,{expectedVersion:state.controlVersion,selectionId:state.selection.id,reprocessValueIds:[]}],
       [`${root}/values/title`,{expectedRevision:0,snapshotVersion:1,action:'EDITED',value:'Refused write',included:true,evidence:[]}],
       [`${root}/finalize`,{snapshotVersion:1,feedbackVersion:0}],
@@ -84,8 +204,8 @@ test('saved live review survives reload, rejects another owner and exports its f
   try {
     const revision=(await fixture.schemaRevisions())[0].schemaRevisionId,id=randomUUID()
     await withPoolClientTransaction(async(_tx,client)=> {
-      await client.query(`INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,"requestedSettings") VALUES ($1,$2,$3,$4,'ARTICLE',$5)`,[id,fixture.sourceDocumentId,fixture.sourceRepresentationRevisionId,revision,{article:null}])
-      await initializeDurableExtraction(client,id,{projectContextId:fixture.projectContextId,sourceRepresentationRevisionId:fixture.sourceRepresentationRevisionId,schemaRevisionId:revision,schemaTree:{recordDescription:'One interactive record.',schemaNodes:INTERACTIVE_SCHEMA_NODES},strategy:'ARTICLE',catalogRecipe:null,preprocessId:`kei-exp:e2e-${fixture.sourceRepresentationRevisionId}:g1`,requestedModels:null,requestedSettings:{article:null}})
+      await client.query(`INSERT INTO public.extraction (id,"sourceDocumentId","sourceRepresentationRevisionId","schemaRevisionId",strategy,"requestedSettings") VALUES ($1,$2,$3,$4,'ARTICLE',$5)`,[id,fixture.sourceDocumentId,fixture.sourceRepresentationRevisionId,revision,{article: REFERENCE_ARTICLE}])
+      await initializeDurableExtraction(client,id,{projectContextId:fixture.projectContextId,sourceRepresentationRevisionId:fixture.sourceRepresentationRevisionId,schemaRevisionId:revision,schemaTree:{recordDescription:'One interactive record.',schemaNodes:INTERACTIVE_SCHEMA_NODES},strategy:'ARTICLE', preprocessId:`kei-exp:e2e-${fixture.sourceRepresentationRevisionId}:g1`,requestedModels:null,requestedSettings:{article: REFERENCE_ARTICLE}})
       const head=(await client.query('SELECT * FROM extraction_runtime.head WHERE id=$1',[id])).rows[0]
       const values=INTERACTIVE_SCHEMA_NODES.map(node=>({id:node.id,recordId:'document',fieldId:node.id,path:['records',0,node.name],selectionId:head.selectionId,schemaRevisionId:revision,node,modelValue:node.id==='title'?'Original title':2026,evidence:[],grounding:'ungrounded',processing:'saved',lineage:[]}))
       await client.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage) VALUES ($1,$2,1,$3,$4,$5,'{"incomplete":true}')`,[randomUUID(),id,head.selectionId,'a'.repeat(64),JSON.stringify(values)])
@@ -94,18 +214,18 @@ test('saved live review survives reload, rejects another owner and exports its f
       await client.query('UPDATE extraction_runtime.dispatch SET received=true WHERE id=$1',[head.attemptId])
     })
     await fixture.open()
-    await page.locator('#rail-tab-results').click()
+    await openRailView(page,'Results')
     await expect(page.getByText('Original title',{exact:false})).toBeVisible()
     await page.getByRole('button',{name:/To check title Original title/}).click()
     await page.getByRole('button',{name:'Edit',exact:true}).click()
     await page.getByRole('textbox',{name:'Reviewed value'}).fill('Corrected without Evidence')
     await page.getByRole('button',{name:'Save edit',exact:true}).click()
     await page.getByRole('button',{name:'All',exact:true}).click()
-    await expect(page.getByText('Corrected without Evidence',{exact:true})).toBeVisible()
+    await expect(page.getByRole('button',{name:/Edited title Corrected without Evidence/})).toBeVisible()
     await page.reload()
-    await page.locator('#rail-tab-results').click()
+    await openRailView(page,'Results')
     await page.getByRole('button',{name:'All',exact:true}).click()
-    await expect(page.getByText('Corrected without Evidence',{exact:true})).toBeVisible()
+    await expect(page.getByRole('button',{name:/Edited title Corrected without Evidence/})).toBeVisible()
     await page.getByRole('button',{name:/Edited title Corrected without Evidence/}).click()
     await expect(page.getByText('Edited · saved',{exact:true})).toHaveCount(0)
     await expect(page.getByRole('button',{name:'Undo',exact:true})).toBeVisible()
@@ -113,13 +233,13 @@ test('saved live review survives reload, rejects another owner and exports its f
     await page.getByRole('button',{name:'More result actions'}).click()
     await page.getByRole('menuitem',{name:'Export…'}).click()
     const download=page.waitForEvent('download')
-    await page.getByRole('button',{name:'CSV',exact:true}).click()
+    await page.getByRole('button',{name:'CSV file',exact:true}).click()
     const saved=await download;expect(saved.suggestedFilename()).toContain('-extraction-result-s1.csv')
     // The ordinary research table: the schema's fields as columns, the researcher's edit applied.
     expect((await readFile((await saved.path())!,'utf8')).split('\r\n')).toEqual(['title,year','Corrected without Evidence,2026'])
     await page.screenshot({path:'test-results/durable-review-desktop.png',fullPage:true})
     await page.setViewportSize({width:375,height:812})
-    const rail=await page.getByRole('complementary',{name:'Evidence, schema and results'}).boundingBox()
+    const rail=await page.getByRole('complementary',{name:'Chat, template and results'}).boundingBox()
     const workspace=await page.getByRole('region',{name:'Source Document',exact:true}).boundingBox()
     expect(rail!.x).toBeGreaterThanOrEqual(workspace!.x)
     expect(rail!.width).toBeLessThanOrEqual(workspace!.width)
@@ -136,29 +256,462 @@ test('saved live review survives reload, rejects another owner and exports its f
     expect((await ownState.json()).extractionId).toBe(id)
     expect((await pool.query('SELECT count(*)::int AS n FROM extraction_runtime.correction WHERE "extractionId"=$1',[id])).rows[0].n).toBe(1)
     // The review is saved by the researcher once nothing is left to check.
-    await expect(page.getByRole('button',{name:'Save review',exact:true})).toHaveCount(0)
+    await expect(page.getByRole('button',{name:'Mark as reviewed',exact:true})).toHaveCount(0)
     await page.getByRole('button',{name:/To check year 2026/}).click()
     await page.getByRole('button',{name:'Approve',exact:true}).click()
+    await page.getByRole('dialog',{name:'All values checked'}).getByRole('button',{name:'Not yet',exact:true}).click()
     await expect(page.getByRole('button',{name:/Approved year 2026/})).toBeVisible()
-    await page.getByRole('button',{name:'Save review',exact:true}).click()
-    await expect(page.getByText('Review saved.',{exact:true})).toBeVisible()
+    await page.getByRole('button',{name:'Mark as reviewed',exact:true}).click()
+    await expect(page.getByText('Marked as reviewed.',{exact:true})).toBeVisible()
+    await expect(page.getByText(/checked · reviewed/)).toBeVisible()
+    await expect(page.getByRole('button',{name:'Mark as reviewed',exact:true})).toHaveCount(0)
+    await page.getByRole('button',{name:'More result actions'}).click()
+    await page.getByRole('menuitem',{name:'Export…'}).click()
+    const liveJson=page.waitForEvent('download')
+    await page.getByRole('button',{name:'JSON file',exact:true}).click()
+    const liveJsonPath=await (await liveJson).path()
+    expect(JSON.parse(await readFile(liveJsonPath!,'utf8')).reviewed).toBe(true)
     await page.reload()
-    await page.locator('#rail-tab-results').click()
-    await expect(page.getByText(/1 approved · 1 edited · 0 rejected · review saved/)).toBeVisible()
-    await page.getByRole('button',{name:'■ Stop',exact:true}).click()
-    await expect(page.getByRole('button',{name:'▶ Run extraction',exact:true})).toBeVisible()
-    await expect(page.getByRole('button',{name:'▶ Resume extraction',exact:true})).toHaveCount(0)
+    await openRailView(page,'Results')
+    await expect(page.getByRole('img',{name:/^1 approved, 1 edited, 0 rejected/})).toBeVisible()
+    await expect(page.getByText(/checked · reviewed/)).toBeVisible()
+    // The paused Extraction's controls are the chat's step (ADR 0026).
+    const extractionStep=page.getByRole('region',{name:'Extraction',exact:true})
+    await expect(extractionStep.getByRole('button',{name:'Resume extraction',exact:true})).toBeVisible()
+    await extractionStep.getByRole('button',{name:'Stop',exact:true}).click()
+    // Stopped, the step and its controls go and the chat leads the project again: with this document's review saved,
+    // the approval asks whether the template is good for batch extraction (ADR 0041).
+    await expect(page.getByRole('region',{name:'Approve template',exact:true}).getByRole('button',{name:'Yes',exact:true})).toBeVisible()
+    await expect(extractionStep).toHaveCount(0)
+    await expect(page.getByRole('button',{name:'Resume extraction',exact:true})).toHaveCount(0)
     const stopped=await (await page.request.get(`/api/extractions/${id}/durable`)).json()
     expect(stopped.status).toBe('STOPPED')
     expect((await page.request.post(`/api/extractions/${id}/durable/control`,{data:{id:randomUUID(),expectedVersion:stopped.controlVersion,action:'resume'},headers:{Origin:new URL(page.url()).origin}})).status()).toBe(409)
+    await openRailView(page,'Results')
     await page.getByRole('button',{name:'All',exact:true}).click()
-    await expect(page.getByText('Corrected without Evidence',{exact:true})).toBeVisible()
+    await expect(page.getByRole('button',{name:/Edited title Corrected without Evidence/})).toBeVisible()
     await page.getByRole('button',{name:'More result actions'}).click()
     await page.getByRole('menuitem',{name:'Export…'}).click()
     const workbook=page.waitForEvent('download')
-    await page.getByRole('button',{name:'Excel',exact:true}).click()
+    await page.getByRole('button',{name:'Excel workbook',exact:true}).click()
     expect((await workbook).suggestedFilename()).toContain('-extraction-result-s1.xlsx')
   } finally {await fixture.close()}
+})
+
+test('a completed assessment reaches the live Catalog review and survives reopening the same snapshot', async ({ page }) => {
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const source=decodeParsedDocument(await (await page.request.get('/api/project-contexts/'+fixture.projectContextId
+      +'/source-representations/'+fixture.sourceRepresentationRevisionId+'/source')).json())
+    const anchor=source.evidence_index.anchors[0]!, occurrence=anchor.producer_observations[0]!
+    const {x0,y0,x1,y1}=occurrence.bbox
+    const path=['records',0,'title'], valueId='record-0:title'
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],[],'COMPLETED',{
+      records:[['Unit 7']],finishedPublication:true,modelEvidence:{[valueId]:[{anchorId:anchor.anchor_id,
+        occurrenceIds:[occurrence.occurrence_id],producer:{path,segment:'p1_s0',page:1,bbox_pt:[x0,y0,x1,y1],
+          verbatim:true,linked_by:'lexical',precision:'segment'}}]}})
+    const url=fixture.url+'?extractionId='+id, api='/api/extractions/'+id+'/durable/values'
+    await page.goto(url)
+    await openRailView(page,'Results')
+    await expect(page.getByRole('button',{name:/^To check title Unit 7/})).toBeVisible()
+    await expect(page.getByRole('region',{name:'Check first'})).toHaveCount(0)
+    const before=await (await page.request.get(api)).json()
+    const state=async()=>(await (await page.request.get('/api/extractions/'+id+'/durable')).json())
+    const lease=randomUUID()
+    expect((await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job',[lease])).rows[0].job)
+      .toEqual({extractionId:id,snapshotVersion:1})
+    expect(await state()).toMatchObject({status:'COMPLETED',assessmentVersion:0,assessmentAwaited:true})
+    const judgments=[
+      {valueId,path,technique:'token',version:'test-token-v1',status:'ok',score:2,label:0,inputDigest:'a'.repeat(64)},
+      {valueId,path,technique:'embedding',version:'test-embedding-v1',status:'unavailable',label:null,reason:'population'},
+    ]
+    expect((await pool.query('SELECT extraction_runtime.finish_review_assessment($1,1,$2,$3) AS done',[id,lease,JSON.stringify(judgments)])).rows[0].done).toBe(true)
+    expect(await state()).toMatchObject({assessmentVersion:1,assessmentAwaited:false})
+    // No focus or reload: the completed run's 1.5 s reads deliver the assessment well before a settled 30 s read.
+    const first=page.getByRole('region',{name:'Check first'})
+    await expect(first.getByRole('button',{name:/^To check title Unit 7.*Uncertain model reading/})).toBeVisible({timeout:10_000})
+    const after=await (await page.request.get(api+'/'+encodeURIComponent(valueId)+'?snapshotVersion=1&assessmentVersion=1')).json()
+    expect([after.snapshotVersion,after.feedbackVersion,after.reviewCounts]).toEqual([1,before.feedbackVersion,before.reviewCounts])
+    expect(after.values[0].check.protocol).toBe(2)
+    expect(after.values[0].correction).toBeNull()
+    await page.reload()
+    await openRailView(page,'Results')
+    await first.getByRole('button',{name:/^To check title Unit 7/}).click()
+    await page.getByRole('button',{name:'Review one by one',exact:true}).click()
+    await expect(page.getByText('Uncertain model reading.',{exact:true})).toBeVisible()
+  } finally {await fixture.close()}
+})
+
+for (const strategy of ['ARTICLE', 'CATALOG'] as const) {
+  test(`nested ${strategy} signals lead to their scalar Evidence and a whole-value decision`, async ({ page }) => {
+    const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+    try {
+      const source = decodeParsedDocument(await (await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source`)).json())
+      const anchor = source.evidence_index.anchors[0]!, occurrence = anchor.producer_observations[0]!
+      const { x0, y0, x1, y1 } = occurrence.bbox
+      const valueId = strategy === 'ARTICLE' ? 'details' : 'record-0:details'
+      const path = (index: number) => ['records', 0, 'details', 'readings', index]
+      // Equal readings at three paths have different judgments; the fourth has no Evidence.
+      const saved = { readings: ['Unit 7', 'Unit 7', 'Unit 7', 'Unknown'] }
+      const { id } = await savedExtraction(fixture, [{ id: 'details', name: 'details', type: 'object', children: [
+        { id: 'readings', name: 'readings', type: 'array', itemType: 'string' },
+      ] }], [saved], 'COMPLETED', {
+        ...(strategy === 'CATALOG' ? { records: [[saved]] } : {}),
+        finishedPublication: true,
+        modelEvidence: { [valueId]: [0, 1, 2].map(index => ({
+          anchorId: anchor.anchor_id, occurrenceIds: [occurrence.occurrence_id],
+          producer: { path: path(index), segment: 'p1_s0', page: 1, bbox_pt: [x0, y0, x1, y1], verbatim: true, linked_by: 'lexical', precision: 'segment' },
+        })) },
+      })
+      const lease = randomUUID()
+      expect((await pool.query('SELECT extraction_runtime.claim_review_assessment($1) AS job', [lease])).rows[0].job)
+        .toEqual({ extractionId: id, snapshotVersion: 1 })
+      const judgments = [1, 0, null, 0].flatMap((label, index) => ['token', 'embedding'].map(technique => ({
+        valueId, path: path(index), technique, version: 'fixture-v1',
+        ...(label === null ? { status: 'unavailable', label, reason: 'unavailable' }
+          : { status: 'ok', label, score: label === 0 ? 0.9 : 0.1, inputDigest: 'a'.repeat(64) }),
+      })))
+      expect((await pool.query('SELECT extraction_runtime.finish_review_assessment($1,1,$2,$3) AS done',
+        [id, lease, JSON.stringify(judgments)])).rows[0].done).toBe(true)
+
+      await page.goto(`${fixture.url}?extractionId=${id}`)
+      await openRailView(page, 'Results')
+      const first = page.getByRole('region', { name: 'Check first' })
+      const rows = first.getByRole('button', { name: /^To check details › readings › #/ })
+      await expect(rows).toHaveCount(3)
+      await expect(rows.nth(0)).toHaveAccessibleName(/#4.*Source not found/)
+      await expect(rows.nth(1)).toHaveAccessibleName(/#3.*No automatic signal available/)
+      await expect(rows.nth(2)).toHaveAccessibleName(/#2.*Uncertain model reading/)
+      const review = page.getByRole('region', { name: 'Review details' })
+      await rows.nth(2).click()
+      await expect(review.getByRole('button', { name: 'details › readings › #2: Unit 7', pressed: true })).toBeVisible()
+      await expect(review.getByText('Uncertain model reading.', { exact: true })).toBeVisible()
+      await expect(review.getByText('Unusual value for this field.', { exact: true })).toBeVisible()
+      await expect(page.locator(`.evidence-mark.selected[data-occurrence-id="${occurrence.occurrence_id}"]`).first()).toBeVisible()
+      await expect(review.getByRole('button', { name: 'Approve value', exact: true })).toBeVisible()
+      await expect(review.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0)
+
+      await page.getByRole('button', { name: 'Review one by one', exact: true }).click()
+      await expect(review.getByText('Uncertain model reading.', { exact: true })).toBeVisible()
+      await expect(review.getByText('Unusual value for this field.', { exact: true })).toBeVisible()
+      await review.getByRole('button', { name: 'details › readings › #3: Unit 7' }).click()
+      await expect(review.getByText('No automatic signal available.', { exact: true })).toBeVisible()
+      await expect(review.getByText('Uncertain model reading.', { exact: true })).toHaveCount(0)
+      const api = `/api/extractions/${id}/durable/values/${encodeURIComponent(valueId)}`
+      const result = async () => (await (await page.request.get(api)).json()).values[0]
+      expect((await result()).correction).toBeNull()
+      await review.getByRole('button', { name: /^Approve value and next/ }).click()
+      await expect.poll(async () => (await result()).correction?.decision.action).toBe('APPROVED')
+      await page.reload()
+      const retained = await result()
+      expect(retained.modelValue).toEqual(saved)
+      expect(retained.approvedCells ?? []).toEqual([])
+    } finally { await fixture.close() }
+  })
+}
+
+test('one-by-one review preserves drafts, source status and priority order across late reads and reload', async ({ page }) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  try {
+    const source = decodeParsedDocument(await (await page.request.get('/api/project-contexts/' + fixture.projectContextId
+      + '/source-representations/' + fixture.sourceRepresentationRevisionId + '/source')).json())
+    const anchor = source.evidence_index.anchors[0]!, occurrence = anchor.producer_observations[0]!
+    const { x0, y0, x1, y1 } = occurrence.bbox
+    const fields = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'missing', 'reading']
+    const nodes = fields.map(name => ({ id: name, name, type: 'string' as const }))
+    const modelEvidence: Record<string, DurableValue['evidence']> = {}
+    for (const name of fields.slice(0, 8)) {
+      modelEvidence[name] = [{ anchorId: anchor.anchor_id, occurrenceIds: [occurrence.occurrence_id],
+        producer: { path: ['records', 0, name], segment: 'p1_s0', page: 1, bbox_pt: [x0, y0, x1, y1],
+          verbatim: name >= 'e', linked_by: 'lexical', precision: 'segment' } }]
+    }
+    const alternatives = ['First reading', 'Second reading'].map(value => ({ value, segments: ['p3_s0'] }))
+    const { id } = await savedExtraction(fixture, nodes, fields.map(name => name === 'reading' ? null : 'Value ' + name),
+      'COMPLETED', { modelEvidence, disagreement: { reading: [{ path: [], alternatives }] } })
+    const root = '/api/extractions/' + id + '/durable'
+    const oneByOne = page.getByRole('button', { name: 'Review one by one', exact: true })
+    const approve = page.getByRole('button', { name: /^Approve and next/ })
+    const heading = (name: string) => page.getByRole('heading', { name, exact: true })
+    await page.goto(fixture.url + '?extractionId=' + id)
+    await openRailView(page, 'Results')
+    await page.getByRole('button', { name: 'Show in their place' }).click()
+    await page.getByRole('button', { name: /^To check a Value a/ }).click()
+    await oneByOne.click()
+    await page.getByRole('button', { name: /^Edit\b/ }).click()
+    const draft = page.getByRole('textbox', { name: 'Reviewed value' })
+    await draft.fill('Unsaved reading')
+    await expect(page.getByRole('button', { name: /Value b · b/i })).toBeDisabled()
+    await expect(draft).toHaveValue('Unsaved reading')
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await page.getByRole('button', { name: /^Start with the/ }).click()
+    await expect(heading('Value missing')).toBeVisible()
+    await approve.click()
+    await expect(heading('Value a')).toBeVisible()
+    await expect(page.getByRole('img', { name: /^1 approved,/ })).toBeVisible()
+    await page.getByRole('button', { name: 'Previous', exact: true }).click()
+    await expect(heading('Value missing')).toBeVisible()
+    await expect(page.getByText('Source not found', { exact: true })).toBeVisible()
+
+    await page.reload()
+    await openRailView(page, 'Results')
+    await oneByOne.click()
+    const valuesRead = '**' + root + '/values?*'
+    // Every write reaches Studio. Keep the values read at its previous version for the next three saves.
+    const priorPage = await (await page.request.get(root + '/values?snapshotVersion=1')).json()
+    await page.route(valuesRead, route => route.fulfill({ json: priorPage }))
+    for (const name of ['a', 'b', 'c']) {
+      await expect(heading('Value ' + name)).toBeVisible()
+      await approve.click()
+    }
+    await expect(heading('First reading or Second reading')).toBeVisible()
+    await page.unroute(valuesRead)
+    for (const [field, action] of [['d', 'APPROVED'], ['reading', 'REJECTED']]) {
+      const response = await page.request.post(root + '/values/' + field, {
+        headers: { Origin: E2E_ORIGIN }, data: { snapshotVersion: 1, expectedRevision: 0, action },
+      })
+      expect(response.ok(), await response.text()).toBe(true)
+    }
+    await page.reload()
+    await openRailView(page, 'Results')
+    await expect(page.getByRole('region', { name: 'Check first' })).toHaveCount(0)
+    await oneByOne.click()
+    await expect(heading('Value e')).toBeVisible()
+  } finally { await fixture.close() }
+})
+
+test('one ranked table cell approval survives reload and an independent owner session', async ({ page, browser }, testInfo) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  const secondContext = await browser.newContext()
+  try {
+    const source = decodeParsedDocument(await (await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source`)).json())
+    const anchor = source.evidence_index.anchors[0]!
+    const occurrence = anchor.producer_observations[0]!
+    const columns = ['baseline', 'week12', 'week24'].map(name => ({ id: name, name, type: 'integer' as const }))
+    const rows = [
+      { baseline: 22, week12: 12, week24: 13 },
+      { baseline: 21, week12: 22, week24: 23 },
+      { baseline: 31, week12: 32, week24: 33 },
+    ]
+    const path = ['records', 0, 'measurements', 1, 'week12']
+    const { x0, y0, x1, y1 } = occurrence.bbox
+    const { id } = await savedExtraction(fixture, [
+      { id: 'measurements', name: 'measurements', type: 'array', children: columns },
+    ], [rows], 'COMPLETED', {
+      modelEvidence: { measurements: [{
+        anchorId: anchor.anchor_id,
+        occurrenceIds: [occurrence.occurrence_id],
+        producer: {
+          path, segment: 'p1_s0', page: 1, bbox_pt: [x0, y0, x1, y1],
+          verbatim: false, linked_by: 'lexical', precision: 'segment',
+        },
+      }] },
+    })
+    const root = `/api/extractions/${id}/durable`
+    const valueUrl = `${root}/values/measurements`
+    const read = async (view: Page, query = '') => {
+      const response = await view.request.get(valueUrl + query)
+      expect(response.ok(), await response.text()).toBe(true)
+      return response.json()
+    }
+    const name = 'measurements › #2 › week12'
+    const checkFirst = (view: Page) => view.getByRole('region', { name: 'Check first' })
+    const rankedCell = (view: Page) => checkFirst(view).getByRole('button', { name: /measurements › #2 › week12.*22/i })
+    const table = (view: Page) => view.getByRole('table', { name: 'measurements', exact: true })
+    const cell = (view: Page) => table(view).getByRole('button', { name: `${name}: 22`, exact: false })
+    const decision = (view: Page) => view.getByRole('group', { name: `Decision for ${name}`, exact: true })
+    const checkOnlyTargetApproved = async (view: Page) => {
+      await expect(table(view).locator('[data-result-part-key]')).toHaveCount(9)
+      await expect(table(view).getByRole('button', { name: /, approved$/i })).toHaveCount(1)
+      await expect(cell(view)).toHaveAccessibleName(`${name}: 22, approved`)
+      await expect(view.getByText(/accepted, not read/i)).toHaveCount(0)
+      await expect(view.getByRole('button', { name: /accepted, not read|accept.*not read/i })).toHaveCount(0)
+      await expect(view.getByRole('group', { name: 'Decision for measurements', exact: true })
+        .getByRole('button', { name: /^(approve|accept)/i })).toHaveCount(0)
+      await expect(view.getByRole('button', { name: 'Mark as reviewed', exact: true })).toHaveCount(0)
+    }
+    const openTable = async (view: Page) => {
+      await openRailView(view, 'Results')
+      await expect(checkFirst(view).getByRole('button', { name: /measurements › #1 › baseline.*22/i })).toBeVisible()
+      await expect(rankedCell(view)).toHaveCount(0)
+      await view.getByRole('button', { name: 'Show in their place', exact: true }).click()
+      await view.getByRole('button', { name: /^To check measurements/ }).click()
+    }
+
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    await openRailView(page, 'Results')
+    await rankedCell(page).click()
+    await expect(cell(page)).toHaveAttribute('aria-pressed', 'true')
+    await expect(table(page).getByRole('button', { pressed: true })).toHaveCount(1)
+    await expect(page.locator(`.evidence-mark.selected[data-occurrence-id="${occurrence.occurrence_id}"]`)).toBeVisible()
+    expect((await read(page)).values[0].approvedCells ?? []).toEqual([])
+    await decision(page).getByRole('button', { name: 'Approve', exact: true }).click()
+    await checkOnlyTargetApproved(page)
+    const approved = await read(page)
+    expect(approved).toMatchObject({
+      snapshotVersion: 1, feedbackVersion: 1, reviewCounts: { approved: 0, toCheck: 1 },
+      values: [{ approvedCells: [path], modelValue: rows }],
+    })
+
+    await page.reload()
+    await openTable(page)
+    await checkOnlyTargetApproved(page)
+    const second = await secondContext.newPage()
+    await loginResearcher(second, fixture.objectId)
+    await second.goto(`${fixture.url}?extractionId=${id}`)
+    await openTable(second)
+    await checkOnlyTargetApproved(second)
+    expect((await read(second)).values[0].approvedCells).toEqual([path])
+    const unreviewed = await second.request.post(`${root}/finalize`, {
+      headers: { Origin: E2E_ORIGIN },
+      data: { snapshotVersion: 1, feedbackVersion: approved.feedbackVersion },
+    })
+    expect(unreviewed.status()).toBe(422)
+    expect(await unreviewed.json()).toMatchObject({ error: { message: 'Review each saved value in this snapshot before finalizing.' } })
+
+    await cell(second).click()
+    await decision(second).getByRole('button', { name: 'Undo approval', exact: true }).click()
+    await expect(table(second).getByRole('button', { name: /, approved$/i })).toHaveCount(0)
+    expect(await read(second)).toMatchObject({
+      snapshotVersion: 1, feedbackVersion: 2, reviewCounts: { approved: 0, toCheck: 1 },
+      values: [{ approvedCells: [], modelValue: rows }],
+    })
+    // The first reviewer has a draft open when the second session saves this cell.
+    await page.bringToFront()
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(cell(page)).not.toHaveAccessibleName(/, approved$/)
+    await cell(page).click()
+    await decision(page).getByRole('button', { name: 'Edit', exact: true }).click()
+    const draft = decision(page).getByRole('spinbutton', { name: 'Reviewed value' })
+    await draft.fill('29')
+    // The same cell edited instead: its own decision, the other cells still to check; its undo restores the reading.
+    await decision(second).getByRole('button', { name: 'Edit', exact: true }).click()
+    await decision(second).getByRole('spinbutton', { name: 'Reviewed value' }).fill('24')
+    await decision(second).getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(table(second).getByRole('button', { name: `${name}: 24, edited`, exact: true })).toBeVisible()
+    await expect(table(second).getByRole('button', { name: /, (approved|edited)$/i })).toHaveCount(1)
+    expect(await read(second)).toMatchObject({
+      snapshotVersion: 1, feedbackVersion: 3, reviewCounts: { approved: 0, toCheck: 1 },
+      values: [{ approvedCells: [], editedCells: [{ path, value: 24 }], modelValue: rows }],
+    })
+    await page.bringToFront()
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(decision(page).getByText('Saved value: 24')).toBeVisible()
+    await expect(draft).toHaveValue('29')
+    await decision(page).screenshot({ path: testInfo.outputPath('cell-remote-save-local-draft.png') })
+    await decision(page).getByRole('button', { name: 'Cancel' }).click()
+    await expect(table(page).getByRole('button', { name: `${name}: 24, edited` })).toBeVisible()
+    await expect(decision(second)).toContainText('Original: 22')
+    await decision(second).getByRole('button', { name: 'Undo edit', exact: true }).click()
+    await expect(cell(second)).toBeVisible()
+    expect((await read(second)).values[0].editedCells).toBeUndefined()
+    expect((await read(second, `?snapshotVersion=1&feedbackVersion=${approved.feedbackVersion}`)).values[0].approvedCells).toEqual([path])
+    expect((await (await second.request.get(`${root}/history`)).json()).finalizations).toEqual([])
+  } finally {
+    await secondContext.close()
+    await fixture.close()
+  }
+})
+
+test('leaving a saved table review closes its historical detail', async ({ page }) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  try {
+    const columns = ['baseline', 'week12'].map(name => ({ id: name, name, type: 'integer' as const }))
+    const rows = [{ baseline: 22, week12: 12 }, { baseline: 21, week12: 22 }]
+    const { id } = await savedExtraction(fixture, [
+      { id: 'measurements', name: 'measurements', type: 'array', children: columns },
+    ], [rows])
+    const valueUrl = '/api/extractions/' + id + '/durable/values/measurements'
+    const paths = rows.flatMap((_, row) => columns.map(column => ['records', 0, 'measurements', row, column.id]))
+    const link = fixture.url + '?extractionId=' + id
+    const table = page.getByRole('table', { name: 'measurements', exact: true })
+    const first = table.getByRole('button', { name: /^measurements › #1 › baseline: 22,/ })
+    const approved = table.getByRole('button', { name: /, approved$/ })
+    const undo = page.getByRole('button', { name: 'Undo approval', exact: true })
+    const openTable = async () => {
+      await openRailView(page, 'Results')
+      await page.locator('button[aria-controls="expansion-measurements"]').click()
+      await expect(table).toBeVisible()
+    }
+
+    for (const [expectedRevision, path] of paths.entries()) {
+      const saved = await page.request.post(valueUrl + '/cells', {
+        headers: { Origin: E2E_ORIGIN },
+        data: { path, expectedRevision, snapshotVersion: 1, approved: true },
+      })
+      expect(saved.ok(), await saved.text()).toBe(true)
+    }
+    await page.goto(link)
+    await openRailView(page, 'Results')
+    await page.getByRole('button', { name: 'Mark as reviewed', exact: true }).click()
+    await expect(page.getByText('Marked as reviewed.', { exact: true })).toBeVisible()
+
+    await page.goto(link)
+    await openTable()
+    await first.click()
+    await undo.click()
+    await expect.poll(async () => (await (await page.request.get(valueUrl)).json()).feedbackVersion).toBe(5)
+
+    await page.goto(link + '&snapshotVersion=1&feedbackVersion=4')
+    await openTable()
+    await first.click()
+    await expect(approved).toHaveCount(4)
+    await expect(undo).toHaveCount(0)
+
+    const writes: string[] = []
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname
+      if (request.method() === 'POST' && path.startsWith('/api/extractions/' + id + '/durable/')) writes.push(path)
+    })
+    await page.getByRole('button', { name: 'Show the latest results', exact: true }).press('Enter')
+    await expect(table).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'More result actions', exact: true })).toBeFocused()
+    await page.getByRole('region', { name: 'Check first' })
+      .getByRole('button', { name: /^To check measurements › #1 › baseline 22/ }).click()
+    await expect(approved).toHaveCount(3)
+    await expect(first).toHaveAccessibleName('measurements › #1 › baseline: 22, to check')
+    expect(writes).toEqual([])
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('a long-text Article sections table reads as row cards, approves a cell in place and the rest in one write', async ({ page }) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  try {
+    const columns = ['heading', 'content'].map(name => ({ id: name, name, type: 'string' as const }))
+    const rows = Array.from({ length: 6 }, (_, index) => ({ heading: `Section ${index + 1}`,
+      content: `Paragraph ${index + 1}. ` + 'Long running text that does not fit a narrow column. '.repeat(12) }))
+    const { id } = await savedExtraction(fixture, [{ id: 'sections', name: 'sections', type: 'array', children: columns }], [rows])
+    const writes: unknown[] = []
+    page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/cells')) writes.push(request.postDataJSON()) })
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    await openRailView(page, 'Results')
+    await page.locator('button[aria-controls="expansion-sections"]').click()
+    const cards = page.getByRole('list', { name: 'sections', exact: true })
+    await expect(cards.getByRole('listitem')).toHaveCount(6)
+    await expect(page.getByRole('table', { name: 'sections', exact: true })).toHaveCount(0)
+    // The last row's cell: its decision opens under it, in view, not below the whole value.
+    const last = cards.getByRole('listitem', { name: 'sections #6', exact: true })
+    await last.getByRole('button', { name: /^sections › #6 › heading: Section 6/ }).click()
+    const decision = last.getByRole('group', { name: 'Decision for sections › #6 › heading', exact: true })
+    await expect(decision).toBeInViewport()
+    await decision.getByRole('button', { name: 'Approve', exact: true }).click()
+    await expect(last.getByRole('button', { name: 'sections › #6 › heading: Section 6, approved', exact: true })).toBeVisible()
+    // A list this long shows only the picked cell's row until all rows are asked for.
+    await expect(cards.getByRole('listitem', { name: /^sections #/ })).toHaveCount(1)
+    await page.getByRole('button', { name: 'Show all 6 rows', exact: true }).click()
+    await expect(cards.getByRole('listitem', { name: /^sections #/ })).toHaveCount(6)
+    await page.getByRole('button', { name: 'Approve remaining 11 cells', exact: true }).click()
+    await expect(cards.getByRole('button', { name: /, approved$/ })).toHaveCount(12)
+    expect(writes).toEqual([expect.objectContaining({ path: ['records', 0, 'sections', 5, 'heading'] }),
+      expect.objectContaining({ paths: expect.arrayContaining([['records', 0, 'sections', 0, 'content']]) })])
+    expect((writes[1] as { paths: unknown[] }).paths).toHaveLength(11)
+    const saved = await (await page.request.get(`/api/extractions/${id}/durable/values/sections`)).json()
+    expect(saved).toMatchObject({ reviewCounts: { approved: 1, toCheck: 0 } })
+    expect(saved.values[0].approvedCells).toHaveLength(12)
+  } finally {
+    await fixture.close()
+  }
 })
 
 test('whole typed edits preserve siblings and pending input adoption preserves producing history',async({page})=> {
@@ -170,7 +723,7 @@ test('whole typed edits preserve siblings and pending input adoption preserves p
   try {
     const {id}=await savedExtraction(fixture,nodes,['Title',false,original,['Ada','Bob']])
     const savedValue=async(valueId:string)=>(await (await page.request.get(`/api/extractions/${id}/durable/values/${valueId}`)).json()).values[0].correction?.decision.value
-    await fixture.open();await page.locator('#rail-tab-results').click()
+    await fixture.open();await openRailView(page,'Results')
     await page.getByRole('button',{name:/To check title Title/}).click()
     await page.getByRole('button',{name:'Edit',exact:true}).click()
     await page.getByRole('textbox',{name:'Reviewed value'}).fill('  ')
@@ -179,7 +732,7 @@ test('whole typed edits preserve siblings and pending input adoption preserves p
     expect((await (await page.request.get(`/api/extractions/${id}/durable/values/title`)).json()).values[0].correction).toBeNull()
     await page.getByRole('button',{name:'Cancel',exact:true}).click()
     await page.getByRole('button',{name:/To check title Title/}).click()
-    await page.getByRole('button',{name:/To check work/}).click()
+    await page.getByRole('button',{name:/^To check work (?!›)/}).click()
     await page.getByRole('button',{name:'Edit',exact:true}).click()
     await page.getByRole('textbox',{name:'Reviewed value'}).fill('{"name":"Corrected book","included":false}')
     await page.getByRole('button',{name:'Save edit',exact:true}).click()
@@ -189,7 +742,7 @@ test('whole typed edits preserve siblings and pending input adoption preserves p
     await page.getByRole('combobox',{name:'Reviewed value'}).selectOption('true')
     await page.getByRole('button',{name:'Save edit',exact:true}).click()
     await expect.poll(()=>savedValue('flag')).toBe(true)
-    await page.getByRole('button',{name:/To check names/}).click()
+    await page.getByRole('button',{name:/^To check names (?!›)/}).click()
     await page.getByRole('button',{name:'Edit',exact:true}).click()
     await page.getByRole('textbox',{name:'Reviewed value'}).fill('[1]')
     await page.getByRole('button',{name:'Save edit',exact:true}).click()
@@ -200,9 +753,19 @@ test('whole typed edits preserve siblings and pending input adoption preserves p
     await page.getByRole('button',{name:'More result actions'}).click()
     await page.getByRole('menuitem',{name:'Change inputs'}).click()
     await page.getByRole('button',{name:'Save pending inputs',exact:true}).click()
-    await page.locator('#rail-tab-history').click()
-    await expect(page.getByText('Corrections for the pending inputs',{exact:false})).toBeVisible()
-    await page.locator('#rail-tab-results').click()
+    // The saved edits are read against the pending inputs as guidance for their later calls.
+    await expect.poll(async()=>(await (await page.request.get(`/api/extractions/${id}/durable`)).json()).pendingSelection?.id).toBeTruthy()
+    const pendingId=(await (await page.request.get(`/api/extractions/${id}/durable`)).json()).pendingSelection.id
+    const forPending=(await (await page.request.get(`/api/project-contexts/${fixture.projectContextId}/feedback?target=${id}&selection=${pendingId}`)).json())
+      .filter((row:{extractionId:string;active:boolean})=>row.extractionId===id&&row.active)
+    expect(forPending.map((row:{valueId:string})=>row.valueId).sort()).toEqual(['flag','names','work'])
+    for(const row of forPending)expect(row).toMatchObject({included:true,targetCompatibility:'compatible',decision:{action:'EDITED'}})
+    await openRailView(page,'History')
+    await page.getByText(/^Intermediate results \(\d+\)$/).click()
+    await expect(page.getByRole('button',{name:'Open results 1',exact:true})).toBeVisible()
+    await expect(page.getByRole('region',{name:'Inputs',exact:true})).toContainText('Changed inputs (version 2)')
+    await expect(page.getByRole('region',{name:'Inputs',exact:true})).toContainText('First inputs')
+    await openRailView(page,'Results')
     await expect(page.getByText('Changes pending — apply or discard, then resume.',{exact:true})).toBeVisible()
     await page.getByRole('button',{name:'Apply changes',exact:true}).click()
     await expect(page.getByText('Changes pending — apply or discard, then resume.',{exact:true})).toHaveCount(0)
@@ -217,7 +780,7 @@ test('whole typed edits preserve siblings and pending input adoption preserves p
     expect(retained.values.find((v:{id:string})=>v.id==='names').correction.decision.value).toEqual(['Ada','Bea'])
     await page.getByRole('button',{name:'All',exact:true}).click()
     await page.getByRole('button',{name:/Edited work/}).click()
-    await expect(page.getByText('Extracted value:',{exact:false})).toBeVisible()
+    await expect(page.getByText('Original:',{exact:false})).toBeVisible()
     await page.screenshot({path:'test-results/durable-composite-review.png',fullPage:true})
   } finally {await fixture.close()}
 })
@@ -231,7 +794,7 @@ test('One by one waits for its pinned source before navigating retained Model Ev
     const anchor=source.evidence_index.anchors[0]!,occurrence=anchor.producer_observations[0]!
     const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],['Unit 7'],'PAUSED',
       {modelEvidence:{title:[{anchorId:anchor.anchor_id,occurrenceIds:[occurrence.occurrence_id],producer:{path:['records',0,'title'],
-        segment:'p1_s0',page:1,bbox_pt:[36,36,100,54],verbatim:true,hits:1,linked_by:'lexical',precision:'segment'}}]}})
+        segment:'p1_s0',page:1,bbox_pt:[36,36,100,54],verbatim:true,linked_by:'lexical',precision:'segment'}}]}})
     // Direct reopen already chooses the producing source. Hold its real parsed
     // document request while the retained values and PDF become available.
     await page.route(`**/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source?*`,async route=>{
@@ -240,16 +803,159 @@ test('One by one waits for its pinned source before navigating retained Model Ev
       await route.fulfill({response})
     })
     await page.goto(`${fixture.url}?extractionId=${id}`)
-    await page.locator('#rail-tab-results').click()
+    await openRailView(page,'Results')
     await expect.poll(()=>received).toBe(true)
     await expect(page.getByText('/ 6',{exact:true})).toBeVisible()
-    await page.getByRole('button',{name:'One by one',exact:true}).click()
+    await page.getByRole('button',{name:'Review one by one',exact:true}).click()
     await expect(page.getByRole('heading',{name:'Unit 7',exact:true})).toBeFocused()
     await expect(page.locator('.parsed-evidence-focus')).toHaveCount(0)
     release.resolve()
-    await expect(page.locator('.parsed-evidence-focus')).toHaveCount(1)
-    await expect(page.locator('.parsed-evidence-focus')).toHaveAttribute('data-occurrence-id',occurrence.occurrence_id)
+    await expect(page.locator(`.evidence-mark.selected[data-occurrence-id="${occurrence.occurrence_id}"]`)).toBeVisible()
+    await expect(page.locator('.parsed-evidence-focus')).toHaveCount(0)
   } finally {release.resolve();await fixture.close()}
+})
+
+test('the selected value shows its value mark inside its block mark',async({page})=>{
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const source=decodeParsedDocument(await (await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source`)).json())
+    const anchor=source.evidence_index.anchors[0]!,occurrence=anchor.producer_observations[0]!,{x0,y0,x1,y1}=occurrence.bbox
+    // The Parsing Service's value box (ADR 0031): the second quarter of the block's width, the middle half of its height.
+    const box:[number,number,number,number]=[x0+(x1-x0)/4,y0+(y1-y0)/4,x0+(x1-x0)/2,y1-(y1-y0)/4]
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],['Unit 7'],'PAUSED',
+      {modelEvidence:{title:[{anchorId:anchor.anchor_id,occurrenceIds:[occurrence.occurrence_id],producer:{path:['records',0,'title'],
+        segment:'p1_s0',page:1,bbox_pt:[x0,y0,x1,y1],verbatim:true,linked_by:'lexical',precision:'segment',value_boxes_pt:[box]}}]}})
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    await openRailView(page,'Results')
+    const block=page.locator(`.parsed-evidence-highlight[data-occurrence-id="${occurrence.occurrence_id}"]`),value=page.locator('.evidence-value-mark')
+    await expect(block).toHaveCount(1)
+    // No value is selected yet: its printing is marked already, quietly; selecting it makes the mark the strong one.
+    await expect(value).toHaveCount(1)
+    await expect(value).not.toHaveClass(/selected/)
+    // Every value of the block has its own mark, so the block leaves the pointer to it: one pointer target per value.
+    await expect(block).toHaveCSS('pointer-events','none')
+    // Under the pointer the mark names its field in a tag of its own, never in a browser tooltip.
+    await value.hover()
+    await expect(page.locator('.evidence-mark-name')).toHaveText(/^title$/i)
+    await expect(value).not.toHaveAttribute('title')
+    await expect(block).not.toHaveAttribute('title')
+    await value.click()
+    await expect(page.locator('.evidence-mark-name')).toHaveCount(0)
+    await expect(value).toHaveClass(/selected/)
+    const outer=(await block.boundingBox())!,inner=(await value.boundingBox())!
+    expect(Math.abs((inner.x-outer.x)/outer.width-0.25)).toBeLessThan(0.03)
+    expect(Math.abs(inner.width/outer.width-0.25)).toBeLessThan(0.03)
+    expect(Math.abs((inner.y-outer.y)/outer.height-0.25)).toBeLessThan(0.05)
+    expect(Math.abs(inner.height/outer.height-0.5)).toBeLessThan(0.05)
+    // The block mark stays the button; the value mark is not announced, and the pointer picks its value with it.
+    await expect(value).toHaveAttribute('aria-hidden','true')
+    await expect(value).toHaveCSS('pointer-events','auto')
+    await value.click()
+    await expect(value).toHaveClass(/selected/)
+    // Choosing the value in Results brings its mark back into view from the far end of the document. Its open row
+    // closes on a click, so it is closed first.
+    const row=page.getByRole('button',{name:/^To check title Unit 7/})
+    await row.click()
+    await expect(value).not.toHaveClass(/selected/)
+    await page.locator('.pdf-viewer').evaluate(element=>element.scrollTo({top:element.scrollHeight,behavior:'instant'}))
+    await expect(value).not.toBeInViewport()
+    await row.click()
+    await expect(value).toHaveClass(/selected/)
+    await expect(value).toBeInViewport({ratio:1})
+    await page.screenshot({path:'test-results/value-mark.png'})
+  } finally {await fixture.close()}
+})
+
+test('record attribution context never steals a precise value click, including after reload',async({page})=>{
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const base=`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}`
+    const source=decodeParsedDocument(await (await page.request.get(`${base}/source`)).json())
+    const original=source.evidence_index.anchors.find(anchor=>anchor.kind==='text')!
+    const texts=['Name: Book','Year: 1901'],markdown=texts.join('\n\n')
+    source.content_stream=texts.map((text,index)=>({kind:'paragraph',block_id:`b_p1_s${index}`,page_number:1,parser:'fixture',
+      bbox:{x0:40,y0:60+30*index,x1:400,y1:80+30*index},text,markdown_span:{start:index*12,end:index*12+text.length}}))
+    source.tables=[]
+    source.pages=source.pages.map(page=>({...page,ordered_content:page.page_number===1?source.content_stream.map(block=>block.block_id):[]}))
+    source.evidence_index.anchors=texts.map((_,index)=>({...original,kind:'text',anchor_id:`a_p1_s${index}`,block_id:`b_p1_s${index}`,
+      markdown_span:{start:index*12,end:index*12+10},producer_observations:[{occurrence_id:`record-context-${index}`,page_number:1,
+        producer_ref:null,bbox:{x0:40,y0:60+30*index,x1:400,y1:80+30*index}}]}))
+    const descriptor=await canonicalPackageStore.save(packCanonicalPackage({pdf:await (await page.request.get(`${base}/pdf`)).body(),
+      document:decodeParsedDocument(source),markdown}))
+    await pool.query('UPDATE public."sourceRepresentationRevision" SET "artifactReference"=$2,"artifactSha256"=$3 WHERE id=$1',
+      [fixture.sourceRepresentationRevisionId,descriptor.artifactReference,descriptor.artifactSha256])
+    const nodes=[{id:'name',name:'name',type:'string' as const},{id:'year',name:'year',type:'integer' as const}]
+    const context=texts.map((text,index)=>({segment:`p1_s${index}`,start:0,end:text.length}))
+    const modelEvidence=Object.fromEntries(nodes.map((node,index)=>[node.id,[{anchorId:`a_p1_s${index}`,occurrenceIds:[`record-context-${index}`],
+      producer:{path:['records',0,node.name],segment:`p1_s${index}`,page:1,bbox_pt:null,verbatim:true,linked_by:'model' as const,precision:'segment' as const,context,
+        location:{spans:[{segment:`p1_s${index}`,start:6,end:10}],raw:index?'1901':'Book'}}}]]))
+    const {id}=await savedExtraction(fixture,nodes,['Book',1901],'PAUSED',{modelEvidence})
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    for(const reload of [false,true]) {
+      if(reload)await page.reload()
+      await openRailView(page,'Results')
+      await page.getByRole('group',{name:'Document view'}).getByRole('button',{name:'Markdown',exact:true}).click()
+      const view=page.getByLabel('Parsed Markdown'),year=view.getByRole('button',{name:'year: 1901',exact:true})
+      // Selecting a value isolates its marks; turning "Highlight everything" back on shows the other value's again.
+      const everything=page.getByRole('button',{name:'Highlight everything',exact:true})
+      const highlightEverything=async()=>{
+        await expect(everything).toHaveAttribute('aria-pressed','false')
+        await everything.click()
+        await expect(everything).toHaveAttribute('aria-pressed','true')
+      }
+      await expect(year).toHaveText('1901')
+      await year.click()
+      await expect(page.getByRole('region',{name:'Review year',exact:true})).toBeVisible()
+      await highlightEverything()
+      await view.getByRole('button',{name:'name: Book',exact:true}).click()
+      await expect(page.getByRole('region',{name:'Review name',exact:true})).toBeVisible()
+      await expect(view.getByTitle('Attribution context')).toHaveText(['Name: ', 'Year: '])
+      // Name's attribution context stays over year's line while year's precise mark shows again.
+      await highlightEverything()
+      await expect(view.getByTitle('Attribution context')).toHaveText(['Name: ', 'Year: '])
+      await year.click()
+      await expect(page.getByRole('region',{name:'Review year',exact:true})).toBeVisible()
+      await highlightEverything()
+      await expect(view.getByRole('button')).toHaveCount(2)
+    }
+  } finally {await fixture.close()}
+})
+
+test('a collapsed rail keeps one-by-one and moves nothing on the page; each toggle passes the focus on',async({page})=>{
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const source=decodeParsedDocument(await (await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source`)).json())
+    const anchor=source.evidence_index.anchors[0]!,occurrence=anchor.producer_observations[0]!
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],['Unit 7'],'PAUSED',
+      {modelEvidence:{title:[{anchorId:anchor.anchor_id,occurrenceIds:[occurrence.occurrence_id],producer:{path:['records',0,'title'],
+        segment:'p1_s0',page:1,bbox_pt:[36,36,100,54],verbatim:true,linked_by:'lexical',precision:'segment'}}]}})
+    await page.goto(`${fixture.url}?extractionId=${id}`)
+    await openRailView(page,'Results')
+    await expect(page.getByText('/ 6',{exact:true})).toBeVisible()
+    await page.getByRole('button',{name:'Review one by one',exact:true}).click()
+    const heading=page.getByRole('heading',{name:'Unit 7',exact:true}),current=page.getByLabel('Current page')
+    await expect(heading).toBeFocused()
+    await expect(page.locator(`.evidence-mark.selected[data-occurrence-id="${occurrence.occurrence_id}"]`)).toBeVisible()
+    await expect(current).toHaveValue(String(occurrence.page_number))
+    // Away from the value's page, which a collapse must not bring back.
+    await current.fill('6');await current.press('Enter')
+    await expect(page.getByRole('button',{name:'Next page'})).toBeDisabled()
+    // The zoom is a fixed scale, so the wider page pane keeps the scroll position unless something navigates.
+    const viewer=page.locator('.pdf-viewer'),top=await viewer.evaluate(element=>element.scrollTop)
+    await page.getByTitle('Collapse panel').click()
+    await expect(page.getByTitle('Expand panel')).toBeFocused()
+    await expect(heading).toBeHidden()
+    // A navigation would land within a few frames of the collapse.
+    await page.waitForTimeout(500)
+    await expect(current).toHaveValue('6')
+    expect(await viewer.evaluate(element=>element.scrollTop)).toBe(top)
+    await page.getByTitle('Expand panel').click()
+    await expect(page.getByTitle('Collapse panel')).toBeFocused()
+    await expect(heading).toBeVisible()
+    // Expanding in one-by-one scrolls back to its value.
+    await expect(current).toHaveValue(String(occurrence.page_number))
+    await expect(page.locator(`.evidence-mark.selected[data-occurrence-id="${occurrence.occurrence_id}"]`)).toBeVisible()
+  } finally {await fixture.close()}
 })
 
 test('an off-page ungrounded value keeps its source, optional Evidence and target-specific guidance',async({page})=> {
@@ -263,7 +969,7 @@ test('an off-page ungrounded value keeps its source, optional Evidence and targe
       SELECT $1,"sourceDocumentId",2,"artifactReference","artifactSha256","contractVersion",$2,'fixture','2' FROM public."sourceRepresentationRevision" WHERE id=$3`,
       [latestSource,`kei-exp:e2e-${latestSource}:g2`,fixture.sourceRepresentationRevisionId])
     await page.goto(`${fixture.url}?extractionId=${id}&value=${encodeURIComponent(valueId)}`)
-    await page.locator('#rail-tab-results').click()
+    await openRailView(page,'Results')
     const review=page.getByRole('region',{name:'Review title',exact:true})
     await expect(review).toContainText('Saved title 505')
     expect((await (await page.request.get(`/api/extractions/${id}/durable`)).json()).sourceRevisionId).toBe(fixture.sourceRepresentationRevisionId)
@@ -271,7 +977,7 @@ test('an off-page ungrounded value keeps its source, optional Evidence and targe
     const anchor=source.evidence_index.anchors.find((each:{producer_observations:unknown[]})=>each.producer_observations.length)
     const occurrence=anchor.producer_observations[0].occurrence_id
     await review.getByRole('button',{name:'Edit',exact:true}).click()
-    await review.getByText('Link Evidence for your edit (optional)').click()
+    await review.getByText('Link Evidence (optional)').click()
     await review.getByRole('combobox',{name:'Link correction Evidence from this source'}).selectOption(JSON.stringify([anchor.anchor_id,occurrence]))
     await review.getByRole('textbox',{name:'Reviewed value'}).fill('Corrected title 505')
     await review.getByRole('button',{name:'Save edit',exact:true}).click()
@@ -281,36 +987,49 @@ test('an off-page ungrounded value keeps its source, optional Evidence and targe
     expect(retained.grounding).toBe('ungrounded')
     expect(retained.correction.decision.evidence).toEqual([{anchorId:anchor.anchor_id,occurrenceIds:[occurrence]}])
     // The value's link opens it and shows its correction Evidence on the source.
-    await page.reload();await page.locator('#rail-tab-results').click()
+    await page.reload();await openRailView(page,'Results')
     await expect(page.locator('.parsed-evidence-highlight')).toHaveCount(1)
-    await page.locator('#rail-tab-history').click()
-    await expect(page.getByText('In use · Has evidence',{exact:true})).toBeVisible()
-    await page.getByRole('button',{name:'Stop using',exact:true}).click()
-    await expect(page.getByRole('button',{name:'Use',exact:true})).toBeVisible()
-    await page.getByRole('button',{name:'Use',exact:true}).click()
-    await expect(page.getByRole('button',{name:'Stop using',exact:true})).toBeVisible()
+    // The Project's guidance: the edit is in use, has Evidence and fits this target; leaving it out and back in saves
+    // new revisions of the same correction.
+    const feedbackUrl=`/api/project-contexts/${fixture.projectContextId}/feedback`,origin={Origin:new URL(page.url()).origin}
+    const guidance=async(query='')=>(await (await page.request.get(`${feedbackUrl}?target=${id}${query}`)).json())
+      .find((row:{valueId:string;active:boolean})=>row.valueId===valueId&&row.active)
+    expect(await guidance()).toMatchObject({revision:1,included:true,candidate:{grounded:true},targetCompatibility:'compatible'})
+    for(const [included,revision] of [[false,2],[true,3]] as const) {
+      const toggled=await page.request.post(feedbackUrl,{headers:origin,data:{id:(await guidance()).id,expectedRevision:revision-1,included}})
+      expect(toggled.status(),await toggled.text()).toBe(200)
+      expect(await guidance()).toMatchObject({revision,included,candidate:{grounded:true}})
+    }
+    const stale=await page.request.post(feedbackUrl,{headers:origin,data:{id:(await guidance()).id,expectedRevision:1,included:false}})
+    expect(stale.status()).toBe(409)
+    expect((await (await page.request.get(valueUrl)).json()).values[0].correction.decision).toMatchObject({value:'Corrected title 505',evidence:[{anchorId:anchor.anchor_id,occurrenceIds:[occurrence]}]})
     const revision=randomUUID()
     await pool.query(`INSERT INTO public."schemaRevision" (id,"extractionSchemaId","revisionNumber",origin,"schemaTree","recordScope")
       SELECT $1,$2,max("revisionNumber")+1,'RESEARCHER_EDIT',$3,'records' FROM public."schemaRevision" WHERE "extractionSchemaId"=$2`,
       [revision,fixture.extractionSchemaId,{recordDescription:'One record.',schemaNodes:[{id:'title',name:'title',type:'number'}]}])
     const head=await (await page.request.get(`/api/extractions/${id}/durable`)).json()
-    const pending=await page.request.post(`/api/extractions/${id}/durable/selection`,{headers:{Origin:new URL(page.url()).origin},data:{expectedVersion:head.controlVersion,schemaRevisionId:revision,method:{models:null,settings:{generic:null}}}})
+    const pending=await page.request.post(`/api/extractions/${id}/durable/selection`,{headers:{Origin:new URL(page.url()).origin},data:{expectedVersion:head.controlVersion,schemaRevisionId:revision,method:{models:null,settings:activeSettings({},'CATALOG')}}})
     expect(pending.status()).toBe(200)
     // A settled view reads inputs changed elsewhere when the researcher comes back to it.
     await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
-    await page.locator('#rail-tab-results').click()
-    await expect(page.getByText(/1 saved correction doesn’t fit the pending schema/)).toBeVisible()
+    await openRailView(page,'Results')
+    await expect(page.getByText('Changes pending — apply or discard, then resume.',{exact:true})).toBeVisible()
+    // A string edit doesn't fit the pending number field: it stays saved and in use, but is not this target's guidance.
+    const pendingId=(await (await page.request.get(`/api/extractions/${id}/durable`)).json()).pendingSelection.id
+    expect(await guidance(`&selection=${pendingId}`)).toMatchObject({included:true,targetCompatibility:'incompatible'})
     await page.getByRole('button',{name:'Apply changes',exact:true}).click()
-    await page.locator('#rail-tab-history').click()
-    await expect(page.getByText(/1 correction doesn’t fit this schema/)).toBeVisible()
-    await page.locator('#rail-tab-results').click()
+    await expect(page.getByText('Changes pending — apply or discard, then resume.',{exact:true})).toHaveCount(0)
+    expect(await guidance()).toMatchObject({revision:3,included:true,targetCompatibility:'incompatible'})
+    await openRailView(page,'History')
+    await expect(page.getByRole('region',{name:'Inputs',exact:true})).toContainText(/Changed inputs \(version 2\).*template changed/)
+    await openRailView(page,'Results')
     const stillSaved=(await (await page.request.get(valueUrl)).json()).values[0]
     expect(stillSaved.modelValue).toBe('Saved title 505')
     expect(stillSaved.correction.decision.value).toBe('Corrected title 505')
     await page.getByRole('button',{name:'More result actions'}).click()
     await page.getByRole('menuitem',{name:'Export…'}).click()
     const downloading=page.waitForEvent('download')
-    await page.getByRole('button',{name:'CSV',exact:true}).click()
+    await page.getByRole('button',{name:'CSV file',exact:true}).click()
     // One row per record through the values' own producing field (a string title), not the adopted number schema.
     const rows=(await readFile((await (await downloading).path())!,'utf8')).split('\r\n')
     expect(rows[0]).toBe('title')
@@ -333,17 +1052,17 @@ for(const status of ['PAUSED','FAILED','STOPPED'] as const) {
       const parsed=decodeParsedDocument((await (await page.request.get(`/api/extractions/${first.id}/durable/source`)).json()).document)
       const secondSource=await savedBatchSource(fixture,parsed,'second.pdf')
       const second=await savedExtraction(secondSource,nodes,['Second saved title'],status,{schemaRevisionId:first.schemaRevisionId})
-      await pool.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings") VALUES ($1,$2,$3,'ARTICLE',$4)`,[batchId,fixture.projectContextId,first.schemaRevisionId,{article:null}])
+      await pool.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings") VALUES ($1,$2,$3,'ARTICLE',$4)`,[batchId,fixture.projectContextId,first.schemaRevisionId,{article: REFERENCE_ARTICLE}])
       await pool.query(`UPDATE public.extraction SET "batchExtractionId"=$1 WHERE id=ANY($2::uuid[])`,[batchId,[first.id,second.id]])
       await page.goto(`/projects/${fixture.projectContextId}/extractions/${batchId}`)
       await expect(page.getByText(`2 ${status.toLowerCase()}`,{exact:true})).toBeVisible()
-      await expect(page.getByRole('button',{name:'Review grid',exact:true})).toHaveCount(0)
+      await expect(page.getByRole('button',{name:'Review in grid',exact:true})).toBeEnabled()
       const members=page.getByRole('list',{name:'Batch Extraction members'})
       await expect(members.getByRole('button')).toHaveCount(2)
       await expect(members.getByRole('button').first()).toBeEnabled()
       await page.getByRole('button',{name:'Export',exact:true}).click()
       const downloading=page.waitForEvent('download')
-      await page.getByRole('button',{name:'CSV',exact:true}).click()
+      await page.getByRole('button',{name:'CSV file',exact:true}).click()
       const rows=(await readFile((await (await downloading).path())!,'utf8')).split('\r\n').map(row=>row.split(','))
       expect(rows[0]).toEqual(['Source Document','Source Document ID','Batch Extraction ID','title'])
       expect(rows).toHaveLength(3)
@@ -352,7 +1071,7 @@ for(const status of ['PAUSED','FAILED','STOPPED'] as const) {
       expect(rows.find(row=>row[3]==='Second saved title')!.slice(0,2)).toEqual(['second.pdf',secondSource.sourceDocumentId])
       await members.getByRole('button',{name:/second.pdf/}).click()
       await expect(page).toHaveURL(new RegExp(`documents/${secondSource.sourceDocumentId}.*extractionId=${second.id}`))
-      await page.locator('#rail-tab-results').click()
+      await openRailView(page,'Results')
       await expect(page.getByText('Second saved title',{exact:false})).toBeVisible()
     } finally {await fixture.close()}
   })
@@ -367,17 +1086,17 @@ test('a mixed retained batch counts an empty failed member and exports its fixed
     const emptySource=await savedBatchSource(fixture,source,'empty.pdf'),stoppedSource=await savedBatchSource(fixture,source,'stopped.pdf')
     const empty=await savedExtraction(emptySource,nodes,[],'FAILED',{schemaRevisionId:first.schemaRevisionId,empty:true})
     const stopped=await savedExtraction(stoppedSource,nodes,['Stopped retained title'],'STOPPED',{schemaRevisionId:first.schemaRevisionId})
-    await pool.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings") VALUES ($1,$2,$3,'ARTICLE',$4)`,[batchId,fixture.projectContextId,first.schemaRevisionId,{article:null}])
+    await pool.query(`INSERT INTO public."batchExtraction" (id,"projectContextId","schemaRevisionId",strategy,"requestedSettings") VALUES ($1,$2,$3,'ARTICLE',$4)`,[batchId,fixture.projectContextId,first.schemaRevisionId,{article: REFERENCE_ARTICLE}])
     await pool.query(`UPDATE public.extraction SET "batchExtractionId"=$1 WHERE id=ANY($2::uuid[])`,[batchId,[first.id,empty.id,stopped.id]])
     await page.goto(`/projects/${fixture.projectContextId}/extractions/${batchId}`)
     const summary=page.getByText(/1 paused/)
     await expect(summary).toContainText('1 failed');await expect(summary).toContainText('1 stopped')
     const members=page.getByRole('list',{name:'Batch Extraction members'})
     await expect(members.getByRole('button')).toHaveCount(3)
-    await expect(page.getByRole('button',{name:'Review grid',exact:true})).toHaveCount(0)
+    await expect(page.getByRole('button',{name:'Review in grid',exact:true})).toBeEnabled()
     await page.getByRole('button',{name:'Export',exact:true}).click()
     const downloading=page.waitForEvent('download')
-    await page.getByRole('button',{name:'CSV',exact:true}).click()
+    await page.getByRole('button',{name:'CSV file',exact:true}).click()
     const rows=(await readFile((await (await downloading).path())!,'utf8')).split('\r\n').map(row=>row.split(','))
     // The empty failed member has no record row; each row names the Source Document its values came from.
     expect(rows[0]).toEqual(['Source Document','Source Document ID','Batch Extraction ID','title'])
@@ -387,17 +1106,17 @@ test('a mixed retained batch counts an empty failed member and exports its fixed
     // The workbook lists every member with its state, the empty failed one included.
     await page.getByRole('button',{name:'Export',exact:true}).click()
     const workbook=page.waitForEvent('download')
-    await page.getByRole('button',{name:'Excel',exact:true}).click()
+    await page.getByRole('button',{name:'Excel workbook',exact:true}).click()
     const files=unzipSync(new Uint8Array(await readFile((await (await workbook).path())!)))
     expect(strFromU8(files['xl/workbook.xml']!)).toMatch(/name="Members"/)
     const strings=strFromU8(files['xl/sharedStrings.xml']!)
     for(const text of ['empty.pdf','Failed','Paused','Stopped'])expect(strings).toContain(`<t>${text}</t>`)
     await members.getByRole('button',{name:/empty.pdf/}).click()
     await expect(page).toHaveURL(new RegExp(`documents/${emptySource.sourceDocumentId}.*extractionId=${empty.id}`))
-    await page.locator('#rail-tab-results').click()
-    const rail=page.getByRole('complementary',{name:'Evidence, schema and results'})
-    await expect(rail.getByText('Failed',{exact:true})).toBeVisible()
-    await expect(rail.getByRole('button',{name:'One by one',exact:true})).toBeDisabled()
+    await openRailView(page,'Results')
+    const rail=page.getByRole('complementary',{name:'Chat, template and results'})
+    await expect(rail.getByRole('group',{name:'Results status'}).getByText('Failed',{exact:true})).toBeVisible()
+    await expect(rail.getByRole('button',{name:'Review one by one',exact:true})).toBeDisabled()
     expect((await (await page.request.get(`/api/extractions/${empty.id}/durable/values`)).json()).values).toEqual([])
     expect((await (await page.request.get(`/api/extractions/${empty.id}/durable`)).json()).controlVersion).toBe(0)
   } finally {await fixture.close()}
@@ -415,10 +1134,10 @@ test('every native lifecycle shows retained review and running keyboard edits ke
       const route=`${fixture.url}?extractionId=${id}`
       if(!opened){await page.goto(route);opened=true}
       else await page.evaluate(route=>{window.history.pushState(null,'',route);window.dispatchEvent(new PopStateEvent('popstate'))},route)
-      await page.locator('#rail-tab-results').click()
-      const rail=page.getByRole('complementary',{name:'Evidence, schema and results'})
-      // A running Article reads the document; every other lifecycle is named as it is.
-      await expect(rail.getByText(status==='RUNNING'?'Reading the document':status.charAt(0)+status.slice(1).toLowerCase(),{exact:true})).toBeVisible()
+      await openRailView(page,'Results')
+      const rail=page.getByRole('complementary',{name:'Chat, template and results'})
+      // A running Article reads the document; every other lifecycle is named as it is. Scoped to Results: the chat's step card repeats the status.
+      await expect(rail.getByRole('group',{name:'Results status'}).getByText(status==='RUNNING'?'Reading the document':status.charAt(0)+status.slice(1).toLowerCase(),{exact:true})).toBeVisible()
       await expect(rail.getByText(`Retained ${status}`,{exact:false})).toBeVisible()
       await rail.getByRole('button',{name:`To check title Retained ${status}`}).click()
       await expect(rail.getByRole('button',{name:'Edit',exact:true})).toBeEnabled()
@@ -428,13 +1147,13 @@ test('every native lifecycle shows retained review and running keyboard edits ke
         await rail.getByRole('textbox',{name:'Reviewed value'}).fill(`Corrected ${status}`)
         await rail.getByRole('button',{name:'Save edit',exact:true}).click()
         await expect.poll(async()=>(await (await page.request.get(`/api/extractions/${id}/durable/values/title`)).json()).values[0].correction?.decision.value).toBe(`Corrected ${status}`)
-        await page.reload();await page.locator('#rail-tab-results').click()
+        await page.reload();await openRailView(page,'Results')
         await rail.getByRole('button',{name:'All',exact:true}).click()
         await expect(rail.getByRole('button',{name:new RegExp(`Edited title Corrected ${status}`)})).toBeVisible()
         expect((await (await page.request.get(`/api/extractions/${id}/durable`)).json()).controlVersion).toBe(0)
         continue
       }
-      await rail.getByRole('button',{name:'Review from here',exact:true}).click()
+      await rail.getByRole('button',{name:'Review one by one',exact:true}).click()
       for(const name of ['More result actions','Run details']) {
         const overlay=rail.getByRole('button',{name});await overlay.click()
         const target=name==='More result actions'?rail.getByRole('menuitem',{name:'Export…'}):overlay
@@ -459,7 +1178,7 @@ test('every native lifecycle shows retained review and running keyboard edits ke
       await rail.getByRole('textbox',{name:'Reviewed value'}).fill('Running corrected title')
       await rail.getByRole('button',{name:/^Save.*next$/i}).click()
       await expect.poll(async()=> (await (await page.request.get(`/api/extractions/${id}/durable/values/title`)).json()).values[0].correction?.decision.value).toBe('Running corrected title')
-      await page.locator('#rail-tab-schema').click()
+      await openRailView(page,'Template')
       await page.keyboard.press('a');await page.keyboard.press('r')
       const head=await (await page.request.get(`/api/extractions/${id}/durable`)).json()
       expect(head.status).toBe('RUNNING');expect(head.controlVersion).toBe(0)
@@ -475,7 +1194,7 @@ test('a delayed correction acknowledgement keeps menu Escape usable without dupl
   let writes=0
   try {
     const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],['Saved title'])
-    await fixture.open();await page.locator('#rail-tab-results').click()
+    await fixture.open();await openRailView(page,'Results')
     const url=`/api/extractions/${id}/durable/values/title`
     await page.route(`**${url}`,async route=>{
       if(route.request().method()!=='POST'){await route.continue();return}
@@ -484,7 +1203,7 @@ test('a delayed correction acknowledgement keeps menu Escape usable without dupl
       await release.promise
       await route.fulfill({response})
     })
-    await page.getByRole('button',{name:'One by one',exact:true}).click()
+    await page.getByRole('button',{name:'Review one by one',exact:true}).click()
     await page.keyboard.press('a')
     await expect(page.getByText('Saving your decision…')).toBeVisible()
     await page.keyboard.press('r')
@@ -503,7 +1222,7 @@ test('a delayed correction acknowledgement keeps menu Escape usable without dupl
   } finally {release.resolve();await fixture.close()}
 })
 
-test('shared correction Evidence navigates Markdown UTF-8 spans and stable value links',async({page})=>{
+test('shared correction Evidence reveals linked Results fields from Markdown UTF-8 spans and stable value links',async({page})=>{
   const fixture=await prepareInteractiveDocument(page,{hasKey:false})
   try {
     const source=await page.request.get(`/api/project-contexts/${fixture.projectContextId}/source-representations/${fixture.sourceRepresentationRevisionId}/source`)
@@ -522,29 +1241,31 @@ test('shared correction Evidence navigates Markdown UTF-8 spans and stable value
       [fixture.sourceRepresentationRevisionId,descriptor.artifactReference,descriptor.artifactSha256])
     const nodes=[{id:'title',name:'title',type:'string' as const},{id:'site',name:'site',type:'string' as const}]
     const {id}=await savedExtraction(fixture,nodes,['Extracted title','Extracted place'])
-    await fixture.open();await page.locator('#rail-tab-results').click()
+    await fixture.open();await openRailView(page,'Results')
     for(const name of ['title','site']) {
       await page.getByRole('button',{name:new RegExp(`To check ${name} `)}).click()
       await page.getByRole('button',{name:'Edit',exact:true}).click()
-      await page.getByText('Link Evidence for your edit (optional)').click()
+      await page.getByText('Link Evidence (optional)').click()
       await page.getByRole('combobox',{name:'Link correction Evidence from this source'}).selectOption(JSON.stringify([anchor.anchor_id,anchor.producer_observations[0].occurrence_id]))
       await page.getByRole('textbox',{name:'Reviewed value'}).fill(`Corrected ${name}`)
       await page.getByRole('button',{name:'Save edit',exact:true}).click()
       await expect.poll(async()=>(await (await page.request.get(`/api/extractions/${id}/durable/values/${name}`)).json()).values[0].correction?.decision.value).toBe(`Corrected ${name}`)
     }
+    await page.getByRole('dialog',{name:'All values checked'}).getByRole('button',{name:'Not yet',exact:true}).click()
     await page.getByRole('group',{name:'Document view'}).getByRole('button',{name:'Markdown',exact:true}).click()
     const view=page.getByLabel('Parsed Markdown'),mark=view.getByRole('button')
     await expect(mark).toHaveCount(1)
     await expect(mark).toHaveText(passage)
     await expect(mark).toHaveAccessibleName(/title: Corrected title.*site: Corrected site/)
     await mark.click()
-    const popover=page.getByRole('dialog',{name:'Values in this passage'})
-    await expect(popover).toBeVisible()
-    await popover.getByRole('button',{name:'site · Corrected site'}).click()
+    await expect(page.getByRole('dialog',{name:'Values in this passage'})).toHaveCount(0)
+    await expect(page.locator('[data-evidence-linked="true"]')).toHaveCount(2)
+    await expect(page.getByRole('region',{name:'Review title',exact:true})).toContainText('Corrected title')
+    await page.getByRole('button',{name:/^Edited site Corrected site/}).click()
     await expect(page.getByRole('region',{name:'Review site',exact:true})).toContainText('Corrected site')
     await expect(mark).toHaveAttribute('aria-current','true')
     await page.goto(`${fixture.url}?extractionId=${id}&value=site`)
-    await page.locator('#rail-tab-results').click()
+    await openRailView(page,'Results')
     await expect(page.getByRole('region',{name:'Review site',exact:true})).toContainText('Corrected site')
     await page.getByRole('group',{name:'Document view'}).getByRole('button',{name:'Markdown',exact:true}).click()
     await expect(page.getByLabel('Parsed Markdown').getByRole('button')).toHaveText(passage)
@@ -557,9 +1278,9 @@ test('retained Catalog review fits actual 344px and 264px rails and a narrow vie
     await savedExtraction(fixture,[{id:'title',name:'title',type:'string'},{id:'flag',name:'flag',type:'boolean'}],[],
       'FAILED',{records:[['A retained record with a deliberately long source title',false],['Another retained record',true]]})
     await page.setViewportSize({width:1280,height:720})
-    await fixture.open();await page.locator('#rail-tab-results').click()
-    const rail=page.getByRole('complementary',{name:'Evidence, schema and results'})
-    const panel=page.getByRole('tabpanel',{name:/Results/})
+    await fixture.open();await openRailView(page,'Results')
+    const rail=page.getByRole('complementary',{name:'Chat, template and results'})
+    const panel=page.getByRole('region',{name:'Results',exact:true})
     const assertGeometry=async()=>{
       expect(await panel.evaluate(element=>element.scrollWidth<=element.clientWidth+1)).toBe(true)
       const bounds=(await rail.boundingBox())!
@@ -588,13 +1309,14 @@ test('retained Catalog review fits actual 344px and 264px rails and a narrow vie
       await page.screenshot({path:testInfo.outputPath(`durable-rail-${width}.png`)})
     }
     await rail.getByRole('button',{name:/To check title A retained record/}).click()
-    await rail.getByRole('button',{name:'Review from here',exact:true}).click()
+    await rail.getByRole('button',{name:'Review one by one',exact:true}).click()
     await page.keyboard.press('e')
     await expect(rail.getByRole('textbox',{name:'Reviewed value'})).toBeVisible()
     await assertGeometry()
     await page.screenshot({path:testInfo.outputPath('durable-rail-edit-264.png')})
     await page.setViewportSize({width:375,height:812})
-    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth)).toBe(true)
+    // Read once the layout has settled after the viewport change: an immediate read is flaky on a loaded CI host.
+    await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth)).toBe(true)
     await assertGeometry()
     await page.screenshot({path:testInfo.outputPath('durable-rail-mobile.png')})
   } finally {await fixture.close()}
@@ -606,10 +1328,10 @@ test('concurrent whole-value drafts show a conflict and Undo restores the previo
   let second:Page|undefined
   try {
     const {id}=await savedExtraction(fixture,nodes,['Fixture title',{a:1,b:2}])
-    await fixture.open();await page.locator('#rail-tab-results').click()
-    second=await page.context().newPage();await second.goto(page.url());await second.locator('#rail-tab-results').click()
+    await fixture.open();await openRailView(page,'Results')
+    second=await page.context().newPage();await second.goto(page.url());await openRailView(second,'Results')
     for(const view of [page,second]) {
-      await view.getByRole('button',{name:/To check work/}).click()
+      await view.getByRole('button',{name:/^To check work (?!›)/}).click()
       await view.getByRole('button',{name:'Edit',exact:true}).click()
     }
     const read=async()=>(await (await page.request.get(`/api/extractions/${id}/durable/values/work`)).json()).values[0].correction
@@ -633,11 +1355,17 @@ test('concurrent whole-value drafts show a conflict and Undo restores the previo
     expect((await read()).revision).toBe(3)
     const history=await (await page.request.get(`/api/extractions/${id}/durable/history`)).json()
     expect(history.corrections.map((correction:{revision:number})=>correction.revision)).toEqual([1,2,3])
-    await second.locator('#rail-tab-history').click()
-    // Corrections list newest first: revisions 3, 2, 1.
-    const historical=await second.getByRole('link',{name:'Open in document',exact:true}).nth(0).getAttribute('href')
-    await page.goto(historical!);await page.locator('#rail-tab-results').click()
-    await expect(page.getByRole('region',{name:'Review work'})).toContainText('{"a":10,"b":2}')
+    await openRailView(second,'History')
+    await second.getByText(/^Intermediate results \(\d+\)$/).click()
+    await expect(second.getByRole('button',{name:'Open results 1',exact:true})).toBeVisible()
+    // The newest correction's own saved cut, opened through the link Studio gives a saved correction.
+    const undone=history.corrections.at(-1)
+    expect(undone).toMatchObject({extractionId:id,valueId:'work',snapshotVersion:1,feedbackVersion:3})
+    await page.goto(savedCorrectionHref(fixture.projectContextId,fixture.sourceDocumentId,undone));await openRailView(page,'Results')
+    const restored=page.getByRole('region',{name:'Review work',exact:true})
+    await expect(restored.getByRole('term').filter({visible:true})).toHaveText(['a','b'])
+    await expect(restored.getByRole('button',{name:'work › a: 10',exact:true})).toHaveText('10')
+    await expect(restored.getByRole('button',{name:'work › b: 2',exact:true})).toHaveText('2')
     await expect(page.getByText(/Your open review stays/)).toHaveCount(0)
     await expect(page).toHaveURL(/snapshotVersion=1&feedbackVersion=3/)
   } finally {await second?.close();await fixture.close()}
@@ -656,7 +1384,7 @@ async function appendSavedTitle(extractionId:string,title:string) {
 }
 
 for(const source of ['same source','new source revision'] as const) {
-  test(`Latest reviewed opens its finalized pair after later work on the ${source}`,async({page})=> {
+  test(`a finalized review opens on its pair after later work on the ${source}, and Open latest returns`,async({page})=> {
     const fixture=await prepareInteractiveDocument(page,{hasKey:false})
     try {
       const nodes=[{id:'title',name:'title',type:'string' as const}]
@@ -676,28 +1404,68 @@ for(const source of ['same source','new source revision'] as const) {
         currentFixture={...fixture,sourceRepresentationRevisionId:nextRevision}
       }
       const current=await savedExtraction(currentFixture,nodes,['Current attempt title'],'PAUSED',{schemaRevisionId:reviewed.schemaRevisionId})
-      await fixture.open();await page.locator('#rail-tab-results').click()
+      await fixture.open();await openRailView(page,'Results')
       await expect(page.getByText('Current attempt title',{exact:true})).toBeVisible()
-      if(source==='same source')await page.getByRole('combobox',{name:'Extraction snapshot'}).selectOption(reviewed.id)
-      else {
-        await page.getByRole('button',{name:'Open latest reviewed',exact:true}).click()
+      if(source==='same source') {
+        // The document History lists both, the latest first, and opens the review by its address.
+        await openRailView(page,'History')
+        const listed=page.getByRole('list',{name:'Extractions of this document'}).getByRole('listitem')
+        await expect(listed).toHaveCount(2)
+        await expect(listed.first()).toContainText('Latest')
+        await expect(listed.first()).toHaveAttribute('aria-current','true')
+        await listed.nth(1).getByRole('button',{name:/^Open the review finalized /}).click()
         await expect(page).toHaveURL(new RegExp(`extractionId=${reviewed.id}&snapshotVersion=1&feedbackVersion=1`))
-        await page.locator('#rail-tab-results').click()
+        await openRailView(page,'Results')
+      } else {
+        await page.getByRole('button',{name:'More result actions',exact:true}).click()
+        await page.getByRole('menuitem',{name:'Open latest reviewed',exact:true}).click()
+        await expect(page).toHaveURL(new RegExp(`extractionId=${reviewed.id}&snapshotVersion=1&feedbackVersion=1`))
+        await openRailView(page,'Results')
       }
-      await expect(page.getByText(/Showing saved results 1 · a saved review/)).toBeVisible()
+      await expect(page.getByText(/Showing saved results 1 · reviewed/)).toBeVisible()
       await expect(page.getByRole('button',{name:'Show the latest results',exact:true})).toBeVisible()
       await page.getByRole('button',{name:'All',exact:true}).click()
       await expect(page.getByText('Finalized title',{exact:true})).toBeVisible()
       await expect(page.getByText('Later unfinalized title',{exact:true})).toHaveCount(0)
       expect((await (await page.request.get(`${root}/values`)).json()).snapshotVersion).toBe(2)
       expect((await (await page.request.get(`/api/extractions/${current.id}/durable/values`)).json()).values[0].modelValue).toBe('Current attempt title')
-      if(source==='new source revision') {
-        await page.reload();await page.locator('#rail-tab-results').click()
-        await expect(page.getByText(/Showing saved results 1 · a saved review/)).toBeVisible()
-      }
+      await expect(page.getByText(/· not the latest$/).filter({visible:true})).toBeVisible()
+      await page.reload();await openRailView(page,'Results')
+      await expect(page.getByText(/Showing saved results 1 · reviewed/)).toBeVisible()
+      await page.getByRole('button',{name:'Open latest',exact:true}).click()
+      await expect(page).toHaveURL(new RegExp(`extractionId=${current.id}`))
+      await openRailView(page,'Results')
+      await expect(page.getByText('Current attempt title',{exact:true})).toBeVisible()
+      await expect(page.getByText(/not the latest/)).toHaveCount(0)
     } finally {await fixture.close()}
   })
 }
+
+test('an open value\'s History lists its latest reading in each Extraction, opens one, and returns to the whole document',async({page})=> {
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const nodes=[{id:'title',name:'title',type:'string' as const}]
+    const earlier=await savedExtraction(fixture,nodes,['Earlier titel'])
+    const correction=await page.request.post(`/api/extractions/${earlier.id}/durable/values/title`,{headers:{Origin:E2E_ORIGIN},
+      data:{expectedRevision:0,snapshotVersion:1,action:'EDITED',value:'Earlier title'}})
+    expect(correction.ok(),await correction.text()).toBe(true)
+    await savedExtraction(fixture,nodes,['Current title'],'PAUSED',{schemaRevisionId:earlier.schemaRevisionId})
+    await fixture.open();await openRailView(page,'Results')
+    await page.getByRole('button',{name:/To check title Current title/}).click()
+    await page.getByRole('button',{name:'More result actions',exact:true}).click()
+    await page.getByRole('menuitem',{name:'History of this value',exact:true}).click()
+    const readings=page.getByRole('list',{name:'Readings of title'}).getByRole('listitem')
+    await expect(readings).toHaveCount(2)
+    await expect(readings.first()).toContainText('Current title')
+    await expect(readings.first()).toHaveAttribute('aria-current','true')
+    await expect(readings.nth(1)).toContainText(/Earlier title.*Extracted: Earlier titel.*Edited/)
+    await readings.nth(1).getByRole('button',{name:/^Open Extraction of /}).click()
+    await expect(page).toHaveURL(new RegExp(`extractionId=${earlier.id}`))
+    await expect(readings.nth(1)).toHaveAttribute('aria-current','true')
+    await page.getByRole('button',{name:'Whole document',exact:true}).click()
+    await expect(page.getByRole('list',{name:'Extractions of this document'}).getByRole('listitem')).toHaveCount(2)
+  } finally {await fixture.close()}
+})
 
 test('a late post-save page response keeps the newer field and its unsaved browser draft',async({page})=> {
   const fixture=await prepareInteractiveDocument(page,{hasKey:false})
@@ -705,7 +1473,7 @@ test('a late post-save page response keeps the newer field and its unsaved brows
   try {
     const nodes=[{id:'title',name:'title',type:'string' as const},{id:'second',name:'second',type:'string' as const},{id:'third',name:'third',type:'string' as const}]
     const {id}=await savedExtraction(fixture,nodes,['Original title','Second value','Third value'])
-    await fixture.open();await page.locator('#rail-tab-results').click()
+    await fixture.open();await openRailView(page,'Results')
     await page.getByRole('button',{name:/To check title Original title/}).click()
     await page.getByRole('button',{name:'Edit',exact:true}).click()
     await page.getByRole('textbox',{name:'Reviewed value'}).fill('Saved title')
@@ -718,7 +1486,7 @@ test('a late post-save page response keeps the newer field and its unsaved brows
     await review.getByRole('button',{name:'Edit',exact:true}).click()
     await review.getByRole('textbox',{name:'Reviewed value'}).fill('Keep this unsaved draft')
     held.resolve()
-    await expect(page.getByText(/0 approved · 1 edited · 0 rejected/)).toBeVisible()
+    await expect(page.getByRole('img',{name:/^0 approved, 1 edited, 0 rejected/})).toBeVisible()
     await expect(review.getByRole('textbox',{name:'Reviewed value'})).toHaveValue('Keep this unsaved draft')
     const saved=(await (await page.request.get(`/api/extractions/${id}/durable/values`)).json()).values
     expect(saved.find((value:{id:string})=>value.id==='title').correction.decision.value).toBe('Saved title')
@@ -733,15 +1501,15 @@ test('feedback-only lag names the older pair before browser finalization',async(
     const root=`/api/extractions/${id}/durable`,headers={Origin:E2E_ORIGIN}
     expect((await page.request.post(`${root}/values/title`,{headers,data:{expectedRevision:0,snapshotVersion:1,action:'APPROVED'}})).ok()).toBe(true)
     await page.goto(`${fixture.url}?extractionId=${id}&snapshotVersion=1&feedbackVersion=1`)
-    await page.locator('#rail-tab-results').click()
+    await openRailView(page,'Results')
     await expect(page.getByRole('button',{name:/Approved title Original title/})).toBeVisible()
     expect((await page.request.post(`${root}/values/title`,{headers,data:{expectedRevision:1,snapshotVersion:1,action:'EDITED',value:'Newer decision'}})).ok()).toBe(true)
     // The linked cut stays put while newer decisions are saved elsewhere, which the view reads once the researcher comes
     // back to it; saving the review names the cut shown.
     await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
     await expect(page.getByText(/Showing saved results 1/)).toBeVisible()
-    await page.getByRole('button',{name:'Save review',exact:true}).click()
-    await expect(page.getByText('Review saved.',{exact:true})).toBeVisible()
+    await page.getByRole('button',{name:'Mark as reviewed',exact:true}).click()
+    await expect(page.getByText('Marked as reviewed.',{exact:true})).toBeVisible()
     const older=(await (await page.request.get(`${root}/values?snapshotVersion=1&feedbackVersion=1`)).json())
     expect(older.finalization).toMatchObject({snapshotVersion:1,feedbackVersion:1})
     const live=(await (await page.request.get(`${root}/values`)).json())
@@ -749,3 +1517,210 @@ test('feedback-only lag names the older pair before browser finalization',async(
     expect(live.values[0].correction.decision.value).toBe('Newer decision')
   } finally {await fixture.close()}
 })
+
+test('Value Disagreements require explicit choices, survive reload, and export their undecided alternatives',async({page})=> {
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const alternatives=['Article title','Cited title'].map(value=>({value,segments:['p3_s0']}))
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'}],[null],'COMPLETED',{disagreement:{title:[{path:[],alternatives}]}})
+    await fixture.open();await openRailView(page,'Results')
+    await page.getByRole('button',{name:/To check title Article title or Cited title/}).click()
+    await expect(page.getByText('Different readings',{exact:true})).toBeVisible()
+    await expect(page.getByText('read in p. 3 · not checked')).toHaveCount(2)
+    await expect(page.getByRole('button',{name:'Approve',exact:true})).toHaveCount(0)
+    const headers={Origin:new URL(page.url()).origin},root=`/api/extractions/${id}/durable`
+    expect((await page.request.post(`${root}/finalize`,{headers,data:{snapshotVersion:1,feedbackVersion:0}})).status()).toBe(422)
+    expect((await page.request.post(`${root}/values/title`,{headers,data:{snapshotVersion:1,expectedRevision:0,action:'APPROVED'}})).status()).toBe(422)
+    await page.getByRole('button',{name:'More result actions'}).click();await page.getByRole('menuitem',{name:'Export…'}).click()
+    const download=page.waitForEvent('download');await page.getByRole('button',{name:'CSV file',exact:true}).click()
+    const csv=await readFile((await (await download).path())!,'utf8')
+    expect(csv).toContain('title,title (review),title (alternatives)\r\n,Readings differ,')
+    expect(csv).toContain('Article title');expect(csv).toContain('Cited title')
+    await page.getByRole('button',{name:'Review one by one'}).click()
+    await page.getByRole('heading',{name:'Article title or Cited title'}).press('a')
+    expect((await (await page.request.get(`${root}/values`)).json()).reviewCounts.toCheck).toBe(1)
+    const allChecked=page.getByRole('dialog',{name:'All values checked'})
+    await page.getByRole('button',{name:'Use Article title'}).click()
+    await expect.poll(async()=> (await (await page.request.get(`${root}/values`)).json()).reviewCounts.toCheck).toBe(0)
+    await allChecked.getByRole('button',{name:'Not yet',exact:true}).click()
+    await page.reload();await openRailView(page,'Results');await page.getByRole('button',{name:'All',exact:true}).click()
+    await page.getByRole('button',{name:/Approved title Article title/}).click()
+    // A decided value changes through Undo, which returns it to To check with every decision offered again.
+    await expect(page.getByRole('button',{name:'Use Cited title'})).toHaveCount(0)
+    const decision=async()=>(await (await page.request.get(`${root}/values`)).json()).values[0].correction?.decision
+    await page.getByRole('button',{name:'Undo',exact:true}).click()
+    await expect.poll(async()=>(await decision())?.action).toBe('PENDING')
+    await page.getByRole('button',{name:/To check title Article title or Cited title/}).click()
+    await page.getByRole('button',{name:'Use Cited title'}).click()
+    await expect.poll(async()=>(await decision())?.value).toBe('Cited title')
+    await allChecked.getByRole('button',{name:'Not yet',exact:true}).click()
+    await page.getByRole('button',{name:/Approved title Cited title/}).click()
+    await page.getByRole('button',{name:'Undo',exact:true}).click()
+    await expect.poll(async()=>(await decision())?.action).toBe('PENDING')
+    await page.getByRole('button',{name:/To check title Article title or Cited title/}).click()
+    await expect(page.getByRole('button',{name:'Edit',exact:true})).toBeVisible()
+    await page.getByRole('button',{name:'Reject',exact:true}).click()
+    await expect.poll(async()=>(await decision())?.action).toBe('REJECTED')
+    await allChecked.getByRole('button',{name:'Yes',exact:true}).click()
+    await expect(page.getByText('Marked as reviewed.',{exact:true})).toBeVisible()
+  } finally {await fixture.close()}
+})
+
+test('run diagnostics of the saved completion snapshot are served and survive reload',async({page},testInfo)=> {
+  const fixture=await prepareInteractiveDocument(page,{hasKey:false})
+  try {
+    const issue=(code:string,field:string,detail:object)=>({code,detail:JSON.stringify({path:[field],...detail}),record:0,path:['records',0,field]})
+    const coverage={sourceGeneration:'g1',finalizedAttempt:{attemptId:randomUUID(),generation:1,selectionId:randomUUID(),complete:true},diagnostics:{issues:[
+      issue('uncertain_items','fees',{items:[{index:1,of:'',label:'UNSURE'}]}),
+      issue('dropped_items','fees',{dropped:[10],of:['Smith 2001']}),
+      issue('resolved_value','title',{chosen:'Own title',alternatives:['Own title','Cited title']}),
+      issue('resolution_not_applied','charges',{reason:'invalid_list_reply'})]}}
+    const {id}=await savedExtraction(fixture,[{id:'title',name:'title',type:'string'},{id:'fees',name:'fees',type:'array',itemType:'number'},
+      {id:'charges',name:'charges',type:'array',itemType:'number'}],['Own title',[10,10],[20,20]],'QUEUED')
+    // Publish the completion through the real routine; the review API serves this new head, carrying its values.
+    const head=(await pool.query('SELECT * FROM extraction_runtime.head WHERE id=$1',[id])).rows[0]
+    const claim=(await pool.query('SELECT extraction_runtime.claim($1,$2,$3) AS v',[id,head.attemptId,randomUUID()])).rows[0].v
+    coverage.finalizedAttempt={attemptId:head.attemptId,generation:head.generation,selectionId:head.selectionId,complete:true}
+    const identity=randomUUID()
+    const publish=()=>pool.query('SELECT extraction_runtime.publish_snapshot($1,$2,$3,$4,$5,$6,$7) AS v',
+      [id,head.attemptId,claim.epoch,identity,head.selectionId,'[]',coverage]).then(result=>result.rows[0].v)
+    const completion=await publish()
+    expect(await publish()).toEqual(completion)
+    await pool.query('SELECT extraction_runtime.acknowledge($1,$2,$3,true,NULL)',[id,head.attemptId,claim.epoch])
+    const served=(await (await page.request.get(`/api/extractions/${id}/durable/values`)).json())
+    expect(served.coverage.diagnostics).toEqual(coverage.diagnostics)
+    expect(served.snapshotVersion).toBe(completion.version)
+    expect(served.values.find((value:{fieldId:string})=>value.fieldId==='charges').modelValue).toEqual([20,20])
+    await fixture.open();await openRailView(page,'Results')
+    await expect(page.getByRole('button',{name:/^To check fees (?!›)/})).toBeVisible()
+    await page.screenshot({path:testInfo.outputPath('before-reload.png')})
+    await page.reload();await openRailView(page,'Results')
+    await expect(page.getByRole('button',{name:/^To check fees (?!›)/})).toBeVisible()
+    const reloaded=(await (await page.request.get(`/api/extractions/${id}/durable/values`)).json())
+    expect(reloaded).toEqual(served)
+    await page.screenshot({path:testInfo.outputPath('after-reload.png')})
+  } finally {await fixture.close()}
+})
+
+test('ordinary cell saves have bounded browser traffic at 100 and 5000 rows', async ({ page }, testInfo) => {
+  const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+  const results: { rows: number; requestBytes: number; responseBytes: number; fullReads: string[] }[] = []
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    for (const size of [100, 5000]) {
+      const rows = Array.from({ length: size }, (_, index) => ({ reading: index + 10 }))
+      const { id } = await savedExtraction(fixture, [{
+        id: 'samples', name: 'samples', type: 'array', children: [{ id: 'reading', name: 'reading', type: 'integer' }],
+      }], [rows], 'COMPLETED')
+      const values = '/api/extractions/' + id + '/durable/values'
+      const cellUrl = values + '/samples/cells'
+      // Leave only the first cell to review, so a response containing prior decisions grows with the fixture.
+      const seeded = await page.request.post(cellUrl, {
+        headers: { Origin: E2E_ORIGIN },
+        data: { snapshotVersion: 1, expectedRevision: 0, approved: true,
+          paths: rows.slice(1).map((_, index) => ['records', 0, 'samples', index + 1, 'reading']) },
+      })
+      expect(seeded.ok(), await seeded.text()).toBe(true)
+      await page.goto(fixture.url + '?extractionId=' + id)
+      await openRailView(page, 'Results')
+      await page.getByRole('region', { name: 'Check first' }).getByRole('button', { name: /samples › #1 › reading/ }).click()
+      const decision = page.getByRole('group', { name: 'Decision for samples › #1 › reading', exact: true })
+      await decision.getByRole('button', { name: 'Edit', exact: true }).click()
+      await decision.getByRole('spinbutton', { name: 'Reviewed value' }).fill('99')
+
+      const fullReads: string[] = []
+      const record = (request: import('@playwright/test').Request) => {
+        if (request.method() === 'GET' && new URL(request.url()).pathname.startsWith(values)) fullReads.push(request.url())
+      }
+      page.on('request', record)
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === cellUrl && response.request().method() === 'POST'),
+        decision.getByRole('button', { name: 'Save', exact: true }).click(),
+      ])
+      expect(saved.ok()).toBe(true)
+      await expect(page.getByRole('button', { name: 'Mark as reviewed', exact: true })).toBeEnabled()
+      await page.waitForLoadState('networkidle')
+      page.off('request', record)
+      results.push({ rows: size, requestBytes: saved.request().postDataBuffer()!.length,
+        responseBytes: (await saved.body()).length, fullReads })
+    }
+    console.info('Single-cell browser traffic:', JSON.stringify(results))
+    await testInfo.attach('single-cell-traffic', { body: JSON.stringify(results), contentType: 'application/json' })
+    expect(results.map(result => result.fullReads)).toEqual([[], []])
+    expect(results[0]!.requestBytes).toBe(results[1]!.requestBytes)
+    expect(Math.abs(results[0]!.responseBytes - results[1]!.responseBytes)).toBeLessThan(32)
+    expect(errors).toEqual([])
+  } finally { await fixture.close() }
+})
+
+for (const concurrent of ['same cell', 'adjacent cell', 'other value'] as const) {
+  test(`concurrent browser decisions preserve both saves (${concurrent})`, async ({ page }) => {
+    const fixture = await prepareInteractiveDocument(page, { hasKey: false })
+    const other = await page.context().newPage()
+    try {
+      const rows = [{ reading: 10 }, { reading: 20 }]
+      const { id } = await savedExtraction(fixture, [
+        { id: 'samples', name: 'samples', type: 'array', children: [{ id: 'reading', name: 'reading', type: 'integer' }] },
+        { id: 'note', name: 'note', type: 'string' },
+      ], [rows, 'A note'], 'COMPLETED')
+      const url = fixture.url + '?extractionId=' + id
+      const root = '/api/extractions/' + id + '/durable/values'
+      const firstPath = ['records', 0, 'samples', 0, 'reading']
+      const secondPath = ['records', 0, 'samples', 1, 'reading']
+      const decision = page.getByRole('group', { name: 'Decision for samples › #1 › reading', exact: true })
+      await Promise.all([page.goto(url), other.goto(url)])
+      await Promise.all([openRailView(page, 'Results'), openRailView(other, 'Results')])
+      await page.getByRole('region', { name: 'Check first' }).getByRole('button', { name: /samples › #1 › reading/ }).click()
+      await decision.getByRole('button', { name: 'Edit', exact: true }).click()
+      const editor = decision.getByRole('spinbutton', { name: 'Reviewed value' })
+      await editor.fill('99')
+
+      // Hold this tab's request after the user saves, so the other tab commits first.
+      const sent = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      await page.route('**' + root + '/samples/cells', async route => {
+        sent.resolve()
+        await release.promise
+        await route.continue()
+      }, { times: 1 })
+      const saved = page.waitForResponse(response => response.url().endsWith(root + '/samples/cells'))
+      await decision.getByRole('button', { name: 'Save', exact: true }).click()
+      await sent.promise
+      try {
+        const checkFirst = other.getByRole('region', { name: 'Check first' })
+        if (concurrent === 'other value') {
+          await checkFirst.getByRole('button', { name: /^To check note /i }).click()
+          await other.getByRole('group', { name: 'Decision for note', exact: true }).getByRole('button', { name: 'Approve', exact: true }).click()
+        } else {
+          const number = concurrent === 'same cell' ? '1' : '2'
+          await checkFirst.getByRole('button', { name: new RegExp('samples › #' + number + ' › reading') }).click()
+          const target = other.getByRole('group', { name: 'Decision for samples › #' + number + ' › reading', exact: true })
+          await target.getByRole('button', { name: 'Edit', exact: true }).click()
+          await target.getByRole('spinbutton', { name: 'Reviewed value' }).fill('88')
+          await target.getByRole('button', { name: 'Save', exact: true }).click()
+        }
+        await expect.poll(async () => (await (await other.request.get(root)).json()).feedbackVersion).toBe(1)
+      } finally { release.resolve() }
+      if (concurrent === 'other value') {
+        expect((await saved).status()).toBe(200)
+        await expect(page.getByRole('img', { name: /^1 approved,/ })).toBeVisible()
+      } else {
+        expect((await saved).status()).toBe(409)
+        await page.getByRole('button', { name: 'Reload saved cells', exact: true }).click()
+        await expect(editor).toHaveValue('99')
+        await decision.getByRole('button', { name: 'Save', exact: true }).click()
+      }
+      await expect.poll(async () => (await (await page.request.get(root)).json()).feedbackVersion).toBe(2)
+      const cut = await (await page.request.get(root)).json()
+      expect(cut.values.find((value: DurableValue) => value.id === 'samples').editedCells).toEqual(
+        expect.arrayContaining([{ path: firstPath, value: 99 }, ...(concurrent === 'adjacent cell' ? [{ path: secondPath, value: 88 }] : [])]),
+      )
+      if (concurrent === 'other value') expect(cut.reviewCounts.approved).toBe(1)
+      if (concurrent === 'same cell') {
+        const before = await (await page.request.get(root + '/samples?snapshotVersion=1&feedbackVersion=1')).json()
+        expect(before.values[0].editedCells).toEqual([{ path: firstPath, value: 88 }])
+      }
+    } finally { await other.close(); await fixture.close() }
+  })
+}

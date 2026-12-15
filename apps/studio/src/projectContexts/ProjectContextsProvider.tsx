@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMachine } from '@xstate/react'
 import { sourceIngestionMachine } from '../sourceIngestionMachine'
 import { isLiveIngestion, MAX_NAMED_INGESTIONS } from '../../shared/sourceDocumentIngestion.contract'
@@ -8,6 +8,7 @@ import {
   deleteProjectContext,
   deleteSourceDocument,
   dismissSourceIngestion,
+  retrySourceIngestion,
   getProjectContextWithDocuments,
   ingestSourceDocument,
   listSourceIngestions,
@@ -29,6 +30,19 @@ import {
 } from './useProjectContexts'
 import type { SourceDocumentReprocessResponse } from '../../shared/sourceDocumentReprocess.contract'
 import { sourceDocumentFilenameFailure } from '../../shared/sourceDocumentFilename'
+import { subscribeProjectSchemaSync } from '../schemaRevisions'
+
+// Project Context IDs are unique across accounts, so one key serves every account in this browser profile.
+const PINNED_KEY = 'free.pinnedProjects.v1'
+
+function storedPins(unreadable: ReadonlySet<string> = new Set()): ReadonlySet<string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(PINNED_KEY) ?? '[]')
+    return new Set(Array.isArray(value) ? value.filter((id) => typeof id === 'string') : [])
+  } catch {
+    return unreadable
+  }
+}
 
 function withSourceDocumentCount(
   projects: ProjectContext[],
@@ -60,6 +74,25 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     Record<string, string>
   >({})
   const [projects, setProjects] = useState<ProjectContext[]>([])
+  const [pinned, setPinned] = useState(storedPins)
+  const pinsUnsaved = useRef(false)
+  const togglePin = (projectContextId: string) => {
+    // Another tab may have pinned since this one read: change only this project in what is stored now.
+    const next = new Set(pinsUnsaved.current ? pinned : storedPins(pinned))
+    if (pinned.has(projectContextId)) next.delete(projectContextId)
+    else next.add(projectContextId)
+    setPinned(next)
+    try {
+      localStorage.setItem(PINNED_KEY, JSON.stringify([...next]))
+      pinsUnsaved.current = false
+    } catch {
+      pinsUnsaved.current = true // kept for this page only
+    }
+  }
+  const orderedProjects = useMemo(
+    () => projects.toSorted((a, b) => Number(pinned.has(b.projectContextId)) - Number(pinned.has(a.projectContextId))),
+    [projects, pinned],
+  )
   const [recentActivity, setRecentActivity] = useState<
     ProjectContextActivityEvent[]
   >([])
@@ -72,6 +105,8 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const branchesRef = useRef(branches)
   const generation = useRef(0)
   const branchGenerations = useRef<Record<string, number>>({})
+  const inFlightListReads = useRef(0)
+  const listRequestSeq = useRef(0)
   const reloadBranch = useRef<(projectContextId: string) => void>(() => {})
   const reloadList = useRef<() => void>(() => {})
   // Run once the next read of that branch settles (a superseded read re-issues itself first).
@@ -165,9 +200,11 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
 
   const readProjects = useCallback((controller: AbortController) => {
     const startedAt = generation.current
+    const requestSeq = ++listRequestSeq.current
+    inFlightListReads.current += 1
     void listProjectContexts(controller.signal).then(
       ({ projectContexts: recent, recentActivity: activity }) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || requestSeq !== listRequestSeq.current) return
         // Re-read after an acknowledged write: merging this older snapshot
         // would either revert a name or resurrect a deleted Project Context.
         if (startedAt !== generation.current) return reloadList.current()
@@ -185,11 +222,13 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         setListState({ status: 'ready' })
       },
       (error: unknown) => {
+        if (controller.signal.aborted || requestSeq !== listRequestSeq.current) return
         if (startedAt !== generation.current) return reloadList.current()
-        if (!controller.signal.aborted)
-          setListState({ status: 'error', failure: failure(error) })
+        setListState({ status: 'error', failure: failure(error) })
       },
-    )
+    ).finally(() => {
+      inFlightListReads.current = Math.max(0, inFlightListReads.current - 1)
+    })
   }, [])
 
   useEffect(() => {
@@ -210,6 +249,65 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const refreshProjects = useCallback(() => {
     readProjects(new AbortController())
   }, [readProjects])
+
+  useEffect(() => {
+    return subscribeProjectSchemaSync(null, (event) => {
+      if (event.kind === 'focus') {
+        if (inFlightListReads.current > 0) return
+        refreshProjects()
+        return
+      }
+      if (event.kind === 'revision' || event.kind === 'created') {
+        const nextRevisionId =
+          event.revision?.schemaRevisionId ?? event.schemaRevisionId ?? null
+        if (nextRevisionId !== null) {
+          const nextStabilised = Boolean(event.revision?.stabilisedAt)
+          setProjects((current) =>
+            current.map((project) =>
+              project.projectContextId === event.projectContextId
+                ? {
+                    ...project,
+                    summary: {
+                      ...project.summary,
+                      currentSchemaRevisionId: nextRevisionId,
+                      schemaStabilised: nextStabilised,
+                      currentSchemaRevisionReviewed: false,
+                    },
+                  }
+                : project,
+            ),
+          )
+        }
+        refreshProjects()
+        return
+      }
+      if (event.kind === 'stabilised') {
+        const targetRevisionId =
+          event.schemaRevisionId ?? event.revision?.schemaRevisionId ?? null
+        if (targetRevisionId !== null) {
+          setProjects((current) =>
+            current.map((project) =>
+              project.projectContextId === event.projectContextId &&
+              project.summary.currentSchemaRevisionId === targetRevisionId
+                ? {
+                    ...project,
+                    summary: {
+                      ...project.summary,
+                      schemaStabilised: true,
+                    },
+                  }
+                : project,
+            ),
+          )
+        }
+        refreshProjects()
+        return
+      }
+      if (event.kind === 'deleted') {
+        refreshProjects()
+      }
+    })
+  }, [refreshProjects])
 
   const setBranch = useCallback(
     (projectContextId: string, branch: ProjectBranch | null) => {
@@ -314,7 +412,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
       })
       // `sourceDocumentCount` is patched in locally above for an instant
       // count, but the first ingested Source Document also moves this
-      // Project Context's persisted phase (ingest -> chat) — a value only
+      // Project Context's persisted phase (upload -> schema) — a value only
       // the list read carries. Without this, the stepper and its "Next"
       // button keep showing "Upload" as current until something else
       // happens to refetch the list.
@@ -497,6 +595,29 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     [setProjectIngestions],
   )
 
+  const retryIngestion = useCallback(
+    async (projectContextId: string, workflowId: string): WriteResult => {
+      const poller = () => pollers.current.get(projectContextId)
+      try {
+        const admitted = await retrySourceIngestion(projectContextId, workflowId)
+        // The new attempt supersedes this failure in the listing; the next read shows it.
+        const current = ingestionsRef.current[projectContextId]
+        if (current)
+          setProjectIngestions(projectContextId, {
+            ...current, ingestions: current.ingestions.filter((row) => row.workflowId !== workflowId),
+          })
+        if (admitted.kind === 'replayed') reloadBranch.current(projectContextId)
+        poller()?.readNow()
+        return null
+      } catch (error) {
+        // A PDF Studio no longer holds turns the row into Upload again on the next read.
+        poller()?.readNow()
+        return failure(error)
+      }
+    },
+    [setProjectIngestions],
+  )
+
   const addSources = useCallback<ProjectContextsValue['addSources']>(
     (sources) =>
       sendIngestion({
@@ -583,9 +704,11 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
               sourceDocuments.length,
             ),
           )
-          // Deleting the last Source Document moves the persisted phase back
-          // to 'ingest' — refresh the list so the stepper reflects it.
-          if (sourceDocuments.length === 0) reloadList.current()
+          // A deleted document takes its Extractions and reviews with it: the
+          // summary's counts, and the phase (back to upload when it was the
+          // last, or to the trial when it held the only reviewed one before an
+          // approval), are read again.
+          reloadList.current()
         }
         return null
       } catch (error) {
@@ -598,7 +721,9 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   return (
     <ProjectContextsContext
       value={{
-        projects,
+        projects: orderedProjects,
+        pinned,
+        togglePin,
         recentActivity,
         listState,
         branches,
@@ -614,6 +739,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         ingestions,
         observeIngestions,
         dismissIngestion,
+        retryIngestion,
         reprocessSource,
         sourceRevisions,
         addSources,

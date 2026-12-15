@@ -1,3 +1,4 @@
+import { refuseUnsupportedCalculations } from './calculation-compatibility.js'
 /**
  * Owns admission: the identities an Extraction or a Batch Extraction is admitted under, and the transactions that
  * commit each row, its durable coordination head and its dispatch reconciliation on one pooled client (ADR 0012:
@@ -6,7 +7,7 @@
  * different one under the same identity conflicts. Every successful admission uses durable execution.
  */
 
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { Error as DBOSErrors } from '@dbos-inc/dbos-sdk'
 import {
@@ -21,24 +22,22 @@ import {
   type DatabaseTransaction,
 } from 'db'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from './batch.js'
-import { DURABLE_EXTRACTION_PROTOCOL } from './durable-contract.js'
+import { durableStatus } from './durable-contract.js'
 import type { ExtractionExecution } from './dependencies.js'
 import { ExtractionError } from './errors.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
 import {
   accountMethod,
   canonicalIntent,
-  unifiedCatalogEnabled,
-  identityFieldIssues,
-  identityFieldsMessage,
   modelChoice,
   type ActiveSettings,
   type ExtractionMethodIntent,
 } from './extraction-method.js'
-import { readBatchForResearcher, snapshot } from './postgres-batches.js'
+import { documentAttempts } from './postgres-attempts.js'
+import { batchSelectionId, readBatchForResearcher, snapshot } from './postgres-batches.js'
 import { ownsResearcherExtraction } from './postgres-ownership.js'
 import { refuseRecordScope, storedRecordScope } from './record-scope.js'
-import { parseExtractionSchema, type RecordScope } from './schema.js'
+import { type RecordScope } from './schema.js'
 import { initializeDurableExtraction, DURABLE_RECONCILE } from './durable-repository.js'
 import { EXTRACTION_QUEUE, extractionAttributes } from './workflows.js'
 import type {
@@ -55,62 +54,28 @@ const BATCH_KEY = 'batchExtraction_pkey'
 export const METHOD_CHANGED_MESSAGE =
   'Your saved advanced settings changed after this summary was shown. Nothing was started; review the updated summary and start again.'
 
-/** Whether the account's saved method, read under its configuration row's lock, is still the one the researcher saw.
- *  The comparison and the snapshot write share one transaction, so an Apply commits wholly before or after it. Where the
- *  deployment enables the unified Catalog, a new Catalog Extraction is admitted on it alone: a legacy recipe or generic
- *  method is a stale one, and legacy Catalog preferences refuse it until their migration is applied. */
+/** Resolve and validate the executable method against the saved account configuration. */
 export async function savedMethodStillCurrent(
   client: Parameters<typeof lockModelConfiguration>[0],
   owner: string,
   strategy: ExtractionStrategy,
-  catalogRecipe: string | null,
   method: ExtractionMethodIntent,
 ): Promise<boolean> {
-  const saved = accountMethod(await lockModelConfiguration(client, owner), strategy, catalogRecipe, unifiedCatalogEnabled())
+  const document = await lockModelConfiguration(client, owner)
+  const saved = accountMethod(document, strategy)
   return isDeepStrictEqual(saved, method)
-}
-
-/** Identity fields the pinned schema cannot key records by refuse the Extraction before anything is enqueued; the
- *  Parsing Service checks the same again when it runs (`ExtractRequest._identity_fields_exist`). */
-export function refuseUnusableIdentityFields(settings: ActiveSettings, schemaTree: unknown): void {
-  const article = 'article' in settings ? settings.article : null
-  if (!article || article.identity_fields.length === 0) return
-  let nodes
-  try {
-    nodes = parseExtractionSchema(schemaTree).schemaNodes
-  } catch {
-    throw new ExtractionError('invalid_extraction_pins', 'The selected Schema Revision is invalid.')
-  }
-  const issues = identityFieldIssues(nodes, article.identity_fields)
-  if (issues.length > 0) throw new ExtractionError('invalid_identity_fields', identityFieldsMessage(issues))
 }
 
 function canonicalIds(ids: readonly string[]): string[] {
   return [...new Set(ids)].sort((left, right) => left.localeCompare(right))
 }
 function batchMethod(input: Pick<ScheduleBatchInput, 'strategy' | 'method'>): ExtractionMethodIntent {
-  // A batch has no recipe (admitBatchMember pins none), so Catalog batches use the generic Catalog settings.
-  const method = canonicalIntent(input.method, input.strategy, null)
+  // Single and batch Catalog starts use the same unified settings.
+  const method = canonicalIntent(input.method, input.strategy)
   if (method === null) throw new ExtractionError('invalid_request', 'The saved method does not fit this Extraction Strategy.')
   return method
 }
 
-function selectionId(input: ScheduleBatchInput, method: ExtractionMethodIntent): string {
-  const hash = createHash('sha256')
-    .update(JSON.stringify([
-      DURABLE_EXTRACTION_PROTOCOL,
-      input.projectContextId,
-      input.schemaRevisionId,
-      input.strategy,
-      canonicalIds(input.sourceDocumentIds),
-      // The active method in its canonical form: an equal selection with another method is another batch, and
-      // settings for the other strategy never enter it.
-      method,
-    ]))
-    .digest('hex')
-  const variant = (['8', '9', 'a', 'b'] as const)[parseInt(hash[16]!, 16) & 3]
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`
-}
 /** A batch member's Extraction ID: a replayed batch admission reproduces its members. */
 function batchMemberExtractionId(batchExtractionId: string, sourceDocumentId: string): string {
   return stableUuid('batch-member-extraction', stableJson([batchExtractionId, sourceDocumentId]))
@@ -124,11 +89,10 @@ type AdmissionPins = Readonly<{
   schemaRevisionId: string
   extractionSchemaId: string
   strategy: ExtractionStrategy
-  catalogRecipe: string | null
   requestedModels: ExtractionModelChoice | null
   requestedSettings: ActiveSettings
   schemaTree: unknown
-  /** The pinned revision's declared record scope; null for a legacy revision that declares none. */
+  /** The pinned revision's declared record scope; null while the researcher has not chosen a strategy. */
   recordScope: RecordScope | null
   preprocessId: string
   startPage: number | null
@@ -159,8 +123,7 @@ async function resolveAdmission(
       schemaOwner.projectContextId !== document.projectContextId ||
       !project || project.researcherAccountId !== researcherAccountId)
     return null
-  const catalogRecipe = input.strategy === 'CATALOG' ? input.catalogRecipe ?? null : null
-  const method = canonicalIntent(input.method, input.strategy, catalogRecipe)
+  const method = canonicalIntent(input.method, input.strategy)
   if (method === null) throw new ExtractionError('invalid_request', 'The saved method does not fit this Extraction Strategy.')
   return {
     owner: researcherAccountId,
@@ -170,7 +133,6 @@ async function resolveAdmission(
     schemaRevisionId: input.schemaRevisionId,
     extractionSchemaId: schema.extractionSchemaId,
     strategy: input.strategy,
-    catalogRecipe,
     requestedModels: method.models,
     requestedSettings: method.settings,
     schemaTree: schema.schemaTree,
@@ -185,10 +147,8 @@ type AdmittedIdentity = Readonly<{
   sourceRepresentationRevisionId: string
   schemaRevisionId: string
   strategy: string
-  catalogRecipe: string | null
   requestedModels: unknown
   requestedSettings: unknown
-  requestedPages: unknown
   batchExtractionId: string | null
 }>
 
@@ -201,10 +161,8 @@ function sameAdmission(row: AdmittedIdentity, pins: AdmissionPins): boolean {
     row.sourceRepresentationRevisionId === pins.sourceRepresentationRevisionId &&
     row.schemaRevisionId === pins.schemaRevisionId &&
     row.strategy === pins.strategy &&
-    row.catalogRecipe === pins.catalogRecipe &&
     isDeepStrictEqual(modelChoice(row.requestedModels), pins.requestedModels) &&
-    isDeepStrictEqual(row.requestedSettings ?? null, pins.requestedSettings) &&
-    row.requestedPages === null
+    isDeepStrictEqual(row.requestedSettings, pins.requestedSettings)
 }
 
 /** DBOS refused the workflow ID (workflowIDReusePolicy 'reject'): its Extraction is gone, so the ID is spent. */
@@ -227,8 +185,8 @@ export async function admitInteractiveExtraction(
       const pins = await resolveAdmission(transaction, researcherAccountId, input)
       if (pins === null) return 'missing'
       const identity = () => transaction.orm.public.Extraction.select(
-        'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'strategy', 'catalogRecipe',
-        'requestedModels', 'requestedSettings', 'requestedPages', 'batchExtractionId',
+        'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'strategy',
+        'requestedModels', 'requestedSettings', 'batchExtractionId',
       ).first({ id: input.extractionId })
       // Another researcher's Extraction under this ID is concealed behind the same missing answer.
       const replay = async (row: AdmittedIdentity) => {
@@ -257,18 +215,27 @@ export async function admitInteractiveExtraction(
       // strategy its revision's record scope names, and a revision that declares none waits for that choice.
       refuseRecordScope(pins.recordScope, pins.strategy)
       // After the replay checks: an identical repeat replays even when the account's settings changed since.
-      if (!(await savedMethodStillCurrent(client, pins.owner, pins.strategy, pins.catalogRecipe,
+      if (!(await savedMethodStillCurrent(client, pins.owner, pins.strategy,
         { models: pins.requestedModels, settings: pins.requestedSettings })))
         return 'method-changed'
-      refuseUnusableIdentityFields(pins.requestedSettings, pins.schemaTree)
-      refuseIncompatibleGliformer({ models: pins.requestedModels, settings: pins.requestedSettings }, pins.schemaTree)
+
+      const admittedMethod = { models: pins.requestedModels, settings: pins.requestedSettings }
+      refuseIncompatibleGliformer(admittedMethod, pins.schemaTree)
+      refuseUnsupportedCalculations(admittedMethod, pins.schemaTree)
+      // ADR 0020, as Studio's Run: a single run waits while the newest Extraction on this revision, a batch member
+      // included, is unfinished. Read under the document lock, so of two concurrent runs one is refused.
+      const { heads, candidates } = await documentAttempts(transaction.orm, pins.sourceDocumentId)
+      const newest = candidates.find((candidate) => candidate.sourceRepresentationRevisionId === current.id)
+      const status = newest && durableStatus(heads.get(newest.id)!)
+      if (newest && status !== 'COMPLETED' && status !== 'STOPPED')
+        throw new ExtractionError('extraction_in_progress',
+          'This document\'s latest Extraction is unfinished. No new Extraction was started.', { extractionId: newest.id })
       await transaction.orm.public.Extraction.create({
         id: input.extractionId,
         sourceDocumentId: pins.sourceDocumentId,
         sourceRepresentationRevisionId: pins.sourceRepresentationRevisionId,
         schemaRevisionId: pins.schemaRevisionId,
         strategy: pins.strategy,
-        catalogRecipe: pins.catalogRecipe,
         requestedModels: pins.requestedModels,
         requestedSettings: pins.requestedSettings,
         batchExtractionId: null,
@@ -290,17 +257,6 @@ export async function admitInteractiveExtraction(
   }
 }
 
-/** Identity constraints a concurrent suggested-batch handoff of the same suggestion commits first. */
-export const SUGGESTED_BATCH_KEYS = [
-  'extractionSchema_pkey',
-  'schemaRevision_pkey',
-  'schemaRevision_extractionSchemaId_revisionNumber_key',
-  BATCH_KEY,
-  EXTRACTION_KEY,
-  'batchSchemaSuggestion_confirmedSchemaRevisionId_key',
-  'batchSchemaSuggestion_batchExtractionId_key',
-] as const
-
 /**
  * Admits a Batch Extraction: the batch, one durable Extraction per selected Source Document (deterministic IDs) and
  * every member's dispatch commit together on one pooled client. Each member pins its document's
@@ -316,7 +272,7 @@ export async function admitBatchExtraction(
 ): Promise<ScheduleBatchResult | null> {
   const method = batchMethod(input)
   const batchExtractionId =
-    input.repetition === 'create-new' ? randomUUID() : selectionId(input, method)
+    input.repetition === 'create-new' ? randomUUID() : batchSelectionId({ ...input, method })
   const selected = canonicalIds(input.sourceDocumentIds)
   /** An equal selection committed first: it answers this request when it is this selection with this method. */
   const replayedBatch = async (error?: unknown): Promise<ScheduleBatchResult> => {
@@ -439,10 +395,11 @@ export async function admitBatchExtraction(
       if (await orm.public.BatchExtraction.select('id').first({ id: batchExtractionId }))
         return 'existing' as const
       // Every Source Document row is locked (sorted) before the configuration row, as in single admission.
-      if (!(await savedMethodStillCurrent(client, researcherAccountId, input.strategy, null, method)))
+      if (!(await savedMethodStillCurrent(client, researcherAccountId, input.strategy, method)))
         return 'method-changed' as const
-      refuseUnusableIdentityFields(method.settings, schema.schemaTree)
+
       refuseIncompatibleGliformer(method, schema.schemaTree)
+      refuseUnsupportedCalculations(method, schema.schemaTree)
       await orm.public.BatchExtraction.create({
         id: batchExtractionId,
         projectContextId: input.projectContextId,
@@ -510,7 +467,7 @@ export type BatchMemberAdmission = Readonly<{
 }>
 
 /** One durable member Extraction and its dispatch, in the batch's admission transaction. */
-export async function admitBatchMember(
+async function admitBatchMember(
   orm: DatabaseOrm,
   client: Parameters<ExtractionExecution['enqueue']>[0],
   execution: ExtractionExecution,
@@ -523,16 +480,14 @@ export async function admitBatchMember(
     sourceRepresentationRevisionId: member.sourceRepresentationRevisionId,
     schemaRevisionId: member.schemaRevisionId,
     strategy: member.strategy,
-    catalogRecipe: null,
     requestedModels: member.requestedModels,
     requestedSettings: member.requestedSettings,
     batchExtractionId: member.batchExtractionId,
   })
   const schema = await orm.public.SchemaRevision.select('schemaTree').first({id:member.schemaRevisionId})
   if (!schema) throw new ExtractionError('invalid_extraction_pins','The selected Schema Revision is unavailable.')
-  await initializeDurableExtraction(client,id,{...member,catalogRecipe:null,
+  await initializeDurableExtraction(client,id,{...member,
     schemaTree:schema.schemaTree})
   await execution.enqueue(client,{workflowName:DURABLE_RECONCILE,workflowID:`durable-dispatch:${id}`,
     queueName:EXTRACTION_QUEUE,authenticatedUser:member.owner,attributes:extractionAttributes(member)},id)
 }
-export type AdmitBatchMember = typeof admitBatchMember

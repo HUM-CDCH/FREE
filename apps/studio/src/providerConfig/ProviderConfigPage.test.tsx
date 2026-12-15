@@ -16,7 +16,6 @@ import {
 import type { ExtractionModelListing } from '../../shared/extraction.contract'
 import { ResearcherSessionContext } from '../auth/sessionContext'
 import ProviderConfigPage from './ProviderConfigPage'
-import { RETIRED_NOTE } from './advancedSettings'
 
 const OLLAMA_ID = '11111111-1111-4111-8111-111111111111'
 const OPENAI_ID = '22222222-2222-4222-8222-222222222222'
@@ -36,8 +35,8 @@ const OLLAMA_BASE = 'http://127.0.0.1:11434'
 const LAB_VLLM_BASE = 'http://lab.example:8000/v1'
 const QWEN = 'Qwen/Qwen3.8-27B-FP8'
 const NUEXTRACT = 'numind/NuExtract3-FP8'
-const NUEXTRACT_NOTE = 'Schema Suggestion uses the NuExtract protocol for this model.'
-const FOLLOWS = 'Schema Suggestion uses the assistant model.'
+const NUEXTRACT_NOTE = 'Template Suggestion uses the NuExtract protocol for this model.'
+const FOLLOWS = 'Template Suggestion uses the assistant model.'
 
 const providers: ProviderDescriptor[] = [
   { kind: 'ollama', label: 'Ollama', transport: 'http', defaultBaseUrl: OLLAMA_BASE, authentication: 'optional', supportsNuextract: false },
@@ -236,6 +235,28 @@ afterEach(() => {
 })
 
 describe('ProviderConfigPage', () => {
+  it('shows every deployment model in a plain list without model pages', async () => {
+    const ids = Array.from({ length: 8 }, (_, index) => `codex-model-${index}`)
+    studio(config(), { deployment, probe: () => jsonResponse({ checkedAt: '2026-10-20T00:00:00Z', status: 'connected',
+      message: 'Connected. 8 models available.', catalog: ids.map(id => ({ id, label: id })) }) })
+    await renderPage()
+    const details = openConnection(/^Deployment instruction model/)
+    await waitFor(() => expect(within(details.getByRole('list', { name: 'Models' })).getAllByRole('listitem')).toHaveLength(8))
+    expect(details.queryByRole('combobox', { name: 'Connection models page' })).not.toBeInTheDocument()
+  })
+
+  it('saves independently selected Codex models for both extraction roles', async () => {
+    const server = studio(config(), { extraction: () => jsonResponse({ defaults: { fields: 'instruct', reasoning: 'instruct' },
+      models: ['gpt-6.1-sol', 'gpt-6-luna'].map(repo => ({ key: `codex:${repo}`, repo, roles: ['fields', 'reasoning'], reachable: true, serving: true })) }) })
+    await renderPage()
+    fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Change' }))
+    await choose('Field values', 'Extraction models this deployment runs', 'gpt-6.1-sol')
+    await choose('Reasoning', 'Extraction models this deployment runs', 'gpt-6-luna')
+    apply()
+    await waitFor(() => expect(server.puts()).toHaveLength(1))
+    expect(server.puts()[0].extractionModels).toEqual({ fields: 'codex:gpt-6.1-sol', reasoning: 'codex:gpt-6-luna' })
+  })
+
   it('opens on Models with each step as one sentence at its defaults', async () => {
     studio(config(), { deployment })
     await renderPage()
@@ -250,15 +271,15 @@ describe('ProviderConfigPage', () => {
     expect(step('Reading documents')).toHaveTextContent(
       'Choose among the models this deployment runs. Applies to new uploads and reprocessing.',
     )
-    expect(step('Schema & chat')).toHaveTextContent(
-      `Chat, schema editing and Schema Suggestion use ${QWEN}, the deployment's model.`,
+    expect(step('Template & chat')).toHaveTextContent(
+      `Chat, template editing and Template Suggestion use ${QWEN}, the deployment's model.`,
     )
-    expect(step('Schema & chat')).toHaveTextContent('Choose any model from your connections.')
+    expect(step('Template & chat')).toHaveTextContent('Choose any model from your connections.')
     await waitFor(() => expect(step('Extracting data')).toHaveTextContent(
       `${NUEXTRACT} reads field values, ${QWEN} reasons over the source.`,
     ))
     expect(step('Extracting data')).toHaveTextContent('Choose among the models this deployment runs.')
-    for (const title of ['Reading documents', 'Schema & chat', 'Extracting data']) {
+    for (const title of ['Reading documents', 'Template & chat', 'Extracting data']) {
       expect(step(title)).toBeVisible()
       expect(within(step(title)).getByRole('button', { name: 'Change' })).toBeInTheDocument()
       expect(within(step(title)).queryByRole('button', { name: 'Use defaults' })).not.toBeInTheDocument()
@@ -309,14 +330,14 @@ describe('ProviderConfigPage', () => {
     // All steps stay visible; editing another step preserves each stored choice.
     expect(within(step('Reading documents')).getByRole('button', { name: 'Text recognition' })).toHaveTextContent('datalab-to/surya-ocr-2')
     expect(within(step('Reading documents')).getByRole('button', { name: 'Page regions' })).toHaveTextContent('Egret XLarge')
-    fireEvent.click(within(step('Schema & chat')).getByRole('button', { name: 'Change' }))
-    expect(within(step('Schema & chat')).getByRole('button', { name: 'Assistant model' })).toHaveTextContent('llama3.3 · Local Ollama')
+    fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
+    expect(within(step('Template & chat')).getByRole('button', { name: 'Assistant model' })).toHaveTextContent('llama3.3 · Local Ollama')
     expect(step('Reading documents')).toHaveTextContent('Egret XLarge')
     expect(within(step('Reading documents')).queryByRole('button', { name: 'Text recognition' })).not.toBeInTheDocument()
     fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Change' }))
     expect(within(step('Extracting data')).getByRole('button', { name: 'Field values' })).toHaveTextContent(QWEN)
 
-    for (const title of ['Reading documents', 'Schema & chat', 'Extracting data']) {
+    for (const title of ['Reading documents', 'Template & chat', 'Extracting data']) {
       const change = within(step(title)).queryByRole('button', { name: 'Change' })
       if (change) fireEvent.click(change)
       fireEvent.click(within(step(title)).getByRole('button', { name: 'Use defaults' }))
@@ -346,7 +367,7 @@ describe('ProviderConfigPage', () => {
     await renderPage()
     fireEvent.click(within(step('Extracting data')).getByRole('button', { name: 'Change' }))
     await choose('Field values', 'Extraction models this deployment runs', repo)
-    expect(screen.getByText(/GLiFormer reads discovered Catalog entries/)).toBeInTheDocument()
+    expect(screen.getByText(/GLiFormer reads the entries found in a document of many records/)).toBeInTheDocument()
     const reasoning = await pickerGroup('Reasoning', 'Extraction models this deployment runs')
     expect(reasoning.queryByRole('option', { name: repo })).not.toBeInTheDocument()
     fireEvent.keyDown(screen.getByRole('listbox', { name: 'Reasoning' }), { key: 'Escape' })
@@ -355,23 +376,23 @@ describe('ProviderConfigPage', () => {
     expect(server.puts()[0].extractionModels).toEqual({ fields: 'gliformer' })
   })
 
-  it('an unset Schema Suggestion route follows the Assistant model, and Use a different model stores an explicit route even when it equals it', async () => {
+  it('an unset Template Suggestion route follows the Assistant model, and Use a different model stores an explicit route even when it equals it', async () => {
     const assistant = { connectionId: OLLAMA_ID, modelId: 'llama3.3' }
     const server = studio(config({ connections: [ollama], routes: { schemaSuggestion: null, interaction: assistant } }))
     const first = await renderPage()
 
-    const schemaAndChat = within(step('Schema & chat'))
+    const schemaAndChat = within(step('Template & chat'))
     expect(schemaAndChat.getByText(FOLLOWS)).toBeInTheDocument()
-    expect(schemaAndChat.queryByRole('button', { name: 'Schema Suggestion model' })).not.toBeInTheDocument()
+    expect(schemaAndChat.queryByRole('button', { name: 'Template Suggestion model' })).not.toBeInTheDocument()
     expect(schemaAndChat.queryByText(/Deployment default/)).not.toBeInTheDocument()
 
     fireEvent.click(schemaAndChat.getByRole('button', { name: 'Use a different model' }))
     // Focus moves to the picker it revealed, not to the page.
-    expect(schemaAndChat.getByRole('button', { name: 'Schema Suggestion model' })).toHaveFocus()
-    fireEvent.click(schemaAndChat.getByRole('button', { name: 'Schema Suggestion model' }))
+    expect(schemaAndChat.getByRole('button', { name: 'Template Suggestion model' })).toHaveFocus()
+    fireEvent.click(schemaAndChat.getByRole('button', { name: 'Template Suggestion model' }))
     expect(screen.getByRole('option', { name: 'Use the assistant model' })).toHaveAttribute('aria-selected', 'true')
-    fireEvent.click(screen.getByRole('button', { name: 'Schema Suggestion model' }))
-    await choose('Schema Suggestion model', 'Local Ollama', 'llama3.3')
+    fireEvent.click(screen.getByRole('button', { name: 'Template Suggestion model' }))
+    await choose('Template Suggestion model', 'Local Ollama', 'llama3.3')
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(1))
     expect(server.puts()[0].routes).toEqual({ schemaSuggestion: assistant, interaction: assistant })
@@ -379,8 +400,8 @@ describe('ProviderConfigPage', () => {
     // Reopened, the saved route is still its own, though it equals the Assistant model.
     first.unmount()
     await renderPage()
-    const reopened = within(step('Schema & chat'))
-    expect(reopened.getByRole('button', { name: 'Schema Suggestion model' })).toHaveTextContent('llama3.3 · Local Ollama')
+    const reopened = within(step('Template & chat'))
+    expect(reopened.getByRole('button', { name: 'Template Suggestion model' })).toHaveTextContent('llama3.3 · Local Ollama')
     expect(reopened.queryByText(FOLLOWS)).not.toBeInTheDocument()
 
     fireEvent.click(reopened.getByRole('button', { name: 'Use the assistant model' }))
@@ -397,20 +418,20 @@ describe('ProviderConfigPage', () => {
       routes: { schemaSuggestion: null, interaction: { connectionId: VLLM_ID, modelId: NUEXTRACT } },
     }))
     await renderPage()
-    const schemaAndChat = within(step('Schema & chat'))
+    const schemaAndChat = within(step('Template & chat'))
 
     // Inherited from the Assistant model.
     expect(schemaAndChat.getByText(NUEXTRACT_NOTE)).toBeInTheDocument()
 
     fireEvent.click(schemaAndChat.getByRole('button', { name: 'Use a different model' }))
-    await typeModel('Schema Suggestion model', 'Lab vLLM', QWEN)
+    await typeModel('Template Suggestion model', 'Lab vLLM', QWEN)
     expect(schemaAndChat.queryByText(NUEXTRACT_NOTE)).not.toBeInTheDocument()
 
     // Not on a connection that cannot pass NuExtract's chat-template controls.
-    await typeModel('Schema Suggestion model', 'Local Ollama', NUEXTRACT)
+    await typeModel('Template Suggestion model', 'Local Ollama', NUEXTRACT)
     expect(schemaAndChat.queryByText(NUEXTRACT_NOTE)).not.toBeInTheDocument()
 
-    await typeModel('Schema Suggestion model', 'Lab vLLM', NUEXTRACT)
+    await typeModel('Template Suggestion model', 'Lab vLLM', NUEXTRACT)
     expect(schemaAndChat.getByText(NUEXTRACT_NOTE)).toBeInTheDocument()
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
     expect(screen.queryByRole('switch')).not.toBeInTheDocument()
@@ -456,13 +477,13 @@ describe('ProviderConfigPage', () => {
     expect(step('Reading documents')).toHaveTextContent(
       "Scanned pages are read and their page regions found by the deployment's default models.",
     )
-    expect(step('Schema & chat')).toHaveTextContent('No model is configured yet.')
+    expect(step('Template & chat')).toHaveTextContent('No model is configured yet.')
     // A saved choice stays saved and shown, though nothing lists it.
     expect(within(step('Extracting data')).getByRole('button', { name: 'Field values' })).toHaveTextContent('instruct')
     expect(within(step('Extracting data')).getByRole('button', { name: 'Reasoning' })).toHaveTextContent('Deployment default')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 
-    fireEvent.click(within(step('Schema & chat')).getByRole('button', { name: 'Change' }))
+    fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
     await choose('Assistant model', 'Local Ollama', 'llama3.3')
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(1))
@@ -740,7 +761,7 @@ describe('ProviderConfigPage', () => {
       put: () => (refuse ? jsonResponse({ error: { code: 'persistence_unavailable', message: 'Model Configuration storage is unavailable.' } }, 503) : undefined),
     })
     await renderPage()
-    fireEvent.click(within(step('Schema & chat')).getByRole('button', { name: 'Change' }))
+    fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
     await typeModel('Assistant model', 'Local Ollama', 'offline-model')
     apply()
 
@@ -868,7 +889,7 @@ describe('ProviderConfigPage', () => {
         .toHaveAccessibleDescription('Ollama is not reachable.'))
     fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
 
-    fireEvent.click(within(step('Schema & chat')).getByRole('button', { name: 'Change' }))
+    fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
     const group = await pickerGroup('Assistant model', 'Local Ollama')
     expect(group.getByText('Ollama is not reachable.')).toBeInTheDocument()
     fireEvent.keyDown(screen.getByRole('combobox', { name: 'Search Assistant model' }), { key: 'Escape' })
@@ -888,7 +909,7 @@ describe('ProviderConfigPage', () => {
         }),
     })
     await renderPage()
-    fireEvent.click(within(step('Schema & chat')).getByRole('button', { name: 'Change' }))
+    fireEvent.click(within(step('Template & chat')).getByRole('button', { name: 'Change' }))
     await choose('Assistant model', 'Local Ollama', 'llama3.3')
     apply()
 
@@ -907,14 +928,25 @@ describe('ProviderConfigPage', () => {
 })
 
 const openAdvanced = () => fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+/** Find the native controls by label, then keep role/name/accessibility checks within their small owner labels. */
+function settingsSelector(): HTMLSelectElement {
+  const article = screen.getByLabelText<HTMLInputElement>('One record per document', { selector: 'input' })
+  expect(within(article.parentElement!).getByRole('radio', { name: 'One record per document' })).toBe(article)
+  const name = article.checked ? 'One-record setting' : 'Many-records setting'
+  const selector = screen.getByLabelText<HTMLSelectElement>(name, { selector: 'select' })
+  expect(within(selector.parentElement!).getByRole('combobox', { name })).toBe(selector)
+  expect(selector).toBeVisible()
+  return selector
+}
+
 function setting(title: string) {
-  const selector = screen.getByRole('combobox', { name: (screen.getByRole('radio', { name: 'Article' }) as HTMLInputElement).checked ? 'Article setting' : 'Catalog setting' })
+  const selector = settingsSelector()
   const option = within(selector).getAllByRole('option').find((option) => option.textContent === title || option.textContent?.endsWith(`: ${title}`)) as HTMLOptionElement
   if (!option) throw new Error(`No setting named ${title}`)
   fireEvent.change(selector, { target: { value: option.value } })
 }
 const openSection = (title: string) => {
-  const selector = screen.getByRole('combobox', { name: (screen.getByRole('radio', { name: 'Article' }) as HTMLInputElement).checked ? 'Article setting' : 'Catalog setting' })
+  const selector = settingsSelector()
   const option = within(selector).getAllByRole('option').find((option) => option.textContent === title || option.textContent?.startsWith(`${title}: `)) as HTMLOptionElement
   fireEvent.change(selector, { target: { value: option.value } })
 }
@@ -937,7 +969,9 @@ describe('Advanced', () => {
     expect(screen.getByRole('button', { name: 'Use service defaults', pressed: true })).toBeInTheDocument()
     openSection('Source context')
     expect(radio('Scope', 'Full source')).toBeDisabled()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
+    openSection('Technical details')  // the request admission sends: the service defaults, explicit
+    expect(screen.getByRole('option', { name: 'article.grounding_overflow' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
     expect(screen.getByText('Applies to new Extractions in your Projects.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
     openAdvanced()
@@ -984,7 +1018,9 @@ describe('Advanced', () => {
     fail = false
     apply()
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(server.stored().extractionSettings).toEqual({ article: { ...REFERENCE_ARTICLE, grounding: 'spans' } })
+    expect(server.stored().extractionSettings).toEqual({ article: {
+      context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'spans', grounding_overflow: 'windows',
+    } })
   })
 
   it('Bounded + overlap 1 → Full keeps overlap 1 visibly invalid and blocks Apply; Bounded again resolves it', async () => {
@@ -1043,99 +1079,14 @@ describe('Advanced', () => {
     expect(server.puts()[0]!.extractionSettings.article?.context_tokens).toBe(8192)
   })
 
-  it('retired Article settings are read-only with a note, and their saved values round-trip through Apply unchanged', async () => {
-    const stored = {
-      ...REFERENCE_ARTICLE, context: 'bounded' as const, identity: 'conservative' as const, identity_fields: ['Species'],
-      prompt: 'schema' as const, selection: 'supported' as const,
-    }
-    const server = studio(config({ extractionSettings: { article: stored } }))
-    await renderPage()
-    openAdvanced()
-    setting('Reconciliation')
-    expect(radio('Reconciliation', 'Declared identity fields')).toBeChecked()
-    expect(radio('Reconciliation', 'Reference')).toBeEnabled()  // a retired setting can always return to the reference
-    setting('Identity fields')
-    expect(within(screen.getByRole('combobox', { name: 'Declared identity fields' })).getByRole('option', { name: 'Species' })).toBeInTheDocument()
-    expect(screen.getByRole('textbox', { name: 'Identity field name' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Add field' })).toBeDisabled()
-    setting('Instructions')
-    expect(radio('Instructions', 'Schema-driven')).toBeChecked()
-    expect(radio('Instructions', 'Reference')).toBeEnabled()
-    expect(radio('Instructions', 'Reference')).toHaveAccessibleDescription(expect.stringContaining(RETIRED_NOTE))
-    setting('Value evidence')
-    expect(radio('Value evidence', 'Supported units')).toBeChecked()
-    expect(radio('Value evidence', 'All source units')).toBeEnabled()
-    expect(screen.getAllByText(RETIRED_NOTE)).toHaveLength(6)
-
-    setting('Source representation')
-    fireEvent.click(radio('Source representation', 'Structured blocks and tables'))
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings.article).toEqual({ ...stored, rendering: 'structured' })
-  })
-
-  it('a retired value that another choice makes invalid stays changeable, so Apply can recover', async () => {
-    studio(config({ extractionSettings: { article: { ...REFERENCE_ARTICLE, context: 'bounded', selection: 'supported' } } }))
-    await renderPage()
-    openAdvanced()
-    setting('Scope')
-    fireEvent.click(radio('Scope', 'Full source'))
-    setting('Value evidence')
-    expect(radio('Value evidence', 'Supported units')).toHaveAttribute('aria-invalid', 'true')
-    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
-    fireEvent.click(radio('Value evidence', 'All source units'))
-    expect(radio('Value evidence', 'All source units')).toBeChecked()
-    expect(radio('Value evidence', 'Supported units')).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
-  })
-
-  it('a retired identity field the schema no longer has can be removed, which unlocks Reconciliation', async () => {
-    // Admission still refuses identity fields the pinned schema lacks, so a stale saved name must stay removable.
-    const server = studio(config({ extractionSettings: { article: {
-      ...REFERENCE_ARTICLE, context: 'bounded', identity: 'conservative', identity_fields: ['Species'] } } }))
-    await renderPage()
-    openAdvanced()
-    setting('Reconciliation')
-    expect(radio('Reconciliation', 'Reference')).toBeEnabled()
-    setting('Identity fields')
-    expect(screen.getByRole('button', { name: 'Add field' })).toBeDisabled()
-    fireEvent.click(screen.getByRole('button', { name: 'Remove Species' }))
-    setting('Reconciliation')
-    fireEvent.click(radio('Reconciliation', 'Reference'))
-    expect(radio('Reconciliation', 'Declared identity fields')).toBeDisabled()
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings.article).toEqual({ ...REFERENCE_ARTICLE, context: 'bounded' })
-  })
-
-  it('Catalog keeps generic limits and recipe factors apart; Use service defaults removes only Catalog', async () => {
-    const server = studio(config({ extractionSettings: { article: REFERENCE_ARTICLE } }))
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Recipe Catalog')
-    expect(screen.getByRole('region', { name: 'Recipe Catalog' })).toHaveTextContent('Applies when a Catalog Extraction uses a numbered-catalogue recipe.')
-    setting('Verification')
-    fireEvent.click(screen.getByRole('switch', { name: 'Verification' }))
-    expect(screen.getByText('Off keeps typed values as proposals, not accepted evidence.')).toBeInTheDocument()
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings.catalog?.recipe?.factors?.verification).toBe(false)
-    fireEvent.click(screen.getByRole('button', { name: 'Use service defaults' }))
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(2))
-    expect(server.puts()[1]!.extractionSettings).toEqual({ article: REFERENCE_ARTICLE })
-  })
-
   it('with the unified Catalog, one group replaces Generic and Recipe; a cleared ceiling is Auto again', async () => {
-    const server = studio(config(), { deployment: { ...NO_DEPLOYMENT, unifiedCatalog: true } })
+    const server = studio(config(), { deployment: { ...NO_DEPLOYMENT, } })
     await renderPage()
     openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
     expect(screen.queryByText('Generic Catalog')).not.toBeInTheDocument()
     expect(screen.queryByText('Recipe Catalog')).not.toBeInTheDocument()
-    expect(screen.getByText('Service defaults, version 2')).toBeInTheDocument()
+    expect(screen.getByText('Service defaults, version 12')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
     setting('Input token ceiling')
     const ceiling = screen.getByRole('textbox', { name: 'Input token ceiling' })
@@ -1144,72 +1095,44 @@ describe('Advanced', () => {
     fireEvent.change(ceiling, { target: { value: '100' } })
     expect(screen.getByText(METHOD_MESSAGES.inputTokens, { selector: 'p' })).toBeVisible()
     // One control per view: from another view, the issue summary brings the ceiling back and focuses it.
-    setting('Verification')
+    setting('Heading context')
     expect(screen.queryByRole('textbox', { name: 'Input token ceiling' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '1 issue blocks Apply' }))
     await waitFor(() => expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveFocus())
     fireEvent.change(ceiling, { target: { value: '' } })
     setting('Window overlap')
     fireEvent.change(screen.getByRole('textbox', { name: 'Window overlap' }), { target: { value: '0' } })
-    setting('Verification')
-    fireEvent.click(screen.getByRole('switch', { name: 'Verification' }))
-    expect(screen.getByText(/Off keeps typed values as proposals/)).toBeInTheDocument()
+    setting('Heading excerpts measured')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Heading excerpts measured' }), { target: { value: '0' } })
+    expect(screen.getByText(METHOD_MESSAGES.catalogCandidates, { selector: 'p' })).toBeVisible()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Heading excerpts measured' }), { target: { value: '8' } })
+    setting('Heading context')
+    fireEvent.click(screen.getByRole('switch', { name: 'Heading context' }))
+    setting('Heading excerpts measured')
+    expect(screen.getByText('Heading context is off, so no excerpt is measured or shown.')).toBeVisible()
+    setting('Effective settings')
+    expect(screen.getByText(/Shared headings are checked separately/)).toBeInTheDocument()
+    expect(screen.getByText('Many records per document, defaults version 12 with custom settings')).toBeInTheDocument()
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings.catalog).toEqual({ unified: { overlap: 0, verification: false } })
-  })
-
-  it('retired Catalog controls are shown, never converted, and replaced only by an applied unified group', async () => {
-    const legacy = { generic: { record_chars: 30_000 }, recipe: { factors: { glossary: false, headings: true, overlap: true, verification: true } } }
-    const server = studio(config({ extractionSettings: { article: REFERENCE_ARTICLE, catalog: legacy } }),
-      { deployment: { ...NO_DEPLOYMENT, unifiedCatalog: true } })
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
-    const note = screen.getByRole('note')
-    expect(note).toHaveTextContent('Record text limit: 30,000 characters')
-    expect(note).toHaveTextContent('Recipe factors off: glossary')
-    expect(note).toHaveTextContent('They are not converted')
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    expect(screen.queryByRole('note')).not.toBeInTheDocument()
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings).toEqual({ article: REFERENCE_ARTICLE, catalog: { unified: {} } })
-  })
-
-  it('Use service defaults also migrates retired Catalog controls, and Discard keeps them unchanged', async () => {
-    const legacy = { generic: { discovery_chars: 60_000 } }
-    const server = studio(config({ extractionSettings: { article: REFERENCE_ARTICLE, catalog: legacy } }),
-      { deployment: { ...NO_DEPLOYMENT, unifiedCatalog: true } })
-    await renderPage()
-    openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
-    expect(screen.getByRole('note')).toHaveTextContent('Discovery text limit: 60,000 characters')
-    expect(server.puts()).toHaveLength(0)
-    fireEvent.click(screen.getByRole('button', { name: 'Use service defaults' }))
-    expect(screen.queryByRole('note')).not.toBeInTheDocument()
-    apply()
-    await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]!.extractionSettings).toEqual({ article: REFERENCE_ARTICLE })
+    expect(server.puts()[0]!.extractionSettings.catalog).toEqual({ unified: { overlap: 0, candidates: 8, headings: false } })
   })
 
   it('the issue summary opens Advanced from another tab on the issue\'s strategy and focuses its control', async () => {
     studio(config())
     await renderPage()
     openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
     fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Generic Catalog')
-    fireEvent.change(screen.getByRole('textbox', { name: 'Discovery text limit' }), { target: { value: '999' } })
+    selectView('Many-records setting', 'Many records: Input token ceiling')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Input token ceiling' }), { target: { value: '511' } })
     fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
     fireEvent.click(screen.getByRole('button', { name: '1 issue blocks Apply' }))
-    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Discovery text limit' })).toHaveFocus())
-    expect(screen.getByRole('radio', { name: 'Catalog' })).toBeChecked()
-    expect(screen.getByRole('textbox', { name: 'Discovery text limit' })).toHaveValue('999')
-    expect(screen.getByRole('textbox', { name: 'Discovery text limit' })).toHaveAttribute('aria-invalid', 'true')
-    expect(screen.getByText(METHOD_MESSAGES.characters, { selector: 'p' })).toBeVisible()
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveFocus())
+    expect(screen.getByRole('radio', { name: 'Many records per document' })).toBeChecked()
+    expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveValue('511')
+    expect(screen.getByRole('textbox', { name: 'Input token ceiling' })).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText(METHOD_MESSAGES.inputTokens, { selector: 'p' })).toBeVisible()
   })
 
   it('a Catalog shape issue does not hide an Article cross-field issue: both count, the Article section opens, no preview', async () => {
@@ -1221,10 +1144,10 @@ describe('Advanced', () => {
     fireEvent.click(radio('Scope', 'Bounded source units'))
     fireEvent.click(radio('Previous passages', '1'))
     fireEvent.click(radio('Scope', 'Full source'))
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
     fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    openSection('Generic Catalog')
-    fireEvent.change(screen.getByRole('textbox', { name: 'Discovery text limit' }), { target: { value: '999' } })
+    selectView('Many-records setting', 'Many records: Input token ceiling')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Input token ceiling' }), { target: { value: '511' } })
     fireEvent.click(screen.getByRole('button', { name: '2 issues block Apply' }))
     await waitFor(() => expect(radio('Previous passages', '1')).toHaveFocus())
     expect(screen.getByText(METHOD_MESSAGES.bounded, { selector: 'p' })).toBeVisible()
@@ -1250,50 +1173,50 @@ describe('Advanced', () => {
     await waitFor(() => expect(trigger).toHaveFocus())
     expect(screen.getByRole('button', { name: 'Use service defaults', pressed: true })).toBeInTheDocument()
     expect(screen.getByText('Everything saved')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
-    openSection('Recipe Catalog')
-    fireEvent.click(screen.getByRole('button', { name: 'Explain Recipe Catalog' }))
-    expect(screen.getByRole('dialog', { name: 'Catalog' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
+    selectView('Many-records setting', 'Many records: Heading context')
+    fireEvent.click(screen.getByRole('button', { name: 'Explain Many records per document' }))
+    expect(screen.getByRole('dialog', { name: 'Many records per document' })).toBeInTheDocument()
     expect(server.puts()).toEqual([])
     expect(server.request.mock.calls.map(([url]) => String(url))).not.toContainEqual(expect.stringMatching(/extractions|generation/))
   })
 
   it('a starting point changes only the Article draft, Undo restores it, and service defaults restore the request shape', async () => {
-    const server = studio(config({ extractionModels: { fields: 'nuextract' }, extractionSettings: { catalog: { generic: { record_chars: 30000 } } } }))
+    const server = studio(config({ extractionModels: { fields: 'nuextract' }, extractionSettings: { catalog: { unified: { input_tokens: 30000 } } } }))
     await renderPage()
     openAdvanced()
     fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-    const point = startingPoint('Explore spans and schema policies')
+    const point = startingPoint('Explore spans and template policies')
     fireEvent.click(within(point).getByRole('button', { name: 'Show changes' }))
     fireEvent.click(within(point).getByRole('button', { name: 'Use these settings' }))
-    expect(screen.getByText('Settings from “Explore spans and schema policies” are in your draft. Apply saves them.')).toBeInTheDocument()
+    expect(screen.getByText('Settings from “Explore spans and template policies” are in your draft. Apply saves them.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
     expect(screen.getByText('Everything saved')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-    const again = within(startingPoint('Explore spans and schema policies'))
+    const again = within(startingPoint('Explore spans and template policies'))
     fireEvent.click(again.getByRole('button', { name: 'Show changes' }))
     fireEvent.click(again.getByRole('button', { name: 'Use these settings' }))
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(1))
-    expect(server.puts()[0]).toMatchObject({ extractionModels: { fields: 'nuextract' }, extractionSettings: { catalog: { generic: { record_chars: 30000 } }, article: { grounding: 'spans' } } })
+    expect(server.puts()[0]).toMatchObject({ extractionModels: { fields: 'nuextract' }, extractionSettings: { catalog: { unified: { input_tokens: 30000 } }, article: { grounding: 'spans' } } })
     expect(JSON.stringify(server.puts()[0])).not.toMatch(/preset|Explore spans/)
     // Apply ended the notice: an edit that keeps those Article settings does not bring it, or its Undo, back.
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
     expect(screen.queryByText(/are in your draft/)).toBeNull()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
-    openSection('Recipe Catalog')
-    setting('Glossary')
-    fireEvent.click(screen.getByRole('switch', { name: 'Glossary' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
+    selectView('Many-records setting', 'Many records: Heading context')
+    selectView('Many-records setting', 'Many records: Heading context')
+    fireEvent.click(screen.getByRole('switch', { name: 'Heading context' }))
     expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
     expect(screen.queryByText(/are in your draft/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
-    setting('Glossary')
-    fireEvent.click(screen.getByRole('switch', { name: 'Glossary' }))
-    fireEvent.click(screen.getByRole('radio', { name: 'Article' }))
+    selectView('Many-records setting', 'Many records: Heading context')
+    fireEvent.click(screen.getByRole('switch', { name: 'Heading context' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'One record per document' }))
     fireEvent.click(screen.getByRole('button', { name: 'Use service defaults' }))
     apply()
     await waitFor(() => expect(server.puts()).toHaveLength(2))
-    expect(server.puts()[1]!.extractionSettings).toEqual({ catalog: { generic: { record_chars: 30000 } } })
+    expect(server.puts()[1]!.extractionSettings).toEqual({ catalog: { unified: { input_tokens: 30000, headings: true } } })
   })
 
   it('Undo restores the prior Article draft exactly, number text included, and returns focus to How this works', async () => {
@@ -1327,16 +1250,16 @@ describe('Advanced', () => {
     studio(config())
     await renderPage()
     openAdvanced()
-    fireEvent.click(screen.getByRole('radio', { name: 'Catalog' }))
-    openSection('Recipe Catalog')
-    fireEvent.click(screen.getByRole('button', { name: 'Explain Recipe Catalog' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Many records per document' }))
+    selectView('Many-records setting', 'Many records: Heading context')
+    fireEvent.click(screen.getByRole('button', { name: 'Explain Many records per document' }))
     selectView('Topics', 'How this works')
-    const point = within(startingPoint('Explore spans and schema policies'))
+    const point = within(startingPoint('Explore spans and template policies'))
     fireEvent.click(point.getByRole('button', { name: 'Show changes' }))
     fireEvent.click(point.getByRole('button', { name: 'Use these settings' }))
-    expect(screen.getByRole('radio', { name: 'Article' })).toBeChecked()
+    expect(screen.getByRole('radio', { name: 'One record per document' })).toBeChecked()
     await waitFor(() => expect(screen.getByRole('button', { name: 'How this works' })).toHaveFocus())
-    expect(screen.getByText('Settings from “Explore spans and schema policies” are in your draft. Apply saves them.')).toBeInTheDocument()
+    expect(screen.getByText('Settings from “Explore spans and template policies” are in your draft. Apply saves them.')).toBeInTheDocument()
     openSection('Evidence')
     fireEvent.click(radio('Fields to verify', 'All populated record fields'))
     expect(screen.queryByText(/are in your draft/)).toBeNull()
@@ -1349,7 +1272,7 @@ describe('Advanced', () => {
     openAdvanced()
     const useExplore = () => {
       fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
-      const point = within(startingPoint('Explore spans and schema policies'))
+      const point = within(startingPoint('Explore spans and template policies'))
       fireEvent.click(point.getByRole('button', { name: 'Show changes' }))
       fireEvent.click(point.getByRole('button', { name: 'Use these settings' }))
       expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument()
@@ -1357,7 +1280,7 @@ describe('Advanced', () => {
     useExplore()
     openSection('Evidence')
     fireEvent.click(radio('Fields to verify', 'All populated record fields'))
-    fireEvent.click(radio('Fields to verify', 'Follow schema policies'))
+    fireEvent.click(radio('Fields to verify', 'Follow template policies'))
     expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Use service defaults' }))
     fireEvent.click(screen.getByRole('button', { name: 'Customize' }))

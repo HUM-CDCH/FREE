@@ -3,11 +3,34 @@
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Profiler, useEffect, useState } from 'react'
 import type { ModelOperation } from '../shared/modelOperation.contract'
 import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
 import { nodesToTemplate, type SchemaDefinition, type SchemaNode } from 'extraction/schema'
 import SchemaPanel from './SchemaPanel'
+import { SchemaSaveStatus } from './SchemaSaveStatus'
+import { useSchemaProposalReview, type SchemaProposalReview } from './useSchemaProposalReview'
+import { ProposalReviewBar } from './SchemaProposalReview'
+import { deriveSchemaProposal } from '../shared/schemaChanges'
+import { schemaAncestorIds } from './schemaEditorTree'
+import * as schemaTree from './schemaEditorTree'
+import { testSchemaPersistence } from './test/schemaPersistence'
+
+let suppliedReview: SchemaProposalReview
+let suppliedSchema: SchemaEditorController
+/** Supplies review state to the actual editor; hosts own chat, routing and Regenerate. */
+function EditorFixture(props: Omit<React.ComponentProps<typeof SchemaPanel>, 'proposalReview' | 'revealed'>) {
+  const [messages, setMessages] = useState<string[]>([])
+  const review = useSchemaProposalReview(props.schema, message => setMessages(current => [...current, message]))
+  useEffect(() => { suppliedReview = review; suppliedSchema = props.schema }, [review, props.schema])
+  const pending = review.pending
+  const ids = new Set(pending?.changes.map(change => change.id) ?? [])
+  return <><SchemaPanel {...props} proposalReview={review} revealed={{ seq: pending ? 1 : 0, ids: schemaAncestorIds(pending?.reviewNodes ?? [], ids) }} />
+    {pending && <ProposalReviewBar proposal={pending} canApply={review.canApply} onApply={review.apply} onDiscard={review.discard} />}
+    {messages.map((message, index) => <p key={index}>{message}</p>)}
+  </>
+}
 import type { SchemaModelContext } from './api'
 import {
   createSchemaEditorController,
@@ -19,15 +42,11 @@ import type {
   SchemaSaveState,
 } from './schemaSaveCoordinator'
 // The server-side cancel resolves unless a case says otherwise; resetAllMocks restores this implementation.
-const { requestSchemaEdit, deleteModelOperation, listModelOperations } = vi.hoisted(() => ({
-  requestSchemaEdit: vi.fn(),
-  deleteModelOperation: vi.fn<(workflowId: string) => Promise<void>>(async () => undefined),
+const { listModelOperations } = vi.hoisted(() => ({
   listModelOperations: vi.fn<() => Promise<ModelOperation[]>>(async () => []),
 }))
 vi.mock('./api', async (importOriginal) => ({
   ...await importOriginal<typeof import('./api')>(),
-  requestSchemaEdit,
-  deleteModelOperation,
   listModelOperations,
 }))
 
@@ -63,7 +82,7 @@ const schemaHistory: SchemaRevisionSummary[] = [
     recordScope: null,
     createdAt: '2026-08-01T12:00:00.000Z',
     stabilisedAt: null,
-    summary: 'Initial schema',
+    summary: 'Initial template',
   },
 ]
 
@@ -101,7 +120,7 @@ function setupController({
   /** A durable scope before its first schema: no draft, no revision. */
   noSchema?: boolean
 } = {}): PanelSetup {
-  const acknowledged: AcknowledgedSchemaRevision = {
+  let acknowledged: AcknowledgedSchemaRevision = {
     schemaRevisionId: '51000000-0000-4000-8004-000000000002',
     extractionSchemaId: '51000000-0000-4000-8003-000000000001',
     revisionNumber: currentRevisionNumber,
@@ -114,6 +133,7 @@ function setupController({
   const initialized: SchemaDefinition[] = []
   let flushCalls = 0
   const persistence: SchemaEditorPersistence = {
+    ...testSchemaPersistence(),
     extractionSchemaId: () => (noSchema ? null : acknowledged.extractionSchemaId),
     ...(durableScope ? { projectContextId: () => modelContext.projectContextId } : {}),
     initialize: async (definition) => {
@@ -135,7 +155,7 @@ function setupController({
       flushCalls += 1
       if (flushImpl) return flushImpl(flushCalls)
       const latest = edits.at(-1)
-      return latest
+      return acknowledged = latest
         ? {
             ...acknowledged,
             revisionNumber: acknowledged.revisionNumber + edits.length,
@@ -144,7 +164,7 @@ function setupController({
         : acknowledged
     },
     saveState() {
-      return durableScope && !noSchema ? { status: 'saved', acknowledged, draft: { recordDescription, schemaNodes: panelNodes }, recordScope: 'document' } : null
+      return !noSchema ? { status: 'saved', acknowledged, draft: acknowledged, recordScope: 'document' } : null
     },
     modelContext: () => modelContext,
     listRevisions: async () => schemaHistory,
@@ -169,7 +189,7 @@ function setupController({
   return { schema, edits, events, initialized }
 }
 
-type PanelProps = Partial<React.ComponentProps<typeof SchemaPanel>>
+type PanelProps = Partial<React.ComponentProps<typeof EditorFixture>>
 
 function renderPanel(
   setupOptions: Parameters<typeof setupController>[0] = {},
@@ -180,7 +200,7 @@ function renderPanel(
 } {
   const setup = setupController(setupOptions)
   const panel = (props: PanelProps) => (
-    <SchemaPanel
+    <EditorFixture
       schema={setup.schema}
       onClearDraft={() => setup.schema.reset()}
       sourceDocumentName="test.pdf"
@@ -201,17 +221,15 @@ function pointerMove(from: Element, to: Element) {
 
 /** Opens the header's "Schema actions" menu and chooses `name`. */
 function chooseSchemaAction(name: string) {
-  fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
   fireEvent.click(screen.getByRole('menuitem', { name }))
 }
 
-async function send(response: SchemaEditResponse) {
-  requestSchemaEdit.mockResolvedValueOnce(response)
-  const input = screen.getByPlaceholderText('Describe a change to the schema…')
-  fireEvent.change(input, { target: { value: 'Update fields' } })
-  fireEvent.keyDown(input, { key: 'Enter' })
-  await screen.findByRole('button', { name: 'Apply changes' })
-  return input
+async function send(response: Extract<SchemaEditResponse, { status: 'proposed' }>) {
+  const snap = suppliedSchema.snapshot()
+  const original = snap.draft!.schemaNodes
+  const proposal = deriveSchemaProposal(original, response)
+  await act(async () => suppliedReview.start(proposal, original, snap.draftVersion, snap.extractableSchemaRevisionId, null))
 }
 
 afterEach(() => {
@@ -219,33 +237,58 @@ afterEach(() => {
   vi.resetAllMocks()
 })
 
-describe.sequential('SchemaPanel schema proposal review', () => {
-  it('each edit request carries a new operation ID', async () => {
-    renderPanel()
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    for (const turn of [1, 2]) {
-      requestSchemaEdit.mockResolvedValueOnce({ status: 'refused', message: 'no' })
-      fireEvent.change(input, { target: { value: `Update fields ${turn}` } })
-      fireEvent.keyDown(input, { key: 'Enter' })
-      await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledTimes(turn))
-      await screen.findByText(`Request refused: no`, { exact: false }, { timeout: 2_000 }).catch(() => undefined)
-    }
-
-    const ids = requestSchemaEdit.mock.calls.map((call) => call[3] as string)
-    expect(ids).toHaveLength(2)
-    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
-    expect(ids[0]).not.toBe(ids[1])
+describe.sequential('SchemaPanel template proposal review', () => {
+  it('shows and selectively accepts a scalar note-only proposal, then flushes that note in the saved definition', async () => {
+    const setup = renderPanel()
+    await send({
+      status: 'proposed',
+      fields: { title: { name: 'title', type: 'string', removed: false, description: 'Copy the full heading exactly.' } },
+      additions: [], issues: [],
+    })
+    expect(screen.getByLabelText('Previous note')).toHaveTextContent('Research rule')
+    expect(screen.getByLabelText('Proposed note')).toHaveTextContent('Copy the full heading exactly.')
+    expect(setup.edits).toHaveLength(0)
+    const accept = screen.getByRole('checkbox', { name: 'Accept change to title' })
+    fireEvent.click(accept)
+    expect(screen.getByRole('button', { name: 'Apply changes' })).toBeDisabled()
+    fireEvent.click(accept)
+    expect(screen.getByRole('button', { name: 'Apply changes' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply changes' }))
+    expect(setup.edits).toHaveLength(1)
+    expect(setup.edits[0]).toEqual({ recordDescription: 'One test record.', schemaNodes: [
+      { ...nodes[0], description: 'Copy the full heading exactly.' }, nodes[1],
+    ] })
+    expect(screen.queryByRole('button', { name: 'Apply changes' })).not.toBeInTheDocument()
+    expect(within(screen.getByRole('listitem', { name: 'title' })).getByText('Copy the full heading exactly.')).toBeInTheDocument()
+    await act(async () => {
+      expect(await setup.schema.flush()).toMatchObject(setup.edits[0])
+    })
+    expect(setup.schema.snapshot().draft?.schemaNodes).toEqual(setup.edits[0].schemaNodes)
   })
 
-  it('renames the durable schema from the schema/chat header', async () => {
+  it('shows a proposed scalar note clear before it can be applied', async () => {
+    const setup = renderPanel()
+    await send({
+      status: 'proposed',
+      fields: { title: { name: 'title', type: 'string', removed: false, description: '' } },
+      additions: [], issues: [],
+    })
+    expect(screen.getByLabelText('Previous note')).toHaveTextContent('Research rule')
+    expect(screen.getByText('Note removed')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply changes' }))
+    expect(setup.edits[0].schemaNodes[0]).toEqual({ id: 'title', name: 'title', type: 'string' })
+  })
+
+
+  it('renames the durable template from the schema/chat header', async () => {
     const onRenameSchema = vi.fn(async () => null)
     const setup = renderPanel({}, { schemaName: 'Places', onRenameSchema })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Rename schema Places' }))
-    fireEvent.change(screen.getByLabelText('Schema name for Places'), {
+    fireEvent.click(screen.getByRole('button', { name: 'Rename template Places' }))
+    fireEvent.change(screen.getByLabelText('Template name for Places'), {
       target: { value: 'Historic places' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Save schema name' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
 
     await waitFor(() =>
       expect(onRenameSchema).toHaveBeenCalledWith('Historic places'),
@@ -264,12 +307,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
       additions: [],
       issues: [],
     })
-    expect(requestSchemaEdit).toHaveBeenCalledWith(
-      modelContext,
-      'Update fields',
-      expect.any(AbortSignal),
-      expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
-    )
+
 
     const row = screen.getByText('title').closest('[role="listitem"]')!
     expect(within(row as HTMLElement).queryAllByText('string')).toHaveLength(0)
@@ -285,17 +323,17 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     const setup = renderPanel({ getRevision: loadRevision })
 
     chooseSchemaAction('History')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 1/ }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
     expect(await screen.findByText('historical_place')).toBeInTheDocument()
 
     expect(setup.events).toEqual(['load'])
     expect(setup.edits).toHaveLength(0)
     expect(loadRevision).toHaveBeenCalledWith('51000000-0000-4000-8004-000000000001')
     expect(screen.queryByRole('button', { name: '+ Add field' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Schema actions' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Template actions' })).not.toBeInTheDocument()
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Create Current Schema Revision' }),
+      screen.getByRole('button', { name: 'Create Current Template Revision' }),
     )
     await waitFor(() => expect(setup.edits).toHaveLength(1))
     expect(setup.events).toEqual(['load', 'flush', 'edit', 'flush'])
@@ -305,7 +343,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     })
     expect(screen.getByText('historical_year')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '+ Add field' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Schema actions' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Template actions' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Revision 1/ })).not.toBeInTheDocument()
   })
 
@@ -323,11 +361,11 @@ describe.sequential('SchemaPanel schema proposal review', () => {
 
     expect(screen.getByText('title')).toBeInTheDocument()
     // The footer's save status is a status region too.
-    expect(screen.getByText('Regenerating. The current saved schema remains available.').parentElement)
+    expect(screen.getByText('Regenerating. The current saved template remains available.').parentElement)
       .toHaveAttribute('role', 'status')
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
-    expect(screen.getByRole('menuitem', { name: 'Regenerate from the document…' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
+    expect(screen.queryByRole('menuitem', { name: 'Regenerate from the document…' })).not.toBeInTheDocument()
 
     await act(async () => {
       rejectGeneration(new Error('Model unavailable'))
@@ -336,9 +374,9 @@ describe.sequential('SchemaPanel schema proposal review', () => {
 
     expect(screen.getByText('title')).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent(
-      'Regeneration failed: Model unavailable The current saved schema is unchanged.',
+      'Regeneration failed: Model unavailable The current saved template is unchanged.',
     )
-    expect(screen.getByRole('menuitem', { name: 'Regenerate from the document…' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Edit title' })).toBeEnabled()
   })
 
   it('says what of the source an excerpted generation did not read', async () => {
@@ -356,61 +394,8 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     ).toBeVisible()
   })
 
-  it('regenerates from instructions edited in the Regenerate dialog', () => {
-    const onGenerateInstructions = vi.fn()
-    renderPanel({}, { showRegenerate: true, onGenerateInstructions })
 
-    chooseSchemaAction('Regenerate from the document…')
-    const dialog = screen.getByRole('dialog', { name: 'Regenerate from the document' })
 
-    const instruction = within(dialog).getByPlaceholderText(/Add a generation instruction/)
-    fireEvent.change(instruction, { target: { value: 'Focus on dates' } })
-    fireEvent.keyDown(instruction, { key: 'Enter' })
-    fireEvent.click(within(dialog).getByRole('button', { name: /Regenerate schema/ }))
-
-    expect(onGenerateInstructions).toHaveBeenCalledWith(
-      'Focus on dates\n\nField notes from the current schema:\n- title: Research rule',
-    )
-    expect(screen.queryByRole('dialog', { name: 'Regenerate from the document' })).not.toBeInTheDocument()
-    expect(screen.queryByPlaceholderText(/Add a generation instruction/)).not.toBeInTheDocument()
-  })
-
-  it('resets stale JSON when an external draft replaces the editor payload', async () => {
-    const setup = renderPanel()
-    fireEvent.click(screen.getByRole('button', { name: 'Code' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
-    const jsonEditor = screen.getAllByRole('textbox')[0]
-    expect((jsonEditor as HTMLTextAreaElement).value).toContain('"title"')
-
-    act(() => {
-      setup.schema.adoptDraft({
-        recordDescription: 'One replacement record.',
-        schemaNodes: historicalNodes,
-      })
-    })
-
-    await waitFor(() => expect(jsonEditor).not.toBeInTheDocument())
-    expect(screen.getByText('historical_place')).toBeVisible()
-  })
-
-  it('resets an uncommitted description on same-value external replacement', async () => {
-    const setup = renderPanel()
-    const description = screen.getByPlaceholderText(
-      'Describe the record this schema extracts…',
-    )
-    fireEvent.change(description, { target: { value: 'Uncommitted text' } })
-
-    act(() => {
-      setup.schema.adoptDraft({
-        recordDescription: 'One test record.',
-        schemaNodes: historicalNodes,
-      })
-    })
-
-    await waitFor(() =>
-      expect(description).toHaveValue('One test record.'),
-    )
-  })
 
   it('closes history without loading or flushing the current revision', () => {
     const getRevision = vi.fn()
@@ -425,7 +410,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     expect(screen.queryByRole('button', { name: /Revision 2/ })).not.toBeInTheDocument()
   })
 
-  it('keeps the current schema when loading or pre-creation flushing fails', async () => {
+  it('keeps the current template when loading or pre-creation flushing fails', async () => {
     const loadRevision = vi.fn(async () => { throw new Error('Load failed') })
     const setup = renderPanel({ getRevision: loadRevision })
 
@@ -444,7 +429,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     fireEvent.click(screen.getByRole('button', { name: /Revision 1/ }))
     await screen.findByText('historical_place')
     fireEvent.click(
-      screen.getByRole('button', { name: 'Create Current Schema Revision' }),
+      screen.getByRole('button', { name: 'Create Current Template Revision' }),
     )
     expect(await screen.findByRole('alert')).toHaveTextContent('Save current failed')
     expect(failingSetup.events).toEqual(['load', 'flush'])
@@ -467,7 +452,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     fireEvent.click(screen.getByRole('button', { name: /Revision 1/ }))
     await screen.findByText('historical_place')
     fireEvent.click(
-      screen.getByRole('button', { name: 'Create Current Schema Revision' }),
+      screen.getByRole('button', { name: 'Create Current Template Revision' }),
     )
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Append failed')
@@ -477,44 +462,59 @@ describe.sequential('SchemaPanel schema proposal review', () => {
       schemaNodes: historicalNodes,
     })
     expect(screen.getByText('historical_place')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '+ Add field' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Close preview' }))
-    expect(screen.getByText('title')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '+ Add field' })).toBeInTheDocument()
+    expect(setup.schema.snapshot().draft?.schemaNodes).toEqual(historicalNodes)
+    expect(screen.queryByRole('button', { name: 'Close preview' })).not.toBeInTheDocument()
   })
 
-  it('shows the description button for a leaf field and accumulates its notes', () => {
+  it('shows the description button for a leaf field and accumulates its notes', async () => {
     const setup = renderPanel()
-    const row = screen.getByRole('listitem', { name: 'title' })
-    fireEvent.click(within(row).getByRole('button', { name: /^Add note to / }))
-
-    // The row's note line and the open form's list both show the existing note.
-    expect(screen.getAllByText('Research rule')).toHaveLength(2)
-    const input = screen.getByPlaceholderText('Add another note…')
-    expect(input).toHaveValue('')
-
-    fireEvent.change(input, { target: { value: 'Second note' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-
-    expect(setup.schema.snapshot().draft?.schemaNodes[0]).toMatchObject({
-      id: 'title',
-      description: 'Research rule\nSecond note',
-    })
-    // The popover stays open with a cleared input, ready for another note.
-    expect(screen.getByPlaceholderText('Add another note…')).toHaveValue('')
-    expect(screen.getByText('Second note')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Add note to title' }))
+    const editor = screen.getByRole('textbox', { name: 'Field notes' })
+    expect(editor).toHaveFocus()
+    expect(editor).toHaveValue('Research rule')
+    fireEvent.change(editor, { target: { value: 'Research rule\nSecond note' } })
+    expect(setup.edits).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(setup.schema.snapshot().draft?.schemaNodes[0].description).toBe('Research rule\nSecond note')
   })
 
-  it('clears every accumulated note on a field in one action', () => {
-    const setup = renderPanel()
-    const row = screen.getByRole('listitem', { name: 'title' })
-    fireEvent.click(within(row).getByRole('button', { name: /^Add note to / }))
-    fireEvent.click(screen.getByTitle('Clear all notes'))
-    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+  it('keeps a suggested note through name and type edits until its text changes', () => {
+    const setup = renderPanel({ panelNodes: [{
+      id: 'title', name: 'title', type: 'string', description: 'Suggested note', descriptionSource: 'suggested',
+    }] })
+    const field = () => setup.schema.snapshot().draft!.schemaNodes[0]
+    const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
-    expect(setup.schema.snapshot().draft?.schemaNodes[0]).toMatchObject({
-      id: 'title',
-      description: undefined,
-    })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit title' }))
+    fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'heading' } })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Field type' }), { target: { value: 'number' } })
+    save()
+    expect(field()).toMatchObject({ name: 'heading', type: 'number', descriptionSource: 'suggested' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add note to heading' }))
+    expect(screen.getByRole('textbox', { name: 'Field notes' })).toHaveValue('Suggested note')
+    save()
+    expect(field().descriptionSource).toBe('suggested')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add note to heading' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Field notes' }), { target: { value: 'Researcher note' } })
+    save()
+    expect(field().description).toBe('Researcher note')
+    expect(field()).not.toHaveProperty('descriptionSource')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add note to heading' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Field notes' }), { target: { value: '   ' } })
+    save()
+    expect(field()).not.toHaveProperty('description')
+  })
+
+  it('clears every accumulated note on a field in one action', async () => {
+    const setup = renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: 'Add note to title' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Field notes' }), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(setup.schema.snapshot().draft?.schemaNodes[0].description).toBeUndefined()
   })
 
   it('applies an inline edit at arbitrary nesting depth', () => {
@@ -558,7 +558,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
       }
 
       expect(screen.queryByPlaceholderText('field_name')).not.toBeInTheDocument()
-      expect(within(screen.getByRole('list', { name: 'Schema fields' })).getAllByRole('listitem')
+      expect(within(screen.getByRole('list', { name: 'Template fields' })).getAllByRole('listitem')
         .map((row) => row.getAttribute('aria-label'))).toEqual(['title', 'gender'])
       expect(setup.edits).toHaveLength(0)
       expect(setup.schema.snapshot().draft?.schemaNodes).toEqual(nodes)
@@ -747,24 +747,16 @@ describe.sequential('SchemaPanel schema proposal review', () => {
   })
 
   it('preserves repetition when a field is dragged into a scalar array', async () => {
-    const setup = renderPanel({ panelNodes: [
-      { id: 'dates', name: 'dates', type: 'array', itemType: 'date' },
-      { id: 'title', name: 'title', type: 'string' },
-    ] })
-    const titleRow = screen.getByText('title').closest<HTMLElement>('[role="listitem"]')!
-    const datesRow = screen.getByText('dates').closest<HTMLElement>('[role="listitem"]')!
-
-    fireEvent.mouseDown(titleRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
-    fireEvent.mouseEnter(datesRow)
-    fireEvent.mouseUp(window)
-
-    await waitFor(() => expect(setup.edits).toHaveLength(1))
-    expect(nodesToTemplate(setup.edits[0].schemaNodes)).toEqual({
-      dates: [{ title: 'string' }],
-    })
+    const setup = renderPanel({ panelNodes: [{ id: 'dates', name: 'dates', type: 'array', itemType: 'date' }, { id: 'title', name: 'title', type: 'string' }] })
+    const title = screen.getByRole('listitem', { name: 'title' })
+    fireEvent.mouseDown(title.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseEnter(screen.getByRole('listitem', { name: 'dates' }))
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
+    expect(setup.edits).toHaveLength(0)
+    expect(setup.schema.snapshot().draft?.schemaNodes[0]).toMatchObject({ type: 'array', itemType: 'date' })
   })
 
-  it('preserves the complete schema when a nested field is moved into a sibling array', async () => {
+  it('preserves the complete template when a nested field is moved into a sibling array', async () => {
     const original: SchemaNode[] = [
       { id: 'grave', name: 'grave', type: 'object', children: [
         { id: 'year', name: 'year', type: 'integer' },
@@ -779,9 +771,9 @@ describe.sequential('SchemaPanel schema proposal review', () => {
 
     const movedRow = screen.getByText('new_field').closest<HTMLElement>('[role="listitem"]')!
     const skeletonRow = screen.getByText('skeleton').closest<HTMLElement>('[role="listitem"]')!
-    fireEvent.mouseDown(movedRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseDown(movedRow.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
     fireEvent.mouseEnter(skeletonRow)
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
 
     await waitFor(() => expect(setup.edits).toHaveLength(1))
     expect(nodesToTemplate(setup.edits[0].schemaNodes)).toEqual({
@@ -796,7 +788,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     })
   })
 
-  it('does not truncate the schema when a group is dropped into its own contents', async () => {
+  it('does not truncate the template when a group is dropped into its own contents', async () => {
     const original: SchemaNode[] = [
       { id: 'grave', name: 'grave', type: 'object', children: [
         { id: 'year', name: 'year', type: 'integer' },
@@ -808,15 +800,30 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     const yearRow = screen.getByText('year').closest<HTMLElement>('[role="listitem"]')!
     const nestedSlot = yearRow.parentElement!.firstElementChild!
 
-    fireEvent.mouseDown(graveRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseDown(graveRow.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
     fireEvent.mouseEnter(nestedSlot)
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Cannot move field into its own contents.')
     expect(setup.edits).toHaveLength(0)
     expect(screen.getByText('grave')).toBeInTheDocument()
     expect(screen.getByText('year')).toBeInTheDocument()
     expect(screen.getByText('new_field')).toBeInTheDocument()
+  })
+
+  it('re-renders nothing for a mouse move while no field is dragged', async () => {
+    const setup = setupController()
+    const onRender = vi.fn()
+    render(
+      <Profiler id="schema" onRender={onRender}>
+        <EditorFixture schema={setup.schema} onClearDraft={() => setup.schema.reset()} sourceDocumentName="test.pdf" />
+      </Profiler>,
+    )
+    await act(async () => {})
+    const commits = onRender.mock.calls.length
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 20 })
+    fireEvent.mouseMove(window, { clientX: 30, clientY: 40 })
+    expect(onRender).toHaveBeenCalledTimes(commits)
   })
 
   it('a drag from the slot above an open group into its header drops the field into the group', async () => {
@@ -828,13 +835,13 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     const graveRow = screen.getByRole('listitem', { name: 'grave' })
     const slot = graveRow.previousElementSibling!
 
-    fireEvent.mouseDown(titleRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseDown(titleRow.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
     fireEvent.mouseMove(window, { clientX: 0, clientY: 26 })
     pointerMove(titleRow, slot)
     fireEvent.mouseMove(window, { clientX: 0, clientY: 36 })
     pointerMove(slot, graveRow)
     expect(within(graveRow).getByText('into grave')).toBeInTheDocument()
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
 
     await waitFor(() => expect(setup.edits).toHaveLength(1))
     expect(setup.edits[0].schemaNodes).toStrictEqual([
@@ -855,7 +862,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     const widthRow = screen.getByRole('listitem', { name: 'width' })
     const graveRow = screen.getByRole('listitem', { name: 'grave' })
 
-    fireEvent.mouseDown(titleRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 100 })
+    fireEvent.mouseDown(titleRow.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 100 })
     fireEvent.mouseMove(window, { clientX: 0, clientY: 70 })
     pointerMove(titleRow, widthRow)
     // A scalar under the pointer is still a target that would become a group (unchanged).
@@ -864,7 +871,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     pointerMove(widthRow, graveRow)
     expect(within(graveRow).getByText('into grave')).toBeInTheDocument()
     expect(within(widthRow).queryByText('into width')).not.toBeInTheDocument()
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
 
     await waitFor(() => expect(setup.edits).toHaveLength(1))
     expect(setup.edits[0].schemaNodes).toStrictEqual([
@@ -901,11 +908,11 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     const titleRows = screen.getAllByText('title').map((label) => label.closest<HTMLElement>('[role="listitem"]')!)
     const groupRow = screen.getByText('group').closest<HTMLElement>('[role="listitem"]')!
 
-    fireEvent.mouseDown(titleRows.at(-1)!.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseDown(titleRows.at(-1)!.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
     fireEvent.mouseEnter(groupRow)
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('Cannot move field: a sibling field already uses “title”.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Cannot move field')
     expect(setup.edits).toHaveLength(0)
   })
 
@@ -918,9 +925,9 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     const yearRow = screen.getByText('year').closest<HTMLElement>('[role="listitem"]')!
     const placeRow = screen.getByText('place').closest<HTMLElement>('[role="listitem"]')!
 
-    fireEvent.mouseDown(yearRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseDown(yearRow.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
     fireEvent.mouseEnter(placeRow)
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
 
     await waitFor(() => expect(setup.edits).toHaveLength(1))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
@@ -952,7 +959,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
 
   it('shows one row per node, mixed counts, metadata reach, and applies atomically', async () => {
     const setup = renderPanel()
-    const input = await send({
+    await send({
       status: 'proposed',
       fields: {
         title: { name: 'heading', type: 'number', removed: false },
@@ -965,7 +972,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     expect(screen.getAllByText('heading')).toHaveLength(1)
     expect(screen.getAllByText('title')).toHaveLength(1)
     expect(screen.getByText('number')).toBeInTheDocument()
-    expect(input).toBeDisabled()
+    expect(setup.schema.snapshot().editingBlockedReason).toContain('pending proposal')
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Accept change to heading' }))
 
@@ -983,32 +990,11 @@ describe.sequential('SchemaPanel schema proposal review', () => {
 
   it('keeps a chat proposal when the mutation gate rejects it', async () => {
     const setup = renderPanel()
-    await send({
-      status: 'proposed',
-      fields: {
-        title: { name: 'heading', type: 'string', removed: false },
-        gender: { name: 'gender', type: 'string', removed: false },
-      },
-      additions: [],
-      issues: [],
-    })
-    setup.schema.commit = vi.fn(() => ({
-      ok: false as const,
-      reason: 'duplicate-name' as const,
-      duplicateName: 'heading',
-    }))
-
+    await send({ status: 'proposed', fields: { title: { name: 'heading', type: 'string', removed: false }, gender: { name: 'heading', type: 'string', removed: false } }, additions: [], issues: [] })
     fireEvent.click(screen.getByRole('button', { name: 'Apply changes' }))
-
-    expect(
-      screen.getByText(
-        'Cannot apply the proposal: a sibling field already uses “heading”.',
-      ),
-    ).toBeVisible()
-    expect(
-      screen.getByRole('button', { name: 'Apply changes' }),
-    ).toBeVisible()
     expect(setup.edits).toHaveLength(0)
+    expect(screen.getByRole('button', { name: 'Discard' })).toBeInTheDocument()
+    expect(setup.schema.snapshot().useBlockedReason).toContain('pending proposal')
   })
 
   it('explains an unresolved change created by selective acceptance', async () => {
@@ -1169,7 +1155,7 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     expect(screen.getByText('leaf')).toBeInTheDocument()
   })
 
-  it('discards the proposal without changing the schema', async () => {
+  it('discards the proposal without changing the template', async () => {
     const setup = renderPanel()
     await send({
       status: 'proposed',
@@ -1188,294 +1174,35 @@ describe.sequential('SchemaPanel schema proposal review', () => {
     expect(setup.edits).toHaveLength(0)
   })
 
-  it('discards a chat response when the schema changed while the request was running', async () => {
-    let resolveResponse!: (response: SchemaEditResponse) => void
-    requestSchemaEdit.mockReturnValueOnce(new Promise<SchemaEditResponse>((resolve) => {
-      resolveResponse = resolve
-    }))
-    const setup = renderPanel()
-    const chatInput = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(chatInput, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(chatInput, { key: 'Enter' })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit title' }))
-    fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'heading' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-
-    await act(async () => resolveResponse({
-      status: 'proposed',
-      fields: {
-        title: { name: 'title', type: 'string', removed: false },
-        gender: { name: 'gender', type: 'string', removed: false },
-      },
-      additions: [],
-      issues: [],
-    }))
-
-    expect(await screen.findByText('Schema changed while the request was running. Send the request again.')).toBeInTheDocument()
-    expect(screen.getByText('heading')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Apply changes' })).not.toBeInTheDocument()
-    expect(setup.edits[0].schemaNodes[0]).toEqual({ ...nodes[0], name: 'heading' })
-  })
-
-  it('discards a chat response when only the record description changed', async () => {
-    let resolveResponse!: (response: SchemaEditResponse) => void
-    requestSchemaEdit.mockReturnValueOnce(new Promise<SchemaEditResponse>((resolve) => {
-      resolveResponse = resolve
-    }))
-    const setup = renderPanel()
-    const chatInput = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(chatInput, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(chatInput, { key: 'Enter' })
-
-    const description = screen.getByPlaceholderText(
-      'Describe the record this schema extracts…',
-    )
-    fireEvent.change(description, { target: { value: 'One revised record.' } })
-    fireEvent.blur(description)
-
-    await act(async () => resolveResponse({
-      status: 'proposed',
-      fields: {
-        title: { name: 'heading', type: 'string', removed: false },
-        gender: { name: 'gender', type: 'string', removed: false },
-      },
-      additions: [],
-      issues: [],
-    }))
-
-    expect(await screen.findByText('Schema changed while the request was running. Send the request again.')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Apply changes' })).not.toBeInTheDocument()
-    expect(setup.edits.at(-1)?.recordDescription).toBe('One revised record.')
-    expect(screen.getByText('title')).toBeInTheDocument()
-  })
 
   it('discards a proposal when the record description changes during review', async () => {
     const setup = renderPanel()
-    await send({
-      status: 'proposed',
-      fields: {
-        title: { name: 'heading', type: 'string', removed: false },
-        gender: { name: 'gender', type: 'string', removed: false },
-      },
-      additions: [],
-      issues: [],
-    })
-
-    const description = screen.getByPlaceholderText(
-      'Describe the record this schema extracts…',
-    )
-    fireEvent.change(description, { target: { value: 'One revised record.' } })
-    fireEvent.blur(description)
-    fireEvent.click(screen.getByRole('button', { name: 'Apply changes' }))
-
-    expect(await screen.findByText('Schema changed during review. The proposal was discarded.')).toBeInTheDocument()
-    expect(setup.edits).toHaveLength(1)
-    expect(setup.edits[0].recordDescription).toBe('One revised record.')
-    expect(setup.edits[0].schemaNodes).toEqual(nodes)
-    expect(screen.getByText('title')).toBeInTheDocument()
-  })
-
-  it('names the chat stop control and cancels it from the keyboard', async () => {
-    requestSchemaEdit.mockImplementationOnce((_context, _message, signal) =>
-      new Promise<SchemaEditResponse>((_resolve, reject) => {
-        if (signal.aborted) {
-          reject(new DOMException('Aborted', 'AbortError'))
-          return
-        }
-        signal.addEventListener('abort', () => {
-          reject(new DOMException('Aborted', 'AbortError'))
-        })
-      }),
-    )
-    renderPanel()
-    const chatInput = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(chatInput, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(chatInput, { key: 'Enter' })
-
-    const stop = await screen.findByRole('button', {
-      name: 'Stop schema edit request',
-    })
-    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledTimes(1))
-    stop.focus()
-    expect(stop).toHaveFocus()
-    fireEvent.click(stop)
-
-    expect(await screen.findByText('Cancelled.')).toBeInTheDocument()
-    expect(screen.getByPlaceholderText('Describe a change to the schema…')).toBeEnabled()
-  })
-
-  it('a reloaded panel shows a running operation with its instruction, and Stop cancels it', async () => {
-    const running: ModelOperation = {
-      kind: 'generation', workflowId: 'suggestion:51000000-0000-4000-8009-0000000000f1', operationId: '51000000-0000-4000-8009-0000000000f1',
-      status: 'RUNNING', instruction: 'Catalog entries', createdAt: '2026-09-26T10:00:00.000Z', failure: null, baseSchemaRevisionId: null, template: null, sourceCoverage: null,
-    }
-    listModelOperations.mockResolvedValueOnce([running])
-    renderPanel({ durableScope: true })
-
-    expect(await screen.findByText('Still working on an earlier request: “Catalog entries”')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Stop earlier request “Catalog entries”' }))
-
-    await waitFor(() => expect(deleteModelOperation).toHaveBeenCalledExactlyOnceWith(running.workflowId))
-    expect(listModelOperations).toHaveBeenCalledExactlyOnceWith(
-      { projectContextId: modelContext.projectContextId, extractionSchemaId: modelContext.extractionSchemaId },
-      expect.any(AbortSignal),
-    )
-  })
-
-  it('a reloaded panel before its first schema shows the running first generation with a Stop', async () => {
-    const running: ModelOperation = {
-      kind: 'generation', workflowId: 'suggestion:51000000-0000-4000-8009-0000000000f3', operationId: '51000000-0000-4000-8009-0000000000f3',
-      status: 'RUNNING', instruction: 'First catalog', createdAt: '2026-09-26T10:00:00.000Z', failure: null, baseSchemaRevisionId: null, template: null, sourceCoverage: null,
-    }
-    listModelOperations.mockResolvedValueOnce([running])
-    renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-
-    expect(await screen.findByText('Still working on an earlier request: “First catalog”')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Stop earlier request “First catalog”' }))
-    await waitFor(() => expect(deleteModelOperation).toHaveBeenCalledExactlyOnceWith(running.workflowId))
-  })
-
-  it('a reloaded panel with a running edit opens the conversation; collapsed, a mark on the composer brings it back', async () => {
-    const running: ModelOperation = {
-      kind: 'proposal', workflowId: 'edit:51000000-0000-4000-8009-0000000000f4', operationId: '51000000-0000-4000-8009-0000000000f4',
-      status: 'RUNNING', instruction: 'Rename title to heading', createdAt: '2026-09-26T10:00:00.000Z', failure: null,
-      baseSchemaRevisionId: modelContext.schemaRevisionId, response: null,
-    }
-    listModelOperations.mockResolvedValueOnce([running])
-    renderPanel({ durableScope: true })
-
-    const row = 'Still working on an earlier request: “Rename title to heading”'
-    expect(within(await screen.findByRole('region', { name: 'Conversation' })).getByText(row)).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse conversation' }))
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'An earlier request is still running' }))
-    expect(within(screen.getByRole('region', { name: 'Conversation' })).getByText(row)).toBeInTheDocument()
-  })
-
-  it("a restored proposal reopens the review bar and replays onto the base revision's nodes", async () => {
-    const restored: ModelOperation = {
-      kind: 'proposal', workflowId: 'edit:51000000-0000-4000-8009-0000000000f2', operationId: '51000000-0000-4000-8009-0000000000f2',
-      status: 'SUCCEEDED', instruction: 'Rename title to heading', createdAt: '2026-09-26T10:00:00.000Z', failure: null,
-      baseSchemaRevisionId: modelContext.schemaRevisionId,
-      response: { status: 'proposed', fields: { title: { name: 'heading', type: 'string', removed: false } }, additions: [], issues: [] },
-    }
-    listModelOperations.mockResolvedValueOnce([restored])
-    const setup = renderPanel({ durableScope: true })
-
-    const apply = await screen.findByRole('button', { name: 'Apply changes' })
-    expect(screen.getByText('Reopened the proposal for “Rename title to heading”.')).toBeInTheDocument()
-    fireEvent.click(apply)
-
-    await waitFor(() => expect(setup.edits).toHaveLength(1))
-    expect(setup.edits[0]!.schemaNodes.map((node) => node.name)).toEqual(['heading', 'gender'])
-    expect(requestSchemaEdit).not.toHaveBeenCalled()
-  })
-
-  it('Stop on a running edit cancels edit:<operationId> on the server and says Cancelled.', async () => {
-    requestSchemaEdit.mockImplementationOnce((_context, _message, signal) =>
-      new Promise<SchemaEditResponse>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
-      }),
-    )
-    deleteModelOperation.mockResolvedValueOnce(undefined)
-    renderPanel()
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    const stop = await screen.findByRole('button', { name: 'Stop schema edit request' })
-    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
-    const operationId = requestSchemaEdit.mock.calls[0]![3] as string
-
-    fireEvent.click(stop)
-
-    expect(await screen.findByText('Cancelled.')).toBeInTheDocument()
-    expect(deleteModelOperation).toHaveBeenCalledExactlyOnceWith(`edit:${operationId}`)
-  })
-
-  it('Stop whose server cancel fails still stops waiting, and says the request may still be running', async () => {
-    requestSchemaEdit.mockImplementationOnce((_context, _message, signal) =>
-      new Promise<SchemaEditResponse>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
-      }),
-    )
-    deleteModelOperation.mockRejectedValueOnce(new Error('503'))
-    renderPanel()
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    const stop = await screen.findByRole('button', { name: 'Stop schema edit request' })
-    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
-
-    fireEvent.click(stop)
-
-    expect(await screen.findByText('Cancelled.')).toBeInTheDocument()
-    expect(await screen.findByText('The request could not be stopped on the server; it may still be running and will show as an earlier request after a reload.')).toBeInTheDocument()
-    expect(input).toBeEnabled()
-  })
-
-  it('unmounting during an edit cancels nothing on the server', async () => {
-    requestSchemaEdit.mockImplementationOnce(() => new Promise<SchemaEditResponse>(() => undefined))
-    renderPanel()
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
-    const signal = requestSchemaEdit.mock.calls[0]![2] as AbortSignal
-
-    cleanup()
-
-    expect(signal.aborted).toBe(true)
-    expect(deleteModelOperation).not.toHaveBeenCalled()
-  })
-
-  it('cancels a schema edit request when the panel unmounts', async () => {
-    requestSchemaEdit.mockImplementationOnce(() =>
-      new Promise<SchemaEditResponse>(() => undefined),
-    )
-    renderPanel()
-    const input = screen.getByPlaceholderText(
-      'Describe a change to the schema…',
-    )
-    fireEvent.change(input, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
-    const signal = requestSchemaEdit.mock.calls[0]![2] as AbortSignal
-    expect(signal.aborted).toBe(false)
-
-    cleanup()
-
-    expect(signal.aborted).toBe(true)
-  })
-  it.each([
-    [{ status: 'refused', message: 'Duplicate field paths: title' } as const, 'Request refused: Duplicate field paths: title'],
-    [{ status: 'failed', message: 'Schema edit generation failed.' } as const, 'Request failed: Schema edit generation failed.'],
-    [{
-      status: 'proposed',
-      fields: {
-        title: { name: 'title', type: 'string', removed: false },
-        gender: { name: 'gender', type: 'string', removed: false },
-      },
-      additions: [],
-      issues: [],
-    } as const, 'Proposal checked every field: 0 changes proposed.'],
-  ])('reports non-review outcome without inventing intent', async (response, message) => {
-    const setup = renderPanel()
-    requestSchemaEdit.mockResolvedValueOnce(response)
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Check fields' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-
-    expect(await screen.findByText(message)).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Apply changes' })).not.toBeInTheDocument()
+    await send({ status: 'proposed', fields: { title: { name: 'heading', type: 'string', removed: false }, gender: { name: 'gender', type: 'string', removed: false } }, additions: [], issues: [] })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+    expect(setup.schema.snapshot().input).toBeNull()
     expect(setup.edits).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+    expect(screen.getByRole('textbox', { name: 'What one record is' })).toHaveValue('One test record.')
   })
+
+
+
+
+
+
+
+
+
+
+
 
 })
 
 
 describe('SchemaPanel conflict recovery', () => {
-  it('lets the researcher reload the winning Current Schema Revision', async () => {
+  it('lets the researcher reload the winning Current Template Revision', async () => {
     const acknowledged: AcknowledgedSchemaRevision = {
       schemaRevisionId: '51000000-0000-4000-8004-000000000001',
       extractionSchemaId: '51000000-0000-4000-8003-000000000001',
@@ -1506,6 +1233,8 @@ describe('SchemaPanel conflict recovery', () => {
     }
     const listeners = new Set<() => void>()
     const persistence: SchemaEditorPersistence = {
+    ...testSchemaPersistence(),
+      ...testSchemaPersistence(),
       edit: () => undefined,
       saveState: () => saveState,
       reloadCurrent: () => {
@@ -1530,7 +1259,7 @@ describe('SchemaPanel conflict recovery', () => {
       initialDraft: saveState.draft,
     })
     render(
-      <SchemaPanel
+      <EditorFixture
         schema={schema}
         onClearDraft={() => undefined}
         sourceDocumentName="test.pdf"
@@ -1539,7 +1268,7 @@ describe('SchemaPanel conflict recovery', () => {
 
     fireEvent.click(
       screen.getByRole('button', {
-        name: 'Reload Current Schema Revision',
+        name: 'Reload Current Template Revision',
       }),
     )
 
@@ -1549,67 +1278,185 @@ describe('SchemaPanel conflict recovery', () => {
       winning.schemaRevisionId,
     )
   })
+
+  it('reloads via reloadFromServer, prevents double clicks, and shows server errors without unhandled rejections', async () => {
+    const acknowledged: AcknowledgedSchemaRevision = {
+      schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+      extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+      revisionNumber: 1,
+      recordDescription: 'One mine record.',
+      recordScope: 'document',
+      schemaNodes: [{ id: 'mine', name: 'mine', type: 'string' }],
+    }
+    const winning: SchemaRevision = {
+      ...acknowledged,
+      schemaRevisionId: '51000000-0000-4000-8004-000000000002',
+      revisionNumber: 2,
+      origin: 'researcher-edit',
+      createdAt: '2026-08-01T12:01:00.000Z',
+      stabilisedAt: null,
+      recordDescription: 'One rival record.',
+      schemaNodes: [{ id: 'rival', name: 'rival', type: 'string' }],
+    }
+    let saveState: SchemaSaveState = {
+      status: 'conflict',
+      acknowledged,
+      draft: {
+        recordDescription: acknowledged.recordDescription,
+        schemaNodes: acknowledged.schemaNodes,
+      },
+      recordScope: acknowledged.recordScope,
+      currentRevision: winning,
+    }
+    const listeners = new Set<() => void>()
+    const fetchCurrent = vi.fn<NonNullable<SchemaEditorPersistence['fetchCurrent']>>()
+    const pendingFetch = Promise.withResolvers<{ revision: SchemaRevision; name?: string | null } | null>()
+    fetchCurrent.mockReturnValueOnce(pendingFetch.promise)
+    const persistence: SchemaEditorPersistence = {
+      ...testSchemaPersistence(),
+      edit: () => undefined,
+      saveState: () => saveState,
+      fetchCurrent,
+      reloadCurrent: (fresh) => {
+        const target = fresh ?? winning
+        saveState = {
+          status: 'saved',
+          acknowledged: target,
+          draft: {
+            recordDescription: target.recordDescription,
+            schemaNodes: target.schemaNodes,
+          },
+          recordScope: target.recordScope,
+        }
+        for (const listener of listeners) listener()
+        return target
+      },
+      onChange: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+    const schema = createSchemaEditorController(persistence, {
+      initialDraft: saveState.draft,
+    })
+    render(
+      <EditorFixture
+        schema={schema}
+        onClearDraft={() => undefined}
+        sourceDocumentName="test.pdf"
+      />,
+    )
+
+    const reloadButton = screen.getByRole('button', {
+      name: 'Reload Current Template Revision',
+    })
+    fireEvent.click(reloadButton)
+    expect(reloadButton).toBeDisabled()
+    expect(reloadButton).toHaveTextContent('Reloading…')
+    fireEvent.click(reloadButton)
+    expect(fetchCurrent).toHaveBeenCalledOnce()
+
+    await act(async () => {
+      pendingFetch.reject(new Error('Server unavailable (500).'))
+    })
+    expect(await screen.findByText('Server unavailable (500).')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Reload Current Template Revision' })).toBeEnabled()
+
+    fetchCurrent.mockResolvedValueOnce({ revision: winning })
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Current Template Revision' }))
+    await waitFor(() => expect(screen.getByText('rival')).toBeVisible())
+    expect(screen.queryByText('Server unavailable (500).')).not.toBeInTheDocument()
+  })
+
+  it('renders Reload button in SchemaSaveStatus on conflict when onReload is provided', () => {
+    const onReload = vi.fn()
+    const acknowledged: AcknowledgedSchemaRevision = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      recordDescription: 'One.',
+      recordScope: 'document',
+      schemaNodes: [],
+    }
+    render(
+      <SchemaSaveStatus
+        save={{
+          status: 'conflict',
+          acknowledged,
+          draft: { recordDescription: 'One.', schemaNodes: [] },
+          recordScope: 'document',
+          currentRevision: acknowledged as SchemaRevision,
+        }}
+        onRetry={vi.fn()}
+        onReload={onReload}
+      />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('Not saved: the template changed elsewhere')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    expect(onReload).toHaveBeenCalledOnce()
+  })
 })
 
-describe('SchemaPanel clear current schema', () => {
-  it('requires confirmation before resetting the schema', () => {
+describe('SchemaPanel clear current template', () => {
+  it('requires confirmation before resetting the template', () => {
     const onClearDraft = vi.fn(async () => {})
     renderPanel({}, { onClearDraft })
 
-    chooseSchemaAction('Clear schema')
-    expect(screen.getByText('Clear current schema?')).toBeInTheDocument()
+    chooseSchemaAction('Clear template')
+    expect(screen.getByText('Clear current template?')).toBeInTheDocument()
     expect(onClearDraft).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-    expect(screen.queryByText('Clear current schema?')).not.toBeInTheDocument()
+    expect(screen.queryByText('Clear current template?')).not.toBeInTheDocument()
     expect(onClearDraft).not.toHaveBeenCalled()
   })
 
   it('closes an armed clear confirmation when the draft is replaced', async () => {
     const setup = renderPanel()
-    chooseSchemaAction('Clear schema')
-    expect(screen.getByText('Clear current schema?')).toBeInTheDocument()
+    chooseSchemaAction('Clear template')
+    expect(screen.getByText('Clear current template?')).toBeInTheDocument()
 
     act(() => {
-      setup.schema.adoptDraft({
+      setup.schema.replaceDraft({
         recordDescription: 'One replacement record.',
         schemaNodes: historicalNodes,
-      })
+      }, 'replacement')
     })
 
     await waitFor(() =>
       expect(
-        screen.queryByText('Clear current schema?'),
+        screen.queryByText('Clear current template?'),
       ).not.toBeInTheDocument(),
     )
     expect(screen.getByText('historical_place')).toBeVisible()
   })
 
-  it('clears local schema state after the workspace accepts the reset', async () => {
+  it('clears local template state after the workspace accepts the reset', async () => {
     const setup = renderPanel()
     const onClearDraft = vi.fn(async () => {
       await setup.schema.reset()
     })
     cleanup()
-    render(<SchemaPanel
+    render(<EditorFixture
       schema={setup.schema}
       onClearDraft={onClearDraft}
       sourceDocumentName="test.pdf"
     />)
 
-    chooseSchemaAction('Clear schema')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current schema' })).getByRole('button', { name: 'Clear schema' }))
+    chooseSchemaAction('Clear template')
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current template' })).getByRole('button', { name: 'Clear template' }))
 
     expect(onClearDraft).toHaveBeenCalledTimes(1)
     await waitFor(() => expect(setup.schema.snapshot().draft).toBeNull())
     await waitFor(() =>
-      expect(screen.queryByText('Clear current schema?')).not.toBeInTheDocument(),
+      expect(screen.queryByText('Clear current template?')).not.toBeInTheDocument(),
     )
     expect(screen.queryByText(nodes[0].name)).not.toBeInTheDocument()
-    expect(screen.getByText('No schema yet')).toBeInTheDocument()
+    expect(screen.getByText('No template yet')).toBeInTheDocument()
   })
 
-  it('clears a history failure after a successful schema reset', async () => {
+  it('clears a history failure after a successful template reset', async () => {
     const setup = renderPanel({
       getRevision: async () => {
         throw new Error('Load failed')
@@ -1619,45 +1466,30 @@ describe('SchemaPanel clear current schema', () => {
     fireEvent.click(screen.getByRole('button', { name: /Revision 1/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Load failed')
 
-    chooseSchemaAction('Clear schema')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current schema' })).getByRole('button', { name: 'Clear schema' }))
+    chooseSchemaAction('Clear template')
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current template' })).getByRole('button', { name: 'Clear template' }))
 
     await waitFor(() => expect(setup.schema.snapshot().draft).toBeNull())
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByText('No schema yet')).toBeVisible()
+    expect(screen.getByText('No template yet')).toBeVisible()
   })
 
-  it('keeps the editor when the workspace cannot flush the schema', async () => {
+  it('keeps the editor when the workspace cannot flush the template', async () => {
     const onClearDraft = vi.fn(async () => {
-      throw new Error('The Current Schema Revision has changed.')
+      throw new Error('The Current Template Revision has changed.')
     })
     renderPanel({}, { onClearDraft })
 
-    chooseSchemaAction('Clear schema')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current schema' })).getByRole('button', { name: 'Clear schema' }))
+    chooseSchemaAction('Clear template')
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current template' })).getByRole('button', { name: 'Clear template' }))
 
     await waitFor(() => expect(onClearDraft).toHaveBeenCalledTimes(1))
-    expect(screen.getByText('Clear current schema?')).toBeInTheDocument()
+    expect(screen.getByText('Clear current template?')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Edit title' })).toBeInTheDocument()
   })
 })
 
-describe('schema header (redesign §5)', () => {
-  it('names the schema in the heading, switches Fields and Code, and offers the actions menu', () => {
-    renderPanel({}, {
-      schemaName: 'Places',
-      onRenameSchema: vi.fn(async () => null),
-      showRegenerate: true,
-      onGenerateInstructions: vi.fn(),
-    })
-    expect(screen.getByRole('heading', { level: 2 })).toHaveAccessibleName('Places')
-    expect(screen.queryByText('Extraction Schema')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Code' }))
-    expect(screen.getByText(/"_description": "One test record\."/)).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
-    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual(
-      ['Import from Excel codebook…', 'Edit as code', 'History', 'Regenerate from the document…', 'Clear schema'])
-  })
+describe('template header (redesign §5)', () => {
 
   it('the actions menu opens the import dialog', () => {
     renderPanel({ durableScope: true })
@@ -1666,32 +1498,16 @@ describe('schema header (redesign §5)', () => {
     expect(screen.getByRole('dialog', { name: 'Import from Excel codebook' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog', { name: 'Import from Excel codebook' })).not.toBeInTheDocument()
-
-    cleanup()
-    renderPanel({ durableScope: true, noSchema: true }, { schemaName: null })
-    fireEvent.click(screen.getByRole('button', { name: 'Import from Excel codebook…' }))
-    expect(screen.getByRole('dialog', { name: 'Import from Excel codebook' })).toBeInTheDocument()
   })
 
-  it('the import action is disabled without a project to import into', () => {
-    const setup = renderPanel()
-    expect(setup.schema.operationScope()).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
-    expect(screen.getByRole('menuitem', { name: 'Import from Excel codebook…' })).toBeDisabled()
 
-    cleanup()
-    const empty = renderPanel({ noSchema: true }, { schemaName: null })
-    expect(empty.schema.operationScope()).toBeNull()
-    expect(screen.getByRole('heading', { name: 'No schema yet' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Import from Excel codebook…' })).toBeDisabled()
-  })
 
   it('says the saved record scope in words and saves a change at once', () => {
     const onChange = vi.fn()
     renderPanel({}, { recordScope: { value: 'document', onChange } })
     const scope = screen.getByLabelText('Record scope')
     expect(scope).toHaveValue('document')
-    expect(screen.getByRole('option', { name: 'Catalog · a collection of records' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Many records per document' })).toBeInTheDocument()
     fireEvent.change(scope, { target: { value: 'records' } })
     expect(onChange).toHaveBeenCalledWith('records')
   })
@@ -1701,40 +1517,39 @@ describe('schema header (redesign §5)', () => {
     const setup = renderPanel({
       getRevision: async () => ({ ...schemaHistory[1], recordScope: 'document', recordDescription: 'One historical record.', schemaNodes: historicalNodes }),
     }, { recordScope: { value: 'records', onChange } })
-    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Catalog · a collection of records')
+    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Many records per document')
     chooseSchemaAction('History')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 1/ }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
     expect(await screen.findByText('historical_place')).toBeInTheDocument()
 
     const scope = screen.getByLabelText('Record scope')
-    expect(scope).toHaveDisplayValue('Article · one object for the document')
+    expect(scope).toHaveDisplayValue('One record per document')
     expect(scope).toBeDisabled()
     fireEvent.change(scope, { target: { value: 'records' } })
     expect(onChange).not.toHaveBeenCalled()
     expect(setup.edits).toHaveLength(0)
 
     fireEvent.click(screen.getByRole('button', { name: 'Close preview' }))
-    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Catalog · a collection of records')
+    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Many records per document')
     expect(screen.getByLabelText('Record scope')).toBeEnabled()
   })
 
   it('a historical preview saved without a scope asks for one, still read-only', async () => {
     renderPanel({}, { recordScope: { value: 'records', onChange: vi.fn() } })
     chooseSchemaAction('History')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 1/ }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
     expect(await screen.findByText('historical_place')).toBeInTheDocument()
-    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('Choose Article or Catalog')
+    expect(screen.getByLabelText('Record scope')).toHaveDisplayValue('One record or many?')
     expect(screen.getByLabelText('Record scope')).toBeDisabled()
   })
 
   it('asks for Article or Catalog while none is saved, and shows Boundaries only when given', () => {
     const { rerender } = renderPanel({}, { recordScope: { value: null, onChange: vi.fn() } })
     expect(screen.getByLabelText('Record scope')).toHaveValue('')
-    expect(screen.getByRole('option', { name: 'Choose Article or Catalog' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'One record or many?' })).toBeInTheDocument()
     expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
-    rerender({}, { recordScope: { value: 'records', onChange: vi.fn() },
-      boundaries: { value: '', options: [{ id: 'numbered-catalogue-de@1', label: 'Numbered catalogue (German)' }], onChange: vi.fn() } })
-    expect(screen.getByLabelText('Boundaries')).toHaveValue('')
+    rerender({}, { recordScope: { value: 'records', onChange: vi.fn() } })
+    expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
   })
 
   it('the record description grows with its wrapped text from two rows to six, not only with line breaks', () => {
@@ -1743,7 +1558,8 @@ describe('schema header (redesign §5)', () => {
       .mockImplementation(function (this: HTMLTextAreaElement) { return Math.max(1, Math.ceil(this.value.length / 40)) * 19.5 + 8 })
     try {
       renderPanel()
-      const description = screen.getByLabelText('What one record is') as HTMLTextAreaElement
+      fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+    const description = screen.getByLabelText('What one record is') as HTMLTextAreaElement
       expect(description.rows).toBe(2)
       fireEvent.change(description, { target: { value: 'One grave '.repeat(16) } }) // 160 characters, one line: four rows
       expect(description.rows).toBe(4)
@@ -1775,7 +1591,8 @@ describe('schema header (redesign §5)', () => {
     })
     try {
       renderPanel()
-      const description = screen.getByLabelText('What one record is') as HTMLTextAreaElement
+      fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+    const description = screen.getByLabelText('What one record is') as HTMLTextAreaElement
       const watching = observed.filter((record) => record.targets.includes(description))
       expect(watching).toHaveLength(1)
       // A notification, then the next frame, where the measurement runs.
@@ -1811,34 +1628,29 @@ describe('schema header (redesign §5)', () => {
   it('Edit as code opens the code view ready to edit; long lines scroll sideways in both modes', () => {
     renderPanel()
     chooseSchemaAction('Edit as code')
-    const editor = screen.getByRole('textbox', { name: 'Schema code' }) as HTMLTextAreaElement
+    const editor = screen.getByRole('textbox', { name: 'Template code' }) as HTMLTextAreaElement
     expect(editor.value).toContain('"title"')
     expect(editor).toHaveAttribute('wrap', 'off')
     expect(editor.className).toMatch(/\boverflow-x-auto\b/)
     expect(editor.className).toMatch(/\bwhitespace-pre\b/)
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Code' }))
     const code = screen.getByText(/"_description"/).closest('pre')!
     expect(code.className).toMatch(/\boverflow-x-auto\b/)
     expect(code.className).toMatch(/\bwhitespace-pre\b/)
   })
 
-  it('Edit as code again keeps the unsaved code and its error, also after switching to Fields and back', () => {
+  it('Code keeps invalid raw input until Cancel, then starts a new edit from the saved definition', () => {
     renderPanel()
     chooseSchemaAction('Edit as code')
-    const editor = () => screen.getByRole('textbox', { name: 'Schema code' })
+    const editor = () => screen.getByRole('textbox', { name: 'Template code' })
     const edited = (editor() as HTMLTextAreaElement).value.replace('"title"', '"report_title"')
     fireEvent.change(editor(), { target: { value: edited } })
-    chooseSchemaAction('Edit as code')
-    expect(editor()).toHaveValue(edited)
-    fireEvent.click(screen.getByRole('button', { name: 'Fields' }))
-    expect(screen.queryByRole('textbox', { name: 'Schema code' })).not.toBeInTheDocument()
-    chooseSchemaAction('Edit as code')
     expect(editor()).toHaveValue(edited)
     // An error stays with the code it describes.
     fireEvent.change(editor(), { target: { value: '{ "unfinished": ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     expect(screen.getByText(/Unexpected end of JSON input/)).toBeInTheDocument()
-    chooseSchemaAction('Edit as code')
     expect(editor()).toHaveValue('{ "unfinished": ')
     expect(screen.getByText(/Unexpected end of JSON input/)).toBeInTheDocument()
     // Cancel ends the session: the next Edit as code starts from the saved definition.
@@ -1848,109 +1660,66 @@ describe('schema header (redesign §5)', () => {
     expect((editor() as HTMLTextAreaElement).value).not.toContain('report_title')
   })
 
-  it('refuses to save a code draft over field edits made since it was opened', () => {
+  it('preserves a suggested note in a code edit unless its text changes', () => {
+    const setup = renderPanel({ panelNodes: [{
+      id: 'title', name: 'title', type: 'string', description: 'Suggested note', descriptionSource: 'suggested',
+    }] })
+    const save = (edit: (field: SchemaNode) => void) => {
+      chooseSchemaAction('Edit as code')
+      const editor = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Template code' })
+      const definition = JSON.parse(editor.value)
+      edit(definition.schemaNodes[0])
+      fireEvent.change(editor, { target: { value: JSON.stringify(definition) } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      return setup.schema.snapshot().draft!.schemaNodes[0]
+    }
+
+    expect(save(field => {
+      field.name = 'heading'
+      delete field.descriptionSource
+    })).toMatchObject({ name: 'heading', descriptionSource: 'suggested' })
+    const edited = save(field => { field.description = 'Researcher note' })
+    expect(edited.description).toBe('Researcher note')
+    expect(edited).not.toHaveProperty('descriptionSource')
+  })
+
+  it('refuses to save a code draft over field edits made since it was opened', async () => {
     const setup = renderPanel()
     chooseSchemaAction('Edit as code')
-    const editor = () => screen.getByRole('textbox', { name: 'Schema code' }) as HTMLTextAreaElement
-    fireEvent.change(editor(), { target: { value: editor().value.replace('"title"', '"report_title"') } })
-    // Meanwhile, in the Fields view, a field is renamed; the code session stays open (F2).
-    fireEvent.click(screen.getByRole('button', { name: 'Fields' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Edit gender' }))
-    fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'sex' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    const afterFieldEdit = setup.edits.length
-    chooseSchemaAction('Edit as code')
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    const refusal = 'The fields changed while you were editing the code. Copy any code you want to keep, Cancel this code edit, then open Edit as code again to continue from the current fields.'
-    expect(screen.getByText(refusal)).toBeInTheDocument()
-    // Nothing saved over the field edit; the code stays open with its draft.
-    expect(setup.edits).toHaveLength(afterFieldEdit)
-    expect(setup.edits.at(-1)!.schemaNodes.map((node) => node.name)).toEqual(['title', 'sex'])
-    expect(editor().value).toContain('report_title')
-    // Edit as code alone keeps the open session (the same stale draft, still refused): the message names the Cancel.
-    chooseSchemaAction('Edit as code')
-    expect(editor().value).toContain('report_title')
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    expect(screen.getByText(refusal)).toBeInTheDocument()
-    expect(setup.edits).toHaveLength(afterFieldEdit)
-    // As the message says: Cancel, then Edit as code again; the session starts from the current fields and saves.
+    const editor = screen.getByRole('textbox', { name: 'Template code' })
+    fireEvent.change(editor, { target: { value: '{ unfinished' } })
+    expect(setup.schema.snapshot().editingBlockedReason).toContain('Save or Cancel')
+    expect(setup.schema.commit(() => [], 'late').ok).toBe(false)
+    expect(editor).toHaveValue('{ unfinished')
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-    chooseSchemaAction('Edit as code')
-    expect(editor().value).toContain('"sex"')
-    fireEvent.change(editor(), { target: { value: editor().value.replace('"title"', '"report_title"') } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    expect(setup.edits.at(-1)!.schemaNodes.map((node) => node.name)).toEqual(['report_title', 'sex'])
+    expect(screen.getByRole('button', { name: 'Edit gender' })).not.toBeDisabled()
   })
 
-  it('the workspace commands use the shared buttons: Stop danger, Retry and Edit secondary, Save and Create positive', async () => {
-    const button = (name: string) => screen.getByRole('button', { name })
-    // Regenerating: Stop is a destructive command.
-    const setup = renderPanel({}, { onGenerateInstructions: vi.fn() })
-    let reject!: (reason: Error) => void
-    act(() => { void setup.schema.generate(() => new Promise((_resolve, fail) => { reject = fail })).catch(() => undefined) })
-    expect(button('Stop').className).toMatch(/\bbg-danger\b/)
-    expect(button('Stop').className).not.toMatch(/(^|\s)bg-accent(\s|$)|11\.5px/)
-    await act(async () => reject(new Error('Model unavailable')))
-    // Code view: Edit is secondary, Save is positive, both at least 24px tall (Button's sm size).
-    fireEvent.click(button('Code'))
-    expect(button('Edit').className).toMatch(/\bbg-surface\b/)
-    expect(button('Edit').className).toMatch(/\btext-compact\b/)
-    expect(button('Edit').className).not.toMatch(/text-\[10px\]/)
-    fireEvent.click(button('Edit'))
-    expect(button('Save').className).toMatch(/\bbg-green\b/)
-    expect(button('Save').className).not.toMatch(/\bbg-accent\b/)
-    cleanup()
-
-    // A failed first generation: Retry is secondary.
-    const failed = renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-    await act(async () => { await failed.schema.generate(async () => { throw new Error('Model unavailable') }).catch(() => undefined) })
-    expect(button('Retry').className).toMatch(/\bbg-surface\b/)
-    expect(button('Retry').className).not.toMatch(/(^|\s)bg-accent(\s|$)|11\.5px/)
-    cleanup()
-
-    // A historical preview: creating a Current Schema Revision from it is positive.
-    renderPanel()
-    chooseSchemaAction('History')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 1/ }))
-    await screen.findByText('historical_place')
-    expect(button('Create Current Schema Revision').className).toMatch(/\bbg-green\b/)
-    expect(button('Create Current Schema Revision').className).not.toMatch(/\bbg-accent\b/)
-    expect(button('Close preview').className).toMatch(/\bbg-surface\b/)
-  })
 
   it('a history preview banner stacks its text above its commands, which wrap, so both fit the 264px rail', async () => {
     renderPanel()
     chooseSchemaAction('History')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 1/ }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
     await screen.findByText('historical_place')
-    const text = screen.getByText(/Viewing historical Schema Revision 1/)
+    const text = screen.getByText(/Viewing historical Template Revision 1/)
     const banner = text.closest('[role="status"]')!
     expect(banner.className).toMatch(/(^|\s)flex-col(\s|$)/)
     expect(text.className).toMatch(/(^|\s)min-w-0(\s|$)/)
     const commands = screen.getByRole('button', { name: 'Close preview' }).parentElement!
     expect(commands.className).toMatch(/(^|\s)flex-wrap(\s|$)/)
-    expect(commands).toContainElement(screen.getByRole('button', { name: 'Create Current Schema Revision' }))
+    expect(commands).toContainElement(screen.getByRole('button', { name: 'Create Current Template Revision' }))
     expect(text.compareDocumentPosition(commands) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
-  it('the Regenerate dialog lists its instructions in the compact size', () => {
-    renderPanel({}, { onGenerateInstructions: vi.fn() })
-    chooseSchemaAction('Regenerate from the document…')
-    const dialog = screen.getByRole('dialog', { name: 'Regenerate from the document' })
-    expect(within(dialog).getByText(/No instructions yet/).className).toMatch(/(^|\s)text-compact(\s|$)/)
-    const draft = within(dialog).getByPlaceholderText(/Add a generation instruction/)
-    fireEvent.change(draft, { target: { value: 'Focus on graves' } })
-    fireEvent.keyDown(draft, { key: 'Enter' })
-    const item = within(dialog).getByText('Focus on graves').closest('li')!
-    expect(item.className).toMatch(/(^|\s)text-compact(\s|$)/)
-    expect(item.className).not.toMatch(/text-\[11px\]/)
-  })
 
-  it('labels the record description "What one record is" and saves it on blur', () => {
+  it('labels the record description "What one record is" and saves it explicitly after blur', () => {
     const setup = renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
     const description = screen.getByLabelText('What one record is')
     fireEvent.change(description, { target: { value: 'One grave.' } })
     fireEvent.blur(description)
+    expect(setup.edits).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     expect(setup.schema.snapshot().draft?.recordDescription).toBe('One grave.')
     expect(screen.queryByText('Record description')).not.toBeInTheDocument()
   })
@@ -1961,116 +1730,8 @@ describe('schema header (redesign §5)', () => {
     expect(screen.queryByText(/\d+ fields?\s*$/)).not.toBeInTheDocument()
   })
 
-  it('the empty state offers Generate and Start blank; Start blank creates an empty schema named Untitled schema and focuses its description', async () => {
-    const onRenameSchema = vi.fn(async () => null)
-    const onGenerateInstructions = vi.fn()
-    const setup = renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions, onRenameSchema, schemaName: null })
-    expect(screen.getByRole('heading', { name: 'No schema yet' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Generate from the document' }))
-    expect(onGenerateInstructions).toHaveBeenCalledWith('')
-    fireEvent.click(screen.getByRole('button', { name: 'Start blank' }))
-    await waitFor(() => expect(setup.initialized).toEqual([{ recordDescription: 'Untitled record', schemaNodes: [] }]))
-    await waitFor(() => expect(onRenameSchema).toHaveBeenCalledWith('Untitled schema'))
-    const description = (await screen.findByLabelText('What one record is')) as HTMLTextAreaElement
-    await waitFor(() => expect(description).toHaveFocus())
-    expect(description.value.slice(description.selectionStart, description.selectionEnd)).toBe('Untitled record')
-  })
 
-  it('Start blank after a named schema was cleared keeps its name', async () => {
-    const onRenameSchema = vi.fn(async () => null)
-    const setup = renderPanel({ durableScope: true, noSchema: true }, { onRenameSchema, schemaName: 'Places' })
-    fireEvent.click(screen.getByRole('button', { name: 'Start blank' }))
-    await waitFor(() => expect(setup.initialized).toHaveLength(1))
-    expect(await screen.findByLabelText('What one record is')).toHaveValue('Untitled record')
-    expect(onRenameSchema).not.toHaveBeenCalled()
-  })
 
-  it('Start blank creates one schema however often it is clicked, and is absent from a read-only panel', async () => {
-    const setup = renderPanel({ durableScope: true, noSchema: true }, { schemaName: null })
-    const start = screen.getByRole('button', { name: 'Start blank' })
-    fireEvent.click(start)
-    fireEvent.click(start)
-    await screen.findByLabelText('What one record is')
-    expect(setup.initialized).toHaveLength(1)
-
-    cleanup()
-    renderPanel({ durableScope: true, noSchema: true }, { readOnly: true })
-    expect(screen.getByRole('heading', { name: 'No schema yet' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Start blank' })).not.toBeInTheDocument()
-  })
-
-  it('an imported first schema is named after the document, and a refused name shows as an error', async () => {
-    const column = { id: 'stable-import-id', column: 1, name: 'site', type: 'string', include: true,
-      examples: ['A'], kinds: ['text'], choices: [], suggestedType: 'string' }
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => Response.json({
-      worksheets: ['Codebook'], columns: String(input).includes('worksheet=') ? [column] : [],
-    })))
-    try {
-      const onRenameSchema = vi.fn(async () => 'That name is taken.')
-      const setup = renderPanel({ durableScope: true, noSchema: true }, { onRenameSchema, schemaName: null, sourceDocumentName: 'Sites.pdf' })
-      fireEvent.click(screen.getByRole('button', { name: 'Import from Excel codebook…' }))
-      fireEvent.change(screen.getByLabelText('Excel codebook file'), { target: { files: [new File(['bytes'], 'codebook.xlsx')] } })
-      await screen.findByRole('option', { name: 'Codebook' })
-      fireEvent.change(screen.getByLabelText('Import worksheet'), { target: { value: 'Codebook' } })
-      fireEvent.click(screen.getByRole('button', { name: 'Preview worksheet' }))
-      fireEvent.change(await screen.findByLabelText('Imported record description'), { target: { value: 'One site.' } })
-      fireEvent.click(screen.getByRole('button', { name: 'Confirm schema' }))
-
-      await waitFor(() => expect(setup.initialized).toHaveLength(1))
-      await waitFor(() => expect(onRenameSchema).toHaveBeenCalledWith('Sites'))
-      expect(await screen.findByRole('alert')).toHaveTextContent('That name is taken.')
-      expect(screen.queryByRole('dialog', { name: 'Import from Excel codebook' })).not.toBeInTheDocument()
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
-
-  it('the Regenerate dialog cannot start a second generation, and closes when the draft is replaced', async () => {
-    const onGenerateInstructions = vi.fn()
-    const setup = renderPanel({}, { onGenerateInstructions })
-    chooseSchemaAction('Regenerate from the document…')
-    const dialog = screen.getByRole('dialog', { name: 'Regenerate from the document' })
-    expect(within(dialog).getByRole('button', { name: /Regenerate schema/ })).toBeEnabled()
-
-    let finish!: () => void
-    act(() => {
-      void setup.schema.generate(() => new Promise((resolve) => {
-        finish = () => resolve({ _description: 'One test record.', title: 'string' })
-      }))
-    })
-    expect(within(dialog).getByRole('button', { name: /Regenerate schema/ })).toBeDisabled()
-    await act(async () => finish())
-
-    act(() => {
-      setup.schema.adoptDraft({ recordDescription: 'One replacement record.', schemaNodes: historicalNodes })
-    })
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Regenerate from the document' })).not.toBeInTheDocument())
-    expect(onGenerateInstructions).not.toHaveBeenCalled()
-  })
-
-  it('History, Regenerate and Clear schema open dialogs from the actions menu', async () => {
-    const onClearDraft = vi.fn(async () => undefined)
-    const onGenerateInstructions = vi.fn()
-    renderPanel({ durableScope: true }, { showRegenerate: true, onGenerateInstructions, onClearDraft })
-    const open = (name: string) => {
-      fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
-      fireEvent.click(screen.getByRole('menuitem', { name }))
-    }
-    open('History')
-    expect(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 2.*Current/ })).toBeInTheDocument()
-    // Escape on a modal dialog fires `cancel`, which jsdom does not synthesize from the key.
-    fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }))
-    expect(screen.queryByRole('dialog', { name: 'Schema history' })).not.toBeInTheDocument()
-    open('Regenerate from the document…')
-    const dialog = screen.getByRole('dialog', { name: 'Regenerate from the document' })
-    fireEvent.change(within(dialog).getByPlaceholderText(/Add a generation instruction/), { target: { value: 'Focus on dates' } })
-    fireEvent.keyDown(within(dialog).getByPlaceholderText(/Add a generation instruction/), { key: 'Enter' })
-    fireEvent.click(within(dialog).getByRole('button', { name: /Regenerate schema/ }))
-    expect(onGenerateInstructions).toHaveBeenCalledWith(expect.stringContaining('Focus on dates'))
-    open('Clear schema')
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current schema' })).getByRole('button', { name: 'Clear schema' }))
-    await waitFor(() => expect(onClearDraft).toHaveBeenCalledOnce())
-  })
 })
 
 describe('field rows (redesign §6)', () => {
@@ -2107,11 +1768,13 @@ describe('field rows (redesign §6)', () => {
     expect(actions.className).toMatch(/\bbg-surface\b/)
     expect(actions.className).toMatch(/(^|\s)opacity-0\b/)
     expect(actions.className).toMatch(/group-hover:opacity-100/)
-    expect(actions.className).toMatch(/group-focus-within:opacity-100/)
+    // Keyboard focus shows it; a field or note clicked keeps focus but not the actions over its note.
+    expect(actions.className).toMatch(/group-has-\[:focus-visible:not\(\[data-row-pill\]\)\]:opacity-100/)
+    expect(actions.className).not.toMatch(/focus-within/)
     // Hidden, it takes no hits: a tap at the row's right end at rest never reaches an unseen action.
     expect(actions.className).toMatch(/(^|\s)pointer-events-none(\s|$)/)
     expect(actions.className).toMatch(/(^|\s)group-hover:pointer-events-auto(\s|$)/)
-    expect(actions.className).toMatch(/(^|\s)group-focus-within:pointer-events-auto(\s|$)/)
+    expect(actions.className).toMatch(/(^|\s)group-has-\[:focus-visible:not\(\[data-row-pill\]\)\]:pointer-events-auto(\s|$)/)
     // At least the 140px the pills keep clear, wider when a fallback font or a larger text size needs it (never wrapping
     // a word or overflowing leftwards).
     expect(actions.className).toMatch(/(^|\s)w-max(\s|$)/)
@@ -2149,7 +1812,7 @@ describe('field rows (redesign §6)', () => {
     expect(restingActions).not.toHaveAttribute('inert')
     // A grip pressed and not yet moved: on a narrow row line the actions span is the row's reserved line, so it keeps
     // its layout box (mounted, `invisible`, not removed), and `inert` keeps its buttons from focus and the accessibility tree.
-    fireEvent.mouseDown(genderRow.querySelector('span')!, { button: 0, clientX: 0, clientY: 0 })
+    fireEvent.mouseDown(genderRow.querySelector('button[aria-label^="Move "]')!, { button: 0, clientX: 0, clientY: 0 })
     for (const [row, name] of [[titleRow, 'title'], [genderRow, 'gender']] as const) {
       const actions = row.querySelector<HTMLElement>('[data-row-actions]')
       expect(actions).not.toBeNull()
@@ -2162,20 +1825,12 @@ describe('field rows (redesign §6)', () => {
       // and the class are the contract here; e2e/field-row-widths.spec.ts measures the real browser.
       expect(within(actions!).getByText('Delete')).toHaveAttribute('aria-label', `Delete ${name}`)
     }
-    fireEvent.mouseUp(window)
+    fireEvent.mouseMove(window, { clientX: 1, clientY: 30 }); fireEvent.mouseUp(window)
     const after = within(screen.getByRole('listitem', { name: 'title' })).getByRole('button', { name: 'Delete title' }).parentElement!
     expect(after.className.split(/\s+/)).not.toContain('invisible')
     expect(after).not.toHaveAttribute('inert')
   })
 
-  it('a read-only row has no actions, so its pills keep no room for them', () => {
-    renderPanel({ panelNodes: [{ id: 'sex', name: 'sex', type: 'string', allowedValues: ['f', 'm'] }] }, { readOnly: true })
-    const row = screen.getByRole('listitem', { name: 'sex' })
-    expect(within(row).queryByRole('button', { name: 'Delete sex' })).not.toBeInTheDocument()
-    const name = within(row).getByText('sex')
-    expect(name.className).toMatch(/\bmax-w-full\b/)
-    expect(name.parentElement!.className).not.toMatch(/\bpr-\[/)
-  })
 
   it('Tab reaches the row actions after its pills, and their focus is focus within the row', () => {
     renderPanel()
@@ -2183,13 +1838,12 @@ describe('field rows (redesign §6)', () => {
     const tabOrder = Array.from(row.querySelectorAll<HTMLElement>('button, [tabindex]'))
       .filter((element) => element !== row && !element.hasAttribute('disabled') && element.tabIndex >= 0)
       .map((element) => element.getAttribute('aria-label') ?? element.getAttribute('title') ?? element.textContent)
-    expect(tabOrder).toEqual(['Type: string — click to edit', 'Edit title', 'Add note to title', 'Delete title', 'Research rule'])
+    expect(tabOrder).toEqual(['Move title', 'Type: string — click to edit', 'Research rule', 'Edit title', 'Add note to title', 'Delete title'])
     const edit = within(row).getByRole('button', { name: 'Edit title' })
     edit.focus()
     expect(edit).toHaveFocus()
-    // What `group-focus-within:` and `focus-within:` match: the overlay shows while one of its actions has focus.
-    expect(row.matches(':focus-within')).toBe(true)
-    expect(edit.parentElement!.matches(':focus-within')).toBe(true)
+    // What `group-has-[:focus-visible…]` matches: the overlay shows while one of its actions has keyboard focus.
+    expect(row.matches(':has(:focus)')).toBe(true)
     // While a pill has keyboard focus the overlay steps aside instead of covering it.
     expect(within(row).getByTitle('Type: string — click to edit')).toHaveAttribute('data-row-pill')
     expect(edit.parentElement!.className).toMatch(/group-has-\[\[data-row-pill\]:focus-visible\]:opacity-0/)
@@ -2246,12 +1900,23 @@ describe('field rows (redesign §6)', () => {
     expect(screen.queryByText('nyt_felt')).not.toBeInTheDocument()
   })
 
-  it('a note renders in full as a second line and opens the note form', () => {
+  it('a note shows on one line beside its field, opens in full where it is on a click and then opens the note form', () => {
     renderPanel()
     const row = screen.getByRole('listitem', { name: 'title' })
-    expect(within(row).getByText('Research rule')).toBeInTheDocument()
-    fireEvent.click(within(row).getByText('Research rule'))
-    expect(screen.getByPlaceholderText('Add another note…')).toBeInTheDocument()
+    const closed = within(row).getByRole('button', { name: 'Research rule', expanded: false })
+    expect(closed).toHaveAttribute('title', 'Research rule')
+    expect(closed.className.split(/\s+/)).toContain('truncate')
+    // At rest the note runs on to the row's right edge, under the actions that show over it on hover.
+    expect(closed.className.split(/\s+/)).toContain('-mr-[140px]')
+    expect(closed.closest('[data-row-content]')).not.toBeNull()
+    fireEvent.click(closed)
+    // Opened where it was, beside the field: it wraps instead of moving below.
+    const open = within(row).getByRole('button', { name: 'Research rule', expanded: true })
+    expect(open.closest('[data-row-content]')).toBe(closed.closest('[data-row-content]'))
+    expect(open.className.split(/\s+/)).not.toContain('truncate')
+    expect(screen.queryByRole('textbox', { name: 'Field notes' })).not.toBeInTheDocument()
+    fireEvent.click(open)
+    expect(screen.getByRole('textbox', { name: 'Field notes' })).toBeInTheDocument()
   })
 
   it('a group that first appears after mount shows its children without a click', () => {
@@ -2260,7 +1925,7 @@ describe('field rows (redesign §6)', () => {
       setup.schema.commit((current) => [...current, { id: 'g', name: 'grave', type: 'object', children: [
         { id: 'g1', name: 'depth', type: 'number' },
         { id: 'g2', name: 'site', type: 'object', children: [{ id: 'g21', name: 'parish', type: 'string' }] },
-      ] }], '✎ Schema updated')
+      ] }], '✎ Template updated')
     })
     expect(screen.getByRole('listitem', { name: 'depth' })).toBeInTheDocument()
     expect(screen.getByRole('listitem', { name: 'parish' })).toBeInTheDocument()
@@ -2288,16 +1953,6 @@ describe('field rows (redesign §6)', () => {
     expect(screen.getByRole('button', { name: '+ Add field' })).toHaveFocus()
   })
 
-  it('read-only: a note is plain text, Enter and Delete do nothing, and Space still toggles a group', () => {
-    const setup = renderPanel({ panelNodes: [{ id: 'g', name: 'grave', type: 'object', children: [{ id: 'g1', name: 'depth', type: 'number' }] }, ...nodes] }, { readOnly: true })
-    expect(screen.getByText('Research rule').closest('button')).toBeNull()
-    fireEvent.keyDown(screen.getByRole('listitem', { name: 'title' }), { key: 'Delete' })
-    fireEvent.keyDown(screen.getByRole('listitem', { name: 'title' }), { key: 'Enter' })
-    expect(setup.edits).toHaveLength(0)
-    expect(screen.queryByPlaceholderText('field_name')).not.toBeInTheDocument()
-    fireEvent.keyDown(screen.getByRole('listitem', { name: 'grave' }), { key: ' ' })
-    expect(screen.queryByRole('listitem', { name: 'depth' })).not.toBeInTheDocument()
-  })
 
   it('Undo is refused when a sibling now has the field\'s name', () => {
     renderPanel()
@@ -2310,21 +1965,6 @@ describe('field rows (redesign §6)', () => {
     expect(screen.getAllByRole('listitem', { name: 'title' })).toHaveLength(1)
   })
 
-  it('the Undo toast sits over the bottom of the fields, never inside the conversation drawer or its composer', () => {
-    renderPanel()
-    fireEvent.click(screen.getByRole('button', { name: 'Delete title' }))
-    const toast = screen.getByText('Field removed').closest('[role="status"]')!
-    const composer = screen.getByPlaceholderText('Describe a change to the schema…')
-    const fields = screen.getByRole('list', { name: 'Schema fields' })
-    // Its nearest ancestor holding the fields does not hold the composer: the toast belongs to the fields area.
-    let area = toast.parentElement
-    while (area && !area.contains(fields)) area = area.parentElement
-    expect(area).not.toBeNull()
-    expect(area!.contains(composer)).toBe(false)
-    expect(toast.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    // Not inside the scrolling list either, so it stays at the area's bottom as the fields scroll.
-    expect(fields.closest('.overflow-y-auto')!.contains(toast)).toBe(false)
-  })
 
   it('the Undo toast outlasts the default 2.6 s and goes after eight seconds', () => {
     vi.useFakeTimers()
@@ -2344,7 +1984,7 @@ describe('field rows (redesign §6)', () => {
     const setup = renderPanel()
     fireEvent.click(screen.getByRole('button', { name: 'Delete title' }))
     expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument()
-    act(() => { setup.schema.adoptDraft({ recordDescription: 'An imported record.', schemaNodes: [{ id: 'year', name: 'year', type: 'integer' }] }) })
+    act(() => { setup.schema.replaceDraft({ recordDescription: 'An imported record.', schemaNodes: [{ id: 'year', name: 'year', type: 'integer' }] }, 'replacement') })
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
     expect(screen.queryByText('Field removed')).not.toBeInTheDocument()
   })
@@ -2368,168 +2008,206 @@ describe('field rows (redesign §6)', () => {
   })
 })
 
-describe('chat composer and drawer (redesign §7)', () => {
-  const proposalResponse: SchemaEditResponse = {
-    status: 'proposed',
-    fields: {
-      title: { name: 'heading', type: 'string', removed: false },
-      gender: { name: 'gender', type: 'string', removed: false },
-    },
-    additions: [],
-    issues: [],
-  }
+it('full Code preserves identity and metadata, assigns new IDs and rejects duplicate IDs without losing text', () => {
+  const setup = renderPanel({ panelNodes: [{ id: 'stable', name: 'title', type: 'string', description: 'All notes', valueSource: 'source-filename', evidencePolicy: 'unverified' }] })
+  chooseSchemaAction('Edit as code')
+  const editor = screen.getByRole('textbox', { name: 'Template code' })
+  const value = JSON.parse((editor as HTMLTextAreaElement).value)
+  value.schemaNodes[0].name = 'heading'
+  value.schemaNodes.push({ name: 'year', type: 'integer' })
+  fireEvent.change(editor, { target: { value: JSON.stringify(value) } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  const saved = setup.schema.snapshot().draft!
+  expect(saved.schemaNodes[0]).toEqual({ id: 'stable', name: 'heading', type: 'string', description: 'All notes', valueSource: 'source-filename', evidencePolicy: 'unverified' })
+  expect(saved.schemaNodes[1].id).toBeTruthy()
+  chooseSchemaAction('Edit as code')
+  value.schemaNodes[1].id = 'stable'
+  const text = JSON.stringify(value)
+  fireEvent.change(screen.getByRole('textbox', { name: 'Template code' }), { target: { value: text } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(screen.getByRole('alert')).toHaveTextContent('IDs must be unique')
+  expect(screen.getByRole('textbox', { name: 'Template code' })).toHaveValue(text)
+  expect(setup.edits).toHaveLength(1)
+})
 
-  it('a sent message leaves the composer empty, also when the reply is an error', async () => {
-    renderPanel({ durableScope: true })
-    requestSchemaEdit.mockRejectedValueOnce(new Error('invalid_model_config: No model is configured.'))
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Add a field for the excavation leader' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(input).toHaveValue('')
-    expect(await screen.findByText('Error: invalid_model_config: No model is configured.')).toBeInTheDocument()
-    expect(screen.getByText('Add a field for the excavation leader')).toBeInTheDocument()
-    expect(input).toHaveValue('')
+it('an open form defers Undo without consuming it', () => {
+  const setup = renderPanel()
+  fireEvent.click(screen.getByRole('button', { name: 'Delete title' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Edit gender' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+  expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument()
+  expect(setup.schema.snapshot().draft?.schemaNodes.map(node => node.name)).toEqual(['gender'])
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel field edit' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+  expect(setup.schema.snapshot().draft?.schemaNodes.map(node => node.name)).toEqual(['title', 'gender'])
+})
+
+it('Move offers root and group slots and preserves compatible metadata', () => {
+  const setup = renderPanel({ panelNodes: [
+    { id: 'group', name: 'grave', type: 'object', children: [] },
+    { id: 'title', name: 'title', type: 'string', description: 'Keep this note.', evidencePolicy: 'quoted' },
+  ] })
+  fireEvent.click(screen.getByRole('button', { name: 'Move title' }))
+  fireEvent.change(screen.getByLabelText('Destination parent'), { target: { value: 'group' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Move' }))
+  expect(setup.schema.snapshot().draft?.schemaNodes).toEqual([
+    { id: 'group', name: 'grave', type: 'object', children: [
+      { id: 'title', name: 'title', type: 'string', description: 'Keep this note.', evidencePolicy: 'quoted' },
+    ] },
+  ])
+  fireEvent.click(screen.getByRole('button', { name: 'Move title' }))
+  fireEvent.change(screen.getByLabelText('Destination parent'), { target: { value: '' } })
+  fireEvent.change(screen.getByLabelText('Insertion position'), { target: { value: '1' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Move' }))
+  expect(setup.schema.snapshot().draft?.schemaNodes.map(node => node.id)).toEqual(['group', 'title'])
+})
+
+it('History uses the header presentation selector and renders just one Code control', async () => {
+  renderPanel()
+  chooseSchemaAction('History')
+  fireEvent.click(screen.getByRole('button', { name: /Revision 1/ }))
+  await screen.findByText('historical_place')
+  expect(screen.getAllByRole('button', { name: 'Code' })).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Code' }))
+  expect(screen.getByText(/"recordDescription": "One historical record\."/)).toBeInTheDocument()
+  expect(screen.queryByRole('list', { name: 'Template fields' })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Fields' }))
+  expect(screen.getByRole('listitem', { name: 'historical_place' })).toBeInTheDocument()
+})
+
+it('closes Move when its draft is replaced', () => {
+  const setup = renderPanel()
+  fireEvent.click(screen.getByRole('button', { name: 'Move title' }))
+  expect(screen.getByRole('dialog', { name: 'Move field' })).toBeVisible()
+  act(() => setup.schema.replaceDraft({ recordDescription: 'Replacement.', schemaNodes: [{ id: 'new', name: 'new', type: 'string' }] }, ''))
+  expect(screen.queryByRole('dialog', { name: 'Move field' })).not.toBeInTheDocument()
+  expect(screen.getByRole('listitem', { name: 'new' })).toBeVisible()
+})
+
+it('does no speculative Move transformations until one field is selected, regardless of schema size', () => {
+  const transform = vi.spyOn(schemaTree, 'moveSchemaNodes')
+  try {
+    renderPanel({ panelNodes: Array.from({ length: 50 }, (_, index) => ({ id: `field-${index}`, name: `field_${index}`, type: 'string' as const })) })
+    expect(transform).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: 'Move field' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Move field_0' }))
+    expect(transform).toHaveBeenCalledTimes(1)
+    const dialog = screen.getByRole('dialog', { name: 'Move field' })
+    expect(within(dialog).getAllByRole('combobox')).toHaveLength(2)
+    expect(within(dialog).getAllByRole('option')).toHaveLength(52)
+    fireEvent.change(within(dialog).getByLabelText('Insertion position'), { target: { value: '50' } })
+    expect(transform).toHaveBeenCalledTimes(2)
+    expect(within(dialog).getByRole('button', { name: 'Move' })).toBeEnabled()
+  } finally { transform.mockRestore() }
+})
+
+it('Move applies to the current tree when an independent accepted edit precedes its click in the same turn', () => {
+  const setup = renderPanel({ panelNodes: [{ id: 'a', name: 'first', type: 'string' }, { id: 'b', name: 'second', type: 'string' }] })
+  fireEvent.click(screen.getByRole('button', { name: 'Move first' }))
+  fireEvent.change(screen.getByLabelText('Insertion position'), { target: { value: '2' } })
+  const apply = within(screen.getByRole('dialog', { name: 'Move field' })).getByRole('button', { name: 'Move' })
+  act(() => {
+    setup.schema.commit(nodes => [...nodes, { id: 'c', name: 'third', type: 'string' }], 'independent edit')
+    fireEvent.click(apply)
   })
+  expect(setup.schema.snapshot().draft?.schemaNodes.map(node => node.id)).toEqual(['b', 'a', 'c'])
+})
 
-  it('the instructions composer clears and scrolls back to its start after a send, so its placeholder reads from the beginning', () => {
-    renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-    const input = screen.getByPlaceholderText(/Add a generation instruction/) as HTMLTextAreaElement
-    expect(input).toHaveAttribute('placeholder', 'Add a generation instruction (e.g. "Focus on names, dates, and locations")…')
-    let scrollTop = 0
-    Object.defineProperty(input, 'scrollTop', { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value } })
-    fireEvent.change(input, { target: { value: 'Focus on the burials and their grave goods, layer by layer, with dates' } })
-    scrollTop = 38 // the typed text wrapped and scrolled the one-row field
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(input).toHaveValue('')
-    expect(scrollTop).toBe(0)
-  })
+it('edits an existing field in its own tree position and keeps new fields at the end', () => {
+  renderPanel()
+  fireEvent.click(screen.getByRole('button', { name: 'Edit gender' }))
+  const form = screen.getByRole('textbox', { name: 'Field name' })
+  expect(form.closest('[data-schema-node-id]')).toHaveAttribute('data-schema-node-id', 'gender')
+  expect(screen.getByRole('listitem', { name: 'title' }).compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel field edit' }))
+  fireEvent.click(screen.getByRole('button', { name: '+ Add field' }))
+  expect(screen.getByRole('listitem', { name: 'gender' }).compareDocumentPosition(screen.getByRole('textbox', { name: 'Field name' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+})
 
-  it('is one composer line at rest, with no greeting, and expands on send', async () => {
-    renderPanel({ durableScope: true })
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/Edit through drag and drop/)).not.toBeInTheDocument()
-    requestSchemaEdit.mockResolvedValueOnce(proposalResponse)
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Rename title to heading' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(await screen.findByRole('region', { name: 'Conversation' })).toBeInTheDocument()
-    expect(screen.getByText('Rename title to heading')).toBeInTheDocument()
-    await screen.findByRole('button', { name: 'Apply changes' })
-  })
+it('opens only the notes beside their field and saves without altering field identity or source rules', () => {
+  const field: SchemaNode = { id: 'filename', name: 'File_Name', type: 'string', description: 'Old note.', valueSource: 'source-filename', evidencePolicy: 'derived' }
+  const setup = renderPanel({ panelNodes: [field] })
+  fireEvent.click(screen.getByRole('button', { name: 'Add note to File_Name' }))
+  expect(screen.queryByRole('textbox', { name: 'Field name' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('combobox', { name: 'Field type' })).not.toBeInTheDocument()
+  const notes = screen.getByRole('textbox', { name: 'Field notes' })
+  expect(notes.closest('[data-schema-node-id]')).toHaveAttribute('data-schema-node-id', 'filename')
+  fireEvent.change(notes, { target: { value: 'New note.' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(setup.schema.snapshot().draft?.schemaNodes).toEqual([{ ...field, description: 'New note.' }])
+  fireEvent.click(screen.getByRole('button', { name: 'Add note to File_Name' }))
+  fireEvent.change(screen.getByRole('textbox', { name: 'Field notes' }), { target: { value: '' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(setup.schema.snapshot().draft?.schemaNodes).toEqual([{ id: field.id, name: field.name, type: field.type, valueSource: field.valueSource, evidencePolicy: field.evidencePolicy }])
+})
 
-  it('a pending proposal keeps the drawer open; the chevron hides it without discarding and the dot brings it back', async () => {
-    renderPanel({ durableScope: true })
-    requestSchemaEdit.mockResolvedValueOnce(proposalResponse)
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Rename title to heading' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await screen.findByRole('button', { name: 'Apply changes' })
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse conversation' }))
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Show conversation' }))
-    expect(screen.getByRole('button', { name: 'Apply changes' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Apply changes' }))
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-  })
+it('keeps Move in the existing grip and presents the current Code view as a compact template', () => {
+  const setup = renderPanel()
+  const grip = screen.getByRole('button', { name: 'Move title' })
+  expect(grip).toHaveTextContent('⠿')
+  expect(grip.closest('[role="listitem"]')).toHaveAttribute('aria-label', 'title')
+  fireEvent.click(grip)
+  expect(screen.getByRole('dialog', { name: 'Move field' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Code' }))
+  const code = screen.getByText(/"_description"/).closest('pre')!
+  expect(JSON.parse(code.textContent!)).toEqual({ _description: 'One test record.', title: 'string', gender: ['woman', 'man'] })
+  chooseSchemaAction('Edit as code')
+  const original = setup.schema.snapshot().draft
+  expect(JSON.parse((screen.getByRole('textbox', { name: 'Template code' }) as HTMLTextAreaElement).value)).toEqual(original)
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(setup.schema.snapshot().draft).toEqual(original)
+})
 
-  it('before a schema exists the instructions conversation is open with Generate schema in its header', () => {
-    const onGenerateInstructions = vi.fn()
-    renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions })
-    const drawer = screen.getByRole('region', { name: 'Conversation' })
-    expect(within(drawer).getByRole('button', { name: /^Generate schema/ })).toBeInTheDocument()
-    const input = screen.getByPlaceholderText(/Add a generation instruction/)
-    fireEvent.change(input, { target: { value: 'Focus on dates' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(within(drawer).getByText('Focus on dates')).toBeInTheDocument()
-    fireEvent.click(within(drawer).getByRole('button', { name: /^Generate schema/ }))
-    expect(onGenerateInstructions).toHaveBeenCalledWith('Focus on dates')
-  })
+it('keeps a nested unfinished edit reachable when its parent is collapsed', () => {
+  renderPanel({ panelNodes: [{ id: 'group', name: 'group', type: 'object', children: [{ id: 'child', name: 'child', type: 'string' }] }] })
+  fireEvent.click(screen.getByRole('button', { name: 'Edit child' }))
+  fireEvent.change(screen.getByRole('textbox', { name: 'Field name' }), { target: { value: 'unfinished' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Collapse group' }))
+  expect(screen.getByRole('textbox', { name: 'Field name' })).toHaveValue('unfinished')
+  fireEvent.click(screen.getByRole('button', { name: 'Expand group' }))
+  expect(screen.getByRole('textbox', { name: 'Field name' }).closest('[data-schema-node-id]')).toHaveAttribute('data-schema-node-id', 'child')
+})
 
-  it('the new schema rests with one composer line, though instructions opened the drawer before it', async () => {
-    const setup = renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-    const input = screen.getByPlaceholderText(/Add a generation instruction/)
-    fireEvent.change(input, { target: { value: 'Focus on dates' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(screen.getByRole('region', { name: 'Conversation' })).toBeInTheDocument()
+it('disables all authoring entry points during a pending proposal and enables them after Discard', async () => {
+  renderPanel()
+  await send({ status: 'proposed', fields: { title: { name: 'heading', type: 'string', removed: false } }, additions: [], issues: [] })
+  expect(screen.getByRole('button', { name: '+ Add field' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Code' }))
+  expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Fields' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
+  for (const name of ['Import from Excel codebook…', 'Edit as code', 'Clear template'])
+    expect(screen.getByRole('menuitem', { name })).toBeDisabled()
+  act(() => suppliedReview.discard())
+  expect(screen.getByRole('button', { name: '+ Add field' })).toBeEnabled()
+  for (const name of ['Import from Excel codebook…', 'Edit as code', 'Clear template'])
+    expect(screen.getByRole('menuitem', { name })).toBeEnabled()
+})
 
-    await act(async () => {
-      await setup.schema.generate(async () => ({ _description: 'One test record.', title: 'string' }))
-    })
+it('toggles recordIdentity for eligible top-level fields, moves it exclusively across fields, and displays the Record ID badge', () => {
+  const setup = renderPanel({ panelNodes: [
+    { id: 'rid', name: 'record_id', type: 'verbatim-string', recordIdentity: true },
+    { id: 'alt', name: 'accession_no', type: 'string' },
+    { id: 'doc', name: 'edition', type: 'integer', valueSource: 'document' },
+    { id: 'grp', name: 'details', type: 'object', children: [{ id: 'sub', name: 'code', type: 'string' }] },
+  ] })
+  expect(screen.getByRole('button', { name: 'Record ID' })).toBeInTheDocument()
 
-    expect(await screen.findByPlaceholderText('Describe a change to the schema…')).toBeInTheDocument()
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-  })
+  // Nested and valueSource fields do not offer the Record ID toggle.
+  fireEvent.click(screen.getByRole('button', { name: 'Edit edition' }))
+  expect(screen.queryByRole('checkbox', { name: /Identifies each record/ })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel field edit' }))
 
-  it('the instructions drawer header fits the narrow rail: a truncating title, a fixed actions group, no message count', () => {
-    renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-    const input = screen.getByPlaceholderText(/Add a generation instruction/)
-    fireEvent.change(input, { target: { value: 'Focus on dates' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    const drawer = screen.getByRole('region', { name: 'Conversation' })
-    // The drawer lists "Message 1 of 1" already.
-    const generate = within(drawer).getByRole('button', { name: 'Generate schema' })
-    expect(within(drawer).getByText('Message 1 of 1')).toBeInTheDocument()
-    const actions = generate.parentElement!
-    expect(actions).toContainElement(within(drawer).getByRole('button', { name: 'Collapse conversation' }))
-    expect(actions.className).toMatch(/\bshrink-0\b/)
-    const title = within(drawer).getByText('Instructions for generation')
-    expect(title.className).toMatch(/\bmin-w-0\b/)
-    expect(title.className).toMatch(/\btruncate\b/)
-  })
+  fireEvent.click(screen.getByRole('button', { name: 'Edit code' }))
+  expect(screen.queryByRole('checkbox', { name: /Identifies each record/ })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel field edit' }))
 
-  it('a collapsed instructions drawer comes back from the dot, with its instructions and Generate schema', () => {
-    renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-    const input = screen.getByPlaceholderText(/Add a generation instruction/)
-    fireEvent.change(input, { target: { value: 'Focus on dates' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse conversation' }))
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Show conversation' }))
-    const drawer = screen.getByRole('region', { name: 'Conversation' })
-    expect(within(drawer).getByText('Focus on dates')).toBeInTheDocument()
-    expect(within(drawer).getByRole('button', { name: /^Generate schema/ })).toBeInTheDocument()
-  })
-
-  it('an empty instruction does not reopen the collapsed drawer', () => {
-    renderPanel({ durableScope: true, noSchema: true }, { onGenerateInstructions: vi.fn() })
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse conversation' }))
-    fireEvent.keyDown(screen.getByPlaceholderText(/Add a generation instruction/), { key: 'Enter' })
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-  })
-
-  it('a proposal that arrives while the drawer is collapsed opens it with the Apply bar', async () => {
-    let resolveResponse!: (response: SchemaEditResponse) => void
-    requestSchemaEdit.mockReturnValueOnce(new Promise<SchemaEditResponse>((resolve) => {
-      resolveResponse = resolve
-    }))
-    renderPanel({ durableScope: true })
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Rename title to heading' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await screen.findByRole('button', { name: 'Stop schema edit request' })
-    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse conversation' }))
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-
-    await act(async () => resolveResponse(proposalResponse))
-
-    const drawer = await screen.findByRole('region', { name: 'Conversation' })
-    expect(within(drawer).getByRole('button', { name: 'Apply changes' })).toBeVisible()
-  })
-
-  it('Discard closes the drawer', async () => {
-    renderPanel({ durableScope: true })
-    requestSchemaEdit.mockResolvedValueOnce(proposalResponse)
-    const input = screen.getByPlaceholderText('Describe a change to the schema…')
-    fireEvent.change(input, { target: { value: 'Rename title to heading' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await screen.findByRole('button', { name: 'Apply changes' })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
-
-    expect(screen.queryByRole('region', { name: 'Conversation' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Apply changes' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Show conversation' })).toBeInTheDocument()
-  })
+  // Checking recordIdentity on another top-level scalar clears it from the previous one.
+  fireEvent.click(screen.getByRole('button', { name: 'Edit accession_no' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /Identifies each record/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  const updated = setup.schema.snapshot().draft!.schemaNodes
+  expect(updated[0]).toEqual({ id: 'rid', name: 'record_id', type: 'verbatim-string' })
+  expect(updated[1]).toEqual({ id: 'alt', name: 'accession_no', type: 'string', recordIdentity: true })
 })

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { Error as DBOSErrors } from '@dbos-inc/dbos-sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  conversionTimeoutMs, keiConvertWorkflowId, type KeiPoll, type KeiSubmission,
+  keiConvertWorkflowId, type KeiPoll, type KeiConversionSubmission,
 } from 'extraction/kei-handoff'
 import type { WorkflowSteps } from 'extraction/workflow-steps'
 import { keiReadApi } from '../test/support/keiReadApi.js'
@@ -77,7 +77,7 @@ function harness(scenario: {
   }
   const polls = [...(scenario.polls ?? [convertOk()])]
   const kei = {
-    submit: vi.fn<(submission: KeiSubmission) => Promise<void>>(async () => {}),
+    submitConversion: vi.fn<(submission: KeiConversionSubmission) => Promise<void>>(async () => {}),
     poll: vi.fn(async () => polls.length > 1 ? polls.shift()! : polls[0]!),
     cancel: vi.fn(async () => {}),
     requestDeleteRuns: vi.fn(async () => {}),
@@ -122,21 +122,19 @@ describe('ingestSource', () => {
     expect(h.storeFor).toHaveBeenCalledWith(OWNER)
     expect(h.store.findSourceDocumentByContent).toHaveBeenCalledWith(PROJECT, PDF_SHA256)
     expect(h.packageStore.read).toHaveBeenCalledWith(OTHER_PACKAGE, 'source')
-    expect(h.kei.submit).not.toHaveBeenCalled()
+    expect(h.kei.submitConversion).not.toHaveBeenCalled()
     expect(await staged()).toEqual([])
   })
 
-  it('submits the staged source to its admitted lane with the admitted models, one priority and the page budget', async () => {
+  it('submits the staged source with its admitted lane, models and page count', async () => {
     const h = harness()
 
     await h.run()
-    expect(h.kei.submit).toHaveBeenCalledExactlyOnceWith({
-      workflow: 'convert',
+    expect(h.kei.submitConversion).toHaveBeenCalledExactlyOnceWith({
       workflowId: CHILD,
-      queueName: 'kei-convert-small',
-      priority: 1,
-      timeoutMs: conversionTimeoutMs(12),
-      authenticatedUser: OWNER,
+      lane: 'kei-convert-small',
+      pageCount: 12,
+      owner: OWNER,
       attributes: { projectContextId: PROJECT },
       request: {
         source: `${PROJECT}/${ATTEMPT}.pdf`, source_sha256: PDF_SHA256, source_name: 'report.pdf', page_source: 'pdf',
@@ -150,14 +148,14 @@ describe('ingestSource', () => {
     const h = harness()
     // Three pages admitted as large (a count that was unknown or timed out at admission): never recounted.
     await h.run(input({ pageCount: 3, lane: 'kei-convert-large', models: { ocr: null, layout: null } }))
-    expect(h.kei.submit.mock.calls[0]![0]).toMatchObject({
-      queueName: 'kei-convert-large', timeoutMs: conversionTimeoutMs(3), request: { model: null, layout_model: null },
+    expect(h.kei.submitConversion.mock.calls[0]![0]).toMatchObject({
+      lane: 'kei-convert-large', pageCount: 3, request: { model: null, layout_model: null },
     })
 
     await stageSource(inbox, SOURCE, PDF)
     const uncounted = harness()
     await uncounted.run(input({ pageCount: null, lane: 'kei-convert-large' }))
-    expect(uncounted.kei.submit.mock.calls[0]![0]).toMatchObject({ queueName: 'kei-convert-large', timeoutMs: conversionTimeoutMs(null) })
+    expect(uncounted.kei.submitConversion.mock.calls[0]![0]).toMatchObject({ lane: 'kei-convert-large', pageCount: null })
   })
 
   it('polls kei until its child settles, then packages and publishes', async () => {
@@ -172,24 +170,23 @@ describe('ingestSource', () => {
     expect(await staged()).toEqual([])
   })
 
-  it("a kei failure is 422 with kei's reason, a kei deadline is 504, and both remove the staged file", async () => {
+  it("a kei failure is 422 with kei's reason, a kei deadline is 504, and both keep the staged file for Retry", async () => {
     const failed = harness({
       polls: [{ state: 'SUCCESS', output: { ok: false, code: 'source_unreadable', reason: 'PDFium could not open it', retryable: false } }],
     })
     await expect(failed.run()).resolves.toEqual({
       ok: false, status: 422, code: 'source_ingestion_failed', message: 'The Source Document could not be parsed: PDFium could not open it',
     })
-    expect(failed.names.at(-1)).toBe('removeStagedSource')
+    expect(failed.names).not.toContain('removeStagedSource')
     expect(failed.store.ingestSourceDocument).not.toHaveBeenCalled()
-    expect(await staged()).toEqual([])
+    expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
 
-    await stageSource(inbox, SOURCE, PDF)
     const late = harness({ polls: [{ state: 'CANCELLED', deadlinePassed: true }] })
     await expect(late.run()).resolves.toEqual({
       ok: false, status: 504, code: 'source_ingestion_timeout', message: 'Source Document parsing did not finish within its time limit.',
     })
     expect(late.packageStore.save).not.toHaveBeenCalled()
-    expect(await staged()).toEqual([])
+    expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
   })
 
   it('refuses a conversion kei reports for other bytes or another page layout, before reading its result', async () => {
@@ -204,21 +201,21 @@ describe('ingestSource', () => {
       expect(h.ports.fetcher).not.toHaveBeenCalled()
       expect(h.store.ingestSourceDocument).not.toHaveBeenCalled()
       expect(h.kei.cancel).not.toHaveBeenCalled()
-      expect(h.names.at(-1)).toBe('removeStagedSource')
-      expect(await staged()).toEqual([])
+      expect(h.names).not.toContain('removeStagedSource')
+      expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
     }
   })
 
-  it("a partial parse answers 422, as before, and removes the staged file", async () => {
+  it("a partial parse answers 422 and keeps the staged file for Retry", async () => {
     const h = harness({ fetcher: keiReadApi({ pdf: PDF, manifest: { status: 'incomplete', incomplete: 'page 1 stopped at its token cap' } }) })
 
     await expect(h.run()).resolves.toEqual({
       ok: false, status: 422, code: 'source_ingestion_failed', message: 'The Source Document was only partially parsed.',
     })
-    expect(h.names).toEqual(['replayCompletedContent', 'submitToKei', 'pollKei', 'acceptConversion', 'removeStagedSource'])
+    expect(h.names).toEqual(['replayCompletedContent', 'submitToKei', 'pollKei', 'acceptConversion'])
     expect(h.store.ingestSourceDocument).not.toHaveBeenCalled()
     expect(h.kei.cancel).not.toHaveBeenCalled()
-    expect(await staged()).toEqual([])
+    expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
   })
 
   it('a manifest of another generation is a typed 502, while packaging I/O is retried', async () => {
@@ -227,9 +224,8 @@ describe('ingestSource', () => {
       ok: false, status: 502, code: 'source_ingestion_failed',
       message: 'The Parsing Service published another parse than the one it reported.',
     })
-    expect(await staged()).toEqual([])
+    expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
 
-    await stageSource(inbox, SOURCE, PDF)
     const unsaved = harness()
     unsaved.packageStore.save.mockRejectedValueOnce(new Error('disk full'))
     await expect(unsaved.run()).rejects.toMatchObject({
@@ -258,7 +254,7 @@ describe('ingestSource', () => {
       ok: false, status: 502, code: 'source_artifact_unavailable', message: 'The retained canonical package is unavailable.',
     })
     expect(h.names).toEqual(['replayCompletedContent', 'removeStagedSource'])
-    expect(h.kei.submit).not.toHaveBeenCalled()
+    expect(h.kei.submitConversion).not.toHaveBeenCalled()
     expect(await staged()).toEqual([])
   })
 
@@ -299,7 +295,7 @@ describe('ingestSource', () => {
     const h = harness({ publication: async () => null })
     await expect(h.run()).resolves.toEqual({ ok: false, status: 404, code: 'not_found', message: 'Project Context was not found.' })
     expect(h.store.discardCanonicalPackage).toHaveBeenCalledExactlyOnceWith(NEW_PACKAGE)
-    expect(await staged()).toEqual([])
+    expect(await staged()).toEqual([`${ATTEMPT}.pdf`])
   })
 
   it('an unexpected failure after submission cancels the kei child before rethrowing', async () => {
@@ -317,7 +313,7 @@ describe('ingestSource', () => {
   it('an uncertain submission cancels the same child and retains its staged source', async () => {
     const h = harness()
     const lost = new Error('kei committed but the acknowledgement was lost')
-    h.kei.submit.mockRejectedValueOnce(lost)
+    h.kei.submitConversion.mockRejectedValueOnce(lost)
 
     await expect(h.run()).rejects.toBe(lost)
     expect(h.names).toEqual(['replayCompletedContent', 'submitToKei', 'cancelKeiChild'])

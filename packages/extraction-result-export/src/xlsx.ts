@@ -18,8 +18,12 @@ export interface CompanionSheet {
   readonly table: Table;
 }
 
-/** The Results sheet, then each companion with rows, in order; companions leave the Results sheet as it was. */
-export async function createXlsxBlob(table: Table, companions: readonly CompanionSheet[] = []): Promise<Blob> {
+/** The primary sheet (default "Results"), then each companion with rows, in order; companions leave the primary sheet as it was. */
+export async function createXlsxBlob(
+  table: Table,
+  companions: readonly CompanionSheet[] = [],
+  primarySheet = "Results",
+): Promise<Blob> {
   validateSpreadsheetDimensions(table.rows.length, table.columns.length);
   const sheets = companions.filter((companion) => companion.table.rows.length > 0);
   for (const { table: companion } of sheets)
@@ -36,10 +40,10 @@ export async function createXlsxBlob(table: Table, companions: readonly Companio
   const { default: writeXlsxFile } = await import("write-excel-file/universal");
   return (sheets.length > 0
     ? writeXlsxFile([
-        { data, sheet: "Results", stickyRowsCount: 1 },
+        { data, sheet: primarySheet, stickyRowsCount: 1 },
         ...sheets.map((companion) => ({ data: sheetData(companion.table), sheet: companion.sheet, stickyRowsCount: 1 })),
       ], options)
-    : writeXlsxFile(data, { sheet: "Results", stickyRowsCount: 1 }, options)
+    : writeXlsxFile(data, { sheet: primarySheet, stickyRowsCount: 1 }, options)
   ).toBlob();
 }
 

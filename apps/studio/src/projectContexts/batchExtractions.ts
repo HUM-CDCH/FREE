@@ -1,20 +1,24 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import { ensureModelKeysSent } from '../modelKeys/modelKeyHandoff'
 import {
-  batchExtractionListResponseSchema,
+  batchCompareProjectionsResponseSchema,
+  type BatchCompareProjectionsResponse,
+} from '../../shared/batchCompare.contract'
+import {
+  batchExtractionEstimateRequestSchema,
+  batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
-  batchExtractionResponseSchema,
-  type BatchExtraction,
+  projectExtractionsResponseSchema,
+  type BatchExtractionEstimateRequest,
+  type BatchExtractionEstimateResponse,
 } from '../../shared/batchExtraction.contract'
 import {
   batchSchemaSuggestionErrorResponseSchema,
   batchSchemaSuggestionCreateFromSpreadsheetRequestSchema,
   batchSchemaSuggestionCreateRequestSchema,
-  batchSchemaSuggestionDraftRequestSchema,
   batchSchemaSuggestionListResponseSchema,
   batchSchemaSuggestionResponseSchema,
   batchSchemaSuggestionRetryRequestSchema,
-  batchSchemaSuggestionRunRequestSchema,
   type BatchSchemaSuggestion,
   type BatchSchemaSuggestionFailure,
 } from '../../shared/batchSchemaSuggestion.contract'
@@ -24,9 +28,9 @@ import {
   projectSpreadsheetVersionResponseSchema,
   type ProjectSpreadsheetVersion,
 } from '../../shared/projectSpreadsheet.contract'
-import type { SchemaDefinition } from 'extraction/schema'
 import type { ExtractionStrategy } from '../../shared/extraction.contract'
 import { isRecord } from '../../shared/template'
+import { notifySchemaMutation, trackSchemaWrite } from '../schemaRevisions'
 
 export class BatchSchemaSuggestionRequestError extends Error {
   readonly status: number
@@ -72,21 +76,58 @@ async function read(url: string, init?: RequestInit): Promise<unknown> {
       typeof error?.message === 'string'
         ? error.message
         : `Batch Extraction request failed (HTTP ${response.status}).`
-    if (typeof error?.code === 'string')
-      throw new BatchRequestError(response.status, error.code, message)
+    if (typeof error?.code === 'string' || response.status === 405)
+      throw new BatchRequestError(response.status, typeof error?.code === 'string' ? error.code : null, message)
     throw new Error(message)
   }
   return value
 }
 
-export async function listBatchExtractions(
-  projectContextId: string,
+/** The project's Batch Extractions and each document's latest Extraction. */
+export async function listProjectExtractions(projectContextId: string, signal?: AbortSignal) {
+  const query = new URLSearchParams({ projectContextId, limit: '50', latest: '1' })
+  return projectExtractionsResponseSchema.parse(await read(`/api/batch-extractions?${query}`, { signal }))
+}
+
+/** The read's latest Extractions, as the chat takes them. */
+export const projectLatest = ({ latestExtractions, reviewedExtractions, newestExtractionIds }: Awaited<ReturnType<typeof listProjectExtractions>>) =>
+  ({ extractions: latestExtractions, reviewed: reviewedExtractions, newest: newestExtractionIds })
+
+/** Both projected diffs across two Batch Extractions, pinned to the same results and feedback. */
+export async function compareBatchExtractions(
+  params: {
+    projectContextId: string
+    baselineBatchId: string
+    targetBatchId: string
+  },
   signal?: AbortSignal,
-): Promise<BatchExtraction[]> {
-  const query = new URLSearchParams({ projectContextId, limit: '50' })
-  return batchExtractionListResponseSchema.parse(
-    await read(`/api/batch-extractions?${query}`, { signal }),
-  ).batchExtractions
+): Promise<BatchCompareProjectionsResponse> {
+  const query = new URLSearchParams({
+    projectContextId: params.projectContextId,
+    baselineBatchId: params.baselineBatchId,
+    targetBatchId: params.targetBatchId,
+  })
+  return batchCompareProjectionsResponseSchema.parse(
+    await read(`/api/batch-extractions/compare?${query}`, { signal }),
+  )
+}
+
+/** Pre-start wall-clock duration estimate for a candidate Batch Extraction selection. */
+export async function estimateBatchExtraction(
+  request: BatchExtractionEstimateRequest,
+  signal?: AbortSignal,
+): Promise<BatchExtractionEstimateResponse> {
+  return batchExtractionEstimateResponseSchema.parse(
+    await read('/api/batch-extractions/estimate', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify(batchExtractionEstimateRequestSchema.parse(request)),
+      signal,
+    }),
+  )
 }
 
 /**
@@ -120,17 +161,6 @@ export async function openBatchExtraction(
   )
 }
 
-export async function getBatchExtraction(
-  projectContextId: string,
-  batchExtractionId: string,
-  signal?: AbortSignal,
-) {
-  const query = new URLSearchParams({ projectContextId })
-  return batchExtractionResponseSchema.parse(
-    await read(`/api/batch-extractions/${batchExtractionId}?${query}`, { signal }),
-  ).batchExtraction
-}
-
 export async function createBatchSchemaSuggestion(
   projectContextId: string,
   sourceDocumentIds: readonly string[],
@@ -159,24 +189,36 @@ export async function createBatchSchemaSuggestion(
  *  `measurement` object); omit it to keep every column flat. Every field
  *  is a plain `string` — the upload read the header row alone, so there
  *  are no cell values to guess a type from. */
-export async function createSpreadsheetBatchSchemaSuggestion(
+export function createSpreadsheetBatchSchemaSuggestion(
   projectContextId: string,
   separator?: string,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
-  return batchSchemaSuggestionResponseSchema.parse(
-    await read('/api/batch-schema-suggestions/from-spreadsheet', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(
-        batchSchemaSuggestionCreateFromSpreadsheetRequestSchema.parse({
-          projectContextId,
-          separator,
+  return trackSchemaWrite(
+    projectContextId,
+    (async () => {
+      const suggestion = batchSchemaSuggestionResponseSchema.parse(
+        await read('/api/batch-schema-suggestions/from-spreadsheet', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(
+            batchSchemaSuggestionCreateFromSpreadsheetRequestSchema.parse({
+              projectContextId,
+              separator,
+            }),
+          ),
+          signal,
         }),
-      ),
-      signal,
-    }),
-  ).batchSchemaSuggestion
+      ).batchSchemaSuggestion
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'created',
+        extractionSchemaId: suggestion.savedSchema?.extractionSchemaId,
+        schemaRevisionId: suggestion.savedSchema?.schemaRevisionId,
+      })
+      return suggestion
+    })(),
+  )
 }
 /** Appends a new version to the project's one shared spreadsheet slot —
  *  never replaces a prior version. Used once per upload; the resulting
@@ -226,43 +268,46 @@ export async function listBatchSchemaSuggestions(
   ).batchSchemaSuggestions
 }
 
-export async function updateBatchSchemaSuggestionDraft(
+/** Saves the suggestion's settled result as an ordinary Extraction Schema, once: a repeat (another tab, an uncertain
+ *  answer) returns the schema it saved. */
+export function applyBatchSchemaSuggestion(
   projectContextId: string,
   batchSchemaSuggestionId: string,
-  definition: SchemaDefinition,
-  expectedDraftVersion: number,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
-  const query = new URLSearchParams({ projectContextId })
-  return batchSchemaSuggestionResponseSchema.parse(
-    await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/draft?${query}`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(
-        batchSchemaSuggestionDraftRequestSchema.parse({
-          expectedDraftVersion,
-          ...definition,
+  return trackSchemaWrite(
+    projectContextId,
+    (async () => {
+      const query = new URLSearchParams({ projectContextId })
+      const suggestion = batchSchemaSuggestionResponseSchema.parse(
+        await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply?${query}`, {
+          method: 'POST',
+          headers: { accept: 'application/json' },
+          signal,
         }),
-      ),
-      signal,
-    }),
-  ).batchSchemaSuggestion
+      ).batchSchemaSuggestion
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'created',
+        extractionSchemaId: suggestion.savedSchema?.extractionSchemaId,
+        schemaRevisionId: suggestion.savedSchema?.schemaRevisionId,
+      })
+      return suggestion
+    })(),
+  )
 }
 
-/** Runs the suggestion's draft as a Batch Extraction on the saved method the start view showed. */
-export async function runBatchSchemaSuggestion(
+/** Stops the suggestion's running attempt: it then reads as interrupted, to be tried again. */
+export async function stopBatchSchemaSuggestion(
   projectContextId: string,
   batchSchemaSuggestionId: string,
-  strategy: ExtractionStrategy,
-  method: ExtractionMethodIntent,
   signal?: AbortSignal,
 ): Promise<BatchSchemaSuggestion> {
   const query = new URLSearchParams({ projectContextId })
   return batchSchemaSuggestionResponseSchema.parse(
-    await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/run?${query}`, {
+    await read(`/api/batch-schema-suggestions/${batchSchemaSuggestionId}/stop?${query}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(batchSchemaSuggestionRunRequestSchema.parse({ strategy, method })),
+      headers: { accept: 'application/json' },
       signal,
     }),
   ).batchSchemaSuggestion

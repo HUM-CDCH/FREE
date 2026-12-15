@@ -1,0 +1,63 @@
+{
+  "sourceDocument": "article-small.pdf",
+  "extractionId": "7aaf7bf9-2c8b-5699-b7bc-637260604db1",
+  "resultsVersion": 3,
+  "decisionsVersion": 0,
+  "reviewed": false,
+  "records": [
+    {
+      "document_id": "SUR-647339",
+      "collection_title": "Riverton Archives: a materials survey",
+      "edition": 2024,
+      "items": [
+        {
+          "record_id": "OBJ-647339-001",
+          "title": "River register 1",
+          "year": 1863,
+          "holding": {
+            "institution": "Archive 1",
+            "box": "B926"
+          },
+          "themes": [
+            "trade",
+            "waterways"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 48
+            },
+            {
+              "sample_id": "S2",
+              "count": 56
+            }
+          ]
+        },
+        {
+          "record_id": "OBJ-647339-002",
+          "title": "Workshop ledger 2",
+          "year": 1847,
+          "holding": {
+            "institution": "Archive 2",
+            "box": "B278"
+          },
+          "themes": [
+            "trade",
+            "craft"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 79
+            },
+            {
+              "sample_id": "S2",
+              "count": 45
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "exportedAt": "2025-01-02T03:04:06.000Z"
+}

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { REPROCESS_TERMINAL_HEADER } from '../../shared/sourceDocumentReprocess.contract.js'
+import { beginPendingSchemaDisposal } from '../schemaRevisions'
 import {
   dismissSourceIngestion,
+  getDocumentReopenSnapshot,
   ingestSourceDocument,
   listSourceIngestions,
   ProjectContextRequestError,
@@ -135,5 +137,69 @@ describe('a failed request', () => {
     }
     vi.stubGlobal('fetch', vi.fn(async () => new Response('gateway timeout', { status: 504 })))
     expect(uncertainFailure(await reprocess().catch((cause: unknown) => cause))).toBe(true)
+  })
+})
+
+describe('getDocumentReopenSnapshot write barrier', () => {
+  const docId = '33333333-3333-4333-8333-333333333333'
+  const repId = '44444444-4444-4444-8444-444444444444'
+
+  it('awaits pending schema disposals and writes before issuing reopen GET, and honors AbortSignal', async () => {
+    const token = beginPendingSchemaDisposal(project)
+    const write = Promise.withResolvers<void>()
+    const fetcher = vi.fn().mockResolvedValue(
+      Response.json({
+        projectContext: {
+          projectContextId: project,
+          name: 'Letters',
+          createdAt: '2026-08-12T10:00:00.000Z',
+        },
+        sourceDocument: {
+          sourceDocumentId: docId,
+          name: 'report.pdf',
+          createdAt: '2026-08-12T10:00:00.000Z',
+        },
+        sourceRepresentation: {
+          sourceRepresentationId: repId,
+          revisionNumber: 1,
+          current: true,
+          resources: {
+            sourcePdfUrl: '/pdf',
+            markdownUrl: '/md',
+            parsedDocumentUrl: '/source',
+          },
+        },
+        extractionSchema: null,
+        latestAttempt: null,
+        latestReviewed: null,
+        newestAttempt: null,
+      }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+
+    const reopenPromise = getDocumentReopenSnapshot(project, docId)
+    await Promise.resolve()
+    expect(fetcher).not.toHaveBeenCalled()
+
+    token.finish(write.promise)
+    await Promise.resolve()
+    expect(fetcher).not.toHaveBeenCalled()
+
+    write.resolve()
+    const snapshot = await reopenPromise
+    expect(snapshot.sourceDocument.sourceDocumentId).toBe(docId)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    // Aborting while barrier is held rejects reopen without cancelling the background write.
+    const abort = new AbortController()
+    const secondWrite = Promise.withResolvers<void>()
+    const secondToken = beginPendingSchemaDisposal(project)
+    secondToken.finish(secondWrite.promise)
+    const abortedRead = getDocumentReopenSnapshot(project, docId, abort.signal)
+    abort.abort()
+    await expect(abortedRead).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    secondWrite.resolve()
+    await Promise.resolve()
   })
 })

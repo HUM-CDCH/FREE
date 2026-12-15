@@ -4,7 +4,7 @@ import type { WorkflowSteps } from 'extraction/workflow-steps'
 import { holdsKey, plantedKey } from '../test/support/plantedKey.js'
 import { ApiError } from './_http.js'
 import { ModelKeyRequiredError } from './_model_keys.js'
-import { suggestSchemaWorkflow, WINDOWED_SUGGESTION, type SchemaGenerationInput, type SchemaGenerationPorts } from './_schema_generation_workflow.js'
+import { suggestSchemaWorkflow, type SchemaGenerationInput, type SchemaGenerationPorts } from './_schema_generation_workflow.js'
 
 const OWNER = '51000000-0000-4000-8009-00000000000a'
 const input: SchemaGenerationInput = {
@@ -33,44 +33,15 @@ function recordingSteps() {
   return { names, steps }
 }
 
-const EXCERPTED = { complete: false as const, sourceCharacters: 50_040, omitted: [{ page: 1, start: 23_000, end: 27_040 }] }
-
 function ports(overrides: Partial<SchemaGenerationPorts> = {}) {
   const { names, steps } = recordingSteps()
-  const generated = { template: TEMPLATE, raw: JSON.stringify(TEMPLATE), pages: 2, sourceCoverage: EXCERPTED }
+  const generated = { template: TEMPLATE, raw: JSON.stringify(TEMPLATE), pages: 2, sourceCoverage: { complete: true as const } }
   const generate = vi.fn(async () => generated) as unknown as SchemaGenerationPorts['generate']
   const readSource = vi.fn(async (): Promise<SchemaSource | null> => SOURCE)
-  return { names, generate, readSource, ports: { steps, readSource, generate, patched: async () => false, ...overrides } as SchemaGenerationPorts }
+  return { names, generate, readSource, ports: { steps, readSource, generate, ...overrides } as SchemaGenerationPorts }
 }
 
 describe('suggestSchemaWorkflow', () => {
-  it('reads the document outside the step, generates in one step named generateSchema, and returns the template with its base', async () => {
-    const { names, generate, readSource, ports: p } = ports()
-    let namesWhenRead: string[] = ['unset']
-    readSource.mockImplementation(async () => {
-      namesWhenRead = [...names]
-      return SOURCE
-    })
-    let namesWhenGenerated: string[] = ['unset']
-    vi.mocked(generate).mockImplementation((async () => {
-      namesWhenGenerated = [...names]
-      return { template: TEMPLATE, raw: JSON.stringify(TEMPLATE), pages: 2, sourceCoverage: EXCERPTED }
-    }) as never)
-
-    const result = await suggestSchemaWorkflow(input, p)
-
-    expect(readSource).toHaveBeenCalledExactlyOnceWith(input.sourceRepresentationRevisionId)
-    expect(namesWhenRead).toEqual([])
-    expect(namesWhenGenerated).toEqual(['generateSchema'])
-    expect(names).toEqual(['generateSchema'])
-    // The declaration of what the model did not read is part of the persisted outcome.
-    expect(result).toEqual({ ok: true, template: TEMPLATE, raw: JSON.stringify(TEMPLATE), pages: 2, sourceCoverage: { ...EXCERPTED, sourceRepresentationRevisionId: input.sourceRepresentationRevisionId }, baseSchemaRevisionId: input.baseSchemaRevisionId })
-    expect(generate).toHaveBeenCalledExactlyOnceWith(
-      { researcherAccountId: OWNER },
-      expect.objectContaining({ document: { file: null, pages: null, markdown: '# Source A', pageSpans: SOURCE.pageSpans }, instruction: 'Catalog entries' }),
-    )
-  })
-
   it("every call resolves the owner's account and gets a ten-minute signal", async () => {
     const { generate, ports: p } = ports()
     const timeout = vi.spyOn(AbortSignal, 'timeout')
@@ -94,7 +65,7 @@ describe('suggestSchemaWorkflow', () => {
     await expect(suggestSchemaWorkflow(input, keyless.ports)).resolves.toMatchObject({ ok: false, status: 409, code: 'model_key_required' })
   })
 
-  it("the step's output copies only the template, the raw text, the page count, the source declaration and the base", async () => {
+  it("the step's output copies only the template, its field notes, the raw text, the page count, the source declaration and the base", async () => {
     const key = plantedKey()
     const { generate, ports: p } = ports()
     vi.mocked(generate).mockResolvedValue({
@@ -104,8 +75,23 @@ describe('suggestSchemaWorkflow', () => {
 
     const output = await suggestSchemaWorkflow(input, p)
 
-    expect(Object.keys(output).sort()).toEqual(['baseSchemaRevisionId', 'ok', 'pages', 'raw', 'sourceCoverage', 'template'])
+    expect(Object.keys(output).sort()).toEqual(['baseSchemaRevisionId', 'fieldDescriptions', 'ok', 'pages', 'raw', 'sourceCoverage', 'template'])
     expect(holdsKey(output, key)).toBe(false)
+  })
+
+  it("keeps the suggestion's well-formed scalar field notes and drops malformed ones", async () => {
+    const { generate, ports: p } = ports()
+    vi.mocked(generate).mockResolvedValue({
+      template: TEMPLATE, raw: '{}', pages: null, sourceCoverage: { complete: true },
+      fieldDescriptions: [
+        { path: ['title'], description: ' The entry heading. ' },
+        { path: [], description: 'No path.' }, { path: ['title'], description: '  ' }, { path: ['title'] }, 'title',
+      ],
+    } as never)
+
+    await expect(suggestSchemaWorkflow(input, p)).resolves.toMatchObject({
+      ok: true, fieldDescriptions: [{ path: ['title'], description: 'The entry heading.' }],
+    })
   })
 
   it('a document read that fails is a typed 503 persistence_unavailable and no step', async () => {
@@ -131,7 +117,7 @@ describe('suggestSchemaWorkflow', () => {
   })
 })
 
-describe('suggestSchemaWorkflow, patched to read every window', () => {
+describe('suggestSchemaWorkflow, reading every window', () => {
   const paragraph = (i: number) => `Entry ${i}. ${'x'.repeat(3_000)}`
   const LONG = Array.from({ length: 40 }, (_, i) => paragraph(i)).join('\n\n')
   const windowTemplate = (markdown: string) => ({ _description: 'One entry.', [`from_${markdown.slice(0, 8).replace(/\W/g, '_')}`]: 'string' })
@@ -158,8 +144,7 @@ describe('suggestSchemaWorkflow, patched to read every window', () => {
       template: call.instruction === input.instruction ? windowTemplate(call.document.markdown) : { _description: 'One entry.', union: 'string' },
       raw: '{}', pages: null, sourceCoverage: { complete: true as const },
     }))
-    const patched = vi.fn(async (name: string) => name === WINDOWED_SUGGESTION)
-    return { generate, patched, ports: { steps, readSource: async () => ({ markdown: LONG, pageSpans: [] }), generate, patched } as unknown as SchemaGenerationPorts }
+    return { generate, ports: { steps, readSource: async () => ({ markdown: LONG, pageSpans: [] }), generate } as unknown as SchemaGenerationPorts }
   }
 
   it('suggests from every window, combines them, and resumes after a lost process without repeating a window', async () => {
@@ -179,9 +164,40 @@ describe('suggestSchemaWorkflow, patched to read every window', () => {
     expect(replay.names.filter((name) => name.startsWith('suggestWindow:'))).toEqual(['suggestWindow:1', 'suggestWindow:2', 'suggestWindow:3'])
     expect(replay.names.some((name) => name.startsWith('reduce:'))).toBe(true)
     expect(result).toEqual({
-      ok: true, template: { _description: 'One entry.', union: 'string' }, raw: JSON.stringify({ _description: 'One entry.', union: 'string' }),
+      ok: true, template: { _description: 'One entry.', union: 'string' }, fieldDescriptions: [],
+      raw: JSON.stringify({ _description: 'One entry.', union: 'string' }),
       pages: null, sourceCoverage: { complete: true }, baseSchemaRevisionId: input.baseSchemaRevisionId,
     })
+  })
+
+  it('each window sends its field notes into the union, which returns the kept fields\' notes', async () => {
+    const { steps } = checkpointedSteps(new Map())
+    const generate = vi.fn(async (_caller: unknown, call: { document: { markdown: string }; instruction: string }) =>
+      call.instruction === input.instruction
+        ? { template: windowTemplate(call.document.markdown), raw: '{}', pages: null, sourceCoverage: { complete: true as const },
+            fieldDescriptions: [{ path: [Object.keys(windowTemplate(call.document.markdown))[1]!], description: 'A window field.' }] }
+        : { template: { _description: 'One entry.', union: 'string' }, raw: '{}', pages: null, sourceCoverage: { complete: true as const },
+            fieldDescriptions: [{ path: ['union'], description: 'The combined field.' }] })
+    const result = await suggestSchemaWorkflow(input, { steps, readSource: async () => ({ markdown: LONG, pageSpans: [] }), generate } as unknown as SchemaGenerationPorts)
+
+    const unionText = generate.mock.calls.find(([, call]) => call.instruction !== input.instruction)![1].document.markdown
+    expect(unionText).toContain('"fieldDescriptions":[{"path":["from_Entry_0_"],"description":"A window field."}]')
+    expect(result).toMatchObject({ ok: true, fieldDescriptions: [{ path: ['union'], description: 'The combined field.' }] })
+  })
+
+  it('a combination recorded before suggestions returned notes replays as its template without notes', async () => {
+    const checkpoints = new Map<string, unknown>()
+    const first = windowedPorts(checkpointedSteps(checkpoints).steps)
+    await suggestSchemaWorkflow(input, first.ports)
+    const reduce = [...checkpoints.keys()].filter((name) => name.startsWith('reduce:'))
+    expect(reduce.length).toBeGreaterThan(0)
+    for (const name of reduce) checkpoints.set(name, { ok: true, value: { _description: 'One entry.', union: 'string' } })
+
+    const replay = windowedPorts(checkpointedSteps(checkpoints).steps)
+    const result = await suggestSchemaWorkflow(input, replay.ports)
+
+    expect(replay.generate).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ ok: true, template: { _description: 'One entry.', union: 'string' }, fieldDescriptions: [] })
   })
 
   it('sends a fitting source whole in one call and no combination', async () => {
@@ -214,6 +230,16 @@ describe('suggestSchemaWorkflow, patched to read every window', () => {
     const unions = instructions.filter((instruction) => instruction !== input.instruction)
     expect(unions.length).toBeGreaterThan(0)
     expect(unions.every((instruction) => !instruction.includes(input.instruction))).toBe(true)
+  })
+
+  it('asks every window and every combination for the Record Scope chosen before it, and a Catalog union for one record', async () => {
+    const { steps } = checkpointedSteps(new Map())
+    const { generate, ports: p } = windowedPorts(steps)
+    await suggestSchemaWorkflow({ ...input, recordScope: 'records' }, p)
+
+    expect(generate.mock.calls.every(([, call]) => (call as { recordScope?: string }).recordScope === 'records')).toBe(true)
+    const unions = generate.mock.calls.map(([, call]) => call.instruction).filter((instruction) => instruction !== input.instruction)
+    expect(unions.every((instruction) => instruction.includes('one of the many records the document holds'))).toBe(true)
   })
 
   it('a failing window is the typed outcome, never thrown', async () => {

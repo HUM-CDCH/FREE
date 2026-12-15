@@ -1,0 +1,1046 @@
+{
+  "version": 2,
+  "spec": {
+    "id": "catalog-cross-page",
+    "template": "catalog",
+    "seed": 23,
+    "records": 2,
+    "layout": "columns",
+    "cross_page": true,
+    "repeat_values": true,
+    "missing_year_every": 2,
+    "repeat_entries": 1
+  },
+  "schemas": {
+    "article": {
+      "recordDescription": "One document-level survey with its metadata and every distinct archival object under items. Object ID identifies objects; Sample ID identifies observations within an object. Repeated entries are the same object.",
+      "recordScope": "document",
+      "schemaNodes": [
+        {
+          "id": "document.id",
+          "name": "document_id",
+          "type": "verbatim-string",
+          "description": "Document reference."
+        },
+        {
+          "id": "document.title",
+          "name": "collection_title",
+          "type": "verbatim-string",
+          "description": "Collection title, not an object's title."
+        },
+        {
+          "id": "document.edition",
+          "name": "edition",
+          "type": "integer",
+          "description": "Printed edition year."
+        },
+        {
+          "id": "document.items",
+          "name": "items",
+          "type": "array",
+          "description": "One archival object identified by its printed Object ID, including every theme and sample observation. A repeated entry or continuation with the same Object ID is the same object, not a new record. Survey metadata is not an object. Return null for fields not recorded.",
+          "children": [
+            {
+              "id": "object.id",
+              "name": "record_id",
+              "type": "verbatim-string",
+              "description": "The unique Object ID, such as OBJ-001234-01."
+            },
+            {
+              "id": "object.title",
+              "name": "title",
+              "type": "verbatim-string",
+              "description": "The object's title, not the collection title."
+            },
+            {
+              "id": "object.year",
+              "name": "year",
+              "type": "integer",
+              "description": "The object's recorded year; null if not recorded."
+            },
+            {
+              "id": "object.holding",
+              "name": "holding",
+              "type": "object",
+              "children": [
+                {
+                  "id": "holding.institution",
+                  "name": "institution",
+                  "type": "verbatim-string",
+                  "description": "Holding institution."
+                },
+                {
+                  "id": "holding.box",
+                  "name": "box",
+                  "type": "verbatim-string",
+                  "description": "Archival box identifier."
+                }
+              ]
+            },
+            {
+              "id": "object.themes",
+              "name": "themes",
+              "type": "array",
+              "itemType": "verbatim-string",
+              "description": "All printed themes; each distinct theme once."
+            },
+            {
+              "id": "object.observations",
+              "name": "observations",
+              "type": "array",
+              "description": "Every row of this object's observation table; identify rows by sample_id.",
+              "children": [
+                {
+                  "id": "observation.sample",
+                  "name": "sample_id",
+                  "type": "verbatim-string",
+                  "description": "Sample ID in the observation row."
+                },
+                {
+                  "id": "observation.count",
+                  "name": "count",
+                  "type": "integer",
+                  "description": "Count in the same observation row."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "catalog": {
+      "recordDescription": "One archival object identified by its printed Object ID, including every theme and sample observation. A repeated entry or continuation with the same Object ID is the same object, not a new record. Survey metadata is not an object. Return null for fields not recorded.",
+      "schemaNodes": [
+        {
+          "id": "object.id",
+          "name": "record_id",
+          "type": "verbatim-string",
+          "description": "The unique Object ID, such as OBJ-001234-01."
+        },
+        {
+          "id": "object.title",
+          "name": "title",
+          "type": "verbatim-string",
+          "description": "The object's title, not the collection title."
+        },
+        {
+          "id": "object.year",
+          "name": "year",
+          "type": "integer",
+          "description": "The object's recorded year; null if not recorded."
+        },
+        {
+          "id": "object.holding",
+          "name": "holding",
+          "type": "object",
+          "children": [
+            {
+              "id": "holding.institution",
+              "name": "institution",
+              "type": "verbatim-string",
+              "description": "Holding institution."
+            },
+            {
+              "id": "holding.box",
+              "name": "box",
+              "type": "verbatim-string",
+              "description": "Archival box identifier."
+            }
+          ]
+        },
+        {
+          "id": "object.themes",
+          "name": "themes",
+          "type": "array",
+          "itemType": "verbatim-string",
+          "description": "All printed themes; each distinct theme once."
+        },
+        {
+          "id": "object.observations",
+          "name": "observations",
+          "type": "array",
+          "description": "Every row of this object's observation table; identify rows by sample_id.",
+          "children": [
+            {
+              "id": "observation.sample",
+              "name": "sample_id",
+              "type": "verbatim-string",
+              "description": "Sample ID in the observation row."
+            },
+            {
+              "id": "observation.count",
+              "name": "count",
+              "type": "integer",
+              "description": "Count in the same observation row."
+            }
+          ]
+        },
+        {
+          "id": "document.id",
+          "name": "document_id",
+          "type": "verbatim-string",
+          "description": "Document reference.",
+          "valueSource": "document"
+        },
+        {
+          "id": "document.title",
+          "name": "collection_title",
+          "type": "verbatim-string",
+          "description": "Collection title, not an object's title.",
+          "valueSource": "document"
+        },
+        {
+          "id": "document.edition",
+          "name": "edition",
+          "type": "integer",
+          "description": "Printed edition year.",
+          "valueSource": "document"
+        }
+      ],
+      "recordScope": "records"
+    }
+  },
+  "metadata": {
+    "document_id": "SUR-917241",
+    "collection_title": "Riverton Archives: collection catalogue",
+    "edition": 2024
+  },
+  "items": [
+    {
+      "record_id": "OBJ-917241-001",
+      "title": "River register 1",
+      "year": 1847,
+      "holding": {
+        "institution": "Riverton Archive",
+        "box": "B949"
+      },
+      "themes": [
+        "trade",
+        "waterways"
+      ],
+      "observations": [
+        {
+          "sample_id": "S1",
+          "count": 42
+        },
+        {
+          "sample_id": "S2",
+          "count": 42
+        }
+      ]
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "title": "Workshop ledger 2",
+      "year": null,
+      "holding": {
+        "institution": "Riverton Archive",
+        "box": "B185"
+      },
+      "themes": [
+        "trade",
+        "craft"
+      ],
+      "observations": [
+        {
+          "sample_id": "S1",
+          "count": 42
+        },
+        {
+          "sample_id": "S2",
+          "count": 42
+        }
+      ]
+    }
+  ],
+  "contradictions": {},
+  "annotations": [
+    {
+      "record_id": null,
+      "path": [
+        "collection_title"
+      ],
+      "value": "Riverton Archives: collection catalogue",
+      "page": 1,
+      "bbox_pt": [
+        115.8,
+        80.0,
+        287.53000000000003,
+        93.0
+      ],
+      "quote": "Collection title: Riverton Archives: collection catalogue",
+      "value_text": "Riverton Archives: collection catalogue",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": null,
+      "path": [
+        "document_id"
+      ],
+      "value": "SUR-917241",
+      "page": 1,
+      "bbox_pt": [
+        144.15,
+        106.0,
+        201.95000000000002,
+        119.0
+      ],
+      "quote": "Document reference: SUR-917241",
+      "value_text": "SUR-917241",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": null,
+      "path": [
+        "edition"
+      ],
+      "value": 2024,
+      "page": 1,
+      "bbox_pt": [
+        106.36,
+        132.0,
+        128.6,
+        145.0
+      ],
+      "quote": "Edition year: 2024",
+      "value_text": "2024",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "record_id"
+      ],
+      "value": "OBJ-917241-001",
+      "page": 2,
+      "bbox_pt": [
+        131.91,
+        80.0,
+        209.17000000000002,
+        93.0
+      ],
+      "quote": "Catalogue entry / OBJ-917241-001",
+      "value_text": "OBJ-917241-001",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "title"
+      ],
+      "value": "River register 1",
+      "page": 2,
+      "bbox_pt": [
+        72.45,
+        108.0,
+        140.24,
+        121.0
+      ],
+      "quote": "Title: River register 1",
+      "value_text": "River register 1",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "year"
+      ],
+      "value": 1847,
+      "page": 2,
+      "bbox_pt": [
+        119.14,
+        134.0,
+        141.38,
+        147.0
+      ],
+      "quote": "Recorded year: 1847",
+      "value_text": "1847",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "holding",
+        "institution"
+      ],
+      "value": "Riverton Archive",
+      "page": 2,
+      "bbox_pt": [
+        132.48000000000002,
+        160.0,
+        205.83,
+        173.0
+      ],
+      "quote": "Holding institution: Riverton Archive",
+      "value_text": "Riverton Archive",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "holding",
+        "box"
+      ],
+      "value": "B949",
+      "page": 2,
+      "bbox_pt": [
+        108.02,
+        186.0,
+        131.37,
+        199.0
+      ],
+      "quote": "Archival box: B949",
+      "value_text": "B949",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "themes",
+        0
+      ],
+      "value": "trade",
+      "page": 3,
+      "bbox_pt": [
+        84.68,
+        118.0,
+        107.47,
+        131.0
+      ],
+      "quote": "Theme: trade",
+      "value_text": "trade",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "themes",
+        1
+      ],
+      "value": "waterways",
+      "page": 3,
+      "bbox_pt": [
+        84.68,
+        144.0,
+        131.91,
+        157.0
+      ],
+      "quote": "Theme: waterways",
+      "value_text": "waterways",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        0,
+        "sample_id"
+      ],
+      "value": "S1",
+      "page": 3,
+      "bbox_pt": [
+        56.0,
+        226.0,
+        67.007,
+        237.7
+      ],
+      "quote": "S1",
+      "value_text": "S1",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        0,
+        "count"
+      ],
+      "value": 42,
+      "page": 3,
+      "bbox_pt": [
+        166.0,
+        226.0,
+        176.008,
+        237.7
+      ],
+      "quote": "42",
+      "value_text": "42",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        1,
+        "sample_id"
+      ],
+      "value": "S2",
+      "page": 3,
+      "bbox_pt": [
+        56.0,
+        250.0,
+        67.007,
+        261.7
+      ],
+      "quote": "S2",
+      "value_text": "S2",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        1,
+        "count"
+      ],
+      "value": 42,
+      "page": 3,
+      "bbox_pt": [
+        166.0,
+        250.0,
+        176.008,
+        261.7
+      ],
+      "quote": "42",
+      "value_text": "42",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "record_id"
+      ],
+      "value": "OBJ-917241-002",
+      "page": 3,
+      "bbox_pt": [
+        391.5477952755906,
+        80.0,
+        468.8077952755906,
+        93.0
+      ],
+      "quote": "Catalogue entry / OBJ-917241-002",
+      "value_text": "OBJ-917241-002",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "title"
+      ],
+      "value": "Workshop ledger 2",
+      "page": 3,
+      "bbox_pt": [
+        332.08779527559057,
+        108.0,
+        416.0077952755905,
+        121.0
+      ],
+      "quote": "Title: Workshop ledger 2",
+      "value_text": "Workshop ledger 2",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "holding",
+        "institution"
+      ],
+      "value": "Riverton Archive",
+      "page": 3,
+      "bbox_pt": [
+        392.1177952755906,
+        158.0,
+        465.46779527559056,
+        171.0
+      ],
+      "quote": "Holding institution: Riverton Archive",
+      "value_text": "Riverton Archive",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "holding",
+        "box"
+      ],
+      "value": "B185",
+      "page": 3,
+      "bbox_pt": [
+        367.65779527559056,
+        184.0,
+        391.0077952755906,
+        197.0
+      ],
+      "quote": "Archival box: B185",
+      "value_text": "B185",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "themes",
+        0
+      ],
+      "value": "trade",
+      "page": 3,
+      "bbox_pt": [
+        344.3177952755906,
+        210.0,
+        367.1077952755906,
+        223.0
+      ],
+      "quote": "Theme: trade",
+      "value_text": "trade",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "themes",
+        1
+      ],
+      "value": "craft",
+      "page": 3,
+      "bbox_pt": [
+        344.3177952755906,
+        236.0,
+        363.7677952755906,
+        249.0
+      ],
+      "quote": "Theme: craft",
+      "value_text": "craft",
+      "kind": "text",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "observations",
+        0,
+        "sample_id"
+      ],
+      "value": "S1",
+      "page": 3,
+      "bbox_pt": [
+        315.6377952755906,
+        318.0,
+        326.6447952755906,
+        329.7
+      ],
+      "quote": "S1",
+      "value_text": "S1",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "observations",
+        0,
+        "count"
+      ],
+      "value": 42,
+      "page": 3,
+      "bbox_pt": [
+        425.6377952755906,
+        318.0,
+        435.64579527559056,
+        329.7
+      ],
+      "quote": "42",
+      "value_text": "42",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "observations",
+        1,
+        "sample_id"
+      ],
+      "value": "S2",
+      "page": 3,
+      "bbox_pt": [
+        315.6377952755906,
+        342.0,
+        326.6447952755906,
+        353.7
+      ],
+      "quote": "S2",
+      "value_text": "S2",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-002",
+      "path": [
+        "observations",
+        1,
+        "count"
+      ],
+      "value": 42,
+      "page": 3,
+      "bbox_pt": [
+        425.6377952755906,
+        342.0,
+        435.64579527559056,
+        353.7
+      ],
+      "quote": "42",
+      "value_text": "42",
+      "kind": "table",
+      "placement": "primary"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "record_id"
+      ],
+      "value": "OBJ-917241-001",
+      "page": 4,
+      "bbox_pt": [
+        131.91,
+        104.0,
+        209.17000000000002,
+        117.0
+      ],
+      "quote": "Catalogue entry / OBJ-917241-001",
+      "value_text": "OBJ-917241-001",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "title"
+      ],
+      "value": "River register 1",
+      "page": 4,
+      "bbox_pt": [
+        72.45,
+        132.0,
+        140.24,
+        145.0
+      ],
+      "quote": "Title: River register 1",
+      "value_text": "River register 1",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "year"
+      ],
+      "value": 1847,
+      "page": 4,
+      "bbox_pt": [
+        119.14,
+        158.0,
+        141.38,
+        171.0
+      ],
+      "quote": "Recorded year: 1847",
+      "value_text": "1847",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "holding",
+        "institution"
+      ],
+      "value": "Riverton Archive",
+      "page": 4,
+      "bbox_pt": [
+        132.48000000000002,
+        184.0,
+        205.83,
+        197.0
+      ],
+      "quote": "Holding institution: Riverton Archive",
+      "value_text": "Riverton Archive",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "holding",
+        "box"
+      ],
+      "value": "B949",
+      "page": 4,
+      "bbox_pt": [
+        108.02,
+        210.0,
+        131.37,
+        223.0
+      ],
+      "quote": "Archival box: B949",
+      "value_text": "B949",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "themes",
+        0
+      ],
+      "value": "trade",
+      "page": 4,
+      "bbox_pt": [
+        84.68,
+        236.0,
+        107.47,
+        249.0
+      ],
+      "quote": "Theme: trade",
+      "value_text": "trade",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "themes",
+        1
+      ],
+      "value": "waterways",
+      "page": 4,
+      "bbox_pt": [
+        84.68,
+        262.0,
+        131.91,
+        275.0
+      ],
+      "quote": "Theme: waterways",
+      "value_text": "waterways",
+      "kind": "text",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        0,
+        "sample_id"
+      ],
+      "value": "S1",
+      "page": 4,
+      "bbox_pt": [
+        56.0,
+        344.0,
+        67.007,
+        355.7
+      ],
+      "quote": "S1",
+      "value_text": "S1",
+      "kind": "table",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        0,
+        "count"
+      ],
+      "value": 42,
+      "page": 4,
+      "bbox_pt": [
+        166.0,
+        344.0,
+        176.008,
+        355.7
+      ],
+      "quote": "42",
+      "value_text": "42",
+      "kind": "table",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        1,
+        "sample_id"
+      ],
+      "value": "S2",
+      "page": 4,
+      "bbox_pt": [
+        56.0,
+        368.0,
+        67.007,
+        379.7
+      ],
+      "quote": "S2",
+      "value_text": "S2",
+      "kind": "table",
+      "placement": "reprint"
+    },
+    {
+      "record_id": "OBJ-917241-001",
+      "path": [
+        "observations",
+        1,
+        "count"
+      ],
+      "value": 42,
+      "page": 4,
+      "bbox_pt": [
+        166.0,
+        368.0,
+        176.008,
+        379.7
+      ],
+      "quote": "42",
+      "value_text": "42",
+      "kind": "table",
+      "placement": "reprint"
+    }
+  ],
+  "array_identities": {
+    "items": "record_id",
+    "observations": "sample_id"
+  },
+  "pdf_sha256": "f96b4a8a951bf96d7b85d6e0d031fb35d80fa4f0af19bd745992c76f5c51178e",
+  "native_pdf_sha256": "f96b4a8a951bf96d7b85d6e0d031fb35d80fa4f0af19bd745992c76f5c51178e",
+  "expected": {
+    "article": {
+      "records": [
+        {
+          "document_id": "SUR-917241",
+          "collection_title": "Riverton Archives: collection catalogue",
+          "edition": 2024,
+          "items": [
+            {
+              "record_id": "OBJ-917241-001",
+              "title": "River register 1",
+              "year": 1847,
+              "holding": {
+                "institution": "Riverton Archive",
+                "box": "B949"
+              },
+              "themes": [
+                "trade",
+                "waterways"
+              ],
+              "observations": [
+                {
+                  "sample_id": "S1",
+                  "count": 42
+                },
+                {
+                  "sample_id": "S2",
+                  "count": 42
+                }
+              ]
+            },
+            {
+              "record_id": "OBJ-917241-002",
+              "title": "Workshop ledger 2",
+              "year": null,
+              "holding": {
+                "institution": "Riverton Archive",
+                "box": "B185"
+              },
+              "themes": [
+                "trade",
+                "craft"
+              ],
+              "observations": [
+                {
+                  "sample_id": "S1",
+                  "count": 42
+                },
+                {
+                  "sample_id": "S2",
+                  "count": 42
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "catalog": {
+      "records": [
+        {
+          "record_id": "OBJ-917241-001",
+          "title": "River register 1",
+          "year": 1847,
+          "holding": {
+            "institution": "Riverton Archive",
+            "box": "B949"
+          },
+          "themes": [
+            "trade",
+            "waterways"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 42
+            },
+            {
+              "sample_id": "S2",
+              "count": 42
+            }
+          ],
+          "document_id": "SUR-917241",
+          "collection_title": "Riverton Archives: collection catalogue",
+          "edition": 2024
+        },
+        {
+          "record_id": "OBJ-917241-002",
+          "title": "Workshop ledger 2",
+          "year": null,
+          "holding": {
+            "institution": "Riverton Archive",
+            "box": "B185"
+          },
+          "themes": [
+            "trade",
+            "craft"
+          ],
+          "observations": [
+            {
+              "sample_id": "S1",
+              "count": 42
+            },
+            {
+              "sample_id": "S2",
+              "count": 42
+            }
+          ],
+          "document_id": "SUR-917241",
+          "collection_title": "Riverton Archives: collection catalogue",
+          "edition": 2024
+        }
+      ]
+    }
+  }
+}

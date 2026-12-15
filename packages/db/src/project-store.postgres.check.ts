@@ -127,6 +127,12 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
     await survivorStore.findSourceDocumentByContent(project.projectContextId, ingestion.contentSha256),
     null,
   )
+  const { searchDocumentNames } = await import('./document-search.js')
+  const search = await searchDocumentNames(accountA.id, '.PDF', 9, 20)
+  assert.equal(search.total, 1)
+  assert.equal(search.documents[0]?.sourceDocumentId, ingested.sourceDocumentId)
+  assert.deepEqual(await searchDocumentNames(accountB.id, '.PDF', 0, 20), { total: 0, documents: [] })
+  assert.equal((await searchDocumentNames(accountA.id, '%', 0, 20)).total, 0)
   // The Source Ingestion listing resolves failed attempts' content in one read, within one owned project only.
   assert.deepEqual(
     [...(await store.findSourceDocumentIdsByContent(project.projectContextId, [ingestion.contentSha256, 'f'.repeat(64)]))],
@@ -198,12 +204,6 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
     null,
   )
   const survivingDocument = { id: survivingIngestion.sourceDocumentId }
-  await db.orm.public.AnnotationSetRevision.create({
-    sourceDocumentId: document.id,
-    sourceRepresentationRevisionId: representation.id,
-    revisionNumber: 1,
-    snapshot: {},
-  })
   const schema = await db.orm.public.ExtractionSchema.create({
     projectContextId: project.projectContextId,
     name: 'Schema',
@@ -218,24 +218,24 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
   })
   await t.test('conditional schema renames recheck the expected name after competing PostgreSQL writes', async () => {
     const scope = project.projectContextId
-    await store.renameExtractionSchema(scope, schema.id, 'Extraction Schema')
+    await store.renameExtractionSchema(scope, schema.id, 'Extraction Template')
     const names = ['First automatic name', 'Second automatic name']
     const results = await withBlockedUpdates(databaseUrl, 'ExtractionSchema', schema.id, 2,
-      () => Promise.all(names.map((name) => store.renameExtractionSchema(scope, schema.id, name, ' Extraction Schema '))),
+      () => Promise.all(names.map((name) => store.renameExtractionSchema(scope, schema.id, name, ' Extraction Template '))),
     )
     const saved = await db.orm.public.ExtractionSchema.select('name').first({ id: schema.id })
     assert.ok(names.includes(saved!.name))
     assert.deepEqual(results.map((result) => result?.name), [saved!.name, saved!.name],
       'only one fenced update wins; the loser reads the winner instead of overwriting it')
 
-    await store.renameExtractionSchema(scope, schema.id, 'Extraction Schema')
+    await store.renameExtractionSchema(scope, schema.id, 'Extraction Template')
     await withBlockedUpdates(databaseUrl, 'ExtractionSchema', schema.id, 2, () => Promise.all([
-      store.renameExtractionSchema(scope, schema.id, 'Automatic name', 'Extraction Schema'),
+      store.renameExtractionSchema(scope, schema.id, 'Automatic name', 'Extraction Template'),
       store.renameExtractionSchema(scope, schema.id, 'Researcher name'),
     ]))
     assert.equal((await db.orm.public.ExtractionSchema.select('name').first({ id: schema.id }))?.name, 'Researcher name',
       'the manual name wins whichever blocked write PostgreSQL releases first')
-    assert.equal((await store.renameExtractionSchema(scope, schema.id, 'Late automatic name', 'Extraction Schema'))?.name,
+    assert.equal((await store.renameExtractionSchema(scope, schema.id, 'Late automatic name', 'Extraction Template'))?.name,
       'Researcher name')
     assert.equal(await survivorStore.renameExtractionSchema(scope, schema.id, 'Foreign name', 'Researcher name'), null)
     assert.equal((await db.orm.public.ExtractionSchema.select('name').first({ id: schema.id }))?.name, 'Researcher name')
@@ -272,29 +272,38 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
     )
     assert.equal(await store.deleteProjectContext(declared.projectContextId), true)
   })
+  await t.test('an imported template is a new Extraction Schema beside a revisioned one', async () => {
+    const created = await store.createExtractionSchema(project.projectContextId, policySchema)
+    assert.ok(created && created.extractionSchemaId !== schema.id)
+    assert.equal(created?.revisionNumber, 1)
+    assert.equal(created?.origin, 'researcher-edit')
+    assert.equal(created?.recordScope, null)
+    assert.deepEqual(created?.schemaTree, policySchema)
+    assert.ok((await store.getSchemaRevision(project.projectContextId, schema.id, appliedRevision.id)), 'the existing schema is untouched')
+
+    assert.equal((await db.orm.public.ExtractionSchema.select('name').first({ id: created.extractionSchemaId }))?.name,
+      'Extraction Template')
+    const named = await store.createExtractionSchema(project.projectContextId, policySchema, '  Codebook  ')
+    assert.ok(named)
+    assert.equal((await db.orm.public.ExtractionSchema.select('name').first({ id: named.extractionSchemaId }))?.name, 'Codebook')
+    assert.equal((await store.getSchemaRevision(project.projectContextId, named.extractionSchemaId, named.schemaRevisionId))?.revisionNumber, 1)
+    for (const name of ['', ' ', 'x'.repeat(513)])
+      await assert.rejects(store.createExtractionSchema(project.projectContextId, policySchema, name))
+    const beforeFailure = (await db.orm.public.ExtractionSchema.select('id').all()).length
+    await assert.rejects(store.createExtractionSchema(project.projectContextId, { invalidJson: 1n }, 'Failed import'))
+    assert.equal((await db.orm.public.ExtractionSchema.select('id').all()).length, beforeFailure,
+      'a revision failure rolls back the named Extraction Schema too')
+    assert.deepEqual(await store.deleteExtractionSchema(project.projectContextId, named.extractionSchemaId), { status: 'deleted' })
+
+    const schemaCount = (await db.orm.public.ExtractionSchema.select('id').all()).length
+    assert.equal(await survivorStore.createExtractionSchema(project.projectContextId, policySchema), null)
+    assert.equal((await db.orm.public.ExtractionSchema.select('id').all()).length, schemaCount)
+    assert.deepEqual(await store.deleteExtractionSchema(project.projectContextId, created!.extractionSchemaId), { status: 'deleted' })
+  })
   const extraction = await db.orm.public.Extraction.create({
-    sourceDocumentId: document.id,
-    schemaRevisionId: appliedRevision.id,
-    sourceRepresentationRevisionId: representation.id,
-    strategy: 'whole_document',
-    outcome: 'SUCCEEDED',
-    diagnostics: {},
-    modelAttribution: {},
-    resultPayload: {},
-    reviewable: true,
-  })
-  const review = await db.orm.public.ExtractionReview.create({
-    extractionId: extraction.id,
-    revisionNumber: 1,
-    decisionDigest: 'cascade-check',
-  })
-  await db.orm.public.ReviewDecision.create({
-    extractionReviewId: review.id,
-    resultPath: ['title'],
-    resultPathKey: '["title"]',
-    evidenceAnchorId: 'anchor-1',
-    reviewedOccurrenceIds: [],
-    action: 'approve',
+    sourceDocumentId: document.id, schemaRevisionId: appliedRevision.id,
+    sourceRepresentationRevisionId: representation.id, strategy: 'ARTICLE',
+    requestedSettings: { article: { context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'semantic', grounding_overflow: 'windows' } },
   })
   const newerRepresentation =
     await db.orm.public.SourceRepresentationRevision.create({
@@ -314,34 +323,32 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
     outcome: 'SUCCEEDED',
     phase: 'READY',
     draft: { name: 'original' },
-    draftVersion: 1,
   })
   await db.orm.public.BatchSchemaSuggestionSource.create({
     batchSchemaSuggestionId: batchSuggestion.id,
     sourceDocumentId: document.id,
     sourceRepresentationRevisionId: newerRepresentation.id,
   })
-  await t.test('simultaneous edits cannot overwrite the same draft revision', async () => {
-    const results = await withBlockedUpdates(databaseUrl, 'BatchSchemaSuggestion', batchSuggestion.id, 2,
-      () => Promise.all(['first', 'second'].map((name) => store.updateBatchSchemaSuggestionDraft(
-        project.projectContextId, batchSuggestion.id, 1, { name },
-      ))),
-    )
-    assert.deepEqual(results.map((result) => result?.status).sort(), ['conflict', 'updated'])
-    const winner = results.findIndex((result) => result?.status === 'updated')
-    const saved = await store.getBatchSchemaSuggestion(project.projectContextId, batchSuggestion.id)
-    assert.equal(saved?.draftVersion, 2)
-    assert.deepEqual(saved?.draft, { name: ['first', 'second'][winner] })
+  await t.test('simultaneous applies of one result save one Extraction Schema', async () => {
+    const definition = { recordDescription: 'One record.', schemaNodes: [] }
+    const results = await Promise.all([1, 2].map(() =>
+      store.applyBatchSchemaSuggestion(project.projectContextId, batchSuggestion.id, 1, definition)))
+    assert.deepEqual(results.map((result) => result?.status), ['applied', 'applied'])
+    const [first, second] = results.map((result) => result && 'suggestion' in result ? result.suggestion.savedSchema?.schemaRevisionId : null)
+    assert.ok(first)
+    assert.equal(second, first)
+    const revision = await db.orm.public.SchemaRevision.select('extractionSchemaId').first({ id: first })
+    assert.equal((await db.orm.public.SchemaRevision.where({ extractionSchemaId: revision!.extractionSchemaId }).all()).length, 1)
   })
-  await t.test('two executions of one attempt\'s publication write one outcome and one draft version', async () => {
-    await db.orm.public.BatchSchemaSuggestion.where({ id: batchSuggestion.id }).update({ attempt: 2, outcome: null })
+  await t.test('two executions of one attempt\'s publication write one outcome', async () => {
+    await db.orm.public.BatchSchemaSuggestion.where({ id: batchSuggestion.id }).update({ attempt: 2, outcome: null, confirmedSchemaRevisionId: null })
     const proposal = { phase: 'READY' as const, proposal: { name: 'proposed' }, coverage: [], draft: { name: 'proposed' } }
     const results = await withBlockedUpdates(databaseUrl, 'BatchSchemaSuggestion', batchSuggestion.id, 2,
       () => Promise.all([1, 2].map(() => workerStore.publishBatchSchemaSuggestion(batchSuggestion.id, 2, proposal))),
     )
     assert.deepEqual([...results].sort(), ['published', 'stopped'])
-    const saved = await db.orm.public.BatchSchemaSuggestion.select('outcome', 'draft', 'draftVersion').first({ id: batchSuggestion.id })
-    assert.deepEqual(saved, { outcome: 'SUCCEEDED', draft: { name: 'proposed' }, draftVersion: 3 })
+    const saved = await db.orm.public.BatchSchemaSuggestion.select('outcome', 'draft').first({ id: batchSuggestion.id })
+    assert.deepEqual(saved, { outcome: 'SUCCEEDED', draft: { name: 'proposed' } })
     assert.equal(await workerStore.failBatchSchemaSuggestionAttempt(batchSuggestion.id, 2, { code: 'late', message: 'Late.' }), 'stopped')
   })
   assert.equal(await store.deleteProjectContext(project.projectContextId), true)
@@ -360,12 +367,9 @@ test('PostgreSQL preserves Project Context ownership, concurrency, and cascades'
     true,
   )
   for (const table of [
-    db.orm.public.AnnotationSetRevision,
     db.orm.public.ExtractionSchema,
     db.orm.public.SchemaRevision,
     db.orm.public.Extraction,
-    db.orm.public.ExtractionReview,
-    db.orm.public.ReviewDecision,
     db.orm.public.BatchSchemaSuggestion,
     db.orm.public.BatchSchemaSuggestionSource,
   ])

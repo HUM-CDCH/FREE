@@ -1,0 +1,191 @@
+// @vitest-environment jsdom
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import type { SchemaRevision } from '../shared/schemaRevision.contract'
+import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
+import { createSchemaEditorController, durableSchemaPersistence, type SchemaEditorController } from './currentSchemaRevision'
+import { NO_ACTION_REPLY, NO_TEMPLATE_REPLY, NO_TEMPLATE_RESULTS_REPLY, useSchemaChat } from './useSchemaChat'
+import type { ChatOffer } from './chatGuide'
+
+const { requestSchemaEdit, requestSchemaChat, deleteModelOperation, listModelOperations } = vi.hoisted(() => ({
+  requestSchemaEdit: vi.fn(), requestSchemaChat: vi.fn(), deleteModelOperation: vi.fn(async () => {}), listModelOperations: vi.fn(async () => []),
+}))
+vi.mock('./api', async importOriginal => ({ ...await importOriginal<typeof import('./api')>(), requestSchemaEdit, requestSchemaChat, deleteModelOperation, listModelOperations }))
+const initial: SchemaRevision = {
+  extractionSchemaId: 'schema-1', schemaRevisionId: 'revision-1', revisionNumber: 1,
+  origin: 'researcher-edit', createdAt: '2026-11-10T00:00:00.000Z', stabilisedAt: null,
+  recordScope: 'document', recordDescription: 'One record.', schemaNodes: [{ id: 'title', name: 'title', type: 'string' }],
+}
+const proposal: SchemaEditResponse = { status: 'proposed', fields: { title: { name: 'heading', type: 'string', removed: false } }, additions: [], issues: [] }
+const controllers: SchemaEditorController[] = []
+function setup(sourceRepresentationId?: string) {
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => ({ ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }),
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+  const hook = renderHook(() => useSchemaChat({ schema, sourceRepresentationId }))
+  return { schema, hook }
+}
+afterEach(() => { cleanup(); for (const schema of controllers.splice(0)) schema.dispose(); vi.clearAllMocks() })
+
+it.each(['field', 'description'] as const)('refuses a late model response after an accepted %s edit', async kind => {
+  const response = Promise.withResolvers<SchemaEditResponse>()
+  requestSchemaEdit.mockReturnValueOnce(response.promise)
+  const { schema, hook } = setup()
+  let sending!: Promise<void>
+  await act(async () => { sending = hook.result.current.send('Rename title') })
+  await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+  act(() => {
+    if (kind === 'field') schema.commit(nodes => nodes.map(node => ({ ...node, name: 'researcher_title' })), 'edit')
+    else {
+      const base = schema.snapshot().draft!
+      schema.beginInput('description', 'Researcher description.', recordDescription => ({ ...base, recordDescription })).save()
+    }
+  })
+  await act(async () => { response.resolve(proposal); await sending })
+  expect(hook.result.current.proposalReview.pending).toBeNull()
+  expect(hook.result.current.messages).toContainEqual({ role: 'assistant', text: 'Template changed while the request was running. Send the request again.' })
+  if (kind === 'field') expect(schema.snapshot().draft?.schemaNodes[0].name).toBe('researcher_title')
+  else expect(schema.snapshot().draft?.recordDescription).toBe('Researcher description.')
+})
+
+it('proposes a template change for a request to change results as the assistant\'s, directly, and offers to run with it', async () => {
+  requestSchemaEdit.mockResolvedValueOnce(proposal)
+  const { hook } = setup()
+  const history = [{ role: 'user' as const, text: 'Call the title a heading in every record' }]
+  await act(() => hook.result.current.proposeTemplateChange('Rename the field "title" to "heading".', history))
+  const call = requestSchemaEdit.mock.calls[0]!
+  expect(call[1]).toBe('Rename the field "title" to "heading".')
+  expect(call[4]).toEqual(history)
+  expect(call[6]).toBe(true)
+  expect(hook.result.current.messages).toContainEqual({ role: 'assistant', text: 'This needs a change to the template: Rename the field "title" to "heading".' })
+  expect(hook.result.current.messages.some(message => message.role === 'user')).toBe(false)
+  expect(hook.result.current.proposalReruns).toBe(true)
+  expect(hook.result.current.input).toBe('')
+  // A proposal the researcher asked for themselves runs nothing on its own.
+  act(() => hook.result.current.discard())
+  requestSchemaEdit.mockResolvedValueOnce(proposal)
+  await act(() => hook.result.current.send('Rename title to heading'))
+  expect(requestSchemaEdit.mock.calls[1]![6]).toBe(false)
+  expect(hook.result.current.proposalReview.pending).not.toBeNull()
+  expect(hook.result.current.proposalReruns).toBe(false)
+})
+
+it('says so when the template change leaves the template as it is', async () => {
+  requestSchemaEdit.mockResolvedValueOnce({ status: 'proposed', fields: {}, additions: [], issues: [] })
+  const { hook } = setup()
+  await act(() => hook.result.current.proposeTemplateChange('Keep the title.', []))
+  expect(hook.result.current.messages.at(-1)).toEqual({ role: 'assistant', text: 'The template already covers this. To extract again, use the step below.' })
+  expect(hook.result.current.proposalReruns).toBe(false)
+})
+
+it('each model request has its own operation identity', async () => {
+  requestSchemaEdit.mockResolvedValue({ status: 'refused', message: 'No change.' })
+  const { hook } = setup()
+  await act(() => hook.result.current.send('First request'))
+  await act(() => hook.result.current.send('Second request'))
+  const ids = requestSchemaEdit.mock.calls.map(call => call[3])
+  expect(ids).toHaveLength(2)
+  expect(new Set(ids).size).toBe(2)
+  for (const id of ids) expect(id).toMatch(/^[0-9a-f-]{36}$/)
+})
+
+it.each(['cancel', 'unmount'] as const)('aborts a model request on %s, with server cancellation only for an explicit Stop', async action => {
+  let signal!: AbortSignal
+  requestSchemaEdit.mockImplementationOnce((_context, _instruction, requestSignal: AbortSignal) => {
+    signal = requestSignal
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))))
+  })
+  const { hook } = setup()
+  let sending!: Promise<void>
+  await act(async () => { sending = hook.result.current.send('Rename title') })
+  await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+  await act(async () => {
+    if (action === 'cancel') hook.result.current.cancel()
+    else hook.unmount()
+    await sending
+  })
+  expect(signal.aborted).toBe(true)
+  if (action === 'cancel') {
+    expect(deleteModelOperation).toHaveBeenCalledWith(`edit:${requestSchemaEdit.mock.calls[0][3]}`)
+    expect(hook.result.current.input).toBe('Rename title')
+  } else expect(deleteModelOperation).not.toHaveBeenCalled()
+})
+
+it('answers a message that only declines with the chat box, proposing nothing', async () => {
+  requestSchemaEdit.mockResolvedValueOnce({ status: 'declined' })
+  const { hook } = setup()
+  await act(() => hook.result.current.send('No thanks'))
+  expect(hook.result.current.proposalReview.pending).toBeNull()
+  expect(hook.result.current.messages.slice(-2)).toEqual([{ role: 'user', text: 'No thanks' }, { role: 'assistant', text: NO_ACTION_REPLY }])
+})
+
+const offer: ChatOffer = {
+  card: { key: 'generate:0', title: 'Generate template', question: 'Suggest a template from a.pdf?', options: [{ action: 'generate', label: 'Generate template', tone: 'positive' }] },
+  picked: [],
+}
+
+it('before the first schema, a template asked for is the page\'s, with what it should hold kept for generation', async () => {
+  requestSchemaChat.mockResolvedValueOnce({ kind: 'requested', action: 'generate', focus: 'the dates' })
+  const { hook } = setup('representation-1')
+  await act(() => hook.result.current.ask('give me a template of the dates', offer))
+  expect(requestSchemaChat.mock.calls[0]![5]).toBe('Generate template: Suggest a template from a.pdf?')
+  expect(hook.result.current.instructions.items).toMatchObject([{ text: 'the dates' }])
+  expect(hook.result.current.heard).toMatchObject({ action: 'generate', offer })
+})
+
+it('before the first schema, a request to extract says there is no template yet and leads to generating one', async () => {
+  requestSchemaChat.mockResolvedValueOnce({ kind: 'requested', action: 'extract', focus: null })
+  const { hook } = setup('representation-1')
+  await act(() => hook.result.current.ask('extract everything'))
+  expect(hook.result.current.instructions.items).toEqual([])
+  expect(hook.result.current.messages.slice(-2)).toEqual([{ role: 'user', text: 'extract everything' }, { role: 'assistant', text: NO_TEMPLATE_REPLY }])
+  expect(hook.result.current.heard).toMatchObject({ action: 'generate', offer: null })
+})
+
+it('a yes is the page\'s to carry out beside the step it was sent with, and the model reads the steps answered', async () => {
+  requestSchemaEdit.mockResolvedValueOnce({ status: 'requested', action: 'confirm', focus: null })
+  const { hook } = setup()
+  act(() => hook.result.current.appendStep('Template ready', 'View template'))
+  await act(() => hook.result.current.send('yes', offer))
+  expect(requestSchemaEdit.mock.calls[0]![4]).toContainEqual({ role: 'note', text: 'The researcher chose “View template” at the step “Template ready”.' })
+  expect(requestSchemaEdit.mock.calls[0]![5]).toBe('Generate template: Suggest a template from a.pdf?')
+  expect(hook.result.current.proposalReview.pending).toBeNull()
+  expect(hook.result.current.heard).toMatchObject({ action: 'confirm', offer })
+  act(() => hook.result.current.clearHeard())
+  expect(hook.result.current.heard).toBeNull()
+})
+
+it('a change to particular results is the page\'s, with the message and the conversation before it (ADR 0035)', async () => {
+  requestSchemaEdit.mockResolvedValueOnce({ status: 'requested', action: 'correct', focus: null })
+  const { hook } = setup()
+  act(() => hook.result.current.appendMessage('Saved the results.'))
+  await act(() => hook.result.current.send('The year of record 3 is 1854'))
+  expect(hook.result.current.proposalReview.pending).toBeNull()
+  expect(hook.result.current.heard).toMatchObject({
+    action: 'correct', offer: null,
+    said: { message: 'The year of record 3 is 1854', history: [{ role: 'assistant', text: 'Saved the results.' }] },
+  })
+  expect(hook.result.current.messages.at(-1)).toEqual({ role: 'user', text: 'The year of record 3 is 1854' })
+})
+
+it('before the first schema, a change to results says there are none yet and is carried no further', async () => {
+  requestSchemaChat.mockResolvedValueOnce({ kind: 'requested', action: 'correct', focus: null })
+  const { hook } = setup('representation-1')
+  await act(() => hook.result.current.ask('the year of record 3 is 1854'))
+  expect(hook.result.current.instructions.items).toEqual([])
+  expect(hook.result.current.messages.slice(-2)).toEqual([{ role: 'user', text: 'the year of record 3 is 1854' }, { role: 'assistant', text: NO_TEMPLATE_RESULTS_REPLY }])
+  expect(hook.result.current.heard).toBeNull()
+})
+
+it('before the first schema, a message that only declines is answered and never kept for generation', async () => {
+  requestSchemaChat.mockResolvedValueOnce({ kind: 'none' })
+  const { hook } = setup('representation-1')
+  await act(() => hook.result.current.ask('not now'))
+  expect(requestSchemaChat).toHaveBeenCalledOnce()
+  expect(hook.result.current.instructions.items).toEqual([])
+  expect(hook.result.current.messages.slice(-2)).toEqual([{ role: 'user', text: 'not now' }, { role: 'assistant', text: NO_ACTION_REPLY }])
+})

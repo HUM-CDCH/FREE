@@ -6,6 +6,7 @@ process lease is separate from the immutable attempt/capture attribution.
 from __future__ import annotations
 
 import queue
+import re
 import threading
 from time import monotonic, sleep
 from uuid import uuid4
@@ -16,7 +17,21 @@ from psycopg.types.json import Jsonb
 
 ROUTINES = frozenset({"capabilities", "claim", "heartbeat", "publish_plan", "capture_unit", "finalize_input",
                      "begin_call", "commit_output", "fail_call", "publish_snapshot", "acknowledge",
-                     "resolve_selection", "read_call", "historical_coverage", "read_latest_snapshot", "read_attempt_outcome", "read_deleted_graph"})
+                     "resolve_selection", "read_call", "historical_coverage", "read_latest_snapshot", "read_attempt_outcome", "read_deleted_graph",
+                     "claim_review_assessment", "read_review_assessment", "renew_review_assessment",
+                     "finish_review_assessment", "fail_review_assessment", "stage_review_tokens"})
+
+
+def _storable(value):
+    """Replace each NUL (forbidden in PostgreSQL text) and surrogate (unencodable in UTF-8)
+    with one U+FFFD, preserving character offsets into the source."""
+    if isinstance(value, str):
+        return re.sub(r"[\x00\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, (list, tuple)):
+        return [_storable(item) for item in value]
+    if isinstance(value, dict):
+        return {_storable(key): _storable(item) for key, item in value.items()}
+    return value
 
 
 class CoordinationPool:
@@ -41,7 +56,7 @@ class CoordinationPool:
                     connection.execute("SET LOCAL TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     connection.execute("SET LOCAL lock_timeout = '5s'")
                     connection.execute("SET LOCAL statement_timeout = '10s'")
-                    values = tuple(Jsonb(value) if isinstance(value, (dict, list)) else value for value in arguments)
+                    values = tuple(Jsonb(_storable(value)) if isinstance(value, (dict, list)) else _storable(value) for value in arguments)
                     placeholders = ",".join("%s" for _ in arguments)
                     row = connection.execute(f"SELECT extraction_runtime.{routine}({placeholders}) AS value", values).fetchone()
                     return row["value"]

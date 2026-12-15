@@ -1,0 +1,11 @@
+{
+  "recordScope": "document",
+  "recordDescription": "One paper. Use the main article including its tables, captions and front matter. For study fields use the authors' own investigated material. Exclude cited studies, references, proposed future work and external supplements. Use null or an empty list when the requested information is absent.",
+  "schemaNodes": [
+    {"id":"study.title","name":"title","type":"verbatim-string","description":"The full article title as printed in the heading."},
+    {"id":"study.year","name":"publication_year","type":"integer","description":"The year of publication of this article."},
+    {"id":"study.sites","name":"sample_sites","type":"array","itemType":"verbatim-string","description":"Every explicitly named archaeological site from which the study's own isotope specimens came. Use the full printed site name once per site, omitting grave codes, laboratory addresses and comparative literature sites."},
+    {"id":"study.materials","name":"sample_materials","type":"array","itemType":"verbatim-string","description":"Each distinct explicitly named biological or geological material subjected to isotope measurement in this study. Copy the most specific material name used in Methods once per material, omitting preparation reagents and calibration standards."},
+    {"id":"study.count","name":"individuals_sampled","type":"integer","description":"The explicitly reported total number of human individuals sampled for isotope measurement in this study. Exclude animal counts, counts of specimens, repeated assays and totals requiring summation."}
+  ]
+}

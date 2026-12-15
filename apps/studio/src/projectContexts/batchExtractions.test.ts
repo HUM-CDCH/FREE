@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setModelKeyAccount } from '../modelKeys/modelKeyHandoff'
 import { saveModelKey } from '../modelKeys/modelKeyStore'
 import {
+  applyBatchSchemaSuggestion,
   createBatchSchemaSuggestion,
+  estimateBatchExtraction,
   retryBatchSchemaSuggestion,
-  runBatchSchemaSuggestion,
 } from './batchExtractions'
 
 const ACCOUNT = '10000000-0000-4000-8000-000000000001'
@@ -29,11 +30,8 @@ const suggestion = {
   projectSpreadsheetVersionId: null,
   proposal: definition,
   sourceCoverage: null,
-  draft: definition,
-  draftVersion: 1,
   failure: null,
-  confirmedSchemaRevisionId: null,
-  batchExtractionId: null,
+  savedSchema: null,
   createdAt: '2026-08-15T10:00:00.000Z',
   sources: [
     {
@@ -73,7 +71,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('Batch Schema Suggestion requests', () => {
+describe('Batch Template Suggestion requests', () => {
   it('creating and retrying a batch suggestion send the keys first', async () => {
     await createBatchSchemaSuggestion(projectContextId, [sourceDocumentId])
     await retryBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId, 1)
@@ -88,11 +86,55 @@ describe('Batch Schema Suggestion requests', () => {
     expect(bodies.at(-1)).toEqual({ expectedAttempt: 1 })
   })
 
-  it('running a suggestion starts no Studio model work, sends no keys, and submits the saved method', async () => {
-    const method = { models: { fields: 'instruct' }, settings: { generic: null } }
-    await runBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId, 'CATALOG', method)
+  it('applying a suggestion starts no model work and sends no keys: it only saves the settled result', async () => {
+    await applyBatchSchemaSuggestion(projectContextId, batchSchemaSuggestionId)
 
-    expect(requests).toEqual([`POST /api/batch-schema-suggestions/${batchSchemaSuggestionId}/run`])
-    expect(bodies.at(-1)).toEqual({ strategy: 'CATALOG', method })
+    expect(requests).toEqual([`POST /api/batch-schema-suggestions/${batchSchemaSuggestionId}/apply`])
+  })
+
+  it('posts pre-start estimate requests and parses the response', async () => {
+    const schemaRevisionId = '51000000-0000-4000-8004-000000000001'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        if (init?.body) bodies.push(JSON.parse(String(init.body)))
+        return Response.json({
+          available: true,
+          estimatedMs: 12 * 60_000,
+          estimatedQueueWaitMs: 0,
+          calibrationSource: 'project',
+          sampleCount: 4,
+          documentCount: 1,
+          totalPages: 8,
+        })
+      }),
+    )
+
+    const estimate = await estimateBatchExtraction({
+      projectContextId,
+      schemaRevisionId,
+      sourceDocumentIds: [sourceDocumentId],
+      strategy: 'ARTICLE',
+    })
+
+    expect(requests).toEqual(['POST /api/batch-extractions/estimate'])
+    expect(bodies).toEqual([
+      {
+        projectContextId,
+        schemaRevisionId,
+        sourceDocumentIds: [sourceDocumentId],
+        strategy: 'ARTICLE',
+      },
+    ])
+    expect(estimate).toEqual({
+      available: true,
+      estimatedMs: 720_000,
+      estimatedQueueWaitMs: 0,
+      calibrationSource: 'project',
+      sampleCount: 4,
+      documentCount: 1,
+      totalPages: 8,
+    })
   })
 })

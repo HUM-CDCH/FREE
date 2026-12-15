@@ -9,12 +9,14 @@ node scripts/free.mjs production
 
 It validates `.env`, renders the shared nginx application behavior for a host
 nginx into `.nginx/free-studio-locations.conf`, and builds the images. Only
-after a successful build does it stop Studio and the parsing API/worker
-(60-second grace period) and run
+after a successful build does it stop Studio, the parsing API/worker and,
+where they run, the bundled nginx and the evaluation watcher (60-second grace
+period); those two start again only once the migrated Studio is healthy. It
+then runs
 `docker compose -f compose.yaml -f compose.prod.yaml up --no-build -d --wait`
 with the deployment's overlays (`compose.nginx.yaml`, `compose.gpu.yaml`),
 returning once the configured health checks pass. Each built image is labelled
-with the last commit of its build context (`org.opencontainers.image.revision`,
+by this launcher with the last commit of its build context (`org.opencontainers.image.revision`,
 suffixed `-dirty` when tracked files there changed), so an unchanged context is
 not recreated, and the launcher reports each service's revision as `current` or
 `STALE`. It needs an installed workspace (`pnpm install --frozen-lockfile`,
@@ -28,6 +30,31 @@ terminates in the host nginx; hosts without one use the
 [bundled nginx container](#bundled-nginx-hosts-without-a-managed-nginx). This
 stack never touches the host nginx configuration outside the one include
 described below.
+
+## Installed operator wrappers
+
+A managed host may install `free-deploy` and `free-compose` over this same
+Compose topology. These are host-provisioned operator tools, not repository
+commands; inspect their configuration before using them. The protected
+checkout, deployment overlays and secrets remain operator-owned. Do not run
+the portable launcher over an installed wrapper's overlays without checking
+that it preserves the existing model routes, proxy networks and volumes.
+
+The installed wrapper's `free-deploy check` reports its source commit,
+configuration digest, changed service configurations and active work.
+`free-deploy release --branch dev` builds and replaces only Studio and the
+parsing API/worker, with backups and a drain check. Its app-only
+`up --no-deps` deliberately leaves model, database and proxy containers alone;
+a changed model configuration in the preflight report is not an applied model
+upgrade. Model maintenance is separate, as described below.
+
+An installed wrapper must supply `FREE_REVISION_STUDIO` and
+`FREE_REVISION_PARSING` to obtain the launcher's image revision labels;
+otherwise Compose labels them `unknown`. Verify actual image labels and
+runtime source before recording a release. The wrapper's `source_sha256`
+hashes the working-tree delta, not the committed source tree: a clean checkout
+correctly has the SHA256 of empty input. Identify source by both the commit
+and delta digest, and record the configuration digest separately.
 
 ## Prerequisites and hosted settings
 
@@ -46,11 +73,20 @@ document-layout processing runs on CPU so it does not compete with the model
 servers for GPU memory.
 
 The first build installs the Python environment (about 6 GiB, plus build
-caches and image layers). The first GPU start downloads the Surya OCR weights,
+caches and image layers). The first GPU start downloads the selected OCR weights (Surya by default),
 `KEI_NUEXTRACT_MODEL` (default `numind/NuExtract3-FP8`, about 7 GB) and
 `KEI_EXTRACT_MODEL` (default `Qwen/Qwen3.8-27B-FP8`, about 31 GB) into the
 shared Hugging Face cache, which persists in a named volume. Allow enough disk
-space, network access, and startup time for these downloads.
+space, network access, and startup time for these downloads. With or without a
+GPU, the first native conversion and the first default scan layout together
+use about 0.8 GB of Docling weights in the Hugging Face cache, plus another
+0.8 GB for the worker's local copy on the same volume. Later conversions use
+that copy offline. Each Docling release used by the worker keeps its own copy,
+so budget another 0.8 GB per release for those models, even if the weights are
+unchanged. Selecting additional layout models increases both caches.
+
+When rebuilding the Parsing Service after a source change, the package installation
+first uses the cached build backend. A cache miss retries with normal index access.
 
 Obtain a PEM certificate (a full chain) and its matching PEM private key from
 the institution or VPN that owns the private hostname. FREE does not request a
@@ -71,8 +107,8 @@ openssl pkey -in /srv/free-tls/studio.key -pubout -outform DER \
 The two SHA-256 outputs must match. Also validate the chain with the
 institution's or VPN's trust procedure.
 
-Generate the session secret and two independent database passwords once and
-retain them across restarts (run the hexadecimal command once per database):
+Generate the session secret and four independent database passwords once and
+retain them across restarts (run the hexadecimal command once per password):
 
 ```bash
 openssl rand -base64 32
@@ -87,6 +123,8 @@ STUDIO_BASE_PATH=/free
 FREE_SESSION_SECRET=<canonical-base64-output>
 FREE_POSTGRES_PASSWORD=<hex-output>
 FREE_KEI_POSTGRES_PASSWORD=<separately-generated-hex-output>
+FREE_STUDIO_POSTGRES_PASSWORD=<separately-generated-hex-output>
+FREE_KEI_QUEUE_POSTGRES_PASSWORD=<separately-generated-hex-output>
 FREE_ENTRA_TENANT_ID=<microsoft-entra-tenant-uuid>
 FREE_ENTRA_CLIENT_ID=<application-client-uuid>
 FREE_ENTRA_CLIENT_CERT_PATH=/srv/free-secrets/entra-client.pem
@@ -112,15 +150,34 @@ FREE_ENTRA_CLIENT_CERT_THUMBPRINT=<sha256-certificate-thumbprint>
   certificate's SHA-256 fingerprint with or without colons.
 - `FREE_POSTGRES_PASSWORD` must be the generated hexadecimal value. Compose
   supplies this one value to PostgreSQL and interpolates it into Studio's
-  `DATABASE_URL`; restricting it to hexadecimal avoids URI-encoding and
-  Compose-interpolation ambiguity. Changing it does not update an existing
-  PostgreSQL volume's password, so retain it with that volume.
+  `FREE_ADMIN_DATABASE_URL`, which only Studio's entrypoint uses: it migrates
+  and prepares the roles below as `postgres`, then starts Studio without it.
+  Restricting it to hexadecimal avoids URI-encoding and Compose-interpolation
+  ambiguity. Changing it does not update an existing PostgreSQL volume's
+  password, so retain it with that volume. The value stays in the container's
+  configuration, where `docker inspect` and `docker exec` show it; only the
+  Studio server process and what it spawns run without it.
 - `FREE_KEI_POSTGRES_PASSWORD` is the password of the Parsing Service's own
   database role, `kei`, which owns only the `kei_dbos` schema: the service
   parses untrusted PDFs and must not be able to read Studio's tables or rewrite
   Studio's workflow inputs. Studio's entrypoint creates the role and its
   schema from this value at every start, so changing it takes effect at the
   next start. Use a generated hexadecimal value.
+- `FREE_STUDIO_POSTGRES_PASSWORD` is the password of `free_studio`, the role
+  Studio and the evaluation watcher run as. It reads and writes FREE's data but
+  cannot create databases or roles, create schemas in `free`, change the
+  migrated schemas or act as another role. It owns only Studio's `dbos` schema.
+  Studio's entrypoint creates
+  the role from this value at every start, and on the first start after an
+  upgrade gives it the `dbos` schema and the workflow history an earlier
+  Studio created there as `postgres`. Use a generated hexadecimal value.
+- `FREE_KEI_QUEUE_POSTGRES_PASSWORD` is the independent hexadecimal password
+  for `free_kei_queue`. Studio uses it through `FREE_KEI_QUEUE_DATABASE_URL`
+  to submit, read, cancel and delete workflows in `kei_dbos`. The role cannot
+  read or modify application data or Studio's own workflow history. Add this
+  password to an existing deployment's `.env` before upgrading. The entrypoint
+  grants queue access to the new role and removes the old grants from
+  `free_studio` during startup, keeping existing queue history.
 - `FREE_DEPLOYMENT_CLI_PROVIDERS` (optional; `codex-cli`, `claude-code`,
   comma-separated) offers the Codex CLI and Claude Code to every researcher as
   read-only deployment connections. They run on this server's own CLI login,
@@ -128,18 +185,37 @@ FREE_ENTRA_CLIENT_CERT_THUMBPRINT=<sha256-certificate-thumbprint>
   limits; leave it unset to offer neither. Log the CLIs in as the
   [README](../../README.md#models) shows; in production Claude Code's
   `CLAUDE_CODE_OAUTH_TOKEN` goes in `.env`.
-- `FREE_CATALOG_METHOD` (optional; `unified`) admits new single and batch
-  Catalog Extractions on the unified Catalog method instead of the generic and
-  recipe Catalog methods. It is experimental: the unified method has not yet
-  passed a held-out evaluation on independent labelled documents, so leave it
-  unset unless you have checked it on your own documents.
-  Accounts with generic or recipe Catalog preferences must apply the unified settings
-  before their next Catalog Extraction; admitted work, including a retried
-  Extraction ID, keeps the method it was admitted with. Unsetting it again
-  pauses new unified admissions; admitted unified work still runs and reads.
-- Studio's `DATABASE_URL` role must own database `free` or hold `CREATE` on it
-  (DBOS creates the `dbos` schema at launch) and `CREATEROLE` (the entrypoint
-  creates `kei`); Compose uses `postgres`.
+- Catalog uses the unified method for every single and batch Extraction. There is no deployment gate or recipe
+  selector. This decision does not claim held-out accuracy.
+  The legacy-retirement migration (`20261116T0040`) **deletes** every Extraction whose requested settings or any
+  selection pins the generic or recipe Catalog, a Unified Catalog defaults other than 11, or the retired verification
+  switch, together with sampled and pre-durable Extractions and every Batch Extraction with such a pin and its
+  members. Their results, corrections and runtime state go with them, and their corrections no longer guide later
+  Extractions in the Project. Only the backup brings them back. Before upgrading from a release that predates it,
+  restore the backup into a disposable database, count what it would delete, and tell the researchers concerned.
+  It also removes retired generic/recipe account preferences, the verification switch, retired Article controls and
+  the `extraction.catalogRecipe` column; live unified preferences and Article Extractions stay, and
+  `20261123T1500` removes the retired Article controls from their resolved options too, so Resume and Retry run.
+  Unified Catalog defaults 12 replaced 11 with a data-only migration that moves the stored Catalog method pins to
+  12 and leaves saved results as they are. Each of these migrations refuses to run while an Extraction is queued or
+  running. The same releases removed workflow patches without changing `studio@1` or `kei@1`: drain both DBOS
+  schemas as [Application versions](#durable-execution-dbos) describes before deploying them.
+- `FREE_ADMIN_DATABASE_URL`'s role must own database `free` or hold `CREATE`
+  on it, and be able to create roles; Compose uses `postgres`. The entrypoint
+  refuses to prepare `free_studio`, `kei` or `free_kei_queue` when that role is
+  a superuser or is the administrator role itself.
+  `free_studio` and `kei` may own only their respective DBOS schemas and the
+  objects in them; `free_kei_queue` must own no objects. An owner keeps its
+  object's DDL whatever is revoked. At every start, the entrypoint revokes
+  grants outside each role's own schema, preserving `CONNECT` and `TEMPORARY`
+  on the database, then grants the privileges each role needs. Studio refuses to start and names the objects if
+  a role still holds a grant another role made, can
+  create schemas in `free` or objects in `free` outside its own schema
+  (`PUBLIC` included), or reaches FREE's tables or `extraction_runtime`
+  routines through `PUBLIC`. Neither the revocation nor the refusal looks at
+  privileges on other databases of the same server, including `PUBLIC`'s
+  default `CONNECT`; restrict those yourself if the server hosts more than
+  `free`.
 
 ### GPU and DGX Spark
 
@@ -151,16 +227,53 @@ calls. A run may choose the instruction model for field values too. No model
 endpoint is published to the LAN. The servers start one after another, since
 each profiles the GPU's free memory when it starts.
 
-`VLLM_IMAGE` selects the image of every model server. The default is the
-generic vLLM image; on DGX Spark set it to a native ARM64 image with GB10
-support. Validate the selected image and a representative scanned PDF on the
-target hardware before serving researchers. GPU visibility alone does not prove
+`VLLM_IMAGE` selects the image of the GPU overlay's OCR, NuExtract and
+instruction servers. The default pins `vllm/vllm-openai:v0.31.0` by its
+multi-platform manifest digest in `compose.gpu.yaml`; Docker selects the host
+architecture. Deployment overlays can select a different image per role.
+Inspect each running container rather than inferring its version from the
+generic default.
+
+On ARM64/GB10, Surya returned corrupt repeated text on vLLM 0.32.0 while 0.31.0
+passed the same real-scan compatibility check. The tested combination of OCR
+0.31.0, NuExtract/Qwen 0.32.0 and worker xgrammar 0.2.8 passed nested-schema and
+grammar micro-tests but failed real-corpus quality and warm-latency gates. That
+comparison does not isolate the cause; micro-tests alone do not justify promotion.
+A deployment can advance its extraction roles separately through service-level
+`image` overrides in deployment overlays, after their acceptance checks pass. Preserve the tested checkpoint, quantization,
+MTP, eager-execution and memory settings together with the image digest.
+NVFP4 with MTP requires its own validation; it does not validate the generic
+FP8 instruction-model default without MTP. Promote a stable release only after
+testing the exact configuration on the target hardware, then deploy the same
+digest that passed. A mutable `latest` tag does not identify the running
+runtime.
+NuExtract uses eager execution: default graph execution stalled with multiple
+resident models on GB10, while eager serving passed four concurrent extractions.
+When changing the OCR runtime, change `KEI_OCR_REVISION` too to prevent
+unnoticed reuse of earlier OCR output.
+Validate the selected image and a representative scanned PDF on the target
+hardware before serving researchers. GPU visibility alone does not prove
 that its CUDA kernels or model architecture work. For extraction's
 `Qwen/Qwen3.8-27B-FP8` (the `qwen3_5` architecture), the image must also
 support that architecture and FP8 on the target GPU.
 
+By default the OCR server runs Surya 2 with its multi-token prediction (MTP) head,
+`--speculative-config` with two speculative tokens, as surya-ocr's own vLLM
+launcher does. On GB10 with vLLM 0.31.0 the measurement showed:
+
+- at four concurrent requests: 1.6 times the pages per second, and the same
+  page text as serving without MTP on 24 of 24 pages;
+- one request at a time: 1.9 times, and the same page text on 13 of 14 pages,
+  with one table cell gaining a fragment;
+- about four minutes to start.
+
+The output is not byte-identical. Box coordinates and confidences can differ
+slightly, about as much as batched serving varies between two runs of the same
+pages. Enabling or disabling MTP is therefore an OCR server change
+([OCR result reuse](#ocr-result-reuse)).
+
 `OCR_KV_CACHE_BYTES` (default 4G) sizes the OCR server's KV cache; with a cache
-size set, vLLM ignores `OCR_GPU_MEMORY_UTILIZATION`. The context is 24,576
+size set, vLLM ignores `OCR_GPU_MEMORY_UTILIZATION`. Surya's context is 24,576
 tokens with up to `OCR_MAX_NUM_SEQS` (default 4) simultaneous sequences. The
 same value sets the parsing processes' `SURYA_INFERENCE_PARALLEL`, so Surya
 sends no more requests at once than the server runs; otherwise a book's queued
@@ -168,31 +281,132 @@ requests would sit ahead of a small document's. `EXTRACT_MAX_MODEL_LEN`
 (default 32,768 tokens) and `EXTRACT_KV_CACHE_BYTES` (default 8G) size the
 extraction server; it loads the text model only. `KEI_NUEXTRACT_MODEL`
 (default `numind/NuExtract3-FP8`), `NUEXTRACT_MAX_MODEL_LEN` and
-`NUEXTRACT_KV_CACHE_BYTES` (default 4G) do the same for the NuExtract server,
-which runs its repository's processor code (`--trust-remote-code`); pin a
-reviewed model revision if that matters to the deployment.
+`NUEXTRACT_KV_CACHE_BYTES` (default 4G) do the same for the NuExtract server.
+Each server loads a fixed Hugging Face commit of its model and runs no code
+from the model repository, except the instruction server of
+`compose.qwen4.yaml` (below). `KEI_EXTRACT_REVISION` and `KEI_NUEXTRACT_REVISION`
+default to the commits of the default models: set the matching commit whenever
+you change `KEI_EXTRACT_MODEL` or `KEI_NUEXTRACT_MODEL`, since a commit of
+another repository does not exist and the server does not start.
 `NUEXTRACT_MAX_NUM_SEQS` (default 4) sets how many requests the NuExtract
 server runs at once and, as the worker's `KEI_CATALOG_CHUNKS`, how many model
 calls a recipe or unified Catalog Extraction makes at once. Its reasoning
 calls, unified discovery among them, go to the extraction server, which runs 4
-at once, so a larger value queues them there. Keep it at 64 or below: a larger
+at once (2 under `compose.qwen4.yaml`), so a larger value queues them there. Keep it at 64 or below: a larger
 value stops the worker at boot, and its restart policy then restarts it in a
 loop. Leave room
 for every server's weights, the document-layout process, and the operating
 system; on DGX Spark, system memory is shared with the GPU.
 
 Constrained decoding can loop on whitespace between JSON tokens; the Parsing
-Service recovers a generic Catalog record call that does with a bounded
+Service recovers a durable record call that does with a bounded
 xgrammar grammar ([service contract](../../apps/parsing_service/README.md)).
-The worker pins `xgrammar` to the extraction server's version so that grammar
-parses there: when you change `VLLM_IMAGE`, check that the image's xgrammar
-matches the pin in `apps/parsing_service/pyproject.toml`. Do not enable vLLM's
+The worker pins its `xgrammar` EBNF generator in
+`apps/parsing_service/pyproject.toml`; each server image supplies its own grammar
+parser. Validate the generated recovery grammar against every selected
+instruction-server image and record both versions when either changes. Do not enable vLLM's
 `--structured-outputs-config '{"disable_any_whitespace": true}'` for the
 extraction server: the compact grammar it forces changes the answers, which is
 worse than the loop.
 
 For direct Compose commands, add `-f compose.gpu.yaml` after the local or
 production overlay. The normal launcher selects it after its GPU probe.
+
+`compose.nvfp4.yaml`, added after `compose.gpu.yaml`, replaces the
+instruction model with `nvidia/Qwen3.8-27B-NVFP4` and multi-token prediction.
+The service name, and so every client address, stays the same. The overlay also sets the worker's
+`KEI_CATALOG_CHUNKS` to 3 instead of `NUEXTRACT_MAX_NUM_SEQS`: its 8G KV cache
+holds about 118k tokens, and four unified discovery windows of about 29k
+tokens at once fill it, so vLLM preempts them and the first window takes more
+than twice as long. The launcher does not add this overlay. The overlay pins its
+own model, revision, context length and KV cache, so `KEI_EXTRACT_MODEL`,
+`KEI_EXTRACT_REVISION`, `EXTRACT_MAX_MODEL_LEN` and `EXTRACT_KV_CACHE_BYTES`
+do not apply under it. It remains the tracked rollback from `compose.qwen4.yaml`.
+
+`compose.qwen4.yaml`, added after `compose.gpu.yaml` in place of
+`compose.nvfp4.yaml`, replaces the instruction model with
+`Qwen/Qwen4-35B-A3B-FP8`, a mixture of experts with about 3B active
+parameters, under the same service name. This is the DGX Spark deployment's
+reasoning server. It runs its own image, `vllm/vllm-openai:qwen4` pinned by
+digest, with vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), FP8 KV cache,
+multi-token prediction with three speculative tokens, at most 2 sequences at
+once and 0.62 of GPU memory. It parses OpenAI-compatible tool calls and
+reasoning with vLLM's `qwen4` parsers, as the Pi coding agent needs; thinking
+stays off by default. The server needs `--trust-remote-code`: the model
+repository supplies the Qwen4 tokenizer, chat encoding, processor and tool-call
+detector. That code is bounded by the pinned commit and image digest
+([ADR 0010](../adr/0010-serve-extraction-models-from-vllm.md)); review it again
+before changing either. The server keeps arrival-order scheduling, so the
+worker's `KEI_PRIORITY_URLS` names NuExtract only. The token review signal is
+calibrated for `nvidia/Qwen3.8-27B-NVFP4` only and is unavailable for
+extractions this model serves
+([review signals](../../apps/parsing_service/README.md#article-and-catalog-review-signals)).
+At temperature 0 its output is not reproducible run to run. As with the NVFP4
+overlay, the launcher does not add it, and the model, revision, context length
+and memory variables of `compose.gpu.yaml` do not apply under it. To roll back,
+start with `compose.nvfp4.yaml` in its place and recreate `extraction_model`,
+`parsing_service`, `parsing_worker` and `studio`.
+
+### Granite Docling v2 OCR
+
+The optional [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
+server replaces Surya in the OCR role. The API and worker use the key
+`granite_docling_v2_2b`. This is independent of the instruction model used
+by the Pi coding agent and of NuExtract.
+
+1. Finish pending conversions before switching models. Set
+   `KEI_OCR_MODEL=granite_docling_v2_2b` and `FREE_GPU=required` in the
+   production `.env` or the development shell. Remove the previous
+   `KEI_OCR_REVISION` to take the overlay's default, or supply a fresh label
+   for a customized runtime.
+2. The launcher adds `compose.granite-docling.yaml` after `compose.gpu.yaml`.
+   With direct Compose commands, add `-f compose.granite-docling.yaml` after
+   `-f compose.gpu.yaml` and keep `-f compose.qwen4.yaml` if already in use.
+   The launcher does not add the Qwen4 overlay. The OCR overlay pins the
+   checkpoint and vLLM 0.35.0 image independently of `VLLM_IMAGE`, uses the
+   Transformers backend, and allows one image and 32,768 context tokens per
+   request. It retains the OCR server's cache and sequence budgets. Studio
+   budgets for sequential crops and streams.
+3. Before admitting scans, check that `/api/ingestion-models` on the internal
+   Parsing Service reports this key as both default and serving. Check a
+   representative scan on the target GPU, including the text, positions and
+   tables in the [canonical result](../../apps/parsing_service/README.md#granite-docling-v2-ocr).
+   Only one OCR model is served. A researcher who pinned Surya needs to clear
+   that choice or select the serving model in Studio.
+
+To restore Surya, finish pending conversions, remove the Granite overlay or
+unset the launcher's OCR model choice, restore the previous OCR revision and
+recreate the OCR server, parsing API, worker and Studio. Switching models does
+not rewrite earlier results. The Docling library version is also part of the
+parse fingerprint, including for native documents.
+
+`FREE_GPU=off` starts no model servers. To use an external OCR service with
+this mode, a deployment overlay must provide a reachable `KEI_VLLM_URL` to
+both parsing processes or make the service reachable as `ocr_model` on the
+application network. The base Compose file fixes that address internally.
+
+### Sharing model servers between stacks
+
+A second stack on the host, such as a test stack beside production, can use the
+first stack's model servers instead of loading another set into the same
+memory. Create the host-wide network once with `docker network create
+free-models`. The providing stack adds `-f compose.provide-models.yaml` after
+`compose.gpu.yaml`, and its OCR, NuExtract and instruction servers join that
+network. A server defined in a host overlay joins it there, with the
+`compose.gpu.yaml` name it replaces as an alias (for example
+`aliases: [extraction_model]`). The using stack starts with `FREE_GPU=shared`,
+which loads `compose.use-models.yaml` in place of `compose.gpu.yaml`. That
+stack starts no model server. Its parsing processes, Studio and, with the
+`eval` profile, `eval_watcher` join `free-models`. The provider's database
+and applications stay off that network. Match the provider's effective
+`KEI_EXTRACT_MODEL`, `KEI_NUEXTRACT_MODEL`, `KEI_OCR_MODEL`, `KEI_OCR_REVISION`
+and `NUEXTRACT_MAX_NUM_SEQS`. Match `OCR_MAX_NUM_SEQS` for Surya. For
+Granite Docling v2 set `OCR_MAX_NUM_SEQS=1` on the consuming stack so Studio
+uses the same deadline estimate as the providing stack.
+Its requests queue on the provider's servers beside the
+provider's own, and its OCR and extraction stop whenever those servers stop.
+Run one using stack per host. A second would answer the first one's service
+names on `free-models`.
 
 ## Configure models
 
@@ -213,6 +427,13 @@ offers only read-only connections:
 chose none; the Parsing Service's listing and its conversions read the same
 value.
 
+The worker assesses every completed Article and Catalog snapshot with two local
+CPU models read from the `parsing-models` volume: multilingual E5 and, for
+Catalog, the support check's entailment model. Provision their pinned
+revisions ([Parsing Service README](../../apps/parsing_service/README.md#catalog-support-check))
+and check that the worker can read them before it starts: a judgment recorded
+while a model is missing stays an abstention after a later installation.
+
 Among a researcher's own connections, a vLLM or OpenAI-compatible connection
 has no default base URL: enter the URL under which `/models` and
 `/chat/completions` sit, keeping any `/v1`. For Ollama, enter the server's base
@@ -224,15 +445,55 @@ called anonymously even when the operator's environment sets `OLLAMA_API_KEY`.
 A stored key is bound to its connection's provider and API base and is never
 sent to a changed one.
 
+## Model runtime upgrades
+
+1. Freeze the candidate image by digest and record the previous per-role
+   images, checkpoint revisions, commands and settings. Retain the old images
+   and configuration for recovery. Do not update checkpoints, prompts or
+   unrelated packages in the same comparison. Changing a default image from a
+   tag to a digest changes the Compose configuration hash for every role that
+   inherits it, even with identical image bytes; the portable launcher then
+   recreates and reloads those servers. Drain work before applying that change.
+2. Isolate validation from serving work. Use separate hardware, or close FREE
+   admissions, drain workflows and model requests, and stop the role under test
+   before starting its candidate on a shared host. Restore the baseline and
+   verify it before reopening admissions after each trial. Validate startup
+   and inference one server at a time with the deployment's shared-memory
+   budgets. Exercise real scanned/native/
+   hybrid parsing, scientific values, strict nested schemas and enums, exact
+   token counts, and bounded-whitespace grammar recovery. The worker's pinned
+   `xgrammar` generates the recovery grammar; test it against each selected
+   server image's parser. These are separate environments.
+3. Compare real-document output, Evidence and warm operation latency against
+   the running baseline before promotion. Report cold startup separately;
+   health checks alone do not validate extraction quality or capacity.
+4. For rollout, block new FREE admissions without stopping other applications
+   on a shared proxy. Let existing work finish, then recheck it is drained.
+   Keep admissions closed throughout the remaining maintenance steps.
+5. Upgrade the worker first, after testing its grammar generator against the
+   retained instruction server. Then replace only the intended model servers,
+   sequentially, using the tested digests and preserved deployment overlays.
+   An app-only release leaves model servers unchanged. Change
+   `KEI_OCR_REVISION` with the OCR implementation and recreate both parsing
+   processes with that identity before reopening admissions.
+6. Verify actual per-role image digests, served package/model versions, API and
+   worker settings, canonical readback and authenticated UI behavior, then
+   reopen admissions. Existing parse generations stay readable.
+7. If a gate fails, restore the previous model servers before the previous
+   worker and OCR identity. Keep admissions closed until the restored
+   combination has passed readiness and inference.
+
 ## OCR result reuse
 
 A parse of PDF bytes the Parsing Service already converted with the same
 effective settings reuses the earlier result instead of running OCR again; the
 match is on the fingerprint of the parse's recipe: its settings, library
-versions and text rules ([service contract](../../apps/parsing_service/README.md)). The OCR server's
-image (`VLLM_IMAGE`, default `vllm/vllm-openai:latest`) and its weights
-(`datalab-to/surya-ocr-2`) are not pinned, so the recipe cannot see a change to
-either.
+versions and text rules ([service contract](../../apps/parsing_service/README.md)).
+The recipe does not discover the OCR server's image digest or model weight
+revision automatically. The GPU default is defined in `compose.gpu.yaml`
+([GPU deployment](#gpu-and-dgx-spark)); `VLLM_IMAGE` and deployment overlays can
+override it. A configured tag, a cached image and a running container can
+identify different versions, even when a deployment normally pins digests.
 
 - **When the OCR server changes**, set a new `KEI_OCR_REVISION` in `.env` (any
   label, such as the date and what changed) and redeploy. This covers pulling a
@@ -436,7 +697,7 @@ The resolved production topology is:
 | Parsing Service API | `app`, port 8001 | none |
 | Parsing worker (DBOS) | `app`; no HTTP listener | none |
 | Phoenix | `app`, port 6006 | TCP 127.0.0.1:6006 (dashboard, through an SSH tunnel) |
-| Surya vLLM server (GPU overlay) | `app`, port 8000 | none |
+| OCR vLLM server (Surya or Granite Docling v2) | `app`, port 8000 | none |
 | NuExtract vLLM server (GPU overlay) | `app`, port 8000 | none |
 | Extraction vLLM server (GPU overlay) | `app`, port 8000 | none |
 
@@ -563,15 +824,15 @@ them.
 
 ## Back up and restore
 
-Stop `studio` and `parsing_worker` first, so nothing writes while the backup
-runs. The backup set is:
+Stop `studio`, `parsing_service`, `parsing_worker` and, if running, `eval_watcher`
+before taking the backup. Back up these items together:
 
 - `pg_dump -Fc free`, for example
-  `docker compose … exec -T db pg_dump -U postgres -Fc free > free.dump` (all
-  four schemas: `public`, `dbos`, `kei_dbos` and `extraction_runtime`; it
+  `docker compose … exec -T db pg_dump -U postgres -Fc free > free.dump`. This backs up all schemas, including
+  `public`, `dbos`, `kei_dbos`, `extraction_runtime` and `prisma_contract`. It
   includes workflow history — interactive results for up to about a day,
   background inputs for up to about 30 days, and each durable Extraction's
-  results and progress until it is deleted);
+  results and progress until it is deleted.
 - the `source-inbox`, `parsing-runs` and `studio-data` volumes;
 - the CLI homes: `studio-config` (the Codex login under `codex/`) and
   `studio-claude`;
@@ -582,28 +843,51 @@ and in Studio's memory. The CLI homes hold the operator's own CLI logins, so
 protect those backups like `.env`. The model caches are re-downloadable and
 need no backup.
 
-`pg_dump` does not include the cluster roles that own the dump's objects. To
-restore into an empty PostgreSQL volume, start only `db`, create those roles,
-then restore the dump:
+`pg_dump` does not include cluster roles. Recreate the roles named by object
+ownership and grants before restoring into an empty PostgreSQL volume: start
+only `db`, create the roles below, then restore the dump:
 
 ```bash
 docker compose -f compose.yaml -f compose.prod.yaml up -d --wait db
 docker compose -f compose.yaml -f compose.prod.yaml exec -T db psql -U postgres -d free \
   -c "CREATE ROLE kei LOGIN" \
+  -c "CREATE ROLE free_studio LOGIN" \
+  -c "CREATE ROLE free_kei_queue LOGIN" \
   -c "CREATE ROLE free_extraction_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
 docker compose -f compose.yaml -f compose.prod.yaml exec -T db pg_restore -U postgres -d free < free.dump
 ```
 
 Then restore the volumes and start normally: migrations are already applied,
-and the entrypoint sets the `kei` role's password from `.env` again.
+and the entrypoint sets the `kei`, `free_studio` and `free_kei_queue` passwords
+from `.env` again.
 
 Migrations are forward-only. To upgrade, take the backup set, update the
 checkout and run `node scripts/free.mjs production`. On a GPU host,
 `docker compose … config --hash '*'` shows beforehand whether a model server's
 configuration changed: Compose recreates a container whose hash differs from
 its `com.docker.compose.config-hash` label, and a recreated model server loads
-its model again. To roll back, stop the application processes, remove the `db`
-container and its `postgres-data` volume (`docker compose … rm -sf db`, then
-`docker volume rm <project>_postgres-data`; `docker volume ls` lists it),
-restore the pre-upgrade backup set as above, check out the previous release and
-run the launcher again; anything saved after the backup is lost.
+its model again. Installed app-only wrappers keep model containers unchanged.
+The worker sends each extraction call's priority to the servers that
+`KEI_PRIORITY_URLS` names. A vLLM server started without
+`--scheduling-policy priority` accepts and ignores it, serving in arrival
+order: after an app-only release, recreate `nuextract_model`, then
+`extraction_model`, for calls nearest the researcher's page to go first.
+`KEI_PRIORITY_URLS=` (empty) in `.env` sends no priority.
+
+For a compatible application rollback, prepare a release branch at the
+known-good commit, drain work, and release it with its matching configuration,
+retaining current durable state. A
+prepared release branch is not proof of compatibility: check migrations,
+workflow state and artifact formats first. If they are incompatible, prefer a
+forward fix or stop the application and restore the complete matching backup
+set into an empty database and volumes before starting the older checkout.
+Restoration loses writes made after that snapshot. Only for this incompatible
+recovery, after verifying the complete backup set, stop the application
+processes and remove the stopped database container with
+`docker compose … rm -sf db`. Verify its database volume name before removing
+that volume (`docker volume rm <project>_postgres-data` for the default named
+volume), then recreate only `db` and follow the restore commands above. Verify
+the names of the artifact volumes covered by the backup set, remove and recreate
+only those volumes, and restore their matching archives into the empty volumes
+before starting the older application. Do not overlay a snapshot onto artifact
+files left from the newer database.

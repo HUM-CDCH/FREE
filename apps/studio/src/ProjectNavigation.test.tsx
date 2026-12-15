@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 
 import '@testing-library/jest-dom/vitest'
 import {
@@ -11,7 +12,7 @@ import {
   within,
 } from '@testing-library/react'
 import { StrictMode } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DocumentWorkspaceProps } from './App'
 // The explicit extension is required: `./ProjectNavigation` resolves to
 // `projectNavigation.ts` on a case-insensitive filesystem.
@@ -19,6 +20,12 @@ import {
   ProjectNavigationProvider,
   ProjectRoutes,
 } from './ProjectNavigation.tsx'
+import { notifySchemaMutation } from './schemaRevisions'
+/** A project batch read (`latest=1`): with no Extraction run alone, each member is its document's newest. */
+const projectRead = <T extends { members: readonly { extractionId: string }[] }>(batchExtractions: readonly T[]) => ({
+  batchExtractions, latestExtractions: [], reviewedExtractions: [],
+  newestExtractionIds: batchExtractions.flatMap((batch) => batch.members.map((member) => member.extractionId)),
+})
 
 // The Extractions tab reads the signed-in account's saved method, which no project scopes; routing keeps every
 // service default.
@@ -41,8 +48,13 @@ vi.mock('./savedMethod', async (importOriginal) => ({
 }))
 // The developer evaluation panel is off unless FREE_DEVELOPER_EVAL is set; its read stays out of these fetch counts.
 vi.mock('./projectContexts/evaluationRounds', () => ({ readEvaluationRounds: async () => null }))
+const delayedAdmission=vi.hoisted(()=>({finish:null as null|(()=>void)}))
+/** Each `project.refresh` the workspace was handed: the workspace re-reads the summary whenever it changes. */
+const projectRefreshes=vi.hoisted(()=>new Set<unknown>())
 
-vi.mock('./App', () => ({
+vi.mock('./App', async () => {
+  const { createPortal } = await import('react-dom')
+  return {
   default: ({
     pdfUrl,
     filename,
@@ -52,17 +64,29 @@ vi.mock('./App', () => ({
     sourceRepresentationCurrent,
     extractionSchema,
     persistedExtraction,
+    latestReviewedExtraction,
+    routedValue,
     onInitialResourceLoadFailure,
     onSourceSuperseded,
+    onReviewFinalized,
+    onExtractionAdmitted,
+    onOpenExtraction,
+    routeExtractionId,
+    chatColumn,
+    projectName,
+    project,
   }: DocumentWorkspaceProps) => (
     <>
+      {project && void projectRefreshes.add(project.refresh)}
+      {project && <button type="button" onClick={project.refresh}>Refresh the project</button>}
+      {chatColumn && createPortal(<p>Project chat of {projectName}</p>, chatColumn)}
       <p>
         {/* DocumentWorkspace no longer reads annotationSet — the Annotation
             tab was retired in favor of SchemaPanel's own doc chat. Left in
             place, commented out, rather than deleted.
             {annotationSet?.annotations[0]?.text ?? 'no annotation'} ·{' '} */}
         Opened {filename} · {pdfUrl} · {String(markdownUrl)} ·{' '}
-        {JSON.stringify(extractionSchema?.schemaNodes ?? 'no schema')} ·{' '}
+        {JSON.stringify(extractionSchema?.schemaNodes ?? 'no template')} ·{' '}
         {persistedExtraction?.executionStatus ?? 'no extraction'}
       </p>
       <p data-testid="workspace-resources">
@@ -78,15 +102,32 @@ vi.mock('./App', () => ({
       <p data-testid="workspace-result">
         {JSON.stringify(persistedExtraction?.extractionId ?? null)}
       </p>
+      <p data-testid="workspace-reviewed">
+        {JSON.stringify(latestReviewedExtraction?.extractionId ?? null)}
+      </p>
+      <p data-testid="workspace-routed-value">{JSON.stringify(routedValue ?? null)}</p>
       <button type="button" onClick={onInitialResourceLoadFailure}>
         Fail retained artifact
       </button>
       <button type="button" onClick={onSourceSuperseded}>
         Refuse a run as superseded
       </button>
+      <button type="button" onClick={onReviewFinalized}>
+        Finalize a review
+      </button>
+      <button type="button" onClick={()=>onExtractionAdmitted?.('51000000-0000-4000-8006-000000000099',routeExtractionId)}>
+        Acknowledge a new extraction
+      </button>
+      <button type="button" onClick={()=>{delayedAdmission.finish=()=>onExtractionAdmitted?.('51000000-0000-4000-8006-000000000099',routeExtractionId)}}>
+        Delay extraction acknowledgement
+      </button>
+      <button type="button" onClick={() => onOpenExtraction('51000000-0000-4000-8006-000000000011')}>
+        Open another extraction
+      </button>
     </>
   ),
-}))
+  }
+})
 
 const projectContextId = '51000000-0000-4000-8000-000000000001'
 const sourceDocumentId = '51000000-0000-4000-8001-000000000001'
@@ -135,10 +176,11 @@ function snapshot(sourceDocument = beretning, projectContext = project) {
         parsedDocumentUrl: `/api/project-contexts/${projectContext.projectContextId}/source-representations/${representationId}/source`,
       },
     },
-    annotationSet: null,
+
     extractionSchema: null,
     latestAttempt: null,
     latestReviewed: null,
+    newestAttempt: null,
   }
 }
 
@@ -149,18 +191,6 @@ function secondSnapshot() {
 function hydratedSnapshot() {
   return {
     ...snapshot(),
-    annotationSet: {
-      annotationSetId: '51000000-0000-4000-8003-000000000001',
-      revisionNumber: 1,
-      annotations: [
-        {
-          annotationId: '51000000-0000-4000-8004-000000000001',
-          evidenceAnchorId: 'anchor-1',
-          text: 'The restored annotation',
-          pageNumber: 1,
-        },
-      ],
-    },
     extractionSchema: {
       extractionSchemaId: '51000000-0000-4000-8005-000000000001',
       name: 'Places',
@@ -178,9 +208,8 @@ function hydratedSnapshot() {
       schemaRevisionId: '51000000-0000-4000-8005-000000000002',
       createdAt: '2026-07-31T12:03:00.000Z',
       strategy: 'ARTICLE',
-      catalogRecipe: null,
       requestedModels: null,
-      requestedSettings: null,
+      requestedSettings: { article: REFERENCE_ARTICLE },
       executionStatus: 'COMPLETED',
       finalizedReview: null,
       batchExtractionId: null,
@@ -201,6 +230,7 @@ function hydratedSnapshot() {
       },
     },
     latestReviewed: null,
+    newestAttempt: null,
   }
 }
 
@@ -228,25 +258,34 @@ const failureResponse = (
 /** The persisted per-project summary as the list contract ships it. */
 function projectSummary(
   overrides: Partial<{
-    phase: 'ingest' | 'chat' | 'approve' | 'extract' | 'validate'
+    phase: 'upload' | 'schema' | 'pilot' | 'approve' | 'batch' | 'review'
     extractionCount: number
     extractedSourceDocumentCount: number
     reviewedSourceDocumentCount: number
     staleSourceDocumentCount: number
-    schemaDraftCount: number
+    pendingExtractionSourceDocumentCount: number
+    currentSchemaRevisionId: string | null
     schemaStabilised: boolean
+    currentSchemaRevisionReviewed: boolean
     lastActivityAt: string
-    runningBatch: { completedMemberCount: number; memberCount: number } | null
+    runningBatch: {
+      completedMemberCount: number
+      memberCount: number
+      estimatedCompletionAt?: string | null
+      estimateBasis?: 'progress' | 'calibration' | 'fallback' | 'paused'
+    } | null
   }> = {},
 ) {
   return {
-    phase: 'chat' as const,
+    phase: 'schema' as const,
     extractionCount: 0,
     extractedSourceDocumentCount: 0,
     reviewedSourceDocumentCount: 0,
     staleSourceDocumentCount: 0,
-    schemaDraftCount: 0,
+    pendingExtractionSourceDocumentCount: 1,
+    currentSchemaRevisionId: null,
     schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
     lastActivityAt: project.createdAt,
     runningBatch: null,
     ...overrides,
@@ -266,13 +305,20 @@ function projectListResponse(
           : 0,
       summary,
     })),
+    recentActivity: [],
   }
   return Response.json(body)
 }
 
+beforeAll(async () => {
+  await import('./projectContexts/ProjectContextPage')
+}, 30_000)
+
 afterEach(() => {
   cleanup()
+  localStorage.clear()
   document.querySelector('base')?.remove()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   history.replaceState(null, '', '/')
 })
@@ -293,7 +339,7 @@ function studioFetch(
     if (reopened) return reopen(reopened[1])
     if (url.startsWith('/api/extraction-schemas?')) return schemas()
     if (url.startsWith('/api/batch-extractions?'))
-      return Response.json({ batchExtractions: [] })
+      return Response.json(projectRead([]))
     if (url.startsWith('/api/batch-schema-suggestions?'))
       return Response.json({ batchSchemaSuggestions: [] })
     if (url.startsWith('/api/project-spreadsheets?'))
@@ -469,8 +515,8 @@ describe('Studio home', () => {
         name: 'From source to structured data, with the evidence to prove it',
       }),
     ).toBeVisible()
-    // The five workflow phases, named per the design.
-    for (const phase of ['Ingest', 'Chat', 'Approve', 'Extract', 'Validate'])
+    // The six workflow steps, named as the workflow bar names them.
+    for (const phase of ['Upload', 'Create template', 'Try out', 'Approve', 'Batch extract', 'Review'])
       expect(home().getByText(phase)).toBeInTheDocument()
     expect(home().queryByRole('heading', { name: 'Projects' })).toBeNull()
 
@@ -523,7 +569,7 @@ describe('Studio home', () => {
           projectListResponse(
             [project],
             projectSummary({
-              phase: 'validate',
+              phase: 'review',
               extractionCount: 3,
               extractedSourceDocumentCount: 3,
               reviewedSourceDocumentCount: 2,
@@ -539,27 +585,28 @@ describe('Studio home', () => {
 
   it('shows the phase bar and state line for each summary state', async () => {
     const states = [
-      { name: 'Chatting', summary: projectSummary({ phase: 'chat' }) },
+      { name: 'Chatting', summary: projectSummary({ phase: 'schema' }) },
       {
         name: 'Running',
         summary: projectSummary({
-          phase: 'extract',
+          phase: 'batch',
           runningBatch: { completedMemberCount: 31, memberCount: 42 },
         }),
       },
       {
         name: 'Reviewed',
         summary: projectSummary({
-          phase: 'validate',
+          phase: 'review',
           extractionCount: 2,
           extractedSourceDocumentCount: 2,
           reviewedSourceDocumentCount: 2,
+          pendingExtractionSourceDocumentCount: 0,
         }),
       },
       {
         name: 'Drifted',
         summary: projectSummary({
-          phase: 'extract',
+          phase: 'pilot',
           extractionCount: 1,
           extractedSourceDocumentCount: 1,
           staleSourceDocumentCount: 1,
@@ -577,6 +624,7 @@ describe('Studio home', () => {
               sourceDocumentCount: 2,
               summary: state.summary,
             })),
+            recentActivity: [],
           }),
       }),
     )
@@ -584,7 +632,7 @@ describe('Studio home', () => {
     const chatting = within(
       await home().findByRole('button', { name: 'Chatting' }),
     )
-    expect(chatting.getByText('Create schema')).toBeInTheDocument()
+    expect(chatting.getByText('Create template')).toBeInTheDocument()
 
     const running = within(home().getByRole('button', { name: 'Running' }))
     expect(running.getByText('Extraction running')).toBeInTheDocument()
@@ -595,8 +643,40 @@ describe('Studio home', () => {
 
     const drifted = within(home().getByRole('button', { name: 'Drifted' }))
     expect(drifted.getByText('Re-run needed')).toBeInTheDocument()
-    // Every card carries the five-segment bar from the shared primitive.
-    expect(drifted.getAllByTestId('phase-segment')).toHaveLength(5)
+    // Every card carries the six-segment bar from the shared primitive.
+    expect(drifted.getAllByTestId('phase-segment')).toHaveLength(6)
+
+    // Estimated running batch shows live ETA beside Extraction running without "rough estimate".
+    cleanup()
+    renderRoutes(
+      lifecycleFetch({
+        list: () =>
+          Response.json({
+            projectContexts: [
+              {
+                projectContextId: '51000000-0000-4000-8000-000000000199',
+                name: 'Estimated',
+                createdAt: project.createdAt,
+                sourceDocumentCount: 8,
+                summary: projectSummary({
+                  phase: 'batch',
+                  runningBatch: {
+                    completedMemberCount: 3,
+                    memberCount: 8,
+                    estimatedCompletionAt: new Date(Date.now() + 5.5 * 60_000).toISOString(),
+                    estimateBasis: 'fallback',
+                  },
+                }),
+              },
+            ],
+            recentActivity: [],
+          }),
+      }),
+    )
+    const estimated = within(await home().findByRole('button', { name: 'Estimated' }))
+    expect(estimated.getByText('Extraction running · about 6 min left')).toBeInTheDocument()
+    expect(estimated.getByText('3 / 8')).toBeInTheDocument()
+    expect(estimated.queryByText(/rough estimate/)).toBeNull()
   })
 
   it('lists persisted recent activity beside the cards, and nothing when empty', async () => {
@@ -643,7 +723,7 @@ describe('Studio home', () => {
     expect(entries.map((entry) => entry.textContent)).toEqual([
       `Batch Extraction opened${project.name} · 12 Aug 2026`,
       `Review Decisions stored${project.name} · 11 Aug 2026`,
-      `Schema Revision appended${project.name} · 10 Aug 2026`,
+      `Template Revision appended${project.name} · 10 Aug 2026`,
       `Extraction appended${project.name} · 9 Aug 2026`,
     ])
   })
@@ -665,7 +745,7 @@ describe('Studio home', () => {
           projectListResponse(
             [project],
             projectSummary({
-              phase: 'validate',
+              phase: 'review',
               extractedSourceDocumentCount: 3,
               reviewedSourceDocumentCount: 3,
               staleSourceDocumentCount: 2,
@@ -677,6 +757,62 @@ describe('Studio home', () => {
     expect(
       await home().findByRole('button', { name: project.name }),
     ).toHaveTextContent('1 Source Document · 2 changed since extraction')
+  })
+
+  it('lists a pinned Project Context first, on the home page and in the rail, after a reload too', async () => {
+    const fetch = lifecycleFetch({ projects: [project, secondProject] })
+    const homeOrder = () =>
+      home().getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)
+    const firstRailRow = () =>
+      rail().getAllByRole('button', { name: /Source Documents in / })[0]
+    renderRoutes(fetch)
+    await home().findByRole('button', { name: secondProject.name })
+    expect(homeOrder()).toEqual([project.name, secondProject.name])
+
+    fireEvent.click(home().getByRole('button', { name: `Pin ${secondProject.name}` }))
+
+    expect(homeOrder()).toEqual([secondProject.name, project.name])
+    expect(firstRailRow()).toHaveAccessibleName(railRow(secondProject.name))
+    expect(
+      home().getByRole('button', { name: `Pin ${secondProject.name}` }),
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    cleanup()
+    renderRoutes(fetch)
+    await home().findByRole('button', { name: secondProject.name })
+    expect(homeOrder()).toEqual([secondProject.name, project.name])
+
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${secondProject.name}` }))
+    fireEvent.click(screen.getByRole('button', { name: 'Unpin project' }))
+    expect(homeOrder()).toEqual([project.name, secondProject.name])
+    expect(screen.getByRole('button', { name: `Actions for ${secondProject.name}` })).toHaveFocus()
+  })
+
+  it('keeps a pin another tab stored when pinning here', async () => {
+    renderRoutes(lifecycleFetch({ projects: [project, secondProject] }))
+    const pin = () => home().getByRole('button', { name: `Pin ${secondProject.name}` })
+    await home().findByRole('button', { name: secondProject.name })
+    localStorage.setItem('free.pinnedProjects.v1', JSON.stringify(['pinned-in-another-tab']))
+
+    fireEvent.click(pin())
+    expect(JSON.parse(localStorage.getItem('free.pinnedProjects.v1')!)).toEqual([
+      'pinned-in-another-tab',
+      secondProject.projectContextId,
+    ])
+  })
+
+  it('keeps pins for the page when the browser refuses to store them', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota')
+    })
+    renderRoutes(lifecycleFetch({ projects: [project, secondProject] }))
+    await home().findByRole('button', { name: secondProject.name })
+    for (const each of [project, secondProject]) {
+      fireEvent.click(home().getByRole('button', { name: `Pin ${each.name}` }))
+    }
+    for (const each of [project, secondProject]) {
+      expect(home().getByRole('button', { name: `Pin ${each.name}` })).toHaveAttribute('aria-pressed', 'true')
+    }
   })
 })
 
@@ -690,7 +826,7 @@ describe('Project Context lifecycle in the rail', () => {
       if (url.startsWith('/api/extraction-schemas?'))
         return Response.json({ extractionSchemas: [] })
       if (url.startsWith('/api/batch-extractions?'))
-        return Response.json({ batchExtractions: [] })
+        return Response.json(projectRead([]))
       if (url.startsWith('/api/batch-schema-suggestions?'))
         return Response.json({ batchSchemaSuggestions: [] })
       if (url.endsWith(projectContextId))
@@ -1138,8 +1274,8 @@ describe('Project Context navigation', () => {
     )
     expect(screen.queryByLabelText('Open a PDF (dev)')).not.toBeInTheDocument()
     // Exactly seven: the row's disclosure, add-sources and actions controls,
-    // the menu's open/delete actions, and the Source Document's open/delete actions.
-    expect(rail().getAllByRole('button')).toHaveLength(6)
+    // the menu's open/pin/delete actions, and the Source Document's open action.
+    expect(rail().getAllByRole('button')).toHaveLength(7)
     // The list, the branch, and the uploads the server is still ingesting.
     expect(fetch).toHaveBeenCalledTimes(3)
 
@@ -1183,17 +1319,14 @@ describe('Project Context navigation', () => {
         .filter((button) => !button.closest('details'))
         .map((button) => button.textContent)
 
-    expect(within(page).getByRole('tab', { name: 'Sources' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    )
+    expect(within(page).getByRole('region', { name: 'Documents' })).toBeInTheDocument()
     expect(sourceNames()[0]).toContain('Historical.pdf')
     expect(within(page).queryByText('Sort')).not.toBeInTheDocument()
 
     const dropInput = within(page).getByLabelText('Drop PDFs here or browse')
     const dropTarget = dropInput.closest('label')!
     expect(dropTarget).toHaveClass('focus-within:ring-2')
-    fireEvent.dragEnter(within(page).getByRole('tabpanel', { name: 'Sources' }))
+    fireEvent.dragEnter(within(page).getByRole('region', { name: 'Documents' }))
     expect(dropTarget).not.toHaveClass('border-accent')
     fireEvent.dragEnter(dropTarget)
     expect(dropTarget).toHaveClass('border-accent')
@@ -1211,78 +1344,149 @@ describe('Project Context navigation', () => {
     expect(sourceNames()).toHaveLength(1)
     expect(sourceNames()[0]).toContain('Historical.pdf')
 
-    // Sources is first in tab order (docs -> schema -> extraction), so the
-    // next tab over is Schemas.
-    fireEvent.keyDown(within(page).getByRole('tab', { name: 'Sources' }), {
-      key: 'ArrowRight',
-    })
-    expect(within(page).getByRole('tab', { name: 'Schemas' })).toHaveFocus()
+    // The schema's tools open below the documents, which stay; the route keeps the open section.
+    fireEvent.click(within(page).getByRole('button', { name: 'Template' }))
+    expect(within(page).getByRole('button', { name: 'Template' })).toHaveAttribute('aria-expanded', 'true')
     expect(
-      await within(page).findByText('Build your schema from a document'),
+      await within(page).findByRole('heading', { name: 'Your templates' }),
     ).toBeInTheDocument()
-    expect(
-      within(page).getByRole('tabpanel', { name: 'Schemas' }),
-    ).toHaveAttribute('tabindex', '0')
-    expect(within(page).queryByLabelText('Filter sources')).not.toBeInTheDocument()
-    // Arrow keys move the route, not just the rendered panel.
+    expect(within(page).getByLabelText('Filter sources')).toBeInTheDocument()
     expect(location.pathname).toBe(`/projects/${projectContextId}/schemas`)
   })
 
-  it('deep-links, refreshes, and walks back through the Project resource tabs', async () => {
+  it('deep-links, refreshes, and walks back through the folded Project sections', async () => {
     history.replaceState(null, '', `/projects/${projectContextId}/schemas`)
     renderRoutes()
 
-    // A deep link is the page's first render: the tab it names is the one that
-    // reads its resource.
+    // A deep link is the page's first render: the section it names is open and reads its resource.
     const page = await screen.findByRole('region', { name: 'Project' })
-    expect(within(page).getByRole('tab', { name: 'Schemas' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    )
+    const toggle = (name: string) => within(page).getByRole('button', { name })
+    expect(toggle('Template')).toHaveAttribute('aria-expanded', 'true')
     expect(
-      await within(page).findByText('Build your schema from a document'),
+      await within(page).findByRole('heading', { name: 'Your templates' }),
     ).toBeInTheDocument()
-    expect(
-      within(page).queryByLabelText('Filter sources'),
-    ).not.toBeInTheDocument()
-
-    fireEvent.click(within(page).getByRole('tab', { name: 'Sources' }))
-    // Sources is the page's entry, so it keeps the bare Project Context path.
-    expect(location.pathname).toBe(`/projects/${projectContextId}`)
-    expect(location.search).toBe('')
+    // The documents stay in view: the sections are the project's record, not places the work moves to.
     expect(within(page).getByLabelText('Filter sources')).toBeInTheDocument()
 
-    fireEvent.click(within(page).getByRole('tab', { name: 'Extractions' }))
+    fireEvent.click(toggle('Template'))
+    // The documents are the page's entry, so it keeps the bare Project Context path.
+    expect(location.pathname).toBe(`/projects/${projectContextId}`)
+    expect(location.search).toBe('')
+    expect(within(page).queryByRole('heading', { name: 'Your templates' })).not.toBeInTheDocument()
+
+    fireEvent.click(toggle('Runs & exports'))
     expect(location.pathname).toBe(`/projects/${projectContextId}/extractions`)
     expect(
       await within(page).findByText(/No Batch Extractions yet\./),
     ).toBeInTheDocument()
 
-    // Reselecting the open tab must not push an entry Back would have to undo.
-    const entries = history.length
-    fireEvent.click(within(page).getByRole('tab', { name: 'Extractions' }))
-    expect(location.pathname).toBe(`/projects/${projectContextId}/extractions`)
-    expect(history.length).toBe(entries)
-
     back(`/projects/${projectContextId}`)
-    await within(page).findByRole('tab', { name: 'Sources', selected: true })
+    await waitFor(() => expect(toggle('Runs & exports')).toHaveAttribute('aria-expanded', 'false'))
 
     back(`/projects/${projectContextId}/schemas`)
-    await within(page).findByRole('tab', { name: 'Schemas', selected: true })
+    await waitFor(() => expect(toggle('Template')).toHaveAttribute('aria-expanded', 'true'))
     expect(
-      await within(page).findByText('Build your schema from a document'),
+      await within(page).findByRole('heading', { name: 'Your templates' }),
     ).toBeInTheDocument()
   })
 
-  it('opens the Sources tab for a Source Document list path', async () => {
+  it('leads no step of its own: says where the project is, and Continue opens a document for the chat', async () => {
+    history.replaceState(null, '', `/projects/${projectContextId}`)
+    renderRoutes()
+
+    const page = await screen.findByRole('region', { name: 'Project' })
+    const status = await within(page).findByRole('region', { name: 'Project status' })
+    expect(within(page).queryByRole('group', { name: 'Project workflow' })).not.toBeInTheDocument()
+    expect(within(page).queryByRole('button', { name: /^Next:/ })).not.toBeInTheDocument()
+    fireEvent.click(within(status).getByRole('button', { name: 'Continue in chat' }))
+    expect(location.pathname).toBe(documentPath())
+  })
+
+  it('keeps the spreadsheet route of the Template section folded until asked for', async () => {
+    renderRoutes(
+      studioFetch(undefined, {
+        ...detail,
+        sourceDocuments: [
+          { ...beretning, pageCount: 6 },
+          { ...historical, pageCount: 2 },
+        ],
+      }),
+    )
+    const page = await openProjectPage()
+    fireEvent.click(within(page).getByRole('button', { name: 'Template' }))
+    expect(location.pathname).toBe(`/projects/${projectContextId}/schemas`)
+    // Every template used shows here; with none yet, the section points to the chat that makes one.
+    expect(within(page).getByRole('region', { name: 'Your templates' })).toBeInTheDocument()
+
+    const spreadsheet = within(page).getByRole('button', {
+      name: 'Or suggest a template from a spreadsheet of examples',
+    })
+    expect(spreadsheet).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      within(page).queryByText('How should I format my spreadsheet?'),
+    ).not.toBeInTheDocument()
+    fireEvent.click(spreadsheet)
+    expect(spreadsheet).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      within(page).getByText('How should I format my spreadsheet?'),
+    ).toBeInTheDocument()
+  })
+
+  it('imports an Excel codebook from the Templates tab as a new Extraction Template named after the workbook', async () => {
+    const extractionSchemaId = '51000000-0000-4000-8003-000000000009'
+    const column = { id: 'site-column', column: 1, name: 'site', type: 'string', include: true,
+      examples: ['A'], kinds: ['text'], choices: [], suggestedType: 'string' }
+    const writes: Array<{ url: string; method: string; body: Record<string, unknown> }> = []
+    const base = studioFetch()
+    history.replaceState(null, '', `/projects/${projectContextId}/schemas`)
+    renderRoutes(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.startsWith('/api/schema_import_preview?'))
+        return Response.json({ worksheets: ['Codebook'], columns: url.includes('worksheet=') ? [column] : [] })
+      if (url === '/api/extraction-schemas' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        writes.push({ url, method: 'POST', body })
+        return Response.json({ revision: {
+          schemaRevisionId: '51000000-0000-4000-8004-000000000009', extractionSchemaId, revisionNumber: 1,
+          origin: 'researcher-edit', createdAt: '2026-08-14T10:00:00.000Z', stabilisedAt: null,
+          recordDescription: body.recordDescription, recordScope: null, schemaNodes: body.schemaNodes,
+        } }, { status: 201 })
+      }
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        writes.push({ url, method: 'PATCH', body })
+        return Response.json({ extractionSchema: { extractionSchemaId, name: body.name, createdAt: '2026-08-14T10:00:00.000Z' } })
+      }
+      return base(input)
+    }))
+
+    const page = await screen.findByRole('region', { name: 'Project' })
+    fireEvent.click(await within(page).findByRole('button', { name: 'Or import an Excel codebook…' }))
+    fireEvent.change(screen.getByLabelText('Excel codebook file'), {
+      target: { files: [new File(['bytes'], 'Site codebook.xlsx')] },
+    })
+    await screen.findByRole('option', { name: 'Codebook' })
+    fireEvent.change(screen.getByLabelText('Import worksheet'), { target: { value: 'Codebook' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Preview worksheet' }))
+    fireEvent.change(await screen.findByLabelText('Imported record description'), { target: { value: 'One site.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm template' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Import from Excel codebook' })).not.toBeInTheDocument())
+    expect(writes).toHaveLength(1)
+    // A new schema every import: never a revision of the project's newest schema.
+    expect(writes[0]).toMatchObject({ url: '/api/extraction-schemas', method: 'POST',
+      body: { projectContextId, recordDescription: 'One site.', name: 'Site codebook' } })
+    expect(screen.queryByRole('dialog', { name: 'Import from Excel codebook' })).not.toBeInTheDocument()
+  })
+
+  it('opens the documents, every section folded, for a Source Document list path', async () => {
     history.replaceState(null, '', `/projects/${projectContextId}/documents`)
     renderRoutes()
 
     const page = await screen.findByRole('region', { name: 'Project' })
-    expect(within(page).getByRole('tab', { name: 'Sources' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    )
+    expect(within(page).getByRole('region', { name: 'Documents' })).toBeInTheDocument()
+    expect(within(page).getByRole('button', { name: 'Template' })).toHaveAttribute('aria-expanded', 'false')
+    expect(within(page).getByRole('button', { name: 'Runs & exports' })).toHaveAttribute('aria-expanded', 'false')
     // The alias is left as it was typed; nothing rewrites the researcher's URL.
     expect(location.pathname).toBe(`/projects/${projectContextId}/documents`)
   })
@@ -1299,6 +1503,7 @@ describe('Project Context navigation', () => {
       strategy: 'ARTICLE',
       createdAt: '2026-08-14T10:42:00.000Z',
       executionStatus: 'COMPLETED',
+      trial: true,
       members: [
         {
           extractionId: '51000000-0000-4000-8006-000000000031',
@@ -1308,6 +1513,7 @@ describe('Project Context navigation', () => {
           executionStatus: 'COMPLETED',
           completed: true,
           reviewable: false,
+          missingCount: 0,
           currentReview: null,
         },
       ],
@@ -1315,7 +1521,7 @@ describe('Project Context navigation', () => {
     const batchFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.startsWith('/api/batch-extractions?'))
-        return Response.json({ batchExtractions: [batchExtraction] })
+        return Response.json(projectRead([batchExtraction]))
       if (url.startsWith('/api/batch-schema-suggestions?'))
         return Response.json({ batchSchemaSuggestions: [] })
       if (url.startsWith('/api/schema-revisions/'))
@@ -1327,7 +1533,7 @@ describe('Project Context navigation', () => {
     renderRoutes(batchFetch)
 
     const page = await screen.findByRole('region', { name: 'Project' })
-    fireEvent.click(await within(page).findByText('Places · Schema Revision 1'))
+    fireEvent.click(await within(page).findByText('Places · Template Revision 1'))
 
     expect(location.pathname).toBe(
       `/projects/${projectContextId}/extractions/${batchExtractionId}`,
@@ -1337,14 +1543,14 @@ describe('Project Context navigation', () => {
     // Back leaves the batch for the history that listed it.
     back(`/projects/${projectContextId}/extractions`)
     expect(
-      await within(page).findByText('Places · Schema Revision 1'),
+      await within(page).findByText('Places · Template Revision 1'),
     ).toBeInTheDocument()
     expect(
       within(page).queryByRole('list', { name: 'Batch Extraction members' }),
     ).not.toBeInTheDocument()
   })
 
-  it('loads project schemas and retries an error', async () => {
+  it('loads project templates and retries an error', async () => {
     const pending = Promise.withResolvers<Response>()
     const schemas = vi
       .fn<() => Response | Promise<Response>>()
@@ -1369,21 +1575,19 @@ describe('Project Context navigation', () => {
     renderRoutes(studioFetch(undefined, detail, schemas))
 
     const page = await openProjectPage()
-    fireEvent.click(within(page).getByRole('tab', { name: 'Schemas' }))
+    fireEvent.click(within(page).getByRole('button', { name: 'Template' }))
 
     pending.resolve(
-      failureResponse('persistence_unavailable', 'Schema storage is unavailable.', 503),
+      failureResponse('persistence_unavailable', 'Template storage is unavailable.', 503),
     )
-    fireEvent.click(
-      await within(page).findByRole('button', { name: 'Schema history' }),
-    )
+    // The templates show in the section itself, not behind a history button.
     expect(await within(page).findByRole('alert')).toHaveTextContent(
-      'Could not load schemas. persistence_unavailable: Schema storage is unavailable.',
+      'Could not load templates. persistence_unavailable: Template storage is unavailable.',
     )
 
     fireEvent.click(within(page).getByRole('button', { name: 'Retry' }))
     expect(await within(page).findByText('Places')).toBeInTheDocument()
-    expect(within(page).getByText('Current Schema Revision 2')).toBeInTheDocument()
+    expect(within(page).getByText('Current version 2')).toBeInTheDocument()
     expect(within(page).getByText(/^Updated /)).toHaveAttribute(
       'datetime',
       '2026-08-03T12:00:00.000Z',
@@ -1391,7 +1595,7 @@ describe('Project Context navigation', () => {
     expect(schemas).toHaveBeenCalledTimes(2)
   })
 
-  it('renames a schema inline after the server acknowledges it', async () => {
+  it('renames a template inline after the server acknowledges it', async () => {
     const fetcher = studioFetch(
       undefined,
       detail,
@@ -1439,18 +1643,15 @@ describe('Project Context navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open project' }))
     const page = await screen.findByRole('region', { name: 'Project' })
     await within(page).findByRole('heading', { name: project.name })
-    fireEvent.click(within(page).getByRole('tab', { name: 'Schemas' }))
-    fireEvent.click(
-      await within(page).findByRole('button', { name: 'Schema history' }),
-    )
+    fireEvent.click(within(page).getByRole('button', { name: 'Template' }))
     await within(page).findByText('Places')
     fireEvent.click(
-      within(page).getByRole('button', { name: 'Rename schema Places' }),
+      within(page).getByRole('button', { name: 'Rename template Places' }),
     )
-    const input = within(page).getByLabelText('Schema name for Places')
+    const input = within(page).getByLabelText('Template name for Places')
     fireEvent.change(input, { target: { value: '  Historic places  ' } })
     fireEvent.click(
-      within(page).getByRole('button', { name: 'Save schema name' }),
+      within(page).getByRole('button', { name: 'Save template name' }),
     )
 
     expect(await within(page).findByText('Historic places')).toBeInTheDocument()
@@ -1464,6 +1665,27 @@ describe('Project Context navigation', () => {
         }),
       }),
     )
+  })
+
+  it('reads the project\'s summary again after deleting a Source Document that was not its last', async () => {
+    // Its Extractions and reviews go with it: the counts and the phase (to the trial again before an approval) change.
+    const twoDocuments = { ...detail, sourceDocuments: [{ ...beretning, pageCount: 6 }, { ...historical, pageCount: 2 }] }
+    const base = studioFetch(undefined, twoDocuments)
+    const lists = vi.fn()
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'DELETE' && url.endsWith(`/source-documents/${otherSourceDocumentId}`)) return new Response(null, { status: 204 })
+      if (url.startsWith('/api/project-contexts?') || url === '/api/project-contexts') lists()
+      return base(input)
+    })
+    renderRoutes(fetcher)
+    const page = await openProjectPage()
+    fireEvent.click(within(page).getByLabelText('Actions for Historical.pdf'))
+    fireEvent.click(within(page).getByRole('button', { name: 'Delete Source Document Historical.pdf' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete Source Document' })
+    const before = lists.mock.calls.length
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Delete/ }))
+    await waitFor(() => expect(lists.mock.calls.length).toBeGreaterThan(before))
   })
 
   it('keeps project and source deletion controls and dialogs distinct', async () => {
@@ -1850,6 +2072,17 @@ describe('Project Context navigation', () => {
     )
   })
 
+  it('explains a malformed Batch Compare link without requesting the invalid batch', async () => {
+    history.replaceState(null, '', `/projects/${projectContextId}/extractions/compare?baseline=bad`)
+    const fetch = renderRoutes()
+
+    expect(
+      await screen.findByRole('heading', { name: 'That Batch Extraction reference is invalid' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'That project reference is invalid' })).not.toBeInTheDocument()
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/project-contexts'])
+  })
+
   it('updates from the back/forward listener without pushing another history entry', async () => {
     renderRoutes()
     await home().findByRole('heading', { name: 'Projects' })
@@ -1871,6 +2104,7 @@ describe('Source Ingestions on the Project Context page', () => {
     completedAt?: string
     sourceDocumentId?: string
     failure?: { code: string; message: string }
+    retryable?: true
     /** false: only answered when the tab names it (outside every window). */
     windowed: boolean
   }
@@ -1898,11 +2132,13 @@ describe('Source Ingestions on the Project Context page', () => {
     const posts: { name: string; layout: FormDataEntryValue | null; ingestionKey: FormDataEntryValue | null }[] = []
     const listings: string[][] = []
     const dismissed: string[] = []
+    const retried: string[] = []
     const reads = { branch: 0, list: 0 }
     const control = {
       listing: (): Response | Promise<Response> | undefined => undefined,
       branch: (): Response | Promise<Response> | undefined => undefined,
       dismiss: (): Response | undefined => undefined,
+      retry: (): Response | undefined => undefined,
     }
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -1916,6 +2152,17 @@ describe('Source Ingestions on the Project Context page', () => {
         if (!rows.has(workflowId))
           rows.set(workflowId, { workflowId, name: file.name, status: 'queued', createdAt: '2026-08-12T10:00:00.000Z', windowed: true })
         return Response.json({ workflowId }, { status: 202 })
+      }
+      if (init?.method === 'POST' && url.endsWith('/retry')) {
+        const workflowId = decodeURIComponent(url.split('/').at(-2)!)
+        retried.push(workflowId)
+        const refused = control.retry()
+        if (refused) return refused
+        const old = rows.get(workflowId)!
+        const admitted = `${workflowId}:retry`
+        rows.delete(workflowId)
+        rows.set(admitted, { workflowId: admitted, name: old.name, status: 'queued', createdAt: '2026-08-12T12:00:00.000Z', windowed: true })
+        return Response.json({ workflowId: admitted }, { status: 202 })
       }
       if (init?.method === 'DELETE' && url.includes('/source-ingestions/')) {
         const workflowId = decodeURIComponent(url.slice(url.lastIndexOf('/') + 1))
@@ -1951,7 +2198,7 @@ describe('Source Ingestions on the Project Context page', () => {
       rows.set(workflowId, { ...row, ...change })
     }
     return {
-      fetch, posts, listings, dismissed, reads, control,
+      fetch, posts, listings, dismissed, retried, reads, control, set,
       parse: (name: string) => set(name, { status: 'parsing' }),
       succeed: (name: string, n: number, change: Partial<Row> = {}) => {
         const document = documentOf(n, name)
@@ -2128,6 +2375,36 @@ describe('Source Ingestions on the Project Context page', () => {
     fireEvent.click(within(page).getByRole('button', { name: 'Dismiss Broken.pdf' }))
     await waitFor(() => expect(within(page).queryByText('kei refused the PDF.')).not.toBeInTheDocument())
     expect(studio.dismissed).toEqual([workflowOf('Broken.pdf')])
+  })
+
+  it('Retry admits a retained failure again without the file chooser', async () => {
+    const failed = { ...ingestionStudio().row('Broken.pdf', 'failed'), completedAt: '2026-08-12T11:00:00.000Z', failure: { code: 'source_ingestion_failed', message: 'Timed out.' }, retryable: true as const }
+    const studio = ingestionStudio({ rows: [failed] })
+    renderRoutes(studio.fetch)
+    const page = await openProjectPage()
+    const chooser = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {})
+    expect(within(page).queryByRole('button', { name: 'Upload Broken.pdf again' })).not.toBeInTheDocument()
+    fireEvent.click(await within(page).findByRole('button', { name: 'Retry Broken.pdf' }))
+    await waitFor(() => expect(within(page).queryByText('Timed out.')).not.toBeInTheDocument())
+    await waitFor(() => expect(within(page).getByRole('status')).toHaveTextContent('Broken.pdf: queued.'))
+    expect(studio.retried).toEqual([workflowOf('Broken.pdf')])
+    expect(studio.posts).toEqual([])
+    expect(chooser).not.toHaveBeenCalled()
+    chooser.mockRestore()
+  })
+
+  it('a Retry Studio can no longer serve says so, and the row offers Upload again', async () => {
+    const failed = { ...ingestionStudio().row('Broken.pdf', 'failed'), completedAt: '2026-08-12T11:00:00.000Z', failure: { code: 'source_ingestion_failed', message: 'Timed out.' }, retryable: true as const }
+    const studio = ingestionStudio({ rows: [failed] })
+    renderRoutes(studio.fetch)
+    const page = await openProjectPage()
+    studio.control.retry = () => {
+      studio.set('Broken.pdf', { retryable: undefined })
+      return failureResponse('source_not_retained', 'Studio no longer holds this PDF. Upload it again.', 410)
+    }
+    fireEvent.click(await within(page).findByRole('button', { name: 'Retry Broken.pdf' }))
+    expect(await within(page).findByText('Studio no longer holds this PDF. Upload it again.')).toBeInTheDocument()
+    expect(await within(page).findByRole('button', { name: 'Upload Broken.pdf again' })).toBeInTheDocument()
   })
 
   it('Upload again opens the file chooser', async () => {
@@ -2326,6 +2603,25 @@ describe('Source Ingestions on the Project Context page', () => {
 })
 
 describe('routed Source Document reopening', () => {
+  it('names each tab after its own document when the previous snapshot stays open during navigation', async () => {
+    const next = Promise.withResolvers<Response>()
+    const reads = studioFetch(documentId => documentId === sourceDocumentId
+      ? Response.json(snapshot()) : next.promise,
+      {...detail, sourceDocuments: [beretning, historical].map(document => ({...document, pageCount: 6}))})
+    history.replaceState(null, '', documentPath())
+    renderRoutes(reads)
+    expect(await screen.findByRole('tab', {name: /Beretning.pdf/})).toBeVisible()
+    back(documentPath(otherSourceDocumentId))
+    await waitFor(() => expect(reads.mock.calls.some(([input]) =>
+      String(input).includes(`source-documents/${otherSourceDocumentId}/reopen`))).toBe(true))
+    expect(screen.getAllByRole('tab', {name: /Beretning.pdf/})).toHaveLength(1)
+    next.resolve(Response.json(snapshot(historical)))
+    expect(await screen.findByRole('tab', {name: /Historical.pdf/})).toBeVisible()
+    expect(screen.getAllByRole('tab', {name: /Beretning.pdf/})).toHaveLength(1)
+    expect(screen.getByRole('button', {name: 'Close Historical.pdf'})).toBeVisible()
+    expect(screen.getByRole('button', {name: 'Close Beretning.pdf'})).toBeVisible()
+  })
+
   it('reopens the routed Source Document from its durable snapshot on refresh', async () => {
     history.replaceState(null, '', documentPath())
     renderRoutes()
@@ -2338,6 +2634,31 @@ describe('routed Source Document reopening', () => {
     ).toHaveAttribute('aria-current', 'page')
   })
 
+  it('gives the workspace\'s chat a column of its own beside the document area, titled with the project', async () => {
+    history.replaceState(null, '', documentPath())
+    renderRoutes()
+
+    const chat = await screen.findByText(`Project chat of ${project.name}`)
+    expect(document.querySelector('[data-project-chat]')).toContainElement(chat)
+    expect(document.getElementById('main-content')).not.toContainElement(chat)
+  })
+
+  it('hands the workspace one project refresh across the reads it causes, so re-reading never asks for another', async () => {
+    projectRefreshes.clear()
+    const fetch = studioFetch()
+    history.replaceState(null, '', documentPath())
+    renderRoutes(fetch)
+    const refresh = await screen.findByRole('button', { name: 'Refresh the project' })
+    const listReads = () => fetch.mock.calls.filter(([input]) => String(input) === '/api/project-contexts').length
+    const before = listReads()
+    fireEvent.click(refresh)
+    await waitFor(() => expect(listReads()).toBe(before + 1))
+    // A new summary is read; the refresh handed down stays the same function.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    expect(listReads()).toBe(before + 1)
+    expect(projectRefreshes.size).toBe(1)
+  })
+
   it('threads durable research state into the workspace', async () => {
     history.replaceState(null, '', documentPath())
     renderRoutes(studioFetch(() => Response.json(hydratedSnapshot())))
@@ -2345,6 +2666,56 @@ describe('routed Source Document reopening', () => {
     expect(
       await screen.findByText(/place.*COMPLETED/),
     ).toBeInTheDocument()
+  })
+
+  it('replaces an old Extraction address after new admission and reloads the new one', async () => {
+    const oldId='51000000-0000-4000-8006-000000000001',newId='51000000-0000-4000-8006-000000000099'
+    const batchId='51000000-0000-4000-8007-000000000001'
+    const rest=studioFetch(),reopens:string[]=[]
+    history.replaceState(null,'',`${documentPath()}?extractionId=${oldId}&snapshotVersion=1&feedbackVersion=0&value=old-value&fromBatchExtractionId=${batchId}`)
+    const reads=vi.fn(async(input:RequestInfo|URL)=>{
+      const url=String(input)
+      if(!url.includes('/reopen'))return rest(input)
+      reopens.push(url)
+      const data=hydratedSnapshot()
+      return Response.json({...data,latestAttempt:{...data.latestAttempt,extractionId:url.includes(newId)?newId:oldId}})
+    })
+    renderRoutes(reads)
+    await screen.findByTestId('workspace-result')
+    const historyLength=history.length
+    fireEvent.click(screen.getByRole('button',{name:'Acknowledge a new extraction'}))
+    await waitFor(()=>expect(new URLSearchParams(location.search).get('extractionId')).toBe(newId))
+    expect(history.length).toBe(historyLength)
+    expect(new URLSearchParams(location.search).get('fromBatchExtractionId')).toBe(batchId)
+    for(const key of ['snapshotVersion','feedbackVersion','value'])expect(new URLSearchParams(location.search).has(key)).toBe(false)
+    await waitFor(()=>expect(screen.getByTestId('workspace-result')).toHaveTextContent(newId))
+    cleanup()
+    renderRoutes(reads)
+    await waitFor(()=>expect(screen.getByTestId('workspace-result')).toHaveTextContent(newId))
+    expect(reopens.at(-1)).toMatch(new RegExp(`/reopen\\?extractionId=${newId}$`))
+  })
+
+  it('keeps a later history navigation when an earlier new admission resolves before its reopen',async()=>{
+    const oldId='51000000-0000-4000-8006-000000000001',chosenId='51000000-0000-4000-8006-000000000088'
+    const later=Promise.withResolvers<Response>(),rest=studioFetch()
+    history.replaceState(null,'',`${documentPath()}?extractionId=${oldId}`)
+    const reads=vi.fn(async(input:RequestInfo|URL)=>{
+      const url=String(input)
+      if(!url.includes('/reopen'))return rest(input)
+      if(url.includes(chosenId))return later.promise
+      return Response.json(hydratedSnapshot())
+    })
+    renderRoutes(reads)
+    await screen.findByTestId('workspace-result')
+    fireEvent.click(screen.getByRole('button',{name:'Delay extraction acknowledgement'}))
+    back(`${documentPath()}?extractionId=${chosenId}`)
+    await waitFor(()=>expect(reads.mock.calls.some(([input])=>String(input).includes(`/reopen?extractionId=${chosenId}`))).toBe(true))
+    delayedAdmission.finish?.()
+    delayedAdmission.finish=null
+    expect(new URLSearchParams(location.search).get('extractionId')).toBe(chosenId)
+    const next=hydratedSnapshot()
+    later.resolve(Response.json({...next,latestAttempt:{...next.latestAttempt,extractionId:chosenId}}))
+    await waitFor(()=>expect(screen.getByTestId('workspace-result')).toHaveTextContent(chosenId))
   })
 
   it('tells the workspace whether its Source Representation is current, per reopen', async () => {
@@ -2428,6 +2799,75 @@ describe('routed Source Document reopening', () => {
     expect(screen.queryByRole('heading', { name: /could not be opened|cannot be reopened/ })).not.toBeInTheDocument()
   })
 
+  it('gives the workspace a value link with its Extraction, never the old document\'s while another one opens', async () => {
+    const opened = hydratedSnapshot(), other = Promise.withResolvers<Response>()
+    history.replaceState(null, '', `${documentPath()}?value=place`)
+    renderRoutes(studioFetch((documentId) => documentId === otherSourceDocumentId ? other.promise : Response.json(opened),
+      { ...detail, sourceDocuments: [{ ...beretning, pageCount: 6 }, { ...historical, pageCount: 4 }] }))
+    const routed = () => screen.getByTestId('workspace-routed-value')
+    await waitFor(() => expect(routed()).toHaveTextContent(JSON.stringify({ key: 'place', extractionId: opened.latestAttempt.extractionId })))
+    // Back onto another document's value link: until it opens, the old snapshot stays, and its attempt is not this one's.
+    back(`${documentPath(otherSourceDocumentId)}?value=site`)
+    await waitFor(() => expect(routed()).toHaveTextContent(JSON.stringify({ key: 'site', extractionId: null })))
+    const attempt = { ...opened.latestAttempt, extractionId: '51000000-0000-4000-8006-000000000002', sourceDocumentId: otherSourceDocumentId }
+    other.resolve(Response.json({ ...opened, sourceDocument: { ...opened.sourceDocument, sourceDocumentId: otherSourceDocumentId }, latestAttempt: attempt }))
+    await waitFor(() => expect(routed()).toHaveTextContent(JSON.stringify({ key: 'site', extractionId: attempt.extractionId })))
+    // The URL keeps the value, so a reload opens it again.
+    expect(location.search).toBe('?value=site')
+  })
+
+  it('names a value link\'s Extraction from the open document only once its reopen has answered', async () => {
+    const opened = hydratedSnapshot(), named = opened.latestAttempt.extractionId, again = Promise.withResolvers<Response>()
+    const rest = studioFetch()
+    history.replaceState(null, '', `${documentPath()}?extractionId=${named}`)
+    renderRoutes(vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (!url.includes('/reopen')) return rest(input)
+      return url.includes('extractionId=') ? Response.json(opened) : again.promise
+    }))
+    const routed = () => screen.getByTestId('workspace-routed-value')
+    await waitFor(() => expect(routed()).toHaveTextContent('null'))
+    // Back onto the same document's value link: the snapshot still open is the Extraction named before, not its latest.
+    back(`${documentPath()}?value=place`)
+    await waitFor(() => expect(routed()).toHaveTextContent(JSON.stringify({ key: 'place', extractionId: null })))
+    const latest = { ...opened.latestAttempt, extractionId: '51000000-0000-4000-8006-000000000002' }
+    again.resolve(Response.json({ ...opened, latestAttempt: latest }))
+    await waitFor(() => expect(routed()).toHaveTextContent(JSON.stringify({ key: 'place', extractionId: latest.extractionId })))
+  })
+
+  it('re-reads only "Latest reviewed" once a review is finalized, and keeps the shown Extraction', async () => {
+    const reopened = hydratedSnapshot()
+    const shown = reopened.latestAttempt.extractionId
+    const reopens: string[] = []
+    const rest = studioFetch()
+    history.replaceState(null, '', documentPath())
+    renderRoutes(
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (!url.includes('/reopen')) return rest(input)
+        reopens.push(url)
+        if (reopens.length === 1) return Response.json(reopened)
+        // The shown Extraction is now reviewed; the plain read's latest attempt is a newer one (a batch member, say).
+        return Response.json({
+          ...reopened,
+          latestAttempt: { ...reopened.latestAttempt, extractionId: '51000000-0000-4000-8006-000000000002' },
+          latestReviewed: {
+            ...reopened.latestAttempt,
+            finalizedReview: { snapshotVersion: 1, feedbackVersion: 2, createdAt: '2026-07-31T12:04:00.000Z' },
+          },
+        })
+      }),
+    )
+    expect(await screen.findByTestId('workspace-reviewed')).toHaveTextContent('null')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Finalize a review' }))
+
+    await waitFor(() => expect(screen.getByTestId('workspace-reviewed')).toHaveTextContent(shown))
+    expect(screen.getByTestId('workspace-result')).toHaveTextContent(shown)
+    // The same reopen read that opened it, for the same route.
+    expect(reopens).toEqual([reopens[0], reopens[0]])
+  })
+
   it('moves a plain route to the reprocessed head when a superseded refusal re-reads it', async () => {
     const reprocessedId = '51000000-0000-4000-8002-000000000077'
     const reopens: string[] = []
@@ -2450,6 +2890,7 @@ describe('routed Source Document reopening', () => {
           },
           latestAttempt: null,
           latestReviewed: null,
+          newestAttempt: null,
         })
       }),
     )
@@ -2822,7 +3263,8 @@ describe('routed Source Document reopening', () => {
     [
       'Batch Extraction',
       `/projects/${projectContextId}/extractions/51000000-0000-4000-8007-000000000099`,
-      4,
+      // The batch list; suggestions are read only by a preparation.
+      3,
       'That project no longer exists',
     ],
   ] as const)(
@@ -2848,7 +3290,7 @@ describe('routed Source Document reopening', () => {
           if (url.startsWith(`/api/project-contexts/${projectContextId}/source-ingestions`))
             return failureResponse('not_found', 'That Project Context is unavailable.', 404)
           if (url.startsWith('/api/batch-extractions?'))
-            return Response.json({ batchExtractions: [] })
+            return Response.json(projectRead([]))
           if (url.startsWith('/api/batch-schema-suggestions?'))
             return Response.json({ batchSchemaSuggestions: [] })
           throw new Error(`A stale scoped route must not read ${url}.`)
@@ -2881,5 +3323,272 @@ describe('routed Source Document reopening', () => {
       }),
     ).toBeInTheDocument()
     expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes schemaList and expanded schemaHistory in-place on ProjectContextPage schemas tab when mutations arrive', async () => {
+    const schemaId = '51000000-0000-4000-8003-000000000001'
+    const revisionId1 = '51000000-0000-4000-8004-000000000001'
+    const revisionId2 = '51000000-0000-4000-8004-000000000002'
+    const revisionId3 = '51000000-0000-4000-8004-000000000003'
+    let version = 1
+    let stabilised = false
+
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Response.json({
+          extractionSchemas: [
+            {
+              extractionSchemaId: schemaId,
+              name: 'Places',
+              createdAt: '2026-08-01T12:00:00.000Z',
+              currentRevision: {
+                schemaRevisionId: version === 1 ? revisionId1 : version === 2 ? revisionId2 : revisionId3,
+                revisionNumber: version,
+                origin: 'researcher-edit',
+                createdAt: '2026-08-03T12:00:00.000Z',
+              },
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/api/schema-revisions/')) {
+        const revId = url.includes(revisionId3) ? revisionId3 : url.includes(revisionId2) ? revisionId2 : revisionId1
+        const revNum = revId === revisionId3 ? 3 : revId === revisionId2 ? 2 : 1
+        return Response.json({
+          revision: {
+            schemaRevisionId: revId,
+            extractionSchemaId: schemaId,
+            revisionNumber: revNum,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-03T12:00:00.000Z',
+            stabilisedAt: null,
+            recordDescription: 'Place',
+            recordScope: 'document',
+            schemaNodes: [],
+          },
+        })
+      }
+      if (url.startsWith('/api/schema-revisions?')) {
+        const revisions = [
+          {
+            schemaRevisionId: revisionId1,
+            extractionSchemaId: schemaId,
+            revisionNumber: 1,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-01T12:00:00.000Z',
+            stabilisedAt: stabilised ? '2026-08-02T12:00:00.000Z' : null,
+            recordScope: 'document',
+            summary: 'place',
+          },
+          ...(version >= 2
+            ? [
+                {
+                  schemaRevisionId: revisionId2,
+                  extractionSchemaId: schemaId,
+                  revisionNumber: 2,
+                  origin: 'researcher-edit',
+                  createdAt: '2026-08-03T12:00:00.000Z',
+                  stabilisedAt: null,
+                  recordScope: 'document',
+                  summary: 'place, year',
+                },
+              ]
+            : []),
+          ...(version >= 3
+            ? [
+                {
+                  schemaRevisionId: revisionId3,
+                  extractionSchemaId: schemaId,
+                  revisionNumber: 3,
+                  origin: 'researcher-edit',
+                  createdAt: '2026-08-04T12:00:00.000Z',
+                  stabilisedAt: null,
+                  recordScope: 'document',
+                  summary: 'place, year, note',
+                },
+              ]
+            : []),
+        ]
+        return Response.json({ revisions })
+      }
+      if (url.startsWith('/api/project-spreadsheets?')) {
+        return Response.json({ projectSpreadsheetVersion: null })
+      }
+      if (url.startsWith(`/api/project-contexts/${projectContextId}/source-ingestions`)) {
+        return Response.json({ ingestions: [] })
+      }
+      if (url.endsWith(projectContextId)) return Response.json(detail)
+      return projectListResponse([project])
+    })
+
+    history.replaceState(null, '', `/projects/${projectContextId}/schemas`)
+    renderRoutes(fetcher)
+
+    const page = await screen.findByRole('region', { name: 'Project' })
+    expect(await within(page).findByText('Current version 1')).toBeVisible()
+
+    // Expand version history -> initially Not approved yet.
+    fireEvent.click(within(page).getByRole('button', { name: 'Show version history' }))
+    expect(await within(page).findByText('Not approved yet')).toBeVisible()
+
+    // Stabilise revision 1 -> schemaHistory updates in-place without flashing Loading templates….
+    stabilised = true
+    act(() => {
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'stabilised',
+        schemaRevisionId: revisionId1,
+      })
+    })
+    expect(within(page).queryByText('Loading templates…')).not.toBeInTheDocument()
+    expect(await within(page).findByText('Approved')).toBeVisible()
+
+    // Append revision 2 -> schemaList and expanded schemaHistory both update in-place.
+    version = 2
+    act(() => {
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'revision',
+        extractionSchemaId: schemaId,
+        schemaRevisionId: revisionId2,
+      })
+    })
+    expect(within(page).queryByText('Loading templates…')).not.toBeInTheDocument()
+    expect(await within(page).findByText('Current version 2')).toBeVisible()
+    expect(await within(page).findByText('v2')).toBeVisible()
+
+    // Compare revisions appears once 2+ revisions exist and opens the Template history dialog
+    const compareBtn = await within(page).findByRole('button', { name: 'Compare revisions' })
+    expect(compareBtn).toBeVisible()
+    fireEvent.click(compareBtn)
+    const dialog = await screen.findByRole('dialog', { name: 'Template history' })
+    expect(dialog).toBeVisible()
+
+    // Appending revision 3 updates the open Compare revisions dialog in-place
+    version = 3
+    act(() => {
+      notifySchemaMutation({
+        projectContextId,
+        kind: 'revision',
+        extractionSchemaId: schemaId,
+        schemaRevisionId: revisionId3,
+      })
+    })
+    await waitFor(() =>
+      expect(within(dialog).getAllByRole('option', { name: /Revision 3/ }).length).toBeGreaterThan(0),
+    )
+  })
+
+  it('offers Back to Batch Compare in DocumentTabBar and returns to the routed batch compare view', async () => {
+    const baselineBatchId = '51000000-0000-4000-8007-000000000011'
+    const targetBatchId = '51000000-0000-4000-8007-000000000012'
+    const baselineExtractionId = '51000000-0000-4000-8006-000000000011'
+    const targetExtractionId = '51000000-0000-4000-8006-000000000012'
+    const rest = studioFetch()
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/reopen')) {
+        const data = hydratedSnapshot()
+        return Response.json({
+          ...data,
+          latestAttempt: { ...data.latestAttempt, extractionId: targetExtractionId },
+        })
+      }
+      if (url.startsWith('/api/batch-extractions?')) {
+        return Response.json(
+          projectRead([
+            {
+              batchExtractionId: baselineBatchId,
+              projectContextId,
+              schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+              extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+              extractionSchemaName: 'Places',
+              schemaRevisionNumber: 1,
+              strategy: 'ARTICLE',
+              executionStatus: 'COMPLETED',
+              createdAt: '2026-08-01T12:00:00.000Z',
+              trial: true,
+              members: [
+                {
+                  extractionId: baselineExtractionId,
+                  sourceDocumentId,
+                  sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000001',
+                  executionStatus: 'COMPLETED',
+                  completed: true,
+                  reviewable: false,
+                  missingCount: 0,
+                  currentReview: null,
+                },
+              ],
+            },
+            {
+              batchExtractionId: targetBatchId,
+              projectContextId,
+              schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+              extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+              extractionSchemaName: 'Places',
+              schemaRevisionNumber: 2,
+              strategy: 'ARTICLE',
+              executionStatus: 'COMPLETED',
+              createdAt: '2026-08-02T12:00:00.000Z',
+              trial: true,
+              members: [
+                {
+                  extractionId: targetExtractionId,
+                  sourceDocumentId,
+                  sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000001',
+                  executionStatus: 'COMPLETED',
+                  completed: true,
+                  reviewable: false,
+                  missingCount: 0,
+                  currentReview: null,
+                },
+              ],
+            },
+          ]),
+        )
+      }
+      if (url.startsWith('/api/project-contexts/') && url.includes('/schemas/')) {
+        return Response.json({
+          schemaRevisionId: '51000000-0000-4000-8004-000000000001',
+          extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+          revisionNumber: 1,
+          origin: 'researcher-edit',
+          createdAt: '2026-08-01T12:00:00.000Z',
+          stabilisedAt: null,
+          recordDescription: 'Place',
+          recordScope: 'document',
+          schemaNodes: [],
+        })
+      }
+      return rest(input)
+    })
+
+    history.replaceState(
+      null,
+      '',
+      `${documentPath()}?extractionId=${targetExtractionId}&fromCompareBaseline=${baselineBatchId}&fromCompareTarget=${targetBatchId}&compare=runs&baseline=${baselineExtractionId}&target=${targetExtractionId}`,
+    )
+    renderRoutes(fetcher)
+    await screen.findByTestId('workspace-result')
+
+    // Opening another extraction (e.g. baseline or History entry) preserves fromBatchCompare
+    fireEvent.click(screen.getByRole('button', { name: 'Open another extraction' }))
+    await waitFor(() =>
+      expect(new URLSearchParams(location.search).get('extractionId')).toBe(baselineExtractionId),
+    )
+    expect(new URLSearchParams(location.search).get('fromCompareBaseline')).toBe(baselineBatchId)
+    expect(new URLSearchParams(location.search).get('fromCompareTarget')).toBe(targetBatchId)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Project actions' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Back to Batch Compare' }))
+
+    await waitFor(() =>
+      expect(`${location.pathname}${location.search}`).toBe(
+        `/projects/${projectContextId}/extractions/compare?baseline=${baselineBatchId}&target=${targetBatchId}`,
+      ),
+    )
+    expect(await screen.findByRole('heading', { name: 'Compare batch rounds' })).toBeVisible()
   })
 })

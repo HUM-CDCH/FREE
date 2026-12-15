@@ -1,25 +1,23 @@
-import type { EvidenceLink } from '../shared/groundedExtraction'
+import type { EvidenceLink } from 'extraction/durable-types'
+import { fieldWords, reviewedValueSummary, shownValue } from '../shared/compareValueHelpers'
+
+export { fieldWords, reviewedValueSummary, shownValue }
 
 /** A researcher's decision on a value, as the rail shows it. */
 export type ReviewAction = 'APPROVED' | 'EDITED' | 'REJECTED'
-/** The saved durable correction a row carries, in the rail's shape (durableRailModel). */
-export type RowDecision = Readonly<{
-  resultPath: readonly (string | number)[]
-  evidenceAnchorId: string | null
-  reviewedOccurrenceIds: readonly string[]
-  action: ReviewAction
-  reviewedValue: unknown
-  /** The correction's own Evidence: the passages selected from its source. */
-  reviewedEvidence?: readonly Readonly<{ evidenceAnchorId: string; reviewedOccurrenceIds: readonly string[] }>[] | null
-}>
-
-/** A row's state (results review redesign §1): the researcher's decision on a saved value, or why another value is
+/** A row's state: the researcher's decision on a saved value, or why another value is
  *  not reviewable. */
 export type RowKind =
   | 'to-check' | 'approved' | 'edited' | 'rejected'
   | 'not-reviewable' | 'missing' | 'contested'
   | 'reading' | 'checking' | 'queued'
 export type ChipStyle = 'link' | 'rule' | 'doubtful' | 'neutral'
+/** What a value's support check says: the source text was judged not to support it, its verdicts disagree, the check
+ *  failed (the checker unavailable), no verdict could be reached (no source text, too long an input), or it was judged
+ *  supported. Only the first two move a value up the review order; a check that gave no verdict is no verdict against
+ *  the value, and a supported value is checked like any other. */
+export type ReviewPriority = 'unsupported' | 'uncertain' | 'failed' | 'to-verify' | 'supported'
+export type AssessmentReason = 'token' | 'embedding' | 'unavailable'
 type Path = (string | number)[]
 
 export type RailRow = {
@@ -32,17 +30,40 @@ export type RailRow = {
   extracted: unknown
   kind: RowKind
   link: EvidenceLink | null
-  /** The decision a To check, approved, edited or rejected row carries. */
-  decision: RowDecision | null
   chip: { text: string; style: ChipStyle } | null
-  /** A not reviewable value's label and detail (§1). */
+  /** A not reviewable value's label and detail. */
   evidence: { label: string; detail: string } | null
   doubt: string | null
-  /** The run-time decision was not kept at settlement (§5.3). */
+  /** Why the extracted value asks to be checked first, in one line; the decision does not change it. */
+  reason?: string | null
+  /** The extracted value's support check, when the backend attempted one. */
+  priority?: ReviewPriority | null
+  assessmentReasons?: readonly AssessmentReason[]
+  settledReasons?: ReadonlySet<string>
+  /** This review has shown the value's reason to be noise, so it no longer comes first; the reason is still its own. */
+  settled?: boolean
+  /** Where the value is, said on its row when it is shown away from its record: among the values checked first. */
+  place?: string
+  /** Shown early inside "Check first" as an ordinary sample from the rest of the document. */
+  early?: true
+  /** Compact caveat pill attached by ReviewList only on prioritized rows with a dashed-amber border. */
+  caveatPill?: { text: string; tone: 'stale' | 'neutral' }
+  /** Populated original scalars in document order; they share this row's saved value identity. */
+  parts?: readonly RailRow[]
+  /** A part that is a table cell, approved on its own: approving the whole value leaves it as it was. */
+  cell?: true
+  /** Original populated parts' distinct check reasons when a composite value no longer exposes `parts` (after an edit
+   *  or rejection), so review learning still attributes the decision to every original category (`''` is an ordinary part). */
+  partReasons?: readonly string[]
+  /** The run-time decision was not kept at settlement. */
   changed: boolean
+  /** A Value Disagreement's readings at each place, none of them chosen by FREE. */
+  disagreement?: {part: string; path: string[]; alternatives: {value: unknown; pages: string | null}[]}[]
   page: number | null
-  /** Retained values can be reviewed without a model Evidence link; `source` replaces a linked row's own words. */
-  retained?: { reviewable: boolean; source?: string; attribution?: string }
+  /** Retained values can be reviewed without a model Evidence link. */
+  retained?: { reviewable: boolean; attribution?: string
+    /** A value the model found nothing for: the researcher may fill it in (an edit), and undo that, but not decide it. */
+    fillable?: boolean }
 }
 
 export type RailRecord = {
@@ -63,8 +84,6 @@ export type RailCounts = {
 
 export type RailModel = { document: RailRow[]; records: RailRecord[]; counts: RailCounts }
 
-export const DECISION_WORD = { APPROVED: 'Approved', EDITED: 'Edited', REJECTED: 'Rejected' } as const
-
 /** The text equivalent of a row's glyph. */
 export function stateLabel(row: Pick<RailRow, 'kind' | 'evidence'>): string {
   switch (row.kind) {
@@ -75,46 +94,56 @@ export function stateLabel(row: Pick<RailRow, 'kind' | 'evidence'>): string {
     case 'reading': return 'Reading'
     case 'checking': return 'Checking'
     case 'queued': return 'Queued'
-    default: return row.evidence?.label ?? 'Not reviewable'
+    default: return row.evidence?.label ?? 'Can\'t be checked'
   }
 }
 
-/** Preserve the shape of typed composite values while showing absent values clearly. */
-export const shownValue = (value: unknown) =>
-  value === null || value === undefined || value === '' ? 'No value'
-    : typeof value === 'object' ? JSON.stringify(value) : String(value)
+/** How many items a list holds, said beside its field's name; null for any other value. */
+export const itemCount = (value: unknown) =>
+  Array.isArray(value) && value.length > 0 ? `${value.length} ${value.length === 1 ? 'item' : 'items'}` : null
+
+export function rowText(row: Pick<RailRow, 'value' | 'disagreement'>): string {
+  const root = row.disagreement?.find(entry => entry.part === '')
+  return root && (row.value === null || row.value === undefined)
+    ? root.alternatives.map(alternative => shownValue(alternative.value)).join(' or ') : shownValue(row.value)
+}
 
 export const isDecidable = (kind: RowKind) => kind === 'to-check' || kind === 'approved' || kind === 'edited' || kind === 'rejected'
 export const isNotReviewable = (kind: RowKind) => kind === 'not-reviewable' || kind === 'missing' || kind === 'contested'
 
-/** The rail's value filters (§2.3). */
+/** The rail's value filters. */
 export type ValueFilter = 'check' | 'doubt' | 'notrev' | 'all'
 
 export const passesFilter = (row: RailRow, filter: ValueFilter) =>
-  filter === 'all' || (filter === 'check' ? row.kind === 'to-check' : filter === 'doubt' ? row.doubt !== null : isNotReviewable(row.kind))
+  filter === 'all' || (filter === 'check' ? row.kind === 'to-check' : filter === 'doubt' ? row.doubt !== null || Boolean(row.parts?.some(part => part.doubt)) : isNotReviewable(row.kind))
 
-/** A doubtful link (`evidenceCheck`'s two reasons); checks describe the extracted value, so none after an edit or a
- *  rejection. */
-export function evidenceCheck(link: { verbatim?: boolean; lexicalHits?: number }, action?: ReviewAction): string | null {
+/** An uncertain passage: the extracted value is not printed word for word in its linked Evidence.
+ *  This describes the extracted value, so none after an edit or a rejection. The code keeps the older
+ *  name (`doubt`, `doubtful`); the researcher reads "Not an exact match, please double check". */
+export function evidenceCheck(link: Pick<EvidenceLink, 'verbatim' | 'grounding' | 'location'>,
+  action?: ReviewAction, value?: unknown, sourceText?: string): string | null {
   if (action === 'EDITED' || action === 'REJECTED') return null
-  if (link.verbatim === false) return 'Value not found in the linked passage'
-  const others = (link.lexicalHits ?? 1) - 1
-  if (link.verbatim && others > 0) return `Value also appears in ${others} other passage${others === 1 ? '' : 's'}`
+  const text = link.location?.raw ?? link.grounding?.raw ?? sourceText ?? ''
+  if (typeof value === 'boolean' && link.verbatim === false) {
+    // Match Catalog's normalized source words, including PDF hyphenation and combining marks.
+    const printed = text.replaceAll('\u00ad', '').normalize('NFKC')
+      .replace(/-[^\S\n]*\n\s*(?=\p{Ll})/gu, '')
+    const words = printed.match(/[\p{L}\p{M}\p{N}]+/gu) ?? []
+    if (words.some(word => (value ? /^true$/iu : /^false$/iu).test(word))) return null
+  }
+  if (link.verbatim === false) return 'Not an exact match, please double check'
   return null
 }
 
-/** What tied a recipe or unified Catalog value to its field, in the researcher's words; it describes the extracted
- *  value, so none after an edit or a rejection. */
-export function groundingDetail(link: EvidenceLink, action?: ReviewAction): string | null {
-  const grounding = link.grounding
-  if (!grounding || action === 'EDITED' || action === 'REJECTED') return null
-  const parts = [grounding.linkedBy === 'verification'
-    ? (grounding.support === 'literal' ? 'Verifier-supported; the value is printed in the entry' : 'Verifier-supported from a supporting passage; the value is not printed as such')
-    : grounding.linkedBy === 'key' ? 'Read after its printed key'
-      : grounding.provenance === 'inherited' ? 'Inherited from the heading in force'
-        : 'Entry number from the segmentation']
-  const others = grounding.alternatives.length
-  if (others > 0) parts.push(`${others} other match${others === 1 ? '' : 'es'} in the entry`)
-  if (grounding.linkedBy !== 'verification' && grounding.normalized) parts.push(`glossary: ${grounding.normalized.value}`)
-  return parts.join(' · ')
+/** What the researcher reads of a support check in the open value's detail. It describes the extracted value, so none
+ *  after an edit or a rejection; and none for a supported value, which is no approval. A check that gave no verdict is
+ *  said here only: it moves nothing and marks no row, where "checked" is the researcher's own review. */
+export function supportNote(row: Pick<RailRow, 'priority' | 'kind'>): { text: string } | null {
+  if (row.kind === 'edited' || row.kind === 'rejected') return null
+  if (row.priority === 'unsupported') return { text: 'An automatic check doubts the source text supports this value. Such a check is often wrong: please read the source' }
+  if (row.priority === 'uncertain') return { text: 'The automatic checks disagree on whether the source text supports this value' }
+  if (row.priority === 'failed') return { text: 'Its automatic support check was unavailable; that says nothing about the value' }
+  if (row.priority === 'to-verify') return { text: 'Its support could not be checked automatically' }
+  return null
 }
+

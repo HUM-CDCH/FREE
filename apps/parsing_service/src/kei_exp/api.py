@@ -11,6 +11,7 @@ values are in the coordination schema, never served here.
 from __future__ import annotations
 
 import os
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -55,13 +56,37 @@ def list_extraction_models() -> dict:
     """The extraction models this deployment serves, each with the roles it may take and whether its server answers
     with it now, and the default per role: what a run may choose in `options.models`."""
     models = []
-    for key, record in extraction_models.EXTRACT_MODELS.items():
+    records = list(extraction_models.EXTRACT_MODELS.values())
+    default = extraction_models.EXTRACT_MODELS.get("instruct")
+    if default is not None and default.adapter == "codex-cli":
+        from kei_exp.kie.extract.codex import available_models, ModelOutputError
+        try:
+            catalog = available_models()
+            codex_reachable = True
+        except (OSError, TimeoutError, ValueError, ModelOutputError):
+            catalog, codex_reachable = [], False
+        records += [extraction_models.resolve(f"codex:{repo}") for repo in catalog if repo != default.repo]
+    if default is not None and default.adapter == "claude-code":
+        # The CLI has no model catalog; the deployment's model is the only choice, available once a credential is.
+        from kei_exp.kie.extract.claude_code import logged_in
+        try:
+            claude_reachable = logged_in()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            claude_reachable = False
+    for record in records:
+        key = record.key
         if record.adapter == "gliformer":
             try:
                 info = record.chat().info()
                 reachable, repo = True, info["model"]
             except (requests.RequestException, ValueError, KeyError):
                 reachable, repo = False, None
+        elif record.adapter == "codex-cli":
+            reachable = codex_reachable
+            repo = record.repo if record.repo in catalog else None
+        elif record.adapter == "claude-code":
+            reachable = claude_reachable
+            repo = record.repo if reachable else None
         else:
             reachable, repo = loaded_model(record.url)
         models.append({"key": key, "repo": record.repo, "roles": [role for role in ROLES if role in record.roles],
@@ -73,8 +98,8 @@ def list_extraction_models() -> dict:
 def list_ingestion_models() -> dict:
     """The OCR and layout models a new parse may run on, and the default per role; shaped like
     /api/extraction-models. An OCR model is `serving` only while the OCR server has it loaded, which is what this
-    listing observed, not a promise. Layout detectors run inside this service and are always selectable. A page with
-    a text layer uses neither."""
+    listing observed, not a promise. Layout detectors run inside this service and are always selectable. Native
+    text bypasses OCR except for artwork, undecodable glyphs and unreadable tables on hybrid pages."""
     _, served = loaded_model(VLLM_URL)
     return {
         "defaults": {"ocr": DEFAULT_OCR_MODEL, "layout": DEFAULT_LAYOUT_MODEL},

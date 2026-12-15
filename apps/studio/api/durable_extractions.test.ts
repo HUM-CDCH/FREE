@@ -1,6 +1,7 @@
-import type { ResearcherProjectStore } from 'db'
+import { pool, type ResearcherProjectStore } from 'db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDurableRepository, DurableNotFound } from 'extraction/durable'
+import * as dbos from '../server/dbos.js'
 import { createResearcherApiHandlers, discoveryProgress } from './durable_extractions'
 
 vi.mock('extraction/durable', async importOriginal => ({
@@ -8,7 +9,7 @@ vi.mock('extraction/durable', async importOriginal => ({
   createDurableRepository: vi.fn(),
 }))
 vi.mock('../server/durable-extraction-workflow.js', () => ({requestDurableReconciliation:vi.fn()}))
-afterEach(()=>vi.clearAllMocks())
+afterEach(()=>{vi.clearAllMocks();vi.restoreAllMocks()})
 const id='00000000-0000-4000-8000-000000000001'
 const request=()=>new Request(`https://localhost/api/extractions/${id}/durable`)
 const store={researcherAccountId:'owner'} as ResearcherProjectStore
@@ -25,6 +26,106 @@ describe('durable extraction reads require an owned runtime head',()=> {
     const response=await createResearcherApiHandlers(store).GET(request())
     expect(response.status).toBe(503)
     expect(await response.json()).not.toHaveProperty('protocol')
+  })
+})
+
+it('keeps the successful Article root preview until the first snapshot and drops failed or superseded reads',async()=>{
+  const state={status:'RUNNING',strategy:'ARTICLE',snapshotVersion:0,counts:{inFlight:1},attempt:{id:'attempt'},
+    selection:{resolved:{options:{article:{reading:'source_batch'}}}}}
+  vi.mocked(createDurableRepository).mockReturnValue({read:vi.fn().mockResolvedValue(state)} as never)
+  const root={id:'root',stage:'record',inFlight:true,succeeded:false}
+  let captures=[root]
+  const query=vi.spyOn(pool,'query').mockImplementation(async()=>({rows:captures}) as never)
+  const projected={values:{title:'Museum register',entries:null,total:null},open:[],record:0}
+  const getEvent=vi.fn().mockResolvedValue(projected)
+  vi.spyOn(dbos,'studioDbos').mockReturnValue({kei:{getEvent}} as never)
+  const api=createResearcherApiHandlers(store)
+  const preview=async()=>(await (await api.GET(request())).json()).fieldPreview
+  const expected=[{capture:'root',...projected}]
+  expect(await preview()).toEqual(expected)
+  expect(query).toHaveBeenLastCalledWith(expect.any(String),[id,'attempt',true])
+  state.counts.inFlight=0
+  root.inFlight=false
+  root.succeeded=true
+  expect(await preview()).toEqual(expected)
+  expect(getEvent).toHaveBeenLastCalledWith('kei-call:attempt:root','fields',0)
+  root.succeeded=false
+  expect(await preview()).toBeUndefined()
+  root.succeeded=true
+  captures=[root,{id:'retry',stage:'record',inFlight:true,succeeded:false}]
+  expect(await preview()).toEqual([{capture:'retry',...projected}])
+  captures[1]!.inFlight=false
+  expect(await preview()).toBeUndefined()
+  captures=[root]
+  query.mockClear()
+  state.snapshotVersion=1
+  expect(await preview()).toBeUndefined()
+  state.snapshotVersion=0
+  state.status='PAUSED'
+  expect(await preview()).toBeUndefined()
+  expect(query).not.toHaveBeenCalled()
+})
+
+it('scopes the cell decision path to the owning review repository',async()=> {
+  const receipt={id:'correction',revision:1,feedbackVersion:1,included:false}
+  const saveCellApproval=vi.fn().mockResolvedValue(receipt)
+  vi.mocked(createDurableRepository).mockReturnValue({saveCellApproval} as never)
+  const approval={snapshotVersion:1,expectedRevision:0,path:['records',0,'items',0,'title'],approved:true}
+  const url=request().url+'/values/v%3Atable/cells'
+  const handlers=createResearcherApiHandlers(store)
+  const response=await handlers.POST(new Request(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(approval)}))
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual(receipt)
+  expect(createDurableRepository).toHaveBeenCalledWith(store.researcherAccountId)
+  expect(saveCellApproval).toHaveBeenCalledWith(id,'v:table',approval)
+  expect((await handlers.GET(new Request(url))).status).toBe(404)
+})
+
+describe('document history',()=> {
+  const project='00000000-0000-4000-8000-000000000002', document='00000000-0000-4000-8000-000000000003'
+  const historyRequest=(path=`${project}/source-documents/${document}`)=>new Request(`https://localhost/api/project-contexts/${path}/history`)
+  const listed={truncated:false,extractions:[{extractionId:id,createdAt:'2026-10-28T10:00:00.000Z',status:'COMPLETED',strategy:'ARTICLE',
+    batchExtractionId:null,sourceRevisionNumber:1,currentSource:true,schemaRevisions:[{schemaRevisionId:project,revisionNumber:2}],
+    pendingSchemaRevision:null,finalizations:[{snapshotVersion:1,feedbackVersion:0,createdAt:'2026-10-28T11:00:00.000Z'}]}]}
+  it('reads the owned document\'s Extractions uncached',async()=> {
+    const documentHistory=vi.fn().mockResolvedValue(listed)
+    vi.mocked(createDurableRepository).mockReturnValue({documentHistory} as never)
+    const response=await createResearcherApiHandlers(store).GET(historyRequest())
+    expect(response.status).toBe(200)
+    expect(response.headers.get('Cache-Control')).toContain('no-store')
+    expect(await response.json()).toEqual(listed)
+    expect(documentHistory).toHaveBeenCalledWith(project,document)
+  })
+  it('refuses malformed identities before reading, and conceals a document outside the owned Project',async()=> {
+    const documentHistory=vi.fn().mockRejectedValue(new DurableNotFound('That Source Document was not found in this Project.'))
+    vi.mocked(createDurableRepository).mockReturnValue({documentHistory} as never)
+    expect((await createResearcherApiHandlers(store).GET(historyRequest(`${project}/source-documents/NOT-A-UUID`))).status).toBe(422)
+    expect((await createResearcherApiHandlers(store).GET(historyRequest(`00000000-0000-4000-8000-00000000000A/source-documents/${document}`))).status).toBe(422)
+    expect(documentHistory).not.toHaveBeenCalled()
+    const response=await createResearcherApiHandlers(store).GET(historyRequest())
+    expect(response.status).toBe(404)
+    expect(await response.json()).toMatchObject({error:{code:'not_found'}})
+  })
+  const valueRequest=(query:string)=>new Request(`https://localhost/api/project-contexts/${project}/source-documents/${document}/history/value?${query}`)
+  const traced={truncated:false,untraceableRevisions:1,unmatched:2,readings:[{extractionId:id,createdAt:'2026-10-28T10:00:00.000Z',status:'COMPLETED',
+    snapshotVersion:3,schemaRevision:{schemaRevisionId:project,revisionNumber:2},node:{id:'title-node',name:'title',type:'string'},processing:'saved',
+    modelValue:'Old title',disagreement:null,decision:{action:'EDITED',value:'New title'},decisionIncompatible:false}]}
+  it('reads one value\'s history from an owned Extraction of the document uncached',async()=> {
+    const valueHistory=vi.fn().mockResolvedValue(traced)
+    vi.mocked(createDurableRepository).mockReturnValue({valueHistory} as never)
+    const response=await createResearcherApiHandlers(store).GET(valueRequest(`extractionId=${id}&valueId=v%3Atitle`))
+    expect(response.status).toBe(200)
+    expect(response.headers.get('Cache-Control')).toContain('no-store')
+    expect(await response.json()).toEqual(traced)
+    expect(valueHistory).toHaveBeenCalledWith(project,document,id,'v:title')
+  })
+  it('refuses a missing or malformed Extraction or value before reading, and conceals one outside the document',async()=> {
+    const valueHistory=vi.fn().mockRejectedValue(new DurableNotFound('That Extraction was not found for this Source Document.'))
+    vi.mocked(createDurableRepository).mockReturnValue({valueHistory} as never)
+    for(const query of ['valueId=title',`extractionId=${id}`,`extractionId=${id}&valueId=`,'extractionId=NOT-A-UUID&valueId=title',`extractionId=${id}&valueId=${'x'.repeat(513)}`])
+      expect((await createResearcherApiHandlers(store).GET(valueRequest(query))).status).toBe(422)
+    expect(valueHistory).not.toHaveBeenCalled()
+    expect((await createResearcherApiHandlers(store).GET(valueRequest(`extractionId=${id}&valueId=title`))).status).toBe(404)
   })
 })
 
@@ -47,9 +148,14 @@ describe('discovery progress',()=> {
     expect(await discoveryProgress(attempt,{getEvent:vi.fn(async(_workflow:string,key:string)=>key==='discovery'
       ?{found:[{segment:'p1_s0',label:'1'}],lines:[{segment:'p2_s0'}],captures:['call']}:[['L1','record','2']])} as never)).toBeNull()
   })
-  it.each([['a Catalog whose records are listed',{strategy:'CATALOG',records:[{ordinal:0,page:1}]}],['an Article',{strategy:'ARTICLE',records:null}]])('adds no discovery to %s',async(_name,read)=> {
+  it.each([['a Catalog whose records are all listed',{strategy:'CATALOG',records:[{ordinal:0,page:1}],recordsFinal:true}],['an Article',{strategy:'ARTICLE',records:null,recordsFinal:false}]])('adds no discovery to %s',async(_name,read)=> {
     const state={status:'RUNNING',...read,attempt}
     vi.mocked(createDurableRepository).mockReturnValue({read:vi.fn().mockResolvedValue(state)} as never)
     expect(await (await createResearcherApiHandlers(store).GET(request())).json()).toEqual(state)
+  })
+  it('adds discovery to a Catalog that lists only the records found so far',async()=> {
+    const state={status:'RUNNING',strategy:'CATALOG',records:[{ordinal:0,page:1}],recordsFinal:false,attempt:null}
+    vi.mocked(createDurableRepository).mockReturnValue({read:vi.fn().mockResolvedValue(state)} as never)
+    expect(await (await createResearcherApiHandlers(store).GET(request())).json()).toEqual({...state,discovery:null})
   })
 })

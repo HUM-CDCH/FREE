@@ -177,11 +177,12 @@ function StudyEvidence({ topic }: { topic: GuideTopic }) {
   </SettingsViews>
 }
 
-/** Choices away from the documented reference; context ceiling and identity field names are inputs, not choices. Two or
- *  more together is what the completed one-choice-at-a-time studies did not cover. */
+/** Choices away from the studies' reference (Studio's default without its large checks, which a draft saved before them
+ *  lacks); context ceiling and identity field names are inputs, not choices. Two or more together is what the completed
+ *  one-choice-at-a-time studies did not cover. */
 function changedChoices(article: ArticleSettings | undefined): number {
   if (!article) return 0
-  return ARTICLE_KEYS.filter((key) => key !== 'context_tokens' && key !== 'identity_fields' &&
+  return ARTICLE_KEYS.filter((key) => key !== 'context_tokens' && key !== 'grounding_overflow' &&
     (article[key] ?? undefined) !== (REFERENCE_ARTICLE[key] ?? undefined)).length
 }
 
@@ -203,7 +204,7 @@ function Overview({ article, onUse }: { article: ArticleSettings | undefined; on
       {changed >= 2 && (
         <p>
           <strong className="font-semibold">Combination not studied</strong>
-          {`: your Article draft changes ${changed} choices from the reference together. The completed studies changed one choice at a time; only the grounding pilot combined choices, on one selected document. Each finding holds only under its own study conditions.`}
+          {`: your draft for one record per document changes ${changed} choices from the reference together. The completed studies changed one choice at a time; only the grounding pilot combined choices, on one selected document. Each finding holds only under its own study conditions.`}
         </p>
       )}
       </div>
@@ -227,7 +228,7 @@ function StartingPointCard({ point, article, onUse }: { point: StartingPoint; ar
       {/* Every change can be inspected before these settings enter the draft. */}
       <div id={changesId} hidden={!shown}>
         {delta.length === 0
-          ? <p>Your Article draft already uses these settings.</p>
+          ? <p>Your draft for one record per document already uses these settings.</p>
           : <SettingsViews label="Starting point change" titles={delta.map((change) => change.label)}>{delta.map((change) => <p key={change.label}>{change.label}: {change.from} → {change.to}</p>)}</SettingsViews>}
       </div>
       <button type="button" disabled={!onUse || !shown || delta.length === 0} onClick={() => onUse?.(point)}
@@ -238,7 +239,7 @@ function StartingPointCard({ point, article, onUse }: { point: StartingPoint; ar
 
 /** The design's flowchart (§5), drawn locally; the figure's caption is its text equivalent. */
 const NODE = { x: 26, width: 184, height: 28 } as const
-const ROWS = ['Canonical Source Context', 'Context and grouping', 'Inventory and identity', 'Record values', 'Evidence verification', 'Extraction Result and review'] as const
+const ROWS = ['Canonical Source Context', 'Context and grouping', 'Record values', 'Evidence verification', 'Extraction Result and review'] as const
 const rowY = (index: number) => 4 + index * 48
 const middle = (index: number) => rowY(index) + NODE.height / 2
 const centre = NODE.x + NODE.width / 2
@@ -272,7 +273,7 @@ function FlowDiagram() {
         <polygon points={left(NODE.x + NODE.width, middle(verification))} />
       </g>
       {ROWS.map((label, index) => box(NODE.x, rowY(index), NODE.width, label))}
-      {box(POLICIES.x, rowY(verification), POLICIES.width, 'Schema policies')}
+      {box(POLICIES.x, rowY(verification), POLICIES.width, 'Template policies')}
     </svg>
   )
 }

@@ -1,0 +1,22 @@
+{
+  "id": "run-c140ff0c7ae1ff8580983534",
+  "workflow_id": "kei-convert:ingest:9eaf7f7c-fe2e-452d-ad6e-c9addc6cdbad:f5ef4f2d-ae42-4f8d-9396-491f481e263b",
+  "created": "2026-11-29T21:16:32.184102+00:00",
+  "source_name": "catalog-cross-page.pdf",
+  "page_count": 4,
+  "source_sha256": "f96b4a8a951bf96d7b85d6e0d031fb35d80fa4f0af19bd745992c76f5c51178e",
+  "transcriber": "surya",
+  "model": "surya",
+  "repo": "datalab-to/surya-ocr-2",
+  "url": "http://ocr.invalid",
+  "cut": "auto",
+  "crop_dpi": 250,
+  "layout_model": "layout_heron_101",
+  "page_source": "pdf",
+  "ingest": null,
+  "max_image_size": null,
+  "max_output_tokens": null,
+  "stream": false,
+  "pages": null,
+  "debug": false
+}

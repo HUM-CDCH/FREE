@@ -50,6 +50,31 @@ describe('Project Context routes', () => {
       { kind: 'badReference' },
     ],
     [
+      `/projects/${projectContextId}/extractions/${batchExtractionId}/review`,
+      { kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid' },
+    ],
+    [
+      `/projects/${projectContextId}/extractions/compare?baseline=${batchExtractionId}&target=${extractionId}`,
+      {
+        kind: 'project',
+        projectContextId,
+        tab: 'extractions',
+        compare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      },
+    ],
+    [
+      `/projects/${projectContextId}/extractions/compare`,
+      { kind: 'badReference', resource: 'batchCompare' },
+    ],
+    [
+      `/projects/${projectContextId}/extractions/compare?baseline=${batchExtractionId}&target=bad`,
+      { kind: 'badReference', resource: 'batchCompare' },
+    ],
+    [
+      `/projects/${projectContextId}/extractions/${batchExtractionId}/other`,
+      { kind: 'badReference' },
+    ],
+    [
       `/projects/${projectContextId}/documents/${sourceDocumentId}`,
       { kind: 'document', projectContextId, sourceDocumentId },
     ],
@@ -80,9 +105,56 @@ describe('Project Context routes', () => {
     { kind: 'project', projectContextId, tab: 'schemas' },
     { kind: 'project', projectContextId, tab: 'extractions' },
     { kind: 'project', projectContextId, tab: 'extractions', batchExtractionId },
+    { kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid' },
+    {
+      kind: 'project',
+      projectContextId,
+      tab: 'extractions',
+      compare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+    },
     { kind: 'document', projectContextId, sourceDocumentId },
     { kind: 'document', projectContextId, sourceDocumentId, extractionId },
     { kind: 'document', projectContextId, sourceDocumentId, extractionId, reviewCut: { snapshotVersion: 1, feedbackVersion: 2 } },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      extractionId,
+      compare: { mode: 'runs', baselineExtractionId: batchExtractionId, targetExtractionId: extractionId },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      extractionId,
+      compare: {
+        mode: 'runs',
+        baselineExtractionId: batchExtractionId,
+        targetExtractionId: extractionId,
+        baselineCut: { snapshotVersion: 1, feedbackVersion: 0 },
+        targetCut: { snapshotVersion: 2, feedbackVersion: 1 },
+      },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      compare: { mode: 'runs', baselineExtractionId: batchExtractionId },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      extractionId,
+      fromBatchCompare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      compare: { mode: 'runs', baselineExtractionId: batchExtractionId, targetExtractionId: extractionId },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      compare: { mode: 'template', fromRevisionId: batchExtractionId, toRevisionId: extractionId },
+    },
   ])('builds the canonical href for $kind routes', (route) => {
     expect(parseRoute(href(route))).toEqual(route)
   })
@@ -107,6 +179,16 @@ describe('Project Context routes', () => {
         batchExtractionId,
       }),
     ).toBe(`/projects/${projectContextId}/extractions/${batchExtractionId}`)
+    expect(href({ kind: 'project', projectContextId, tab: 'extractions', batchExtractionId, view: 'grid' }))
+      .toBe(`/projects/${projectContextId}/extractions/${batchExtractionId}/review`)
+    expect(
+      href({
+        kind: 'project',
+        projectContextId,
+        tab: 'extractions',
+        compare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      }),
+    ).toBe(`/projects/${projectContextId}/extractions/compare?baseline=${batchExtractionId}&target=${extractionId}`)
   })
 
   it('names an Extraction\'s result and decision cut only beside that Extraction', () => {
@@ -123,8 +205,15 @@ describe('Project Context routes', () => {
       .toEqual({ kind: 'document', projectContextId, sourceDocumentId, extractionId })
   })
 
-  it('has no batch review grid route', () => {
-    expect(parseRoute(`/projects/${projectContextId}/extractions/${batchExtractionId}/review`)).toEqual({ kind: 'badReference' })
+  it('reads a value link\'s value with or without its Extraction, and never writes it back', () => {
+    const document = `/projects/${projectContextId}/documents/${sourceDocumentId}`
+    expect(parseRoute(`${document}?value=record-505%3Atitle`))
+      .toEqual({ kind: 'document', projectContextId, sourceDocumentId, value: 'record-505:title' })
+    expect(parseRoute(`${document}?extractionId=${extractionId}&snapshotVersion=1&feedbackVersion=2&value=site`))
+      .toEqual({ kind: 'document', projectContextId, sourceDocumentId, extractionId, reviewCut: { snapshotVersion: 1, feedbackVersion: 2 }, value: 'site' })
+    // A navigation in Studio drops it; only a reload or Back keeps the URL that has it.
+    expect(href({ kind: 'document', projectContextId, sourceDocumentId, extractionId, value: 'site' }))
+      .toBe(`${document}?extractionId=${extractionId}`)
   })
 })
 
@@ -157,10 +246,11 @@ const snapshotOf = (documentId: string) =>
         parsedDocumentUrl: `/api/project-contexts/${projectContextId}/source-representations/${documentId}/source`,
       },
     },
-    annotationSet: null,
+
     extractionSchema: null,
     latestAttempt: null,
     latestReviewed: null,
+    newestAttempt: null,
   }) satisfies DocumentSnapshot
 
 /** A reopen actor whose reads are resolved by the test, one per Source Document. */
@@ -184,7 +274,7 @@ function reopenController(initialRoute: Route = { kind: 'root' }) {
         ),
       },
     }),
-    { input: { deps: { push }, initialRoute } },
+    { input: { deps: { push,replace:vi.fn() }, initialRoute } },
   )
   actor.start()
   // Every read is gated on the rail branch proving containment; these tests are
@@ -377,13 +467,55 @@ describe('routed Source Document opening', () => {
     actor.stop()
   })
 
-  it('keeps the open Source Document when its refresh fails', async () => {
+  it('re-reads only "Latest reviewed" once a review is finalized, and keeps the rest of the open snapshot', async () => {
+    const attempt = (id: string) => ({ extractionId: id }) as unknown as DocumentSnapshot['latestAttempt']
+    const { actor, pending } = reopenController(documentRoute)
+    pending.get(sourceDocumentId)!.resolve({ ...snapshotOf(sourceDocumentId), latestAttempt: attempt(extractionId) })
+    await Promise.resolve()
+    const opened = actor.getSnapshot().context.snapshot!
+
+    actor.send({ type: 'REFRESH_REVIEWED' })
+    expect(actor.getSnapshot().value).toBe('refreshingReviewed')
+    expect(actor.getSnapshot().context.snapshot).toBe(opened)
+
+    const fresh = snapshotOf(sourceDocumentId)
+    const reviewed = attempt(extractionId)
+    // The same read names a newer Extraction (a batch member, say), which must not replace the shown one.
+    pending.get(sourceDocumentId)!.resolve({
+      ...fresh,
+      sourceRepresentation: { ...fresh.sourceRepresentation, current: false },
+      latestAttempt: attempt('00000000-0000-4000-8000-000000000049'),
+      latestReviewed: reviewed,
+    })
+    await Promise.resolve()
+
+    expect(actor.getSnapshot().value).toBe('open')
+    expect(actor.getSnapshot().context.snapshot).toEqual({ ...opened, latestReviewed: reviewed })
+    expect(actor.getSnapshot().context.snapshot!.latestAttempt).toBe(opened.latestAttempt)
+    actor.stop()
+  })
+
+  it('lets a full refresh take over a "Latest reviewed" read', async () => {
+    const { actor, pending } = reopenController(documentRoute)
+    pending.get(sourceDocumentId)!.resolve(snapshotOf(sourceDocumentId))
+    await Promise.resolve()
+
+    actor.send({ type: 'REFRESH_REVIEWED' })
+    const reviewedRead = pending.get(sourceDocumentId)!
+    actor.send({ type: 'REFRESH' })
+
+    expect(actor.getSnapshot().value).toBe('refreshing')
+    expect(reviewedRead.signal.aborted).toBe(true)
+    actor.stop()
+  })
+
+  it.each(['REFRESH', 'REFRESH_REVIEWED'] as const)('keeps the open Source Document when its refresh fails (%s)', async (type) => {
     const { actor, pending } = reopenController(documentRoute)
     pending.get(sourceDocumentId)!.resolve(snapshotOf(sourceDocumentId))
     await Promise.resolve()
     const opened = actor.getSnapshot().context.snapshot
 
-    actor.send({ type: 'REFRESH' })
+    actor.send({ type })
     pending.get(sourceDocumentId)!.reject({
       code: 'persistence_unavailable',
       message: 'Persistence is unavailable.',
@@ -397,9 +529,9 @@ describe('routed Source Document opening', () => {
     actor.stop()
   })
 
-  it('refreshes nothing unless a Source Document is open', () => {
+  it.each(['REFRESH', 'REFRESH_REVIEWED'] as const)('refreshes nothing unless a Source Document is open (%s)', (type) => {
     const { actor, pending } = reopenController(documentRoute)
-    actor.send({ type: 'REFRESH' })
+    actor.send({ type })
     expect(actor.getSnapshot().value).toBe('opening')
     expect(pending.size).toBe(1)
     actor.stop()
@@ -423,8 +555,9 @@ describe('routed Source Document opening', () => {
 describe('project navigation machine', () => {
   it('pushes navigation and accepts back/forward route changes without pushing', () => {
     const push = vi.fn()
+    const replace=vi.fn()
     const actor = createActor(navigationMachine, {
-      input: { deps: { push }, initialRoute: { kind: 'root' } },
+      input: { deps: { push,replace }, initialRoute: { kind: 'root' } },
     })
     actor.start()
 
@@ -440,11 +573,60 @@ describe('project navigation machine', () => {
     actor.send({ type: 'ROUTE_CHANGED', route: { kind: 'root' } })
     expect(push).toHaveBeenCalledOnce()
     expect(actor.getSnapshot().context).toEqual({
-      deps: { push },
+      deps: { push,replace },
       route: { kind: 'root' },
       snapshot: null,
       failure: null,
     })
+    actor.stop()
+  })
+
+  it('distinguishes malformed batch references from a malformed project reference', () => {
+    const path = `/projects/${projectContextId}/extractions/compare`
+    const invalidBatch = { kind: 'badReference', resource: 'batchCompare' }
+    expect(parseRoute(path, `?baseline=bad&target=${extractionId}`)).toEqual(invalidBatch)
+    expect(parseRoute(`${path}?baseline=${batchExtractionId}&target=bad`)).toEqual(invalidBatch)
+    expect(parseRoute(path, `?baseline=${batchExtractionId}`)).toEqual(invalidBatch)
+    expect(parseRoute(`/projects/bad/extractions/compare?baseline=${batchExtractionId}&target=${extractionId}`)).toEqual({
+      kind: 'badReference',
+    })
+  })
+
+  it('rejects malformed compare URL parameters as badReference', () => {
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=unknown&baseline=${extractionId}`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=runs&baseline=not-a-uuid`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=runs&baseline=${extractionId}&baselineSnapshot=0&baselineFeedback=0`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?compare=template&from=${extractionId}&to=bad`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?fromCompareBaseline=${batchExtractionId}`)).toEqual({ kind: 'badReference' })
+    expect(parseRoute(`/projects/${projectContextId}/documents/${sourceDocumentId}?fromCompareBaseline=${batchExtractionId}&fromCompareTarget=not-a-uuid`)).toEqual({ kind: 'badReference' })
+  })
+
+  it('keeps an open document without reopening when only compare query metadata changes', async () => {
+    const documentRoute: NavigableRoute = {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      fromBatchCompare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+    }
+    const { actor, pending } = reopenController(documentRoute)
+    pending.get(sourceDocumentId)!.resolve(snapshotOf(sourceDocumentId))
+    await Promise.resolve()
+    expect(actor.getSnapshot().value).toBe('open')
+    pending.clear()
+
+    const withCompare: NavigableRoute = {
+      ...documentRoute,
+      compare: { mode: 'runs', baselineExtractionId: batchExtractionId, targetExtractionId: extractionId },
+    }
+    actor.send({ type: 'NAVIGATE', route: withCompare })
+    expect(actor.getSnapshot().value).toBe('open')
+    expect(actor.getSnapshot().context.route).toEqual(withCompare)
+    expect(pending.size).toBe(0)
+
+    actor.send({ type: 'ROUTE_CHANGED', route: documentRoute })
+    expect(actor.getSnapshot().value).toBe('open')
+    expect(actor.getSnapshot().context.route).toEqual(documentRoute)
+    expect(pending.size).toBe(0)
     actor.stop()
   })
 })

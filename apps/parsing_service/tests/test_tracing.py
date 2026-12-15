@@ -1,16 +1,14 @@
 """Extraction model-call spans for Phoenix: what one call records, what only capture adds, and that a Catalog's chunk
 threads stay on the extraction's trace."""
 import json
-from types import SimpleNamespace
 
 import pytest
-from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
-from kei_exp.kie.extract import calls, grounded
+from kei_exp.kie.extract import calls
 from kei_exp.kie.extract.llm import Reply
 from tests.helpers.chat import FakeChat
 
@@ -39,7 +37,7 @@ def test_a_call_records_its_model_tokens_and_refused_attempt_and_no_content_by_d
     assert span.name == "record"
     assert dict(span.attributes) == {"openinference.span.kind": "LLM", "llm.model_name": "fake/extractor",
                                      "llm.token_count.prompt": 12, "llm.token_count.completion": 4,
-                                     "free.record": 3}
+                                     "free.record": 3, "free.finish": "stop"}
     assert [(event.name, dict(event.attributes)) for event in span.events] == [
         ("refused attempt", {"attempt": 1})]
     assert span.status.status_code is StatusCode.UNSET
@@ -50,6 +48,8 @@ def test_capture_adds_the_prompt_the_raw_reply_and_the_parsed_answer(spans, monk
     call(FakeChat(lambda *_: FALLBACK))
     [span] = spans.get_finished_spans()
     assert json.loads(span.attributes["input.value"]) == {"system": "SYSTEM PROMPT", "user": "SOURCE TEXT"}
+    assert json.loads(span.attributes["llm.invocation_parameters"]) == {"response_schema": {"type": "object"},
+                                                                        "max_tokens": None}
     assert span.attributes["llm.output_messages.0.message.content"] == '{"title": "Ur"}'
     assert json.loads(span.attributes["output.value"]) == {"title": "Ur"}
 
@@ -99,18 +99,3 @@ def test_raised_errors_keep_the_failure_without_exporting_their_content(spans):
     assert "PRIVATE PROVIDER RESPONSE" not in recorded(span)
     assert [(event.name, dict(event.attributes)) for event in span.events] == [
         ("exception", {"exception.type": "RuntimeError"})]
-
-
-def test_catalog_chunk_threads_stay_on_the_step_s_trace(spans):
-    prelude = SimpleNamespace(evidence=None, schema=None, recipe=None, options=None, chat=None, counters={})
-    with calls._TRACER.start_as_current_span("planExtractionCallsV1") as step:
-        pieces = grounded._in_chunks(prelude, [[(1, None)], [(2, None)]], None,
-                                     lambda *_: trace.get_current_span().get_span_context().trace_id)
-    assert [found for _, found in pieces] == [[step.get_span_context().trace_id]] * 2
-
-
-def test_a_recovered_record_is_two_spans_the_looped_one_an_error(spans, monkeypatch):
-    from tests.test_extract_stages import READ, recovering
-    recovering(monkeypatch, READ)
-    records = [span for span in spans.get_finished_spans() if span.name == "record"]
-    assert [span.status.status_code for span in records] == [StatusCode.ERROR, StatusCode.UNSET]

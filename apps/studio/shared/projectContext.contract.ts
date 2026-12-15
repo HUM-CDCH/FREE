@@ -12,6 +12,17 @@ export const canonicalUuidSchema = z
   .string()
   .regex(CANONICAL_UUID, 'Must be a canonical lowercase UUID.')
 
+export const documentSearchPageSize = 20
+export const documentSearchResponseSchema = z.object({
+  total: z.number().int().nonnegative(),
+  documents: z.array(z.object({
+    projectContextId: canonicalUuidSchema,
+    projectName: z.string(),
+    sourceDocumentId: canonicalUuidSchema,
+    name: z.string(),
+  })).max(documentSearchPageSize),
+})
+
 const timestamp = z.iso
   .datetime({ offset: true })
   .refine((value) => value.endsWith('Z'))
@@ -22,13 +33,14 @@ export const projectContextSummarySchema = z
     createdAt: timestamp,
   })
   .strict()
-/** Where a Project Context currently sits in the five-phase workflow. */
+/** The furthest step a Project Context has reached in the guided workflow. It never moves back. */
 export const projectContextWorkflowPhaseSchema = z.enum([
-  'ingest',
-  'chat',
+  'upload',
+  'schema',
+  'pilot',
   'approve',
-  'extract',
-  'validate',
+  'batch',
+  'review',
 ])
 const nonNegativeCount = z.number().int().nonnegative()
 /**
@@ -45,13 +57,20 @@ export const projectContextActivitySummarySchema = z
     extractedSourceDocumentCount: nonNegativeCount,
     reviewedSourceDocumentCount: nonNegativeCount,
     staleSourceDocumentCount: nonNegativeCount,
-    schemaDraftCount: nonNegativeCount,
+    /** Source Documents whose latest Extraction is missing, on another revision than the current one, or stale. */
+    pendingExtractionSourceDocumentCount: nonNegativeCount,
+    currentSchemaRevisionId: canonicalUuidSchema.nullable(),
+    /** The Current Schema Revision is approved for Batch Extraction. */
     schemaStabilised: z.boolean(),
+    /** The Current Schema Revision has a reviewed Extraction: it has been piloted. */
+    currentSchemaRevisionReviewed: z.boolean(),
     lastActivityAt: timestamp,
     runningBatch: z
       .object({
         completedMemberCount: nonNegativeCount,
         memberCount: nonNegativeCount,
+        estimatedCompletionAt: timestamp.nullable().optional(),
+        estimateBasis: z.enum(['progress', 'calibration', 'fallback', 'paused']).optional(),
       })
       .strict()
       .nullable(),
@@ -111,8 +130,7 @@ export const projectContextActivityEventSchema = z
 export const projectContextListResponseSchema = z
   .object({
     projectContexts: z.array(projectContextListItemSchema),
-    // Defaulted so a reader of an older response shape still parses.
-    recentActivity: z.array(projectContextActivityEventSchema).default([]),
+    recentActivity: z.array(projectContextActivityEventSchema),
   })
   .strict()
 export const projectContextWithDocumentsResponseSchema = z
@@ -130,6 +148,10 @@ export const projectContextErrorSchema = z
       'source_artifact_unavailable',
       'source_ingestion_failed',
       'source_ingestion_timeout',
+      // Retry of a failed Source Ingestion: the PDF is gone, the attempt is not a failure, or it is still stopping.
+      'source_not_retained',
+      'ingestion_not_retryable',
+      'ingestion_stopping',
     ]),
     message: z.string(),
   })
@@ -139,19 +161,6 @@ export const projectContextErrorResponseSchema = z
   .strict()
 
 const revisionNumber = z.number().int().positive()
-
-/**
- * Annotations project only what Studio needs to reopen. Geometry, offsets, and
- * anchor internals stay in the source resource.
- */
-export const annotationSchema = z
-  .object({
-    annotationId: canonicalUuidSchema,
-    evidenceAnchorId: z.string(),
-    text: z.string(),
-    pageNumber: revisionNumber,
-  })
-  .strict()
 
 /** Same-origin resources pinned to the exact reopened representation. */
 export const sourceRepresentationResourcesSchema = z
@@ -200,14 +209,6 @@ export const documentReopenResponseSchema = z
         resources: sourceRepresentationResourcesSchema,
       })
       .strict(),
-    annotationSet: z
-      .object({
-        annotationSetId: canonicalUuidSchema,
-        revisionNumber,
-        annotations: z.array(annotationSchema),
-      })
-      .strict()
-      .nullable(),
     extractionSchema: z
       .object({
         extractionSchemaId: canonicalUuidSchema,
@@ -225,5 +226,7 @@ export const documentReopenResponseSchema = z
       .nullable(),
     latestAttempt: reopenedExtractionSchema.nullable(),
     latestReviewed: reopenedExtractionSchema.nullable(),
+    /** The Extraction the document opens on without a routed one: the newest on its current Source Representation. */
+    newestAttempt: reopenedExtractionSchema.nullable(),
   })
   .strict()

@@ -23,7 +23,7 @@ function SegmentedControl<T extends string>({
 }: SegmentedControlProps<T>) {
   return (
     <div
-      className={`flex shrink-0 overflow-hidden rounded-[3px] border border-line ${className}`}
+      className={`flex shrink-0 overflow-hidden rounded-control border border-line-strong bg-surface-muted shadow-control ${className}`}
       role="group"
       aria-label={rest['aria-label']}
     >
@@ -32,8 +32,8 @@ function SegmentedControl<T extends string>({
         return (
           <button
             key={option.value}
-            className={`min-h-6 cursor-pointer px-2.5 py-1 text-compact font-semibold outline-none transition-colors ${
-              active ? 'bg-ink text-canvas' : 'bg-surface text-ink-muted hover:text-ink'
+            className={`min-h-6 cursor-pointer rounded-[7px] px-3 py-1 text-compact font-semibold outline-none transition-colors ${
+              active ? 'bg-selected text-white' : 'text-ink-muted hover:text-ink'
             }`}
             type="button"
             aria-pressed={active}

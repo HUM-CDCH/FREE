@@ -181,7 +181,11 @@
 
 /* .page has a 9px transparent border in pdf_viewer.css, so the shadow belongs
    on a pseudo-element aligned with the visible white PDF rectangle. */
+.pdf-viewer .pdfViewer .page { border-radius: calc(var(--radius-control) + 9px); }
+.pdf-viewer .pdfViewer .canvasWrapper { border-radius: var(--radius-control); overflow: clip; }
+
 .pdf-viewer .pdfViewer .page::before {
+  border-radius: var(--radius-control);
   content: "";
   position: absolute;
   inset: 0;
@@ -247,9 +251,8 @@
   color: var(--editor-toolbar-hover-fg-color);
 }
 
-/* Evidence marks (results review redesign §7.2): one Evidence colour; dotted for a rule link, dashed for a doubtful
-   one; a decided value keeps its fill with a 1px border, so every used passage stays visible; the selected value an
-   ev-soft fill and an accent outline. */
+/* Evidence marks: one Evidence colour; dotted for a rule link, dashed for an uncertain passage (`doubtful`); review decisions
+   preserve fill and underline; the selected value has an ev-soft fill and an accent outline. */
 .evidence-mark {
   padding: 0;
   border: 0;
@@ -258,16 +261,84 @@
   cursor: pointer;
   pointer-events: auto;
 }
+.evidence-mark.preview { border: 1px dashed var(--color-ev); background: var(--color-ev-ghost); }
 .evidence-mark.rule { border-bottom-style: dotted; }
 .evidence-mark.doubtful { border-bottom-style: dashed; }
-.evidence-mark.decided { border-bottom-width: 1px; }
-.evidence-mark.selected { background: color-mix(in srgb, var(--color-ev-soft) 70%, transparent); outline: 2px solid var(--color-accent); }
+.evidence-mark.selected { background: color-mix(in srgb, var(--color-ev-soft) 70%, transparent); outline: 1px solid var(--color-accent); }
+.evidence-mark.selected.current { outline: 2px solid var(--color-accent); }
 .evidence-mark:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
-/* The "Evidence marks" switch hides every mark but the selected one. */
-.evidence-marks-off .evidence-mark:not(.selected) { display: none; }
+/* A value under the pointer, here or on its Results row: its marks get the ev-soft fill and nothing else. The outline
+   is the selected value's alone, so hover and selection never stack into a third look. */
+.evidence-mark.hovered { background: var(--color-ev-soft); }
+/* The field name over the mark under the pointer (the source presenter): a sibling of the marks, so it takes no pointer and no
+   blend; it waits for the pointer to rest. */
+.evidence-mark-name { position: absolute; z-index: 6; padding: 2px 6px; border-radius: 3px; background: var(--color-ink);
+  color: var(--color-canvas); font: 600 11px/1.3 var(--font-sans); white-space: nowrap; pointer-events: none;
+  animation: evidence-mark-name 0.12s 0.4s both; }
+.evidence-mark-name::first-letter { text-transform: uppercase; }
+@keyframes evidence-mark-name { from { opacity: 0; } }
+/* In the Markdown view a mark is inline text and draws its own name. */
+button.evidence-mark[data-name] { position: relative; }
+button.evidence-mark[data-name].hovered:hover::after { content: attr(data-name); position: absolute; left: 0; bottom: calc(100% + 4px);
+  z-index: 6; padding: 2px 6px; border-radius: 3px; background: var(--color-ink); color: var(--color-canvas);
+  font: 600 11px/1.3 var(--font-sans); white-space: nowrap; pointer-events: none; animation: evidence-mark-name 0.12s 0.4s both; }
+/* With "Highlight everything" off, or isolating a selection, every mark but the selected one is hidden. */
+.evidence-marks-off .evidence-mark:not(.selected):not(.parsed-evidence-focus) { display: none; }
 /* On the PDF a mark lies over the page's own text, so an alpha fill of a pale token washes the ink out. Multiply
    tints the paper and never lightens the ink, however many marks stack. */
 .pdf-viewer .evidence-mark,
 .pdf-viewer .parsed-evidence-focus { mix-blend-mode: multiply; }
-.pdf-viewer .evidence-mark { background: var(--color-ev-soft); }
-.pdf-viewer .evidence-mark.selected { background: color-mix(in srgb, var(--color-ev) 20%, var(--color-ev-soft)); }
+/* Block fills stay pale so the value's own printing, stacked on its block, is what reads. */
+.pdf-viewer .evidence-mark { background: color-mix(in srgb, var(--color-ev-soft) 60%, white); }
+/* A block whose every value is marked inside it recedes to a whisper with no underline: the value marks say where to
+   look and how each value is linked, the block only that the passage is Evidence. It leaves the pointer to them, so a
+   value has one pointer target and never a second one under it; the keyboard still reaches the block. */
+.pdf-viewer .evidence-mark.valued { background: color-mix(in srgb, var(--color-ev-soft) 30%, white); border-color: transparent; pointer-events: none; }
+.pdf-viewer .evidence-mark.hovered { background: var(--color-ev-soft); }
+/* An outlined mark shows one edge only: its own underline would run inside the outline as a second line. */
+.pdf-viewer .evidence-mark.selected { background: var(--color-ev-soft); border-color: transparent; outline-offset: 0; }
+/* The occurrence painter assigns at most one outline: a located passage without a selected mark on its page. */
+.pdf-viewer .evidence-mark.parsed-evidence-focus { border: 2px solid var(--color-accent); background: var(--color-ev-soft); }
+/* A value's printing, drawn inside its block mark in its field's colour: every placed value as a highlighter stroke,
+   the selected or hovered one stronger. Its underline is its own link's, as a block's is: dotted by rule, dashed for an
+   uncertain passage, unchanged by review decisions. The pointer picks its one value in Results (the painter sets `pointer-events`);
+   it is not announced, so the block mark stays the button, and its name says the same in words. */
+.pdf-viewer .evidence-value-mark { border-bottom: 2px solid var(--color-ev); background: color-mix(in srgb, var(--color-ev) 12%, var(--color-ev-soft)); cursor: pointer; mix-blend-mode: multiply; }
+.pdf-viewer .evidence-value-mark.rule { border-bottom-style: dotted; }
+.pdf-viewer .evidence-value-mark:is(.doubtful, .preview) { border-bottom-style: dashed; }
+.pdf-viewer .evidence-value-mark.selected { background: color-mix(in srgb, var(--color-ev) 20%, var(--color-ev-soft)); }
+.pdf-viewer .evidence-value-mark:is(.hovered, .selected.current) { background: color-mix(in srgb, var(--color-ev) 30%, var(--color-ev-soft)); }
+.evidence-marks-off .evidence-value-mark:not(.selected) { display: none; }
+/* A Catalog record's block while its run goes on: drawn as an Evidence mark (it carries `evidence-mark` too, so the
+   fill, the underline, the blend and the "Highlight everything" switch are the marks' own) in a light blue no field has,
+   under every mark and taking no pointer. Dashed with a "Preview" tag while the record's limits can still change (the
+   marks' `preview`), underlined with its record's name once they are settled; its tag sits where it begins. In the
+   Markdown view it lies inside the Evidence mark of its text, so it multiplies there too and never covers that fill. */
+.record-block { --color-ev: var(--color-record); --color-ev-soft: var(--color-record-soft); --color-ev-ghost: var(--color-record-ghost);
+  cursor: inherit; mix-blend-mode: multiply; }
+.pdf-viewer .record-block { z-index: 3; box-sizing: border-box; border-radius: 2px; pointer-events: none; }
+.record-block[data-record-label]::before { content: attr(data-record-label); padding: 0 4px; border: 1px solid var(--color-ev);
+  border-radius: 2px; background: var(--color-ev-soft); color: var(--color-ink); font: 600 9px/1.4 var(--font-sans);
+  white-space: nowrap; user-select: none; }
+.record-block.preview[data-record-label]::before { border-style: dashed; background: var(--color-surface); }
+.pdf-viewer .record-block[data-record-label]::before { position: absolute; left: 0; bottom: 100%; }
+/* A preview and a closed record on one block: the preview's tag keeps to the other corner. */
+.pdf-viewer .record-block.preview[data-record-label]::before { left: auto; right: -1px; }
+/* In the Markdown view a block is the record's own lines of text, and its tag leads them. */
+span.record-block[data-record-label]::before { margin-right: 4px; }
+/* The overview: one tick per Evidence mark over the PDF's scrollbar, at the mark's place in the whole document and in
+   its colour, so a long source shows where its Evidence sits; the selected value's tick is the accent one. It takes no
+   pointer hits (the scrollbar under it keeps working) and lies under the Markdown view (z-10). */
+.evidence-overview { position: absolute; inset-block: 0; right: 0; z-index: 5; width: 6px; pointer-events: none; }
+.evidence-tick { position: absolute; inset-inline: 0; min-height: 3px; border-radius: 1px; background: var(--color-ev); opacity: 0.55; }
+.evidence-tick.hovered { opacity: 1; }
+.evidence-tick.selected { z-index: 1; background: var(--color-accent); opacity: 1; }
+.evidence-tick.selected.current { left: -4px; }
+.evidence-marks-off ~ .evidence-overview .evidence-tick:not(.selected) { display: none; }
+/* One-by-one in the Markdown: the text around the followed passage fades as the page's 45% veil fades it, marks and
+   record blocks with it; the passage keeps its ink. An outline marks it, as on the page, when no selected mark does. */
+.markdown-view pre.evidence-dimmed { color: color-mix(in srgb, var(--color-ink) 55%, var(--color-canvas)); }
+/* A mark fades once: its ink comes back under the opacity, and a record block inside a mark fades with the mark. */
+.markdown-view pre.evidence-dimmed :is(.evidence-mark, .record-block):not(.evidence-focus, .evidence-focus *, .evidence-mark *) { color: var(--color-ink); opacity: 0.55; }
+.markdown-view pre.evidence-dimmed .evidence-focus { color: var(--color-ink); }
+.markdown-view .parsed-evidence-focus { outline: 2px solid var(--color-accent); background: var(--color-ev-soft); }

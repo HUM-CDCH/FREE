@@ -7,11 +7,12 @@ from math import isfinite
 from pathlib import Path
 
 import pypdfium2 as pdfium
-from docling.datamodel.base_models import ConversionStatus, InputFormat
+from docling.datamodel.base_models import Cluster, ConversionStatus, InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.datamodel.settings import DEFAULT_PAGE_RANGE
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+from docling.models.stages.page_assemble.page_assemble_model import PageAssembleModel, PageAssembleOptions
 from docling_core.types.doc import (
     ContentLayer,
     DocItem,
@@ -19,24 +20,32 @@ from docling_core.types.doc import (
     DoclingDocument,
     FormulaItem,
     ListItem,
+    RichTableCell,
+    TableData,
     TableItem,
     TextItem,
 )
+from docling_core.types.doc.page import TextCellUnit
 
+from kei_exp import weights
 from kei_exp._pdfium import pdfium_lock
 from kei_exp.geometry import PointBox
 from kei_exp.progress import Emit
 from kei_exp.regions import Crop
 from kei_exp.transcription.types import TRANSCRIBER_KNOBS, ConversionError, Execution, OcrRegion, PageRecord, Transcription
 from kei_exp.transcription.tables import table_of_html
+from kei_exp.transcription.native_tables import align_native_table
+from kei_exp.transcription.native_pdf import visible_text_source
 
 
-def native_regions(path: Path, pages: tuple[int, int] | None = None) -> tuple[OcrRegion, ...] | None:
+def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
+                   allow_large_raster_artwork: bool = False) -> tuple[OcrRegion, ...] | None:
     """Native PDF with its textless artwork, or None when any nonblank page requires the scan path; () when the
     selected pages need no OCR at all.
 
-    Keep the existing 5% artwork threshold and page-sized raster safeguard. A digital page with an image
-    table needs only that image read; an OCR overlay on a page-sized scan is not treated as digital prose.
+    Keep the 5% artwork threshold and scan-overlay safeguard. A large raster without native text on it may
+    use the artwork path when allowed; the default retains the conservative route for book splitting.
+    A digital page's image table needs OCR, while native text overlapping a large scan may be an OCR overlay.
     PDFium measures objects and text in canvas space, whose origin is the MediaBox's, not the displayed page's:
     a region is returned in displayed top-left points (what `PdfPage.render` crops and Docling's boxes use).
     """
@@ -55,32 +64,61 @@ def native_regions(path: Path, pages: tuple[int, int] | None = None) -> tuple[Oc
             try:
                 textpage = page.get_textpage()
                 try:
-                    text = textpage.get_text_bounded().strip()
+                    x0, y0, x1, y1 = page.get_bbox()  # the displayed page in canvas space: MediaBox and CropBox
+                    # Only painted characters on the displayed page show that it prints text: an unpainted glyph
+                    # (render mode 3) prints nothing, so a hidden note must not route a page natively and lose its
+                    # raster's OCR. (A broken ToUnicode map can report a code past Unicode's last, which still prints.)
+                    invisible = pdfium.raw.FPDF_TEXTRENDERMODE_INVISIBLE
+                    printed = any((glyph := pdfium.raw.FPDFText_GetTextObject(textpage, char))
+                                  and pdfium.raw.FPDFTextObj_GetTextRenderMode(glyph) != invisible
+                                  and not chr(min(pdfium.raw.FPDFText_GetUnicode(textpage, char), 0x10FFFF)).isspace()
+                                  and (box := textpage.get_charbox(char))[0] < x1 and box[2] > x0
+                                  and box[1] < y1 and box[3] > y0
+                                  for char in range(textpage.count_chars()))
                     objects = list(page.get_objects())
-                    if not text:
-                        if objects:
+                    if not printed:
+                        # Unpainted text alone prints nothing, like a blank page.
+                        if any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT
+                               or pdfium.raw.FPDFTextObj_GetTextRenderMode(obj.raw) != invisible for obj in objects):
                             return None
                         continue
                     width, height = page.get_size()
-                    x0, y0, x1, y1 = page.get_bbox()  # the displayed page in canvas space: MediaBox and CropBox
                     page_regions: list[OcrRegion] = []
+                    tiles: list[tuple[float, float, float, float]] = []
+                    bounded = []
                     for obj in objects:
                         if obj.type not in {pdfium.raw.FPDF_PAGEOBJ_IMAGE, pdfium.raw.FPDF_PAGEOBJ_FORM}:
                             continue
                         left, bottom, right, top = _canvas_bounds(obj)
                         left, bottom, right, top = max(left, x0), max(bottom, y0), min(right, x1), min(top, y1)
                         area = max(0, right - left) * max(0, top - bottom)
-                        # A page-sized scan with an OCR overlay still needs OCR. A substantial textless
-                        # form/image can be a table whose letters are outlines: native text loses its body
-                        # completely (Akita 2020, p4). Include embedded artwork rather than guessing its text.
-                        if obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE and area >= width * height / 2:
-                            return None
-                        if area >= width * height / 20 and not textpage.get_text_bounded(left, bottom, right, top).strip():
-                            # PDFium object bounds are unrotated; the crop renderer uses displayed page space.
-                            # Until the projection is supported, rotated artwork retains the established scan path.
-                            if page.get_rotation():
+                        if area < width * height / 20:
+                            if obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE and area:
+                                tiles.append((left, bottom, right, top))
+                            continue
+                        bounded.append((obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE, left, bottom, right, top, area))
+                    # A scan stored as many small strips is one raster: judged by their union, as a single image is,
+                    # so a sparse caption layer over it cannot leave the scanned page unread.
+                    if sum((u1 - u0) * (v1 - v0) for u0, v0, u1, v1 in tiles) >= width * height / 2:
+                        u0, v0 = min(tile[0] for tile in tiles), min(tile[1] for tile in tiles)
+                        u1, v1 = max(tile[2] for tile in tiles), max(tile[3] for tile in tiles)
+                        bounded.append((True, u0, v0, u1, v1, (u1 - u0) * (v1 - v0)))
+                    for is_image, left, bottom, right, top, area in bounded:
+                        # Artwork needs OCR of its own contents, small artwork aside (under 5% of the page, unless
+                        # its strips together make a raster). Native text on a large raster may be a scan's OCR
+                        # overlay, so retain the scan route in that case.
+                        large_raster = is_image and area >= width * height / 2
+                        if textpage.get_text_bounded(left, bottom, right, top).strip():
+                            if large_raster:
                                 return None
-                            page_regions.append(OcrRegion(index + 1, (left - x0, y1 - top, right - x0, y1 - bottom)))
+                            continue
+                        if large_raster and not allow_large_raster_artwork:
+                            return None
+                        # PDFium object bounds are unrotated; the crop renderer uses displayed page space.
+                        # Until the projection is supported, rotated artwork retains the scan path.
+                        if page.get_rotation():
+                            return None
+                        page_regions.append(OcrRegion(index + 1, (left - x0, y1 - top, right - x0, y1 - bottom)))
                     distinct = _distinct_regions(page_regions)
                     # A bounding union of overlapping objects can enclose native prose between them. Retain
                     # the scan path in that case rather than replace those original characters with OCR.
@@ -94,6 +132,43 @@ def native_regions(path: Path, pages: tuple[int, int] | None = None) -> tuple[Oc
             finally:
                 page.close()
         return tuple(regions) if found_text else None
+
+
+_TEXT_CONTROLS = frozenset(map(ord, "\t\n\r"))  # the C0 controls that are real text
+
+
+def undecodable_glyphs(path: Path, pages: tuple[int, int] | None = None) -> bool:
+    """Whether a selected page's embedded font renders a symbol (a minus, a degree sign) whose Unicode map exposes
+    only a control code. Native text would lose it, so the blocks carrying one are read by OCR (`undecodable`)."""
+    with pdfium_lock, pdfium.PdfDocument(str(path)) as document:
+        first, last = pages or (1, len(document))
+        for index in range(first - 1, last):
+            page = document[index]
+            try:
+                textpage = page.get_textpage()
+                try:
+                    if _has_undecodable_glyph(textpage):
+                        return True
+                finally:
+                    textpage.close()
+            finally:
+                page.close()
+    return False
+
+
+def undecodable(text: str) -> bool:
+    """Native text where Docling kept an undecodable glyph's control code; never guess the symbol it renders."""
+    return any(ord(char) < 32 and ord(char) not in _TEXT_CONTROLS for char in text)
+
+
+def _has_undecodable_glyph(textpage: pdfium.PdfTextPage) -> bool:
+    for index in range(textpage.count_chars()):
+        code = pdfium.raw.FPDFText_GetUnicode(textpage, index)
+        if code < 32 and code not in _TEXT_CONTROLS \
+                and not pdfium.raw.FPDFText_IsGenerated(textpage, index) \
+                and not pdfium.raw.FPDFText_IsHyphen(textpage, index):
+            return True
+    return False
 
 
 def _canvas_bounds(obj: pdfium.PdfObject) -> tuple[float, float, float, float]:
@@ -128,6 +203,80 @@ def _distinct_regions(regions: list[OcrRegion]) -> tuple[OcrRegion, ...]:
     return tuple(sorted(merged, key=lambda region: (region.page, region.bbox[1], region.bbox[0])))
 
 
+class NativePageAssembly(PageAssembleModel):
+    """Preserve native identifiers and let reading order see interleaved paragraph lines separately."""
+
+    def sanitize_text(self, lines: list[str]) -> str:
+        # Docling treats every alphanumeric suffix as a hyphenated word, including an identifier's digits.
+        # Only letters continuing in lowercase can be a split word; join other attached hyphens literally first.
+        joined: list[str] = []
+        for line in lines:
+            if (joined and joined[-1].endswith("-") and len(joined[-1]) > 1 and line
+                    and joined[-1][-2].isalnum()
+                    and not (joined[-1][-2].isalpha() and line[0].islower())):
+                joined[-1] += line
+            else:
+                joined.append(line)
+        return super().sanitize_text(joined)
+
+    def __call__(self, conv_res, page_batch):
+        for page in page_batch:
+            if page.predictions.layout is not None:
+                clusters = page.predictions.layout.clusters
+                # Container children are resolved by ID later; keep their original clusters intact.
+                contained = {child.id for cluster in clusters for child in cluster.children}
+                paragraphs = [c for c in clusters if c.label in {DocItemLabel.TEXT, DocItemLabel.PARAGRAPH}
+                              and not c.children and c.id not in contained]
+                interleaved = {c.id for c in paragraphs
+                               if any(c.id != other.id and c.bbox.overlaps(other.bbox) for other in paragraphs)}
+                next_id = max((c.id for c in clusters), default=0) + 1
+                repaired = []
+                owned = {cell.index for c in clusters if c.label != DocItemLabel.PICTURE for cell in c.cells}
+                for cluster in clusters:
+                    if cluster.label == DocItemLabel.PICTURE:
+                        # Layout can absorb visible prose into a figure; PictureItem drops those native cells.
+                        for cell in cluster.cells:
+                            if cell.index not in owned:
+                                repaired.append(Cluster(id=next_id, label=DocItemLabel.TEXT,
+                                    confidence=cluster.confidence, cells=[cell],
+                                    bbox=cell.rect.to_bounding_box().to_top_left_origin(page.size.height)))
+                                owned.add(cell.index)
+                                next_id += 1
+                    if cluster.id not in interleaved or not cluster.cells:
+                        repaired.append(cluster)
+                        continue
+                    # Whole overlapping paragraphs can interleave their lines. Keeping the cells separate lets
+                    # Docling order those lines without guessing at new paragraph ownership or column boundaries.
+                    for cell in cluster.cells:
+                        repaired.append(Cluster(id=next_id, label=cluster.label, confidence=cluster.confidence,
+                            bbox=cell.rect.to_bounding_box().to_top_left_origin(page.size.height), cells=[cell]))
+                        next_id += 1
+                page.predictions.layout.clusters = repaired
+            for assembled in super().__call__(conv_res, [page]):
+                if assembled.assembled is None:
+                    yield assembled
+                    continue
+                # On one baseline, a gap wider than a character's height separates cells, not words.
+                # Retain that layout boundary as whitespace instead of flattening adjacent metadata fields.
+                for element in assembled.assembled.elements:
+                    if element.cluster.label == DocItemLabel.TABLE:
+                        segmented = assembled._backend.get_segmented_page()
+                        if segmented is not None:
+                            words = segmented.get_cells_in_bbox(cell_unit=TextCellUnit.WORD, bbox=element.cluster.bbox)
+                            align_native_table(element, words)
+                    cells = element.cluster.cells
+                    boxes = [c.rect.to_bounding_box().to_top_left_origin(page.size.height) for c in cells]
+                    if (element.cluster.label in {DocItemLabel.TEXT, DocItemLabel.PARAGRAPH} and len(cells) > 1
+                            and max(b.t for b in boxes) < min(b.b for b in boxes)):
+                        normalized = [self.sanitize_text([c.text.replace("\x02", "-").strip()]) for c in cells]
+                        parts = [normalized[0]]
+                        for previous, box, text in zip(boxes, boxes[1:], normalized[1:]):
+                            separator = "\t" if box.l - previous.r > max(previous.height, box.height) else " "
+                            parts += [separator, text]
+                        element.text = "".join(parts)
+                yield assembled
+
+
 class PageBoundPipeline(StandardPdfPipeline):
     """Docling's standard pipeline with no item merged across a page break, so a page's export carries what is
     printed on it and nothing of its neighbour. The merge's provenance charspans cannot be trusted to slice a
@@ -136,7 +285,9 @@ class PageBoundPipeline(StandardPdfPipeline):
     item per page, hyphen as printed; a column continuation on one page still merges."""
 
     def __init__(self, pipeline_options: PdfPipelineOptions) -> None:
-        super().__init__(pipeline_options)
+        # Local weights: without the folder Docling asks the hub for each model's revision on every conversion.
+        super().__init__(pipeline_options.model_copy(update={"artifacts_path": weights.local(pipeline_options)}))
+        self.assemble_model = NativePageAssembly(options=PageAssembleOptions())
         predictor = self.reading_order_model.ro_model
         predict = predictor.predict_merges
 
@@ -183,7 +334,8 @@ BLOCK_LABELS = {
 BLOCK_LAYERS = {ContentLayer.BODY, ContentLayer.FURNITURE}
 
 
-def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, ...] = ()) -> list[dict]:
+def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, ...] = (),
+              ocr: bool = False) -> list[dict]:
     """The items Docling placed on one page, as the blocks a Surya page returns, in the document's own order.
 
     Born-digital provenance already exists — Docling knows each item's page and box — so a native page publishes
@@ -195,20 +347,53 @@ def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, 
     own top-left points, which is where `kei_exp.result` expects an engine box whose record has no image to be
     transformed through. An item printed in several places on the page (a paragraph Docling merged across a column
     break) also lists every such box, the first included, in reading order as `boxes`.
+
+    A DocLang OCR document contains a single input. Read its items without a page filter so a missing location
+    makes the entire input fall back to coarse text. Keep a printed table caption at its own predicted location.
+    Only a native table can attest to individual cells.
     """
     page = document.pages.get(page_no)
     if page is None:  # a page Docling could not build: its record keeps the coarse segment
         return []
-    items = [(item, level) for item, level in _items(document, page_no) if not _covered(item, document, page_no, omit)]
-    inlined = {reference.cref for item, _level in items
-               if isinstance(item, TableItem) for reference in item.captions}
-    blocks = []
-    for item, _level in items:
-        provenances = [prov for prov in item.prov if prov.page_no == page_no] if isinstance(item, DocItem) else []
-        if not provenances or item.self_ref in inlined:
+    source = document.iterate_items(page_no=None if ocr else page_no, included_content_layers=BLOCK_LAYERS,
+                                    traverse_pictures=ocr)
+    items = [item for item, _ in source if isinstance(item, DocItem) and not _covered(item, document, page_no, omit)]
+    inlined = {reference.cref for item in items if isinstance(item, TableItem) for reference in item.captions}
+    if not ocr:
+        # When the grid is rejected Docling may put the original paragraphs in a rich cell with empty text.
+        # Both the HTML serializer and iterate_items see them. Only the caption belongs before the OCR read.
+        for index, item in enumerate(items):
+            if not isinstance(item, TableItem) or any(c.text.strip() for c in item.data.table_cells):
+                continue
+            roots = [c.ref.resolve(document) for c in item.data.table_cells if isinstance(c, RichTableCell)]
+            if roots:
+                for root in roots:
+                    inlined.update(node.self_ref for node, _ in document.iterate_items(
+                        root=root, page_no=page_no, included_content_layers=BLOCK_LAYERS))
+                items[index] = item.model_copy(update={"data": TableData(num_rows=0, num_cols=0, table_cells=[])})
+    # Exporting a table validates the entire document and can clamp even a later item's box. Check every
+    # DocLang location before the first export, so a bad prediction cannot acquire a plausible position.
+    placed = []
+    for item in items:
+        if not ocr and item.self_ref in inlined:
             continue
+        boxes = [[box.l, box.t, box.r, box.b] for prov in item.prov if prov.page_no == page_no
+                 for box in [prov.bbox.to_top_left_origin(page.size.height)]]
+        if ocr:
+            width, height = page.size.as_tuple()
+            if not boxes and (isinstance(item, TableItem) or getattr(item, "text", "")):
+                return []
+            if any(not (0 <= x < r <= width and 0 <= y < b <= height) for x, y, r, b in boxes):
+                return []
+        if boxes:
+            placed.append((item, boxes))
+    blocks = []
+    for item, boxes in placed:
         if isinstance(item, TableItem):
-            html = item.export_to_html(doc=document)
+            table = item.model_copy(update={"captions": []}) if ocr and item.captions else item
+            html = table.export_to_html(doc=document)
+        elif isinstance(item, ListItem) and ocr and item.enumerated and item.marker:
+            html = f"<p>{escape(item.marker)} {escape(item.text)}</p>"
         elif isinstance(item, ListItem) and item.orig.strip():
             # Docling strips a list item's printed marker ("31.") from `text`; `orig` keeps the PDF's own
             # characters. A catalogue's entry numbers are such markers, so the source text is what is published.
@@ -217,14 +402,23 @@ def blocks_of(document: DoclingDocument, page_no: int, *, omit: tuple[PointBox, 
             html = f"<p>{escape(text)}</p>"
         else:
             continue
-        boxes = [[box.l, box.t, box.r, box.b]
-                 for box in (prov.bbox.to_top_left_origin(page.size.height) for prov in provenances)]
+        # A table Docling found no readable cells in (text printed as images or outlines, a blank grid) is an error
+        # block, never a successful caption-only read: a hybrid run OCRs it (`kei_exp.kie.stages.ocr.unreadable_blocks`)
+        # and a native-only run, which has no OCR, refuses its page (`NativeText.transcribe`).
+        unreadable = not ocr and isinstance(item, TableItem) and not any(
+            cell.text.strip() for cell in item.data.table_cells)
         block = {"html": html, "label": BLOCK_LABELS.get(item.label, str(item.label)),
-                 "bbox": boxes[0], "confidence": None, "error": False, "skipped": False}
+                 "bbox": boxes[0], "confidence": None, "error": unreadable, "skipped": False}
         if len(boxes) > 1:
             block["boxes"] = boxes
-        if isinstance(item, TableItem):
+        if isinstance(item, TableItem) and not ocr:
             block["table"] = _table_of(item, document, page_no, html)
+            # Where the caption its HTML carries is printed: OCR read in the table's place must read it too.
+            captions = [[box.l, box.t, box.r, box.b] for reference in item.captions
+                        for prov in getattr(reference.resolve(document), "prov", []) if prov.page_no == page_no
+                        for box in [prov.bbox.to_top_left_origin(page.size.height)]]
+            if captions:
+                block["caption_boxes"] = captions
         blocks.append(block)
     return blocks
 
@@ -274,12 +468,6 @@ def _table_of(item: TableItem, document: DoclingDocument, page_no: int, html: st
     return table
 
 
-def _items(document: DoclingDocument, page_no: int):
-    """One page's items over `BLOCK_LAYERS`, in the document's own order. Named once so the caption pass and the
-    block pass can never disagree about which items the page has."""
-    return document.iterate_items(page_no=page_no, included_content_layers=BLOCK_LAYERS)
-
-
 class NativeText:
     """Transcriber over the PDF's own text through Docling's standard layout/table pipeline: no OCR, VLM or server."""
     kind = "native"
@@ -292,7 +480,15 @@ class NativeText:
         emit({"type": "log", "text": "Embedded PDF text found; extracting without OCR."})
         pages = execution.pages
         emit({"type": "phase", "name": "native", "total": pages[1] - pages[0] + 1 if pages else None})
-        result = converter.convert(execution.pdf, raises_on_error=False, page_range=pages or DEFAULT_PAGE_RANGE)
+        source_warning = None
+        try:
+            source = visible_text_source(execution.pdf, pages)
+        except Exception as error:
+            # Optional normalization must not prevent Docling reading a PDF, or silently certify unchecked text.
+            source = execution.pdf
+            source_warning = f"native clipping filter failed ({type(error).__name__}); original PDF used"
+            emit({"type": "log", "text": source_warning})
+        result = converter.convert(source, raises_on_error=False, page_range=pages or DEFAULT_PAGE_RANGE)
         document = result.document
         # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
         # Preserve those characters as text; they are not decoded LaTeX.
@@ -302,10 +498,11 @@ class NativeText:
         for index, page in enumerate(result.pages, 1):
             omit = tuple(region.bbox for region in execution.ocr_regions if region.page == page.page_no)
             errors = [error.error_message for error in result.errors if error.page_no == page.page_no]
-            errors += ["table has no readable cells; OCR is required" for item, _ in _items(document, page.page_no)
-                       if isinstance(item, TableItem) and not _covered(item, document, page.page_no, omit)
-                       and not any(cell.text.strip() for cell in item.data.table_cells)]
+            if source_warning:
+                errors.append(source_warning)
             blocks = blocks_of(document, page.page_no, omit=omit)
+            if execution.transcriber == self.kind:  # no OCR follows to read such a table
+                errors += ["table has no readable cells; OCR is required" for block in blocks if block["error"]]
             records.append(PageRecord(
                 page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
                 capped=False, payload={"blocks": blocks} if blocks else {}, stats={},
@@ -314,7 +511,7 @@ class NativeText:
                 incomplete=f"page {page.page_no}: " + "; ".join(errors) if errors else None, source_page=page.page_no,
             ))
         stray = "; ".join(error.error_message for error in result.errors if not error.page_no)
-        unattributed = None
+        unattributed = source_warning if not records else None
         if result.status != ConversionStatus.SUCCESS:
             status = f"native PDF extraction: {result.status.value}"
             attributed = any(record.incomplete for record in records)

@@ -57,7 +57,9 @@ export type IngestionOutcome =
 
 export type IngestionStore = Pick<ResearcherProjectStore, 'findSourceDocumentByContent' | 'ingestSourceDocument' | 'discardCanonicalPackage'>
 
-export type IngestionWorkflowPorts = SourceConversionPorts & Readonly<{ storeFor(owner: string): IngestionStore }>
+export type IngestionWorkflowPorts = SourceConversionPorts & Readonly<{
+  storeFor(owner: string): IngestionStore
+}>
 
 /** The ok outcome for a Source Document already in the store. */
 export function ingestedOutput(document: Omit<PersistedSourceDocument, 'descriptor'>): IngestedSourceDocumentOutput {
@@ -125,7 +127,8 @@ export async function ingestSourceWorkflow(input: IngestionInput, ports: Ingesti
     if ('ok' in converted) return converted
     return steps.step('publishSourceDocument', () => publish(store, input, converted, ports.packageStore))
   })
-  await removeStaged(ports, input.source)
+  // A failed attempt keeps its staged PDF for Retry; Retry, dismissal or garbage collection removes it (ADR 0014, 4).
+  if (outcome.ok) await removeStaged(ports, input.source)
   return outcome
 }
 

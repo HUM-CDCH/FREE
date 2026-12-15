@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { adaptedCorrection, correctionSourceContext, correctionValueFits, fieldMeaning, selectFeedback } from './durable-feedback.js'
+import { adaptedCorrection, correctionSourceContext, correctionValueFits, fieldMeaning, modelDigest, resolvedValue } from './durable-feedback.js'
 import type { SchemaNode } from './schema.js'
 import sourceFixture from '../../../apps/studio/src/assets/parsed_document.v2.json' with {type:'json'}
 import { decodeParsedDocument } from './parsed-document.js'
-import { durableValueSchema } from './durable-contract.js'
+import { durableValueSchema, type DurableValue } from './durable-contract.js'
 
 const text: SchemaNode = { id:'field-1', name:'title', type:'string', description:'A work title' }
 const source=decodeParsedDocument(sourceFixture)
@@ -44,13 +44,10 @@ test('an ungrounded correction retains the entire source without manufacturing l
   const context=correctionSourceContext(source,markdown,saved,[])
   assert.deepEqual(context.source,{scope:'document',text:markdown})
   assert.deepEqual(context.correctionEvidence,[])
-  const candidate={id:'correction',fieldId:text.id,meaning:fieldMeaning(text),node:text,value:'Corrected',sourceContext:JSON.stringify(context),grounded:false}
-  assert.deepEqual(selectFeedback({nodes:[text],candidates:[candidate],fits:()=>false}).omissions,[{id:'correction',reason:'budget'}])
-  assert.deepEqual(selectFeedback({nodes:[text],candidates:[candidate],fits:()=>true}).examples,[candidate])
 })
 test('model-anchor context remains separate from optional researcher Evidence',()=> {
   const anchor=source.evidence_index.anchors[0]
-  const modelEvidence=[{anchorId:anchor.anchor_id,occurrenceIds:[],producer:{path:['records',0,'title'],segment:'p1_s0',page:1,bbox_pt:[1,2,3,4] as [number,number,number,number],verbatim:true,hits:1,linked_by:'lexical' as const}}]
+  const modelEvidence=[{anchorId:anchor.anchor_id,occurrenceIds:[],producer:{path:['records',0,'title'],segment:'p1_s0',page:1,bbox_pt:[1,2,3,4] as [number,number,number,number],verbatim:true,linked_by:'lexical' as const}}]
   const context=correctionSourceContext(source,'Full source',{...saved,evidence:modelEvidence},[])
   assert.equal(context.source.scope,'model-anchors')
   assert.equal(context.source.excerpts?.[0].text,'Unit 7')
@@ -58,13 +55,31 @@ test('model-anchor context remains separate from optional researcher Evidence',(
   assert.deepEqual(context.correctionEvidence,[])
   assert.equal(context.modelGrounding,'ungrounded')
 })
+test('an Article link\'s location never reaches correction guidance: its bytes match the unlocated link\'s',()=> {
+  const anchor=source.evidence_index.anchors[0]
+  const producer={path:['records',0,'title'],segment:'p1_s0',page:1,bbox_pt:null,verbatim:true,linked_by:'model' as const}
+  const guidance=(evidence:DurableValue['evidence'][number]['producer'])=>JSON.stringify(correctionSourceContext(source,'Full source',
+    {...saved,evidence:[{anchorId:anchor.anchor_id,occurrenceIds:[],producer:evidence}]},[]))
+  const located=guidance({...producer,location:{spans:[{segment:'p1_s0',start:0,end:4}],raw:'Unit'}})
+  assert.equal(located,guidance(producer))
+  assert.ok(!located.includes('location'))
+})
+test('value boxes never reach correction guidance: the bytes match those of a link without them',()=> {
+  const anchor=source.evidence_index.anchors[0]
+  const producer={path:['records',0,'title'],segment:'p1_s0',page:1,bbox_pt:null,verbatim:true,linked_by:'model' as const}
+  const guidance=(evidence:DurableValue['evidence'][number]['producer'])=>JSON.stringify(correctionSourceContext(source,'Full source',
+    {...saved,evidence:[{anchorId:anchor.anchor_id,occurrenceIds:[],producer:evidence}]},[]))
+  const placed=guidance({...producer,value_boxes_pt:[[1,2,30,12]],alternative_boxes_pt:[{segment:'p2_s0',boxes_pt:[[3,4,32,14]]}]})
+  assert.equal(placed,guidance(producer))
+  assert.ok(!placed.includes('value_boxes')&&!placed.includes('alternative_boxes'))
+})
 test('compatibility preserves renames and excludes changed meaning or type for each target', () => {
-  const candidate = {id:'c1',fieldId:text.id,meaning:fieldMeaning(text),value:'A corrected title',sourceContext:'Own source',grounded:false,node:text}
-  const select = (node:SchemaNode) => selectFeedback({nodes:[node],candidates:[candidate],fits:()=>true})
-  assert.deepEqual(select({...text,name:'work_title'}).examples,[candidate])
-  assert.equal(select({id:text.id,name:text.name,description:text.description,type:'number'}).examples.length,0)
-  assert.equal(select({...text,description:'A person name'}).omissions[0].reason,'incompatible')
-  assert.deepEqual(select(text).examples,[candidate])
+  const value = 'A corrected title'
+  const adapted = (node:SchemaNode) => adaptedCorrection(text,node,value)
+  assert.equal(adapted({...text,name:'work_title'}),value)
+  assert.equal(adapted({id:text.id,name:text.name,description:text.description,type:'number'}),undefined)
+  assert.equal(adapted({...text,description:'A person name'}),undefined)
+  assert.equal(adapted(text),value)
 })
 test('boolean, array and object corrections use the producing field contract', () => {
   assert.equal(correctionValueFits({id:'b',name:'flag',type:'boolean'},false),true)
@@ -80,12 +95,46 @@ test('nested renames and presentation order preserve meaning and adapt typed obj
   assert.deepEqual(adaptedCorrection(original,renamed,[{title:'Book',included:false}]),[{work_title:'Book',selected:false}])
   assert.equal(adaptedCorrection(original,{...renamed,children:[{id:text.id,name:text.name,description:text.description,type:'number'}]},[{title:'Book',included:false}]),undefined)
 })
-test('oversize examples are omitted whole with a reason', () => {
-  const candidate = {id:'c1',fieldId:text.id,meaning:fieldMeaning(text),value:'Long text',sourceContext:'Own source',grounded:false,node:text}
-  assert.deepEqual(selectFeedback({nodes:[text],candidates:[candidate],fits:()=>false}),{examples:[],omissions:[{id:'c1',reason:'budget'}]})
-})
-
 test('child ordering uses the same UTF-8 order as the Python planner',()=> {
   const node:SchemaNode={id:'person',name:'person',type:'object',children:[{id:'Z',name:'name',type:'string'},{id:'a',name:'age',type:'integer'}]}
   assert.equal(fieldMeaning(node),'f9283904936a43435df32890e041320ea421d6b269ae281ca876ebc11e659626')
+})
+
+test('a suggested note counts as no note, on a field and on its children',()=> {
+  const node:SchemaNode={id:'person',name:'person',type:'object',children:[{id:'Z',name:'name',type:'string'},{id:'a',name:'age',type:'integer'}]}
+  const suggested:SchemaNode={...node,description:'Generated.',descriptionSource:'suggested',children:[{...node.children![0]!,description:'Generated.',descriptionSource:'suggested'},node.children![1]!]}
+  assert.equal(fieldMeaning(suggested),'f9283904936a43435df32890e041320ea421d6b269ae281ca876ebc11e659626')
+  assert.notEqual(fieldMeaning({...node,description:'Generated.'}),fieldMeaning(node))
+})
+
+const alternative=(value:unknown)=>({value,segments:['p3_s0']})
+const work:SchemaNode={id:'work',name:'work',type:'object',children:[{id:'t',name:'title',type:'string'},{id:'y',name:'year',type:'integer'}]}
+const titles={path:['t'],alternatives:[alternative('A'),alternative('C')]}
+const years={path:['y'],alternatives:[alternative(1827),alternative(1828)]}
+const disputed=durableValueSchema.parse({...saved,node:work,modelValue:{title:null,year:1827},disagreement:[titles]})
+test('a decision binds to the model value and each place\'s readings, never to where they were read',()=> {
+  assert.equal(modelDigest(saved),'a5595d6633f64f2f08efa0c946b3ec6f94e9a9e5f28958669582fce245c21113')
+  const relocated={...disputed,disagreement:[{...titles,alternatives:[...titles.alternatives].reverse()
+    .map(a=>({...a,segments:[...a.segments,'p9_s0']}))}]}
+  assert.equal(modelDigest(relocated),modelDigest(disputed))
+  assert.notEqual(modelDigest({...disputed,disagreement:[{...titles,alternatives:[...titles.alternatives,alternative('D')]}]}),modelDigest(disputed))
+  // A second part that comes to disagree changes what a decision on the whole value reviewed.
+  assert.notEqual(modelDigest({...disputed,modelValue:{title:null,year:null},disagreement:[titles,years]}),modelDigest(disputed))
+})
+test('approving a disagreement takes exactly one of its own readings per place, never one by order',()=> {
+  const both=durableValueSchema.parse({...disputed,modelValue:{title:null,year:null},disagreement:[titles,years]})
+  assert.equal(resolvedValue(both,[]),undefined)
+  assert.equal(resolvedValue(both,[{path:['t'],value:'A'}]),undefined)
+  assert.equal(resolvedValue(both,[{path:['t'],value:'D'},{path:['y'],value:1827}]),undefined)
+  assert.equal(resolvedValue(both,[{path:['t'],value:'A'},{path:['t'],value:'C'}]),undefined)
+  assert.equal(resolvedValue(saved,[{path:[],value:'Original interpretation'}]),undefined)
+  assert.deepEqual(resolvedValue(both,[{path:['y'],value:1828},{path:['t'],value:'C'}]),{title:'C',year:1828})
+  assert.deepEqual(both.modelValue,{title:null,year:null})
+  const title=durableValueSchema.parse({...saved,modelValue:null,disagreement:[{path:[],alternatives:titles.alternatives}]})
+  assert.equal(resolvedValue(title,[{path:[],value:'A'}]),'A')
+})
+
+test('recordIdentity is a catalog discovery property and does not change fieldMeaning', () => {
+  const plain: SchemaNode = { id: 'rid', name: 'record_id', type: 'verbatim-string', description: 'Unique identifier.' }
+  assert.equal(fieldMeaning({ ...plain, recordIdentity: true }), fieldMeaning(plain))
 })

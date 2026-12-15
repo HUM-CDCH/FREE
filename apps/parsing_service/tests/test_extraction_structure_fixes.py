@@ -6,13 +6,16 @@ from dataclasses import replace
 import pytest
 
 from kei_exp.kie.extract import assembly, run
+from kei_exp.kie.extract.acceptance import typed_value
 from kei_exp.kie.extract.article import RootUnanswered
 from kei_exp.kie.extract.contexts import partition
 from kei_exp.kie.extract.llm import ModelOutputError, parse_json
 from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.grounding import verify
-from tests.test_extract_grounded import CountingChat, WordCounter
+from kei_exp.kie.extract.schema import Node
+from kei_exp.workflows.coordination import _storable
+from tests.helpers.extraction import CountingChat, WordCounter
 from tests.test_extract_stages import SCHEMA, evidence, passages
 
 
@@ -24,8 +27,41 @@ def test_source_controls_decode_losslessly_in_literal_and_escaped_forms(control)
     assert parse_json(literal) == parse_json(escaped) == value
 
 
+def test_coordination_replaces_nuls_and_surrogates_in_keys_and_nested_text():
+    value = {"key\ud800": [{"\udfff": ("NUL\x00", "😀", "\ud800x\udfff", 1)}]}
+    assert _storable(value) == {"key�": [{"�": ["NUL�", "😀", "�x�", 1]}]}
+
+
+@pytest.mark.parametrize("kind,value,expected", [
+    ("integer", "²", None), ("integer", "³", None), ("integer", "①", None), ("integer", "-5", None),
+    pytest.param("integer", "9" * 5000, None, id="integer-digit-limit"),
+    ("integer", "\u00a042", None), ("integer", "١٢", None), ("number", "١٢", None),
+    ("number", "3.١", None), ("number", "1_000", None), ("number", "\u00a02.5", None), ("number", "²", None),
+    ("number", "12,5", 12.5), ("number", " -3.5\n", -3.5), ("number", "1e-3", 0.001),
+    ("number", "NaN", None), ("number", "Infinity", None), ("number", "-Infinity", None),
+    ("number", "inf", None), ("number", "1e999", None),
+    ("integer", " 42 ", 42), ("integer", -5, -5), ("integer", 42.0, 42), ("integer", 0.5, None),
+    ("number", "2,75", 2.75), ("number", 2.75, 2.75), ("number", True, None),
+    ("string", " xyz ", "xyz"), ("verbatim-string", 7, "7"), ("date", 1827, "1827"),
+    ("boolean", False, False), ("boolean", 1, None),
+    pytest.param("integer", 10**400, 10**400, id="large-integer"),
+    pytest.param("number", 10**400, 10**400, id="large-number"),
+    pytest.param("string", 10**5000, None, id="string-digit-limit"),
+])
+def test_catalog_scalar_conversions(kind, value, expected):
+    result = typed_value(value, Node(id="field", name="field", type=kind))
+    assert type(result) is type(expected) and result == expected
+
+
+@pytest.mark.parametrize("kind", ["integer", "number", "string", "date", "verbatim-string"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_catalog_rejects_non_finite_floats_before_conversion(kind, value):
+    assert typed_value(value, Node(id="field", name="field", type=kind)) is None
+
+
 @pytest.mark.parametrize('reply', ['{"a": "tab\there"', '{"a": "ok",}',
-                                   '{"a": 1}\x00', '{"a": "bad\\q"}', '{"a": 1} {"b": 2}'])
+                                   '{"a": 1}\x00', '{"a": "bad\\q"}', '{"a": 1} {"b": 2}',
+                                   '\u00a0{"a": 1}', '{"a": 1}\v'])
 def test_control_decoding_does_not_repair_other_malformed_json(reply):
     with pytest.raises(ModelOutputError):
         parse_json(reply)
@@ -66,6 +102,19 @@ def structured_passages():
     return [replace(p, label=label) for p, label in zip(passages([
         'Methods', 'First paragraph', 'More methods', 'Table 1', 'A 37 B 42', '* in water',
         'Concluding paragraph', 'Results', 'Final result']), labels, strict=True)]
+
+
+def test_truncated_context_halves_keep_structural_neighbours_heading_and_safe_overlap():
+    from kei_exp.kie.extract.contexts import Context, halves
+    source = structured_passages()
+    parent = Context(tuple(source[:7]))
+    left, right = halves(parent, overlap=2, structural=True)
+    assert left.primary + right.primary == parent.primary
+    assert right.heading == source[0] and right.overlap == left.primary[-1:]  # both neighbours would repeat the parent
+    assert all(p in right.primary for p in source[3:6])
+    assert not halves(Context(tuple(source[3:6])), overlap=2, structural=True)
+    small = Context(tuple(source[1:3]))
+    assert [len(child.passages) for child in halves(small, overlap=2, structural=False)] == [1, 1]
 
 
 @pytest.mark.parametrize('budget', [3, 4, 5])
@@ -111,8 +160,7 @@ def test_assembled_structural_calls_retain_labels_heading_and_table_qualifiers(m
         {'label': 'Hill', 'identity': {'site': 'Hill'}, 'passages': [source[0].id]}]})
     fields = CountingChat(lambda *_: {'year': 1827})
     method = {'context': 'bounded', 'context_tokens': 8192, 'grouping': 'structural',
-              'rendering': 'structured', 'identity': 'conservative', 'identity_fields': ['site'],
-              'prompt': 'schema', 'grounding': 'off'}
+              'rendering': 'structured', 'grounding': 'off'}
     result = run.extract(None, run.ExtractRequest(schema=SCHEMA, options={'strategy': 'article', 'article': method}),
                          Router(fields, reason), counter={r: WordCounter() for r in ['fields', 'reasoning']})
     assert result['grouping_version'] == 1

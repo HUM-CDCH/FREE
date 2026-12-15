@@ -7,6 +7,7 @@ import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import type { z } from 'zod'
 import {
   documentReopenResponseSchema,
+  documentSearchResponseSchema,
   projectContextErrorResponseSchema,
   projectContextErrorSchema,
   projectContextListItemSchema,
@@ -22,6 +23,7 @@ import {
   type SourceIngestionListing,
 } from '../../shared/sourceDocumentIngestion.contract'
 import type { SourceLayout } from '../sourceIngestionMachine'
+import { awaitPendingSchemaWrites } from '../schemaRevisions'
 
 export type ProjectContext = z.output<typeof projectContextListItemSchema>
 export type ProjectContextActivitySummary = ProjectContext['summary']
@@ -40,13 +42,15 @@ export function provisionalSummary(
   sourceDocumentCount: number,
 ): ProjectContextActivitySummary {
   return {
-    phase: sourceDocumentCount > 0 ? 'chat' : 'ingest',
+    phase: sourceDocumentCount > 0 ? 'schema' : 'upload',
     extractionCount: 0,
     extractedSourceDocumentCount: 0,
     reviewedSourceDocumentCount: 0,
     staleSourceDocumentCount: 0,
-    schemaDraftCount: 0,
+    pendingExtractionSourceDocumentCount: sourceDocumentCount,
+    currentSchemaRevisionId: null,
     schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
     lastActivityAt: createdAt,
     runningBatch: null,
   }
@@ -109,6 +113,11 @@ async function request<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   return schema.parse(await read(url, { signal }))
+}
+
+export function searchSourceDocuments(query: string, page: number, signal: AbortSignal) {
+  const params = new URLSearchParams({ q: query, page: String(page) })
+  return request(`/api/source-document-search?${params}`, documentSearchResponseSchema, signal)
 }
 
 async function write(url: string, method: 'POST' | 'PATCH', name: string) {
@@ -218,18 +227,34 @@ export async function listSourceIngestions(
   )
 }
 
+/**
+ * Admits a failed Source Ingestion again from the PDF Studio kept for it, as an upload of the same bytes would be:
+ * 202 with the new attempt's workflow ID, or 201 with the Source Document the bytes already became. 410 when Studio no
+ * longer holds the PDF.
+ */
+export async function retrySourceIngestion(projectContextId: string, workflowId: string): Promise<UploadAdmission> {
+  const { status, body } = await readResponse(
+    `/api/project-contexts/${projectContextId}/source-ingestions/${encodeURIComponent(workflowId)}/retry`,
+    { method: 'POST' },
+  )
+  if (status === 202) return { kind: 'admitted', workflowId: sourceIngestionAdmittedSchema.parse(body).workflowId }
+  if (status === 201) return { kind: 'replayed', document: sourceDocumentIngestionResponseSchema.parse(body) }
+  throw new ProjectContextRequestError(status, null)
+}
+
 export async function dismissSourceIngestion(projectContextId: string, workflowId: string): Promise<void> {
   await read(`/api/project-contexts/${projectContextId}/source-ingestions/${encodeURIComponent(workflowId)}`, {
     method: 'DELETE',
   })
 }
 
-export function getDocumentReopenSnapshot(
+export async function getDocumentReopenSnapshot(
   projectContextId: string,
   sourceDocumentId: string,
   signal?: AbortSignal,
   extractionId?: string,
 ): Promise<DocumentSnapshot> {
+  await awaitPendingSchemaWrites(projectContextId, signal)
   const query = extractionId
     ? `?${new URLSearchParams({ extractionId })}`
     : ''

@@ -46,6 +46,11 @@ test("exports the reviewed value when edited, nothing when rejected or unsaved, 
   assert.equal(exportedValue(saved(0, title, "Model", { processing: "unprocessed" })), undefined);
 });
 
+test("exports a missing value the researcher filled in, and a set-back one as missing", () => {
+  assert.equal(exportedValue(saved(0, title, null, { processing: "absent", ...decided("EDITED", "Filled") })), "Filled");
+  assert.equal(exportedValue(saved(0, title, null, { processing: "absent", ...decided("PENDING", null) })), undefined);
+});
+
 test("projects one row per record with the producing schema's fields as columns, in schema order", () => {
   const values = [
     saved(0, title, "Grave 8"), saved(0, year, 0), saved(0, gilded, false), saved(0, names, ["Ada", "Bob"]),
@@ -154,15 +159,156 @@ test("the Evidence sheet keeps one row per field with its decision, reviewed val
     saved(0, finds, [{ name: "Nadel", count: 2 }], { historicalCorrection: { revision: 1 } }),
     saved(0, gilded, null, { processing: "absent" }),
     { ...saved(0, catalogue, "Fundkatalog"), recordId: "document" },
+    saved(1, gilded, null, { processing: "absent", ...decided("EDITED", true) }),
   ];
   const table = buildDurableEvidenceTable(values);
-  assert.deepEqual(table.columns, ["Record", "Field", "Extracted value", "Decision", "Reviewed value", "Evidence", "Evidence anchors", "Schema revision", "Note"]);
+  assert.deepEqual(table.columns, ["Record", "Field", "Extracted value", "Decision",
+    "Reviewed value", "Evidence",
+    "Evidence anchors", "Schema revision", "Note",
+    "Extracted evidence anchors", "Correction evidence occurrences"]);
   assert.deepEqual(table.rows.map((row) => [row.Record, row.Field, row["Extracted value"], row.Decision, row["Reviewed value"], row.Evidence, row["Evidence anchors"], row.Note]), [
-    [1, "title", "Model", "Edited", "Corrected", "Evidence linked", "a_p1_s1", null],
+    [1, "title", "Model", "Edited", "Corrected", "No correction Evidence linked", null, null],
     [1, "year", 1901, "Rejected", null, "Evidence still being checked", null, null],
     [1, "finds", '[{"name":"Nadel","count":2}]', "To check", null, "No Evidence linked", null, "An earlier correction does not fit this value; it stays saved and is not applied."],
     [1, "gilded", null, "No value", null, "No Evidence linked", null, null],
     ["Document", "catalogue", "Fundkatalog", "To check", null, "No Evidence linked", null, null],
+    [2, "gilded", null, "Filled in", true, "No correction Evidence linked", null, null],
   ]);
   assert.equal(table.rows.every((row) => row["Schema revision"] === "revision-1"), true);
+  assert.equal(table.rows[0]["Extracted evidence anchors"], "a_p1_s1");
+});
+
+test("an edit exports its own Evidence and occurrences separately from the model's anchors", () => {
+  const evidence = [{ anchorId: "a_p1_s1", occurrenceIds: ["o_p1_s1"] },
+    { anchorId: "a_p2_s0", occurrenceIds: ["o_p2_s0", "o_p2_s1"] }];
+  const edited = saved(0, title, "Scope", {
+    links: [{ evidenceAnchorId: "a_p1_s0" }],
+    correction: { decision: { action: "EDITED", value: "Synthetic document.", evidence } },
+  });
+  const [row] = buildDurableEvidenceTable([edited]).rows;
+  assert.equal(row.Evidence, "Correction Evidence linked");
+  assert.equal(row["Evidence anchors"], "a_p1_s1, a_p2_s0");
+  assert.equal(row["Extracted evidence anchors"], "a_p1_s0");
+  assert.deepEqual(JSON.parse(String(row["Correction evidence occurrences"])), evidence);
+});
+
+const disputed = (node: SchemaNode = title): DurableExportValue => saved(0,node,null,{
+  disagreement:[{path:[],alternatives:(node.type==='integer'?[1827,1828]:['Article title','Cited title'])
+    .map(value=>({value,segments:['p3_s0','p4_s0','p9_s1']}))}],
+});
+test('a draft disagreement export leaves typed cells empty and names the undecided readings beside them',()=> {
+  const values=[disputed(),disputed(year),saved(0,gilded,false)];
+  const registry=createFieldRegistry(values);
+  assert.deepEqual(registry.schemaNodes.map(node=>node.name),['title','year','gilded']);
+  const table=buildDurableExportTable(values,root);
+  assert.deepEqual(table.columns,['title','title (review)','title (alternatives)','year','year (review)','year (alternatives)','gilded']);
+  assert.equal(table.rows[0].title,null);
+  assert.equal(table.rows[0]['title (review)'],'Readings differ');
+  assert.deepEqual(JSON.parse(String(table.rows[0]['title (alternatives)'])),[{part:'',values:['Article title','Cited title']}]);
+  assert.equal(table.rows[0].year,null);
+  assert.equal(buildDurableEvidenceTable(values).rows[0].Evidence,'Not checked');
+});
+test('chosen values stay typed and exported with their review status',()=> {
+  const value=disputed(year);
+  for(const [action,expected] of [['APPROVED','Chosen'],['EDITED','Edited'],['REJECTED','Rejected']] as const) {
+    const decided={...value,correction:{decision:{action,value:1827,choices:action==='APPROVED'?[{path:[],value:1827}]:undefined}}};
+    const table=buildDurableExportTable([decided],root);
+    assert.equal(table.rows[0].year,action==='REJECTED'?null:1827);
+    assert.equal(table.rows[0]['year (review)'],expected);
+    assert.equal(buildDurableEvidenceTable([decided]).rows[0]['Reviewed value'],action==='REJECTED'?null:1827);
+  }
+});
+test('generated review columns never overwrite actual field names, even across a batch registry',()=> {
+  const values=[disputed(),saved(1,{id:'actual',name:'title (review)',type:'string'},'Actual field')];
+  const table=buildDurableExportTable(values,root);
+  assert.deepEqual(table.columns,['title','title (review) (2)','title (alternatives)','title (review)']);
+  assert.equal(table.rows[1]['title (review)'],'Actual field');
+});
+
+test("the Evidence sheet includes individually approved table cells alongside their parent field", () => {
+  const itemsNode: SchemaNode = {
+    id: "items", name: "items", type: "array", children: [
+      { id: "sample", name: "sample_id", type: "string" },
+      { id: "obs", name: "observations", type: "array", children: [
+        { id: "id", name: "sample_id", type: "string" },
+        { id: "count", name: "count", type: "integer" },
+      ] },
+    ],
+  };
+  const cellPath = ["records", 0, "items", 1, "observations", 0, "count"];
+  const modelValue = [
+    { sample_id: "A", observations: [{ sample_id: "S1", count: 10 }] },
+    { sample_id: "B", observations: [{ sample_id: "S1", count: 42 }, { sample_id: "S2", count: 9 }] },
+  ];
+  const links = [
+    { resultPath: ["records", 0, "items", 1, "observations", 0, "sample_id"], evidenceAnchorId: "a_p2_s9_r1_c0" },
+    { resultPath: cellPath, evidenceAnchorId: "a_p2_s9_r1_c1" },
+  ];
+  const pending = saved(0, itemsNode, modelValue, {
+    grounding: "grounded",
+    links,
+    approvedCells: [cellPath],
+  });
+  const pendingRows = buildDurableEvidenceTable([pending]).rows;
+  assert.equal(pendingRows.length, 2);
+  assert.equal(pendingRows[0].Field, "items");
+  assert.equal(pendingRows[0].Decision, "To check");
+  assert.deepEqual(
+    [pendingRows[1].Record, pendingRows[1].Field, pendingRows[1]["Extracted value"], pendingRows[1].Decision, pendingRows[1].Evidence, pendingRows[1]["Evidence anchors"], pendingRows[1].Note],
+    [1, "items.1.observations.0.count", 42, "Approved", "Evidence linked", "a_p2_s9_r1_c1", "Individual cell approval."],
+  );
+
+  const wholeApproved = { ...pending, correction: { decision: { action: "APPROVED" as const } } };
+  const approvedRows = buildDurableEvidenceTable([wholeApproved]).rows;
+  assert.equal(approvedRows.length, 2);
+  assert.equal(approvedRows[0].Decision, "Approved");
+  assert.equal(approvedRows[1].Field, "items.1.observations.0.count");
+  assert.equal(approvedRows[1].Decision, "Approved");
+
+  const emptyCells = { ...pending, approvedCells: [] };
+  assert.equal(buildDurableEvidenceTable([emptyCells]).rows.length, 1);
+
+  // A cell the researcher edited: its own row says so with its value, and the field's reviewed value carries it.
+  const cellEdited = { ...pending, approvedCells: [], editedCells: [{ path: cellPath, value: 40 }] };
+  const editedRows = buildDurableEvidenceTable([cellEdited]).rows;
+  assert.deepEqual(
+    [editedRows[1].Field, editedRows[1]["Extracted value"], editedRows[1].Decision, editedRows[1]["Reviewed value"], editedRows[1].Evidence, editedRows[1]["Evidence anchors"], editedRows[1].Note],
+    ["items.1.observations.0.count", 42, "Edited", 40, "No correction Evidence linked", null, "Individual cell edit."],
+  );
+  assert.match(String(editedRows[0]["Reviewed value"]), /"count":40/);
+  assert.deepEqual((exportedValue(cellEdited) as typeof modelValue)[1].observations[0], { sample_id: "S1", count: 40 });
+  // The parent's reviewed Evidence no longer names the passage that printed 42; its extracted anchors still do.
+  assert.equal(editedRows[0]["Evidence anchors"], "a_p2_s9_r1_c0");
+  assert.equal(editedRows[0]["Extracted evidence anchors"], "a_p2_s9_r1_c0, a_p2_s9_r1_c1");
+
+  // A table whose only linked cell was edited has no Evidence for its reviewed value.
+  const onlyLinked = buildDurableEvidenceTable([{ ...cellEdited, links: [links[1]!] }]).rows[0]!;
+  assert.deepEqual([onlyLinked.Evidence, onlyLinked['Evidence anchors'], onlyLinked['Extracted evidence anchors']], ['No Evidence linked', null, 'a_p2_s9_r1_c1']);
+  const editedParent = { ...pending, correction: { decision: { action: "EDITED" as const, value: [] } } };
+  assert.equal(buildDurableEvidenceTable([editedParent]).rows.length, 1);
+
+  const dotted: SchemaNode = { id: "d", name: "a.b", type: "array", children: [{ id: "n", name: "0", type: "integer" }] };
+  const dottedValue = saved(0, dotted, [{ "0": 7 }], { approvedCells: [["records", 0, "a.b", 0, "0"]] });
+  const exportCols = buildDurableExportTable([dottedValue], root).columns;
+  const dottedEvidence = buildDurableEvidenceTable([dottedValue]).rows;
+  assert.equal(dottedEvidence[1].Field, exportCols[0]);
+});
+
+test("exports both individual decisions beside a chosen reading and keeps the original anchors", () => {
+  const node: SchemaNode = { id: "entry", name: "entry", type: "object", children: [year, finds] };
+  const model = { year: null, finds: [{ name: "Ring", count: 2 }] };
+  const row = ["records", 0, "entry", "finds", 0], name = [...row, "name"], count = [...row, "count"];
+  const value = saved(0, node, model, {
+    disagreement: [{ path: ["year"], alternatives: [1827, 1828].map(value => ({ value, segments: ["p1_s1"] })) }],
+    correction: { decision: { action: "APPROVED", choices: [{ path: ["year"], value: 1827 }], value: { ...model, year: 1827 } } },
+    approvedCells: [name], editedCells: [{ path: count, value: 3 }],
+    links: [{ resultPath: name, evidenceAnchorId: "a_p1_s1" }, { resultPath: count, evidenceAnchorId: "a_p1_s2" }],
+  });
+  assert.deepEqual(exportedValue(value), { year: 1827, finds: [{ name: "Ring", count: 3 }] });
+  const rows = buildDurableEvidenceTable([value]).rows;
+  assert.deepEqual(rows.slice(1).map(row => [row.Field, row.Decision, row["Extracted value"], row["Reviewed value"],
+    row["Evidence anchors"], row["Extracted evidence anchors"]]), [
+    ["entry.finds.0.name", "Approved", "Ring", null, "a_p1_s1", "a_p1_s1"],
+    ["entry.finds.0.count", "Edited", 2, 3, null, "a_p1_s2"],
+  ]);
 });

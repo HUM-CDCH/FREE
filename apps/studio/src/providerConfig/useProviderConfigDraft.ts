@@ -1,10 +1,9 @@
 import { useState } from 'react'
 import {
+  canonicalArticle,
   extractionSettingsIssues,
   extractionSettingsSchema,
-  METHOD_MESSAGES,
   REFERENCE_ARTICLE,
-  REFERENCE_CATALOG,
   settingsShapeIssues,
   type ArticleSettings,
   type MethodIssue,
@@ -23,13 +22,11 @@ import {
 } from '../../shared/modelConfig.contract'
 import { modelKeyFor, removeModelKey, retainModelKeys, saveModelKey } from '../modelKeys/modelKeyStore'
 import {
-  keepSavedOmissions,
   NUMBER_MESSAGES,
   orderedArticle,
   orderedCatalog,
   type AdvancedStrategy,
   type ArticleKey,
-  type CatalogFactor,
   type NumberPath,
 } from './advancedSettings'
 import { probesDiffer } from './useProbeLifecycle'
@@ -50,8 +47,8 @@ type DraftInputs = {
  *  is stored as the reference value (design §2), so a ceiling left behind by a bounded draft changes nothing. */
 function comparable(config: ModelConfig): ModelConfig {
   const article = config.extractionSettings.article
-  if (!article || article.context !== 'full' || article.context_tokens === REFERENCE_ARTICLE.context_tokens) return config
-  return { ...config, extractionSettings: { ...config.extractionSettings, article: { ...article, context_tokens: REFERENCE_ARTICLE.context_tokens } } }
+  if (!article) return config
+  return { ...config, extractionSettings: { ...config.extractionSettings, article: canonicalArticle(orderedArticle(article)) } }
 }
 
 export function useProviderConfigDraft({ accountId, providers, scheduleProbe, cancelProbe, disposeProbe }: DraftInputs) {
@@ -197,9 +194,11 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     })
   }
 
-  /** Customize: that strategy's override starts from the documented reference settings. */
+  /** Customize: that strategy's override starts from Studio's defaults (`REFERENCE_ARTICLE` with windows, or an empty
+   *  unified Catalog group) and no number text is left over from before. */
   function customize(strategy: AdvancedStrategy): void {
-    setSettings((settings) => ({ ...settings, [strategy]: strategy === 'article' ? REFERENCE_ARTICLE : REFERENCE_CATALOG }))
+    setSettings((settings) => ({ ...settings, [strategy]: strategy === 'article' ? orderedArticle(REFERENCE_ARTICLE) : { unified: {} } }))
+    setNumberEdits((edits) => Object.fromEntries(Object.entries(edits).filter(([path]) => !path.startsWith(`${strategy}.`))))
   }
 
   /** Use service defaults: removes only that strategy's override; Models, Connections and the other strategy stay. */
@@ -208,9 +207,12 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     setNumberEdits((edits) => Object.fromEntries(Object.entries(edits).filter(([path]) => !path.startsWith(`${strategy}.`))))
   }
 
-  /** `undefined` switches an optional factor off (omitted, never null). A parent change keeps its children as they are. */
+  /** `undefined` switches an optional factor off (omitted, never null). A parent change keeps its children as they are,
+   *  except that verification off also clears large checks. */
   function setArticle<K extends ArticleKey>(key: K, value: ArticleSettings[K] | undefined): void {
-    setSettings((settings) => settings.article ? { ...settings, article: orderedArticle({ ...settings.article, [key]: value }) } : settings)
+    // Large checks, on by default, mean nothing without verification: turning it off clears them in the same change.
+    const cleared = key === 'grounding' && value === 'off' ? { grounding_overflow: undefined } : {}
+    setSettings((settings) => settings.article ? { ...settings, article: orderedArticle({ ...settings.article, [key]: value, ...cleared }) } : settings)
   }
 
   /** A starting point, and its Undo: the whole Article override, or none, with the Article number text that goes with
@@ -224,44 +226,9 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     }))
   }
 
-  /** Returns the refusal shown beside the input, or null once the trimmed, exact-case name is added. */
-  function addIdentityField(text: string): string | null {
-    const name = text.trim()
-    const fields = draft?.extractionSettings.article?.identity_fields ?? []
-    if (name === '' || fields.includes(name)) return METHOD_MESSAGES.identityNames
-    setArticle('identity_fields', [...fields, name])
-    return null
-  }
-
-  function removeIdentityField(name: string): void {
-    setArticle('identity_fields', (draft?.extractionSettings.article?.identity_fields ?? []).filter((field) => field !== name))
-  }
-
-  /** Catalog edits keep what the saved override omits omitted once an edit returns to the value shown for it. */
-  function setCatalog(change: (catalog: Record<string, Record<string, unknown> | undefined>) => Parameters<typeof orderedCatalog>[0]): void {
-    setSettings((settings) => ({
-      ...settings,
-      catalog: keepSavedOmissions(orderedCatalog(change({ ...settings.catalog })), saved?.extractionSettings.catalog),
-    }))
-  }
-
-  /** The unified Catalog group replaces the whole Catalog branch: retired generic and recipe overrides are never
-   *  carried over or converted. An empty group is the service defaults. */
+  /** Sets one unified Catalog control; `undefined` leaves it to the service defaults. */
   function setUnified(key: keyof UnifiedCatalogPreference, value: UnifiedCatalogPreference[typeof key] | undefined): void {
     setSettings((settings) => ({ ...settings, catalog: orderedCatalog({ unified: { ...settings.catalog?.unified, [key]: value } }) }))
-  }
-
-  function customizeUnified(): void {
-    setSettings((settings) => ({ ...settings, catalog: { unified: {} } }))
-    setNumberEdits((edits) => Object.fromEntries(Object.entries(edits).filter(([path]) => !path.startsWith('catalog.'))))
-  }
-
-  function setCatalogFactor(key: CatalogFactor, on: boolean): void {
-    setCatalog((catalog) => {
-      const recipe = catalog.recipe ?? {}
-      const factors = { ...REFERENCE_CATALOG.recipe!.factors!, ...(recipe.factors as object | undefined), [key]: on }
-      return { ...catalog, recipe: { ...recipe, factors } }
-    })
   }
 
   /** Digits only: a whole number reaches the draft (its minimum is then the contract's to report); any other text
@@ -284,9 +251,8 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     })
     const value = Number(text)
     if (scope === 'article') setArticle(member as ArticleKey, value as never)
-    else if (member === 'unified') setUnified(key as keyof UnifiedCatalogPreference, value)
+    else setUnified(key as keyof UnifiedCatalogPreference, value)
     // Never parsed here: a value below its minimum must stay in the draft, visible and reported.
-    else setCatalog((catalog) => ({ ...catalog, [member]: { ...catalog[member], [key]: value } }))
   }
 
   /** After Apply: the committed configuration is the new baseline and this browser's keys follow it. Returns the IDs
@@ -363,10 +329,6 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     useServiceDefaults,
     setArticle,
     replaceArticle,
-    addIdentityField,
-    removeIdentityField,
-    setCatalogFactor,
-    customizeUnified,
     setUnified,
     setNumber,
     commit,

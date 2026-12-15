@@ -6,7 +6,7 @@ import pytest
 import requests
 
 from kei_exp.kie.extract import llm
-from kei_exp.kie.extract.acceptance import candidate_schema
+from kei_exp.kie.extract.unified import candidates_schema
 from kei_exp.kie.extract.llm import (
     ModelOutputError,
     NuExtractChat,
@@ -44,9 +44,27 @@ def test_a_call_sends_the_messages_and_the_json_schema_and_reads_the_reply(monke
     # Greedy decoding can loop a thinking model's reasoning until max_tokens and leave no answer; extraction turns
     # thinking off through the chat template, the switch vLLM applies (Ollama's `reasoning_effort` is not one).
     assert payload["chat_template_kwargs"] == {"enable_thinking": False} and "reasoning_effort" not in payload
-    assert payload["messages"] == [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+    assert payload["messages"] == [{"role": "system", "content": 'S\nReply JSON schema:\n{"type":"object"}'},
+                                    {"role": "user", "content": "U"}]
     assert payload["response_format"] == {"type": "json_schema", "json_schema": {
         "name": "reply", "schema": {"type": "object"}, "strict": True}}
+
+
+def test_a_hidden_reply_schema_constrains_without_being_shown_and_is_counted_as_sent(monkeypatch):
+    # Grounding and resolution state their reply's shape: their schema constrains decoding but is not shown, and
+    # /tokenize renders exactly the messages the request sends.
+    sent = []
+    body = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+    monkeypatch.setattr(llm.requests, "post", lambda url, **kwargs: sent.append(kwargs["json"]) or response(200, body))
+    chat = OpenAIChat(url="http://server/v1/chat/completions", model="m", timeout=5.0)
+    schema = {"type": "object", "properties": {"C1": {"type": "string", "enum": ["E1", "NONE"]}},
+              "required": ["C1"], "additionalProperties": False, "x-free-hidden": True}
+    chat.complete(system="S", user="U", schema=schema)
+    payload, = sent
+    assert payload["messages"] == [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+    shown = {key: value for key, value in schema.items() if key != "x-free-hidden"}
+    assert payload["response_format"]["json_schema"]["schema"] == shown
+    assert chat.tokenize_body(system="S", user="U", schema=schema)["messages"] == payload["messages"]
 
 
 def test_a_server_that_says_it_lacks_structured_output_is_asked_again_and_both_attempts_are_kept(monkeypatch):
@@ -62,6 +80,7 @@ def test_a_server_that_says_it_lacks_structured_output_is_asked_again_and_both_a
     reply = OpenAIChat(url="http://server", model="m").complete(system="S", user="U", schema={"type": "object"})
     assert reply.text == "{}" and reply.input_tokens is None
     assert "response_format" in sent[0] and "response_format" not in sent[1]
+    assert sent[1]["messages"] == sent[0]["messages"]  # fallback keeps the full reply shape visible
     assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
     assert len(reply.attempts) == 1 and "not supported" in reply.attempts[0]
 
@@ -85,17 +104,41 @@ def test_a_call_may_set_its_own_output_allowance(monkeypatch):
     assert [payload["max_tokens"] for payload in sent] == [1024, 8192]
 
 
-def test_the_request_to_count_renders_the_same_template_as_the_request_sent(monkeypatch):
+@pytest.mark.parametrize("schema", [None, {"type": "object"}])
+def test_the_request_to_count_renders_the_same_template_as_the_request_sent(monkeypatch, schema):
     """The token budget counts on vLLM's /tokenize; any template switch the call sends changes the rendered prompt,
     so the body to count carries the same messages and switches."""
     sent = []
     body = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
     monkeypatch.setattr(llm.requests, "post", lambda url, **kwargs: sent.append(kwargs["json"]) or response(200, body))
     chat = OpenAIChat(url="http://server/v1/chat/completions", model="m")
-    chat.complete(system="S", user="U", schema={"type": "object"})
-    counted = chat.tokenize_body(system="S", user="U", schema={"type": "object"})
+    chat.complete(system="S", user="U", schema=schema)
+    counted = chat.tokenize_body(system="S", user="U", schema=schema)
     assert counted == {"model": "m", "add_generation_prompt": True, "messages": sent[0]["messages"],
                        "chat_template_kwargs": sent[0]["chat_template_kwargs"]}
+    if schema is None:
+        assert sent[0]["messages"] == [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+
+
+def test_undescribed_fields_and_nested_reply_shapes_are_visible_with_normal_and_bounded_decoding(monkeypatch):
+    nodes = [Node(id="site", name="site", type="verbatim-string"),
+             Node(id="finds", name="finds", type="array", children=[
+                 Node(id="kind", name="kind", type="string", allowed_values=["pottery", "metal"])])]
+    schema = candidates_schema(nodes)
+    chat = OpenAIChat(model="m")
+    monkeypatch.setattr(llm, "bounded_grammar", lambda schema, limit: "GRAMMAR")
+    normal = chat.request_body(system="Read the record.", user="Source", schema=schema)
+    recovered = bounded(chat, 16).request_body(system="Read the record.", user="Source", schema=schema)
+    counted = chat.tokenize_body(system="Read the record.", user="Source", schema=schema)
+    assert normal["messages"] == recovered["messages"] == counted["messages"]
+    prefix, rendered = normal["messages"][0]["content"].split("\nReply JSON schema:\n")
+    assert prefix == "Read the record."
+    shown = json.loads(rendered)
+    assert shown == normal["response_format"]["json_schema"]["schema"]
+    assert shown["required"] == ["site", "finds"]
+    assert shown["properties"]["site"]["properties"]["value"]["type"] == ["string", "null"]
+    assert shown["properties"]["finds"]["items"]["properties"]["kind"]["properties"]["value"]["enum"] == [
+        "pottery", "metal", None]
 
 
 def test_a_failing_server_raises_the_http_error(monkeypatch):
@@ -112,6 +155,26 @@ def test_parse_json_strips_thinking_and_fences(text):
 def test_parse_json_names_the_reply_it_could_not_read():
     with pytest.raises(ModelOutputError, match="did not return JSON"):
         parse_json("Sure! Here is the data")
+
+
+@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "1e400",
+                                   r'"\ud800"', r'{"\udfff": 1}', r'["\ud800"]'])
+def test_parse_json_rejects_non_finite_numbers_and_unpaired_surrogates(text):
+    with pytest.raises(ModelOutputError, match="did not return JSON"):
+        parse_json(text)
+
+
+def test_parse_json_preserves_a_supplementary_character():
+    assert parse_json(r'"\ud83d\ude00"') == "😀"
+
+
+def test_parse_json_reports_a_decoder_recursion_error_as_a_model_error(monkeypatch):
+    def too_deep(*args, **kwargs):
+        raise RecursionError("nesting exceeds the decoder limit")
+
+    monkeypatch.setattr(llm.json, "loads", too_deep)
+    with pytest.raises(ModelOutputError, match="did not return JSON"):
+        parse_json("[]")
 
 
 def test_the_settings_come_from_the_environment():
@@ -232,11 +295,6 @@ def test_the_template_follows_the_shape_of_the_schema():
         "place": {"zone": "integer"}}
 
 
-def test_a_grounded_candidate_asks_for_its_quote_and_key_verbatim():
-    candidate = candidate_schema(Node(id="m", name="mbl_old", type="integer"))
-    assert nuextract_template({"type": "object", "properties": {"mbl_old": candidate}}) == {"mbl_old": {
-        "value": "integer", "quote": "verbatim-string", "key": "verbatim-string",
-        "provenance": ["token", "positional"]}}
 
 
 @pytest.mark.parametrize("schema", [{"type": ["string", "number"]}, {"type": "string", "enum": ["only"]},

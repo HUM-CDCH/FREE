@@ -21,6 +21,11 @@ import {
   expectOperableInViewport,
   REQUIRED_VIEWPORTS,
 } from './accessibility.js'
+/** A project batch read (`latest=1`): with no Extraction run alone, each member is its document's newest. */
+const projectRead = (batchExtractions: readonly { members: readonly { extractionId: string }[] }[]) => ({
+  batchExtractions, latestExtractions: [], reviewedExtractions: [],
+  newestExtractionIds: batchExtractions.flatMap((batch) => batch.members.map((member) => member.extractionId)),
+})
 
 const sourcePdf = fileURLToPath(
   new URL('./fixtures/Beretning_Elmbrooke_8_13.pdf', import.meta.url),
@@ -152,7 +157,7 @@ const base: NavigationStore = {
         revisionNumber: 2,
         createdAt: document.createdAt,
       },
-      annotationSet: null,
+
       extractionSchema: null,
     }
   },
@@ -916,7 +921,58 @@ test.describe('rail navigation', () => {
     ).toBeVisible()
   })
 
-  test('deep-links every Project resource tab and the open Batch Extraction', async ({
+  test('says where the workflow stands, leaves the approval to the chat, and keeps a running batch visible', async ({ page }) => {
+    const CURRENT = '00000000-0000-4000-8000-0000000001c2'
+    const OLD = '00000000-0000-4000-8000-0000000001c1'
+    let currentPilotReviewed = false
+    let running = false
+    await stubStudio(page, { store: railStore({
+      async listProjectContexts() {
+        const seed = seedOf(ELMBROOKE)!
+        return [{ ...summary(seed), sourceDocumentCount: seed.sourceDocuments.length,
+          summary: { ...emptyProjectContextActivitySummary(summary(seed).createdAt),
+            phase: 'approve', currentSchemaRevisionId: CURRENT, schemaStabilised: false,
+            currentSchemaRevisionReviewed: currentPilotReviewed, pendingExtractionSourceDocumentCount: seed.sourceDocuments.length,
+            extractionCount: 1, extractedSourceDocumentCount: 1, reviewedSourceDocumentCount: 1,
+            runningBatch: running ? { batchExtractionId: '00000000-0000-4000-8000-0000000000b1', completedMemberCount: 0, memberCount: 2 } : null,
+          },
+        }]
+      },
+    }) })
+    const pilot = (revisionId: string, revisionNumber: number) => batchExtractionSchema.parse({
+      batchExtractionId: revisionId, projectContextId: ELMBROOKE, schemaRevisionId: revisionId,
+      extractionSchemaId: '00000000-0000-4000-8000-0000000001c3', extractionSchemaName: 'Places',
+      schemaRevisionNumber: revisionNumber, strategy: 'ARTICLE', executionStatus: 'COMPLETED',
+      createdAt: '2026-08-14T10:42:00.000Z', trial: true,
+      members: [{ extractionId: '00000000-0000-4000-8000-0000000001c4', sourceDocumentId: BERETNING,
+        sourceRepresentationRevisionId: REPRESENTATIONS[BERETNING], executionStatus: 'COMPLETED',
+        completed: true, reviewable: true, missingCount: 0, currentReview: { snapshotVersion: 1, feedbackVersion: 0,
+          createdAt: '2026-08-14T11:00:00.000Z', schemaRevisionId: revisionId },
+      }],
+    })
+    await page.route('**/api/extraction-schemas**', (route) => route.fulfill({ json: { extractionSchemas: [] } }))
+    await page.route('**/api/batch-schema-suggestions**', (route) => route.fulfill({ json: { batchSchemaSuggestions: [] } }))
+    await page.route('**/api/batch-extractions**', (route) => route.fulfill({ json: {
+      batchExtractions: currentPilotReviewed ? [pilot(OLD, 1), pilot(CURRENT, 2)] : [pilot(OLD, 1)],
+    } }))
+
+    await gotoAuthenticated(page, `/projects/${ELMBROOKE}`)
+    const status = projectPage(page).getByRole('region', { name: 'Project status' })
+    // Only the old revision was piloted: the chat's next step pilots the current one; nothing here leads or approves.
+    await expect(status).toContainText('Next in the chat: Try the revised template on a few documents')
+    await expect(projectPage(page).getByRole('button', { name: /Approve|^Next:/ })).toHaveCount(0)
+
+    currentPilotReviewed = true
+    await page.reload()
+    await expect(status).toContainText('Next in the chat: Approve template')
+    await expect(projectPage(page).getByRole('button', { name: /Approve/ })).toHaveCount(0)
+
+    running = true
+    await page.reload()
+    await expect(status).toContainText('Extraction running · 0/2')
+  })
+
+  test('deep-links every folded Project section and the open Batch Extraction', async ({
     page,
   }) => {
     await stubStudio(page)
@@ -931,6 +987,7 @@ test.describe('rail navigation', () => {
       strategy: 'ARTICLE',
       executionStatus: 'COMPLETED',
       createdAt: '2026-08-14T10:42:00.000Z',
+      trial: true,
       members: [
         {
           extractionId: '00000000-0000-4000-8000-0000000001b4',
@@ -938,6 +995,7 @@ test.describe('rail navigation', () => {
           sourceRepresentationRevisionId: REPRESENTATIONS[BERETNING],
           executionStatus: 'COMPLETED',
           reviewable: false,
+          missingCount: 0,
           completed: true,
           currentReview: null,
         },
@@ -952,30 +1010,30 @@ test.describe('rail navigation', () => {
       route.fulfill({ json: { batchSchemaSuggestions: [] } }),
     )
     await page.route('**/api/schema-revisions/**', (route) =>
-      route.fulfill({ status: 404, json: { error: { code: 'not_found', message: 'No Schema Revision.' } } }),
+      route.fulfill({ status: 404, json: { error: { code: 'not_found', message: 'No Template Revision.' } } }),
     )
     await page.route('**/api/batch-extractions**', (route) =>
-      route.fulfill({ json: { batchExtractions: [batchExtraction] } }),
+      route.fulfill({ json: projectRead([batchExtraction]) }),
     )
 
-    // A deep link opens the tab it names, and a refresh keeps it.
+    // A deep link opens the section it names, and a refresh keeps it.
     await gotoAuthenticated(page, `/projects/${ELMBROOKE}/schemas`)
-    const tab = (name: string) =>
-      projectPage(page).getByRole('tab', { name, exact: true })
-    await expect(tab('Schemas')).toHaveAttribute('aria-selected', 'true')
-    await expect(projectPage(page).getByRole('heading', { name: 'Build your schema from a document' })).toBeVisible()
+    const section = (name: string) =>
+      projectPage(page).getByRole('button', { name, exact: true })
+    await expect(section('Template')).toHaveAttribute('aria-expanded', 'true')
+    await expect(projectPage(page).getByRole('heading', { name: 'Your templates', exact: true })).toBeVisible()
     await page.reload()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}/schemas`)
-    await expect(tab('Schemas')).toHaveAttribute('aria-selected', 'true')
+    await expect(section('Template')).toHaveAttribute('aria-expanded', 'true')
 
-    // Sources is the page's entry, so it keeps the bare Project Context path.
-    await tab('Sources').click()
+    // The documents are the page's entry, so folding a section keeps the bare Project Context path.
+    await section('Template').click()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}`)
-    await tab('Extractions').click()
+    await section('Runs & exports').click()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}/extractions`)
 
     // The opened Batch Extraction is routed too, so it is linkable on its own.
-    await projectPage(page).getByText('Places · Schema Revision 1').click()
+    await projectPage(page).getByText('Places · Template Revision 1').click()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}/extractions/${BATCH}`)
     const members = projectPage(page).getByRole('list', {
       name: 'Batch Extraction members',
@@ -984,16 +1042,16 @@ test.describe('rail navigation', () => {
     await page.reload()
     await expect(members).toBeVisible()
 
-    // Back undoes each step it took to get here, tab switches included.
+    // Back undoes each step it took to get here, sections opened and folded included.
     await page.goBack()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}/extractions`)
     await expect(members).toBeHidden()
     await page.goBack()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}`)
-    await expect(tab('Sources')).toHaveAttribute('aria-selected', 'true')
+    await expect(section('Runs & exports')).toHaveAttribute('aria-expanded', 'false')
     await page.goBack()
     await expect(page).toHaveURL(`/projects/${ELMBROOKE}/schemas`)
-    await expect(tab('Schemas')).toHaveAttribute('aria-selected', 'true')
+    await expect(section('Template')).toHaveAttribute('aria-expanded', 'true')
 
     // Sources' path is the bare one, so no other segment is routable.
     await gotoAuthenticated(page, `/projects/${ELMBROOKE}/sources`)
@@ -1041,6 +1099,30 @@ test.describe('rail navigation', () => {
     await expect(
       documentRow(page, 'Beretning_Elmbrooke_8_13.pdf'),
     ).toHaveAttribute('aria-current', 'page')
+  })
+
+  test('keeps distinct tab names during history navigation with a delayed reopen', async ({ page }) => {
+    const studio = await stubStudio(page)
+    const first = `/projects/${ELMBROOKE}/documents/${BERETNING}`
+    const second = `/projects/${ELMBROOKE}/documents/${FUNDLISTE}`
+
+    await gotoAuthenticated(page, first)
+    await expect(page.getByRole('tab', { name: /^Beretning_Elmbrooke_8_13.pdf/ })).toBeVisible()
+
+    const release = studio.hold(`source-documents/${FUNDLISTE}/reopen`)
+    await page.evaluate(path => {
+      history.pushState(null, '', path)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    }, second)
+
+    await expect.poll(() => studio.requests.some(path =>
+      path.includes(`source-documents/${FUNDLISTE}/reopen`))).toBe(true)
+    await expect(page.getByRole('tab')).toHaveCount(1)
+    release()
+    await expect(page.getByRole('tab', { name: /^Fundliste_Elmbrooke.pdf/ })).toBeVisible()
+    await expect(page.getByRole('tab', { name: /^Beretning_Elmbrooke_8_13.pdf/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Close Fundliste_Elmbrooke.pdf' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Close Beretning_Elmbrooke_8_13.pdf' })).toBeVisible()
   })
 
   test('a superseded reopen is aborted and never paints over the winning route', async ({

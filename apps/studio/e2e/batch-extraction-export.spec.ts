@@ -8,6 +8,7 @@ import {
 import { createGetExtractionSchemas } from '../api/extraction_schemas.js'
 import { createGetProjectContexts } from '../api/project_contexts.js'
 import { createSchemaRevisionHandlers } from '../api/schema_revisions.js'
+import type { BatchExtraction } from '../shared/batchExtraction.contract.js'
 import { gotoAuthenticated } from './auth.js'
 import { emulateBrowserZoom200 } from './accessibility.js'
 
@@ -37,38 +38,6 @@ const schemaTree = {
   ],
 }
 
-function readySuggestionDto(
-  draft = schemaTree,
-  draftVersion = 0,
-) {
-  return {
-    batchSchemaSuggestionId: '74000000-0000-4000-8008-000000000001',
-    projectContextId: id.project,
-    selectionKey: 'a'.repeat(64),
-    attempt: 1,
-    executionStatus: 'COMPLETED',
-    phase: 'READY',
-    sourceKind: 'DOCUMENTS',
-    columnFieldMapping: null,
-    projectSpreadsheetVersionId: null,
-    proposal: schemaTree,
-    sourceCoverage: null,
-    draft,
-    draftVersion,
-    failure: null,
-    confirmedSchemaRevisionId: null,
-    batchExtractionId: null,
-    createdAt: '2026-08-19T10:00:00.000Z',
-    sources: [
-      [id.beretning, id.beretningRevision],
-      [id.fundliste, id.fundlisteRevision],
-    ].map(([sourceDocumentId, sourceRepresentationRevisionId]) => ({
-      sourceDocumentId,
-      sourceRepresentationRevisionId,
-    })),
-  }
-}
-
 const at = (minute: number) => new Date(`2026-08-19T10:${String(minute).padStart(2, '0')}:00.000Z`)
 
 type StudioStore = Pick<
@@ -81,7 +50,7 @@ type StudioStore = Pick<
   | 'initializeSchemaRevision'
   | 'appendSchemaRevision'
 >
-function batchDto(batch: BatchExtractionSnapshot) {
+function batchDto(batch: BatchExtractionSnapshot): BatchExtraction {
   return {
     batchExtractionId: batch.batchExtractionId,
     projectContextId: batch.projectContextId,
@@ -92,6 +61,7 @@ function batchDto(batch: BatchExtractionSnapshot) {
     strategy: batch.strategy,
     executionStatus: batch.executionStatus,
     createdAt: batch.createdAt.toISOString(),
+    trial: batch.trial,
     members: batch.members.map((member) => ({
       sourceDocumentId: member.sourceDocumentId,
       sourceRepresentationRevisionId:
@@ -99,6 +69,7 @@ function batchDto(batch: BatchExtractionSnapshot) {
       executionStatus: member.executionStatus,
       extractionId: member.extractionId,
       reviewable: member.reviewable,
+      missingCount: member.missingCount,
       completed: member.completed,
       currentReview: member.currentReview && { ...member.currentReview, createdAt: member.currentReview.createdAt.toISOString() },
     })),
@@ -189,6 +160,7 @@ function batchFixture(nested = false): {
     executionStatus: finished ? ('COMPLETED' as const) : ('QUEUED' as const),
     extractionId,
     reviewable: finished,
+    missingCount: 0,
     completed: finished,
     currentReview: null,
   })
@@ -203,6 +175,7 @@ function batchFixture(nested = false): {
     strategy: 'ARTICLE',
     executionStatus: finished ? 'COMPLETED' : 'QUEUED',
     createdAt: at(42),
+    trial: false,
     members: [
       member(id.beretning, id.beretningRevision, id.beretningExtraction, finished),
       member(id.fundliste, id.fundlisteRevision, id.fundlisteExtraction, finished),
@@ -288,7 +261,6 @@ function batchFixture(nested = false): {
     runSingle: unsupported,
     readExtractionAttempt: unsupported,
     readDocumentExtractions: unsupported,
-    scheduleSuggestedBatch: unsupported,
     stabiliseSchemaRevision: unsupported,
     async scheduleBatch() {
       batch = { batchExtractionId: crypto.randomUUID() } as BatchExtractionSnapshot
@@ -356,74 +328,32 @@ async function stubStudio(page: Page, nested = false): Promise<void> {
   )
 }
 
-const panel = (page: Page) => page.getByRole('tabpanel', { name: 'Extractions' })
+const panel = (page: Page) => page.getByRole('region', { name: 'Runs & exports' })
 
 /**
- * Opens the Extractions tab with the Project Context's Source Documents already
- * read, which is what the panel offers a new Batch Extraction over.
+ * Opens the Runs & exports section with the Project Context's Source Documents
+ * already read, which is what the panel offers a new Batch Extraction over.
  */
 async function openExtractions(page: Page): Promise<void> {
   await gotoAuthenticated(page, `/projects/${id.project}`)
   const project = page.getByRole('region', { name: 'Project' })
   for (const name of Object.values(documentName))
     await expect(project.getByText(name, { exact: true })).toBeVisible()
-  await page.getByRole('tab', { name: 'Extractions' }).click()
+  await project.getByRole('button', { name: 'Runs & exports', exact: true }).click()
 }
 
 /** The prepare screen, over every Source Document in the Project Context. */
 async function prepareBatch(page: Page): Promise<void> {
-  await panel(page).getByRole('button', { name: 'New Batch Extraction' }).click()
+  await panel(page).getByRole('button', { name: 'Custom Batch Extraction' }).click()
   await expect(panel(page).getByText('2 selected')).toBeVisible()
-}
-
-async function stubSharedSuggestionDraft(
-  page: Page,
-  shared: { suggestion: ReturnType<typeof readySuggestionDto> },
-): Promise<void> {
-  await page.route('**/api/batch-schema-suggestions**', async (route) => {
-    const request = route.request()
-    const path = new URL(request.url()).pathname
-    if (request.method() === 'GET')
-      return route.fulfill({
-        json: path.endsWith('/api/batch-schema-suggestions')
-          ? { batchSchemaSuggestions: [shared.suggestion] }
-          : { batchSchemaSuggestion: shared.suggestion },
-      })
-    if (request.method() === 'PATCH' && path.endsWith('/draft')) {
-      const body = request.postDataJSON() as {
-        expectedDraftVersion: number
-        recordDescription: string
-        schemaNodes: typeof schemaTree.schemaNodes
-      }
-      if (body.expectedDraftVersion !== shared.suggestion.draftVersion)
-        return route.fulfill({
-          status: 409,
-          json: {
-            error: {
-              code: 'draft_conflict',
-              message: 'The saved suggestion draft changed in another tab.',
-            },
-          },
-        })
-      shared.suggestion = readySuggestionDto(
-        {
-          recordDescription: body.recordDescription,
-          schemaNodes: body.schemaNodes,
-        },
-        body.expectedDraftVersion + 1,
-      )
-      return route.fulfill({
-        json: { batchSchemaSuggestion: shared.suggestion },
-      })
-    }
-    return route.fulfill({ status: 405, body: 'Method not allowed' })
-  })
 }
 
 async function expectBatchRunClearOfSession(page: Page): Promise<void> {
   const run = panel(page).getByRole('button', {
     name: 'Run 2 Source Documents',
   })
+  // The loading Run is replaced by PreparedTemplate once its revision and settings arrive.
+  await expect(run).toBeEnabled()
   await run.scrollIntoViewIfNeeded()
   const scrollRegion = page
     .getByRole('region', { name: 'Project' })
@@ -516,54 +446,9 @@ for (const key of ['Enter', 'Space'] as const) {
     })
     await expect(
       panel(page).getByRole('button', {
-        name: /Places · Schema Revision 4/,
+        name: /Places · Template Revision 4/,
       }),
     ).toBeVisible()
     expect(runRequests).toHaveLength(1)
   })
 }
-
-test('two tabs expose and recover a durable Batch Schema Suggestion draft conflict @deterministic', async ({
-  page,
-  context,
-}) => {
-  const shared = { suggestion: readySuggestionDto() }
-  const otherPage = await context.newPage()
-  for (const candidate of [page, otherPage]) {
-    await stubStudio(candidate)
-    await stubSharedSuggestionDraft(candidate, shared)
-    await openExtractions(candidate)
-    await prepareBatch(candidate)
-    await candidate
-      .getByRole('combobox', { name: 'Extraction Schema', exact: true })
-      .selectOption('__suggest_common_fields__')
-    await expect(candidate.getByText('place', { exact: true })).toBeVisible()
-  }
-
-  const firstSuggestion = page.getByLabel('Suggested common fields')
-  // A row's actions show, and take the pointer, on hover (§6).
-  await firstSuggestion.getByRole('listitem', { name: 'place' }).hover()
-  await firstSuggestion.getByRole('button', { name: 'Edit place', exact: true }).click()
-  await firstSuggestion.getByPlaceholder('field_name').fill('city')
-  await firstSuggestion.getByRole('button', { name: 'Save' }).click()
-  await expect.poll(() => shared.suggestion.draftVersion).toBe(1)
-
-  const secondSuggestion = otherPage.getByLabel('Suggested common fields')
-  await secondSuggestion.getByRole('listitem', { name: 'place' }).hover()
-  await secondSuggestion.getByRole('button', { name: 'Edit place', exact: true }).click()
-  await secondSuggestion.getByPlaceholder('field_name').fill('town')
-  await secondSuggestion.getByRole('button', { name: 'Save' }).click()
-  await expect(
-    otherPage.getByText('This draft changed in another tab.'),
-  ).toBeVisible()
-  await expect(
-    otherPage.getByRole('button', { name: 'Run 2 Source Documents' }),
-  ).toBeDisabled()
-
-  await otherPage.getByRole('button', { name: 'Reload saved draft' }).click()
-  await expect(secondSuggestion.getByText('city', { exact: true })).toBeVisible()
-  await expect(secondSuggestion.getByText('town', { exact: true })).toHaveCount(0)
-  await expect(
-    otherPage.getByRole('button', { name: 'Run 2 Source Documents' }),
-  ).toBeEnabled()
-})

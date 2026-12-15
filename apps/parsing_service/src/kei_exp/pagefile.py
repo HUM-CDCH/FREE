@@ -42,7 +42,7 @@ class _Base(BaseModel):
 class CropResult(_Base):
     """What came back for one Crop of the cut."""
     crop: int                          # input ordinal of the crop, unique across the run
-    kind: str                          # regions.Region: page | column | band | figure
+    kind: str                          # regions.Region: page | column | band | figure | text
     order: int                         # reading order within the unit; restarts per unit
     bbox_pt: PointBox                  # on the PDF page
     ink: float | None
@@ -115,8 +115,8 @@ class PageSegment(_Base):
     """One immutable piece of evidence on the PDF page; frozen, since spans index its text."""
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
     text: str                          # plain text; spans count code points; never rewritten
-    html: str | None                   # the block's HTML (tables verbatim): Surya's, or Docling's item on a native
-                                       # page; None for a segment covering a whole input
+    html: str | None                   # Surya block or Docling item (native or DocLang), tables verbatim
+                                       # None for a segment covering a whole input
     markdown: str | None               # the transcriber's own Markdown of a whole input; None for a block
     label: str
     confidence: float | None
@@ -129,7 +129,7 @@ class PageSegment(_Base):
     bbox_pt: PointBox                                   # derived through the image's transform and the unit's placement
     extent: Literal["block", "input"]  # block: the engine's box of one block; input: the whole input, the transcriber
                                        # returned no boxes, and bbox_pt is the input's extent, deliberately coarse
-    table: PageTable | None = None      # absent on version 4; cells refine, never replace, this segment
+    table: PageTable | None = None      # cells refine, never replace, this segment
     # A block printed in several places on its page (a native paragraph Docling merged across a column break): every
     # box in reading order, bbox_pt the first. Absent for a block in one place, and before native text rules 3.
     boxes_pt: tuple[PointBox, ...] | None = Field(default=None, exclude_if=lambda value: value is None)

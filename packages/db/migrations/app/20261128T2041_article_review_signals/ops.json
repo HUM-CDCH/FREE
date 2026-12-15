@@ -1,0 +1,29 @@
+[
+  {
+    "id": "extraction-runtime.article-review-signals",
+    "invariantId": "extraction-runtime.article-review-signals",
+    "label": "Admit completed Article publications to the Review assessment alongside Catalog",
+    "operationClass": "data",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "extraction_runtime",
+        "objectType": "function",
+        "name": "enqueue_review_assessment"
+      }
+    },
+    "precheck": [],
+    "execute": [
+      {
+        "description": "admit both extraction strategies to staging and final publication",
+        "sql": "-- Only a future completed publication enqueues an assessment for either strategy.\nCREATE OR REPLACE FUNCTION extraction_runtime.enqueue_review_assessment() RETURNS trigger\nLANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$\nBEGIN\n  IF NEW.coverage #> '{finalizedAttempt,complete}' = 'true'::jsonb AND EXISTS (\n      SELECT FROM extraction_runtime.head WHERE id=NEW.\"extractionId\" AND strategy IN ('ARTICLE','CATALOG') AND NOT deleted) THEN\n    INSERT INTO extraction_runtime.\"reviewJob\" (\"snapshotId\",state) VALUES (NEW.id,'pending');\n  END IF;\n  RETURN NEW;\nEND $$;\n\nCREATE OR REPLACE FUNCTION extraction_runtime.stage_review_tokens(p_extraction uuid,p_attempt uuid,epoch integer,\n  p_snapshot uuid,rows jsonb) RETURNS boolean\nLANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$\nDECLARE h extraction_runtime.head;\nBEGIN\n  h := extraction_runtime.authorized(p_extraction,p_attempt,epoch);\n  IF h.strategy NOT IN ('ARTICLE','CATALOG') OR p_snapshot IS NULL OR jsonb_typeof(rows) IS DISTINCT FROM 'array' THEN\n    RAISE EXCEPTION 'invalid token assessment stage' USING ERRCODE='22023';\n  END IF;\n  -- Each cited checkpoint belongs to this Extraction and its immutable input. The producer\n  -- already matched the token ranges; a display string cannot authorize a cross-run reference.\n  IF EXISTS (SELECT FROM jsonb_array_elements(rows) r WHERE jsonb_typeof(r->'path') IS DISTINCT FROM 'array'\n      OR jsonb_typeof(r->'valueId') IS DISTINCT FROM 'string' OR NOT (r ? 'modelValue')\n      OR jsonb_typeof(r->'sources') IS DISTINCT FROM 'array'\n      OR (jsonb_typeof(r->'score')='number' AND r->'sources'='[]'::jsonb))\n    OR EXISTS (SELECT FROM jsonb_array_elements(rows) r, jsonb_array_elements(r->'sources') source\n      WHERE NOT EXISTS (SELECT FROM extraction_runtime.capture c JOIN extraction_runtime.checkpoint k ON k.id=c.id\n        WHERE c.\"extractionId\"=p_extraction AND c.id=(source->>'captureId')::uuid AND k.\"inputDigest\"=source->>'inputDigest')) THEN\n    RAISE EXCEPTION 'invalid token assessment origin' USING ERRCODE='22023';\n  END IF;\n  -- Idempotent staging may be replayed even after publication. First-time staging may never\n  -- change the inputs of a snapshot that is already visible.\n  IF EXISTS (SELECT FROM extraction_runtime.\"reviewTokenStage\" WHERE \"attemptId\"=p_attempt AND \"snapshotId\"=p_snapshot AND signals=rows) THEN\n    RETURN true;\n  END IF;\n  IF EXISTS (SELECT FROM extraction_runtime.snapshot WHERE id=p_snapshot) THEN\n    -- An older worker may already have published this attempt's final without a stage.\n    -- Its replay acknowledges the publication without adding inputs to a visible snapshot.\n    IF NOT EXISTS (SELECT FROM extraction_runtime.\"reviewTokenStage\" WHERE \"attemptId\"=p_attempt AND \"snapshotId\"=p_snapshot)\n      AND EXISTS (SELECT FROM extraction_runtime.snapshot s WHERE s.id=p_snapshot AND s.\"extractionId\"=p_extraction\n        AND s.\"selectionId\"=h.\"selectionId\"\n        AND s.coverage->'finalizedAttempt' @> jsonb_build_object('attemptId',p_attempt,'selectionId',h.\"selectionId\",'generation',h.generation)\n        AND jsonb_typeof(s.coverage#>'{finalizedAttempt,complete}')='boolean') THEN\n      RETURN true;\n    END IF;\n    RAISE EXCEPTION 'token stage must precede publication' USING ERRCODE='55000';\n  END IF;\n  INSERT INTO extraction_runtime.\"reviewTokenStage\" (\"attemptId\",\"snapshotId\",signals) VALUES (p_attempt,p_snapshot,rows);\n  RETURN true;\nEND $$;\n"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "both assessment routines support Article and the snapshot trigger remains enabled",
+        "sql": "SELECT\n        strpos(pg_get_functiondef('extraction_runtime.stage_review_tokens(uuid,uuid,integer,uuid,jsonb)'::regprocedure),'ARTICLE')>0\n        AND strpos(pg_get_functiondef('extraction_runtime.enqueue_review_assessment()'::regprocedure),'ARTICLE')>0\n        AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='extraction_runtime.snapshot'::regclass AND tgname='enqueue_review' AND tgenabled='O') AS ok"
+      }
+    ]
+  }
+]

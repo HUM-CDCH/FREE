@@ -6,7 +6,11 @@ function sameNode(left: SchemaNode, right: SchemaNode): boolean {
     left.name !== right.name ||
     left.type !== right.type ||
     left.description !== right.description ||
+    left.descriptionSource !== right.descriptionSource ||
     left.valueSource !== right.valueSource ||
+    left.evidencePolicy !== right.evidencePolicy ||
+    left.calculation !== right.calculation ||
+    left.recordIdentity !== right.recordIdentity ||
     left.itemType !== right.itemType
   )
     return false

@@ -9,6 +9,9 @@ import {
 import { json, parseTemperature } from './_http.js'
 import { awaitOperation, startOrJoinOperation, type ModelOperationClient } from './_model_operation.js'
 import {
+  formChatHistory,
+  formChatOffer,
+  formChatWhere,
   formContextIdentity,
   loadOwnedSchemaRevision,
   ownedSourceScope,
@@ -22,6 +25,11 @@ const FIELDS = [
   'schema_revision_id',
   'operation_id',
   'instruction',
+  'history',
+  'offer',
+  'view',
+  'results',
+  'direct',
   'temperature',
 ] as const
 
@@ -58,6 +66,7 @@ export function createPostEditSchema(
       const source = sourceRepresentationRevisionId === null
         ? null
         : { sourceRepresentationRevisionId, ...(await ownedSourceScope(store, projectContextId, sourceRepresentationRevisionId)) }
+      const where = formChatWhere(form)
       const input: SchemaEditInput = {
         operationId,
         owner: store.researcherAccountId,
@@ -66,6 +75,12 @@ export function createPostEditSchema(
         baseSchemaRevisionId: schemaRevisionId,
         sourceRepresentationRevisionId,
         instruction: instruction.trim(),
+        history: formChatHistory(form),
+        offer: formChatOffer(form),
+        // Where the message was said (ADR 0040): only when the page names it.
+        ...(where ? { where } : {}),
+        // A template change the chat already decided on (ADR 0037): proposed as it is, never read as a message first.
+        ...(form.get('direct') === 'true' ? { direct: true } : {}),
         temperature,
       }
       const workflowID = `edit:${operationId}`

@@ -74,6 +74,7 @@ def serve(slot_name: str, database_url: str, *, until: Callable[[], None] = _unt
         logger.info("slot %s taken by pid %s", slot_name, os.getpid())
         import kei_exp.workflows.registered  # noqa: F401 - every workflow is registered before launch
         from kei_exp.workflows.durable_extract import configure, close_coordination
+        from kei_exp.workflows.review import consuming
         # DBOS launch can recover native calls. Coordination must be ready first.
         # Every exit keeps the slot until the process ends, even if cleanup fails.
         try:
@@ -90,7 +91,8 @@ def serve(slot_name: str, database_url: str, *, until: Callable[[], None] = _unt
             DBOS.launch()
             config.register_queues()
             logger.info("kei worker %s serving", config.executor_id(slot_name))
-            until()
+            with consuming():
+                until()
             DBOS.destroy()
         except BaseException as error:  # noqa: BLE001 - an interrupt must not release the slot before process exit
             try:

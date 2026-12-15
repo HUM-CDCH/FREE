@@ -1,0 +1,113 @@
+{
+  "result_version": 5,
+  "generation": "20261129T211628.605433Z-8030c49d",
+  "digest": "0cb8c7622f78508594af9f1545ce2e4045e4f1e935fb906c1c99e495b3fcbff4",
+  "fingerprint": "500b71d09221aa7dbc7ccf80c9bf50c54014496b9199ec0dc32c00e30584e9d8",
+  "recipe": {
+    "result_version": 5,
+    "source_sha256": "56f063dd842f28e9e97f4fdb96ed9508c9cbe20e336a2f825f65f29ddccfedbc",
+    "ingest_digest": null,
+    "transcriber": "native",
+    "model": null,
+    "repo": null,
+    "cut": "none",
+    "crop_dpi": null,
+    "layout_model": null,
+    "page_source": "pdf",
+    "pages_requested": null,
+    "max_image_size": null,
+    "max_output_tokens": null,
+    "record": null,
+    "versions": {
+      "docling": "2.127.0",
+      "surya-ocr": "0.22.1",
+      "pypdfium2": "5.13.0",
+      "pillow": "10.4.0"
+    },
+    "text_rules": 7
+  },
+  "source_name": "long-contradiction.pdf",
+  "page_count": 17,
+  "effective": {
+    "max_size": null,
+    "scale": 1.0
+  },
+  "started": "2026-11-29T21:16:18.297541+00:00",
+  "seconds": 10.306158834137022,
+  "status": "success",
+  "incomplete": null,
+  "pages": {
+    "1": {
+      "sha256": "a9a15fe2648ddd8b46c04884ff6c36b99f5e9d19903675611f8de70ec8e6d6ec",
+      "complete": true
+    },
+    "2": {
+      "sha256": "5bb1d0ad7462273cafb19b6f8e6c8fab53d0c92dd98b47b13ef0473143f77667",
+      "complete": true
+    },
+    "3": {
+      "sha256": "5e337f05da06531b3cc24306fbdef5938d441a89291af62bfb7a837909500783",
+      "complete": true
+    },
+    "4": {
+      "sha256": "f51e559b350f14a86c8dfe43114c29df25244a08bdb67ddc5eb67668c1f168bd",
+      "complete": true
+    },
+    "5": {
+      "sha256": "793e8956cfd48c64d5716c98cba0b5bb885825f6b2625ef814eb9c12aeffdd5d",
+      "complete": true
+    },
+    "6": {
+      "sha256": "0549d37243ffd969c297cf02b3b5a6f449655c791c68871d45218b295085e2b4",
+      "complete": true
+    },
+    "7": {
+      "sha256": "2eab4ba6136f0c16aeb5da340b6396c403512d8ef0053b06b457cf1a5d52cb8e",
+      "complete": true
+    },
+    "8": {
+      "sha256": "5fd75bbbb4a4d2d8a28dd1018369c3553288d7ab2020ec54c48e9cb3726d4555",
+      "complete": true
+    },
+    "9": {
+      "sha256": "623e9a35247cf4aea410f46fd41ea57c0a944df21dfbab6e1e951d6d658459ff",
+      "complete": true
+    },
+    "10": {
+      "sha256": "983f6d9b94f00ce68d3b568226d029d8a9e6d3fd4486b7635c12282fef782c72",
+      "complete": true
+    },
+    "11": {
+      "sha256": "496205c88852deee57c7e0c05b8e76c3d8803d39356e984695eef7b3582a175a",
+      "complete": true
+    },
+    "12": {
+      "sha256": "d0c41f0a5b6b58a6712ffbfce0a03580f641f3e0b9886fc371dafbde0b4a66a9",
+      "complete": true
+    },
+    "13": {
+      "sha256": "a90230c09af37aec4d399c22fa39aa6316a816657316221e6177381907a16ae2",
+      "complete": true
+    },
+    "14": {
+      "sha256": "e1ab0e8000e5791fa0514ed802d5e03fb63a2e7edb078452850a1c12de583bff",
+      "complete": true
+    },
+    "15": {
+      "sha256": "7cc5b9bb6d29ef04388322c1cc4971829bcb54f075e386606ea9767abe86e45c",
+      "complete": true
+    },
+    "16": {
+      "sha256": "b4bb0d4d6fa94993e71bf9f70b9ecb04bd9ff0933b88f832976674ee6cd2eca5",
+      "complete": true
+    },
+    "17": {
+      "sha256": "12d431cf99b1feba7d7139621cbcd05d32b6f4a689d3707c225de6b57a2fc02e",
+      "complete": true
+    }
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0
+  }
+}

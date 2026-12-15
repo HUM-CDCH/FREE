@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { ReprocessConflictError } from '../../../packages/db/src/project-store.js'
 import { REPROCESS_TERMINAL_HEADER } from '../shared/sourceDocumentReprocess.contract.js'
@@ -13,7 +13,8 @@ const HEAD = '44444444-4444-4444-8444-444444444444'
 const OWNER = '55555555-5555-4555-8555-555555555555'
 const DESCRIPTOR = { artifactReference: 'a'.repeat(64), artifactSha256: 'a'.repeat(64) }
 const BODY = { requestKey: KEY, expectedRepresentationId: HEAD, layout: 'pages' } as const
-const fingerprint = createHash('sha256').update(JSON.stringify([DOCUMENT, HEAD, 'pages'])).digest('hex')
+const fixtures = JSON.parse(readFileSync(new URL('../../../packages/contracts-fixtures/canonical.json', import.meta.url), 'utf8'))
+const fingerprint: string = fixtures.canonical['reprocess pages'].sha256
 const published = { sourceDocumentId: DOCUMENT, name: 'report.pdf', createdAt: new Date('2026-09-26T10:00:00Z'),
   sourceRepresentationId: '66666666-6666-4666-8666-666666666666', revisionNumber: 2, descriptor: DESCRIPTOR }
 const outcome: ReprocessOutcome = { ok: true, revision: {

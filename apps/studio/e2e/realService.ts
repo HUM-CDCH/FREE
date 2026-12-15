@@ -21,22 +21,14 @@ export function cataloguePdf(): Buffer {
   return textPdf([['Site catalogue', '1. Hill: pottery dated 1801.', '2. Valley: flint dated 1802.']])
 }
 
-/**
- * A numbered catalogue for the recipe path: a Kreis heading the entries inherit, and entry 32
- * continuing onto page 2, where its FA: value is printed. Docling joins the lines of one paragraph
- * with spaces, so two entries inside one segment are exercised by the service's unit fixtures and
- * the scanned catalogue, not by this native PDF.
- */
-export function numberedCataloguePdf(): Buffer {
-  return textPdf([['Kreis Heide', '31. Hill. FA: G.', '32. Valley.'], ['FA: EF.']])
-}
 
-export function textPdf(pages: string[][]): Buffer {
+
+export function textPdf(pages: string[][], layout: {fontSize?:number;lineHeight?:number} = {}): Buffer {
   const font = 3
   const pageObjects: string[] = []
   const kids: string[] = []
   for (const [index, texts] of pages.entries()) {
-    const stream = texts.map((text, line) => `BT /F1 16 Tf 72 ${680 - line * 180} Td (${text}) Tj ET\n`).join('')
+    const stream = texts.map((text, line) => `BT /F1 ${layout.fontSize??16} Tf 72 ${680 - line * (layout.lineHeight??180)} Td (${text}) Tj ET\n`).join('')
     const page = 4 + index * 2
     kids.push(`${page} 0 R`)
     pageObjects.push(
@@ -69,10 +61,18 @@ const DOCUMENT_INSTRUCTION = 'The document is the one object to extract:'
 /** Only the model boundary is scripted. Responses are derived from the real parser text in each prompt.
  *  `unansweredClaimValue`: the verifier leaves the claim whose value is this text unanswered, so the Parsing Service
  *  records it as not completed (`missing_claim`). */
-async function modelServer(options: { unansweredClaimValue?: string } = {}) {
+type ScriptedModelOptions = {
+  discoveryTokensPerRecord?: number
+  unansweredClaimValue?: string
+  articleReading?: (prompt: string) => Record<string, unknown>
+  articleGrounding?: (prompt: string) => Record<string, string>
+}
+
+async function modelServer(options: ScriptedModelOptions = {}) {
   let calls = 0
   const requests: unknown[] = []
   let holdNext = false
+  let holdPattern: RegExp | null = null
   let releaseHeld: (() => void) | null = null
   let held: Promise<void> | null = null
   const server = createServer(async (request, response) => {
@@ -84,7 +84,10 @@ async function modelServer(options: { unansweredClaimValue?: string } = {}) {
       const body = JSON.parse(bytes)
       // A verified count stands in for vLLM's /tokenize, and every completion reports the same count, as a
       // real server does: the recipe path refuses an endpoint whose counts it cannot verify.
-      const counted = body.messages.reduce((total: number, message: { content: string }) =>
+      // A test that holds a later discovery window needs its short fixture to span several windows.
+      const discoveryCost = options.discoveryTokensPerRecord && body.messages[0]?.content.startsWith('You find where records begin')
+        ? (body.messages.at(-1).content.match(/^\[L\d+[^\]]*\] \d+\. /gm)?.length ?? 0) * options.discoveryTokensPerRecord : 0
+      const counted = discoveryCost + body.messages.reduce((total: number, message: { content: string }) =>
         total + message.content.split(/\s+/).filter(Boolean).length, 0) + 7
       if (request.url === '/tokenize') {
         response.writeHead(200, { 'content-type': 'application/json' })
@@ -92,69 +95,74 @@ async function modelServer(options: { unansweredClaimValue?: string } = {}) {
         return
       }
       requests.push(body)
-      if (holdNext) {
+      const prompt: string = body.messages.at(-1).content
+      if (holdNext || holdPattern?.test(prompt)) {
         holdNext = false
+        holdPattern = null
         held = new Promise<void>((resolve) => { releaseHeld = resolve })
         await held
         held = null
         releaseHeld = null
       }
-      const prompt: string = body.messages.at(-1).content
       const system: string = body.messages.find((message: { role: string }) => message.role === 'system')?.content ?? ''
       const properties = body.response_format.json_schema.schema.properties
-      const candidates = Object.values(properties).some((field) =>
-        typeof field === 'object' && field !== null && 'properties' in field &&
-        'quote' in ((field as { properties: object }).properties))
-      const records = [...prompt.matchAll(/(?:Hill|Valley):\s*(?:pottery|flint) dated \d{4}/g)].map(match => {
+      const source = system.startsWith('You extract structured data from one record')
+        ? prompt.split('### RECORD\n')[1]?.split('\n### END RECORD')[0] ?? '' : prompt
+      const records = [...source.matchAll(/(?:Hill|Valley):\s*(?:pottery|flint) dated \d{4}/g)].map(match => {
         const [site, finds, year] = match[0].split(/:\s*| dated /)
         return { site, finds, year: Number(year) }
       })
+      const pointer = (value: string) => {
+        const line = source.split('\n').find((row: string) => /^\[?@\d+\b/.test(row) && row.includes(value))
+        const address = line?.match(/^\[?(@\d+)\b/)?.[1]
+        if (!address) throw new Error(`Fixture value lacks an offered address: ${value}`)
+        return `${address}|${value}`
+      }
       let answer: unknown
       if (system.startsWith('You find where records begin')) {
         // Unified discovery uses line labels and printed record identifiers.
-        const lines = [...prompt.matchAll(/^\[(L\d+)\] (.*)$/gm)]
+        const lines = [...prompt.matchAll(/^\[(L\d+)(?: heading| table row)?\] (.*)$/gm)]
         const places = lines.flatMap(([, label, text]) => {
           const starts = [...text!.matchAll(/(?<!\S)(\d+\.)(?=\s)/g)]
           return starts.map(start => [label, 'record', start[1], ...(start.index ? [text!.slice(start.index, start.index + 12)] : [])])
         })
         if (places.length !== 2) throw new Error(`Unified discovery did not receive both parsed entries: ${prompt}`)
         answer = { places, begins_inside_record: false, ends_inside_record: false }
+      } else if (system.startsWith('You list the records printed inside')) {
+        answer = { children: [] }
       } else if (system.startsWith('You extract structured data from one record')) {
         if (records.length !== 1) throw new Error(`Unified fields received ${records.length} records: ${prompt}`)
         const record = records[0]!
         answer = Object.fromEntries(Object.keys(properties).map(name => [name,
-          name in record ? { value: record[name as keyof typeof record], quote: String(record[name as keyof typeof record]) } : null]))
+          name in record ? (system.includes('whose reply has only a quote property') && name !== 'year'
+            ? { quote: pointer(String(record[name as keyof typeof record])) }
+            : { value: record[name as keyof typeof record], quote: String(record[name as keyof typeof record]) }) : null]))
       } else if (system.startsWith('You check values extracted')) {
         answer = Object.fromEntries(Object.keys(properties).map(name => [name, 'supported']))
-      } else if (candidates) {
-        // One recipe entry: answer from the text between the ENTRY markers only, quoting it verbatim.
-        const entry = prompt.split('### ENTRY\n')[1]?.split('\n### END ENTRY')[0]
-        if (!entry) throw new Error(`Recipe call without an entry: ${prompt}`)
-        const kind = /FA: (\w+)/.exec(entry)
-        const site = /^\d+\.\s+([^.]+)/.exec(entry)
-        answer = Object.fromEntries(Object.keys(properties).map((name) => [name,
-          name === 'fundart' && kind ? { value: kind[1], quote: kind[0], key: 'FA:', provenance: 'token' }
-            : name === 'site_name' && site ? { value: site[1], quote: site[1], key: null, provenance: 'positional' }
-              : null]))
       } else if (system.startsWith(DOCUMENT_INSTRUCTION)) {
         // Article: the whole source is one object, so every entry it states belongs in that object's array.
-        if (!('sites' in properties)) throw new Error(`Article call without the document's sites array: ${JSON.stringify(properties)}`)
-        if (records.length !== 2) throw new Error(`Article call did not receive both entries: ${prompt}`)
-        answer = { sites: records }
-      } else if ('starts' in properties) {
-        const starts = [...prompt.matchAll(/\[(B\d+)\]([^]*?)(?=\[B\d+\]|$)/g)]
-          .filter(match => /Hill:|Valley:/.test(match[2])).map(match => match[1])
-        if (starts.length !== 2) throw new Error(`Discovery did not receive both parsed entries: ${prompt}`)
-        answer = { starts, end: null }
-      } else if ('site' in properties) {
-        if (records.length !== 1) throw new Error(`Record extraction received ${records.length} records: ${prompt}`)
-        answer = records[0]
-      } else if (Object.keys(properties).every(key => /^C\d+$/.test(key))) {
-        const claims = [...prompt.matchAll(/^(C\d+) \([^\n]*\): ([^\n]+)$/gm)]
-        const evidence = [...prompt.matchAll(/^(E\d+): ([^\n]+)$/gm)]
-        answer = Object.fromEntries(claims.filter(([, , value]) => value !== options.unansweredClaimValue).map(([, claim, value]) =>
-          [claim, evidence.find(([, , text]) => text.includes(value))?.[1] ?? 'NONE']))
-      } else throw new Error(`Unexpected model schema: ${JSON.stringify(properties)}`)
+        if (options.articleReading) answer = options.articleReading(prompt)
+        else {
+          if (!('sites' in properties)) throw new Error(`Article call without the document's sites array: ${JSON.stringify(properties)}`)
+          if (records.length !== 2) throw new Error(`Article call did not receive both entries: ${prompt}`)
+          answer = { sites: system.includes('Verbatim fields:') ? records.map(record => ({
+            site: pointer(record.site!), finds: pointer(record.finds!), year: record.year,
+          })) : records }
+        }
+      } else if (Object.keys(properties).every(key => /^[CG]\d+$/.test(key))) {
+        if (options.articleGrounding) {
+          answer = options.articleGrounding(prompt)
+        } else {
+          const claims = [...prompt.matchAll(/^(C\d+) \([^\n]*\): ([^\n]+)$/gm)]
+          const evidence = [...prompt.matchAll(/^(E\d+): ([^\n]+)$/gm)]
+          const heading = evidence.find(([, , text]) => text.includes('Site catalogue'))?.[1]
+          // Article asks each list item's attribution context once (G keys); a claim (C keys) answers with its label.
+          answer = Object.fromEntries([
+            ...Object.keys(properties).filter(key => key.startsWith('G')).map(group => [group, heading ? [heading] : []]),
+            ...claims.filter(([, , value]) => value !== options.unansweredClaimValue).map(([, claim, value]) =>
+              [claim, evidence.find(([, , text]) => text.includes(value))?.[1] ?? 'NONE'])])
+        }
+      } else throw new Error(`Unexpected model template: ${JSON.stringify(properties)}`)
       calls++
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(JSON.stringify({
@@ -177,8 +185,10 @@ async function modelServer(options: { unansweredClaimValue?: string } = {}) {
     count: () => calls,
     requests: () => structuredClone(requests),
     holdNextExtraction: () => { holdNext = true },
+    /** Holds the next extraction request whose prompt matches, instead of the next one. */
+    holdExtractionMatching: (pattern: RegExp) => { holdPattern = pattern },
     extractionHeld: () => held !== null,
-    releaseExtraction: () => { releaseHeld?.(); holdNext = false },
+    releaseExtraction: () => { releaseHeld?.(); holdNext = false; holdPattern = null },
     close: () => { releaseHeld?.(); return new Promise<void>((resolveClosed, reject) =>
       server.close(error => error ? reject(error) : resolveClosed())) },
   }
@@ -187,7 +197,7 @@ async function modelServer(options: { unansweredClaimValue?: string } = {}) {
 type Process = { child: ChildProcess; exited: Promise<number | null> }
 
 export async function startRealService(logFile: string,
-  options: { holdConversion?: boolean; unansweredClaimValue?: string } = {}) {
+  options: ScriptedModelOptions & { holdConversion?: boolean } = {}) {
   const url = process.env.FREE_PLAYWRIGHT_SERVICE_URL
   if (!url) throw new Error('Run this test with playwright.service.config.ts.')
   const address = new URL(url)
@@ -210,7 +220,7 @@ export async function startRealService(logFile: string,
   const realModel = process.env.FREE_REAL_EXTRACT_MODEL
   if (Boolean(realUrl) !== Boolean(realModel))
     throw new Error('Provide both FREE_REAL_EXTRACT_URL and FREE_REAL_EXTRACT_MODEL, or neither.')
-  const fixture = realUrl ? null : await modelServer({ unansweredClaimValue: options.unansweredClaimValue })
+  const fixture = realUrl ? null : await modelServer(options)
   const runs = await mkdtemp(join(tmpdir(), 'free-real-service-'))
   const conversionBarrier = options.holdConversion ? join(runs, '.conversion-hold') : null
   if (conversionBarrier) await mkdir(conversionBarrier)
@@ -249,6 +259,7 @@ export async function startRealService(logFile: string,
     HF_HUB_DISABLE_TELEMETRY: '1',
   }
   delete env.DATABASE_URL
+  delete env.FREE_KEI_QUEUE_DATABASE_URL
   delete env.KEI_DATABASE_URL
   delete env.KEI_SYSTEM_DATABASE_URL
   const workerArgs = conversionBarrier
@@ -317,6 +328,7 @@ export async function startRealService(logFile: string,
     modelCalls: () => fixture?.count() ?? null,
     modelRequests: () => fixture?.requests() ?? [],
     holdNextExtraction: () => fixture?.holdNextExtraction(),
+    holdExtractionMatching: (pattern: RegExp) => fixture?.holdExtractionMatching(pattern),
     extractionHeld: () => fixture?.extractionHeld() ?? false,
     releaseExtraction: () => fixture?.releaseExtraction(),
     conversionHeld: async () => conversionBarrier !== null &&

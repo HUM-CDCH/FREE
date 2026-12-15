@@ -1,0 +1,43 @@
+[
+  {
+    "op": "schedule",
+    "chunks": 1,
+    "priorityRoles": [
+      "fields",
+      "instruction"
+    ]
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "71fee6b0-3f3b-5b7e-9994-f37f2e843235"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "71fee6b0-3f3b-5b7e-9994-f37f2e843235",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": [
+      "25b39183-99d7-5325-9f09-b89281d2e00f"
+    ]
+  },
+  {
+    "op": "invoke",
+    "capture": "25b39183-99d7-5325-9f09-b89281d2e00f",
+    "priority": 3
+  },
+  {
+    "op": "plan",
+    "pending": []
+  },
+  {
+    "op": "publish"
+  },
+  {
+    "op": "acknowledge",
+    "status": "COMPLETED"
+  }
+]

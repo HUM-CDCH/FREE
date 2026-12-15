@@ -4,10 +4,11 @@ The OCR stage (`kei_exp.kie.stages.ocr`) owns the route, the crops, their readin
 it runs the native transcriber and the selected model's transcriber as they are. This module only joins their
 records: one whole-page record per native page, its crops' outcomes attached unchanged as supplements.
 """
+import re
 from dataclasses import replace
 from html import escape
 
-from kei_exp.regions import Crop, splice
+from kei_exp.regions import CropPlan, splice
 from kei_exp.transcription import html as html_export
 from kei_exp.transcription.types import ConversionError, OcrRecord, PageRecord, Transcription, html_to_text
 
@@ -20,12 +21,13 @@ FURNITURE = frozenset({"PageHeader", "PageFooter"})
 HEADINGS = {"Title": "h1", "SectionHeader": "h2"}
 
 
-def supplement(native: Transcription, recognized: Transcription, crops: list[Crop],
-               anchors: list[int]) -> Transcription:
+def supplement(native: Transcription, recognized: Transcription, crops: list[CropPlan],
+               anchors: list[int], tables: frozenset[int]) -> Transcription:
     """Native's records with each crop's record attached to its page, read at its anchor (`regions.anchor`).
 
-    crops[n - 1] and anchors[n - 1] are the crop recognized's record n read. OCR text never makes a page with
-    missing native evidence complete. ConversionError: native omitted a page that has a crop.
+    crops[n - 1] and anchors[n - 1] are the crop recognized's record n read, as it was read: the crops' images are
+    already released; `tables` are the n whose crop is a native table with no readable cells. OCR text never makes
+    a page with missing native evidence complete. ConversionError: native omitted a page that has a crop.
     """
     assert sorted(record.page for record in recognized.pages) == list(range(1, len(crops) + 1)), \
         "OCR records are not the region inputs"
@@ -44,17 +46,47 @@ def supplement(native: Transcription, recognized: Transcription, crops: list[Cro
             continue
         markdown, text, unreadable = _export(converter, page, supplements)
         reasons = [p.incomplete for p in [page, *(s.record for s in supplements)] if p.incomplete]
-        if not page.payload.get("blocks"):
+        if not page.payload.get("blocks") and all(s.crop[1].kind != "text" for s in supplements):
             reasons.append(f"page {page.source_page}: native evidence has no located blocks")
         if unreadable:
             reasons.append(f"page {page.source_page}: hybrid HTML export failed: {unreadable}")
+        # Artwork may hold no text; a native block read by OCR always did. So must a table Docling found no readable
+        # cells in: an empty read cannot tell a blank grid from a table OCR missed.
+        reasons += [f"page {page.source_page}: OCR of native text crop {s.ordinal} returned no text"
+                    for s in supplements if s.crop[1].kind == "text" and not _has_text(s.record)]
+        reasons += [
+            f"page {page.source_page}: OCR of crop {s.ordinal}, a table with no readable cells, returned no table text"
+            for s in supplements if s.ordinal in tables and not _reads_table(s.record)]
         merged.append(replace(page, ocr=supplements, markdown=markdown, text=text,
                               incomplete="; ".join(reasons) or None,
                               input_tokens=_sum(s.record.input_tokens for s in supplements),
                               output_tokens=_sum(s.record.output_tokens for s in supplements),
                               capped=any(s.record.capped for s in supplements)))
     unattributed = "; ".join(reason for reason in (native.unattributed, recognized.unattributed) if reason)
-    return Transcription({**native.header, "ocr": recognized.header}, merged, unattributed or None)
+    return Transcription({**native.header, "ocr": recognized.header}, merged, unattributed or None, recognized.advice)
+
+
+def _has_text(record: PageRecord) -> bool:
+    # Not the Markdown: Docling exports Surya's bare `<img/>` (a table it read as a picture) as `<!-- image -->`.
+    blocks = record.payload.get("blocks") or []
+    return any(part.strip() for part in [record.text,
+                                         *(html_to_text(b["html"]) for b in blocks if not b.get("skipped"))])
+
+
+def _reads_table(record: PageRecord) -> bool:
+    # A letter or digit inside a table cell (`<td>`, `<th>` or a `| … |` row's), and no picture anywhere in the read:
+    # no block skipped as one, no `<img`, `![` or `<!-- image -->`. Grid rules, prose and captions are no table read.
+    blocks = record.payload.get("blocks") or []
+    parts = [record.text, *(b["html"] for b in blocks if not b.get("skipped"))]
+    # Structured VLM exports can keep a picture only in Markdown. Check it without counting its markup as cell text.
+    picture = re.compile(r"<img\b|!\[|<!--\s*image\s*-->", flags=re.IGNORECASE)
+    if any(b.get("skipped") for b in blocks) or any(picture.search(part) for part in [record.markdown, *parts]):
+        return False
+    html_cells = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL)
+    cells = [cell for part in parts for cell in html_cells.findall(part)]
+    cells += [cell for part in parts for row in part.splitlines() if row.lstrip().startswith("|")
+              for cell in row.split("|")]
+    return any(character.isalnum() for cell in cells for character in html_to_text(cell))
 
 
 def _sum(values) -> int | None:
@@ -75,8 +107,11 @@ def _export(converter, page: PageRecord, supplements: tuple[OcrRecord, ...]) -> 
     regions = []
     for supplement in supplements:
         blocks = supplement.record.payload.get("blocks")
-        regions.append((supplement.anchor, [supplement.record] if blocks is None
-                        else [block["html"] for block in blocks if not block.get("skipped")]))
+        # A structured VLM already exported the crop, including headings and tables. Its blocks are evidence only.
+        if blocks is None or "prediction" in supplement.record.payload:
+            regions.append((supplement.anchor, [supplement.record]))
+        else:
+            regions.append((supplement.anchor, [block["html"] for block in blocks if not block.get("skipped")]))
     markdown, text, errors, pending = [], [], [], []
 
     def flush():

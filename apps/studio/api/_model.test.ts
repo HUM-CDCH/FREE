@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { generateSchemaEditJson } from './_schema_edit.js'
+import { executeSchemaSuggestion } from './_model_execution.js'
 import { generateSchemaWithModel } from './_schema_suggestion.js'
 import type { ExecutionTarget, NuExtractExecutionTarget } from './_provider.js'
 import { readAccountModelConfig } from './_model_config.js'
@@ -20,7 +20,7 @@ vi.mock('ai', async (importOriginal) => {
 })
 
 const CALLER = { researcherAccountId: '51000000-0000-4000-8009-00000000000a' }
-const document = { file: null, markdown: 'Grave 1', pages: null }
+const document = { markdown: 'Grave 1', pages: null }
 const nuextractTarget: NuExtractExecutionTarget = {
   profile: 'nuextract',
   modelId: 'numind/NuExtract3-FP8',
@@ -81,6 +81,33 @@ describe('generateSchemaWithModel', () => {
         nuextractTarget,
       ),
     ).rejects.toMatchObject({ code: 'invalid_model_output' })
+  })
+
+  it('keeps the root record description NuExtract returns beside its template', async () => {
+    stubNuExtractResponse(JSON.stringify({
+      _description: 'Each grave entry, identified by a number and containing its orientation and length.',
+      template: { grave_number: 'integer', orientation: 'string', length: 'number' },
+    }))
+
+    const result = await generateSchemaWithModel(CALLER, { document, instruction: '' }, nuextractTarget)
+
+    expect(result.template).toEqual({
+      _description: 'Each grave entry, identified by a number and containing its orientation and length.',
+      grave_number: 'integer', orientation: 'string', length: 'number',
+    })
+  })
+
+  it.each([
+    { template: { grave_number: 'integer' } },
+    { _description: ' ', template: { grave_number: 'integer' } },
+    { _description: 42, template: { grave_number: 'integer' } },
+    { _description: 'One grave.', template: { _description: '', grave_number: 'integer' } },
+    { _description: 'One document.', template: { name: 'string' }, identifier: 'integer' },
+  ])('still rejects a wrapped schema without a valid record description: %j', async response => {
+    stubNuExtractResponse(JSON.stringify(response))
+
+    await expect(generateSchemaWithModel(CALLER, { document, instruction: '' }, nuextractTarget))
+      .rejects.toMatchObject({ code: 'invalid_model_output' })
   })
 
   it('asks vLLM for template generation, leading the message with schema guidance', async () => {
@@ -219,6 +246,53 @@ describe('generateSchemaWithModel', () => {
       })
   })
 
+  describe('reads a bounded NuExtract response', () => {
+    const MiB = 1024 * 1024
+    const suggest = (request: typeof fetch) =>
+      executeSchemaSuggestion(nuextractTarget, { instructions: '', guidance: 'Suggest.', documentParts: [] }, request)
+    /** `bytes` (16 MiB of spaces by default) served in 64 KiB pieces as the reader pulls them; cancelling stops it. */
+    function streamed(status: number, bytes = new Uint8Array(16 * MiB).fill(0x20)) {
+      const observed = { pulls: 0, cancelled: false }
+      let offset = 0
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          observed.pulls++
+          if (offset >= bytes.byteLength) return controller.close()
+          const piece = bytes.subarray(offset, offset + 64 * 1024)
+          offset += piece.byteLength
+          controller.enqueue(piece)
+        },
+        cancel() { observed.cancelled = true },
+      }, { highWaterMark: 0 })
+      return { observed, request: vi.fn(async () => new Response(body, { status })) as unknown as typeof fetch }
+    }
+
+    it('accepts a large chat completion within the budget', async () => {
+      // 3 MiB of content: far above what 8192 output tokens decode to, below the 4 MiB budget.
+      const content = `{"_description":"One record.","label":"string"}${' '.repeat(3 * MiB)}`
+      const completion = JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] })
+      const { request } = streamed(200, new TextEncoder().encode(completion))
+
+      await expect(suggest(request)).resolves.toEqual({ response: content })
+    })
+
+    it('stops reading a success body past the budget and cancels it', async () => {
+      const { observed, request } = streamed(200)
+
+      await expect(suggest(request)).rejects.toMatchObject({ status: 502, code: 'invalid_model_output' })
+      expect(observed.cancelled).toBe(true)
+      expect(observed.pulls).toBeLessThanOrEqual(4 * MiB / (64 * 1024) + 2)
+    })
+
+    it('fails an error status without reading its body', async () => {
+      const { observed, request } = streamed(503)
+
+      await expect(suggest(request)).rejects.toMatchObject({ status: 502, code: 'model_operation_failed' })
+      expect(observed.cancelled).toBe(true)
+      expect(observed.pulls).toBeLessThanOrEqual(1)
+    })
+  })
+
   it('passes cancellation to the NuExtract request', async () => {
     const request = stubNuExtractResponse(
       '{"_description":"One grave record.","grave":[{"name":"verbatim-string"}]}',
@@ -314,50 +388,6 @@ describe('generateSchemaWithModel', () => {
   })
 })
 
-describe('interactive model operations', () => {
-  it.each(['prompt', 'schema'] as const)('does not request schema-free JSON on a %s route', async (jsonOutput) => {
-    generateTextMock.mockResolvedValue({ text: '{"fields":{},"additions":[]}', finishReason: 'stop' })
-
-    const result = await generateSchemaEditJson(CALLER, 'schema prompt', undefined, undefined, { ...generalTarget, jsonOutput })
-
-    expect(generateTextMock.mock.calls[0][0]).toMatchObject({
-      reasoning: 'none',
-      messages: [{ role: 'user', content: 'schema prompt' }],
-    })
-    expect(generateTextMock.mock.calls[0][0]).not.toHaveProperty('output')
-    expect(result.text).toBe('{"fields":{},"additions":[]}')
-  })
-
-  it('requests bounded JSON with reasoning disabled on a native route', async () => {
-    generateTextMock.mockResolvedValue({ text: '{"fields":{},"additions":[]}', finishReason: 'stop' })
-
-    await generateSchemaEditJson(CALLER, 'schema prompt', undefined, undefined, { ...generalTarget, jsonOutput: 'native' })
-
-    expect(generateTextMock.mock.calls[0][0]).toMatchObject({
-      output: expect.anything(),
-      reasoning: 'none',
-      messages: [{ role: 'user', content: 'schema prompt' }],
-    })
-  })
-
-  it('passes the request signal to a schema edit, so a key wait ends when the browser leaves', async () => {
-    generateTextMock.mockResolvedValue({ text: '{"fields":{},"additions":[]}', finishReason: 'stop' })
-    const controller = new AbortController()
-
-    await generateSchemaEditJson(CALLER, 'schema prompt', undefined, controller.signal, generalTarget)
-
-    expect(generateTextMock.mock.calls[0][0]).toMatchObject({ abortSignal: controller.signal })
-  })
-
-  it('rejects a length-truncated schema edit before parsing', async () => {
-    generateTextMock.mockResolvedValue({ text: '{"fields":', finishReason: 'length' })
-
-    await expect(generateSchemaEditJson(CALLER, 'schema prompt', undefined, undefined, generalTarget)).rejects.toMatchObject({
-      code: 'invalid_model_output',
-    })
-  })
-})
-
 describe("a model call reads its caller's configuration", () => {
   const connectionId = '51000000-0000-4000-8009-0000000000c1'
   const config = {
@@ -375,10 +405,10 @@ describe("a model call reads its caller's configuration", () => {
   }
 
   it('uses an injected reader and never the stored configuration', async () => {
-    generateTextMock.mockResolvedValue({ text: '{"fields":{},"additions":[]}', finishReason: 'stop' })
+    generateTextMock.mockResolvedValue({ text: '{"_description":"One grave record.","name":"string"}', finishReason: 'stop' })
     const readConfig = vi.fn(async () => config)
 
-    await generateSchemaEditJson(CALLER, 'schema prompt', undefined, undefined, undefined, { ...isolated, readConfig })
+    await generateSchemaWithModel(CALLER, { document, instruction: '' }, undefined, { ...isolated, readConfig })
 
     expect(readConfig).toHaveBeenCalledOnce()
     expect(readConfig).toHaveBeenCalledWith()
@@ -386,10 +416,10 @@ describe("a model call reads its caller's configuration", () => {
   })
 
   it("reads the caller's account by default", async () => {
-    generateTextMock.mockResolvedValue({ text: '{"fields":{},"additions":[]}', finishReason: 'stop' })
+    generateTextMock.mockResolvedValue({ text: '{"_description":"One grave record.","name":"string"}', finishReason: 'stop' })
     vi.mocked(readAccountModelConfig).mockResolvedValueOnce(config)
 
-    await generateSchemaEditJson(CALLER, 'schema prompt', undefined, undefined, undefined, isolated)
+    await generateSchemaWithModel(CALLER, { document, instruction: '' }, undefined, isolated)
 
     expect(readAccountModelConfig).toHaveBeenCalledOnce()
     expect(readAccountModelConfig).toHaveBeenCalledWith(CALLER.researcherAccountId)

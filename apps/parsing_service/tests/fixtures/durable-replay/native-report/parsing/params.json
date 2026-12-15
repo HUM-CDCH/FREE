@@ -1,0 +1,22 @@
+{
+  "id": "run-8f86f9dd78d9e7d9f7c14b00",
+  "workflow_id": "kei-convert:ingest:061afe28-aa63-4b7e-bf09-76919d789789:9c97decc-1ab3-4db5-8354-226725259335",
+  "created": "2026-11-29T21:15:05.805691+00:00",
+  "source_name": "native-report.pdf",
+  "page_count": 8,
+  "source_sha256": "dcd3cc5abcc1ebd5a1f447ff0a9d8d409daf8b2456f259068e974934401850a9",
+  "transcriber": "surya",
+  "model": "surya",
+  "repo": "datalab-to/surya-ocr-2",
+  "url": "http://ocr.invalid",
+  "cut": "auto",
+  "crop_dpi": 250,
+  "layout_model": "layout_heron_101",
+  "page_source": "pdf",
+  "ingest": null,
+  "max_image_size": null,
+  "max_output_tokens": null,
+  "stream": false,
+  "pages": null,
+  "debug": false
+}

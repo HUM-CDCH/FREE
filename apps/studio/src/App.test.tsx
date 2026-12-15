@@ -1,14 +1,40 @@
 // @vitest-environment jsdom
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { StrictMode } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { Profiler, StrictMode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import DocumentWorkspace, { type DocumentWorkspaceProps } from './App'
 import { subscribeToAuthenticationRequired } from './auth/authenticatedFetch.ts'
 import parsedDocument from './assets/parsed_document.v2.json'
 import type { SchemaNode } from 'extraction/schema'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
+import * as paneScrolling from './scrollWithinPane'
+import type { ParsedDocument } from 'extraction/parsed-document'
+import { notifySchemaMutation } from './schemaRevisions'
+/** The chat's composer: its own hint, or the way past the step whose card carries it. */
+const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
+
+// The run action is "Run extraction" until the document has an Extraction, then "Re-run extraction".
+const RUN_EXTRACTION = /^(Run|Re-run) extraction$/
+/** The rail, whose views open from the chat's context lines and lead back to the chat. */
+const railScope = () => within(screen.getByRole('complementary', { name: 'Chat, template and results' }))
+/** Opens a rail view as the researcher does: back to the chat, then its context line (History: its button). */
+function openRailView(view: 'Template' | 'Results' | 'History') {
+  const rail = railScope()
+  const back = rail.queryByRole('button', { name: 'Back to chat' })
+  if (back) fireEvent.click(back)
+  fireEvent.click(view === 'History' ? rail.getByRole('button', { name: 'History' })
+    : rail.getByRole('button', { name: new RegExp(`^Open ${view.toLowerCase()}:`) }))
+}
+/** Before the first template the chat asks Article or Catalog, then offers Generate template. */
+function generateFirstTemplate(scope: 'Article' | 'Catalog' = 'Article') {
+  fireEvent.click(screen.getByRole('button', { name: scope === 'Article' ? 'One record per document' : 'Many records per document' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Generate template' }))
+}
+/** The rail view shown: its header's title. */
+const shownRailView = () => railScope().getAllByRole('heading', { level: 2 })[0]!.textContent
 
 HTMLElement.prototype.scrollIntoView = vi.fn()
 
@@ -17,6 +43,7 @@ const {
   getDocument,
   ResponseException,
   scrollPageIntoView,
+  updateScale,
 } = vi.hoisted(() => {
   class ResponseException extends Error {
     readonly status: number
@@ -35,10 +62,12 @@ const {
     })),
     ResponseException,
     scrollPageIntoView: vi.fn(),
+    updateScale: vi.fn(),
   }
 })
 
-// The account keeps every service default: each run submits `{ models: null, settings: <its slot>: null }`. A run
+// The account keeps every service default: each run submits `{ models: null, settings: <its slot>: null }`, an Article
+// run the explicit `REFERENCE_ARTICLE`. A run
 // re-reads it (`refresh`), which answers the ready state, or null when it is not ready.
 const saved = vi.hoisted(() => ({
   state: {
@@ -167,7 +196,9 @@ vi.mock('pdfjs-dist/web/pdf_viewer.mjs', () => ({
       this.currentScale = this.scale / 2
     }
 
-    updateScale({ scaleFactor }: { scaleFactor: number }) {
+    updateScale(options: { scaleFactor: number; drawingDelay?: number }) {
+      updateScale(options)
+      const { scaleFactor } = options
       this.currentScale = this.scale * scaleFactor
     }
 
@@ -215,9 +246,8 @@ const reopened: DocumentWorkspaceProps = {
     schemaRevisionId: '51000000-0000-4000-8005-000000000002',
     createdAt: '2026-07-31T12:03:00.000Z',
     strategy: 'ARTICLE',
-    catalogRecipe: null,
     requestedModels: null,
-    requestedSettings: null,
+    requestedSettings: { article: REFERENCE_ARTICLE },
     executionStatus: 'COMPLETED',
     finalizedReview: null,
     batchExtractionId: null,
@@ -250,6 +280,7 @@ afterEach(() => {
   getDocument.mockClear()
   destroyLoadingTask.mockClear()
   scrollPageIntoView.mockClear()
+  updateScale.mockClear()
   saved.refresh.mockReset()
   saved.refresh.mockImplementation(savedRefresh)
 })
@@ -291,9 +322,10 @@ function appendRevision(
   }, { status: 201 })
 }
 
-/** Answers the durable results reader (`/api/extractions/{id}/durable…`) with one saved value at `cut`, in `status`. */
+/** Answers the durable results reader (`/api/extractions/{id}/durable…`) with one saved value at `cut`, in `status`, at
+ *  `controlVersion`. */
 function durableRead(url: string, status: ExtractionAttempt['executionStatus'] = 'COMPLETED',
-  cut: { snapshotVersion: number; feedbackVersion: number } = { snapshotVersion: 1, feedbackVersion: 0 }): Response | null {
+  cut: { snapshotVersion: number; feedbackVersion: number } = { snapshotVersion: 1, feedbackVersion: 0 }, controlVersion = 1): Response | null {
   if (/^\/api\/extractions\/[^/?]+\/durable\/source$/.test(url)) return Response.json({ document: parsedDocument, markdown: '# Beretning' })
   const match = /^\/api\/extractions\/([^/?]+)\/durable(\/values)?(?:\?(.*))?$/.exec(url)
   if (!match) return null
@@ -307,7 +339,7 @@ function durableRead(url: string, status: ExtractionAttempt['executionStatus'] =
     grounding: 'ungrounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null }
   if (values) return Response.json({ extractionId, snapshotVersion, feedbackVersion, status, finalization: null,
     reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 }, values: [value], total: 1, next: null, coverage: {} })
-  return Response.json({ protocol: 1, projectId: reopened.projectContextId, extractionId, status, controlVersion: 1, pendingResume: false,
+  return Response.json({ protocol: 1, projectId: reopened.projectContextId, extractionId, status, controlVersion, pendingResume: false,
     selection: { id: value.selectionId, ordinal: 1 }, pendingSelection: null, source: {}, sourceRevisionId: reopened.sourceRepresentationId,
     snapshotVersion: cut.snapshotVersion, feedbackVersion: cut.feedbackVersion, counts: { saved: 1, inFlight: 0, pending: 0 }, failure: null,
     records: null, reading: [] })
@@ -320,7 +352,7 @@ function runningAttempt(extractionId: string) {
     sourceDocumentId: '51000000-0000-4000-8001-000000000001',
     sourceRepresentationRevisionId: reopened.sourceRepresentationId,
     schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
-    strategy: 'ARTICLE', catalogRecipe: null, requestedModels: null, requestedSettings: null, executionStatus: 'RUNNING',
+    strategy: 'ARTICLE', requestedModels: null, requestedSettings: { article: REFERENCE_ARTICLE }, executionStatus: 'RUNNING',
     finalizedReview: null, batchExtractionId: null, createdAt: '2026-08-10T00:00:00.000Z',
   }
 }
@@ -345,6 +377,114 @@ async function renderReopened(overrides: Partial<DocumentWorkspaceProps> = {}) {
 }
 
 describe('reopened Source Document workspace', () => {
+  describe('the project\'s workflow, led by the chat', () => {
+    const here = '51000000-0000-4000-8001-000000000001'
+    const others = ['51000000-0000-4000-8001-000000000002', '51000000-0000-4000-8001-000000000003', '51000000-0000-4000-8001-000000000004']
+    const documents = [here, ...others].map((id, index) => ({ id, name: index === 0 ? 'Beretning.pdf' : `Letter ${index}.pdf` }))
+    const summary = (overrides: Partial<NonNullable<DocumentWorkspaceProps['project']>['summary']> = {}) => ({
+      phase: 'pilot' as const, extractionCount: 0, extractedSourceDocumentCount: 0, reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0,
+      pendingExtractionSourceDocumentCount: 4, currentSchemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      schemaStabilised: false, currentSchemaRevisionReviewed: false, lastActivityAt: '2026-11-01T00:00:00.000Z', runningBatch: null, ...overrides })
+    const member = (sourceDocumentId: string, reviewed = false) => ({ extractionId: sourceDocumentId.replace('-8001-', '-8006-'), sourceDocumentId,
+      sourceRepresentationRevisionId: sourceDocumentId.replace('-8001-', '-8002-'), executionStatus: 'COMPLETED', completed: true, reviewable: true, missingCount: 0,
+      currentReview: reviewed ? { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-11-01T00:00:00.000Z', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId } : null })
+    const batch = (members: ReturnType<typeof member>[], trial = false) => ({ batchExtractionId: '51000000-0000-4000-8007-000000000001',
+      projectContextId: reopened.projectContextId, schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      extractionSchemaId: reopened.extractionSchema!.extractionSchemaId, extractionSchemaName: 'Places', schemaRevisionNumber: 1,
+      strategy: 'ARTICLE', executionStatus: 'COMPLETED', createdAt: '2026-11-01T00:00:00.000Z', trial, members })
+    /** A reviewed member as the project's read of each document's latest and newest reviewed Extraction has it. */
+    const reviewedMember = (sourceDocumentId: string) => ({ sourceDocumentId, extractionId: member(sourceDocumentId).extractionId,
+      schemaRevisionId: reopened.extractionSchema!.schemaRevisionId, sourceRepresentationRevisionId: member(sourceDocumentId).sourceRepresentationRevisionId,
+      batchExtractionId: batch([]).batchExtractionId, createdAt: '2026-11-01T00:00:00.000Z', completed: true, review: { snapshotVersion: 1, feedbackVersion: 0 } })
+    /** The project's read of each document's latest Extractions, as the server answers it for these rounds alone. */
+    const projectRead = (batches: ReturnType<typeof batch>[]) => {
+      const members = batches.flatMap((round) => round.members)
+      const reviewed = members.filter((each) => each.currentReview).map((each) => reviewedMember(each.sourceDocumentId))
+      return { latestExtractions: reviewed, reviewedExtractions: reviewed, newestExtractionIds: members.map((each) => each.extractionId) }
+    }
+    /** The workspace in its project, with the project's Batch Extractions and every batch it opens recorded. */
+    async function renderInProject(projectSummary: ReturnType<typeof summary>, batches: ReturnType<typeof batch>[], overrides: Partial<DocumentWorkspaceProps> = {}) {
+      const opened: Array<Record<string, unknown>> = []
+      vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/batch-extractions' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { sourceDocumentIds: string[] }
+          opened.push(body)
+          return Promise.resolve(Response.json({ batchExtraction: batch(body.sourceDocumentIds.map((id) => ({ ...member(id), completed: false, executionStatus: 'QUEUED' }))), disposition: 'created' }, { status: 201 }))
+        }
+        if (url.startsWith('/api/batch-extractions?')) return Promise.resolve(Response.json({ batchExtractions: batches, ...projectRead(batches) }))
+        // Every chat message here asks to run the extraction.
+        if (url.endsWith('/edit_schema')) return Promise.resolve(Response.json({ status: 'requested', action: 'extract' }))
+        return Promise.resolve(durableRead(url) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+      }))
+      const onNavigate = vi.fn(), refresh = vi.fn()
+      render(<DocumentWorkspace {...reopened} persistedExtraction={null} sourceDocumentId={here} onNavigate={onNavigate}
+        project={{ summary: projectSummary, documents, roundId: null, refresh }} {...overrides} />)
+      await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+      return { opened, onNavigate, refresh }
+    }
+
+    it('pilots the template on the ticked documents from the chat, then opens the first to review', async () => {
+      const { opened, onNavigate, refresh } = await renderInProject(summary(), [], { fromSchemaBuilder: true })
+      // Built toward a pilot: no run of this document alone.
+      expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
+      const step = await screen.findByRole('region', { name: 'Try template on a few documents' })
+      expect(within(step).getAllByRole('checkbox', { checked: true }).map((box) => box.closest('label')!.textContent)).toEqual(['Beretning.pdf', 'Letter 1.pdf', 'Letter 2.pdf'])
+      fireEvent.click(within(step).getByRole('checkbox', { name: 'Letter 2.pdf' }))
+      fireEvent.click(within(step).getByRole('button', { name: 'Try on 2 documents' }))
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledOnce())
+      expect(opened).toEqual([expect.objectContaining({ sourceDocumentIds: [here, others[0]], strategy: 'ARTICLE',
+        schemaRevisionId: reopened.extractionSchema!.schemaRevisionId })])
+      expect(onNavigate).toHaveBeenCalledWith({ kind: 'document', projectContextId: reopened.projectContextId, sourceDocumentId: here,
+        extractionId: member(here).extractionId, fromBatchExtractionId: '51000000-0000-4000-8007-000000000001' })
+      expect(refresh).toHaveBeenCalled()
+    })
+
+    it('runs the documents ticked when a chat message asks to extract, as a pilot before the approval', async () => {
+      const { opened, onNavigate } = await renderInProject(summary(), [])
+      const input = chatInput()
+      fireEvent.change(input, { target: { value: 'Generate the results for the other letters' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      const step = await screen.findByRole('region', { name: 'Extract' })
+      expect(within(step).getByRole('button', { name: /^Only this document/ })).toBeEnabled()
+      fireEvent.click(within(step).getByRole('checkbox', { name: 'Beretning.pdf' }))
+      fireEvent.click(within(step).getByRole('button', { name: /^Documents in this project · 2 documents/ }))
+      await waitFor(() => expect(opened).toHaveLength(1))
+      expect(opened[0]).toMatchObject({ sourceDocumentIds: [others[0], others[1]] })
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(expect.objectContaining({ sourceDocumentId: others[0] })))
+      expect(screen.queryByRole('region', { name: 'Extract' })).not.toBeInTheDocument()
+    })
+
+    it('points a finished project to the project page, where its results are exported (ADR 0041)', async () => {
+      const done = summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0,
+        extractedSourceDocumentCount: 3, reviewedSourceDocumentCount: 3 })
+      const { onNavigate } = await renderInProject(done, [batch([member(here, true), member(others[0]!, true), member(others[1]!, true)])])
+      const step = await screen.findByRole('region', { name: 'Batch extraction' })
+      expect(step).toHaveTextContent('Export the results, or add more documents, on the project page.')
+      fireEvent.click(within(step).getByRole('button', { name: 'Open project page' }))
+      expect(onNavigate).toHaveBeenCalledExactlyOnceWith({ kind: 'project', projectContextId: reopened.projectContextId, tab: 'sources' })
+    })
+
+    it('leads a pilot round\'s review to its next document, then asks for the approval in a dialog', async () => {
+      const round = batch([member(here, true), member(others[0]!), member(others[1]!)], true)
+      const { onNavigate } = await renderInProject(summary({ extractedSourceDocumentCount: 3, reviewedSourceDocumentCount: 1 }), [round],
+        { project: undefined })
+      expect(screen.queryByRole('region', { name: 'Review the trial results' })).not.toBeInTheDocument()
+      cleanup()
+      const rendered = await renderInProject(summary({ extractedSourceDocumentCount: 3, reviewedSourceDocumentCount: 1 }), [round])
+      const step = await screen.findByRole('region', { name: 'Review the trial results' })
+      expect(step).toHaveTextContent('1 of 3 documents reviewed')
+      fireEvent.click(within(step).getByRole('button', { name: 'Next document · Letter 1.pdf' }))
+      expect(rendered.onNavigate).toHaveBeenCalledExactlyOnceWith({ kind: 'document', projectContextId: reopened.projectContextId,
+        sourceDocumentId: others[0], extractionId: member(others[0]!).extractionId, fromBatchExtractionId: round.batchExtractionId })
+      expect(onNavigate).not.toHaveBeenCalled()
+      cleanup()
+      await renderInProject(summary({ phase: 'approve', currentSchemaRevisionReviewed: true }), [batch([member(here, true), member(others[0]!, true)])])
+      fireEvent.click(within(await screen.findByRole('region', { name: 'Approve template' })).getByRole('button', { name: 'Yes' }))
+      expect(await screen.findByText('Approve the template for Batch Extraction?')).toBeInTheDocument()
+    })
+  })
+
 
 
   it.each(['ready', 'loading'] as const)('sends the current page only while the PDF is %s', async (pdfStatus) => {
@@ -372,19 +512,19 @@ describe('reopened Source Document workspace', () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
       expect(screen.getByRole('textbox', { name: 'Current page' })).toHaveValue('2')
     }
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(posts).toHaveLength(1))
     if (pdfStatus === 'ready') expect(posts[0]).toMatchObject({ startPage: 2 })
     else expect(posts[0]).not.toHaveProperty('startPage')
   })
 
-  it('a run re-reads the saved method before posting and hands the admitted Extraction to its controls', async () => {
+  it.each(['chat', 'schema'] as const)('a run opens Results from the %s view after re-reading the saved method and hands the admitted Extraction to its controls', async (panel) => {
     const extractionResponse = Promise.withResolvers<Response>()
     const order: string[] = []
     saved.refresh.mockImplementation(async () => { order.push('refresh'); return saved.state.status === 'ready' ? saved.state : null })
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
       const url = String(input)
-      const durable = durableRead(url)
+      const durable = durableRead(url, 'RUNNING')
       if (durable) return Promise.resolve(durable)
       if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
       if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
@@ -395,22 +535,31 @@ describe('reopened Source Document workspace', () => {
     render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
     // Run is the screen's positive; Stop is red (decision 02).
-    expect(screen.getByRole('button', { name: '▶ Run extraction' }).className).toMatch(/(^|\s)bg-green(\s|$)/)
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION }).className).toMatch(/(^|\s)bg-green(\s|$)/)
     // While Run can start, Results' empty state points at it.
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    expect(screen.getByText('Press ▶ Run extraction above.')).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    openRailView('Results')
+    expect(screen.getByText('The chat offers Run extraction as its next step.')).toBeVisible()
+    // Run is the chat's step, in view under every rail view.
+    if (panel === 'chat') fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    else openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(order).toEqual(['refresh', 'post']))
+    expect(shownRailView()).toBe('Results')
     extractionResponse.resolve(Response.json({ ...runningAttempt('51000000-0000-4000-8006-000000000031') }, { status: 201 }))
-    expect(await screen.findByRole('button', { name: '❚❚ Pause extraction' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
+    expect(shownRailView()).toBe('Results')
+    expect(screen.getByRole('button', { name: 'Collapse panel' })).toBeVisible()
     // An admitted Extraction is paused or stopped where it was run; Pause is not the screen's positive.
-    expect(screen.getByRole('button', { name: '❚❚ Pause extraction' }).className).not.toMatch(/(^|\s)bg-green(\s|$)/)
-    expect(screen.getByRole('button', { name: '■ Stop' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Pause extraction' }).className).not.toMatch(/(^|\s)bg-green(\s|$)/)
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
   })
 
-  // Decision 04: a run started here that succeeds says so in one toast with "Review now"; a run this page only reopened
-  // (restored while running) says it finished, with nothing offered.
-  it.each(['started here', 'restored while running'] as const)('a run %s that completes while monitored ends in one completion toast', async (origin) => {
+  // Starting opens Results, so completion names its saved values. A run restored on Schema announces completion there.
+  it.each([
+    ['started here', 'Extraction complete — saved values are ready to review.'],
+    ['re-run here', 'Extraction complete — saved values are ready to review.'],
+    ['restored while running', '✓ Extraction complete — review it in the Results tab'],
+  ] as const)('a run %s that completes while monitored ends in one completion toast', async (origin, message) => {
     // A run started here carries the identity the page made for it.
     let extractionId = '51000000-0000-4000-8006-000000000042'
     const completed = () => ({ ...runningAttempt(extractionId), executionStatus: 'COMPLETED' })
@@ -429,21 +578,23 @@ describe('reopened Source Document workspace', () => {
       return Promise.resolve(new Response('pdf'))
     }))
     render(<DocumentWorkspace {...reopened}
-      persistedExtraction={origin === 'started here' ? null : { ...reopened.persistedExtraction!, ...runningAttempt(extractionId) } as DocumentWorkspaceProps['persistedExtraction']} />)
+      persistedExtraction={{ 'started here': null, 're-run here': reopened.persistedExtraction,
+        'restored while running': { ...reopened.persistedExtraction!, ...runningAttempt(extractionId) } as DocumentWorkspaceProps['persistedExtraction'] }[origin]} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    if (origin === 'started here') {
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
-      expect(await screen.findByRole('button', { name: '❚❚ Pause extraction' })).toBeEnabled()
+    if (origin !== 'restored while running') {
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+      expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
     }
-    expect(await screen.findByText(/complete — review it in the Results tab$/, undefined, { timeout: 4_000 })).toBeVisible()
+    expect(await screen.findByText(message, undefined, { timeout: 4_000 })).toBeVisible()
+    // One toast: hydrating a reopened completed Extraction says nothing.
+    expect(shownToasts.filter(shown => shown.includes('complete —'))).toEqual([message])
     expect(screen.queryByRole('dialog', { name: 'Extraction finished' })).not.toBeInTheDocument()
     if (origin === 'restored while running') {
       expect(screen.queryByRole('button', { name: 'Review now' })).not.toBeInTheDocument()
       return
     }
-    expect(screen.getByRole('tab', { name: /^Schema/ })).toHaveAttribute('aria-selected', 'true')
-    fireEvent.click(screen.getByRole('button', { name: 'Review now' }))
-    expect(screen.getByRole('tab', { name: /^Results/ })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('button', { name: 'Review now' })).not.toBeInTheDocument()
+    expect(shownRailView()).toBe('Results')
   })
 
   // Review now opens the Results tab even when the researcher collapsed the rail during the run: it opens the rail too.
@@ -467,16 +618,18 @@ describe('reopened Source Document workspace', () => {
       }
       return Promise.resolve(new Response('pdf'))
     }))
-    render(<DocumentWorkspace {...reopened} persistedExtraction={null} latestReviewedExtraction={{ ...reopened.persistedExtraction!,
-      finalizedReview: { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-10-05T00:00:00.000Z' } }} />)
+    const reviewed = { ...reopened.persistedExtraction!, finalizedReview: { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-10-05T00:00:00.000Z' } }
+    const view = render(<DocumentWorkspace {...reopened} persistedExtraction={null} latestReviewedExtraction={reviewed} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
-    await screen.findByRole('button', { name: '❚❚ Pause extraction' })
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+    await screen.findByRole('button', { name: 'Pause extraction' })
+    openRailView('Results')
     expect(await screen.findByText('Elmbrooke')).toBeVisible()
     if (inspection === 'the rail collapses') fireEvent.click(screen.getByTitle('Collapse panel'))
     else if (inspection === 'Latest reviewed is inspected') {
-      fireEvent.change(screen.getByRole('combobox', { name: 'Extraction snapshot' }), { target: { value: reopened.persistedExtraction!.extractionId } })
+      // History opens the reviewed Extraction by its address; the running one stays the document's latest.
+      view.rerender(<DocumentWorkspace {...reopened} persistedExtraction={reviewed} newestExtraction={{ ...reopened.persistedExtraction!, extractionId, executionStatus: 'RUNNING' as const }} latestReviewedExtraction={reviewed} />)
+      expect(await screen.findByRole('button', { name: 'Open latest' })).toBeVisible()
       expect(await screen.findByText('Elmbrooke')).toBeVisible()
     }
     status = 'COMPLETED'
@@ -487,11 +640,14 @@ describe('reopened Source Document workspace', () => {
       const reviewNow=await screen.findByRole('button', { name: 'Review now' }, { timeout: 4_000 })
       expect(reviewNow).toBeVisible()
       fireEvent.click(reviewNow)
-      expect(await screen.findByRole('combobox', { name: 'Extraction snapshot' })).toHaveValue(extractionId)
-      expect(reads).toEqual([extractionId])
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Open latest' })).not.toBeInTheDocument())
+      // The workspace's reader of the latest saw it complete; the Extraction itself is never polled.
+      expect(reads).toEqual([])
     }
     expect(shownToasts.filter(message => message.includes('complete —'))).toHaveLength(1)
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+    // Each completed run stops at Results ready until the researcher goes on.
+    fireEvent.click(within(await screen.findByRole('region', { name: 'Results ready' })).getByRole('button', { name: /Continue/ }))
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
   }, 6_000)
 
   it.each(['PAUSED', 'FAILED', 'PAUSING', 'STOPPING'] as const)('disables Run while latest is %s and Latest reviewed is inspected', async (status) => {
@@ -505,17 +661,33 @@ describe('reopened Source Document workspace', () => {
       return Promise.resolve(durableRead(url, url.includes(latest.extractionId) ? status : 'COMPLETED') ??
         (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
     }))
-    render(<DocumentWorkspace {...reopened} persistedExtraction={latest} latestReviewedExtraction={reviewed} />)
+    // The reviewed Extraction is routed; the latest keeps the run controls.
+    render(<DocumentWorkspace {...reopened} persistedExtraction={reviewed} newestExtraction={latest} latestReviewedExtraction={reviewed} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    fireEvent.change(await screen.findByRole('combobox', { name: 'Extraction snapshot' }), { target: { value: reviewed.extractionId } })
-    // The latest can still continue: the run button stays its control, whatever is inspected.
-    expect(screen.queryByRole('button', { name: '▶ Run extraction' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: { PAUSED: '▶ Resume extraction', FAILED: '↻ Retry extraction', PAUSING: 'Pausing…', STOPPING: 'Stopping…' }[status] })).toBeInTheDocument()
+    openRailView('Results')
+    expect(await screen.findByRole('button', { name: 'Open latest' })).toBeVisible()
+    // The latest can still continue: the chat's step stays its control, whatever is inspected.
+    expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
+    const step = screen.getByRole('region', { name: 'Extraction' })
+    if (status === 'PAUSED' || status === 'FAILED')
+      expect(within(step).getByRole('button', { name: status === 'PAUSED' ? 'Resume extraction' : 'Retry extraction' })).toBeInTheDocument()
+    else expect(within(step).getByRole('status')).toHaveTextContent(status === 'PAUSING' ? 'Pausing…' : 'Stopping…')
     expect(posts).toEqual([])
   })
 
-  it('pauses the latest Extraction from the run button and offers Resume once its calls are saved', async () => {
+  it.each(['PAUSING', 'STOPPING'] as const)('locks the Record Scope and offers no Boundaries while latest is %s', async (status) => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      return Promise.resolve(durableRead(url, status) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+    }))
+    render(<DocumentWorkspace {...reopened} extractionSchema={{ ...reopened.extractionSchema!, recordScope: 'records' }}
+      persistedExtraction={{ ...reopened.persistedExtraction!, executionStatus: status }} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('Record scope')).toBeDisabled()
+    expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
+  })
+
+  it('pauses the latest Extraction from the chat\'s step and offers Resume once its calls are saved', async () => {
     const latest = { ...reopened.persistedExtraction!, executionStatus: 'RUNNING' as const }
     let status: ExtractionAttempt['executionStatus'] = 'RUNNING'
     const commands: unknown[] = []
@@ -527,16 +699,17 @@ describe('reopened Source Document workspace', () => {
         return Promise.resolve(Response.json({ controlVersion: 2, status, pendingResume: false }))
       }
       if (url === `/api/extractions/${latest.extractionId}`) return Promise.resolve(Response.json({ extraction: { ...latest, executionStatus: status } }))
-      return Promise.resolve(durableRead(url, status) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
+      // Each command moves the control version.
+      return Promise.resolve(durableRead(url, status, undefined, 1 + commands.length) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning')))
     }))
     render(<DocumentWorkspace {...reopened} persistedExtraction={latest} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '❚❚ Pause extraction' }))
-    expect(await screen.findByRole('button', { name: 'Pausing…' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Pause extraction' }))
+    await waitFor(() => expect(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('status')).toHaveTextContent('Pausing…'))
     expect(commands).toEqual([expect.objectContaining({ expectedVersion: 1, action: 'pause' })])
     status = 'PAUSED'
-    expect(await screen.findByRole('button', { name: '▶ Resume extraction' }, { timeout: 4_000 })).toBeEnabled()
-    expect(screen.queryByRole('button', { name: '▶ Run extraction' })).not.toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Resume extraction' }, { timeout: 4_000 })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
   }, 6_000)
 
   it('shows uncertain re-run admission beside prior results and reconnects the original identity after a page change', async () => {
@@ -562,14 +735,14 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(posts).toHaveLength(1))
     expect(await screen.findByRole('alert')).toHaveTextContent('Unable to update status')
     expect(await screen.findByRole('button', { name: 'Reconnect' })).toBeVisible()
     expect(shownToasts.some(message => message.includes('admission'))).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeDisabled()
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     readable = true
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument())
@@ -596,11 +769,11 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened}/>)
     await waitFor(()=>expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button',{name:'▶ Run extraction'}))
+    fireEvent.click(screen.getByRole('button',{name: RUN_EXTRACTION}))
     const retry=await screen.findByRole('button',{name:'Retry original request'})
     fireEvent.click(screen.getByRole('button',{name:'Next page'}))
     expect(screen.getByRole('textbox',{name:'Current page'})).toHaveValue('2')
-    expect(screen.getByRole('button',{name:'▶ Run extraction'})).toBeDisabled()
+    expect(screen.getByRole('button',{name: RUN_EXTRACTION})).toBeDisabled()
     fireEvent.click(retry)
     await waitFor(()=>expect(posts).toHaveLength(2))
     expect(posts[1]).toEqual(posts[0])
@@ -627,13 +800,14 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     fireEvent.click(screen.getByTitle('Collapse panel'))
-    expect(screen.queryByRole('tab', { name: /^Results/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Results' })).not.toBeInTheDocument()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Review now' }, { timeout: 4_000 }))
-    expect(screen.getByRole('tab', { name: /^Results/ })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByTitle('Collapse panel')).toBeInTheDocument()
+    expect(shownRailView()).toBe('Results')
+    expect(screen.getByTitle('Collapse panel')).toBeVisible()
+    expect(screen.getByTitle('Collapse panel')).toHaveFocus()
   })
 
   it('a method_changed refusal is retried once with a fresh read, a second one ends with a toast', async () => {
@@ -653,11 +827,11 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(posts).toHaveLength(2))
     expect(saved.refresh).toHaveBeenCalledTimes(2)
     expect(await screen.findByText('Your saved settings changed. Run again.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
   })
 
   it('a failed read of the saved method, read again once, starts nothing and says so (Review Focus 1)', async () => {
@@ -678,11 +852,11 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     expect(await screen.findByText('Saved advanced settings could not be read. Nothing was started.')).toBeInTheDocument()
     expect(saved.refresh).toHaveBeenCalledTimes(2)
     expect(posts).toHaveLength(0)
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
   })
 
   it('a read of the saved method that an Apply interrupted is read again, and the run goes ahead', async () => {
@@ -691,7 +865,7 @@ describe('reopened Source Document workspace', () => {
     const posts: unknown[] = []
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
-      const durable = durableRead(url)
+      const durable = durableRead(url, 'RUNNING')
       if (durable) return Promise.resolve(durable)
       if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
       if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
@@ -704,27 +878,27 @@ describe('reopened Source Document workspace', () => {
     }))
     render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(posts).toHaveLength(1))
     expect(saved.refresh).toHaveBeenCalledTimes(2)
-    expect(await screen.findByRole('button', { name: '❚❚ Pause extraction' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Pause extraction' })).toBeEnabled()
     expect(screen.queryByText('Saved advanced settings could not be read. Nothing was started.')).not.toBeInTheDocument()
   })
 
-  it('without a saved record scope the run is disabled and points at the schema header', async () => {
+  it('without a saved record scope the chat asks for it before any Run', async () => {
     await renderReopened({ persistedExtraction: null, extractionSchema: { ...reopened.extractionSchema!, recordScope: null } })
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toHaveAttribute('title', 'Choose Article or Catalog in the schema header')
-    expect(screen.queryByText(/Press Run extraction/)).not.toBeInTheDocument()
-    // Results' empty state says why, in the same words, instead of pointing at a disabled Run.
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    expect(screen.getByText('Choose Article or Catalog in the schema header')).toBeVisible()
-    expect(screen.queryByText('Press ▶ Run extraction above.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'One record or many?' })).toBeVisible()
+    // Results' empty state says why, instead of pointing at the chat's Run.
+    openRailView('Results')
+    expect(screen.getByText('Choose whether each document holds one record or many in the template header')).toBeVisible()
+    expect(screen.queryByText('The chat offers Run extraction as its next step.')).not.toBeInTheDocument()
   })
 
   it('the toolbar pager navigates on Enter and ignores an invalid page', async () => {
     await renderReopened()
     expect(screen.getByText('/ 3')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Page thumbnails' }))
     const input = screen.getByLabelText('Current page')
     fireEvent.change(input, { target: { value: '3' } })
     fireEvent.keyDown(input, { key: 'Enter' })
@@ -757,6 +931,34 @@ describe('reopened Source Document workspace', () => {
       window.dispatchEvent(new MouseEvent('mouseup'))
       document.body.style.cursor = ''
     }
+  })
+
+  it('updates the rail width during a drag and commits React state only on release', async () => {
+    await renderReopened()
+    cleanup()
+    const commits = vi.fn()
+    render(<Profiler id="workspace" onRender={commits}><DocumentWorkspace {...reopened} /></Profiler>)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    const rail = screen.getByRole('complementary', { name: 'Chat, template and results' })
+    // jsdom has no layout engine. Start the drag at a rendered width inside the fluid range.
+    vi.spyOn(rail, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 420, 800))
+    const separator = document.querySelector('[title="Drag to resize"]')!
+    commits.mockClear()
+    fireEvent.mouseDown(separator, { clientX: 500 })
+    for (let i = 1; i <= 20; i++) fireEvent.mouseMove(window, { clientX: 500 - i })
+    expect(commits.mock.calls.length).toBe(0)
+    fireEvent.mouseUp(window)
+    expect(commits.mock.calls.length).toBe(1)
+    expect(rail).toHaveStyle({ width: 'var(--rail-width)' })
+    expect(rail.style.getPropertyValue('--rail-width')).toBe('440px')
+    expect(document.body.style.cursor).toBe('')
+  })
+
+  it('defers wheel-zoom raster drawing while keeping cursor-centred scale updates immediate', async () => {
+    await renderReopened()
+    fireEvent.wheel(document.querySelector('.pdf-viewer')!, { ctrlKey: true, deltaY: -50, clientX: 120, clientY: 80 })
+    expect(updateScale).toHaveBeenCalledExactlyOnceWith({ drawingDelay: 150,
+      scaleFactor: Math.exp(50 * 0.0015), origin: [120, 80] })
   })
 
   it('does not reload Source Document resources when only its name changes', async () => {
@@ -798,7 +1000,7 @@ describe('reopened Source Document workspace', () => {
   it('conceals the previous Source Document while switched resources load', async () => {
     const mounted = await renderReopened()
     await waitFor(() => expect(getDocument).toHaveBeenCalledOnce())
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+    openRailView('Results')
     expect(screen.getByText('Elmbrooke')).toBeVisible()
 
     const nextSourceRepresentationId =
@@ -840,6 +1042,7 @@ describe('reopened Source Document workspace', () => {
     expect(getDocument).toHaveBeenNthCalledWith(2, {
       url: `/sources/${nextSourceRepresentationId}/pdf`,
       wasmUrl: '/assets/pdfjs-wasm/',
+      canvasMaxAreaInBytes: 2 ** 25,
     })
     expect(
       screen.getByRole('status', { name: 'Loading Source Document' }),
@@ -850,20 +1053,74 @@ describe('reopened Source Document workspace', () => {
   it('keeps the collapsed right rail narrow at mobile widths', async () => {
     await renderReopened()
     const rail = screen.getByRole('complementary', {
-      name: 'Evidence, schema and results',
+      name: 'Chat, template and results',
     })
-    const mobileDrawerWidth = 'max-[859px]:!w-[min(90vw,100%,32rem)]'
+    const mobileDrawerWidth = 'max-[860px]:!w-[min(90vw,32rem)]'
 
     expect(rail.className).toContain(mobileDrawerWidth)
 
     fireEvent.click(screen.getByTitle('Collapse panel'))
 
-    expect(rail).toHaveStyle({ width: '46px' })
+    expect(rail.style.getPropertyValue('--rail-width')).toBe('46px')
     expect(rail.className).not.toContain(mobileDrawerWidth)
 
     fireEvent.click(screen.getByTitle('Expand panel'))
 
     expect(rail.className).toContain(mobileDrawerWidth)
+  })
+
+  it('opens a value link\'s value once on Results, and a snapshot switch neither opens it again nor errors', async () => {
+    const reviewed = { ...reopened.persistedExtraction!, extractionId: '51000000-0000-4000-8006-000000000074',
+      finalizedReview: { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-10-05T00:00:00.000Z' } }
+    const routedValue = { extractionId: reopened.persistedExtraction!.extractionId, key: 'place' }
+    const view = await renderReopened({ latestReviewedExtraction: reviewed, routedValue })
+    expect(shownRailView()).toBe('Results')
+    expect(await screen.findByRole('region', { name: 'Review place' })).toBeVisible()
+    // History opens the reviewed Extraction, then the latest again, by their addresses.
+    for (const persistedExtraction of [reviewed, reopened.persistedExtraction!]) {
+      view.rerender(<DocumentWorkspace {...reopened} persistedExtraction={persistedExtraction} newestExtraction={reopened.persistedExtraction}
+        latestReviewedExtraction={reviewed} routedValue={routedValue} />)
+      expect(await screen.findByText('Elmbrooke')).toBeVisible()
+      expect(screen.queryByRole('region', { name: 'Review place' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    }
+  })
+
+  it('drops a value link\'s request once the route leaves it before the values are read', async () => {
+    const values = Promise.withResolvers<void>()
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) await values.promise
+      return durableRead(url) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning'))
+    }))
+    const linked = { ...reopened, routedValue: { extractionId: reopened.persistedExtraction!.extractionId, key: 'place' } }
+    const { rerender } = render(<DocumentWorkspace {...linked} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    // Another value whose Extraction is not known yet: nothing is asked for until it is.
+    rerender(<DocumentWorkspace {...linked} routedValue={{ extractionId: null, key: 'parish' }} />)
+    await act(async () => values.resolve())
+    expect(await screen.findByText('Elmbrooke')).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Review place' })).not.toBeInTheDocument()
+  })
+
+  it('keeps one-by-one and the document tab\'s review progress while the rail is collapsed', async () => {
+    const ring = document.body.appendChild(document.createElement('span'))
+    try {
+      await renderReopened({ tabRingSlot: ring })
+      openRailView('Results')
+      fireEvent.click(await screen.findByRole('button', { name: 'Review one by one' }))
+      expect(screen.getByRole('heading', { name: 'Elmbrooke' })).toHaveFocus()
+      // The ring's progress is reported from an effect after the values read.
+      await waitFor(() => expect(ring).toHaveTextContent('1 saved values to check in results 1'))
+      fireEvent.click(screen.getByTitle('Collapse panel'))
+      expect(screen.getByRole('heading', { name: 'Elmbrooke', hidden: true })).not.toBeVisible()
+      expect(screen.getByTitle('Expand panel')).toHaveFocus()
+      expect(ring).toHaveTextContent('1 saved values to check in results 1')
+      fireEvent.click(screen.getByTitle('Expand panel'))
+      expect(screen.getByRole('heading', { name: 'Elmbrooke' })).toBeVisible()
+      // The review's heading keeps no claim on the focus over the toggle.
+      expect(screen.getByTitle('Collapse panel')).toHaveFocus()
+    } finally {ring.remove()}
   })
 
   it('initializes PDF zoom only after the first page is available', async () => {
@@ -878,6 +1135,7 @@ describe('reopened Source Document workspace', () => {
         expect(getDocument).toHaveBeenCalledWith({
           url: `/free${reopened.pdfUrl}`,
           wasmUrl: '/free/assets/pdfjs-wasm/',
+          canvasMaxAreaInBytes: 2 ** 25,
         }),
       )
       expect(
@@ -949,7 +1207,7 @@ describe('reopened Source Document workspace', () => {
     expect(resetZoom).toHaveTextContent('100%')
   })
 
-  it('renames the reopened schema from the schema/chat panel', async () => {
+  it('renames the reopened template from the schema/chat panel', async () => {
     const fetch = vi.fn(
       (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input)
@@ -977,15 +1235,16 @@ describe('reopened Source Document workspace', () => {
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Rename schema Places' }))
-    fireEvent.change(screen.getByLabelText('Schema name for Places'), {
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Rename template Places' }))
+    fireEvent.change(screen.getByLabelText('Template name for Places'), {
       target: { value: ' Historic places ' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Save schema name' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
 
     expect(
       await screen.findByRole('button', {
-        name: 'Rename schema Historic places',
+        name: 'Rename template Historic places',
       }),
     ).toBeInTheDocument()
     expect(fetch).toHaveBeenCalledWith(
@@ -1031,7 +1290,293 @@ describe('reopened Source Document workspace', () => {
     expect(screen.queryByText('Markdown unavailable')).not.toBeInTheDocument()
   })
 
-  it('persists a generated first schema and enables its history', async () => {
+  it('reveals shared Evidence directly in Results and keeps the selected field when its passage is clicked again', async () => {
+    const linked = (id: string, modelValue: string) => ({ id, recordId: 'record', fieldId: id, path: ['records', 0, id],
+      selectionId: '51000000-0000-4000-8009-000000000001', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      node: { id, name: id, type: 'string' }, modelValue, evidence: [], links: [{ resultPath: ['records', 0, id], evidenceAnchorId: 'bundled-anchor' }],
+      grounding: 'grounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null })
+    // Each save is a newer snapshot, which the settled rail reads when the window regains focus.
+    let cut = { snapshotVersion: 1, values: [linked('place', 'Harlow'), linked('parish', 'Elmbrooke')] }
+    const saveAndRead = (values: typeof cut.values) => { cut = { snapshotVersion: cut.snapshotVersion + 1, values }; fireEvent.focus(window) }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) return Promise.resolve(Response.json({ extractionId: reopened.persistedExtraction!.extractionId,
+        snapshotVersion: cut.snapshotVersion, feedbackVersion: 0, status: 'COMPLETED', finalization: null,
+        reviewCounts: { required: 2, toCheck: 2, approved: 0, edited: 0, rejected: 0 }, values: cut.values, total: cut.values.length, next: null, coverage: {} }))
+      // The fixture's one text anchor is bytes 21–27 of the parsed Markdown: "Harlow".
+      return Promise.resolve(durableRead(url, 'COMPLETED', { snapshotVersion: cut.snapshotVersion, feedbackVersion: 0 })
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning\n\nPlaces: Harlow.')))
+    }))
+    const commits = vi.fn()
+    render(<Profiler id="workspace-hover" onRender={commits}><DocumentWorkspace {...reopened} /></Profiler>)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    const view = within(screen.getByRole('group', { name: 'Document view' }))
+    fireEvent.click(view.getByRole('button', { name: 'Markdown' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'place: Harlow; parish: Elmbrooke' }))
+    expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Review place' })).toBeVisible()
+    expect(document.querySelectorAll('[data-evidence-linked]')).toHaveLength(2)
+    // Hover links the two sides: a row lights its passage, the passage lights its rows.
+    const passage = screen.getByRole('button', { name: /place: Harlow/ })
+    commits.mockClear()
+    fireEvent.mouseMove(screen.getByRole('button', { name: /^To check parish Elmbrooke/ }))
+    expect(passage).toHaveClass('hovered')
+    fireEvent.mouseLeave(screen.getByRole('button', { name: /^To check parish Elmbrooke/ }))
+    fireEvent.mouseMove(passage)
+    expect(document.querySelectorAll('[data-result-key].hovered')).toHaveLength(2)
+    fireEvent.mouseLeave(passage)
+    expect(document.querySelectorAll('[data-result-key].hovered')).toHaveLength(0)
+    expect(passage).not.toHaveClass('hovered')
+    expect(commits.mock.calls.length).toBe(0)
+
+    saveAndRead([linked('place', 'Harlow'), linked('parish', 'Elmbrook')])
+    const parish = await screen.findByRole('button', { name: /^To check parish Elmbrook/ })
+    fireEvent.click(parish)
+    expect(screen.getByRole('region', { name: 'Review parish' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /place: Harlow; parish: Elmbrook/ }))
+    expect(screen.getByRole('region', { name: 'Review parish' })).toBeVisible()
+    expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /^To check place Harlow/ }))
+    saveAndRead([linked('place', 'Harlow')])
+    await waitFor(() => expect(screen.getByRole('button', { name: /place: Harlow/ })).not.toHaveAccessibleName(/parish/))
+    saveAndRead([linked('place', 'Harlow'), linked('parish', 'Elmbrook')])
+    const mark = await screen.findByRole('button', { name: /parish: Elmbrook/ })
+    expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument()
+
+    fireEvent.click(mark)
+    expect(screen.getByRole('region', { name: 'Review place' })).toBeVisible()
+    fireEvent.click(view.getByRole('button', { name: 'PDF' }))
+    expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the selected value when its correction Evidence shares the clicked passage with another value', async () => {
+    const linked = (id: string, modelValue: string) => ({ id, recordId: 'record', fieldId: id, path: ['records', 0, id],
+      selectionId: '51000000-0000-4000-8009-000000000001', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      node: { id, name: id, type: 'string' }, modelValue, evidence: [], links: [{ resultPath: ['records', 0, id], evidenceAnchorId: 'bundled-anchor' }],
+      grounding: 'grounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null })
+    // parish's only Evidence on the page is its correction's, in place's passage.
+    const parish = { ...linked('parish', 'Elmbrooke'), links: [], grounding: 'ungrounded', correction: { revision: 1,
+      decision: { action: 'EDITED', value: 'Elmbrook', included: true, evidence: [{ anchorId: 'bundled-anchor', occurrenceIds: ['bundled-occurrence'] }] } } }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) return Promise.resolve(Response.json({ extractionId: reopened.persistedExtraction!.extractionId,
+        snapshotVersion: 1, feedbackVersion: 0, status: 'COMPLETED', finalization: null,
+        reviewCounts: { required: 2, toCheck: 1, approved: 0, edited: 1, rejected: 0 }, values: [linked('place', 'Harlow'), parish], total: 2, next: null, coverage: {} }))
+      return Promise.resolve(durableRead(url, 'COMPLETED', { snapshotVersion: 1, feedbackVersion: 0 })
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning\n\nPlaces: Harlow.')))
+    }))
+    render(<DocumentWorkspace {...reopened} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    fireEvent.click(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' }))
+    const passage = await screen.findByRole('button', { name: /^place: Harlow; parish: / })
+    fireEvent.click(passage)
+    expect(screen.getByRole('region', { name: 'Review place' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Edited parish/ }))
+    expect(screen.getByRole('region', { name: 'Review parish' })).toBeVisible()
+    fireEvent.click(passage)
+    expect(screen.getByRole('region', { name: 'Review parish' })).toBeVisible()
+  })
+
+  it('picks the selected value\'s part from a passage that also holds its correction Evidence, also from a sibling part', async () => {
+    const node = { id: 'site', name: 'site', type: 'object', children: [{ id: 'place', name: 'place', type: 'string' },
+      { id: 'note', name: 'note', type: 'string' }, { id: 'kind', name: 'kind', type: 'string' }] }
+    // site's unedited place is linked to the passage its correction Evidence names too; its unedited note to none.
+    const site = { id: 'site', recordId: 'record', fieldId: 'site', path: ['records', 0, 'site'],
+      selectionId: '51000000-0000-4000-8009-000000000001', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      node, modelValue: { place: 'Harlow', note: 'Dry', kind: 'Pit' }, evidence: [], links: [{ resultPath: ['records', 0, 'site', 'place'], evidenceAnchorId: 'bundled-anchor' }],
+      grounding: 'grounded', processing: 'saved', lineage: [], historicalCorrection: null, correction: { revision: 1,
+        decision: { action: 'EDITED', value: { place: 'Harlow', note: 'Dry', kind: 'Ditch' }, included: true, evidence: [{ anchorId: 'bundled-anchor', occurrenceIds: ['bundled-occurrence'] }] } } }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) return Promise.resolve(Response.json({ extractionId: reopened.persistedExtraction!.extractionId,
+        snapshotVersion: 1, feedbackVersion: 0, status: 'COMPLETED', finalization: null,
+        reviewCounts: { required: 1, toCheck: 0, approved: 0, edited: 1, rejected: 0 }, values: [site], total: 1, next: null, coverage: {} }))
+      return Promise.resolve(durableRead(url, 'COMPLETED', { snapshotVersion: 1, feedbackVersion: 0 })
+        ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning\n\nPlaces: Harlow.')))
+    }))
+    render(<DocumentWorkspace {...reopened} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    fireEvent.click(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' }))
+    const passage = await screen.findByRole('button', { name: /^site › place: Harlow; site: .+, Edited$/ })
+    const place = () => screen.getByRole('button', { name: 'site › place: Harlow' })
+    fireEvent.click(await screen.findByRole('button', { name: /^Edited site/ }))
+    expect(place()).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(passage)
+    expect(place()).toHaveAttribute('aria-pressed', 'true')
+    // With the note chosen, the passage picks its sibling place, not the whole value.
+    fireEvent.click(screen.getByRole('button', { name: /^site › note: Dry/ }))
+    expect(place()).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(passage)
+    expect(place()).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it.each([
+    ['text', 'Results', true], ['text', 'Markdown', true], ['table', 'Results', true], ['table', 'Markdown', true],
+    ['text', 'Results', false], ['table', 'Results', false],
+  ] as const)('scrolls from %s evidence in %s to the other pane only (marks shown: %s)', async (kind, from, shown) => {
+    const markdown = 'Paris\tRome\nParis', span = { start: 0, end: new TextEncoder().encode(markdown).length }
+    const source = structuredClone(parsedDocument) as ParsedDocument
+    const base = source.content_stream[0]!, observation = source.evidence_index.anchors[0]!.producer_observations[0]!
+    const block = { block_id: 'b_p1_s0', page_number: 1, parser: 'kei-exp', bbox: base.bbox, markdown_span: span }
+    const cells = [{ start: 0, end: 5, row: 0, column: 0, text: 'Paris' },
+      { start: 6, end: 10, row: 0, column: 1, text: 'Rome' }, { start: 11, end: 16, row: 1, column: 0, text: 'Paris' }]
+    const anchorId = (index: number) => kind === 'text' ? 'a_p1_s0' : `a_p1_s0_r${cells[index]!.row}_c${cells[index]!.column}`
+    source.pages[0]!.ordered_content = [block.block_id]
+    source.pages[0]!.markdown_span = span
+    source.content_stream = [kind === 'text' ? { ...block, kind: 'paragraph', text: markdown } : { ...block, kind: 'table', table_id: 't_p1_s0' }]
+    if (kind === 'text') source.evidence_index.anchors = [{ ...source.evidence_index.anchors[0]!, kind: 'text',
+      anchor_id: anchorId(0), block_id: block.block_id, markdown_span: span, producer_observations: [observation] }]
+    else {
+      const parser = { parser: 'kei-exp', version: null }
+      source.tables = [{ table_id: 't_p1_s0', rows: 2, cols: 2, continuation: 'page_local',
+        parser_attribution: { content_parser: parser, structure_parser: parser, geometry_parser: null },
+        spans: [{ page_number: 1, producer_table_ref: null, page_local_row_start: 0, page_local_row_end: 1, page_local_col_count: 2 }],
+        cells: cells.map((cell, index) => ({ cell_id: `r${cell.row}_c${cell.column}`, row: cell.row, column: cell.column,
+          text: cell.text, role: null, rowspan: 1, colspan: 1, bbox: base.bbox, evidence_anchor_id: anchorId(index) })) }]
+      source.evidence_index.anchors = cells.map((cell, index) => ({ kind: 'table_cell', anchor_id: anchorId(index),
+        content_sha256: source.document.content_sha256, preprocess_id: source.preprocessing.preprocess_id, logical_table_id: 't_p1_s0',
+        cell_id: `r${cell.row}_c${cell.column}`, canonical_row: cell.row, canonical_column: cell.column,
+        producer_observations: [{ ...observation, occurrence_id: `cell-${index}`, row_offset: cell.row, column_offset: cell.column, row_span: 1, column_span: 1 }] }))
+    }
+    const value = (id: string, indexes: number[]) => ({ id, recordId: 'record', fieldId: id, path: ['records', 0, id],
+      selectionId: '51000000-0000-4000-8009-000000000001', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      node: { id, name: id, type: 'string' }, modelValue: cells[indexes[0]!]!.text, evidence: [],
+      links: indexes.map(index => ({ resultPath: ['records', 0, id], evidenceAnchorId: anchorId(index), location: {
+        textSpans: [{ segment: 'p1_s0', start: cells[index]!.start, end: cells[index]!.end }], raw: cells[index]!.text } })),
+      grounding: 'grounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null })
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) return Promise.resolve(Response.json({ extractionId: reopened.persistedExtraction!.extractionId,
+        snapshotVersion: 1, feedbackVersion: 0, status: 'COMPLETED', finalization: null,
+        reviewCounts: { required: 2, toCheck: 2, approved: 0, edited: 0, rejected: 0 },
+        values: [value('place', [0, 2]), value('parish', [1])], total: 2, next: null, coverage: {} }))
+      return Promise.resolve(durableRead(url) ?? (url.endsWith('/source') ? Response.json(source) : new Response(markdown)))
+    }))
+    const reveal = vi.spyOn(paneScrolling, 'scrollWithinPane')
+    try {
+      render(<DocumentWorkspace {...reopened} extractionSchema={{ ...reopened.extractionSchema!, recordScope: 'records' }}
+        persistedExtraction={{ ...reopened.persistedExtraction!, strategy: 'CATALOG',
+          extractionSchema: { ...reopened.persistedExtraction!.extractionSchema, recordScope: 'records' } }} />)
+      await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+      openRailView('Results')
+      fireEvent.click(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' }))
+      const pane = screen.getByLabelText('Parsed Markdown').parentElement!
+      if (!shown) fireEvent.click(screen.getByRole('button', { name: 'Highlight everything' }))
+      fireEvent.click(await screen.findByRole('button', { name: /^To check parish Rome/ }))
+      if (from === 'Results') {
+        // Close and choose it again: reach its own mark, not the first value in a shared anchor.
+        fireEvent.click(screen.getByRole('button', { name: /^To check parish Rome/ }))
+        // Deselected, every mark shows again, unless the switch was turned off.
+        expect(screen.getByRole('button', { name: 'Highlight everything' })).toHaveAttribute('aria-pressed', String(shown))
+        const target = [...pane.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')].find(element => element.textContent === 'Rome')
+        reveal.mockClear()
+        fireEvent.click(screen.getByRole('button', { name: /^To check parish Rome/ }))
+        const mark = screen.getByRole('button', { name: 'parish: Rome' })
+        expect(reveal).toHaveBeenCalledExactlyOnceWith(pane, target)
+        expect(mark).toHaveAttribute('aria-current', 'true')
+      } else {
+        const row = document.querySelector<HTMLElement>('[data-result-key="place"]')!
+        fireEvent.click(row.closest('section')!.querySelector('button[aria-expanded]')!)
+        // The selection isolates its own marks; switching "Highlight everything" back on shows the others again.
+        const highlightAll = screen.getByRole('button', { name: 'Highlight everything' })
+        expect(highlightAll.className).not.toMatch(/focus-visible:ring-/)
+        expect(highlightAll).toHaveAttribute('aria-pressed', 'false')
+        expect(screen.queryByRole('button', { name: /^place: Paris/ })).not.toBeInTheDocument()
+        fireEvent.click(highlightAll)
+        expect(highlightAll).toHaveAttribute('aria-pressed', 'true')
+        reveal.mockClear()
+        // A value can have several marks. Clicking the later one must not jump the source back to its first.
+        fireEvent.click(screen.getByRole('button', { name: 'place: Paris, occurrence 2 of 2' }))
+        await waitFor(() => expect(reveal).toHaveBeenCalled())
+        const selectedRow = document.querySelector<HTMLElement>('[data-result-key="place"]')!
+        expect(reveal).toHaveBeenCalledExactlyOnceWith(selectedRow.closest('.overflow-y-auto'), selectedRow)
+        expect(selectedRow.querySelector('button')).toHaveFocus()
+        expect(within(screen.getByRole('group', { name: 'Occurrences in the document' })).getByText('2 of 2')).toBeVisible()
+        expect(screen.getByRole('button', { name: 'place: Paris, occurrence 2 of 2' })).toHaveAttribute('aria-current', 'true')
+        expect(screen.getByRole('button', { name: 'place: Paris, occurrence 1 of 2' })).not.toHaveAttribute('aria-current')
+      }
+      expect(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' })).toHaveAttribute('aria-pressed', 'true')
+      // Markdown, as PDF, draws marks only while the rail is on Results.
+      openRailView('Template')
+      expect(pane.querySelector('.evidence-mark')).toBeNull()
+    } finally {
+      reveal.mockRestore()
+    }
+  })
+
+  it('reveals the selected value when switching from PDF to Markdown, including on return', async () => {
+    const value = { id: 'place', recordId: 'record', fieldId: 'place', path: ['records', 0, 'place'],
+      selectionId: '51000000-0000-4000-8009-000000000001', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      node: { id: 'place', name: 'place', type: 'string' }, modelValue: 'Harlow', evidence: [],
+      links: [{ resultPath: ['records', 0, 'place'], evidenceAnchorId: 'bundled-anchor' }],
+      grounding: 'grounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) return Promise.resolve(Response.json({ extractionId: reopened.persistedExtraction!.extractionId,
+        snapshotVersion: 1, feedbackVersion: 0, status: 'COMPLETED', finalization: null,
+        reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 }, values: [value], total: 1, next: null, coverage: {} }))
+      return Promise.resolve(durableRead(url) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning\n\nPlaces: Harlow.')))
+    }))
+    const reveal = vi.spyOn(paneScrolling, 'scrollWithinPane')
+    try {
+      render(<DocumentWorkspace {...reopened} />)
+      await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+      openRailView('Results')
+      fireEvent.click(await screen.findByRole('button', { name: /^To check place Harlow/ }))
+      const view = within(screen.getByRole('group', { name: 'Document view' }))
+      for (let visit = 0; visit < 2; visit++) {
+        reveal.mockClear()
+        fireEvent.click(view.getByRole('button', { name: 'Markdown' }))
+        const mark = screen.getByRole('button', { name: 'place: Harlow' })
+        expect(mark).toHaveAttribute('aria-current', 'true')
+        expect(reveal).toHaveBeenCalledWith(screen.getByLabelText('Parsed Markdown').parentElement, mark)
+        fireEvent.click(view.getByRole('button', { name: 'PDF' }))
+      }
+    } finally {
+      reveal.mockRestore()
+    }
+  })
+
+  it('hides the Markdown marks while the rail is collapsed, and marks the selected value again on expand', async () => {
+    const linked = (id: string, modelValue: string) => ({ id, recordId: 'record', fieldId: id, path: ['records', 0, id],
+      selectionId: '51000000-0000-4000-8009-000000000001', schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
+      node: { id, name: id, type: 'string' }, modelValue, evidence: [], links: [{ resultPath: ['records', 0, id], evidenceAnchorId: 'bundled-anchor' }],
+      grounding: 'grounded', processing: 'saved', lineage: [], correction: null, historicalCorrection: null })
+    const values = [linked('place', 'Harlow'), linked('parish', 'Elmbrooke')]
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/durable/values?')) return Promise.resolve(Response.json({ extractionId: reopened.persistedExtraction!.extractionId,
+        snapshotVersion: 1, feedbackVersion: 0, status: 'COMPLETED', finalization: null,
+        reviewCounts: { required: 2, toCheck: 2, approved: 0, edited: 0, rejected: 0 }, values, total: 2, next: null, coverage: {} }))
+      // The fixture's one text anchor is bytes 21–27 of the parsed Markdown: "Harlow".
+      return Promise.resolve(durableRead(url) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Beretning\n\nPlaces: Harlow.')))
+    }))
+    render(<DocumentWorkspace {...reopened} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    fireEvent.click(within(screen.getByRole('group', { name: 'Document view' })).getByRole('button', { name: 'Markdown' }))
+    // The passage's one mark, whose label lists the reviewed value last.
+    const name = /place: Harlow/
+    fireEvent.click(await screen.findByRole('button', { name }))
+    expect(screen.getByRole('button', { name })).toHaveAttribute('aria-current', 'true')
+    fireEvent.click(screen.getByRole('button', { name }))
+    expect(screen.getByRole('region', { name: 'Review place' })).toBeVisible()
+    expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTitle('Collapse panel'))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTitle('Expand panel'))
+    expect(screen.getByRole('button', { name })).toHaveAttribute('aria-current', 'true')
+    expect(screen.queryByRole('dialog', { name: 'Values in this passage' })).not.toBeInTheDocument()
+  })
+
+  it('persists a generated first template and enables its history', async () => {
     const schemaRevisionId = '51000000-0000-4000-8005-000000000010'
     const extractionSchemaId = '51000000-0000-4000-8005-000000000011'
     let schemaNodes: unknown[] = []
@@ -1073,7 +1618,7 @@ describe('reopened Source Document workspace', () => {
               createdAt: '2026-08-09T10:00:00.000Z',
               recordScope: null,
               stabilisedAt: null,
-              summary: 'Initial schema',
+              summary: 'Initial template',
             }],
           })
         if (url === `/api/extraction-schemas/${extractionSchemaId}` && init?.method === 'PATCH') {
@@ -1091,16 +1636,18 @@ describe('reopened Source Document workspace', () => {
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
 
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+    openRailView('Template')
+    generateFirstTemplate()
+    // Generating moves the workflow on: the rail returns to the chat, and the template is opened again to see it.
+    openRailView('Template')
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Schema actions' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Template actions' }))
     await waitFor(() => expect(screen.getByRole('menuitem', { name: 'History' })).toBeEnabled())
     expect(schemaNodes).toHaveLength(1)
     // A first schema is named after its Source Document.
-    expect(await screen.findByRole('button', { name: 'Rename schema Beretning' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Rename template Beretning' })).toBeInTheDocument()
     // Fenced behind the name the server created the schema with (a later rename by anyone wins over it).
-    expect(renames).toEqual([{ projectContextId: reopened.projectContextId, name: 'Beretning', expectedName: 'Extraction Schema' }])
+    expect(renames).toEqual([{ projectContextId: reopened.projectContextId, name: 'Beretning', expectedName: 'Extraction Template' }])
   })
 
   // The first generation names the schema after its Source Document; a rename through the pencil meanwhile waits for
@@ -1108,7 +1655,7 @@ describe('reopened Source Document workspace', () => {
   it.each([
     ['succeeds', 'succeeds', 'Elmbrooke graves'],
     ['fails', 'succeeds', 'Elmbrooke graves'],
-    ['fails', 'is refused', 'Extraction Schema'],
+    ['fails', 'is refused', 'Extraction Template'],
   ] as const)('the automatic first name %s late; a manual rename that %s meanwhile leaves "%s"', async (automatic, manual, expected) => {
     const schemaRevisionId = '51000000-0000-4000-8005-000000000040'
     const extractionSchemaId = '51000000-0000-4000-8005-000000000041'
@@ -1149,13 +1696,15 @@ describe('reopened Source Document workspace', () => {
     )
     render(<DocumentWorkspace {...reopened} extractionSchema={null} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+    openRailView('Template')
+    generateFirstTemplate()
+    // Generating moves the workflow on: the rail returns to the chat, and the template is opened again to see it.
+    openRailView('Template')
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Rename schema Beretning' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Rename template Beretning' }))
     await waitFor(() => expect(releaseAutomatic).not.toBeNull())
-    fireEvent.change(screen.getByLabelText('Schema name for Beretning'), { target: { value: 'Elmbrooke graves' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save schema name' }))
+    fireEvent.change(screen.getByLabelText('Template name for Beretning'), { target: { value: 'Elmbrooke graves' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
     // The manual rename waits for the automatic one: the server applies them in the order they were asked for.
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(patches).toEqual(['Beretning'])
@@ -1164,7 +1713,7 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() => expect(patches).toEqual(['Beretning', 'Elmbrooke graves']))
     if (manual === 'is refused') {
       expect(await screen.findByRole('alert')).toHaveTextContent('That name is taken.')
-      fireEvent.click(screen.getByRole('button', { name: 'Cancel schema rename' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel template rename' }))
     }
     expect(await screen.findByRole('heading', { name: expected })).toBeInTheDocument()
     await new Promise((resolve) => setTimeout(resolve, 10))
@@ -1211,24 +1760,26 @@ describe('reopened Source Document workspace', () => {
     )
     render(<DocumentWorkspace {...reopened} extractionSchema={null} persistedExtraction={null} automaticRenameTimeoutMs={1_000} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+    openRailView('Template')
+    generateFirstTemplate()
+    // Generating moves the workflow on: the rail returns to the chat, and the template is opened again to see it.
+    openRailView('Template')
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Rename schema Beretning' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Rename template Beretning' }))
     await waitFor(() => expect(patches).toEqual(['Beretning']))
-    fireEvent.change(screen.getByLabelText('Schema name for Beretning'), { target: { value: 'Elmbrooke graves' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save schema name' }))
+    fireEvent.change(screen.getByLabelText('Template name for Beretning'), { target: { value: 'Elmbrooke graves' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(patches).toEqual(['Beretning'])
     if (editor === 'closed with Escape') {
-      fireEvent.keyDown(screen.getByLabelText('Schema name for Beretning'), { key: 'Escape' })
-      expect(screen.queryByLabelText('Schema name for Beretning')).not.toBeInTheDocument()
+      fireEvent.keyDown(screen.getByLabelText('Template name for Beretning'), { key: 'Escape' })
+      expect(screen.queryByLabelText('Template name for Beretning')).not.toBeInTheDocument()
       expect(screen.getByRole('heading', { name: 'Beretning' })).toBeInTheDocument()
     }
 
     await waitFor(() => expect(patches).toEqual(['Beretning', 'Elmbrooke graves']), { timeout: 3_000 })
     expect(await screen.findByRole('heading', { name: 'Elmbrooke graves' })).toBeInTheDocument()
-    expect(screen.queryByLabelText(/^Schema name for/)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/^Template name for/)).not.toBeInTheDocument()
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(screen.getByRole('heading', { name: 'Elmbrooke graves' })).toBeInTheDocument()
   })
@@ -1239,7 +1790,7 @@ describe('reopened Source Document workspace', () => {
   it('a first name abandoned after its time limit cannot overwrite the manual name the server acknowledged meanwhile', async () => {
     const schemaRevisionId = '51000000-0000-4000-8005-000000000060'
     const extractionSchemaId = '51000000-0000-4000-8005-000000000061'
-    let serverName = 'Extraction Schema'
+    let serverName = 'Extraction Template'
     const bodies: Array<{ name: string; expectedName?: string }> = []
     let releaseWrite: (() => void) | null = null
     let heldWrite: Promise<void> | null = null
@@ -1284,13 +1835,15 @@ describe('reopened Source Document workspace', () => {
     )
     render(<DocumentWorkspace {...reopened} extractionSchema={null} persistedExtraction={null} automaticRenameTimeoutMs={1_000} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+    openRailView('Template')
+    generateFirstTemplate()
+    // Generating moves the workflow on: the rail returns to the chat, and the template is opened again to see it.
+    openRailView('Template')
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Rename schema Beretning' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Rename template Beretning' }))
     await waitFor(() => expect(bodies.map(({ name }) => name)).toEqual(['Beretning']))
-    fireEvent.change(screen.getByLabelText('Schema name for Beretning'), { target: { value: 'Custom' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save schema name' }))
+    fireEvent.change(screen.getByLabelText('Template name for Beretning'), { target: { value: 'Custom' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
     // After the time limit the manual rename goes out and the server applies it at once.
     await waitFor(() => expect(bodies.map(({ name }) => name)).toEqual(['Beretning', 'Custom']), { timeout: 3_000 })
     expect(await screen.findByRole('heading', { name: 'Custom' })).toBeInTheDocument()
@@ -1301,14 +1854,14 @@ describe('reopened Source Document workspace', () => {
     await heldWrite
     expect(serverName).toBe('Custom')
     expect(bodies).toEqual([
-      { projectContextId: reopened.projectContextId, name: 'Beretning', expectedName: 'Extraction Schema' },
+      { projectContextId: reopened.projectContextId, name: 'Beretning', expectedName: 'Extraction Template' },
       { projectContextId: reopened.projectContextId, name: 'Custom' },
     ])
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(screen.getByRole('heading', { name: 'Custom' })).toBeInTheDocument()
   })
 
-  it('saves a schema generated from excerpts with its declaration, and the reopened workspace shows it beside that source only', async () => {
+  it('saves a template generated from excerpts with its declaration, and the reopened workspace shows it beside that source only', async () => {
     const excerpted = {
       complete: false, sourceCharacters: 50_040, omitted: [{ page: 1, start: 23_000, end: 27_040 }],
       sourceRepresentationRevisionId: reopened.sourceRepresentationId,
@@ -1351,8 +1904,10 @@ describe('reopened Source Document workspace', () => {
     )
     const generated = render(<DocumentWorkspace {...reopened} extractionSchema={null} persistedExtraction={null} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+    openRailView('Template')
+    generateFirstTemplate()
+    // Generating moves the workflow on: the rail returns to the chat, and the template is opened again to see it.
+    openRailView('Template')
 
     expect(await screen.findByText(notice)).toBeInTheDocument()
     expect(written.map((body) => body.sourceCoverage)).toEqual([excerpted])
@@ -1366,7 +1921,7 @@ describe('reopened Source Document workspace', () => {
         sourceRepresentationId={sourceRepresentationId}
         extractionSchema={{
           extractionSchemaId: '51000000-0000-4000-8005-000000000031',
-          name: 'Extraction Schema',
+          name: 'Extraction Template',
           schemaRevisionId: '51000000-0000-4000-8005-000000000030',
           revisionNumber: 1,
           recordDescription: saved.recordDescription,
@@ -1379,7 +1934,7 @@ describe('reopened Source Document workspace', () => {
     )
     const view = render(workspace(reopened.sourceRepresentationId))
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
+    openRailView('Template')
     expect(await screen.findByText(notice)).toBeInTheDocument()
 
     // Another Source Document of the project shares the schema, not the declaration.
@@ -1422,7 +1977,7 @@ describe('reopened Source Document workspace', () => {
                 createdAt: '2026-08-09T10:01:00.000Z',
                 recordScope: 'document',
                 stabilisedAt: null,
-                summary: 'Current schema',
+                summary: 'Current template',
               },
               {
                 schemaRevisionId: historicalRevisionId,
@@ -1432,7 +1987,7 @@ describe('reopened Source Document workspace', () => {
                 createdAt: '2026-08-09T10:00:00.000Z',
                 recordScope: 'document',
                 stabilisedAt: null,
-                summary: 'Initial schema',
+                summary: 'Initial template',
               },
             ],
           })
@@ -1486,19 +2041,19 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() =>
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
     await waitFor(() => expect(screen.getByRole('menuitem', { name: 'History' })).toBeEnabled())
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
 
     fireEvent.click(screen.getByRole('button', { name: '+ Add field' }))
     fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'unsaved field' } })
     fireEvent.keyDown(screen.getByPlaceholderText('field_name'), { key: 'Escape' })
     expect(requests.filter((request) => request.method === 'POST')).toHaveLength(0)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'History' }))
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Schema history' })).getByRole('button', { name: /Revision 1/ }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
 
     expect(await screen.findByText('historical_group')).toBeInTheDocument()
     expect(screen.getByText('historical_title')).toBeInTheDocument()
@@ -1506,7 +2061,7 @@ describe('reopened Source Document workspace', () => {
     expect(screen.queryByRole('button', { name: '+ Add field' })).not.toBeInTheDocument()
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Create Current Schema Revision' }),
+      screen.getByRole('button', { name: 'Create Current Template Revision' }),
     )
 
     await waitFor(() => expect(requests.filter((request) => request.method === 'POST')).toHaveLength(1))
@@ -1532,7 +2087,7 @@ describe('reopened Source Document workspace', () => {
     expect(screen.queryByPlaceholderText('field_name')).not.toBeInTheDocument()
   })
 
-  it('flushes edits before clearing, then regenerates onto the existing schema', async () => {
+  it('flushes edits before clearing, then regenerates onto the existing template', async () => {
     const savedRevisionId = '51000000-0000-4000-8005-000000000012'
     const regeneratedRevisionId = '51000000-0000-4000-8005-000000000013'
     const schemaPosts: Array<{
@@ -1585,16 +2140,15 @@ describe('reopened Source Document workspace', () => {
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
 
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
+    openRailView('Template')
     fireEvent.click(screen.getByRole('button', { name: '+ Add field' }))
     fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'locality' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Schema actions' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Clear schema' }))
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current schema' })).getByRole('button', { name: 'Clear schema' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Clear template' }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Clear current template' })).getByRole('button', { name: 'Clear template' }))
 
-    expect(await screen.findByText('No schema yet')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Generate template' }))
 
     await waitFor(() => expect(schemaPosts).toHaveLength(2), { timeout: 2_000 })
     expect(schemaPosts[0]).toMatchObject({
@@ -1607,13 +2161,13 @@ describe('reopened Source Document workspace', () => {
     })
   })
 
-  it('hydrates the Extraction Schema and Extraction Result', async () => {
+  it('hydrates the Extraction Template and Extraction Result', async () => {
     await renderReopened()
 
-    // The Schema tab's badge is the field count derived from the reopened template.
-    expect(screen.getByRole('tab', { name: /^Schema\s*1$/ })).toBeInTheDocument()
+    // The chat's schema line counts the fields derived from the reopened template.
+    expect(screen.getByRole('button', { name: /^Open template: 1 field\b/ })).toBeInTheDocument()
     expect(
-      screen.getByRole('button', { name: '▶ Run extraction' }),
+      screen.getByRole('button', { name: RUN_EXTRACTION }),
     ).toBeInTheDocument()
   })
 
@@ -1665,10 +2219,8 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() =>
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-    const input = screen.getByPlaceholderText(
-      'Describe a change to the schema…',
-    )
+    openRailView('Template')
+    const input = chatInput()
     fireEvent.change(input, { target: { value: 'Rename place' } })
     fireEvent.keyDown(input, { key: 'Enter' })
 
@@ -1679,7 +2231,7 @@ describe('reopened Source Document workspace', () => {
   })
 
   // The tab strip's Run is the only run (decision 03); the Results tab no longer offers a second surface to test.
-  it('waits for a dirty schema save before starting an Article rerun from the tab strip', async () => {
+  it('waits for a dirty template save before starting an Article rerun from the tab strip', async () => {
     const savedSchemaRevisionId = '51000000-0000-4000-8005-000000000099'
     let resolveExtraction!: (response: Response) => void
     const extractionResponse = new Promise<Response>((resolve) => {
@@ -1729,11 +2281,11 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() =>
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
+    openRailView('Template')
     fireEvent.click(screen.getByRole('button', { name: 'Edit place' }))
     fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'location' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    const run = screen.getByRole('button', { name: '▶ Run extraction' })
+    const run = screen.getByRole('button', { name: RUN_EXTRACTION })
     fireEvent.click(run)
     fireEvent.click(run)
     await waitFor(() => expect(run).toBeDisabled())
@@ -1750,11 +2302,11 @@ describe('reopened Source Document workspace', () => {
       sourceDocumentId: '51000000-0000-4000-8001-000000000001',
       sourceRepresentationRevisionId: reopened.sourceRepresentationId,
       schemaRevisionId: savedSchemaRevisionId,
-      strategy: 'ARTICLE', catalogRecipe: null, executionStatus: 'COMPLETED', finalizedReview: null, requestedSettings: null, requestedModels: null, batchExtractionId: null,
+      strategy: 'ARTICLE', executionStatus: 'COMPLETED', finalizedReview: null, requestedSettings: { article: REFERENCE_ARTICLE }, requestedModels: null, batchExtractionId: null,
       createdAt: '2026-08-10T00:00:00.000Z' }))
     expect(
       await screen.findByText(
-        '↻ Re-run complete — review it in the Results tab',
+        'Extraction complete — saved values are ready to review.',
       ),
     ).toBeVisible()
     expect(extractionRequests).toHaveLength(1)
@@ -1768,6 +2320,9 @@ describe('reopened Source Document workspace', () => {
       destroy: destroyLoadingTask,
     })
     await renderReopened()
+    const toggle = screen.getByRole('button', { name: 'Page thumbnails' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggle)
     const navigation = within(await screen.findByRole('navigation', { name: 'Page navigation' }))
     const firstPage = navigation.getByRole('button', { name: 'Go to page 1' })
     expect(navigation.getAllByRole('button', { name: /^Go to page/ })[0]!.querySelector('canvas')).toBeInTheDocument()
@@ -1788,73 +2343,12 @@ describe('reopened Source Document workspace', () => {
     expect(screen.queryByText(/admitted samples/)).not.toBeInTheDocument()
     fireEvent.keyDown(firstPage, { key: 'Escape' })
     expect(screen.queryByRole('navigation', { name: 'Page navigation' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Pages' })).toHaveFocus()
-  })
-
-  it.each([[null], ['numbered-catalogue-de@1']])('saves Catalog as the schema\'s record scope and runs it with record boundaries (%s); only the boundaries are one-shot', async (recipe) => {
-    const extractionRequests: Array<{ strategy?: string; catalogRecipe?: string; schemaRevisionId?: string }> = []
-    const writes: RevisionWrite[] = []
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((input: string | URL | Request, init?: RequestInit) => {
-        const url = String(input)
-        const durable = durableRead(url)
-        if (durable) return Promise.resolve(durable)
-        if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
-        if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
-        if (url.startsWith('/api/schema-revisions?'))
-          return Promise.resolve(Response.json({ revisions: [] }))
-        if (url === '/api/schema-revisions' && init?.method === 'POST')
-          return Promise.resolve(appendRevision(init, writes))
-        if (url.endsWith('/api/extractions')) {
-          const body = JSON.parse(String(init?.body)) as { strategy?: string; catalogRecipe?: string }
-          extractionRequests.push(body)
-          return Promise.resolve(Response.json({
-            extractionId: '51000000-0000-4000-8006-000000000021',
-            sourceDocumentId: '51000000-0000-4000-8001-000000000001',
-            sourceRepresentationRevisionId: reopened.sourceRepresentationId,
-            schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
-            strategy: 'CATALOG', catalogRecipe: body.catalogRecipe ?? null,
-            executionStatus: 'COMPLETED',
-            finalizedReview: null,
-            requestedSettings: null,
-            requestedModels: null,
-            batchExtractionId: null,
-            createdAt: '2026-08-12T00:00:00.000Z' }, { status: 201 }))
-        }
-        return Promise.resolve(new Response('pdf'))
-      }),
-    )
-    render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
-    await waitFor(() =>
-      expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
-    )
-    const selector = screen.getByLabelText('Record scope')
-    expect(selector).toHaveValue('document')
-    // The Boundaries choice appears only for a Catalog; generic model discovery stays the default.
-    expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
-    fireEvent.change(selector, { target: { value: 'records' } })
-    const boundaries = screen.getByLabelText('Boundaries')
-    expect(boundaries).toHaveValue('')
-    if (recipe) fireEvent.change(boundaries, { target: { value: recipe } })
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
-
-    await waitFor(() => expect(extractionRequests).toHaveLength(1))
-    // Catalog is a schema change: the run flushes it as a revision that names the scope, then runs that revision.
-    expect(writes).toEqual([expect.objectContaining({ expectedRevisionNumber: 1, recordScope: 'records' })])
-    expect(extractionRequests[0]).toEqual(
-      expect.objectContaining({ strategy: 'CATALOG', schemaRevisionId: appendedRevisionId(2) }),
-    )
-    if (recipe) expect(extractionRequests[0].catalogRecipe).toBe(recipe)
-    else expect(extractionRequests[0]).not.toHaveProperty('catalogRecipe')
-    // The schema stays a Catalog; only the boundaries return to model discovery.
-    await waitFor(() => expect(screen.getByLabelText('Boundaries')).toHaveValue(''))
-    expect(screen.getByLabelText('Record scope')).toHaveValue('records')
+    expect(screen.getByRole('button', { name: 'Page thumbnails' })).toHaveFocus()
   })
 
   it('with the unified Catalog enabled, a Catalog start offers no recipe and submits the unified method', async () => {
     const before = saved.state
-    saved.state = { ...(before as Extract<typeof before, { status: 'ready' }>), unifiedCatalog: true }
+    saved.state = { ...(before as Extract<typeof before, { status: 'ready' }>), }
     try {
       const extractionRequests: Array<Record<string, unknown>> = []
       vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
@@ -1875,11 +2369,11 @@ describe('reopened Source Document workspace', () => {
       await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
       fireEvent.change(screen.getByLabelText('Record scope'), { target: { value: 'records' } })
       expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       // The stub refuses every run as method_changed: the click re-reads the saved method and retries once.
       await waitFor(() => expect(extractionRequests).toHaveLength(2))
       for (const request of extractionRequests) {
-        expect(request).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { unified: { defaults: 2 } } } })
+        expect(request).toMatchObject({ strategy: 'CATALOG', method: { models: null, settings: { unified: { defaults: 12 } } } })
         expect(request).not.toHaveProperty('catalogRecipe')
       }
       expect(await screen.findByText('Your saved settings changed. Run again.')).toBeInTheDocument()
@@ -1899,30 +2393,30 @@ describe('reopened Source Document workspace', () => {
         sourceDocumentId: '51000000-0000-4000-8001-000000000001',
         sourceRepresentationRevisionId: reopened.sourceRepresentationId,
         schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
-        strategy: 'CATALOG', catalogRecipe: null, executionStatus: 'FAILED', finalizedReview: null, requestedSettings: null, requestedModels: null, batchExtractionId: null,
+        strategy: 'CATALOG', executionStatus: 'FAILED', finalizedReview: null, requestedSettings: { unified: { defaults: 12 } }, requestedModels: null, batchExtractionId: null,
         createdAt: '2026-08-12T00:00:00.000Z' },
       SUCCEEDED: {
         extractionId: '51000000-0000-4000-8006-000000000042',
         sourceDocumentId: '51000000-0000-4000-8001-000000000001',
         sourceRepresentationRevisionId: reopened.sourceRepresentationId,
         schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
-        strategy: 'CATALOG', catalogRecipe: null, executionStatus: 'COMPLETED', finalizedReview: null, requestedSettings: null, requestedModels: null, batchExtractionId: null,
+        strategy: 'CATALOG', executionStatus: 'COMPLETED', finalizedReview: null, requestedSettings: { unified: { defaults: 12 } }, requestedModels: null, batchExtractionId: null,
         createdAt: '2026-08-12T00:00:00.000Z' },
     }
 
     /** The exact body a run from this workspace posts for a toolbar selection. Choosing Catalog on the reopened Article
      *  schema saved revision 2, and every Catalog run here runs it. */
-    const posted = (strategy: 'ARTICLE' | 'CATALOG', catalogRecipe?: string) => ({
+    const posted = (strategy: 'ARTICLE' | 'CATALOG') => ({
       id: expect.any(String),
       sourceRepresentationRevisionId: reopened.sourceRepresentationId,
       startPage: 1,
       schemaRevisionId: strategy === 'CATALOG' ? appendedRevisionId(2) : reopened.extractionSchema!.schemaRevisionId,
       strategy,
-      ...(catalogRecipe ? { catalogRecipe } : {}),
-      // The saved method of the run's own settings slot: the account keeps every service default.
+      // The saved method of the run's own settings slot: the account keeps every service default, which an Article
+      // run records explicitly.
       method: {
         models: null,
-        settings: strategy === 'ARTICLE' ? { article: null } : catalogRecipe ? { recipe: null } : { generic: null },
+        settings: strategy === 'ARTICLE' ? { article: REFERENCE_ARTICLE } : { unified: { defaults: 12, entry_version: 12 } },
       },
     })
 
@@ -1955,8 +2449,8 @@ describe('reopened Source Document workspace', () => {
       return bodies
     }
 
-    async function renderWorkspace(persistedExtraction: DocumentWorkspaceProps['persistedExtraction']) {
-      render(<DocumentWorkspace {...reopened} persistedExtraction={persistedExtraction} />)
+    async function renderWorkspace(persistedExtraction: DocumentWorkspaceProps['persistedExtraction'],options:Partial<DocumentWorkspaceProps>={}) {
+      render(<DocumentWorkspace {...reopened} persistedExtraction={persistedExtraction} {...options} />)
       await waitFor(() =>
         expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
       )
@@ -1964,49 +2458,45 @@ describe('reopened Source Document workspace', () => {
 
     /** Saves Catalog and starts a run from the toolbar; acknowledging it resets the one-shot boundaries, unless it
      *  failed. The schema stays a Catalog. */
-    async function runCatalogFromToolbar(bodies: unknown[], recipe?: string, nextRecipe = '') {
+    async function runCatalogFromToolbar(bodies: unknown[]) {
       fireEvent.change(screen.getByLabelText('Record scope'), { target: { value: 'records' } })
-      if (recipe)
-        fireEvent.change(screen.getByLabelText('Boundaries'), { target: { value: recipe } })
-      expect(screen.getByRole('button', { name: '▶ Run extraction' }))
-        .toHaveAttribute('title', 'Find the catalogue entries and extract one record per entry')
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      expect(screen.getByRole('button', { name: RUN_EXTRACTION }))
+        .toHaveAttribute('title', expect.stringMatching(/^Find the catalogue entries and extract one record per entry/))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       await waitFor(() => expect(bodies).toHaveLength(1))
-      expect(bodies[0]).toEqual(posted('CATALOG', recipe))
-      await waitFor(() =>
-        expect(screen.getByLabelText('Boundaries')).toHaveValue(nextRecipe),
-      )
+      expect(bodies[0]).toEqual(posted('CATALOG'))
+      expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
       expect(screen.getByLabelText('Record scope')).toHaveValue('records')
     }
 
     /** The one run (decision 03): the tab strip's, titled for the schema's strategy (decision 05). Results, opened,
      *  offers no run of its own. */
     function tabStripRun(strategy: 'ARTICLE' | 'CATALOG') {
-      fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+      openRailView('Results')
       expect(screen.queryByRole('button', { name: /^Run (Article |Catalog )?extraction/ })).not.toBeInTheDocument()
-      const run = screen.getByRole('button', { name: '▶ Run extraction' })
-      expect(run).toHaveAttribute('title', strategy === 'CATALOG'
-        ? 'Find the catalogue entries and extract one record per entry'
-        : 'Extract one record from the whole document')
+      const run = screen.getByRole('button', { name: RUN_EXTRACTION })
+      expect(run).toHaveAttribute('title', expect.stringMatching(strategy === 'CATALOG'
+        ? /^Find the catalogue entries and extract one record per entry/
+        : /^Extract one record from the whole document/))
       return run
     }
 
-    it('titles and posts the schema\'s Catalog after a Catalog run that succeeds', async () => {
+    it('titles and posts the template\'s Catalog after a Catalog run that succeeds', async () => {
       const bodies = stubRuns('SUCCEEDED')
       await renderWorkspace(null)
       await runCatalogFromToolbar(bodies)
-      // Its completion is a toast with Review now, not a dialog to dismiss (decision 04).
-      expect(await screen.findByRole('button', { name: 'Review now' })).toBeInTheDocument()
+      // Results is already open when the run completes.
+      expect(await screen.findByText('Extraction complete — saved values are ready to review.')).toBeVisible()
       expect(screen.queryByRole('dialog', { name: 'Extraction finished' })).not.toBeInTheDocument()
 
-      expect(screen.getByLabelText('Boundaries')).toHaveDisplayValue('Model discovery')
+      expect(screen.queryByLabelText('Boundaries')).not.toBeInTheDocument()
       fireEvent.click(tabStripRun('CATALOG'))
       await waitFor(() => expect(bodies).toHaveLength(2))
       expect(bodies[1]).toEqual(posted('CATALOG'))
     })
 
 
-    it('titles and posts the schema\'s Article after reopening a completed Catalog attempt', async () => {
+    it('titles and posts the template\'s Article after reopening a completed Catalog attempt', async () => {
       const bodies = stubRuns('SUCCEEDED')
       await renderWorkspace({
         ...catalogAttempts.SUCCEEDED,
@@ -2023,39 +2513,92 @@ describe('reopened Source Document workspace', () => {
       expect(bodies[0]).toEqual(posted('ARTICLE'))
     })
 
-    it.each([
-      ['selects the recipe again', 'numbered-catalogue-de@1', 'Numbered catalogue (German)'],
-      ['keeps Model discovery', undefined, 'Model discovery'],
-    ] as const)('after a recipe run, titles and posts Catalog as the researcher %s', async (_label, recipe, boundaries) => {
-      const bodies = stubRuns('SUCCEEDED')
-      await renderWorkspace(null)
-      await runCatalogFromToolbar(bodies, 'numbered-catalogue-de@1')
-      // The recipe is one-shot: the schema stays a Catalog, and its next run starts at Model discovery.
-      expect(screen.getByLabelText('Boundaries')).toHaveValue('')
-      expect(screen.getByLabelText('Boundaries')).toHaveDisplayValue('Model discovery')
-      if (recipe)
-        fireEvent.change(screen.getByLabelText('Boundaries'), { target: { value: recipe } })
+    it('shows only the newly admitted Article values after a Catalog, even when an old read finishes late', async () => {
+      const bodies=stubRuns('SUCCEEDED')
+      const previousFetch=vi.mocked(fetch).getMockImplementation()!
+      const admission=Promise.withResolvers<Response>(),oldRead=Promise.withResolvers<Response>(),newValues=Promise.withResolvers<Response>()
+      const oldId=catalogAttempts.SUCCEEDED.extractionId
+      const onExtractionAdmitted=vi.fn()
+      let holdOld=false,oldInFlight=false,newId=''
+      vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request,init?:RequestInit)=>{
+        const url=String(input)
+        if(url==='/api/extractions'&&init?.method==='POST') {
+          const response=await previousFetch(input,init)
+          const attempt=await response.json()
+          newId=attempt.extractionId
+          return admission.promise
+        }
+        if(holdOld&&url===`/api/extractions/${oldId}/durable`){oldInFlight=true;return oldRead.promise}
+        if(newId&&url.startsWith(`/api/extractions/${newId}/durable/values`))return newValues.promise
+        if(newId&&url===`/api/extractions/${newId}/durable`)return durableRead(url,'PAUSED')!
+        return previousFetch(input,init)
+      }))
+      await renderWorkspace({...catalogAttempts.SUCCEEDED,
+        sourceRepresentation:reopened.persistedExtraction!.sourceRepresentation,
+        extractionSchema:reopened.persistedExtraction!.extractionSchema},{routeExtractionId:oldId,onExtractionAdmitted})
+      const run=tabStripRun('ARTICLE')
+      expect(await screen.findByText('Elmbrooke')).toBeVisible()
+      holdOld=true
+      fireEvent(window,new Event('focus'))
+      await waitFor(()=>expect(oldInFlight).toBe(true))
+      fireEvent.click(run)
+      await waitFor(()=>expect(bodies).toHaveLength(1))
+      await waitFor(()=>expect(newId).not.toBe(''))
+      expect(bodies[0]).toEqual(posted('ARTICLE'))
+      expect(newId).not.toBe(oldId)
+      admission.resolve(Response.json({...catalogAttempts.SUCCEEDED,extractionId:newId,strategy:'ARTICLE',
+        schemaRevisionId:reopened.extractionSchema!.schemaRevisionId,executionStatus:'RUNNING'},{status:201}))
+      expect(await screen.findByText('Loading saved extraction results…')).toBeVisible()
+      expect(onExtractionAdmitted).toHaveBeenCalledExactlyOnceWith(newId,oldId)
+      expect(screen.queryByText('Elmbrooke')).not.toBeInTheDocument()
+      await act(async()=>{oldRead.resolve(durableRead(`/api/extractions/${oldId}/durable`)!);await oldRead.promise})
+      expect(screen.queryByText('Elmbrooke')).not.toBeInTheDocument()
+      const page=await durableRead(`/api/extractions/${newId}/durable/values`)!.json()
+      page.values[0]={...page.values[0],id:'new-title',fieldId:'title',path:['records',0,'title'],
+        node:{id:'title',name:'title',type:'string'},modelValue:'Current article metadata'}
+      await act(async()=>{newValues.resolve(Response.json(page));await newValues.promise})
+      expect(await screen.findByText('Current article metadata')).toBeVisible()
+      expect(screen.queryByText('Elmbrooke')).not.toBeInTheDocument()
+      expect(screen.getByRole('button',{name:'Resume extraction'})).toBeVisible()
+    })
 
-      // The schema header names the boundaries the run posts; the Results tab no longer repeats them.
-      expect(screen.getByLabelText('Boundaries')).toHaveDisplayValue(boundaries)
-      expect(screen.queryByText(/^Boundaries: /)).not.toBeInTheDocument()
-      fireEvent.click(tabStripRun('CATALOG'))
-      await waitFor(() => expect(bodies).toHaveLength(2))
-      expect(bodies[1]).toEqual(posted('CATALOG', recipe))
+    it('History opens the routed Extraction again after an unrouted run showed the new one', async () => {
+      const bodies = stubRuns('SUCCEEDED')
+      const previousFetch = vi.mocked(fetch).getMockImplementation()!
+      const oldId = catalogAttempts.SUCCEEDED.extractionId, onOpenExtraction = vi.fn()
+      const sourceDocumentId = catalogAttempts.SUCCEEDED.sourceDocumentId
+      const listed = (extractionId: string, createdAt: string) => ({ extractionId, createdAt, status: 'COMPLETED', strategy: 'CATALOG',
+        batchExtractionId: null, sourceRevisionNumber: 1, currentSource: true, finalizations: [], pendingSchemaRevision: null,
+        schemaRevisions: [{ schemaRevisionId: reopened.extractionSchema!.schemaRevisionId, revisionNumber: 1 }] })
+      vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => String(input).endsWith(`/source-documents/${sourceDocumentId}/history`)
+        ? Promise.resolve(Response.json({ truncated: false, extractions: [listed(bodies[0]!.id, '2026-08-13T00:00:00.000Z'), listed(oldId, '2026-08-12T00:00:00.000Z')] }))
+        : previousFetch(input, init)))
+      await renderWorkspace({ ...catalogAttempts.SUCCEEDED, sourceRepresentation: reopened.persistedExtraction!.sourceRepresentation,
+        extractionSchema: reopened.persistedExtraction!.extractionSchema }, { sourceDocumentId, onOpenExtraction })
+      fireEvent.click(tabStripRun('ARTICLE'))
+      await waitFor(() => expect(bodies).toHaveLength(1))
+      expect(await screen.findByText('Elmbrooke')).toBeVisible()
+      expect(screen.queryByRole('button', { name: 'Open latest' })).not.toBeInTheDocument()
+      openRailView('History')
+      fireEvent.click(await screen.findByRole('button', { name: /^Open Extraction of / }))
+      // The route stays on the reopened Extraction, so nothing navigates: History pins it again.
+      expect(onOpenExtraction).toHaveBeenCalledExactlyOnceWith(oldId, undefined)
+      openRailView('Results')
+      expect(await screen.findByRole('button', { name: 'Open latest' })).toBeVisible()
     })
   })
 
-  describe('the strategy is the schema\'s saved record scope', () => {
+  describe('the strategy is the template\'s saved record scope', () => {
     /** A workspace whose fetches answer revision writes (kept) and runs (kept, each refused or queued as given). */
     function stubWorkspace(run: (body: Record<string, unknown>) => Response = (body) => Response.json({
       extractionId: body.id,
       sourceDocumentId: '51000000-0000-4000-8001-000000000001',
       sourceRepresentationRevisionId: reopened.sourceRepresentationId,
       schemaRevisionId: body.schemaRevisionId,
-      strategy: body.strategy, catalogRecipe: null,
+      strategy: body.strategy,
       executionStatus: 'COMPLETED',
       finalizedReview: null,
-      requestedSettings: null,
+      requestedSettings: { article: REFERENCE_ARTICLE },
       requestedModels: null,
       batchExtractionId: null, createdAt: '2026-08-12T00:00:00.000Z' }, { status: 201 }), headScope = reopened.extractionSchema!.recordScope) {
       const writes: RevisionWrite[] = []
@@ -2086,6 +2629,8 @@ describe('reopened Source Document workspace', () => {
     async function renderWith(extractionSchema: DocumentWorkspaceProps['extractionSchema']) {
       render(<DocumentWorkspace {...reopened} extractionSchema={extractionSchema} persistedExtraction={null} />)
       await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+      // The schema header holds the scope: its view, opened from the chat.
+      openRailView('Template')
     }
 
     it('shows the revision\'s scope, and a legacy revision with none waits for a choice that is saved before Run', async () => {
@@ -2095,20 +2640,21 @@ describe('reopened Source Document workspace', () => {
       const selector = screen.getByLabelText('Record scope')
       expect(selector).toHaveValue('')
       // The schema header's own choice explains the two scopes; Run points at it.
-      expect(screen.getByRole('option', { name: 'Choose Article or Catalog' })).toBeDisabled()
-      expect(screen.getByRole('option', { name: 'Article · one object for the document' })).toBeInTheDocument()
-      expect(screen.getByRole('option', { name: 'Catalog · a collection of records' })).toBeInTheDocument()
-      const run = screen.getByRole('button', { name: '▶ Run extraction' })
-      expect(run).toBeDisabled()
-      expect(run).toHaveAttribute('title', 'Choose Article or Catalog in the schema header')
-      fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-      // The Results tab offers no run of its own (decision 03).
+      expect(screen.getByRole('option', { name: 'One record or many?' })).toBeDisabled()
+      expect(screen.getByRole('option', { name: 'One record per document' })).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: 'Many records per document' })).toBeInTheDocument()
+      // No Run before the scope: the chat asks for it.
+      expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
+      expect(screen.getByRole('region', { name: 'One record or many?' })).toBeInTheDocument()
+      openRailView('Results')
+      // The Results view offers no run of its own (decision 03).
       expect(screen.queryByRole('button', { name: /^Run (Article |Catalog )?extraction/ })).not.toBeInTheDocument()
 
+      openRailView('Template')
       fireEvent.change(selector, { target: { value: 'records' } })
       expect(selector).toHaveValue('records')
-      await waitFor(() => expect(run).toBeEnabled())
-      fireEvent.click(run)
+      await waitFor(() => expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled())
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
 
       await waitFor(() => expect(runs).toHaveLength(1))
       expect(writes).toEqual([expect.objectContaining({ expectedRevisionNumber: 1, recordScope: 'records' })])
@@ -2116,16 +2662,52 @@ describe('reopened Source Document workspace', () => {
       expect(selector).toHaveValue('records')
     })
 
-    it('keeps the scope through a schema edit: the append names none and the server keeps the head\'s', async () => {
+    it.each(['Save', 'Cancel'] as const)('blocks chat scope choices during an unfinished edit and restores them after %s', async finish => {
+      const { writes } = stubWorkspace(undefined, null)
+      await renderWith({ ...reopened.extractionSchema!, recordScope: null })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+      fireEvent.change(screen.getByLabelText('What one record is'), { target: { value: 'Kept description.' } })
+      const folded = within(screen.getByRole('region', { name: 'One record or many?' }))
+      for (const choice of [/^One record per document/, /^Many records per document/]) {
+        expect(folded.getByRole('button', { name: choice })).toBeDisabled()
+        expect(folded.getByRole('button', { name: choice })).toHaveAccessibleDescription('Save or Cancel the open edit first.')
+      }
+      expect(folded.getByText('Save or Cancel the open edit first.')).toBeVisible()
+      fireEvent.click(railScope().getByRole('button', { name: 'Back to chat' }))
+      const choices = within(screen.getByRole('region', { name: 'One record or many?' }))
+      const article = choices.getByRole('button', { name: /^One record per document/ })
+      const catalog = choices.getByRole('button', { name: /^Many records per document/ })
+      for (const choice of [article, catalog]) {
+        expect(choice).toBeDisabled()
+        expect(choice).toHaveAccessibleDescription('Save or Cancel the open edit first.')
+      }
+      expect(choices.getByText('Save or Cancel the open edit first.')).toBeVisible()
+      fireEvent.click(article)
+      fireEvent.keyDown(screen.getByRole('region', { name: 'One record or many?' }), { key: '2' })
+      expect(screen.queryByTitle('One record or many? · One record per document')).not.toBeInTheDocument()
+      expect(writes).toHaveLength(0)
+
+      openRailView('Template')
+      fireEvent.click(screen.getByRole('button', { name: finish }))
+      fireEvent.click(railScope().getByRole('button', { name: 'Back to chat' }))
+      const enabled = within(screen.getByRole('region', { name: 'One record or many?' }))
+      expect(enabled.getByRole('button', { name: /^One record per document/ })).toBeEnabled()
+      expect(enabled.getByRole('button', { name: /^Many records per document/ })).toBeEnabled()
+      expect(enabled.queryByText('Save or Cancel the open edit first.')).not.toBeInTheDocument()
+      fireEvent.click(enabled.getByRole('button', { name: /^One record per document/ }))
+      await waitFor(() => expect(writes).toContainEqual(expect.objectContaining({ recordScope: 'document' })))
+    })
+
+    it('keeps the scope through a template edit: the append names none and the server keeps the head\'s', async () => {
       const { writes, runs } = stubWorkspace(undefined, 'records')
       await renderWith({ ...reopened.extractionSchema!, recordScope: 'records' })
       expect(screen.getByLabelText('Record scope')).toHaveValue('records')
 
-      fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
+      openRailView('Template')
       fireEvent.click(screen.getByRole('button', { name: 'Edit place' }))
       fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'location' } })
       fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
 
       await waitFor(() => expect(runs).toHaveLength(1))
       expect(writes).toHaveLength(1)
@@ -2136,7 +2718,7 @@ describe('reopened Source Document workspace', () => {
 
     /** Renames the `place` field in the Schema tab: a field edit the 1500 ms debounce holds. */
     function renamePlaceField() {
-      fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
+      openRailView('Template')
       fireEvent.click(screen.getByRole('button', { name: 'Edit place' }))
       fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'location' } })
       fireEvent.click(screen.getByRole('button', { name: 'Save' }))
@@ -2179,12 +2761,12 @@ describe('reopened Source Document workspace', () => {
         return answer(input, init)
       })
       await renderWith(reopened.extractionSchema)
-      const run = screen.getByRole('button', { name: '▶ Run extraction' })
+      const run = screen.getByRole('button', { name: RUN_EXTRACTION })
 
       fireEvent.change(screen.getByLabelText('Record scope'), { target: { value: 'records' } })
-      // One alert and one Retry, the toolbar's (reachable with the Schema tab hidden); the Schema panel's footer says it
+      // One alert and one Retry, the toolbar's (reachable with the Schema view hidden); the Schema panel's footer says it
       // as status text.
-      const schemaPanel = screen.getByRole('tabpanel', { name: /^Schema/ })
+      const schemaPanel = screen.getByRole('region', { name: 'Template' })
       const alert = await screen.findByRole('alert')
       expect(alert).toHaveTextContent(/^Not saved: .*The database is unavailable\.$/)
       expect(schemaPanel).not.toContainElement(alert)
@@ -2194,7 +2776,7 @@ describe('reopened Source Document workspace', () => {
           .some((status) => /^Not saved: .*The database is unavailable\.$/.test(status.textContent ?? '')),
       ).toBe(true)
       expect(run).toBeDisabled()
-      expect(run).toHaveAttribute('title', 'The schema is not saved. Retry the save first.')
+      expect(run).toHaveAttribute('title', 'The template is not saved. Retry the save first.')
       expect(screen.getByLabelText('Record scope')).toHaveValue('records')
 
       fireEvent.click(screen.getByRole('button', { name: 'Retry save' }))
@@ -2223,23 +2805,23 @@ describe('reopened Source Document workspace', () => {
     })
 
     it.each([
-      ['record_scope_mismatch', 'The schema is saved as a Catalog; refresh to run it.'],
-      ['record_scope_required', 'Choose Article or Catalog for this schema before it can run.'],
+      ['record_scope_mismatch', 'The template is saved as a Catalog; refresh to run it.'],
+      ['record_scope_required', 'Choose Article or Catalog for this template before it can run.'],
     ])('shows a %s refusal with the server\'s message as a notice, and starts nothing', async (code, message) => {
       const { runs } = stubWorkspace(() => Response.json({ error: { code, message } }, { status: 409 }))
       await renderWith(reopened.extractionSchema)
 
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       // The workspace's toast over the PDF says it in the server's own words, without the code.
       const notice = await within(screen.getByRole('region', { name: 'PDF document' })).findByText(message)
       expect(notice.closest('[role="status"]')?.textContent).toBe(message)
       // Only a changed method is retried.
       expect(runs).toHaveLength(1)
-      expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
       expect(screen.queryByText(/Extraction failed/)).not.toBeInTheDocument()
     })
 
-    it('a schema a suggestion initializes without a scope waits for the header\'s choice, saved before Run', async () => {
+    it('the scope chosen before the first template is asked of the suggestion and saved with its first revision', async () => {
       const written: Array<Record<string, unknown>> = []
       vi.stubGlobal(
         'fetch',
@@ -2278,20 +2860,27 @@ describe('reopened Source Document workspace', () => {
       // The scope is chosen in the schema header, which exists once there is a schema.
       expect(screen.queryByLabelText('Record scope')).not.toBeInTheDocument()
 
-      fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
-      fireEvent.click(screen.getByRole('button', { name: 'Generate schema' }))
+      openRailView('Template')
+      // The chat asks Article or Catalog before it offers to generate; the suggestion is asked for that scope.
+      expect(screen.queryByRole('button', { name: 'Generate template' })).not.toBeInTheDocument()
+      generateFirstTemplate('Catalog')
+      const generation = await vi.waitFor(() => {
+        const call = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/api/generate_schema'))
+        if (!call) throw new Error('No generation request yet.')
+        return call
+      })
+      expect((generation[1]!.body as FormData).get('record_scope')).toBe('records')
+      openRailView('Template')
       await waitFor(() => expect(written).toHaveLength(1))
-      expect(written[0]).not.toHaveProperty('recordScope')
+      // The first revision is saved with it: no second revision, and Run follows the template.
+      expect(written[0]).toMatchObject({ recordScope: 'records' })
       expect(await screen.findByRole('heading', { name: 'Beretning' })).toBeInTheDocument()
-      const selector = screen.getByLabelText('Record scope')
-      expect(selector).toHaveValue('')
-      expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeDisabled()
-
-      fireEvent.change(selector, { target: { value: 'document' } })
-      await waitFor(() => expect(written).toHaveLength(2))
-      expect(written[1]).toMatchObject({ expectedRevisionNumber: 1, recordScope: 'document' })
-      await waitFor(() => expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled())
-      expect(selector).toHaveValue('document')
+      expect(screen.getByLabelText('Record scope')).toHaveValue('records')
+      // Each generation stops at Template ready until the researcher goes on.
+      const ready = await screen.findByRole('region', { name: 'Template ready' })
+      fireEvent.click(within(ready).getByRole('button', { name: /Continue/ }))
+      await waitFor(() => expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled())
+      expect(written).toHaveLength(1)
     })
   })
 
@@ -2337,26 +2926,27 @@ describe('reopened Source Document workspace', () => {
       render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
       await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
 
+      openRailView('Template')
       fireEvent.click(screen.getByRole('button', { name: 'Edit place' }))
       fireEvent.change(screen.getByPlaceholderText('field_name'), { target: { value: 'location' } })
       fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       await waitFor(() => expect(runs).toHaveLength(1))
       expect(writes).toHaveLength(1)
       expect(runs[0]).toMatchObject({ schemaRevisionId: appendedRevisionId(2) })
 
       // Refused: the revision stays saved, so running again only admits, under a new identity.
-      await waitFor(() => expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled())
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled())
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       await waitFor(() => expect(runs).toHaveLength(2))
       expect(writes).toHaveLength(1)
       expect(runs[1]).toEqual({ ...runs[0], id: expect.not.stringMatching(runs[0]!.id) })
 
       // Uncertain (the gateway failed, and so does reading it): Reconnect reads the reserved identity.
-      fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+      openRailView('Results')
       expect(await screen.findByRole('button', { name: 'Reconnect' })).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeDisabled()
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       readable = true
       fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
       await waitFor(() => expect(reads).toHaveLength(2))
@@ -2398,22 +2988,56 @@ describe('reopened Source Document workspace', () => {
       await waitFor(() =>
         expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
       )
-      fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+      openRailView('Results')
       expect(screen.getByText('Elmbrooke')).toBeVisible()
 
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       await waitFor(() => expect(onSourceSuperseded).toHaveBeenCalledOnce())
       expect(posts).toHaveLength(1)
       expect(screen.getByText('This document has been reprocessed — no new Extraction was started')).toBeVisible()
       expect(screen.getByText('Elmbrooke')).toBeVisible()
       expect(screen.queryByText(/Extraction failed/)).not.toBeInTheDocument()
-      const run = screen.getByRole('button', { name: '▶ Run extraction' })
+      const run = screen.getByRole('button', { name: RUN_EXTRACTION })
       expect(run).toBeDisabled()
       expect(run).toHaveAttribute(
         'title',
         'This view shows an Extraction on an earlier Source Representation. Go back to the current one to run a new Extraction.',
       )
       expect(screen.queryByRole('button', { name: /^Run (Article|Catalog) extraction/ })).not.toBeInTheDocument()
+    })
+
+    it('a refusal beside an unfinished Extraction says so and opens the one it names', async () => {
+      const message = "This document's latest Extraction is unfinished. No new Extraction was started."
+      const unfinished = '51000000-0000-4000-8006-000000000009'
+      const posts: unknown[] = []
+      vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        const durable = durableRead(url)
+        if (durable) return Promise.resolve(durable)
+        if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+        if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+        if (url.startsWith('/api/schema-revisions?')) return Promise.resolve(Response.json({ revisions: [] }))
+        if (url.endsWith('/api/extractions') && init?.method === 'POST') {
+          posts.push(JSON.parse(String(init.body)))
+          return Promise.resolve(Response.json(
+            { error: { code: 'extraction_in_progress', message, details: { extractionId: unfinished } } },
+            { status: 409 },
+          ))
+        }
+        return Promise.resolve(new Response('pdf'))
+      }))
+      const onOpenExtraction = vi.fn()
+      render(<DocumentWorkspace {...reopened} onOpenExtraction={onOpenExtraction} />)
+      await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+      expect(await screen.findByText(message)).toBeVisible()
+      // A definite refusal: no identity is left reserved, so Run stays offered.
+      expect(posts).toHaveLength(1)
+      expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Open it' }))
+      expect(onOpenExtraction).toHaveBeenCalledWith(unfinished)
+      expect(screen.queryByText(message)).not.toBeInTheDocument()
     })
 
     it.each([
@@ -2437,10 +3061,10 @@ describe('reopened Source Document workspace', () => {
         render(<DocumentWorkspace {...reopened} />)
         await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
         // The click reads the saved method itself, so Run does not wait on the mount-time read.
-        fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+        fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
         expect(await screen.findByText('Saved advanced settings could not be read. Nothing was started.')).toBeInTheDocument()
         expect(posts).toHaveLength(0)
-        expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+        expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
       } finally {
         saved.state = ready
       }
@@ -2471,13 +3095,13 @@ describe('reopened Source Document workspace', () => {
         expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
       )
 
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       expect(await screen.findByText('Your saved settings changed. Run again.')).toBeInTheDocument()
       expect(posts).toHaveLength(2)
       expect(saved.refresh).toHaveBeenCalledTimes(2)
       expect(screen.queryByText(message)).not.toBeInTheDocument()
       expect(screen.queryByText(/Extraction failed/)).not.toBeInTheDocument()
-      expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
     })
 
     it('keeps the superseded notice when the refresh moves a plain route to the reprocessed Source Representation', async () => {
@@ -2527,7 +3151,7 @@ describe('reopened Source Document workspace', () => {
         expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
       )
 
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       await waitFor(() => expect(onSourceSuperseded).toHaveBeenCalledOnce())
       await waitFor(() =>
         expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
@@ -2536,7 +3160,7 @@ describe('reopened Source Document workspace', () => {
       expect(posts).toHaveLength(1)
       expect(screen.getByText('This document has been reprocessed — no new Extraction was started')).toBeVisible()
       // The workspace now shows the reprocessed Source Representation, which can be run.
-      expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
     })
 
     it('a notice that outlives the switch stays above the switched document\'s loading cover', async () => {
@@ -2572,7 +3196,7 @@ describe('reopened Source Document workspace', () => {
       // The reprocessed document's PDF is still loading when the notice shows.
       getDocument.mockReturnValueOnce({ promise: new Promise<{ numPages: number }>(() => {}), destroy: destroyLoadingTask })
 
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
       await waitFor(() => expect(onSourceSuperseded).toHaveBeenCalledOnce())
       const cover = await screen.findByRole('status', { name: 'Loading Source Document' })
       const notice = screen.getByText('This document has been reprocessed — no new Extraction was started').closest('[role="status"]')!
@@ -2598,7 +3222,7 @@ describe('reopened Source Document workspace', () => {
       sourceDocumentId: '51000000-0000-4000-8001-000000000001',
       sourceRepresentationRevisionId: reopened.sourceRepresentationId,
       schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
-      strategy: 'ARTICLE', catalogRecipe: null, requestedModels: body.models ?? null, requestedSettings: null, executionStatus,
+      strategy: 'ARTICLE', requestedModels: body.models ?? null, requestedSettings: { article: REFERENCE_ARTICLE }, executionStatus,
       finalizedReview: null, batchExtractionId: null, createdAt: '2026-08-12T00:00:00.000Z',
     })
     function stubFetch(models: () => Response, executionStatus: 'RUNNING' | 'FAILED') {
@@ -2635,7 +3259,7 @@ describe('reopened Source Document workspace', () => {
       await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
       expect(screen.queryByLabelText('Field model')).not.toBeInTheDocument()
       expect(screen.queryByLabelText('Reasoning model')).not.toBeInTheDocument()
-      fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+      fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
 
       await waitFor(() => expect(extractionRequests).toHaveLength(1))
       expect(extractionRequests[0]).not.toHaveProperty('models')
@@ -2683,14 +3307,14 @@ describe('reopened Source Document workspace', () => {
     await waitFor(() =>
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
-    fireEvent.click(screen.getByRole('tab', { name: /^Schema/ }))
+    openRailView('Template')
     fireEvent.click(screen.getByRole('button', { name: 'Edit place' }))
     fireEvent.change(screen.getByPlaceholderText('field_name'), {
       target: { value: 'location' },
     })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     fireEvent.click(
-      screen.getByRole('button', { name: '▶ Run extraction' }),
+      screen.getByRole('button', { name: RUN_EXTRACTION }),
     )
     await waitFor(() => expect(savedDefinition).not.toBeNull())
 
@@ -2742,10 +3366,9 @@ describe('reopened Source Document workspace', () => {
       sourceRepresentationRevisionId: nextSourceRepresentationId,
       schemaRevisionId: reopened.persistedExtraction!.schemaRevisionId,
       strategy: 'CATALOG' as const,
-      catalogRecipe: null,
       executionStatus: 'RUNNING' as const,
       finalizedReview: null,
-      requestedSettings: null,
+      requestedSettings: { unified: { defaults: 12 } },
       requestedModels: null,
       batchExtractionId: null,
       createdAt: reopened.persistedExtraction!.createdAt }
@@ -2800,19 +3423,19 @@ describe('reopened Source Document workspace', () => {
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
     fireEvent.click(
-      screen.getByRole('button', { name: '▶ Run extraction' }),
+      screen.getByRole('button', { name: RUN_EXTRACTION }),
     )
     await waitFor(() =>
       expect(
-        screen.getByRole('button', { name: '❚❚ Pause extraction' }),
+        screen.getByRole('button', { name: 'Pause extraction' }),
       ).toBeInTheDocument(),
     )
     // The record scope is the schema's own, and is locked while the run is active.
     expect(screen.getByLabelText('Record scope')).toBeDisabled()
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+    openRailView('Results')
     // The durable reader owns the running Extraction's status in Results.
     expect(await screen.findByText('Elmbrooke')).toBeVisible()
-    expect(screen.getByRole('button', { name: '❚❚ Pause extraction' })).toHaveTextContent(/^❚❚ Pause extraction$/)
+    expect(screen.getByRole('button', { name: 'Pause extraction' })).toHaveAccessibleName('Pause extraction')
 
     mounted.rerender(
       <StrictMode>
@@ -2825,12 +3448,12 @@ describe('reopened Source Document workspace', () => {
 
     await waitFor(() =>
       expect(
-        screen.getByRole('button', { name: '▶ Run extraction' }),
+        screen.getByRole('button', { name: RUN_EXTRACTION }),
       ).toBeInTheDocument(),
     )
     await new Promise((resolve) => window.setTimeout(resolve, 2_100))
     expect(
-      screen.queryByRole('button', { name: '❚❚ Pause extraction' }),
+      screen.queryByRole('button', { name: 'Pause extraction' }),
     ).not.toBeInTheDocument()
   }, 8_000)
 
@@ -2854,10 +3477,9 @@ describe('reopened Source Document workspace', () => {
             sourceRepresentationRevisionId: reopened.sourceRepresentationId,
             schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
             strategy: 'ARTICLE',
-            catalogRecipe: null,
             executionStatus,
             finalizedReview: null,
-            requestedSettings: null,
+            requestedSettings: { article: REFERENCE_ARTICLE },
             requestedModels: null,
             batchExtractionId: null,
             createdAt: '2026-08-10T00:00:00.000Z' }, { status: 201 })
@@ -2870,7 +3492,7 @@ describe('reopened Source Document workspace', () => {
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
 
-    fireEvent.click(screen.getByRole('button', { name: '▶ Run extraction' }))
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
 
     expect(await screen.findByText(message)).toBeInTheDocument()
     expect(screen.queryByText(/Extraction complete/)).not.toBeInTheDocument()
@@ -2901,7 +3523,7 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     sourceDocumentId: '51000000-0000-4000-8001-000000000001',
     sourceRepresentationRevisionId,
     schemaRevisionId: reopened.extractionSchema!.schemaRevisionId,
-    strategy: 'ARTICLE', catalogRecipe: null, executionStatus: 'COMPLETED', finalizedReview: null, requestedSettings: null, requestedModels: null, batchExtractionId: null,
+    strategy: 'ARTICLE', executionStatus: 'COMPLETED', finalizedReview: null, requestedSettings: { article: REFERENCE_ARTICLE }, requestedModels: null, batchExtractionId: null,
     createdAt: '2026-07-31T12:03:00.000Z',
     ...overrides })
 
@@ -2959,7 +3581,7 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
             schemaRevisionId: run.schemaRevisionId,
             executionStatus: 'FAILED',
             finalizedReview: null,
-            requestedSettings: null,
+            requestedSettings: { article: REFERENCE_ARTICLE },
             requestedModels: null }), { status: 201 }))
         }
         if (url.startsWith('/api/extractions/') && init?.method === 'DELETE') {
@@ -2983,23 +3605,23 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     return mounted
   }
 
-  /** The Results tab's own run actions: none since decision 03 (the tab strip's Run is the only one). */
+  /** The Results view's own run actions: none since decision 03 (the chat's Run is the only one). */
   const resultsRunActions = () =>
     screen.queryAllByRole('button', { name: /^Run (Article |Catalog )?extraction/ })
 
   it.each([
-    ['a finalized result on a previous Schema Revision',
+    ['a finalized result on a previous Template Revision',
       attemptOn(earlierRepresentationId, { finalizedReview: { snapshotVersion: 1, feedbackVersion: 1, createdAt: '2026-08-01T00:00:00.000Z' } }), 'Completed'],
-    ['a result on the Current Schema Revision', attemptOn(earlierRepresentationId, { schemaRevisionId: currentSchema.schemaRevisionId }), 'Completed'],
+    ['a result on the Current Template Revision', attemptOn(earlierRepresentationId, { schemaRevisionId: currentSchema.schemaRevisionId }), 'Completed'],
     ['a stopped Extraction', attemptOn(earlierRepresentationId, { executionStatus: 'STOPPED' }), 'Stopped'],
   ] as const)('offers no new run from %s', async (_label, attempt, shown) => {
     stubWorkspace({}, attempt.executionStatus)
     await renderView(pinnedView(attempt))
 
-    const run = screen.getByRole('button', { name: '▶ Run extraction' })
+    const run = screen.getByRole('button', { name: RUN_EXTRACTION })
     expect(run).toBeDisabled()
     expect(run).toHaveAttribute('title', earlierSourceRunTitle)
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+    openRailView('Results')
     // Results keeps the Extraction's saved values beside its lifecycle.
     expect(await screen.findByText(shown, { exact: true })).toBeVisible()
     expect(resultsRunActions()).toEqual([])
@@ -3009,9 +3631,9 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     const attempt = attemptOn(earlierRepresentationId, { executionStatus: 'FAILED' })
     stubWorkspace({}, 'FAILED')
     await renderView(pinnedView(attempt))
-    expect(screen.queryByRole('button', { name: '▶ Run extraction' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '↻ Retry extraction' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: '■ Stop' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: RUN_EXTRACTION })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Retry extraction' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
   })
 
   it.each([
@@ -3031,13 +3653,14 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     const { runs } = stubWorkspace()
     await renderView(view)
 
-    const run = screen.getByRole('button', { name: '▶ Run extraction' })
+    const run = screen.getByRole('button', { name: RUN_EXTRACTION })
     expect(run).toBeEnabled()
-    expect(run).toHaveAttribute('title', 'Extract one record from the whole document')
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    // The tab strip's Run is the only run (decision 03).
+    expect(run).toHaveAttribute('title', expect.stringMatching(/^Extract one record from the whole document/))
+    openRailView('Results')
+    // The chat's Run is the only run (decision 03).
     expect(resultsRunActions()).toEqual([])
-    fireEvent.click(run)
+    // Leaving the chat for Results mounts its step anew: the Run shown now.
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(runs).toHaveLength(1))
     expect(runs[0]).toMatchObject({ sourceRepresentationRevisionId: reopened.sourceRepresentationId })
   })
@@ -3046,7 +3669,7 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     const reviewed = attemptOn(earlierRepresentationId, { finalizedReview: { snapshotVersion: 1, feedbackVersion: 1, createdAt: '2026-08-01T00:00:00.000Z' } })
     const { runs } = stubWorkspace()
     const { rerender } = await renderView(pinnedView(reviewed))
-    expect(screen.getByRole('button', { name: '▶ Run extraction' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeDisabled()
 
     // The plain route: the current Source Representation, its newer unreviewed
     // attempt, and the reviewed one still on the earlier source.
@@ -3066,14 +3689,17 @@ describe('an Extraction reopened on a superseded Source Representation', () => {
     await waitFor(() =>
       expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument(),
     )
-    const run = screen.getByRole('button', { name: '▶ Run extraction' })
+    const run = screen.getByRole('button', { name: RUN_EXTRACTION })
     expect(run).toBeEnabled()
-    // "Open latest reviewed" sits in the Results header.
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    expect(screen.getByRole('button', { name: 'Open latest reviewed' })).toBeInTheDocument()
+    // "Open latest reviewed" sits in the Results header's ⋯ menu.
+    openRailView('Results')
+    fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+    expect(screen.getByRole('menuitem', { name: 'Open latest reviewed' })).toBeInTheDocument()
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
     expect(resultsRunActions()).toEqual([])
 
-    fireEvent.click(run)
+    // Leaving the chat for Results mounts its step anew: the Run shown now.
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
     await waitFor(() => expect(runs).toHaveLength(1))
     expect(runs[0]).toMatchObject({
       sourceRepresentationRevisionId: reopened.sourceRepresentationId,
@@ -3098,32 +3724,69 @@ describe('updated latest reviewed extraction', () => {
     finalizedReview: { snapshotVersion: 1, feedbackVersion: 2, createdAt: '2026-08-08T00:00:00.000Z' } }
   const finalizedCut = (id: string) => `/api/extractions/${id}/durable/values?limit=500&snapshotVersion=1&feedbackVersion=2`
 
-  it('refreshes the historical choice after rerender', async () => {
-    stubLatestReviewed()
-    const first = finalizedA
-    const second = { ...first, extractionId: '51000000-0000-4000-8006-000000000009', finalizedReview: { snapshotVersion: 2, feedbackVersion: 3, createdAt: '2026-08-09T00:00:00.000Z' } }
-    const { rerender } = render(<DocumentWorkspace {...reopened} latestReviewedExtraction={first} />)
-    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    rerender(<DocumentWorkspace {...reopened} latestReviewedExtraction={second} />)
-    // The snapshot choice sits in the Results header.
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    expect((await screen.findByRole<HTMLOptionElement>('option', { name: 'Latest reviewed' })).value).toBe(second.extractionId)
-  })
-
-  it('opens the same-source latest reviewed Extraction on its finalized result and decision pair, not its later live cut', async () => {
+  it('opens a routed same-source finalized review on its result and decision pair, not its later live cut', async () => {
     const requests = stubLatestReviewed()
-    render(<DocumentWorkspace {...reopened} latestReviewedExtraction={finalizedA} />)
+    render(<DocumentWorkspace {...reopened} persistedExtraction={finalizedA} newestExtraction={reopened.persistedExtraction}
+      persistedReviewCut={{ snapshotVersion: 1, feedbackVersion: 2 }} latestReviewedExtraction={finalizedA} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    // Ordinary inspection of the latest attempt follows its live cut.
-    expect(await screen.findByText('Elmbrooke')).toBeVisible()
-    expect(screen.queryByText(/Showing saved results/)).not.toBeInTheDocument()
-    fireEvent.change(await screen.findByRole('combobox', { name: 'Extraction snapshot' }), { target: { value: finalizedA.extractionId } })
+    openRailView('Results')
     expect(await screen.findByText(/Showing saved results 1/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Open latest' })).toBeVisible()
     expect(requests).toContain(finalizedCut(finalizedA.extractionId))
     // The later unfinalized work in the same visible Extraction is one click away.
     expect(screen.getByRole('button', { name: 'Show the latest results' })).toBeVisible()
     expect(requests.some((url) => url.includes(`/api/extractions/${reopened.persistedExtraction!.extractionId}/durable/values?`) && url.includes('feedbackVersion'))).toBe(false)
+  })
+
+  it('keeps a routed older Extraction shown when a run from it is refused', async () => {
+    const posts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/extractions') && init?.method === 'POST') {
+        posts.push(init.body)
+        return Promise.resolve(Response.json({ error: { code: 'method_changed', message: 'Stale.' } }, { status: 409 }))
+      }
+      return Promise.resolve(durableRead(url, 'COMPLETED', { snapshotVersion: 3, feedbackVersion: 4 }) ??
+        (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Source')))
+    }))
+    render(<DocumentWorkspace {...reopened} persistedExtraction={finalizedA} newestExtraction={{ ...reopened.persistedExtraction!, executionStatus: 'COMPLETED' }}
+      persistedReviewCut={{ snapshotVersion: 1, feedbackVersion: 2 }} latestReviewedExtraction={finalizedA} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    expect(await screen.findByText(/Showing saved results 1/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: RUN_EXTRACTION }))
+    expect(await screen.findByText('Your saved settings changed. Run again.')).toBeInTheDocument()
+    expect(posts).toHaveLength(2)
+    expect(screen.getByText(/Showing saved results 1/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Open latest' })).toBeVisible()
+  })
+
+  it('follows an open value into History and back to the whole document', async () => {
+    const sourceDocumentId = '51000000-0000-4000-8001-000000000001', extractionId = reopened.persistedExtraction!.extractionId
+    const historyUrls: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes(`/source-documents/${sourceDocumentId}/history`)) historyUrls.push(url)
+      if (url.includes('/history/value?')) return Promise.resolve(Response.json({ truncated: false, untraceableRevisions: 0, unmatched: 0, readings: [{
+        extractionId, createdAt: '2026-08-08T00:00:00.000Z', status: 'COMPLETED', snapshotVersion: 1,
+        schemaRevision: { schemaRevisionId: reopened.extractionSchema!.schemaRevisionId, revisionNumber: 1 },
+        node: { id: 'place', name: 'place', type: 'string' }, processing: 'saved', modelValue: 'Elmbrooke', disagreement: null, decision: null, decisionIncompatible: false }] }))
+      if (url.endsWith(`/source-documents/${sourceDocumentId}/history`)) return Promise.resolve(Response.json({ truncated: false, extractions: [] }))
+      return Promise.resolve(durableRead(url) ?? (url.endsWith('/source') ? Response.json(parsedDocument) : new Response('# Source')))
+    }))
+    render(<DocumentWorkspace {...reopened} sourceDocumentId={sourceDocumentId} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Results')
+    fireEvent.click(await screen.findByRole('button', { name: /To check place/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'More result actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'History of this value' }))
+    expect(shownRailView()).toBe('History')
+    const readings = await screen.findByRole('list', { name: 'Readings of place' })
+    expect(readings).toHaveTextContent('Elmbrooke')
+    expect(within(readings).getByText('Shown')).toBeVisible()
+    expect(historyUrls).toContain(`/api/project-contexts/${reopened.projectContextId}/source-documents/${sourceDocumentId}/history/value?extractionId=${extractionId}&valueId=place`)
+    fireEvent.click(screen.getByRole('button', { name: 'Whole document' }))
+    expect(await screen.findByText('No Extractions of this document yet.')).toBeVisible()
   })
 
   it('keeps the live cut when the latest attempt is itself the latest reviewed', async () => {
@@ -3131,7 +3794,7 @@ describe('updated latest reviewed extraction', () => {
     const latest = { ...reopened.persistedExtraction!, finalizedReview: finalizedA.finalizedReview }
     render(<DocumentWorkspace {...reopened} persistedExtraction={latest} latestReviewedExtraction={latest} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+    openRailView('Results')
     expect(await screen.findByText('Elmbrooke')).toBeVisible()
     expect(screen.queryByText(/Showing saved results/)).not.toBeInTheDocument()
     expect(requests.some((url) => url.includes('feedbackVersion='))).toBe(false)
@@ -3143,8 +3806,9 @@ describe('updated latest reviewed extraction', () => {
     const elsewhere = { ...finalizedA, sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000077' }
     render(<DocumentWorkspace {...reopened} latestReviewedExtraction={elsewhere} onOpenExtraction={onOpenExtraction} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Open latest reviewed' }))
+    openRailView('Results')
+    fireEvent.click(await screen.findByRole('button', { name: 'More result actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Open latest reviewed' }))
     expect(onOpenExtraction).toHaveBeenCalledWith(elsewhere.extractionId, { snapshotVersion: 1, feedbackVersion: 2 })
   })
 
@@ -3152,8 +3816,635 @@ describe('updated latest reviewed extraction', () => {
     const requests = stubLatestReviewed()
     render(<DocumentWorkspace {...reopened} persistedExtraction={finalizedA} persistedReviewCut={{ snapshotVersion: 1, feedbackVersion: 2 }} />)
     await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('tab', { name: /^Results/ }))
+    openRailView('Results')
     expect(await screen.findByText(/Showing saved results 1/)).toBeVisible()
     expect(requests).toContain(finalizedCut(finalizedA.extractionId))
+  })
+})
+
+describe('Issue #491 hidden state recovery and self-healing sync in DocumentWorkspace', () => {
+  const schemaId = reopened.extractionSchema!.extractionSchemaId
+  const rev1Id = reopened.extractionSchema!.schemaRevisionId
+  const rev2Id = '51000000-0000-4000-8005-000000000092'
+  const rev2Revision = {
+    schemaRevisionId: rev2Id,
+    extractionSchemaId: schemaId,
+    revisionNumber: 2,
+    origin: 'researcher-edit' as const,
+    createdAt: '2026-08-10T00:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Updated place record.',
+    recordScope: 'document' as const,
+    schemaNodes: [{ id: 'place', name: 'city', type: 'string' as const }],
+  }
+  const rev2 = {
+    ...rev2Revision,
+    name: 'Places',
+    sourceCoverage: null,
+  }
+
+  it('auto-closes historicalPreview on sourceRepresentationId switch and clears projectError', async () => {
+    const historicalId = '51000000-0000-4000-8005-000000000019'
+    const nextSourceId = '51000000-0000-4000-8002-000000000099'
+    const here = '51000000-0000-4000-8001-000000000001'
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [
+            { schemaRevisionId: rev1Id, extractionSchemaId: schemaId, revisionNumber: 2, origin: 'suggestion', createdAt: '2026-08-09T10:01:00.000Z', recordScope: 'document', stabilisedAt: null, summary: 'Current' },
+            { schemaRevisionId: historicalId, extractionSchemaId: schemaId, revisionNumber: 1, origin: 'suggestion', createdAt: '2026-08-09T10:00:00.000Z', recordScope: 'document', stabilisedAt: null, summary: 'Older' },
+          ],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${historicalId}?`)) {
+        return Promise.resolve(Response.json({
+          revision: {
+            schemaRevisionId: historicalId,
+            extractionSchemaId: schemaId,
+            revisionNumber: 1,
+            origin: 'suggestion',
+            createdAt: '2026-08-09T10:00:00.000Z',
+            stabilisedAt: null,
+            recordDescription: 'Historical record.',
+            recordScope: 'document',
+            schemaNodes: [{ id: 'old', name: 'old_field', type: 'string' }],
+          },
+        }))
+      }
+      if (url.startsWith('/api/batch-extractions?')) {
+        return Promise.resolve(Response.json({ batchExtractions: [], latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }))
+      }
+      if (url === '/api/batch-extractions' && init?.method === 'POST') {
+        return Promise.resolve(Response.json({ error: { code: 'invalid_request', message: 'Batch error from doc 1.' } }, { status: 422 }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({ extractionSchemas: [{ extractionSchemaId: schemaId, name: 'Places', currentRevision: { ...reopened.extractionSchema!, stabilisedAt: null, origin: 'suggestion', createdAt: '2026-08-09T10:00:00.000Z' } }] }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    const project = {
+      summary: { phase: 'pilot' as const, extractionCount: 0, extractedSourceDocumentCount: 0, reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 2, currentSchemaRevisionId: rev1Id, schemaStabilised: false, currentSchemaRevisionReviewed: false, lastActivityAt: '2026-11-01T00:00:00.000Z', runningBatch: null },
+      documents: [{ id: here, name: 'Beretning.pdf' }, { id: '51000000-0000-4000-8001-000000000002', name: 'Two.pdf' }],
+      roundId: null,
+      refresh: vi.fn(),
+    }
+    const { rerender } = render(
+      <DocumentWorkspace
+        {...reopened}
+        extractionSchema={{ ...reopened.extractionSchema!, revisionNumber: 2 }}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={project}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+    // Trigger projectError on doc 1
+    fireEvent.click(screen.getByRole('button', { name: /Try on 2 documents/ }))
+    expect(await screen.findByText('Batch error from doc 1.')).toBeVisible()
+
+    // Open historical preview in Template view
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Template actions' }))
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'History' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('menuitem', { name: 'History' }))
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Template history' })).getByRole('button', { name: /Revision 1/ }))
+    expect(await screen.findByText('old_field')).toBeVisible()
+
+    // Switch Source Document
+    rerender(
+      <DocumentWorkspace
+        {...reopened}
+        extractionSchema={{ ...reopened.extractionSchema!, revisionNumber: 2 }}
+        sourceRepresentationId={nextSourceId}
+        pdfUrl={`/sources/${nextSourceId}/pdf`}
+        markdownUrl={`/sources/${nextSourceId}/markdown`}
+        parsedDocumentUrl={`/sources/${nextSourceId}/source`}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={project}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    expect(screen.queryByText('old_field')).not.toBeInTheDocument()
+    expect(screen.queryByText('Batch error from doc 1.')).not.toBeInTheDocument()
+  })
+
+  it('shows Unfinished template edit · Open in tabBarSlot when collapsed and opens Template on click', async () => {
+    await renderReopened({ persistedExtraction: null })
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Edit description' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    expect(screen.getByText('You have an unfinished template edit.')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Unfinished template edit · Open' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTitle('Collapse panel'))
+    const openBtn = screen.getByRole('button', { name: 'Unfinished template edit · Open' })
+    expect(openBtn).toBeVisible()
+    fireEvent.click(openBtn)
+    expect(shownRailView()).toBe('Template')
+  })
+
+  it('recovers from 409 conflict via SchemaSaveStatus Reload and RightRail Reload latest template', async () => {
+    let headRevision: import('./schemaSaveCoordinator').ReconcilableServerRevision & { origin: 'suggestion' | 'researcher-edit' | 'model-edit'; createdAt: string } = {
+      ...reopened.extractionSchema!,
+      stabilisedAt: null,
+      origin: 'suggestion',
+      createdAt: '2026-08-09T10:00:00.000Z',
+    }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [{
+            schemaRevisionId: headRevision.schemaRevisionId,
+            extractionSchemaId: schemaId,
+            revisionNumber: headRevision.revisionNumber,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-10T00:00:00.000Z',
+            recordScope: headRevision.recordScope,
+            stabilisedAt: null,
+            summary: 'Head',
+          }],
+        }))
+      }
+      if (url === '/api/schema-revisions' && init?.method === 'POST') {
+        headRevision = { ...rev2 }
+        return Promise.resolve(Response.json({ error: { code: 'revision_conflict', message: 'Conflict', details: { currentRevision: rev2Revision } } }, { status: 409 }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({
+          extractionSchemas: [{
+            extractionSchemaId: schemaId,
+            name: 'Places',
+            createdAt: '2026-08-09T10:00:00.000Z',
+            currentRevision: {
+              schemaRevisionId: headRevision.schemaRevisionId,
+              revisionNumber: headRevision.revisionNumber,
+              origin: headRevision.origin,
+              createdAt: headRevision.createdAt,
+            },
+          }],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${rev2Id}?`)) {
+        return Promise.resolve(Response.json({ revision: rev2Revision }))
+      }
+      if (url.startsWith('/api/schema-revisions/51000000-0000-4000-8005-000000000093?')) {
+        return Promise.resolve(Response.json({
+          revision: {
+            ...rev2Revision,
+            schemaRevisionId: '51000000-0000-4000-8005-000000000093',
+            revisionNumber: 3,
+          },
+        }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Template')
+    fireEvent.change(screen.getByLabelText('Record scope'), { target: { value: 'records' } })
+    await waitFor(() => expect(screen.getAllByText('Not saved: the template changed elsewhere').length).toBeGreaterThan(0))
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toHaveAttribute('title', 'The template changed elsewhere. Reload it first.')
+
+    // Switch to chat: RightRail shows conflict banner with Reload latest template
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    expect(screen.getByText('The template changed in another tab or window.')).toBeVisible()
+    expect(screen.getAllByRole('button', { name: 'Reload latest template' }).length).toBeGreaterThan(0)
+
+    // Clicking Reload in tabBarSlot SchemaSaveStatus recovers from conflict
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(screen.queryByText('Not saved: the template changed elsewhere')).not.toBeInTheDocument())
+    const ready = await screen.findByRole('region', { name: 'Template ready' })
+    fireEvent.click(within(ready).getByRole('button', { name: /Continue/ }))
+    expect(screen.getByRole('button', { name: RUN_EXTRACTION })).toBeEnabled()
+  })
+
+  it('self-heals on 409 invalid_extraction_pins and 422 invalid_batch_selection, and uses live extractableSchemaRevisionId for approval', async () => {
+    const here = '51000000-0000-4000-8001-000000000001'
+    let serverHead: import('./schemaSaveCoordinator').ReconcilableServerRevision & { origin: 'suggestion' | 'researcher-edit' | 'model-edit'; createdAt: string } = {
+      ...reopened.extractionSchema!,
+      stabilisedAt: null,
+      origin: 'suggestion',
+      createdAt: '2026-08-09T10:00:00.000Z',
+    }
+    let batchRefusalMode: 'stale-schema' | 'deleted-doc' = 'stale-schema'
+    const approvePosts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [{
+            schemaRevisionId: serverHead.schemaRevisionId,
+            extractionSchemaId: schemaId,
+            revisionNumber: serverHead.revisionNumber,
+            origin: 'researcher-edit',
+            createdAt: '2026-08-10T00:00:00.000Z',
+            recordScope: serverHead.recordScope,
+            stabilisedAt: null,
+            summary: 'Head',
+          }],
+        }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({
+          extractionSchemas: [{
+            extractionSchemaId: schemaId,
+            name: 'Places',
+            createdAt: '2026-08-09T10:00:00.000Z',
+            currentRevision: {
+              schemaRevisionId: serverHead.schemaRevisionId,
+              revisionNumber: serverHead.revisionNumber,
+              origin: serverHead.origin,
+              createdAt: serverHead.createdAt,
+            },
+          }],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${rev2Id}?`)) {
+        return Promise.resolve(Response.json({ revision: rev2Revision }))
+      }
+      if (url.startsWith('/api/schema-revisions/51000000-0000-4000-8005-000000000093?')) {
+        return Promise.resolve(Response.json({
+          revision: {
+            ...rev2Revision,
+            schemaRevisionId: '51000000-0000-4000-8005-000000000093',
+            revisionNumber: 3,
+          },
+        }))
+      }
+      if (url === '/api/extractions' && init?.method === 'POST') {
+        serverHead = { ...rev2 }
+        return Promise.resolve(Response.json({ error: { code: 'invalid_extraction_pins', message: 'Revision is not current.' } }, { status: 409 }))
+      }
+      if (url.startsWith('/api/batch-extractions?')) {
+        return Promise.resolve(Response.json({ batchExtractions: [], latestExtractions: [], reviewedExtractions: [], newestExtractionIds: [] }))
+      }
+      if (url === '/api/batch-extractions' && init?.method === 'POST') {
+        if (batchRefusalMode === 'stale-schema') {
+          serverHead = { ...rev2, schemaRevisionId: '51000000-0000-4000-8005-000000000093', revisionNumber: 3 }
+        }
+        return Promise.resolve(Response.json({ error: { code: 'invalid_batch_selection', message: 'Selected documents are no longer available.' } }, { status: 422 }))
+      }
+      if (url === '/api/stabilise_schema_revision' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { schemaRevisionId: string }
+        approvePosts.push(body.schemaRevisionId)
+        return Promise.resolve(Response.json({ schemaRevisionId: body.schemaRevisionId, stabilisedAt: '2026-08-10T01:00:00.000Z' }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    const refresh = vi.fn()
+    const project = {
+      summary: { phase: 'pilot' as const, extractionCount: 0, extractedSourceDocumentCount: 0, reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 2, currentSchemaRevisionId: rev1Id, schemaStabilised: false, currentSchemaRevisionReviewed: false, lastActivityAt: '2026-11-01T00:00:00.000Z', runningBatch: null },
+      documents: [{ id: here, name: 'Beretning.pdf' }, { id: '51000000-0000-4000-8001-000000000002', name: 'Two.pdf' }],
+      roundId: null,
+      refresh,
+    }
+    const { rerender } = render(
+      <DocumentWorkspace
+        {...reopened}
+        extractionSchema={{ ...reopened.extractionSchema!, revisionNumber: 2 }}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={project}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+    // 1. 409 invalid_extraction_pins on single run syncs schema to rev2 and refreshes project
+    fireEvent.click(screen.getByRole('button', { name: /^Only this document/ }))
+    expect(await screen.findByText('Template updated to the latest revision. Run again.')).toBeVisible()
+    expect(refresh).toHaveBeenCalled()
+    const readyCard = await screen.findByRole('region', { name: 'Template ready' })
+    fireEvent.click(within(readyCard).getByRole('button', { name: /Continue/ }))
+
+    // 2. ApproveSchemaDialog uses live extractableSchemaRevisionId (rev2Id) over lagging summary.currentSchemaRevisionId (rev1Id)
+    rerender(
+      <DocumentWorkspace
+        {...reopened}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={{
+          ...project,
+          summary: { ...project.summary, phase: 'approve', currentSchemaRevisionId: rev1Id, currentSchemaRevisionReviewed: true },
+        }}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes' }))
+    const approveDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(approveDialog).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(approvePosts).toEqual([rev2Id]))
+
+    // 3. 422 invalid_batch_selection when schema already current ('noop') preserves server message
+    batchRefusalMode = 'deleted-doc'
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    rerender(
+      <DocumentWorkspace
+        {...reopened}
+        persistedExtraction={null}
+        sourceDocumentId={here}
+        project={{ ...project, summary: { ...project.summary, phase: 'pilot', currentSchemaRevisionId: rev2Id } }}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /Try on 2 documents/ }))
+    expect(await screen.findByText('Selected documents are no longer available.')).toBeVisible()
+
+    // 4. 422 invalid_batch_selection when schema updated elsewhere ('adopted') reports template sync
+    batchRefusalMode = 'stale-schema'
+    fireEvent.click(screen.getByRole('button', { name: /Try on 2 documents/ }))
+    expect(await screen.findByText('Template updated to the latest revision. Review it and start again.')).toBeVisible()
+  })
+
+  it('resets schemaName to null on external deletion so a subsequent import can auto-name', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) return Promise.resolve(Response.json({ revisions: [] }))
+      if (url.startsWith('/api/extraction-schemas?')) return Promise.resolve(Response.json({ extractionSchemas: [] }))
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    await renderReopened({ persistedExtraction: null })
+    openRailView('Template')
+    expect(screen.getByRole('heading', { name: 'Places' })).toBeInTheDocument()
+
+    act(() => {
+      notifySchemaMutation({ projectContextId: reopened.projectContextId, kind: 'deleted', extractionSchemaId: schemaId })
+    })
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Places' })).not.toBeInTheDocument())
+    expect(screen.getByRole('heading', { name: 'Beretning.pdf' })).toBeInTheDocument()
+  })
+
+  it('keeps the acknowledged rename when schema.sync() finishes while renameSchema is in flight', async () => {
+    const patchGate = Promise.withResolvers<Response>()
+    let headName = 'Places'
+    let headRevision = {
+      ...reopened.extractionSchema!,
+      stabilisedAt: null,
+      origin: 'suggestion' as 'suggestion' | 'researcher-edit',
+      createdAt: '2026-08-09T10:00:00.000Z',
+    }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/source')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({
+          revisions: [{
+            schemaRevisionId: headRevision.schemaRevisionId,
+            extractionSchemaId: schemaId,
+            revisionNumber: headRevision.revisionNumber,
+            origin: 'researcher-edit',
+            createdAt: headRevision.createdAt,
+            recordScope: headRevision.recordScope,
+            stabilisedAt: null,
+            summary: 'Head',
+          }],
+        }))
+      }
+      if (url.startsWith('/api/extraction-schemas?')) {
+        return Promise.resolve(Response.json({
+          extractionSchemas: [{
+            extractionSchemaId: schemaId,
+            name: headName,
+            createdAt: headRevision.createdAt,
+            currentRevision: {
+              schemaRevisionId: headRevision.schemaRevisionId,
+              revisionNumber: headRevision.revisionNumber,
+              origin: headRevision.origin,
+              createdAt: headRevision.createdAt,
+            },
+          }],
+        }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${rev2Id}?`)) {
+        return Promise.resolve(Response.json({ revision: rev2Revision }))
+      }
+      if (url === `/api/extraction-schemas/${schemaId}` && init?.method === 'PATCH') {
+        return patchGate.promise
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    render(<DocumentWorkspace {...reopened} persistedExtraction={null} />)
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+    openRailView('Template')
+    fireEvent.click(screen.getByRole('button', { name: 'Rename template Places' }))
+    fireEvent.change(screen.getByLabelText('Template name for Places'), { target: { value: 'Updated Places' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save template name' }))
+
+    // Background sync completes with a newer revision while renameSchema is still in flight.
+    headName = 'Synced Earlier Name'
+    headRevision = { ...headRevision, ...rev2Revision, origin: 'researcher-edit', createdAt: '2026-08-10T00:00:00.000Z' }
+    act(() => {
+      notifySchemaMutation({ projectContextId: reopened.projectContextId, kind: 'revision', extractionSchemaId: schemaId, schemaRevisionId: rev2Id })
+    })
+    await waitFor(() => expect(screen.getByText('city')).toBeInTheDocument())
+
+    // Now rename PATCH resolves with 'Updated Places': UI must keep 'Updated Places', not revert to 'Synced Earlier Name'.
+    await act(async () => {
+      patchGate.resolve(Response.json({
+        extractionSchema: {
+          extractionSchemaId: schemaId,
+          name: 'Updated Places',
+          createdAt: '2026-08-09T10:00:00.000Z',
+        },
+      }))
+    })
+    expect(await screen.findByRole('heading', { name: 'Updated Places' })).toBeInTheDocument()
+  })
+})
+
+describe('Compare PDF evidence navigation', () => {
+  it('highlights Later source in PDF on the first click after viewing an Earlier source revision', async () => {
+    const earlierExtId = '51000000-0000-4000-8006-000000000010'
+    const laterExtId = reopened.persistedExtraction!.extractionId
+    const earlierDoc = {
+      ...parsedDocument,
+      pages: parsedDocument.pages.map((page) =>
+        page.page_number === 1
+          ? { ...page, ordered_content: [], markdown_span: null }
+          : page.page_number === 2
+            ? { ...page, ordered_content: ['bundled-title'], markdown_span: { start: 21, end: 27 } }
+            : page,
+      ),
+      content_stream: parsedDocument.content_stream.map((block) => ({
+        ...block,
+        page_number: 2,
+        bbox: { x0: 40, y0: 40, x1: 120, y1: 60 },
+      })),
+      evidence_index: {
+        anchors: [{
+          kind: 'text',
+          anchor_id: 'earlier-anchor',
+          content_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          preprocess_id: 'bundled-fixture',
+          block_id: 'bundled-title',
+          markdown_span: { start: 21, end: 27 },
+          producer_observations: [{
+            occurrence_id: 'earlier-occurrence',
+            page_number: 2,
+            producer_ref: '#/texts/1',
+            bbox: { x0: 40, y0: 40, x1: 120, y1: 60 },
+          }],
+        }],
+      },
+    }
+    const schemaRev = reopened.extractionSchema!
+    const schemaRevObj = {
+      schemaRevisionId: schemaRev.schemaRevisionId,
+      extractionSchemaId: schemaRev.extractionSchemaId,
+      revisionNumber: schemaRev.revisionNumber,
+      origin: 'researcher-edit',
+      createdAt: '2026-08-01T00:00:00.000Z',
+      stabilisedAt: null,
+      recordDescription: schemaRev.recordDescription,
+      recordScope: schemaRev.recordScope,
+      schemaNodes: schemaRev.schemaNodes,
+    }
+    const makeValueFor = (id: string, value: string, anchorId: string) => ({
+      id: `v-${id}`,
+      recordId: 'record-0',
+      fieldId: 'place',
+      path: ['document', 'place'],
+      selectionId: '51000000-0000-4000-8009-000000000001',
+      schemaRevisionId: schemaRev.schemaRevisionId,
+      node: schemaRev.schemaNodes[0],
+      modelValue: value,
+      evidence: [],
+      links: [{ resultPath: ['document', 'place'], evidenceAnchorId: anchorId, precision: 'exact' }],
+      grounding: 'grounded',
+      processing: 'saved',
+      lineage: [],
+      correction: null,
+      historicalCorrection: null,
+      correctionCompatibility: 'compatible',
+    })
+
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/source') && !url.includes('/durable/')) return Promise.resolve(Response.json(parsedDocument))
+      if (url.endsWith('/markdown')) return Promise.resolve(new Response('# Beretning'))
+      if (url.endsWith('/history')) {
+        return Promise.resolve(Response.json({
+          truncated: false,
+          extractions: [
+            {
+              extractionId: laterExtId,
+              createdAt: '2026-08-02T10:00:00.000Z',
+              status: 'COMPLETED',
+              strategy: 'ARTICLE',
+              batchExtractionId: null,
+              sourceRevisionNumber: 2,
+              currentSource: true,
+              schemaRevisions: [{ schemaRevisionId: schemaRev.schemaRevisionId, revisionNumber: schemaRev.revisionNumber }],
+              pendingSchemaRevision: null,
+              finalizations: [],
+            },
+            {
+              extractionId: earlierExtId,
+              createdAt: '2026-08-01T10:00:00.000Z',
+              status: 'COMPLETED',
+              strategy: 'ARTICLE',
+              batchExtractionId: null,
+              sourceRevisionNumber: 1,
+              currentSource: false,
+              schemaRevisions: [{ schemaRevisionId: schemaRev.schemaRevisionId, revisionNumber: schemaRev.revisionNumber }],
+              pendingSchemaRevision: null,
+              finalizations: [],
+            },
+          ],
+        }))
+      }
+      if (url.startsWith('/api/schema-revisions?')) {
+        return Promise.resolve(Response.json({ revisions: [schemaRevObj] }))
+      }
+      if (url.startsWith(`/api/schema-revisions/${schemaRev.schemaRevisionId}?`)) {
+        return Promise.resolve(Response.json({ revision: schemaRevObj }))
+      }
+      if (url === `/api/extractions/${earlierExtId}/durable/source`) {
+        return Promise.resolve(Response.json({ document: earlierDoc, markdown: '# Earlier' }))
+      }
+      if (url.startsWith(`/api/extractions/${earlierExtId}/durable/values`)) {
+        return Promise.resolve(Response.json({
+          extractionId: earlierExtId,
+          snapshotVersion: 1,
+          assessmentVersion: 0,
+          feedbackVersion: 0,
+          finalization: null,
+          review: null,
+          reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+          status: 'COMPLETED',
+          coverage: null,
+          schemaRevisionId: schemaRev.schemaRevisionId,
+          schemaRevisions: [],
+          values: [makeValueFor('early', 'Old Elm', 'earlier-anchor')],
+          total: 1,
+          next: null,
+        }))
+      }
+      if (url.startsWith(`/api/extractions/${laterExtId}/durable/values`)) {
+        return Promise.resolve(Response.json({
+          extractionId: laterExtId,
+          snapshotVersion: 1,
+          assessmentVersion: 0,
+          feedbackVersion: 0,
+          finalization: null,
+          review: null,
+          reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+          status: 'COMPLETED',
+          coverage: null,
+          schemaRevisionId: schemaRev.schemaRevisionId,
+          schemaRevisions: [],
+          values: [makeValueFor('late', 'Elmbrooke', 'bundled-anchor')],
+          total: 1,
+          next: null,
+        }))
+      }
+      if (url.includes('/durable/history?summary')) {
+        return Promise.resolve(Response.json({ snapshots: [{ version: 1, createdAt: '2026-08-02T10:00:00.000Z' }] }))
+      }
+      return Promise.resolve(durableRead(url) ?? new Response('pdf'))
+    }))
+
+    render(
+      <DocumentWorkspace
+        {...reopened}
+        sourceDocumentId={reopened.persistedExtraction!.sourceDocumentId}
+        routedCompare={{ mode: 'runs', baselineExtractionId: earlierExtId, targetExtractionId: laterExtId }}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByText('Indexing document…')).not.toBeInTheDocument())
+
+    const viewer = document.querySelector('.pdfViewer')!
+    const page1 = document.createElement('div')
+    page1.className = 'page'
+    page1.dataset.pageNumber = '1'
+    const page2 = document.createElement('div')
+    page2.className = 'page'
+    page2.dataset.pageNumber = '2'
+    viewer.append(page1, page2)
+
+    // Expand the changed "place" row and click Earlier source
+    fireEvent.click(await screen.findByRole('button', { name: /Old Elm/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Earlier source' }))
+    await waitFor(() => expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
+
+    // A single click on Later source restores parsedDocument and highlights page 1 immediately
+    fireEvent.click(screen.getByRole('button', { name: 'Later source' }))
+    await waitFor(() => expect(page1.querySelectorAll('.parsed-evidence-focus')).toHaveLength(1))
+    expect(page2.querySelectorAll('.parsed-evidence-focus')).toHaveLength(0)
   })
 })

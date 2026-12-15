@@ -1,23 +1,35 @@
-"""The extract request takes no page scope: a sample was a workbench feature, removed on 2026-10-02."""
+"""Catalog has one method; retired knobs fail at the request boundary."""
 import pytest
 from pydantic import ValidationError
-
-from kei_exp.kie.extract.grounded import CatalogOptions
 from kei_exp.kie.extract.run import Options
+from kei_exp.kie.extract.method import REFERENCE
 
 
-def test_a_page_scope_is_refused_as_an_unknown_option():
-    with pytest.raises(ValidationError):
-        Options(strategy="article", pages=[1])
+def test_catalog_defaults_to_unified_and_records_it():
+    assert Options().dumped()["unified"] == {"defaults": 12, "entry_version": 12}
+    old = Options(unified={"defaults": 12})
+    assert old.dumped()["unified"] == {"defaults": 12}
+    assert "entry_version" not in old.model_dump()["unified"]  # existing durable configuration bytes
+    for version in (10, 11, 12):
+        pinned = {"defaults": 12, "entry_version": version}
+        assert Options(unified=pinned).dumped()["unified"] == pinned
 
 
 def test_dumped_article_options_are_exactly_the_recorded_ones():
     assert Options(strategy="article").dumped() == {
-        "strategy": "article", "models": None, "discovery_chars": 48_000, "record_chars": 24_000}
+        "strategy": "article", "models": None,
+        "article": REFERENCE.model_dump()}
 
 
-def test_dumped_recipe_catalog_options_are_exactly_the_recorded_ones():
-    options = Options(strategy="catalog", catalog=CatalogOptions(recipe="numbered-catalogue-de@1"))
-    assert options.dumped() == {
-        "strategy": "catalog", "models": None, "discovery_chars": 48_000, "record_chars": 24_000,
-        "catalog": {"recipe": "numbered-catalogue-de@1", "input_tokens": 4096, "output_tokens": 1024}}
+@pytest.mark.parametrize("retired", [{"discovery_chars": 1000}, {"record_chars": 1000},
+                                     {"catalog": {"recipe": "numbered-catalogue-de@1"}}, {"pages": [1]}])
+def test_retired_options_are_refused(retired):
+    with pytest.raises(ValidationError):
+        Options(**retired)
+
+
+def test_strategy_settings_cannot_leak():
+    with pytest.raises(ValidationError):
+        Options(strategy="article", unified={"defaults": 12})
+    with pytest.raises(ValidationError):
+        Options(strategy="catalog", article={})

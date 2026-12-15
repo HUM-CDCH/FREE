@@ -1,3 +1,4 @@
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiRequestError,
@@ -39,7 +40,7 @@ describe('durable extraction admission client', () => {
     sourceDocumentId: '44444444-4444-4444-8444-444444444444',
     sourceRepresentationRevisionId: '22222222-2222-4222-8222-222222222222',
     schemaRevisionId: '33333333-3333-4333-8333-333333333333',
-    strategy: 'ARTICLE', catalogRecipe: null, requestedModels: null, requestedSettings: null,
+    strategy: 'ARTICLE', requestedModels: null, requestedSettings: { article: REFERENCE_ARTICLE },
     executionStatus: 'QUEUED', finalizedReview: null, batchExtractionId: null, createdAt: '2026-08-10T00:00:00.000Z',
   }
 
@@ -53,7 +54,7 @@ describe('durable extraction admission client', () => {
         return Promise.resolve(jsonResponse(attempt))
       }),
     )
-    const method = { models: null, settings: { article: null } }
+    const method = { models: null, settings: { article: REFERENCE_ARTICLE } }
     await expect(requestExtraction({
       id: extractionId, sourceRepresentationRevisionId: attempt.sourceRepresentationRevisionId,
       schemaRevisionId: attempt.schemaRevisionId, strategy: 'ARTICLE', method,
@@ -252,7 +253,7 @@ describe('repeatable model POST', () => {
     const result = requestSchema(context, undefined, { instruction: 'Catalog entries', operationId: OPERATION, base: null })
     await vi.advanceTimersByTimeAsync(3_000)
 
-    await expect(result).resolves.toEqual({ template: { title: 'string' }, sourceCoverage: null })
+    await expect(result).resolves.toEqual({ template: { title: 'string' }, fieldDescriptions: [], sourceCoverage: null })
     expect(stub.requests).toEqual([
       'PUT /api/model-keys', 'POST /api/generate_schema',
       'PUT /api/model-keys', 'POST /api/generate_schema',
@@ -305,7 +306,7 @@ describe('repeatable model POST', () => {
     ])
     const result = requestSchema(context, undefined, { operationId: OPERATION, base: null })
     await vi.advanceTimersByTimeAsync(3_000)
-    await expect(result).resolves.toEqual({ template: { title: 'string' }, sourceCoverage: null })
+    await expect(result).resolves.toEqual({ template: { title: 'string' }, fieldDescriptions: [], sourceCoverage: null })
     expect(stub.posts()).toBe(2)
     expect(stub.bodies.map((body) => Object.fromEntries(body).operation_id)).toEqual([OPERATION, OPERATION])
 
@@ -401,7 +402,7 @@ describe('readIngestionModels', () => {
 })
 
 describe('requestSchemaEdit', () => {
-  it('submits durable schema pins without browser-authored schema or source data', async () => {
+  it('submits durable template pins without browser-authored template or source data', async () => {
     let submittedBody: FormData | null = null
     vi.stubGlobal(
       'fetch',
@@ -442,6 +443,19 @@ describe('requestSchemaEdit', () => {
       operation_id: '51000000-0000-4000-8009-0000000000f3',
     })
   })
+
+  it('says where the message was said: the view, and results only when a result can be changed (ADR 0040)', async () => {
+    const bodies: FormData[] = []
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      bodies.push(init.body as FormData)
+      return Promise.resolve(jsonResponse({ status: 'proposed', fields: {}, additions: [], issues: [] }))
+    }))
+    const context = { projectContextId: '51000000-0000-4000-8000-000000000001', extractionSchemaId: '51000000-0000-4000-8003-000000000001',
+      schemaRevisionId: '51000000-0000-4000-8004-000000000001' }
+    await requestSchemaEdit(context, 'The date is wrong', undefined, '51000000-0000-4000-8009-0000000000f4', [], null, false, { view: 'results', results: true })
+    await requestSchemaEdit(context, 'The date is wrong', undefined, '51000000-0000-4000-8009-0000000000f5', [], null, false, { view: 'template', results: false })
+    expect(bodies.map(body => [body.get('view'), body.get('results')])).toEqual([['results', 'true'], ['template', null]])
+  })
 })
 
 describe('decoders', () => {
@@ -455,5 +469,13 @@ describe('decoders', () => {
     const sourceCoverage = { complete: false, sourceCharacters: 50_040, omitted: [{ page: 1, start: 23_000, end: 27_040 }] }
     expect(decodeSchemaDone({ template: {}, raw: '{}', pages: null, sourceCoverage })).toMatchObject({ sourceCoverage })
     expect(decodeSchemaDone({ template: {}, raw: '{}', pages: null })).toMatchObject({ sourceCoverage: null })
+  })
+
+  it("reads a generation's scalar field notes, none when the response has none, and fails loud on malformed ones", () => {
+    const fieldDescriptions = [{ path: ['items', 'name'], description: 'The item name.' }]
+    expect(decodeSchemaDone({ template: {}, fieldDescriptions, raw: '{}', pages: null })).toMatchObject({ fieldDescriptions })
+    expect(decodeSchemaDone({ template: {}, raw: '{}', pages: null })).toMatchObject({ fieldDescriptions: [] })
+    expect(() => decodeSchemaDone({ template: {}, fieldDescriptions: [{ path: [], description: 'x' }], raw: '{}', pages: null }))
+      .toThrow("generate_schema: invalid 'fieldDescriptions'")
   })
 })

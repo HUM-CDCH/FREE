@@ -1,0 +1,446 @@
+{
+  "generation": "20261129T211613.667977Z-04f49730",
+  "page": 9,
+  "size_pt": [
+    595.2755737304688,
+    841.8897705078125
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2755737304688,
+        841.8897705078125
+      ],
+      "crops": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "RIVERTON ARCHIVES / RESEARCH SERIES",
+      "html": "<p>RIVERTON ARCHIVES / RESEARCH SERIES</p>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "bbox_pt": [
+        48.0,
+        37.101999999999975,
+        279.0329999999999,
+        47.277000000000044
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Repeated reference entry. The Object ID identifies the same archival object.",
+      "html": "<p>Repeated reference entry. The Object ID identifies the same archival object.</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        82.82000000000005,
+        384.26,
+        92.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        82.82000000000005,
+        384.26,
+        92.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Survey object / OBJ-112874-001",
+      "html": "<p>Survey object / OBJ-112874-001</p>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        106.82000000000005,
+        199.18000000000006,
+        116.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        106.82000000000005,
+        199.18000000000006,
+        116.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Title: River register 1",
+      "html": "<p>Title: River register 1</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        134.82000000000005,
+        140.24,
+        144.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        134.82000000000005,
+        140.24,
+        144.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Recorded year: 1870",
+      "html": "<p>Recorded year: 1870</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        160.82000000000005,
+        141.38000000000002,
+        170.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        160.82000000000005,
+        141.38000000000002,
+        170.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Holding institution: Riverton Archive",
+      "html": "<p>Holding institution: Riverton Archive</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        186.82000000000005,
+        205.83000000000004,
+        196.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        186.82000000000005,
+        205.83000000000004,
+        196.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Archival box: B215",
+      "html": "<p>Archival box: B215</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        212.82000000000005,
+        131.37,
+        222.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        212.82000000000005,
+        131.37,
+        222.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: trade",
+      "html": "<p>Theme: trade</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        238.82000000000005,
+        107.47000000000001,
+        248.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        238.82000000000005,
+        107.47000000000001,
+        248.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: waterways",
+      "html": "<p>Theme: waterways</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        264.82000000000005,
+        131.91000000000003,
+        274.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        264.82000000000005,
+        131.91000000000003,
+        274.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample observations (counts)",
+      "html": "<p>Sample observations (counts)</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        290.82000000000005,
+        180.27000000000004,
+        300.07000000000005
+      ],
+      "bbox_pt": [
+        48.0,
+        290.82000000000005,
+        180.27000000000004,
+        300.07000000000005
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample ID\tCount\t\nS1\t42\t\nS2\t42",
+      "html": "<table><tbody><tr><th>Sample ID</th><th>Count</th></tr><tr><td>S1</td><td>42</td></tr><tr><td>S2</td><td>42</td></tr></tbody></table>",
+      "markdown": null,
+      "label": "Table",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        46.895134435517996,
+        310.94590121119995,
+        268.4265214806064,
+        384.1186657189449
+      ],
+      "bbox_pt": [
+        46.895134435517996,
+        310.94590121119995,
+        268.4265214806064,
+        384.1186657189449
+      ],
+      "extent": "block",
+      "table": {
+        "rows": 3,
+        "columns": 2,
+        "cells": [
+          {
+            "cell_id": "r0_c0",
+            "row": 0,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "column_header",
+            "text": "Sample ID",
+            "start": 0,
+            "end": 9,
+            "bbox_pt": [
+              56.0,
+              321.538,
+              99.515,
+              329.86300000000006
+            ]
+          },
+          {
+            "cell_id": "r0_c1",
+            "row": 0,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "column_header",
+            "text": "Count",
+            "start": 10,
+            "end": 15,
+            "bbox_pt": [
+              166.0,
+              321.538,
+              191.992,
+              329.86300000000006
+            ]
+          },
+          {
+            "cell_id": "r1_c0",
+            "row": 1,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "S1",
+            "start": 17,
+            "end": 19,
+            "bbox_pt": [
+              56.0,
+              346.53800000000007,
+              67.007,
+              354.86300000000006
+            ]
+          },
+          {
+            "cell_id": "r1_c1",
+            "row": 1,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "42",
+            "start": 20,
+            "end": 22,
+            "bbox_pt": [
+              166.0,
+              346.53800000000007,
+              176.00799999999998,
+              354.86300000000006
+            ]
+          },
+          {
+            "cell_id": "r2_c0",
+            "row": 2,
+            "column": 0,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "S2",
+            "start": 24,
+            "end": 26,
+            "bbox_pt": [
+              56.0,
+              370.53800000000007,
+              67.007,
+              378.86300000000006
+            ]
+          },
+          {
+            "cell_id": "r2_c1",
+            "row": 2,
+            "column": 1,
+            "rowspan": 1,
+            "colspan": 1,
+            "role": "data",
+            "text": "42",
+            "start": 27,
+            "end": 29,
+            "bbox_pt": [
+              166.0,
+              370.53800000000007,
+              176.00799999999998,
+              378.86300000000006
+            ]
+          }
+        ],
+        "producer": "docling"
+      }
+    },
+    {
+      "text": "Synthetic research material - no historical claims",
+      "html": "<p>Synthetic research material - no historical claims</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "bbox_pt": [
+        48.0,
+        806.1458,
+        219.60000000000005,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Page 9",
+      "html": "<p>Page 9</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": null,
+      "status": "ok",
+      "unit": 0,
+      "crop": null,
+      "bbox_px": [
+        521.9236,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "bbox_pt": [
+        521.9236,
+        806.1458,
+        547.2755999999999,
+        813.5458
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "## RIVERTON ARCHIVES / RESEARCH SERIES\n\nRepeated reference entry. The Object ID identifies the same archival object.\n\n## Survey object / OBJ-112874-001\n\nTitle: River register 1\n\nRecorded year: 1870\n\nHolding institution: Riverton Archive\n\nArchival box: B215\n\nTheme: trade\n\nTheme: waterways\n\nSample observations (counts)\n\n| Sample ID   |   Count |\n|-------------|---------|\n| S1          |      42 |\n| S2          |      42 |",
+  "complete": true,
+  "warnings": []
+}

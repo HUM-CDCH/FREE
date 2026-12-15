@@ -1,0 +1,53 @@
+{
+  "result_version": 5,
+  "generation": "20261129T211603.452252Z-20d9b233",
+  "digest": "038046a33d3d4f383d146b578d6081fe2a61ba1ce04f74896c7927c3ec00186d",
+  "fingerprint": "d0d4af245a5e7b8f2f140d96e78cdac0d40813fc9f21f70d782b9e46bb79aa04",
+  "recipe": {
+    "result_version": 5,
+    "source_sha256": "c35270a76049dd06fbd3260ad10a4ca16e0d096ea8941164e8d8e5a9ade90ba4",
+    "ingest_digest": null,
+    "transcriber": "native",
+    "model": null,
+    "repo": null,
+    "cut": "none",
+    "crop_dpi": null,
+    "layout_model": null,
+    "page_source": "pdf",
+    "pages_requested": null,
+    "max_image_size": null,
+    "max_output_tokens": null,
+    "record": null,
+    "versions": {
+      "docling": "2.127.0",
+      "surya-ocr": "0.22.1",
+      "pypdfium2": "5.13.0",
+      "pillow": "10.4.0"
+    },
+    "text_rules": 7
+  },
+  "source_name": "article-small.pdf",
+  "page_count": 2,
+  "effective": {
+    "max_size": null,
+    "scale": 1.0
+  },
+  "started": "2026-11-29T21:16:01.130696+00:00",
+  "seconds": 2.319377787876874,
+  "status": "success",
+  "incomplete": null,
+  "pages": {
+    "1": {
+      "sha256": "f1b8b9422b77aadec58a41a70a851bb7cd97e424a5f38107ae3cf66ae0dda1c3",
+      "complete": true
+    },
+    "2": {
+      "sha256": "9b87217b9a43272e4bc38d9a3fd5afb204299c50d34e4b9b5233459a3aa3b1d7",
+      "complete": true
+    }
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0
+  }
+}

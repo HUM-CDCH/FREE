@@ -27,16 +27,42 @@ FREE's normative product and safety contract is:
    canonical extraction path over the Project Context's source documents.
    Schema suggestion feeds this path; it is not a competing extraction mode.
 4. **Evidence and review.** Every populated extraction value is paired with
-   locatable source evidence or visibly marked ungrounded. Evidence doubts (the
-   value is not found in the linked passage, or it also appears in other
-   passages) are hints for the reviewer, not decisions: FREE derives no
-   confidence score from them, and only a researcher's decision approves a
-   value. Approve, reject and typed edit decisions are revisioned corrections
-   of stable saved values, saved in numbered Project decision versions; a
-   concurrent write reports a conflict instead of overwriting a newer
-   decision. Review is finalized only by an explicit action on one named
+   locatable source evidence or visibly marked ungrounded. A value not printed
+   as such in its linked Evidence is a hint for the reviewer, not a decision.
+   Repetition elsewhere does not make the linked passage uncertain. FREE derives
+   no confidence score from this hint, and only a researcher's decision approves a
+   value. Completed Article and Catalog extractions use the same two signals for Studio’s *Check first*
+   order. One identifies a model reading with uncertain output tokens. The other
+   identifies an unusual value among the same Field’s readings in this Extraction.
+   The token signal is calibrated for one instruction checkpoint only; it is
+   unavailable for readings by any other model, including the Qwen4 model of
+   `compose.qwen4.yaml`.
+   Studio also identifies a scalar both techniques could not assess. A local
+   model also compares a saved Catalog value with its linked Evidence and can
+   abstain if the Evidence or model input is unavailable.
+   Each reason belongs to its result snapshot and scalar path. An arriving
+   assessment preserves the researcher's open edit.
+   Approve, reject and typed edit decisions are revisioned corrections
+   of stable saved values, saved in numbered Project decision versions; a value
+   the extraction found nothing for can only be filled in, by an edit. An
+   individual table-cell approval belongs to its result snapshot and Decision
+   Version. The researcher can reopen it in another browser. Other cells keep
+   their own review state. One decision version can approve or undo several
+   named cells, each still an individual approval. A researcher can instead edit one
+   cell to their own value: the edit is that cell's decision, bound like an
+   approval; the reviewed value and its exports carry it, and undoing it restores
+   the extracted cell. A whole-table decision alone cannot establish
+   individual cell approvals. A concurrent write reports a conflict. Review is finalized only by an explicit action on one named
    result snapshot and decision version, never by saving a correction, and
-   finalizing never freezes the Extraction.
+   finalizing never freezes the Extraction. When an Article's source is read
+   in separate parts, a model call settles each place to the document's own
+   reading and keeps the list items that belong to the document; the value it
+   picks is a model value like any other, marked not checked, and every
+   dropped reading and item is kept in the run's issues. Readings it cannot
+   settle stay saved as a Value Disagreement: shown side by side, marked
+   not checked, with no winner; it is approved only by choosing one, a choice
+   or rejection holds only while the value and its readings stay the same, and
+   it is never exported as an unmarked blank or as a reading nobody chose.
 5. **Durable, versioned state.** Project Contexts, source documents and their
    representation revisions, schema revisions, extractions, and review decisions
    survive ordinary restarts. One Extraction record carries a run from admission
@@ -60,8 +86,31 @@ FREE's normative product and safety contract is:
    Model Choice and the Ingestion Model Choice. It also holds the account's
    Extraction Method Settings: per Extraction Strategy, how future Extractions
    run (the Model Configuration page's Advanced tab). Unset settings keep the
-   Parsing Service's defaults; saved settings never edit an Extraction Schema
-   and never hold a key. A Project Context uses its owner's configuration. The
+   service defaults. Article records the shared Studio and Parsing Service
+   default explicitly: the whole source, source selections in batches on supported instruction models,
+   and large checks in windows. The `source_spans` reader hydrates quoted, unrestricted verbatim record fields
+   from the selected OCR slices (LF between blocks), including in its bounded fallback. A foreign or ambiguous
+   address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
+   valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
+   spellings in `location.alternatives`) and preserves its raw text and offsets.
+   Unsupported dates remain ungrounded. New admissions split an oversized document-metadata schema into field batches.
+   An oversized source or single field is read over whole passage windows. With the new default, a record field explicitly marked
+   `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
+   only after a separate check against its cited premises. Numeric record fields may declare a binary `calculation`.
+   On input overflow the new reader collects premises for top-level derived scalars while reading the ordinary windows.
+   Every window must answer and the cited blocks must belong to their offered windows. Conclusions requiring exhaustive coverage
+   cannot be inferred from that selection. Two independent selections must agree on the printed operands of a declared calculation,
+   then FREE computes the exact result. Unavailable premises leave the value
+   absent. Previously admitted Article methods retain their original reader. Null Article
+   settings and retired Article keys are refused. Unified Catalog accepts only
+   defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin entry version 12,
+   using the quoted reader with cross-page aligned table-row continuation across non-empty trailing columns,
+   page furniture/folios, and repeated headers, plus unique-key row fallback. An existing selection without an
+   entry pin keeps version 9, and selections pinned to version 10 or 11 keep their admitted readers.
+   In version 11, instruction models may identify a quoted verbatim field by its source spans. The service
+   materializes the exact canonical slices, joined by LF across blocks. In versions 10, 11, and 12, a direct field
+   of a list item with an identifiable table row stays a proposal if its quote lies in a sibling row. Saved settings never edit an
+   Extraction Schema and never hold a key. A Project Context uses its owner's configuration. The
    Model Configuration page supports Ollama, OpenAI, Anthropic, Google, vLLM
    and OpenAI-compatible connections. A researcher's API keys stay in their
    own browser; Studio holds a copy only in memory while it needs one, and
@@ -83,10 +132,37 @@ FREE's normative product and safety contract is:
    whenever it is saved, so there is no reset.
 8. **Safe startup.** Authored forward migrations finish before Studio becomes
    ready, both for a fresh database and an already-migrated one. Studio's
-   entrypoint then creates the Parsing Service's restricted database role and
-   schema, and each process migrates its own DBOS system schema (`dbos`,
-   `kei_dbos`) when it launches. Normal startup never resets the database or
+   entrypoint runs them as the administrative role, then prepares the Parsing
+   Service's restricted role and schema, Studio's runtime role, and Studio's
+   separate Parsing Service queue role. Studio starts without the administrative
+   or worker credential. Each process
+   migrates its own DBOS system schema (`dbos`, `kei_dbos`) when it launches. Normal startup never resets the database or
    seeds an account, Project Context, provider, route, or credential.
+   Before dropping obsolete columns and tables, the legacy-retirement
+   migration requires operators to drain queued and running Extractions. It
+   removes retired controls from account preferences and compatible Article
+   pins. These Article Extractions retain their results, corrections and
+   selection digests. A later data migration removes the same retired controls
+   from their resolved options and resolved configuration, whose digest it
+   recomputes, so Resume and Retry use the existing Producing Input Selection.
+   A researcher can adopt a new selection by changing and applying inputs.
+   The migration deletes Batch Extractions with unsupported method pins
+   and every member of those batches. It deletes an Extraction if its
+   requested settings or any Producing Input Selection has an unsupported
+   method pin. It also deletes sampled and pre-durable Extractions. These
+   deletions remove the associated results, corrections, and runtime state.
+   If incompatible stored shapes remain, the migration fails and rolls back
+   the cleanup. Resolve incompatible development data or use the guarded
+   local `pnpm db:reset` before retrying. Production is never reset.
+   When Unified Catalog defaults 12 replaced defaults 11, a data migration
+   moved the stored method pins of existing Catalog Extractions to 12: the
+   requested settings of Extractions and Batch Extractions, each Producing
+   Input Selection's method and resolved options, and each resolved
+   configuration with its digest. It also requires drained Extractions.
+   Results, corrections, saved snapshots, plans and call captures are
+   unchanged, so the execution record of a saved result still names defaults
+   11. Resume and Retry use the existing Producing Input Selection under
+   defaults 12.
 9. **Proxy parity.** Production runs behind the host-managed nginx or the
    bundled nginx container; local uses containerized nginx. All render the
    same version-controlled proxy fragment for `/free` routing, forwarded
@@ -111,20 +187,35 @@ deployment paths, and speculative extensibility.
   fragment from the same template local nginx consumes.
 - `packages/db` enforces the reset and disposable-test target restrictions
   before opening an administrative connection.
-- Session cookies are signed; API writes are origin-checked; uploads are
-  validated (`application/pdf`, magic bytes, 100 MiB cap).
+- Only migrations and role preparation use the administrative `postgres`
+  role. Studio and the evaluation watcher connect as `free_studio`, which
+  reads and writes FREE's data but cannot create databases or roles, create
+  schemas in FREE's database, change the migrated schemas or act as another
+  role (role preparation does not change privileges the role may hold on other
+  databases in the same PostgreSQL server); it owns only Studio's
+  `dbos` schema. The Parsing Service's `kei` owns only `kei_dbos` and calls
+  only its allowlisted coordination routines. Studio's separate `free_kei_queue`
+  login submits, reads, cancels and deletes workflows in `kei_dbos`. It owns no
+  objects and has no privileges on research data, Extraction coordination, or
+  Studio's workflow history. `free_studio` has no access to `kei_dbos`.
+- Session cookies are signed, and logout saves the session's sign-out in
+  PostgreSQL so a copy of the cookie is refused until it would have expired,
+  also after a restart; a logout the database cannot save signs the browser
+  out and says the sign-out was not recorded. API writes are origin-checked;
+  uploads are validated (`application/pdf`, magic bytes, 100 MiB cap).
 
 ## Verification
 
 `pnpm test` is the fast tier: it needs no running stack, PostgreSQL, browser
 or model. A tier that mutates data touches only disposable targets: the
 guarded `free_test_*` databases, or a stack it creates and removes itself.
-GitHub's `verify` workflow runs `pnpm test:ci` on pull requests into and
-pushes to `main` with `FREE_SKIP_PYTHON=1`, because the Parsing Service's CUDA PyTorch
-wheels do not fit the hosted runner. CI therefore skips the Parsing Service
-tiers, `test:service` and the Python-backed durable lifecycle and recovery
-checks, which full-host verification (`pnpm test:all`) must run;
-`test:live-model` and `test:system` stay outside both. The
+GitHub's `verify` workflow runs `pnpm test:ci` (the whole of `pnpm test:all`:
+the Parsing Service tiers, `test:service` and the Python-backed durable
+lifecycle and recovery checks included, on PyTorch's CPU wheels) on pull
+requests into, pushes to and merge queues for `main`, and nowhere else. `dev`
+has no automatic CI: contributors run typecheck, lint, `pnpm test:unit` and
+the tiers their change touches locally before review. `test:live-model` and
+`test:system` stay outside CI. The
 [local development runbook](operations/local-development.md#verification)
 lists every tier with its prerequisites.
 
@@ -139,32 +230,73 @@ transaction, or none of them. The Parsing Service's worker runs each attempt
 calls only the deployment's extraction models; Model Connections, Capability
 Routes and researchers' keys never reach it. An Extraction has no overall
 deadline; each chat model call times out after waiting `KEI_EXTRACT_TIMEOUT`
-seconds for its reply, or for the next piece of a streamed discovery reply.
+seconds for its reply, or for the next piece of a streamed discovery or structured field reply. During a streamed field call, Studio shows growing text and marks each completed field in a read-only preview. Review and export use published snapshots.
 
-Admission pins the method the start view showed
+A deployment may select the Codex CLI ([ADR 0021](adr/0021-deployment-owned-codex-extraction.md)) for both extraction roles using its own operator login, with no researcher
+key or Model Connection entering the worker. It uses the same admission, captures, checkpoints, evidence and
+review path. Codex calls are ephemeral and tool-free; compaction fails the call. Since Codex exposes usage only
+after inference, its versioned conservative byte-budget policy is explicitly recorded instead of claiming exact
+preflight tokenization. Returned input and output usage must fit the saved reservations before values are accepted;
+the output reserve is verified after inference, not a provider-enforced generation cap. vLLM keeps exact preflight
+counts and the existing mismatch refusal.
+
+A deployment may instead select Claude Code ([ADR 0025](adr/0025-deployment-owned-claude-code-extraction.md)) on the
+same terms, with its operator token and its own versioned budget policy. Each call runs in an isolated, empty home
+with only its structured-output tool; a call that uses any other tool, compacts, or reaches any model other than the
+selected one fails.
+
+Admission pins the method a start submits: what a batch start view showed, or
+the saved method single Run reads after saving the schema
 ([ADR 0015](adr/0015-extraction-method-pinned-at-admission.md)). It starts
 nothing and answers 409 for a method the account has changed since
 (`method_changed`), a Schema Revision with no Record Scope
-(`record_scope_required`), or a strategy that contradicts it
-(`record_scope_mismatch`). A repeated request replays what it admitted; the
-same identity with a different request is a conflict. The Parsing Service
-refuses a document-scope result that is not exactly one record.
+(`record_scope_required`), a strategy that contradicts it
+(`record_scope_mismatch`). Catalog uses the unified method for every new single
+and batch start. A single start is also refused while the newest
+Extraction on its Source Representation, a Batch Extraction member included,
+is neither Completed nor Stopped (`extraction_in_progress`, naming it;
+[ADR 0020](adr/0020-one-unfinished-extraction-per-source-representation.md)).
+A repeated request replays what it admitted; the same identity with a
+different request is a conflict. The Parsing Service refuses a document-scope
+result that is not exactly one record.
 
 Pause drains admitted calls and saves their output before the Extraction
 becomes Paused; Stop is terminal and keeps saved values and corrections; Retry
-continues a failed Extraction with its saved work. Revised inputs are saved as
-a separate selection and adopted only at a drained boundary. A Resume
-requested while the Extraction is pausing runs once it has drained, unless a
-later edit cancels it.
+continues a failed Extraction with its saved work and may repeat the same model
+failure. After failure, Change inputs can save and apply an available instruction
+model for fields before Resume: it handles remaining work and re-reads provisional
+records while saved values, Evidence and producing inputs remain historical. A
+different model does not guarantee complete lists. Pause and Stop are refused
+once an Extraction is complete. Revised inputs are saved as a separate
+selection and adopted only at a drained boundary. Studio offers no Resume
+while an Extraction is pausing; a Resume an API client sends meanwhile runs
+once it has drained, unless a later Pause, Stop, input edit, Apply changes or
+Discard changes cancels it.
 
 A researcher's active edits can guide the Project's later admitted calls other
-than record-boundary discovery, wherever their field keeps its meaning, with
-optional Evidence from the correction's own source. An incompatible correction
+than record-boundary discovery and the independent verification of derived Article
+answers, wherever their field keeps its meaning, with optional Evidence from the
+correction's own source. An incompatible correction
 stays saved but never enters the consuming target's context, and FREE
 classifies no guidance conflicts automatically. Each Batch Extraction member
 is its own Extraction, with its own result snapshots and finalized reviews;
-it stays openable and exportable when paused, failed or stopped, and there is
-no batch-wide review grid.
+it stays openable and exportable when paused, failed or stopped. A Batch
+Extraction's review grid shows side by side the latest values of each member
+that has saved some and has completed once or is paused, stopped or failed;
+each decision there is a correction of one value, and each member's
+review is finalized on its own (ADR 0030). A spreadsheet export follows each field
+that has a Value Disagreement with a review column and an alternatives column;
+XLSX also lists each alternative and where it was read on a Disagreements
+sheet, and JSON lists each disagreement beside `records` and `document` in a
+`disagreements` array with its review status, typed alternatives and where each
+was read. The array is omitted when there are no Value Disagreements. Each entry's
+`record` is a zero-based index into `records` or `null` for `document`. In that
+object, `field` is the exported property name and `path` gives the sequence of
+JSON property names relative to that field. For example, `["a.b"]` addresses the
+literal key `a.b`, `["a", "b"]` addresses the key `b` inside `a`, and `[]`
+addresses the entire field value. `part` is a dotted display label. An internal
+path that cannot be resolved against the producing schema fails the JSON export.
+Typed columns and JSON fields stay typed. Individually approved and edited table cells appear on the XLSX `Evidence` sheet alongside their parent field rows, including fields with a Value Disagreement (unless the whole parent field is edited or rejected). A manually edited cell retains its extracted anchors in the extracted-evidence column. Finalizing a review immediately refreshes the live Results view and any subsequent exports without requiring a page reload.
 
 ## Pipeline reference
 
@@ -177,12 +309,19 @@ Neither model keys nor document content enter Studio's workflow inputs.
 
 Schemas pass different validation boundaries, not equivalent validators:
 [`parseSchemaDefinition`](../packages/extraction/src/schema.ts) accepts an
-editable TypeScript tree (including zero fields); batch suggestions
-additionally use `parseBatchSuggestionDefinition` to forbid repeated sibling
-field names. At execution, Python
+editable TypeScript tree (including zero fields) and validates top-level-only
+rules (`valueSource`, and at most one non-boolean scalar `recordIdentity`
+field without `valueSource`); batch suggestions additionally use
+`parseBatchSuggestionDefinition` to forbid repeated sibling field names. At
+execution, Python
 [`Schema`](../apps/parsing_service/src/kei_exp/kie/extract/schema.py) requires
-at least one field and unique sibling names and builds strict call schemas;
+at least one field, unique sibling names, and the same `valueSource` /
+`recordIdentity` placement and type constraints, and builds strict call schemas.
 [`durableValueSchema`](../packages/extraction/src/durable-contract.ts)
-validates each saved value and its producer Evidence. Historical Schema
-Revisions remain pinned, readable research records, not retroactively
+validates the saved value envelope, including identities, the producing schema
+node, grounding and processing state, disagreement structure, check judgments,
+and producer Evidence. In PostgreSQL, `extraction_runtime.publish_snapshot`
+uses `valid_value` and `valid_disagreement` to validate `modelValue` and
+disagreement alternatives recursively against the producing schema node.
+Historical Schema Revisions remain pinned, readable research records, not retroactively
 revalidated or rewritten to match a later executable-input rule.

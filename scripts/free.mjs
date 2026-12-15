@@ -279,7 +279,7 @@ function printReady(profile) {
       console.log(`  phone trust: install the mkcert root CA from ${caroot.stdout.trim()}`)
   }
   console.log('Press Ctrl+C to stop the stack.\n')
-  console.log('Phoenix model-call traces: http://localhost:6006 (loopback only).')
+  console.log(`Phoenix model-call traces: http://localhost:${process.env.FREE_PHOENIX_PORT || 6006} (loopback only).`)
 }
 
 function loadDotEnv() {
@@ -360,29 +360,45 @@ export function loadLocalEntraEnvironment(
 
 export function parsingGpuComposeArguments(environment = process.env, execute = run) {
   const mode = environment.FREE_GPU || 'auto'
-  if (!['auto', 'off', 'required'].includes(mode))
-    throw new Error('FREE_GPU must be auto, off, or required.')
+  if (!['auto', 'off', 'required', 'shared'].includes(mode))
+    throw new Error('FREE_GPU must be auto, off, required, or shared.')
+  const provider = { 'codex-cli': 'Codex', 'claude-code': 'Claude Code' }[environment.KEI_EXTRACT_PROVIDER]
+  if (provider && mode !== 'off')
+    throw new Error(`${provider} extraction requires FREE_GPU=off. Configure an external OCR server through a Compose overlay for scans.`)
   if (mode === 'off') return []
+  if (mode === 'shared') {
+    console.log('Models: using the model servers another stack shares on the free-models network.')
+    return ['-f', 'compose.use-models.yaml']
+  }
   const probe = execute('docker', [
     'run', '--rm', '--gpus', 'all',
     'ubuntu:24.04', 'nvidia-smi', '-L',
   ], { capture: true, allowFailure: true, timeout: 60_000 })
   if (probe.status === 0 && /GPU \d+:/.test(probe.stdout ?? '')) {
     console.log('Models: NVIDIA GPU available; starting the OCR and extraction vLLM servers.')
-    return ['-f', 'compose.gpu.yaml']
+    const files = ['-f', 'compose.gpu.yaml']
+    if (environment.KEI_OCR_MODEL === 'granite_docling_v2_2b')
+      files.push('-f', 'compose.granite-docling.yaml')
+    return files
   }
   if (mode === 'required')
     throw new Error(`GPU access was required but Docker GPU access failed: ${probe.stderr || probe.error || 'no GPU found'}`)
-  console.log('Models: Docker GPU unavailable; native PDFs are available. Scanned PDFs and extraction require the GPU model servers. ' +
+  console.log('Docker GPU unavailable. PDFs with fully readable native text can still be parsed. Scans require an OCR server. ' +
     (probe.stderr?.trim() || probe.error?.message || 'No NVIDIA GPU found.'))
   return []
 }
 
-export function developmentComposeFiles(profile) {
+// A deployment-owned CLI login replaces the extraction model servers.
+function extractionComposeFiles(environment) {
+  return { 'codex-cli': ['compose.codex.yaml'], 'claude-code': ['compose.claude.yaml'] }[environment.KEI_EXTRACT_PROVIDER] ?? []
+}
+
+export function developmentComposeFiles(profile, environment = process.env) {
   return [
     'compose.yaml',
     'compose.override.yaml',
     ...(profile.entra ? ['compose.entra.yaml'] : []),
+    ...extractionComposeFiles(environment),
   ]
 }
 
@@ -428,6 +444,9 @@ export function developmentComposeEnvironment(
     FREE_POSTGRES_PASSWORD: 'postgres',
     // Studio's entrypoint creates kei's role with it; kei's worker connects with it.
     FREE_KEI_POSTGRES_PASSWORD: 'kei-development',
+    // Studio's restricted runtime role, which its entrypoint creates; Studio and the watcher connect with it.
+    FREE_STUDIO_POSTGRES_PASSWORD: 'studio-development',
+    FREE_KEI_QUEUE_POSTGRES_PASSWORD: 'kei-queue-development',
     FREE_SESSION_SECRET: sessionSecret,
     STUDIO_BASE_PATH: '/free',
     STUDIO_ORIGIN: profile.origin,
@@ -451,12 +470,23 @@ function awaitChild(child) {
 }
 
 // Build failures leave the current deployment serving. Once images exist,
-// quiesce both schema consumers before Compose runs the migration dependency.
+// quiesce the schema consumers before Compose runs the migration dependency.
+// The services waiting for a healthy Studio stop with it, so `up` starts them
+// again only after the migrated replacement: an nginx container (development's,
+// or the bundled one) resolves Studio's address when it starts, and the
+// evaluation watcher reads the schema. The stop always selects the evaluation
+// profile: Compose stops only services of the profiles it loaded, and `up`
+// leaves a watcher an earlier evaluation-enabled start left running, so
+// disabling evaluation must still stop it. With no watcher it stops nothing.
 export async function startComposeStack(upArguments, environment, start = spawn) {
   const compose = upArguments.slice(0, upArguments.indexOf('up'))
+  const nginxContainer = compose.includes('compose.override.yaml') || compose.includes('compose.nginx.yaml')
+  const evaluation = compose.some((argument, index) => compose[index - 1] === '--profile' && argument === 'eval')
   for (const args of [
     [...compose, 'build'],
-    [...compose, 'stop', '--timeout', '60', 'studio', 'parsing_service', 'parsing_worker'],
+    [...(evaluation ? compose : ['compose', '--profile', 'eval', ...compose.slice(1)]),
+      'stop', '--timeout', '60', 'studio', 'parsing_service', 'parsing_worker',
+      ...(nginxContainer ? ['nginx'] : []), 'eval_watcher'],
     upArguments,
   ]) {
     const status = await awaitChild(start('docker', args, {
@@ -553,7 +583,7 @@ export function validateProductionEnvironment(
 
   appendSharedIssue('FREE_SESSION_SECRET')
 
-  for (const field of ['FREE_POSTGRES_PASSWORD', 'FREE_KEI_POSTGRES_PASSWORD']) {
+  for (const field of ['FREE_POSTGRES_PASSWORD', 'FREE_KEI_POSTGRES_PASSWORD', 'FREE_STUDIO_POSTGRES_PASSWORD', 'FREE_KEI_QUEUE_POSTGRES_PASSWORD']) {
     const password = environment[field]
     if (password === undefined || password === '')
       errors.push(`${field} is required in .env.`)
@@ -597,6 +627,7 @@ export function productionComposeFiles(environment) {
     'compose.yaml',
     'compose.prod.yaml',
     ...(environment.FREE_NGINX === 'container' ? ['compose.nginx.yaml'] : []),
+    ...extractionComposeFiles(environment),
   ]
 }
 
@@ -727,7 +758,7 @@ async function productionMain(args) {
   } catch (error) {
     console.warn(`Could not report image revisions: ${error.message}`)
   }
-  console.log('Phoenix model-call traces: http://localhost:6006 (loopback only).')
+  console.log(`Phoenix model-call traces: http://localhost:${environment.FREE_PHOENIX_PORT || 6006} (loopback only).`)
   if (!hostNginx) {
     console.log(`
 The services started and configured health checks passed; the bundled nginx terminates TLS.

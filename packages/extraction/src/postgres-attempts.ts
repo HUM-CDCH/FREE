@@ -8,7 +8,7 @@
 import type { DatabaseOrm } from 'db'
 import { z } from 'zod'
 import { durableHeadSchema, durableStatus, durableValueSchema, type DurableHead } from './durable-contract.js'
-import { modelChoice, recordedSettings } from './extraction-method.js'
+import { modelChoice, storedSettings } from './extraction-method.js'
 import type {
   DocumentExtractionsSnapshot,
   ExtractionAttemptSnapshot,
@@ -21,7 +21,7 @@ import type {
 export function readAttemptRows(orm: DatabaseOrm, extractionIds: readonly string[]) {
   return orm.public.Extraction.where((row) => row.id.in([...extractionIds]))
     .select(
-      'id', 'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'strategy', 'catalogRecipe',
+      'id', 'sourceDocumentId', 'sourceRepresentationRevisionId', 'schemaRevisionId', 'strategy',
       'requestedModels', 'requestedSettings', 'batchExtractionId', 'createdAt',
     )
     .all()
@@ -38,6 +38,8 @@ export type DerivedAttempt = Readonly<{
   completed: boolean
   /** Whether its current result cut holds saved values to review. */
   reviewable: boolean
+  /** How many values its current result cut found nothing for (`absent`): where a review is likely to find most to do. */
+  missing: number
   /** A finalization of its current cut whose values share one producing schema (guided pilot progress). */
   currentReview: (FinalizedReview & Readonly<{ schemaRevisionId: string }>) | null
 }>
@@ -59,7 +61,7 @@ const summaryValuesSchema = z.array(z.object({
  * producing schema. Historical or mixed-schema reviews never unlock an
  * adopted revision. */
 export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<string, DurableHead>) {
-  const summaries = new Map<string, { reviewable: boolean; review: DerivedAttempt['currentReview']; finalizedReview: FinalizedReview | null }>()
+  const summaries = new Map<string, { reviewable: boolean; missing: number; review: DerivedAttempt['currentReview']; finalizedReview: FinalizedReview | null }>()
   if (heads.size === 0) return summaries
   const finalizations = await orm.extraction_runtime.Finalization.where(row => row.extractionId.in([...heads.keys()]))
     .select('extractionId', 'snapshotVersion', 'feedbackVersion', 'createdAt').orderBy(row => row.createdAt.desc()).all()
@@ -73,7 +75,7 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
   // poll never queues one pool checkout per member, and never reads historical snapshot payloads.
   const groups = new Map<number, string[]>()
   for (const head of heads.values()) {
-    summaries.set(head.id, { reviewable: false, review: null, finalizedReview: latest.get(head.id) ?? null })
+    summaries.set(head.id, { reviewable: false, missing: 0, review: null, finalizedReview: latest.get(head.id) ?? null })
     if (head.snapshotVersion === 0) continue
     const group = groups.get(head.snapshotVersion) ?? []
     group.push(head.id)
@@ -83,9 +85,11 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
     const snapshots = await orm.extraction_runtime.Snapshot.where(row => row.extractionId.in(ids))
       .where({ version }).select('extractionId', 'values').all()
     for (const snapshot of snapshots) {
-      const values = summaryValuesSchema.parse(snapshot.values).filter(value => value.processing === 'saved')
+      const all = summaryValuesSchema.parse(snapshot.values)
+      const values = all.filter(value => value.processing === 'saved')
       const summary = summaries.get(snapshot.extractionId)!
       summary.reviewable = values.length > 0
+      summary.missing = all.filter(value => value.processing === 'absent').length
       const schemaRevisionId = values[0]?.schemaRevisionId, finalized = current.get(snapshot.extractionId)
       if (schemaRevisionId && finalized && values.every(value => value.schemaRevisionId === schemaRevisionId))
         summary.review = { ...finalized, schemaRevisionId }
@@ -113,6 +117,7 @@ export async function deriveAttempts(
       finalizedReview: summaries.get(row.id)?.finalizedReview ?? null,
       completed: head.acknowledgement === 'COMPLETED' || completed.has(row.id),
       reviewable: summaries.get(row.id)?.reviewable ?? false,
+      missing: summaries.get(row.id)?.missing ?? 0,
       currentReview: summaries.get(row.id)?.review ?? null,
     })
   }
@@ -141,9 +146,8 @@ export async function attemptSnapshot(orm: DatabaseOrm, attempt: DerivedAttempt)
     extractionSchemaId: schema.extractionSchemaId,
     schemaRevisionNumber: schema.revisionNumber,
     strategy: row.strategy as ExtractionStrategy,
-    catalogRecipe: row.catalogRecipe,
     requestedModels: modelChoice(row.requestedModels),
-    requestedSettings: recordedSettings(row.requestedSettings, row.strategy as ExtractionStrategy, row.catalogRecipe),
+    requestedSettings: storedSettings(row.requestedSettings, row.strategy as ExtractionStrategy),
     batchExtractionId: row.batchExtractionId,
     createdAt: row.createdAt,
     executionStatus: durableStatus(attempt.head),
@@ -163,18 +167,28 @@ async function loadAttempts(
   return attempts
 }
 
+/** Every durable Extraction of the document, interactive or a batch member, in any lifecycle state, newest first, with
+ *  the heads. The first on the current Source Representation is the one the document opens on, and admission refuses
+ *  a single run while it is unfinished (ADR 0020). */
+export async function documentAttempts(orm: DatabaseOrm, sourceDocumentId: string): Promise<{
+  heads: ReadonlyMap<string, DurableHead>
+  candidates: { id: string; sourceRepresentationRevisionId: string; createdAt: Date }[]
+}> {
+  const rows = await orm.public.Extraction.where({ sourceDocumentId })
+    .select('id', 'sourceRepresentationRevisionId', 'createdAt')
+    .all()
+  const heads = await readRuntimeHeads(orm, rows.map(row => row.id))
+  const candidates = rows.filter(row => heads.has(row.id))
+    .sort((left, right) =>
+      right.createdAt.getTime() - left.createdAt.getTime() || right.id.localeCompare(left.id))
+  return { heads, candidates }
+}
+
 export async function loadDocumentExtractions(
   orm: DatabaseOrm,
   input: ReadDocumentExtractionsInput,
 ): Promise<DocumentExtractionsSnapshot | null> {
-  const rows = await orm.public.Extraction.where({ sourceDocumentId: input.sourceDocumentId })
-    .select('id', 'sourceRepresentationRevisionId', 'createdAt')
-    .all()
-  const heads = await readRuntimeHeads(orm, rows.map(row => row.id))
-  // Every durable Extraction of the document, interactive or a batch member, in any lifecycle state.
-  const candidates = rows.filter(row => heads.has(row.id))
-    .sort((left, right) =>
-      right.createdAt.getTime() - left.createdAt.getTime() || right.id.localeCompare(left.id))
+  const { heads, candidates } = await documentAttempts(orm, input.sourceDocumentId)
   const currentRepresentationId = (await orm.public.SourceRepresentationRevision.where({
     sourceDocumentId: input.sourceDocumentId,
   }).select('id').orderBy([

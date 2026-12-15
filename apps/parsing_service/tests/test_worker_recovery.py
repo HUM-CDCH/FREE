@@ -154,15 +154,16 @@ def test_a_terminated_worker_exits_before_its_slot_is_free_and_its_conversion_is
     kei_helper.until(lambda: (paths["control"] / "started-1").exists(), 120, "the conversion's native call")
     assert not slot_is_free(lock)
     first.terminate()  # the native call is still waiting for `release`, which never comes
-    free_while_running = 0
     deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        free = slot_is_free(lock)  # asked first: a process that exits in between is not counted as running
-        if first.process.poll() is not None:
+    while time.monotonic() < deadline and first.process.poll() is None:
+        if slot_is_free(lock):
+            # Linux can release the flock before the exiting worker is reapable.
+            try:
+                first.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the slot was free while the terminated worker still ran")
             break
-        free_while_running += free
         time.sleep(0.01)
-    assert free_while_running == 0, "the slot was free while the terminated worker still ran"
     assert first.process.returncode == 0, "".join(first.log)  # it exited, its step still in its native call
     assert slot_is_free(lock)
     assert kei().client.retrieve_workflow(workflow_id).get_status().status == "PENDING"  # nothing recorded after destroy

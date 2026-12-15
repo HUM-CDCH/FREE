@@ -11,7 +11,7 @@ The experiment runner calls the same strategy implementations through
 flowchart LR
   C[Verified canonical passages] --> R{Strategy}
   R --> A[Article: one document root per value context]
-  R --> G[Catalog: entry discovery or recipe segmentation]
+  R --> G[Catalog: unified record discovery]
   A --> V[Record values]
   G --> V
   V --> Q[Grounding and proposals]
@@ -22,41 +22,49 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| `kie/passages.py` | Verify canonical files and expose stable passages/tables; shared with the recipe stages, outside `kie/extract/`. |
-| `run.py` | Load the evidence, check its generation and hand it to the implementation the options choose; the strategies share one call shape. Return the assembled result. |
+| `kie/passages.py` | Verify canonical files and expose stable passages/tables; outside `kie/extract/`. |
+| `run.py` | Load the evidence, check its generation and hand it to the implementation the options choose; the strategies share one call shape. Place the result's value marks (`value_mark.py`) and return the assembled result. |
 | `rendering.py` | Expose block types and table cell spans to the model while retaining exact canonical text. |
 | `spans.py` | Offer exact generation-scoped source ranges and intact canonical cells for compact grounding decisions. |
-| `routing.py` | Map reconciled values to reply origins and order whole verification units with exhaustive unresolved fallback. |
+| `routing.py` | Map assembled values to their actual reply occurrences and order whole verification units with exhaustive unresolved fallback. |
 | `method.py` | Validate explicit experimental choices; enforce the Article context ceiling. |
 | `contexts.py` | Partition whole passages or structural groups with disjoint primary ownership, inherited heading context and optional overlap; assemble or reconcile values without hiding scalar conflicts. |
-| `selection.py` | Select whole value contexts from inventory support, adjacent qualifiers and schema relevance; expose omitted units. |
-| `article.py` | The Article implementation: the document's one root read from each value context, assembled across contexts and grounded. The service path sends no inventory request but counts `inventory_request` to size bounded contexts; research replays still use the inventory functions. |
-| `catalog.py` | The version 1 Catalog implementation: generic record discovery and one call per record slice. |
-| `assembly.py` | What Article and the version 1 Catalog share: document values over contexts, policy, scheduling and routing of fixed record values through `grounding.technique` (shared with grounding-only experiments), and the version 1 artifact with its fingerprint and prompt version. |
-| `stages.py` | The shared value prompts (guardrail, schema instruction, labelled passages), document and record value requests and their conformance, value helpers, and the record merge. |
+| `article.py` | The Article implementation: the document's one root read from each value context, assembled across contexts, resolved when split, and grounded. Bounded contexts are sized against the document-value request. |
+| `resolution.py` | Resolve split-source Article readings and filter assembled list occurrences; retain disagreements and assembled items when resolution fails or is unsure. |
+| `assembly.py` | Article's document values over contexts, policy, scheduling and routing of fixed record values through `grounding.technique` (shared with grounding-only experiments), and the version 1 artifact with its fingerprint and prompt version. |
+| `stages.py` | Article's value prompts (guardrail, schema instruction), the document and record value requests and their conformance, value helpers, and the record merge. |
 | `schema.py` | The extraction schema as Studio's editor writes it: the strict reply schema, the field notes a prompt lists, `conform`, and evidence-policy resolution. |
 | `calls.py` | Extraction call execution: `complete` routes a finished request to its role's model, admits it against the served context when counted, invokes the adapter, reads the reply and records every attempt as a `Call`. The only way an extraction stage reaches a model. |
 | `llm.py` | The protocol adapters `OpenAIChat` and `NuExtractChat` (request construction, the one explicit unsupported-format fallback, the HTTP call) and `parse_json`. |
 | `gliformer.py` | Native GLiFormer fields over discovered entries, with no chat emulation or value repair. |
 | `models.py` | The deployment's extraction models, their permitted roles and defaults, a run's choice, and `ROLE`/`Router`: which role and chat serve each stage. |
 | `tokens.py` | Count requests on the serving endpoint's `/tokenize` and read its context size. |
-| `grounding.py` | Ground version 1 Catalog and Article values in their passages. The `semantic`, `quoted`, `spans` and `off` techniques share one call shape; `technique` maps `article.grounding` (omitted: `semantic`) to one, and `assembly.py` calls it without knowing which. |
-| `grounded.py` | The recipe Catalog implementation: entry extraction under the token budget, the merge of an entry's windows and conflict arbitration. |
-| `acceptance.py` | Decide, without a model, whether a recipe Catalog candidate is accepted, proposed or rejected: its value typed, its quote in the entry, a recipe key introducing it; the candidate reply schemas. |
+| `grounding.py` | Ground Article values in their passages. The `semantic`, `quoted`, `spans` and `off` techniques share one call shape; `technique` maps `article.grounding` (omitted: `semantic`) to one, and `assembly.py` calls it without knowing which. |
+| `acceptance.py` | Type Catalog values to their fields. |
+| `value_mark.py` | Place a linked value's printing on the run's own `input.pdf` (ADR 0031): pdfium's characters under the anchor's box, matched only where the value and its surroundings print once, one box per printed line; on a block the OCR model read, only where the rendered page image confirms its text layer. The one read of the PDF in extraction. |
 | `locate.py` | Locate a quoted value in a block's own text as raw code-point spans, matching on a normalised view that maps back to raw offsets. |
-| `windows.py` | Cut an oversized recipe Catalog entry into consecutive windows whose request fits the budget, with optional one-line overlap. |
-| `catalog_result.py` | Shape recipe Catalog outcomes into records, evidence links (table cells, glossary normalization) and review items. |
-| `unified.py` | The unified Catalog, result version 3: per-stage budgets resolved from the served context, record discovery, then each entry's extraction, verification and arbitration. |
+| `windows.py` | Partition Catalog source Units into counted windows with optional overlap. |
+| `catalog_result.py` | Place values and expose common canonical spans and cell Evidence. |
+| `unified.py` | The unified Catalog, result version 3: per-stage budgets resolved from the served context, record discovery, then each entry's extraction, an independent reading of each value inherited from a heading, and arbitration. |
 | `discovery.py` | The unified Catalog's source units, counted windows and record discovery with its source ledger. |
 | `durable.py` | Plan and capture calls for every method: planning runs the algorithms against committed call outputs, and an unexecuted request yields to the durable workflow instead of reaching a provider. |
 | `captured_provider.py` | Send a captured request's saved HTTP body without recomposition. |
-| `retained.py` | Validate typed values, bind stable record and field identities and publish retained snapshots, always from validated stage objects, never debug files. |
-| `experiments/extraction/` | Register inputs/comparisons, capture and resume calls, and analyze completed cells. Never imported by serving code. |
+| `retained.py` | Bind validated stage values to stable record and field identities and publish retained snapshots. |
+| `experiments/extraction/` | Register inputs/comparisons, capture and resume calls, and analyze completed cells. |
 
 These are ordinary Python functions. There is no plugin graph or separate
 service per stage. Strategy differences reflect source structure: an Article is
 one document-level object read across the whole source; Catalog entries own
 contiguous source spans.
+
+Article assembly keeps each list item's contributing positions in its conformed
+readings alongside its value. Equal items in separate source contexts keep separate origins; an
+overlap join keeps only the positions that contributed that occurrence. Resolution
+filters these assembled items and moves their origins and overlap diagnostics to
+the retained positions. Nested list positions remain part of their enclosing item. Grounding checks those
+origins first and still searches all remaining contexts when unsupported. An
+origin identifies where a value was read; the verifier decides whether the
+source supports it.
 
 ## Pipeline map
 
@@ -71,11 +79,11 @@ method; later calls never substitute a newer revision for those producing inputs
 | Step | Owner |
 | --- | --- |
 | Pinned selection and dispatch | Studio's [`initializeDurableExtraction`](../../../packages/extraction/src/durable-repository.ts) stores the immutable executable schema, method and source pins. Its reconciler dispatches `extractDurableV1` with only protocol, Extraction ID and attempt ID; the worker reads the selection through restricted [`coordination`](../src/kei_exp/workflows/coordination.py) routines. |
-| Effective inputs | [`effective` / `plan_next`](../src/kei_exp/workflows/durable_extract.py) validates `run.ExtractRequest`, resolves and saves effective model routes, options and protocol versions for that selection, then reuses those captured inputs on recovery. An unservable model choice or unknown recipe is refused before a new provider call. |
-| Canonical input | `plan_next` loads verified canonical `Evidence`/`Passage`s with [`passages.load`](../src/kei_exp/kie/passages.py) and refuses a generation different from the source pin. [`run.dispatch`](../src/kei_exp/kie/extract/run.py) chooses unified Catalog, recipe Catalog, Article or generic Catalog from the pinned options. |
+| Effective inputs | [`effective` / `plan_next`](../src/kei_exp/workflows/durable_extract.py) validates `run.ExtractRequest`, resolves and saves effective model routes, options and protocol versions for that selection, then reuses those captured inputs on recovery. An unservable model choice  is refused before a new provider call. |
+| Canonical input | `plan_next` loads verified canonical `Evidence`/`Passage`s with [`passages.load`](../src/kei_exp/kie/passages.py) and refuses a generation different from the source pin. [`run.dispatch`](../src/kei_exp/kie/extract/run.py) chooses Article or unified Catalog from the pinned strategy. |
 | Captured calls | [`CapturePlanner`](../src/kei_exp/kie/extract/durable.py) reserves exact model requests and correction context before execution. [`extractionCallV1` / `invoke_capture`](../src/kei_exp/workflows/durable_extract.py) durably saves each response before acknowledgement. Recovery and unchanged-input Retry reuse committed successful outputs; failed responses remain attempt-specific history. |
-| Result assembly | [`assembly.artifact`](../src/kei_exp/kie/extract/assembly.py), [`grounded.extract`](../src/kei_exp/kie/extract/grounded.py) and [`unified.extract`](../src/kei_exp/kie/extract/unified.py) assemble the version-1, version-2 and version-3 internal results, including values, Evidence and diagnostics. Unified execution/discovery records and entry work are assembled in memory; deleted stage files are not checkpoints. |
-| Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) validate typed values, bind stable record/field identities, retain producing selections and producer Evidence, and call `publish_snapshot`. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
+| Result assembly | [`assembly.artifact`](../src/kei_exp/kie/extract/assembly.py) and [`unified.extract`](../src/kei_exp/kie/extract/unified.py) assemble the Article version-1 and Catalog version-3 internal results, including values, Evidence and diagnostics. Unified execution/discovery records and entry work are assembled in memory; deleted stage files are not checkpoints. |
+| Retained publication | [`retained.publish_values` / `publish_final`](../src/kei_exp/kie/extract/retained.py) bind stage values to stable record and field identities and retain producing selections and producer Evidence. PostgreSQL's `publish_snapshot` checks the values against the producing schema. [`publish_result`](../src/kei_exp/workflows/durable_extract.py) completes publication before the attempt's acknowledgement. Nothing publishes an extraction result beside a parse run. |
 | Studio read and review | The [`durable repository`](../../../packages/extraction/src/durable-repository.ts) reads fixed snapshots and numbered correction versions. [`kei-evidence`](../../../packages/extraction/src/kei-evidence.ts) projects producer Evidence against the pinned Source Representation; corrections and finalization use the durable routes. No legacy workflow or HTTP artifact reader participates. |
 
 ### Model calls
@@ -86,27 +94,24 @@ the source and builds the prompt and reply schema, and who interprets the answer
 
 | Strategy | Stage → role | Initiated by | Source, prompt and reply schema | Interpretation |
 | --- | --- | --- | --- | --- |
-| Article | `document` → fields | [`assembly.document_values`](../src/kei_exp/kie/extract/assembly.py), per source context | [`stages.extract_document`](../src/kei_exp/kie/extract/stages.py): `_instruction` over the document fields, the context's complete text as `text_of` or `rendering.structured_source`, [`schema.json_schema`](../src/kei_exp/kie/extract/schema.py); counted, 2,048 output tokens | `schema.conform`; contexts assembled by `contexts.assemble_document`; listed as `unverified` |
-| Article | `record` → fields | [`article.document_root`](../src/kei_exp/kie/extract/article.py), per value context | [`stages.record_request`](../src/kei_exp/kie/extract/stages.py) under `stages.DOCUMENT`, no identity, over each value context (by default the complete source); counted; the reply may use the served context the input leaves, at least 4,096 tokens | `schema.conform`; contexts assembled by `contexts.assemble_document` |
-| Article | `grounding` → reasoning | [`assembly.ground_records`](../src/kei_exp/kie/extract/assembly.py) → `grounding.technique` (default `semantic`), each claim first in the context its value was read from (`routing.verify_routed`) | [`grounding.verify`](../src/kei_exp/kie/extract/grounding.py): `GROUNDING`, `QUOTED_GROUNDING` or `SPAN_GROUNDING`, the record's scalar fields, each claim beside the scalar fields of the list items enclosing it, and complete evidence; per-batch reply schema enumerating eligible labels; counted, 2,048 output tokens, batches split to fit | `grounding.verify` accepts only offered labels (and, when quoted, exact substrings with attribution) as `Link`s; every claim is verified by the model, with exhaustive fallback stopping at support |
-| Generic Catalog | `document` → fields | `assembly.document_values`, one context | `stages.extract_document` over the source clipped to `record_chars` (`text_truncated` when cut) | `schema.conform`; `unverified` |
-| Generic Catalog | `discovery` → reasoning | [`catalog.discover`](../src/kei_exp/kie/extract/catalog.py), per page-aligned chunk of `discovery_chars` | `catalog.DISCOVERY` with its examples, `B`-labelled blocks (`_labelled`), reply schema enumerating the shown labels | `catalog.discover` keeps ordered starts and a final-chunk end, reports ignored labels and numbering anomalies, and cuts record slices |
-| Generic Catalog | `record` → fields | [`catalog.extract`](../src/kei_exp/kie/extract/catalog.py), per slice | [`stages.extract_record`/`stages.record_request`](../src/kei_exp/kie/extract/stages.py): `_instruction` and the slice clipped to `record_chars` | `schema.conform` |
-| Generic Catalog | `grounding` → reasoning | `assembly.ground_records` → `grounding.semantic` | `grounding.verify`: every claim, a value found once in its slice included, goes to `GROUNDING` calls with its field, its sibling fields and the record's fields, under the `record_chars` character budget | as Article |
-| Unified Catalog | `discovery` → reasoning | [`discovery.discover`](../src/kei_exp/kie/extract/discovery.py), per counted window of source lines (`discovery.plan`), which under defaults version 2 never crosses a printed page (`discovery.groups_of`); asked `KEI_CATALOG_CHUNKS` at a time; halved on a cut-off reply or one that is not the requested object (run directly, on any failed call) | `discovery.DISCOVERY`: record description, `L`-labelled window lines between unlabelled context; reply names each record or record-free start by line and printed label, adding its exact text only when it begins mid-line, and whether the window begins and ends inside a record | code places each start at its line's start, or where its text occurs once in the line; windows join only on agreeing continuation flags; the rest stays `unresolved` in the ledger |
-| Unified Catalog | `entry` → fields | [`unified._Run.entry`](../src/kei_exp/kie/extract/unified.py), per counted window of the entry's own lines | `unified.ENTRY` with field notes; the entry text, earlier and later lines of the entry as overlap, record-free lines before it as context; `{value, quote}` candidates, `_item_text` per list object | `unified._Checker`: typed value, quote located in the entry, literal or supporting span (a value in another cell of the quoted table row is literal in its own cell); `unified._merged` joins equal observations and keeps partial list items as proposals |
-| Unified Catalog | `verification` → reasoning | `unified._Run._verify`, per window's candidates | `unified.VERIFY`: the window's text and labelled candidates; reply `supported`, `unsupported` or `unclear` per label; batches halved on overflow | only `supported` is accepted; anything else stays a proposal or rejection |
-| Unified Catalog | `arbitration` → reasoning | `unified._Run._settle`, per scalar whose accepted values disagree | `unified.ARBITRATION` over every candidate with its snippet, or no call when they do not fit | the chosen candidate, or all left unresolved |
-| Unified Catalog | `document` → fields | `unified._Run.document`, per counted window over every admitted line | `unified.DOCUMENT`: `{value, quote}` candidates for document fields | located in the window; windows reconciled by `contexts.reconcile_values`, conflicts kept; always `unverified` |
+| Article | `document` → fields | [`assembly.document_values`](../src/kei_exp/kie/extract/assembly.py), per source context | [`stages.extract_document`](../src/kei_exp/kie/extract/stages.py): `_instruction` over the document fields, the context's complete text as `text_of` or `rendering.structured_source`, [`schema.json_schema`](../src/kei_exp/kie/extract/schema.py); counted, 2,048 output tokens | `schema.typed_reading` validates scalars, drops invalid array members and reports `invalid_value` via `stages.validated_reading`; contexts assembled by `contexts.assemble_document`; listed as `unverified` |
+| Article | `record` → fields | [`article.document_root`](../src/kei_exp/kie/extract/article.py), per value context | [`stages.record_request`](../src/kei_exp/kie/extract/stages.py) under `stages.DOCUMENT`, no identity, over each value context (by default the complete source); counted; the reply may use the served context the input leaves, at least 4,096 tokens | `schema.typed_reading` validates scalars, drops invalid array members and reports `invalid_value` via `article._typed_reading` and `stages.validated_reading`; contexts assembled by `contexts.assemble_document` |
+| Article | `arbitration` → reasoning | [`resolution.resolve`](../src/kei_exp/kie/extract/resolution.py), when the source is split and at least one part answered | `RESOLUTION` over the document opening, scalar readings and assembled list items with source snippets; labelled choices, packed into counted batches | A chosen scalar or NONE replaces its conflict; lists keep selected occurrences with their original origins. UNSURE, a null list, invalid labels or a failed or raising resolution preserve assembly; failures remain recoverable attempt-local history |
+| Article | `grounding` → reasoning | [`assembly.ground_records`](../src/kei_exp/kie/extract/assembly.py) → `grounding.technique` (default `semantic`), each claim first in the context its value was read from (`routing.verify_routed`) | [`grounding.verify`](../src/kei_exp/kie/extract/grounding.py): `RECORD_GROUNDING` (`semantic`, which also asks once per list item for the evidence attributing its claims), `QUOTED_GROUNDING` or `SPAN_GROUNDING`, the record's scalar fields, each claim beside the scalar fields of the list items enclosing it, and complete evidence; per-batch reply schema enumerating eligible labels; counted, 2,048 output tokens (`semantic`: more when its longest possible reply needs them), batches split to fit | `grounding.verify` accepts only offered labels (and, when quoted, exact substrings with attribution) as `Link`s; every claim is verified by the model, with exhaustive fallback stopping at support |
+| Unified Catalog | `discovery` → reasoning | `discovery.discover`, per counted source window, with bounded splitting on failed replies | `discovery.DISCOVERY`, also identifying shared table qualifications | Locate copied starts in source; unique neighbouring-line starts can be relocated; unresolved ranges remain explicit |
+| Unified Catalog | `discovery` children → reasoning | `discovery.children`, per settled window of records while discovery continues | `discovery.CHILDREN`, lines of each enclosing record | Children own whole lines, keep a parent reference, and read its remaining text as context; invalid children are dropped |
+| Unified Catalog | `entry` → fields | `unified._Run.entry`, per counted window of record text with overlap and bounded context | `unified.ENTRY`, field notes and reply schema. Version 11 instruction adapters select quoted `verbatim-string` leaves by source address; typed and derived fields use `{value, quote}` | `_Checker` validates types, located quotes and list ownership; child scalars can use their enclosing record context; disagreements and partial observations stay explicit |
+| Unified Catalog | `verification` → reasoning | `unified._Run._verify`, per candidate batch | `VERIFY_RECORD` reads a scalar located outside its record (inherited) afresh, without its candidate; records sharing a heading are read together (`VERIFY_RECORDS`, `_Run._shared`); the reply schema is the field's value alone, or null, per label | Values located in the record are linked `lexical` without this call; an inherited value is accepted only when the reading equals it, at the place code located for the entry's quote, never corrected; a null or different reading rejects it, a reply that is not a value stays undecided, and a check that cannot fit is a final `verification_over_budget` proposal |
+| Unified Catalog | `arbitration` → reasoning | `unified._Run._settle`, per disagreeing scalar | Candidates and source snippets (`ARBITRATION`) | Keep the chosen candidate or retain the disagreement |
+| Unified Catalog | `document` → fields | `unified._Run.document`, per counted window over every admitted line | `unified.DOCUMENT` uses the same address or typed candidate as an entry for each document field | located in the window; windows assembled by `contexts.assemble_document`, list occurrences preserved and scalar conflicts kept; always `unverified` |
 
 Article counts every request on the serving endpoint of its role
 ([`tokens.counters_for`](../src/kei_exp/kie/extract/tokens.py) over `/tokenize`)
-and refuses when either role's context size is unknown. Generic Catalog uses
-character budgets: its record calls reply within 2,048 tokens, and its other
-calls send no `max_tokens`, so the adapter's 8,192 applies. The unified Catalog
-counts every request too; each stage's input ceiling is the served context minus
+and refuses when either role's context size is unknown. Unified Catalog also
+counts every request; each stage's input ceiling is the served context minus
 its reply reserve (or the method's custom ceiling), and its reply reserve is
-sent as `max_tokens`.
+sent as `max_tokens`; an entry call sends the served context its
+counted input leaves instead, the reserve its floor.
 
 Every row above sends its request through the same execution seam,
 [`calls.complete`](../src/kei_exp/kie/extract/calls.py):
@@ -125,15 +130,20 @@ Every row above sends its request through the same execution seam,
    as its template (`nuextract_template`) and the instructions in
    `chat_template_kwargs`, with the source as the only user message; a schema it
    cannot express raises `TemplateError`, with no fallback to another model.
-4. A `finish_reason` of `length` or text `llm.parse_json` cannot read is a failed
-   call with a null answer; nothing is repaired. A counted request whose served
-   prompt count differs is failed too.
+4. Truncation (`finish_reason: length`) and unreadable JSON produce a failed call with a null answer.
+   Article value stages (`document` and `record`) set `require_object=True`, so a non-object
+   reply to their object schema also fails (`ok=False`). Catalog discovery and entry receive
+   parsed non-object replies and use their `reply_malformed` window-split recovery.
+   Reported input usage must match an exact count. For an upper-bound counter,
+   the reported count must be positive and within the reserved bound.
 5. Every attempt becomes a `Call`, the refused one included, in order.
 
-`llm.parse_json` accepts literal control characters inside strings and keeps
-their exact value, like their escaped spellings; it removes only a leading
-thinking envelope and a code fence. Malformed structure, missing delimiters,
-trailing objects and truncated replies still fail.
+`llm.parse_json` removes a leading thinking envelope and a code fence before
+decoding. Its only extension to RFC 8259 syntax is to accept literal control
+characters inside strings, preserving their exact value. It rejects NaN,
+Infinity, -Infinity, numbers that overflow to infinity, and unpaired UTF-16
+surrogates. Malformed structure, missing delimiters, trailing objects and
+truncated replies still fail.
 
 A provider exception (connection error, timeout, HTTP error) is not a `Call`:
 [`invoke_capture`](../src/kei_exp/workflows/durable_extract.py) marks that
@@ -145,42 +155,96 @@ its own.
 Pause and Stop are cooperative. A durable attempt stops at its coordination
 boundaries: the planner checks the attempt's intent before it plans, and a
 capture checks it again, and must be admitted by `begin_call`, before its
-request is sent. A request already in flight finishes first. The `before_entry`
-hooks of `run.extract` and `run.dispatch` stay for callers that pass one; the
-durable planner passes none.
-
-### The recipe Catalog
-
-A request with `options.catalog.recipe` runs
-[`grounded.extract`](../src/kei_exp/kie/extract/grounded.py) instead of generic
-Catalog; it is an optional path for catalogues a recipe describes, not the
-generic Catalog's replacement. Structural segmentation replaces discovery.
-`grounded._Run.call` counts each `entry` and `document` (fields) and
-`arbitration` (reasoning) request against the recipe's input budget before handing it to the same
-`calls.complete`; code in `acceptance.py` accepts, proposes or rejects each
-candidate, and the result is version 2 with code-point span Evidence. The
-[grounded catalogue design](design/2026-09-23-grounded-catalogue-design.md) is
-its contract.
+request is sent. A request already in flight finishes first.
 
 ## Article choices
 
-Omitting `options.article` runs the reference method: the complete source as
-one value context, `semantic` grounding. Setting any option records every
-setting and `method_version: 1` in the fingerprint. Studio sets these options on
-its Model Configuration Advanced tab, where the options of the last two rows are
-read-only. `method.ArticleOptions.coherent` refuses the combinations the last
-column names.
+Omitting `options.article` runs the shared Article default: the complete source
+as one value context, semantic grounding, and overflow windows for oversized
+checks. The service records these options explicitly, as Studio does. Explicit
+null settings and retired Article keys are refused. Every Article artifact
+records its method version, options and completion dimensions.
 
 | Option | Effect | Requires |
 | --- | --- | --- |
+| `reading=source_spans` | Quoted verbatim record fields select original OCR slices by address. LF separates blocks. Oversized or refused roots use counted windows with addresses restricted to their offered passages. Accepted full-source batches with archival leaves record `source_batch_version=2`. | New full-source semantic admissions with instruction models. |
+| `reading=source_batch` | Read the document body and eligible repeated lists in separate calls. Validate selections against the pinned source and retain their links. An inapplicable or refused batch uses the literal reader. An accepted run records `source_batch_version=1`. | Full context, semantic grounding, plain rendering and instruction models in both roles. Pinned historical selections keep this reader. Earlier selections may omit it. |
+| `document_overflow=batches` | On document-metadata input overflow, bisect top-level fields and retain their children. When the source alone overflows, split it into whole passage windows for all fields. A single oversized field also reads passage windows. Each call reserves 2,048 reply tokens. An indivisible oversized passage is reported once. Other passages still contribute values with incomplete source coverage. A truncated reply remains a visible failure. | New admissions. Earlier pins keep their original requests. |
 | `context=full\|bounded` | The complete source, or whole canonical passages partitioned under `context_tokens` (default 12,288, at least 8,192), output reserves included. A refused bounded call never falls back to the complete source. | |
 | `overlap_passages=0..2` | Preceding passages as context that never changes primary ownership. Tables are indivisible; an oversized passage is refused, never clipped. | `context=bounded` |
 | `grouping=structural` | Keep a heading with its first body block and tables with adjacent captions and footnotes, across page furniture; carry the latest heading into continuation units. An oversized group is refused intact; no heading hierarchy or cross-page table is inferred. | `context=bounded` |
 | `rendering=structured` | Expose canonical block IDs, labels and pages, and table cell IDs, rows, columns, spans and roles. Every source character is kept; the markup is counted, so it can raise cost or cause refusal. | |
 | `grounding=semantic\|quoted\|spans\|off` | Source-label verification; exact source-substring checks with model-attested attribution; span IDs chosen from offered canonical ranges, with quotes rebuilt from the source; or no links. A valid substring and the model's attribution are not independent proof of semantic correctness. | |
+| `grounding_overflow=windows` | A claim whose check over a whole context exceeds the reasoning budget (`grounding_exceeds_budget`) is checked next in that context's two halves of passages, halved again when refused, at most three times (`routing.WINDOW_DEPTH`), stopping at support: each claim checks at most 14 windows of a refused context (2 + 4 + 8), and claims at the same window in the same round share its pass. A single passage or an eighth that still does not fit keeps the refusal. Without it the refusal stands, as before. Records `grounding_overflow_version`. | grounding |
 | `evidence_policy=schema` | Apply the schema's `evidencePolicy` metadata (below). | `quoted` or `spans` grounding |
-| `identity`, `identity_fields`, `prompt`, `selection` | No effect on Article's prompts, record identity or units read, but they stay in the fingerprint, and with `context=bounded` the first three can still shift source-context sizing. Research replays still read them. | `identity=conservative` needs `identity_fields`; `selection` needs `context=bounded` |
-| `grounding_schedule`, `grounding_routing` | No effect on how Article grounds: it always checks each claim first in the context its value was read from, with exhaustive fallback, stopping at support. `grounding_routing` still adds its diagnostics (`value_origins`, `grounding_routes`). | `grounding_schedule` needs grounding; `grounding_routing` needs `grounding_schedule=unresolved` and `quoted` or `spans` grounding |
+
+### Normalized dates and numbers in Article
+
+The `source_spans` reader can verify a complete ISO day returned for a quoted record `date` field or date array.
+The selected passage or table cell must contain one matching spelling. Recognized forms include `2024-03-08`,
+`8 marzo 2024`, `8 March 2024` and `March 8, 2024`, with full month names. The record keeps its ISO value.
+Evidence carries the source spelling in `location.raw` and its half-open Unicode offsets in `location.spans`.
+An invalid day, repeated equivalent spellings or a solely numeric slash date leaves the value ungrounded.
+Older pins keep their original passage-level verification. When the researcher requests the printed wording
+of a date, a `verbatim-string` selects that wording directly.
+
+A number such as `1.25` already keeps its printed decimal comma `1,25` and offsets when the selected
+passage or cell contains a unique unambiguous printing. No exchange rate, scale or unit conversion is inferred.
+
+### Calculations and summaries in Article
+
+In an editable Article template, open **Template actions → Edit as code**. Add a record field like the following
+to `schemaNodes`, then choose **Save**. Preserve IDs when editing existing fields.
+
+```json
+{
+  "id": "inventory-change", "name": "inventory_change", "type": "integer",
+  "description": "Change in inventory between 2023 and 2024, in units (2024 minus 2023).",
+  "evidencePolicy": "derived",
+  "calculation": "difference"
+}
+```
+
+A declared `sum`, `difference`, `product` or `ratio` takes exactly two printed operands. The description identifies
+their roles and units. Difference subtracts the right operand from the left. Ratio divides the left by the right.
+Two independent reads select each operand by its block, unique quote and complete numeric literal.
+FREE verifies the Unicode offsets and computes the result using exact rational arithmetic. The first two context
+spans identify the operands in operation order. The remaining spans provide their attribution. Missing operands,
+a repeated printing, equal operands with indistinguishable quotes, disagreeing locations, division by zero and results that would need
+rounding leave the field empty. Plain signed integers and unambiguous decimals with a point or comma are accepted.
+Grouping separators, parenthesized negatives and percentages require interpretation and are refused. For example,
+opening 20 and closing 25 give a difference of 5 with both source locations preserved.
+
+The operator belongs to the saved Schema Revision. An existing derived field without an operator retains its
+independent model check. For a summary, choose `"type": "string"` and describe the question, scope and expected level of detail.
+A child inherits the policy of its object or array and may override it. The batch reader asks for a typed
+answer and the IDs of all source blocks needed to establish it. An independent reader answers the same
+field from those complete blocks without seeing the proposed value or saved correction examples. It identifies the subject, reconstructs
+the operands and calculation for a number, and selects the numbered lines or sentences that establish the
+answer. A whole block is available when the full text is required. Numeric, boolean, date and allowed-label
+answers must agree. For differently worded free text, a further comparison checks the proposed assertions,
+subject and scope against just the selected excerpts. Accepted answers retain a primary passage and every
+cited range, including its part of the primary passage, as context spans. They have `verbatim: false`.
+Missing premises, a rejected answer or a check that cannot fit leaves the scalar null. Unsupported entries
+in arrays of scalars are omitted as required by their item type.
+
+This path requires an Article record field, plain full-source semantic settings and instruction models in both roles. On the `source_spans` reader, an oversized request for a top-level derived scalar
+collects up to eight global block addresses per field during each ordinary window read. The writer receives only the
+collected passages for that field. The independent reader checks the full collected set, including passages the writer
+did not cite. Each window must answer successfully. A foreign ID, a refused window or premises exceeding the synthesis
+budget leaves that field empty. Exhaustive counts or absence inferred from the selected subset are unsupported. The
+ordinary window reads continue to provide other fields. Each window reports `selected` with addresses, `none` when it
+has no relevant passage, or `uncertain` when it cannot decide. A final artifact records the collection separately from
+published Evidence in `premise_collection` version 2. Per-field reports name the canonical segment IDs and window index;
+`invalid` and `failed` distinguish malformed reports from unanswered windows. The full reader records validated proposal
+source IDs before the independent check. An indexed path in this full-mode audit identifies the original proposal occurrence,
+before omitted items are compacted. Nested derived fields still need the successful full-source
+batch. When the source fits, derived templates include the complete admitted text so premises on
+different pages can support one answer. A source-order issue, withheld nonblank text, previously completed
+source masked by adoption, or an adapter unable to check premises sends ordinary fields to the fallback reader
+and leaves derived values absent with `derived_unavailable`. The historical `source_batch` reader also abstains
+on derived fields when the full request exceeds its context. Earlier selections use the method they recorded. The calculation
+does not change verification of fields declared `valueSource: document`. Those remain document-level metadata.
 
 With `evidence_policy=schema`, each schema node's `evidencePolicy` decides
 whether its values are verified: `quoted`, `derived` or `unverified`. A node
@@ -193,17 +257,24 @@ and eligible record leaves, skipped paths and policies);
 when it is empty). `derived` describes eligibility; it does not verify a
 calculation. Without this option the metadata prunes nothing.
 
+When an Article record reply reaches its output limit, the reader bisects its source context at a passage boundary and reads each half again. Completed sibling calls remain reusable. An indivisible passage that still exhausts the reply budget stays incomplete. Only successful reads contribute values and primary source coverage.
+
+For semantic checks over multiple contexts, the first source context's validated top-level scalar fields can be checked while later reads run. A saved link can be used in the settled result when the verifier's scalar attribution context is unchanged. Otherwise the settled record goes through the normal check. During streaming, Studio can also navigate to a unique printing of a closed text field as a read-only preview.
+
 Across value contexts, `contexts.assemble_document` keeps every array item in
 reading order. An item equal to one an earlier context returned is joined only
 when the two contexts share source that prints it exactly once
 (`overlap_items_joined`); other equal items stay and are named as
 `possible_repeated_items`. Objects merge field by field, and a disagreeing
-scalar is null with its conflict recorded. Nothing infers that two different
-items are one observation, so more contexts can mean more duplicate or
-contradictory candidates.
+scalar is null with its conflict recorded. From Article version 12, a split
+source's readings are then resolved by the reasoning model: it chooses a
+document value or NONE, or keeps the disagreement with UNSURE, and filters the
+assembled list to the document's own items. Kept occurrences retain their reply
+origins; dropped readings and items stay in issues. A failed resolution retains
+assembly and does not force Pause. Earlier fixed-upstream artifacts replay
+without a resolution call.
 
-Article inventories no identities: the result's `inventory` holds the one
-document identity. A long list is restated item by item, so the root's reply
+Article emits one document root without an inventory field. A long list is restated item by item, so the root's reply
 keeps at least 4,096 tokens, and a bounded context's at least as many as its
 request counts. A durable call fits whole correction examples above that reply
 floor, then gives the spare capacity to the reply. The captured request records
@@ -211,7 +282,7 @@ its exact examples, the omitted ones and why, the tokenizer identity and the
 token budget (counted input, context ceiling, reply allowance); a guidance edit
 never recomposes a started call or a retry of an unchanged selection.
 
-With `options.article` set, `completion` separates processing, attempted source
+`completion` separates processing, attempted source
 coverage, grounding, document fields and record recall (always `unmeasured`),
 and `complete` is false: successful calls and linked fields cannot establish
 that every array item was found.
@@ -227,20 +298,6 @@ A request exercising the structural input:
 
 ## Catalog choices
 
-`options.catalog.factors` independently controls glossary use, inherited
-headings, overlap, and verification. Omission preserves existing behavior and
-serialization. Disabling verification retains typed model values as proposals,
-without accepting or grounding them; `raw_candidates` preserves the replies.
-Structural ownership and canonical spans are never disabled. Glossary-off also
-disables glossary normalization; heading-off disables inherited bindings and
-heading context; overlap-off disables neighboring context and window overlap.
-
-`headed-graves-da@1` is a narrow, declared recipe for standalone `Grav N`
-headings. It was developed on one supplied excavation-report excerpt. Its seven detected
-blocks and complete line disposition are observations, not annotated block F1.
-It does not apply the German catalogue's field bindings or strip `Grav` from a
-printed identifier. Transfer to other grave reports is unmeasured.
-
 The unified Catalog (`options.unified`) gives every nonblank source line one
 ledger disposition: `entry`, `other`, `unresolved` or `withheld`. Its windows
 read the whole admitted text. A window that cannot be read leaves its range
@@ -249,13 +306,19 @@ evaluation harnesses do), a failed call, a request the server refuses for itself
 (a non-transient HTTP error) included, fails only its window, which is halved or
 left failed and visible. A durable Extraction halves a window only for a
 discovery or entry reply cut off at its token limit, or a reply that parses but
-is not the requested object. Any other failed call, such as a reply
+is not the requested object. Discovery also halves a window whose copied
+boundary cannot be located uniquely in its source line, within the existing split
+bound. Superseded replies retain their calls and issues; only final readings own
+source text, and exhausted recovery leaves affected text unresolved. Any other
+failed call, such as a reply
 `llm.parse_json` cannot read, or a provider exception fails its capture, and the
 attempt is acknowledged as `capture_failed` (above). A record the supplied
 source ends inside, with no unread text after it, ends `source_end` and does not
-make boundaries incomplete. The internal result carries the execution record
-(pins and resolved budgets), the discovery record and each entry's work;
-retained snapshots keep the execution and discovery records as diagnostics.
+make boundaries incomplete. Nonblank withheld text anywhere in the source,
+counted in `processing.source.unread`, makes processing incomplete, so a durable
+Extraction over it does not publish as complete. The internal result carries the execution record
+(pins and resolved budgets), the discovery record and each entry's work.
+The final snapshot keeps the execution and discovery records as diagnostics.
 
 ## Research boundary
 
@@ -269,6 +332,19 @@ independence. Literal quoted-source checking follows the decoding constraint in
 training or voting. Trained models, coordinate embeddings, supervised SCRI/GEC
 training, stochastic voting, VLM crop rereading, learned routing and cross-unit
 semantic reconciliation are not implemented.
+
+### Reading a long source with an open-weight model
+
+| When the limiting factor is | FREE path | What to measure |
+| --- | --- | --- |
+| Finding one printed value in an unfamiliar document | The [source tools experiment](../experiments/source_tools/README.md) exposes the canonical page starts, headings, search hits and bounded text reads. The model navigates without a response grammar. Code materializes a selection from the pinned source. | Compare the entire returned value and its location with independent gold. The trace distinguishes requested actions from tool dispatches and records input and output tokens. |
+| Fitting document-level fields and their source into an Article request | New admissions count the rendered document-field request. The reader can divide top-level fields or partition source passages while preserving each field's nested schema. | Check field accuracy, array multiplicity, unresolved conflicts and the number of calls on the same document. |
+| Covering every Catalog record | Discovery tracks source ownership across windows. Each discovered entry gets its own reading. An anchored table item uses the canonical cell geometry to constrain which printed row can supply its Evidence. | Score record recall and the correct row or cell for each field. Account separately for unread ranges and provisional values. |
+| Resolving contradictory readings | Article and Catalog retain alternatives and use a separate reasoning role where arbitration is required. Review can inspect retained values and Evidence from the pinned generation. | Score support for the specific field and record alongside the value. A locatable quote alone measures occurrence. |
+
+Native Docling blocks and cells already supply layout for these paths. The source outline uses those labels directly, so it can also navigate a page whose headings the parser missed. The experiment adapts windowed navigation and source offsets described by [SWE-agent](https://github.com/SWE-agent/SWE-agent), [PageIndex](https://github.com/VectifyAI/PageIndex) and [LangExtract](https://github.com/google/langextract).
+
+The [registered Article comparison](../experiments/article_candidates/RESULT.md) found lower value F1 and supported yield for its candidate on the tested PLOS papers. For a different prompt, decoder or model, use a fresh held-out cohort and keep the source generations, schemas and scorer identical across arms. Report field scores, evidence attribution, calls, tokens and wall time together.
 
 ## Run a study
 
@@ -296,10 +372,34 @@ model links are not an independent semantic grounding score.
 
 Each study's protocol was declared before its results were inspected:
 
-- R2a, value-unit selection replay: [selection protocol](../experiments/extraction/selection-protocol.md) (`experiments.extraction.selection_replay`).
 - R3, structured Article input: [rendering protocol](../experiments/extraction/rendering-protocol.md) (`experiments.extraction.register_rendering`).
 - R4, structural grouping: [grouping protocol](../experiments/extraction/grouping-protocol.md).
 - R5, fixed-upstream grounding: [grounding protocol](../experiments/extraction/grounding-protocol.md) (`experiments.extraction.grounding_study`).
+
+## Focused table-discovery validation
+
+`experiments.extraction.table_discovery` compares an exact captured discovery
+request with the version 9 scope and shared-qualification classification. Its
+synthetic controls cover primary tables, internal tables, indices repeated in
+prose and nested requested records. Each printed line is a synthetic passage;
+this tests discovery and ownership, not canonical table cells or field accuracy.
+Replay requires identical requests and never falls back to inference.
+
+`experiments.extraction.table_discovery_full` runs the actual configured method
+over an immutable canonical generation. It does not patch prompt constants. Its
+reference declares ordered entries with exact ranges, resolved ends and parent
+links, plus aligned field records. The same structural scorer gates both
+experiments; a correct start count cannot hide an unresolved end, excess source
+ownership or a lost parent. Field comparison uses NFKC, casefold and whitespace
+normalization, with no punctuation removal.
+
+The full runner retains final serialized HTTP attempts after adapter/template
+construction, successful responses, loaded application hashes, image identities
+and the model revisions each server reports. Headers and credential URLs are
+excluded; missing serving metadata is recorded as unavailable. The module docstrings give
+the commands and input formats. Keep source documents, captures, annotations
+and results outside tracked files. These bounded development checks and repeated
+greedy runs do not establish general accuracy or deterministic model output.
 
 ## Iterative evaluation against a golden workbook
 

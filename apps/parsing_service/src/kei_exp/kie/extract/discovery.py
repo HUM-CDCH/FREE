@@ -1,21 +1,38 @@
 """The unified Catalog's source units, counted windows and general record discovery with its source ledger.
 
 The admitted canonical text is cut into units: its nonblank source lines, as raw code-point ranges of their segments
-(only Unicode White_Space is blank). `plan` groups consecutive units into windows whose rendered request fits a
+(only Unicode White_Space is blank); page furniture (a running head or folio) is left out, so it never ends a record,
+and is ledgered `other`. `plan` groups consecutive units into windows whose rendered request fits a
 stage's budget, with disjoint primary text and up to `overlap` units of context on each side; a unit too long for any
 window is cut at whitespace, then at code points (`windows.windows_of`), keeping its raw offsets. Supplementary
-context that does not fit is dropped and named, never primary text. `split` halves a window whose reply failed.
+context that does not fit is dropped and named, never primary text. With enclosing-record context, `plan` fixes the
+primary windows and overlap before selecting whole heading excerpts newest first, skipping those that do not fit.
+A WINDOW line's label names its layout kind when ingestion gave its segment one (a heading or a table row). Measured
+on one 6-page excavation report (7 records; Qwen3.8-27B-NVFP4 at temperature 0, 13 October 2026, page windows under
+12 to 24 concurrent requests): without kinds, one record's heading was missed in up to 12 of 12 identical requests,
+as the server's batching decided; with kinds, 48 of 48 windows were read right.
 
 Each discovery reply names, by line label and the exact text where it starts, every place in its window's primary
 text where a record or record-free text ("other": front matter, headings, an index) begins, and says whether the
 window begins and ends inside a record. A place counts only where that text occurs exactly once in the named line;
-a line with a place that cannot be located stays unresolved up to the next place. A record continues across a window
-boundary only when the earlier window says it ends inside a record and the later one says it begins inside one:
-silence, disagreement or a failed window leaves the affected text unresolved, never the preceding record's. A record
+when `nearby` is enabled, a record start missing from its named line can be placed at a unique nearby match.
+An unplaceable boundary leaves the text unresolved up to the next place. A `record` and an `other` place at
+one spot are a record start, its printed label kept. A window's opening text continues the open record only when the
+earlier window says it ends inside a record and the later one says it begins inside one; then an unlabelled place
+(`other`, or a `record` without a located label) or a `record` with the open record's own printed label (compared as
+`locate` compares text) at the start of the later window is ignored and the record continues there, while a `record`
+with another printed label there begins a new record and ends the open one cleanly: two printed labels mark the
+boundary between them. Silence, disagreement or a failed window leaves the affected text unresolved, never the
+preceding record's. A record never directly follows itself: a `record` place with the printed label of the record just
+before it, inside a window or at a window's start whatever the edge flags, continues that record (a paragraph that
+opens with its grave's own number is not another grave), and any record-free or unresolved text between them keeps
+its own disposition. A missing label never matches, nor does a bare mark without a letter or digit (a bullet may be
+printed on every record), so numbering that restarts after other records stays apart. A record
 the last window says continues after it is cut by the end of the supplied source (an excerpt): its end is
 `source_end`, as settled as a `validated` one, when no nonblank withheld text follows it in reading order, since then
 nothing after it was left unread; when withheld text does follow, the record may continue there and its end is
-`unresolved`. A failed or cut-off reply is retried on the window's two halves a bounded number of times.
+`unresolved`. A window without a valid reply can be retried on its two halves, up to the configured split depth.
+The failed calls and their issues are retained. A valid reply with an unplaceable boundary leaves that range unresolved.
 
 The ledger gives every nonblank canonical range one disposition: `entry` (a record's own text), `other`,
 `unresolved` or `withheld`. A disposition is a recorded decision, not a measure of recall. Nothing here knows a
@@ -25,21 +42,39 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import unicodedata
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from itertools import groupby
+from dataclasses import dataclass, replace
+from itertools import accumulate, groupby, pairwise
 
+from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
 from kei_exp.kie.extract.locate import normalise
 from kei_exp.kie.extract.stages import Issue
 from kei_exp.kie.extract.windows import Unit, windows_of
 from kei_exp.kie.passages import Evidence, Passage
 
-VERSION = 3  # 2: a record the last window says continues ends at the source end, not beyond scope; 3: unless nonblank
-# withheld text follows it, where it may continue: then its end is unresolved
+VERSION = 12  # 2: a record the last window says continues ends at the source end, not beyond scope; 3: unless nonblank
+# withheld text follows it, where it may continue: then its end is unresolved; 4: page furniture is left out of the
+# windows, so a record continues past a running head or folio; 5: an unlabelled place at a window's start is ignored
+# when both edge flags say the record continues; 6: a WINDOW line's label names its layout kind (`kinds_of`); 7: when
+# both edge flags say the record continues, a record start at the window's start with the open record's own printed
+# label is ignored too, and one with another printed label ends the open record cleanly; 8: a `record` and an `other`
+# place at one spot are a record start (`_observe`), and a record start with the printed label of the record just
+# before it continues that record anywhere
+# 9 (defaults 7): clarify record starts and retain all preceding record-free context, selected within counted budgets.
+# 10 (defaults 7): bounded split recovery for unplaceable boundaries, retaining superseded replies' calls and issues.
+# 11 (defaults 8): a record start found nowhere in its named line is placed where it occurs once nearby (`_nearby`);
+# one more reading carves records printed inside the discovered records out of them (`children`), never one that
+# repeats its record's printed label; its failed windows count as failed discovery processing. Pinned for defaults 8.
+# 12 (defaults 9): distinguish primary table entries, indices and enclosing records; explicitly identify shared
+# table qualifications so following notes can inform field interpretation without becoming record text.
 # Unicode White_Space, the only characters that are blank: every other character, punctuation included, is source.
 WHITE_SPACE = ("\t\n\v\f\r \x85\xa0            "
                "    　")
+CANDIDATES = 32  # default ceiling on individually measured heading excerpts per window
 CONTEXT_UNITS = 3  # the record-free lines before an entry kept as its context references
 DISCOVERY = (
     "You find where records begin in a source document. A record is: {description}\n"
@@ -52,8 +87,33 @@ DISCOVERY = (
     "Answer "
     "\"begins_inside_record\": true when the first WINDOW line continues a record that began before the WINDOW, false "
     "when it does not, null when you cannot tell; and \"ends_inside_record\": true when the last record in the WINDOW "
-    "continues after it, false when it does not, null when you cannot tell. CONTEXT lines are shown for orientation "
+    "continues after it, false when it does not, null when you cannot tell. A WINDOW line's label may name its "
+    "layout kind (heading or table row); a kind is a hint, never text of the line. CONTEXT lines are shown for "
+    "orientation "
     "only: never report a place in them. Return only the JSON object, on one line, without indentation.")
+
+
+# Defaults 9: qualifiers are explicitly identified; their ledger disposition remains record-free.
+SHARED_CONTEXT = ("\nUse context instead of other for shared qualifications outside records: units, abbreviation "
+                  "definitions, table notes and reference-marker meanings that apply to the preceding table's entries. "
+                  "Mark where context begins and where ordinary other text resumes. Narrative paragraphs, indices and "
+                  "bibliographies are other, not context merely because they follow a table. Context never starts "
+                  "a record and never belongs to a record's own text.")
+# Defaults 8: one more reading over the discovered records finds records printed inside them (`children`).
+CHILDREN = (
+    "You list the records printed inside other records of a source document. A record is: {description}\n"
+    "Each RECORD section lists the source lines of one record already found, each after a label such as [L1]. Inside "
+    "a RECORD, other entities may be separately identified, each with its own printed number or name: in a table "
+    "row, a list item or lines of their own. List, in source order, every such entity that itself meets the record "
+    "definition, as a list: the label of its first line, the label of its last line, and its printed number or name, "
+    "else null. Its lines are its own description and continuation lines only, never later statements about the "
+    "enclosing record. A table header, a caption, a property or measurement of the enclosing record, a citation or a "
+    "mention of a record described elsewhere is not one, and the enclosing record's own first line never is. Never "
+    "list one line twice. A line's label may name its layout kind (heading or table row); a kind is a hint, never "
+    "text of the line. Return only the JSON object, on one line, without indentation.")
+# Measured on one excavation report's 7 graves (the discovery model of 1 November 2026, temperature 0): asked for "child
+# records" with an explicit empty answer, the model listed none of its 74 numbered finds; asked to list the
+# separately identified entities inside each record, all 74.
 
 
 @dataclass(frozen=True)
@@ -90,9 +150,33 @@ def units_of(passages: Sequence[Passage]) -> list[Unit]:
 
 
 def plan(units: Sequence[Unit], texts: dict[str, str], fits: Callable[[Window], bool], *, overlap: int,
-         lead: Sequence[Unit] = (), trail: Sequence[Unit] = (), heading: Sequence[Unit] = ()) -> list[Window] | None:
-    """Consecutive windows over `units`, each with as many units as fit beside its full context; `lead` and `trail`
-    are the units just outside. None when not even one code point fits beside the instructions."""
+         lead: Sequence[Unit] = (), trail: Sequence[Unit] = (), heading: Sequence[Unit] = (),
+         candidates: int = CANDIDATES, heading_context: bool = False) -> list[Window] | None:
+    """Consecutive windows over `units`; `lead` and `trail` are the units just outside. With enclosing-record context,
+    fix primary windows and overlap before selecting whole headings newest first. At most `candidates` are measured
+    individually. Return None when even one code point cannot fit beside the instructions."""
+    if heading and heading_context:
+        windows = plan(units, texts, fits, overlap=overlap, lead=lead, trail=trail)
+        if windows is None:
+            return None
+        selected = []
+        for window in windows:
+            complete = replace(window, heading=tuple(heading))
+            if fits(complete):
+                selected.append(complete)
+                continue
+            omitted = []
+            for position, unit in enumerate(reversed(heading)):
+                if position >= candidates:  # the rest are omitted unmeasured, so planning stays bounded
+                    omitted += [("heading", each) for each in reversed(heading[:len(heading) - position])]
+                    break
+                candidate = replace(window, heading=(unit, *window.heading))
+                if fits(candidate):
+                    window = candidate
+                else:
+                    omitted.append(("heading", unit))
+            selected.append(replace(window, omitted=(*window.omitted, *reversed(omitted))))
+        return selected
     pieces = list(units)
     windows: list[Window] = []
     start = 0
@@ -136,15 +220,23 @@ def _longest(start: int, total: int, fits_end: Callable[[int], bool]) -> int:
     return good
 
 
-def split(window: Window, texts: dict[str, str], fits: Callable[[Window], bool], *, overlap: int) -> list[Window]:
+def split(window: Window, texts: dict[str, str], fits: Callable[[Window], bool], *, overlap: int,
+          candidates: int = CANDIDATES, heading_context: bool = False) -> list[Window]:
     """A window of several units as the windows of its two halves, each with its context re-fitted."""
     before = window.before or window.dropped("before")
     after = window.after or window.dropped("after")
     heading = window.heading or window.dropped("heading")
+    if heading_context:
+        # Canonical passage order, not lexical segment IDs; reconsider both kept and omitted excerpts.
+        order = {segment: index for index, segment in enumerate(texts)}
+        heading = tuple(sorted(set((*window.heading, *window.dropped("heading"))),
+                               key=lambda unit: (order[unit.segment], unit.start, unit.end)))
     middle = len(window.primary) // 2
     first, second = window.primary[:middle], window.primary[middle:]
-    return [*plan(first, texts, fits, overlap=overlap, lead=before, trail=(*second, *after), heading=heading),
-            *plan(second, texts, fits, overlap=overlap, lead=(*before, *first), trail=after, heading=heading)]
+    return [*plan(first, texts, fits, overlap=overlap, lead=before, trail=(*second, *after), heading=heading,
+                  candidates=candidates, heading_context=heading_context),
+            *plan(second, texts, fits, overlap=overlap, lead=(*before, *first), trail=after, heading=heading,
+                  candidates=candidates, heading_context=heading_context)]
 
 
 def text_of(units: Sequence[Unit], texts: dict[str, str], labels: Sequence[str] | None = None) -> str:
@@ -167,17 +259,33 @@ class _Seen:
     ends: bool | None = None
 
 
-def _render(window: Window, texts: dict[str, str]) -> tuple[str, list[str]]:
+def kinds_of(passages: Sequence[Passage]) -> dict[str, str]:
+    """The layout kind a segment's lines are shown with: `heading` or `table row` (a table's lines are its rows)."""
+    return {passage.id: "heading" if passage.label in HEADINGS else "table row" for passage in passages
+            if passage.label in HEADINGS or passage.label == "Table" or passage.table is not None}
+
+
+def window_text(units: Sequence[Unit], texts: dict[str, str], kinds: dict[str, str]) -> str:
+    """The WINDOW's lines as the model reads them: `[L1] …`, the label naming the line's layout kind when it has one."""
+    return text_of(units, texts, [f"L{number} {kinds[unit.segment]}" if unit.segment in kinds else f"L{number}"
+                                  for number, unit in enumerate(units, 1)])
+
+
+def _render(window: Window, texts: dict[str, str], kinds: dict[str, str]) -> tuple[str, list[str]]:
     labels = [f"L{number}" for number in range(1, len(window.primary) + 1)]
     parts = ([f"### CONTEXT BEFORE\n{text_of(window.before, texts)}"] if window.before else []) + \
-        [f"### WINDOW\n{text_of(window.primary, texts, labels)}"] + \
+        [f"### WINDOW\n{window_text(window.primary, texts, kinds)}"] + \
         ([f"### CONTEXT AFTER\n{text_of(window.after, texts)}"] if window.after else [])
     return "\n\n".join(parts) + "\n\nReturn the JSON object now.", labels
 
 
-def _reply(labels: list[str]) -> dict:
+def _kinds(shared_context: bool) -> list[str]:
+    return ["record", "other", "context"] if shared_context else ["record", "other"]
+
+
+def _reply(labels: list[str], *, shared_context: bool = False) -> dict:
     place = {"type": "array", "prefixItems": [{"type": "string", "enum": labels},
-                                              {"type": "string", "enum": ["record", "other"]},
+                                              {"type": "string", "enum": _kinds(shared_context)},
                                               {"type": ["string", "null"]}, {"type": "string"}],
              "items": False, "minItems": 3, "maxItems": 4}
     return {"type": "object", "properties": {
@@ -197,9 +305,26 @@ def occurrences(haystack: str, needle: str) -> list[tuple[int, int]]:
     return found
 
 
+def _nearby(window: Window, texts: dict[str, str], index: int, text: str) -> tuple[int, int, str] | None:
+    """Where a copied record start found nowhere in its named line lies, when the window's primary text holds exactly
+    one such place: in a neighbouring line (its label off by one), or running from the named line onto the next line
+    of the same segment. The primary index, the start offset in that line and the text its printed label is sought in.
+    """
+    units = window.primary
+    lines = [texts[unit.segment][unit.start:unit.end] for unit in units]
+    hits = {(other, start): lines[other][start:] for other in (index - 1, index + 1) if 0 <= other < len(lines)
+            for start, _ in occurrences(lines[other], text)}
+    if index + 1 < len(lines) and units[index].segment == units[index + 1].segment and \
+            not texts[units[index].segment][units[index].end:units[index + 1].start].strip(WHITE_SPACE):
+        joined, seam = f"{lines[index]} {lines[index + 1]}", len(lines[index])
+        hits |= {(index, start): joined[start:] for start, end in occurrences(joined, text) if start < seam < end}
+    return (*next(iter(hits)), next(iter(hits.values()))) if len(hits) == 1 else None
+
+
 def _observe(answer: dict, window: Window, texts: dict[str, str], labels: list[str],
-             issues: list[Issue]) -> _Seen | None:
-    """The window's places located in its own lines, or None when the reply is not the requested shape."""
+             issues: list[Issue], *, nearby: bool = False, shared_context: bool = False) -> _Seen | None:
+    """The window's places located in its own lines, or None when the reply is not the requested shape. With
+    `nearby` (defaults 8), a start found nowhere in its named line is placed where `_nearby` finds it once."""
     places, begins, ends = (answer.get(key) for key in ("places", "begins_inside_record", "ends_inside_record"))
     if not isinstance(places, list) or begins not in (True, False, None) or ends not in (True, False, None):
         return None
@@ -207,13 +332,19 @@ def _observe(answer: dict, window: Window, texts: dict[str, str], labels: list[s
     unplaced: set[int] = set()
     for place in places:
         if not isinstance(place, list) or len(place) not in (3, 4) or place[0] not in labels or \
-                place[1] not in ("record", "other"):
+                place[1] not in _kinds(shared_context):
             return None
         line_label, kind, label, text = (*place, None)[:4]
         index = labels.index(line_label)
         unit = window.primary[index]
         line = texts[unit.segment][unit.start:unit.end]
         starts = [0] if not isinstance(text, str) or not text.strip() else [a for a, _ in occurrences(line, text)]
+        if nearby and kind == "record" and not starts and (moved := _nearby(window, texts, index, text)) is not None:
+            issues.append(Issue("boundary_relocated", f"a record start {text!r} named {line_label} was found once "
+                                f"nearby, in {window.primary[moved[0]].segment} at {window.primary[moved[0]].start + moved[1]}"))
+            index, start, rest = moved
+            unit = window.primary[index]
+            line, starts = " " * start + rest, [start]  # the label is sought from the start on, across the join
         if len(starts) != 1:
             issues.append(Issue("boundary_unplaced", f"a {kind} start {text!r} occurs {len(starts)} times in "
                                 f"{unit.segment} [{unit.start}:{unit.end}]"))
@@ -234,7 +365,9 @@ def _observe(answer: dict, window: Window, texts: dict[str, str], labels: list[s
             same = {(kind, label) for at, kind, label in found[index] if at == offset}
             kinds = {kind for kind, _ in same}
             labels_at = {label for _, label in same if label is not None}
-            kind = kinds.pop() if len(kinds) == 1 else "unresolved"
+            # a record and an `other` at one spot are the record: a heading read as both begins it rather than
+            # leaving it unresolved
+            kind = "record" if "record" in kinds else "context" if "context" in kinds else "other"
             located.append((index, offset, kind, labels_at.pop() if len(labels_at) == 1 else None))
     return _Seen(window, True, located, begins, ends)
 
@@ -250,22 +383,32 @@ def groups_of(units: Sequence[Unit], passages: Sequence[Passage], by: str) -> li
 
 def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, str, dict], bool],
              ask: Callable[..., dict | None], *, overlap: int, splits: int, by: str = "budget", workers: int = 1,
-             progress: Callable[[list[dict], list[dict]], None] | None = None) -> dict | None:
+             progress: Callable[[list[dict], list[dict]], None] | None = None, frontier: bool = False,
+             unanswered: tuple[type[BaseException], ...] = (),
+             nearby: bool = False, shared_context: bool = False, unique_labels: bool = False) -> dict | None:
     """The discovery body: entries, ledger, windows, issues and calls (as `Call`s), or None when not even one code
     point fits a discovery request. `fits_budget(system, user, schema)` counts a request against the stage's budget;
     `ask(record, system, user, schema, calls, issues)` makes one counted call. Windows never cross a `groups_of(by)`
-    boundary; context does. Windows are asked in source order, `workers` at once, slice by slice, then every failed
-    one's halves. Once an `ask` in a slice raises, no later window is asked, and the first raised in source order is
-    raised once the slice has stopped: a durable planning round yields at most `workers` discovery calls. Before each
-    call, `progress` is given the record starts the earlier slices found, in source order, and the lines the window
-    labels: a view of the run while it reads, never an input to discovery."""
+    boundary; context does. Before each call and after each valid reply, `progress` receives the record starts found
+    so far in source order and the window's labelled lines.
+
+    Unified Catalog uses `frontier`: a failed window's halves are requested as soon as it fails. Durable planning
+    visits windows in source order on one thread. It catches `unanswered` exceptions from calls awaiting saved replies
+    and stops after `workers` windows are waiting. Until the body is `complete`, it contains only the fully read
+    prefix, including split windows, and the entries whose end that prefix settles (`_assemble`). With `frontier`
+    and no `unanswered` exceptions, up to `workers` windows run concurrently and the first error in source order is
+    raised after the workers stop. With `frontier` disabled, windows run in groups of up to `workers` before split
+    retries are attempted."""
     texts = {passage.id: passage.text for passage in evidence.passages}
+    kinds = kinds_of(evidence.passages)
     system = DISCOVERY.format(description=description)
+    if shared_context:
+        system += SHARED_CONTEXT
 
     def fits(window: Window) -> bool:
-        user, labels = _render(window, texts)
-        return fits_budget(system, user, _reply(labels))
-    units, windows, at = units_of(evidence.passages), [], 0
+        user, labels = _render(window, texts, kinds)
+        return fits_budget(system, user, _reply(labels, shared_context=shared_context))
+    units, windows, at = units_of([each for each in evidence.passages if each.label not in FURNITURE]), [], 0
     for group in groups_of(units, evidence.passages, by):
         planned = plan(group, texts, fits, overlap=overlap, lead=units[max(0, at - overlap):at],
                        trail=units[at + len(group):at + len(group) + overlap])
@@ -275,29 +418,40 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
         at += len(group)
     rank = {passage.id: number for number, passage in enumerate(evidence.passages)}
     done: list[_Seen] = []
+    lock = threading.Lock()
 
-    def one(window: Window, found: list[dict]) -> tuple[_Seen | None, list, list[Issue]]:
-        user, labels = _render(window, texts)
+    def report(window: Window) -> None:
+        # Called under the lock: a slower peer must never publish an older snapshot over a completed window.
         if progress is not None:
+            found = record_starts(sorted(done, key=lambda each: (rank[each.window.primary[0].segment],
+                                                                each.window.primary[0].start)))
             progress(found, ranges_json(window.primary))
+
+    def one(window: Window, depth: int) -> tuple[_Seen | None, list, list[Issue]]:
+        user, labels = _render(window, texts, kinds)
+        with lock:
+            report(window)
         calls: list = []
         issues: list[Issue] = []
-        answer = ask(None, system, user, _reply(labels), calls, issues)
-        return (_observe(answer, window, texts, labels, issues) if answer is not None else None), calls, issues
+        answer = ask(None, system, user, _reply(labels, shared_context=shared_context), calls, issues)
+        observed = _observe(answer, window, texts, labels, issues, nearby=nearby,
+                            shared_context=shared_context) if answer is not None else None
+        if observed is not None:
+            with lock:
+                done.append(observed)
+                report(window)
+        return observed, calls, issues
 
     def read(batch: list[Window], depth: int) -> list[list[tuple[_Seen | None, list, list[Issue]]]]:
         """Per window of `batch`, in order: its reading, then its halves' when it failed and may still be halved."""
         size, results = max(1, workers), []
         with ThreadPoolExecutor(max_workers=size, thread_name_prefix="discovery") as pool:
             for at in range(0, len(batch), size):
-                found = record_starts(sorted(done, key=lambda each: (rank[each.window.primary[0].segment],
-                                                                    each.window.primary[0].start)))
-                futures = [pool.submit(one, window, found) for window in batch[at:at + size]]
+                futures = [pool.submit(one, window, depth) for window in batch[at:at + size]]
                 for future in futures:
                     if (error := future.exception()) is not None:
                         raise error
                 results += [future.result() for future in futures]
-                done.extend(observed for observed, _, _ in results[-len(futures):] if observed is not None)
         cut = [split(window, texts, fits, overlap=overlap) if observed is None and len(window.primary) > 1
                and depth < splits else [] for window, (observed, _, _) in zip(batch, results, strict=True)]
         halves = iter(read([half for each in cut for half in each], depth + 1) if any(cut) else ())
@@ -310,18 +464,315 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
                 issues.append(Issue("discovery_window_failed", f"no valid discovery reply for {_where(window)}"))
             readings.append([(observed or _Seen(window, False, []), calls, issues)])
         return readings
-    readings = [item for each in read(windows, 0) for item in each]
+
+    def resolve(window: Window, depth: int) -> list | None:
+        """The window's reading, then its halves' when it failed and may still be halved, each half once the one
+        before it is read; None once one of them is unanswered."""
+        try:
+            observed, calls, issues = one(window, depth)
+        except unanswered:
+            return None
+        if observed is None and len(window.primary) > 1 and depth < splits:
+            readings = [(None, calls, issues)]
+            for half in split(window, texts, fits, overlap=overlap):
+                if (more := resolve(half, depth + 1)) is None:
+                    return None
+                readings += more
+            return readings
+        elif observed is None:
+            issues.append(Issue("discovery_window_failed", f"no valid discovery reply for {_where(window)}"))
+        return [(observed or _Seen(window, False, []), calls, issues)]
+
+    if frontier:
+        resolved, waiting = [], 0
+        if unanswered:
+            for window in windows:
+                resolved.append(each := resolve(window, 0))
+                waiting += each is None
+                if waiting == max(1, workers):
+                    break
+        else:
+            halt = threading.Event()
+
+            def turn(window: Window) -> list:
+                if halt.is_set():
+                    return []
+                try:
+                    return resolve(window, 0)
+                except BaseException:
+                    halt.set()
+                    raise
+            with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="discovery") as pool:
+                futures = [pool.submit(turn, window) for window in windows]
+            for future in futures:  # the first error in source order, once every window has stopped
+                if (error := future.exception()) is not None:
+                    raise error
+            resolved = [future.result() for future in futures]
+        complete = None not in resolved
+        readings = [item for each in resolved[:None if complete else resolved.index(None)] for item in each]
+    else:
+        readings, complete = [item for each in read(windows, 0) for item in each], True
     seen = [observed for observed, _, _ in readings if observed is not None]
-    return {**_assemble(seen, evidence, texts), "windows": [_window_json(each) for each in seen],
+    return {**_assemble(seen, evidence, texts, prefix=not complete, unique_labels=unique_labels), "windows": [_window_json(each) for each in seen],
             "issues": [*(Issue("reading_order", detail) for detail in evidence.order_issues),
                        *(issue for _, _, issues in readings for issue in issues)],
-            "calls": [call for _, calls, _ in readings for call in calls]}
+            "calls": [call for _, calls, _ in readings for call in calls]} | ({"complete": complete} if frontier else {})
+
+
+def children(body: dict, evidence: Evidence, description: str, fits_budget: Callable[[str, str, dict], bool],
+             ask: Callable[..., dict | None], *,
+             progress: Callable[[list[dict], list[dict]], None] | None = None, cuts: Sequence[int] | None = None,
+             unanswered: tuple[type[BaseException], ...] = ()) -> dict:
+    """Defaults 8: the completed discovery body with the records printed inside its records (a numbered find in a
+    grave's list) carved out of them, read top to bottom: (1) which entry owns each of the entries' lines; (2) counted
+    windows over those lines, shown under their record's heading; (3) one call per window lists the entities inside
+    each record, and a listed child is kept only as whole lines of one entry after its first line, apart from other
+    children, without the entry's own printed label; (4) each kept child becomes an entry owning its lines and naming
+    its enclosing entry as `parent`, whose remaining ranges are the child's `context`; the parent's ranges and the
+    ledger rows are cut to match. A failed reply is an issue and a failed window, never retried. Before each call,
+    `progress` is given the discovered record starts and the lines the window labels, as in `discover`.
+
+    Defaults 10 carves while discovery still reads, so nothing found later may change a window already asked: no
+    window crosses one of `cuts`, the body's entry counts after each discovery window (`_assemble`), which are the
+    same however many windows are read. The entries after the last cut of a body that is not `complete` (a prefix,
+    `discover`) wait for the window that settles them; the complete body's last window settles the rest, so a
+    source read in one discovery window is carved as under defaults 9. `unanswered` are the exceptions an `ask` raises for a call
+    whose reply is not there yet (as in `discover`): none is raised, and every window is still asked, so their calls
+    run at once. While an entry waits or a window is not read, the body is not `complete` and holds only the entries
+    whose children are all known, final as the complete body's: those before the entry owning the first line not
+    read."""
+    texts = {passage.id: passage.text for passage in evidence.passages}
+    kinds = kinds_of(evidence.passages)
+    system = CHILDREN.format(description=description)
+    entries = body["entries"]
+
+    # (1) The entries' lines in source order, and per segment by start, the entry owning each.
+    owned = [(Unit(each["segment"], each["start"], each["end"]), number)
+             for number, entry in enumerate(entries) for each in entry["ranges"]]
+    by_segment: dict[str, list[tuple[Unit, int]]] = {}
+    for unit, number in owned:
+        by_segment.setdefault(unit.segment, []).append((unit, number))
+    for lines in by_segment.values():
+        lines.sort(key=lambda pair: pair[0].start)
+    starts = {segment: [unit.start for unit, _ in lines] for segment, lines in by_segment.items()}
+
+    def owner(unit: Unit) -> int:  # a planned piece of a line too long for one window is owned like the line
+        line, number = by_segment[unit.segment][bisect_right(starts[unit.segment], unit.start) - 1]
+        assert line.start <= unit.start and unit.end <= line.end, unit
+        return number
+
+    # (2) Counted windows; each request shows its lines under their record's heading and names them in its reply.
+    def render(window: Window) -> tuple[str, list[str], dict]:
+        labels, shown, current = [], [], None
+        for number, unit in enumerate(window.primary, 1):
+            if owner(unit) != current:
+                current = owner(unit)
+                label = entries[current]["label"]
+                shown.append(f"### RECORD {current + 1}" + (f" (printed label {label})" if label else ""))
+            labels.append(f"L{number}")
+            kind = f" {kinds[unit.segment]}" if unit.segment in kinds else ""
+            shown.append(f"[L{number}{kind}] {texts[unit.segment][unit.start:unit.end]}")
+        child = {"type": "array", "prefixItems": [{"type": "string", "enum": labels}, {"type": "string", "enum": labels},
+                                                  {"type": ["string", "null"]}], "items": False, "minItems": 3,
+                 "maxItems": 3}
+        reply = {"type": "object", "properties": {"children": {"type": "array", "items": child}},
+                 "required": ["children"], "additionalProperties": False}
+        return "\n".join(shown) + "\n\nReturn the JSON object now.", labels, reply
+
+    def fits(window: Window) -> bool:
+        user, _, reply = render(window)
+        return fits_budget(system, user, reply)
+    whole = body.get("complete", True)  # no prefix ends with the last window, so its cut is none: the rest is one batch
+    bounds = [len(entries)] if cuts is None else sorted(
+        {cut for cut in (cuts[:-1] if whole else cuts) if 0 < cut <= len(entries)} | ({len(entries)} if whole else set()))
+    begins = [0, *accumulate(len(entry["ranges"]) for entry in entries)]  # each entry's first line in `owned`
+    windows, calls, issues, found, failed, claimed = [], [], [], [], 0, set()
+    for first, last in pairwise([0, *bounds]):
+        batch = plan([unit for unit, _ in owned[begins[first]:begins[last]]], texts, fits, overlap=0) \
+            if begins[last] > begins[first] else []
+        if batch is None:  # a line that fit a discovery request beside its longer instructions fits this one
+            issues.append(Issue("children_window_failed", "a record line fits no children request"))
+            batch, failed = [], failed + 1
+        windows += batch
+
+    # (3) Ask each window; keep each listed child that is whole lines of one record after its first line.
+    break_ranges: dict[int, tuple[tuple[str, int, int], ...]] = {}
+    for number, entry in enumerate(entries):
+        entry_units = [Unit(each["segment"], each["start"], each["end"]) for each in entry["ranges"]]
+        breaks = fragment_breaks(entry["id"], entry_units, body["ledger"], evidence)
+        if breaks:
+            break_ranges[number] = tuple(
+                (entry_units[idx].segment, entry_units[idx].start, entry_units[idx].end) for idx in sorted(breaks)
+            )
+    ids = {entry["id"] for entry in entries}
+    record_starts_ = [{"segment": entry["ranges"][0]["segment"], "label": entry["label"],
+                       "ranges": _spans(entry["ranges"])} for entry in entries]
+    read = len(windows)  # the windows read from the start on: the entries are carved in source order
+    for number, window in enumerate(windows):
+        user, labels, reply = render(window)
+        if progress is not None:
+            progress(record_starts_, ranges_json(window.primary))
+        try:
+            answer = ask(None, system, user, reply, calls, issues)
+        except unanswered:
+            read = min(read, number)
+            continue
+        if number > read:
+            continue
+        rows = answer.get("children") if isinstance(answer, dict) else None
+        if not isinstance(rows, list):
+            issues.append(Issue("children_window_failed", f"no valid children reply for {_where(window)}"))
+            failed += 1
+            continue
+        for row in rows:
+            first, last = (labels.index(row[0]), labels.index(row[1])) if isinstance(row, list) and len(row) == 3 \
+                and row[0] in labels and row[1] in labels else (None, None)
+            lines = window.primary[first:last + 1] if first is not None and first <= last else ()
+            parents = {owner(unit) for unit in lines}
+            parent = parents.pop() if len(parents) == 1 else None
+            first_line = entries[parent]["ranges"][0] if parent is not None else None
+            bridges_gap = parent is not None and any(
+                unit.segment == seg and bs <= unit.start < be
+                for unit in lines[1:]
+                for seg, bs, be in break_ranges.get(parent, ())
+            )
+            if parent is None or (lines[0].segment, lines[0].start) == (first_line["segment"], first_line["start"]) \
+                    or f"{lines[0].segment}@{lines[0].start}" in ids or claimed.intersection(lines) or bridges_gap:
+                issues.append(Issue("child_dropped", f"child {row!r} is not whole lines of one record after its "
+                                    "first line, apart from other children"))
+                continue
+            label = row[2] if isinstance(row[2], str) and row[2].strip() and any(
+                occurrences(texts[unit.segment][unit.start:unit.end], row[2]) for unit in lines) else None
+            if _same_label(label, entries[parent]["label"]):  # the record itself, listed again
+                issues.append(Issue("child_dropped", f"child {row!r} repeats its record's printed label"))
+                continue
+            claimed.update(lines)
+            found.append((parent, lines, label))
+
+    known = owner(windows[read].primary[0]) if read < len(windows) else bounds[-1] if bounds else 0
+    if known < len(entries):
+        body = {**body, "complete": False}
+        entries = entries[:known]
+        found = [each for each in found if each[0] < known]
+
+    # (4) Carve: each child owns its lines; its parent's ranges and the ledger rows are cut around them.
+    carved = [dict(entry) for entry in entries]
+    taken: dict[Unit, str] = {}
+    for parent, lines, label in found:
+        child = {"id": f"{lines[0].segment}@{lines[0].start}", "label": label, "ranges": ranges_json(lines),
+                 "context": [], "end": "validated", "parent": entries[parent]["id"]}
+        carved.append(child)
+        taken |= dict.fromkeys(lines, child["id"])
+    cuts = {segment: [(unit.start, unit.end, child) for unit, child in group] for segment, group in groupby(
+        sorted(taken.items(), key=lambda pair: (pair[0].segment, pair[0].start)), key=lambda pair: pair[0].segment)}
+    cut_starts = {segment: [start for start, _, _ in each] for segment, each in cuts.items()}
+
+    def pieces(row: dict) -> list[tuple[Unit, str | None]]:  # `row` cut around the child lines inside it
+        within = cuts.get(row["segment"], [])
+        at, cut = row["start"], []
+        for start, end, child in within[bisect_right(cut_starts.get(row["segment"], []), row["start"] - 1):]:
+            if end > row["end"]:
+                break
+            cut += [(unit, None) for unit in trimmed(row["segment"], texts[row["segment"]], at, start)]
+            cut += [(Unit(row["segment"], start, end), child)]
+            at = end
+        return cut + [(unit, None) for unit in trimmed(row["segment"], texts[row["segment"]], at, row["end"])]
+    for entry in carved:
+        if "parent" not in entry:
+            entry["ranges"] = ranges_json([unit for each in entry["ranges"] for unit, child in pieces(each) if not child])
+    by_id = {entry["id"]: entry for entry in carved}
+    for entry in carved:
+        if "parent" in entry:
+            entry["context"] = list(by_id[entry["parent"]]["ranges"])
+    ledger = [{**row, "start": unit.start, "end": unit.end} | ({"entry": child} if child else {})
+              for row in body["ledger"] for unit, child in (
+                  pieces(row) if row["disposition"] == "entry" else [(Unit(row["segment"], row["start"], row["end"]), None)])]
+    rank = {passage.id: number for number, passage in enumerate(evidence.passages)}
+    carved.sort(key=lambda entry: (rank[entry["ranges"][0]["segment"]], entry["ranges"][0]["start"])
+                if entry["ranges"] else (len(rank), 0))
+    return {**body, "entries": [entry for entry in carved if entry["ranges"]], "ledger": ledger,
+            "calls": [*body["calls"], *calls], "issues": [*body["issues"], *issues],
+            "children": {"windows": len(windows), "failed": failed}}
 
 
 def record_starts(seen: Sequence[_Seen]) -> list[dict]:
-    """The record starts the windows read so far found, each by its segment and printed label."""
-    return [{"segment": each.window.primary[index].segment, "label": label}
-            for each in seen for index, _, kind, label in each.places if kind == "record"]
+    """The record starts the windows read so far found, each by its segment and printed label, with the text up to
+    its window's next place: a preview of the record, whose end a later window or the children pass may still move."""
+    found = []
+    for each in seen:
+        units = each.window.primary
+        for at, (index, offset, kind, label) in enumerate(each.places):
+            last, stop = each.places[at + 1][:2] if at + 1 < len(each.places) else (len(units) - 1, units[-1].end)
+            if kind == "record":
+                found.append({"segment": units[index].segment, "label": label, "ranges": _spans(ranges_json(
+                    [Unit(unit.segment, offset if number == index else unit.start, stop if number == last else unit.end)
+                     for number, unit in enumerate(units[index:last + 1], index)]))})
+    return found
+
+
+def _spans(ranges: Sequence[dict]) -> list[dict]:
+    """Preserve canonical order and disjoint ownership for display, omitting empty ranges."""
+    return [dict(each) for each in ranges if each["end"] > each["start"]]
+
+
+def table_notes(body: dict, evidence: Evidence, complete: bool = True) -> dict:
+    """Share following record-free table qualifications with its entries, without making them record text.
+
+    Headers precede entries, while units, abbreviations and reference-marker definitions often follow them.
+    Only ranges explicitly classified as shared qualifications are eligible; a heading, another table, a record
+    or ordinary record-free text ends following notes. The counted request budget bounds what the field call can
+    read. Child records retain their separately defined parent context.
+
+    A body that is not `complete` (a prefix, `discover`) keeps only the entries before the first one of a table whose
+    notes are not all read: its context could still grow, so it is not final yet. The last segment read may be read
+    in part, so it counts as not read.
+    """
+    by_segment = {}
+    for row in body['ledger']:
+        by_segment.setdefault(row['segment'], []).append(row)
+    edge = None if complete else max((index for index, passage in enumerate(evidence.passages)
+                                      if passage.id in by_segment and passage.label not in FURNITURE), default=-1)
+    unsettled = set()
+
+    def reference(row):
+        return {k: row[k] for k in ('segment', 'start', 'end')}
+
+    notes = {}
+    for index, passage in enumerate(evidence.passages):
+        if passage.label != 'Table':
+            continue
+        following = [reference(row) for row in by_segment.get(passage.id, []) if row.get('shared_context')]
+        if edge is not None and index >= edge:
+            unsettled.add(passage.id)
+        for position, after in enumerate(evidence.passages[index + 1:], index + 1):
+            if after.label in FURNITURE:
+                continue
+            if after.label in HEADINGS or after.label == 'Table':
+                break
+            rows = sorted(by_segment.get(after.id, []), key=lambda row: row['start'])
+            for row in rows:
+                if not row.get('shared_context'):
+                    break
+                following.append(reference(row))
+            if any(not row.get('shared_context') for row in rows):
+                break
+            if edge is not None and position >= edge:  # more notes may follow what is read of it
+                unsettled.add(passage.id)
+            if not rows or passage.id in unsettled:
+                break
+        notes[passage.id] = following
+    entries = []
+    for entry in body['entries']:
+        segments = {r['segment'] for r in entry['ranges']}
+        table = next(iter(segments)) if len(segments) == 1 and 'parent' not in entry else None
+        if table in unsettled:
+            break
+        extra = notes.get(table, [])
+        # a note inside the table may already precede the entry, one range per line of the merged ledger row
+        held = [c for c in entry['context'] if not any(
+            c['segment'] == r['segment'] and r['start'] <= c['start'] and c['end'] <= r['end'] for r in extra)]
+        entries.append({**entry, 'context': [*held, *extra]} if extra else entry)
+    return {**body, 'entries': entries}
 
 
 class StreamedPlaces:
@@ -366,18 +817,34 @@ def _window_json(seen: _Seen) -> dict:
             "context_omitted": [{"kind": kind, **ranges_json([unit])[0]} for kind, unit in seen.window.omitted]}
 
 
-def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str]) -> dict:
-    """Regions from the windows' places and their explicit continuation observations; then entries and the ledger."""
+def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, prefix: bool = False,
+              unique_labels: bool = False) -> dict:
+    """Regions from the windows' places and their explicit continuation observations; then entries and the ledger.
+
+    A `prefix` is the windows read so far from the start of the source: a later window only adds entries after them,
+    so every entry here is final (number, ranges, context, end) except the last, when it is still open at the prefix's
+    end (the next window decides its end) or a later record start could still continue it (its printed label names a
+    record); it is left out. When `unique_labels` is true (schema declares a `recordIdentity` field), non-adjacent
+    occurrences with the same normalised printed label merge into the first entry seen for that label, so `settled()`
+    defers publication until discovery completes. `cuts` are the entries a prefix ending with each window would hold:
+    the entries each window settles, the same however many windows follow (`children` asks no window across one)."""
     units: list[Unit] = [unit for each in seen for unit in each.window.primary]
+    cuts: list[int] = []
     regions: list[list] = []  # [kind, entry index or None, (unit index, offset)]
     entries: list[dict] = []
+    by_label: dict[str, int] = {}
     open_entry: int | None = None
     previous: _Seen | None = None
     first = 0
 
     def close(end: str) -> None:
-        if open_entry is not None:
+        if open_entry is not None and not (unique_labels and entries[open_entry]["end"] == "unresolved"):
             entries[open_entry]["end"] = end
+
+    def settled() -> int:  # without the last entry while it is open or a later record start could continue it
+        if unique_labels:
+            return 0
+        return len(entries) - (open_entry is not None or bool(entries) and _names(entries[-1]["label"]))
 
     for each in seen:
         start = (first, units[first].start)
@@ -388,32 +855,102 @@ def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str]) -> d
             close("unresolved")
             regions.append(["unresolved", None, start])
             open_entry, previous = None, each
+            cuts.append(settled())
             continue
         closed_cleanly = previous is not None and previous.ok and previous.ends is False
+        joins = (previous is not None and previous.ok and previous.ends is True and each.begins is True
+                 and open_entry is not None)
+        if (joins and places and places[0][0] == start
+                and (places[0][1] == "other" or places[0][1:] == ("record", None)
+                     or (places[0][1] == "record" and _same_label(places[0][2], entries[open_entry]["label"])))):
+            places = places[1:]  # both flags say the record continues: an unlabelled place, or the open record's own
+            # label reprinted (a continued heading), at the start does not end it
         if not places or places[0][0] != start:  # the head: text before the window's first place
-            joins = (previous is not None and previous.ok and previous.ends is True and each.begins is True
-                     and open_entry is not None)
             if not joins:
                 close("validated" if closed_cleanly else "unresolved")
                 head = "other" if each.begins is False and (previous is None or closed_cleanly) else "unresolved"
                 regions.append([head, None, start])
                 open_entry = None
         else:
-            close("validated" if closed_cleanly and each.begins is False else "unresolved")
+            # both flags say the record continues, but a record with another printed label begins the window: the two
+            # labels mark the boundary, so the open record ends where the new one begins
+            switches = (joins and places[0][1] == "record" and places[0][2] is not None
+                        and entries[open_entry]["label"] is not None)
+            close("validated" if (closed_cleanly and each.begins is False) or switches else "unresolved")
             open_entry = None
         for position, kind, label in places:
+            key = _label_key(label) if unique_labels and kind == "record" else None
+            match = by_label.get(key) if key is not None else None
+            if match is None and kind == "record" and bool(entries) and _names(label) and _same_label(label, entries[-1]["label"]):
+                match = len(entries) - 1
+            if match is not None and open_entry == match:
+                continue  # the open record's own label again, directly after its text: the record goes on
             close("unresolved" if kind == "unresolved" else "validated")
             open_entry = None
-            if kind == "record":
+            if match is not None:  # after record-free, unresolved, or another record's text: the record goes on
+                open_entry = match
+            elif kind == "record":
                 entries.append({"id": f"{units[position[0]].segment}@{position[1]}", "label": label, "ranges": [],
                                 "context": [], "end": "validated"})
                 open_entry = len(entries) - 1
+                if key is not None:
+                    by_label[key] = open_entry
             regions.append([kind, open_entry, position])
         previous = each
+        cuts.append(settled())
+    if prefix:
+        body = _ledger(regions, units, entries, evidence, texts )
+        return {**body, "entries": entries[:settled()], "cuts": cuts}
     if previous is not None and previous.ok:
         close({False: "validated", True: "unresolved" if _unread_after(units[-1], evidence) else "source_end",
                None: "unresolved"}[previous.ends])
-    return _ledger(regions, units, entries, evidence, texts)
+    return {**_ledger(regions, units, entries, evidence, texts ), "cuts": cuts}
+
+
+def _same_label(one: str | None, other: str | None) -> bool:
+    """Whether two printed labels are the same one, compared as `locate` compares text (NFKC, case folded, whitespace
+    collapsed); a missing label or a bare mark never names the same record."""
+    return (one is not None and other is not None and any(char.isalnum() for char in one)
+            and normalise(one.strip()).text == normalise(other.strip()).text)
+
+
+def _label_key(label: str | None) -> str | None:
+    """Canonical normalised key for a printed record label; None when absent or a bare mark."""
+    return normalise(label.strip()).text if _names(label) else None
+
+
+def fragment_breaks(entry_id: str, units: Sequence[Unit], ledger: Sequence[dict],
+                    evidence: Evidence) -> frozenset[int]:
+    """Indices `i >= 1` in `units` where non-furniture source owned elsewhere lies between `units[i - 1]`
+    and `units[i]`, separating non-contiguous fragments joined onto one record."""
+    if len(units) < 2:
+        return frozenset()
+    all_passages = (*evidence.passages, *evidence.withheld)
+    order = {passage.id: number for number, passage in enumerate(all_passages)}
+    furniture = {passage.id for passage in all_passages if passage.label in FURNITURE}
+    other_starts = sorted(
+        (order[row["segment"]], row["start"])
+        for row in ledger
+        if row.get("entry") != entry_id and row["end"] > row["start"]
+        and row["segment"] in order and row["segment"] not in furniture
+    )
+    if not other_starts:
+        return frozenset()
+    breaks: set[int] = set()
+    for index in range(1, len(units)):
+        prev, curr = units[index - 1], units[index]
+        prev_pos = (order[prev.segment], prev.end)
+        curr_pos = (order[curr.segment], curr.start)
+        at = bisect_right(other_starts, (prev_pos[0], prev_pos[1] - 1))
+        if at < len(other_starts) and other_starts[at] < curr_pos:
+            breaks.add(index)
+    return frozenset(breaks)
+
+
+def _names(label: str | None) -> bool:
+    """Whether a printed label can name one record: it holds a letter or digit. A bare mark (a bullet, a dash) may be
+    printed on every record, so it names none."""
+    return label is not None and any(unicodedata.category(char)[0] in "LN" for char in label)
 
 
 def _unread_after(last: Unit, evidence: Evidence) -> bool:
@@ -427,7 +964,8 @@ def _unread_after(last: Unit, evidence: Evidence) -> bool:
 def _ledger(regions: list[list], units: list[Unit], entries: list[dict], evidence: Evidence,
             texts: dict[str, str]) -> dict:
     ledger: list[dict] = []
-    others: list[Unit] = []
+    others: list[dict] = []
+    begun: set[int] = set()  # an entry continued after other text owns several regions; its context is its first's
     ends = [region[2] for region in regions[1:]] + [(len(units), 0)] * bool(regions)
     for (kind, entry, (first, offset)), (last, stop) in zip(regions, ends, strict=True):
         owned = [piece for index in range(first, min(last, len(units) - 1) + 1)
@@ -435,18 +973,25 @@ def _ledger(regions: list[list], units: list[Unit], entries: list[dict], evidenc
                                       offset if index == first else units[index].start,
                                       stop if index == last else units[index].end)]
         if entry is not None:
-            entries[entry]["ranges"] = ranges_json(owned)
-            entries[entry]["context"] = ranges_json(others[-CONTEXT_UNITS:])
-        elif kind == "other":
-            others += owned
+            if entry not in begun:
+                begun.add(entry)
+                # Range dictionaries stay read-only; share them without sharing the growing prefix list.
+                entries[entry]["context"] = others[-CONTEXT_UNITS:]
+            entries[entry]["ranges"] += ranges_json(owned)
+        elif kind in ("other", "context"):
+            others += ranges_json(owned)
         for piece in owned:
             row = {"segment": piece.segment, "start": piece.start, "end": piece.end,
-                   "disposition": "entry" if entry is not None else kind,
+                   "disposition": "entry" if entry is not None else "other" if kind == "context" else kind,
                    "entry": entries[entry]["id"] if entry is not None else None}
+            if kind == "context":
+                row["shared_context"] = True
             if ledger and {**ledger[-1], "start": 0, "end": 0} == {**row, "start": 0, "end": 0}:
                 ledger[-1]["end"] = piece.end  # the same region's next line of one segment: only White_Space between
             else:
                 ledger.append(row)
+    ledger += [{**row, "disposition": "other", "entry": None}
+               for row in ranges_json(units_of([each for each in evidence.passages if each.label in FURNITURE]))]
     ledger += [{"segment": unit.segment, "start": unit.start, "end": unit.end, "disposition": "withheld", "entry": None}
                for unit in units_of(evidence.withheld)]
     return {"entries": entries, "ledger": ledger}

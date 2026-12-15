@@ -31,7 +31,11 @@ export type ProjectContextRouteState = {
 export type WriteResult = Promise<ProjectContextFailure | null>
 
 export type ProjectContextsValue = {
+  /** Pinned first, then in the listing's own order. */
   projects: ProjectContext[]
+  /** Pinned Project Context IDs, kept in this browser. */
+  pinned: ReadonlySet<string>
+  togglePin: (projectContextId: string) => void
   /** Latest persisted events across the researcher's Project Contexts. */
   recentActivity: ProjectContextActivityEvent[]
   listState:
@@ -83,6 +87,8 @@ export type ProjectContextsValue = {
   observeIngestions: (projectContextId: string) => () => void
   /** Dismisses a failed Source Ingestion; the failure when Studio refused, null when it is gone. */
   dismissIngestion: (projectContextId: string, workflowId: string) => WriteResult
+  /** Retries a failed Source Ingestion from the PDF Studio kept; the failure when Studio refused, null once admitted. */
+  retryIngestion: (projectContextId: string, workflowId: string) => WriteResult
   addSources: (
     sources: readonly {
       projectContextId: string
@@ -107,6 +113,28 @@ export type ProjectIngestions = {
   ingestions: readonly SourceIngestion[]
   /** The last read failed: the rows are the last known ones. */
   stale: boolean
+}
+
+/**
+ * A project's unfinished Source Documents, as one list in two halves: this
+ * tab's items until Studio lists them, then Studio's own Source Ingestions.
+ * A succeeded ingestion is not here: it is the branch's Source Document.
+ */
+export function pendingSources(
+  { ingestingSources, ingestions }: Pick<ProjectContextsValue, 'ingestingSources' | 'ingestions'>,
+  projectContextId: string,
+) {
+  const listed = ingestions[projectContextId]?.ingestions ?? []
+  const listedIds = new Set(listed.map((row) => row.workflowId))
+  return {
+    // An admitted upload can be listed before the machine drops it: the listing wins.
+    queued: ingestingSources.filter(
+      (source) =>
+        source.projectContextId === projectContextId &&
+        (source.kind === 'reprocess' || source.status !== 'admitted' || !listedIds.has(source.workflowId!)),
+    ),
+    listed: listed.filter((row) => row.status !== 'succeeded'),
+  }
 }
 
 export const ProjectContextsContext =

@@ -61,7 +61,7 @@ from kei_exp.transcription.vlm import (
     vlm_options,
 )
 from tests.helpers.fake import FakeTranscriber, registered
-from tests.helpers.synthetic import crop
+from tests.helpers.synthetic import crop, rendering
 
 OUTPUT = Path("scratch/fake/input.md")  # where main() writes the fake model's Markdown, under the working directory
 PAGE_RECORD = PageRecord(page=1, region=None, image=Image.new("RGBA", (8, 8), "blue"), seconds=0.5, input_tokens=10,
@@ -69,7 +69,7 @@ PAGE_RECORD = PageRecord(page=1, region=None, image=Image.new("RGBA", (8, 8), "b
                          stats={"input_tokens": 10, "output_tokens": 20, "stop": "length"}, markdown="partial",
                          text="partial", incomplete="page 1: VLM output incomplete (stop_reason=length).",
                          source_page=1)
-CROPS = [(1, Region("column", (0, 0, 10, 10), 0, 1.0), Image.new("L", (10, 10)))]
+CROPS = [(1, Region("column", (0, 0, 10, 10), 0, 1.0), (10, 10))]  # planned: the cut renders nothing
 
 
 @pytest.fixture
@@ -176,11 +176,11 @@ def test_the_cut_gets_the_layout_choice_and_its_crops_reach_the_transcriber(work
                                                                             layout_model):
     # Conversion passes the run's layout choice and the resulting crops to the existing OCR path.
     params = RunParams(pdf=Path("input.pdf"), model="fake", pages=(1, 1), layout_model=layout_model)
-    with patch("kei_exp.kie.stages.ocr.cut_pages", return_value=CROPS) as cutter:
+    with patch("kei_exp.kie.stages.ocr.cut_pages", return_value=CROPS) as cutter, rendering(CROPS):
         events = []
         assert convert(resolve(params), emit=events.append) == "complete output"
-        cutter.assert_called_once_with(opened_pdf, [1], 250, layout_model=layout_model)
-    assert fake.calls[-1][1] == CROPS
+        cutter.assert_called_once_with(opened_pdf, [1], 250, layout_model=layout_model, keep_margins=False)
+    assert [(page, region, image.size) for page, region, image in fake.calls[-1][1]] == CROPS
     # The cut phase counts pages, and a region says which crop it is, nothing about how many will follow.
     assert {"type": "phase", "name": "cut", "total": 1} in events, events
     region = next(event for event in events if event["type"] == "region")
@@ -218,7 +218,7 @@ def test_an_empty_cut_never_reaches_the_transcriber_and_its_report_records_the_r
 
 
 # --- The worker's hooks: an adopted result is returned with no cut and no transcription; else before_ocr goes first --
-PAGE_CROP = [crop(1, "page", (0.0, 0.0, 100.0, 100.0), 0, CropTransform(0.0, 0.0, 1.0, 1.0, None), (100, 100))]
+PAGE_CROP = [crop(1, "page", (0.0, 0.0, 100.0, 100.0), 0, CropTransform(0.0, 0.0, 1.0, 1.0, None), (348, 348))]
 
 
 def test_an_adopted_result_skips_the_cut_the_transcriber_and_before_ocr(workspace, fake, scanned):
@@ -274,7 +274,7 @@ def test_a_failed_debug_report_does_not_fail_an_accepted_run(workspace, fake, sc
     execution = resolve(RunParams(pdf=Path("input.pdf"), model="fake", cut="none",
                                   debug_dir=Path("debug"), result_dir=Path("result")))
     events = []
-    with patch.object(ocr, "write_report", side_effect=OSError("debug directory is gone")):
+    with patch("kei_exp.report.write_report", side_effect=OSError("debug directory is gone")):
         markdown = convert(execution, emit=events.append)
     assert markdown == "complete output"
     manifest = json.loads(Path("result/result.json").read_text(encoding="utf-8"))
@@ -289,7 +289,7 @@ def test_a_failed_debug_report_does_not_mask_an_incomplete_run(workspace, fake, 
     fake.records = [PAGE_RECORD]
     execution = resolve(RunParams(pdf=Path("input.pdf"), model="fake", cut="none", debug_dir=Path("debug")))
     events = []
-    with (patch.object(ocr, "write_report", side_effect=OSError("debug directory is gone")),
+    with (patch("kei_exp.report.write_report", side_effect=OSError("debug directory is gone")),
           pytest.raises(IncompleteConversionError, match="page 1")):
         convert(execution, emit=events.append)
     assert {"type": "log", "text": "Debug report not written: debug directory is gone"} in events, events
@@ -338,7 +338,8 @@ def test_the_execution_carries_the_requests_effective_settings(fake, scanned):
 
 def test_native_text_is_an_execution_of_its_own():
     # Native text is an execution of its own: no model, server, cut or knobs, whatever the request asked for.
-    with patch("kei_exp.kie.stages.ocr.native_regions", return_value=()):
+    with patch("kei_exp.kie.stages.ocr.native_regions", return_value=()), \
+            patch("kei_exp.kie.stages.ocr.undecodable_glyphs", return_value=False):
         execution = resolve(RunParams(pdf=Path("input.pdf"), model="fake", stream=True, max_image_size=1,
                                       crop_dpi=300, pages=(1, 1), debug_dir=Path("debug")))
     assert execution == Execution(pdf=Path("input.pdf"), transcriber="native", model=None, repo=None, url=None,
@@ -505,6 +506,17 @@ def test_a_doctags_document_is_exported_per_page():
     assert doctags.markdown == "exported 1" and doctags.text == "text 1"  # a DocTags document is exported per page
 
 
+def test_missing_doclang_capture_keeps_the_failed_page_and_never_looks_complete():
+    options = vlm_options(MODELS["granite_docling_v2_2b"], URL, 1200)
+    failed = docling_result(status=ConversionStatus.FAILURE, errors=(STRAY_ERROR.model_copy(update={"page_no": 1}),))
+    failed.pages[0].predictions.vlm_response = None
+    outcome = transcription_of(options, [failed], None, doclang={})
+    assert outcome.incomplete == "page 1: backend down"
+    assert not outcome.pages[0].text and not outcome.pages[0].markdown
+    success = docling_result(status=ConversionStatus.SUCCESS, errors=(), stop_reason=VlmStopReason.END_OF_SEQUENCE)
+    assert transcription_of(options, [success], None, doclang={}).incomplete == "page 1: Missing DocLang page for VLM input"
+
+
 def test_transcription_of_puts_a_pages_error_on_its_record_and_the_backends_facts_in_the_header():
     outcome = transcription_of(MARKDOWN_OPTIONS, [docling_result()], None)
     assert outcome.pages[0].markdown == "# T\n\n76. First"
@@ -543,5 +555,6 @@ def test_the_recorded_layout_is_what_the_worker_resolves(tmp_path, monkeypatch):
     assert runs.execution_for(directory, {"model": "surya", "layout_model": "layout_heron_101",
                                           "page_source": "ingest"}).ingest is None
     monkeypatch.setattr(ocr_stage, "native_regions", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(ocr_stage, "undecodable_glyphs", lambda *_args, **_kwargs: False)
     native = runs.execution_for(directory, params)
     assert (native.page_source, native.ingest) == ("pdf", None)

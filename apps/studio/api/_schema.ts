@@ -1,48 +1,51 @@
 import type { SourcePageSpan } from 'db'
+import type { RecordScope } from 'extraction/schema'
 import type { SourceCoverage, SourceOmission } from '../shared/schemaSuggestionSource.contract.js'
+import type { ChatHistory } from '../shared/schemaChat.contract.js'
 
-// Superseded by a free-text chat instruction (see schemaPrompt below) — schema
-// generation no longer takes highlighted-passage annotations as input. Left in
-// place, commented out, rather than deleted.
-//
-// import type { Annotation, AnnotationMode } from './_document'
-//
-// export function schemaPrompt(annotations: readonly Annotation[], mode: AnnotationMode): string {
-//   const annotationText =
-//     annotations.length === 0
-//       ? 'No annotations were supplied.'
-//       : annotations.map((item) => `- page ${item.pageNumber}: ${item.text}`).join('\n')
-//
-//   const modeText =
-//     mode === 'fields'
-//       ? 'Use the annotations as the primary signal for fields, then check the whole document for structure.'
-//       : 'Use annotations as guidance, but infer the compact schema from the whole document.'
-//
-//   return `${modeText}
-//
-// Generate a compact JSON extraction schema for this source document. Return an object named "template". Its first member must be "_description": one concise, explicit sentence defining what constitutes ONE root record in the source document. This record description must distinguish record boundaries (for example, one entry beginning at a numbered heading or one top-level numbered article section); field names alone are not a record definition. Field values should be simple type labels such as "verbatim-string", "string", "date", "number", "integer", "boolean", nested objects, or arrays.
-//
-// When a field can only take one of a small closed set of values, give that field a literal array of the allowed values instead of a type label, for example "status": ["open", "closed", "unknown"]. Write each allowed value exactly as the source writes it, in the source's language.
-//
-// Annotations:
-// ${annotationText}`
-// }
+/** What one root record is under the Record Scope the researcher chose before the suggestion; nothing when none is
+ *  chosen (a schema suggested before the choice, or a batch suggestion). */
+export function recordScopeGuidance(recordScope: RecordScope | null | undefined): string {
+  if (recordScope === 'document')
+    return 'The researcher said each source document holds ONE record (Studio says "one record per document"): the whole document is that record. "_description" defines the document as that one record; what repeats inside it (entries, people, events) belongs in arrays within the record.\n\n'
+  if (recordScope === 'records')
+    return 'The researcher said each source document holds MANY records (Studio says "many records per document") of the same kind (entries, items, rows), each extracted on its own. "_description" defines ONE such record and how to tell where each begins; the fields describe one record, never a list of all the records.\n\n'
+  return ''
+}
 
-export function schemaPrompt(instruction: string): string {
+export function schemaPrompt(instruction: string, recordScope?: RecordScope | null): string {
   const instructionText =
     instruction.trim().length === 0
       ? ''
       : `Additional instruction from the researcher:\n${instruction.trim()}\n\n`
 
-  return `${instructionText}Generate a compact JSON extraction schema for this source document. Return an object named "template". 
+  return `${instructionText}${recordScopeGuidance(recordScope)}Generate a compact JSON extraction schema for this source document. Return an object named "template". 
   
   Its first member must be "_description": one concise, explicit sentence defining what constitutes ONE root record in the source document. This record description must distinguish record boundaries (for example, one entry beginning at a numbered heading or one top-level numbered article section); field names alone are not a record definition. Field values should be simple type labels such as "verbatim-string", "string", "date", "number", "integer", "boolean", nested objects, or arrays.
 
 Represent repeating values as a JSON array containing their item type, for example "references": ["verbatim-string"], and repeating objects as [{"name":"string"}]. Do not use the bare type labels "array" or "object"; specify their contents.
 
-Place the actual requested field names directly inside "template", for example {"template":{"_description":"One numbered entry, including its listed items.","entry_number":"verbatim-string","items":["verbatim-string"]}}. Never return a "fields" list of name/type/description descriptors. Use the researcher's requested fields and record scope when supplied.
+Place the actual requested field names directly inside "template". Never return a "fields" list of name/type/description descriptors. Use the researcher's requested fields and record scope when supplied.
 
-When a field can only take one of a small closed set of values, give that field a literal array of the allowed values instead of a type label, for example "status": ["open", "closed", "unknown"]. Write each allowed value exactly as the source writes it, in the source's language.`
+When a field can only take one of a small closed set of values, give that field a literal array of the allowed values instead of a type label, for example "status": ["open", "closed", "unknown"]. Write each allowed value exactly as the source writes it, in the source's language.
+
+Define every field for the researcher who will review the schema: one short sentence saying what the field holds and how to recognise it in this source. A group (a nested object or a repeating object) carries its definition as its own first member "_description" inside the template. A scalar field's type label cannot hold a definition, so return scalar definitions in a "fieldDescriptions" array BESIDE "template": one {"path":[...],"description":"..."} entry per scalar field (single values, closed sets of allowed values and lists of scalar values), where "path" lists the exact field names from the root to the field, without array indexes. Do not put definitions inside "template" or turn scalar fields into objects to hold them.
+
+Required JSON envelope:
+{"template":{"_description":"A sentence defining one complete source record.","items":[{"_description":"A sentence defining one item.","name":"string"}]},"fieldDescriptions":[{"path":["items","name"],"description":"A sentence defining the field."}]}
+Write a source-specific record definition in "_description" and add the actual requested extraction fields as its siblings inside "template". The example shows only the required shape; it does not replace the requested fields. "_description" contains a sentence, never a type label.`
+}
+
+/** The schema chat before the message a request answers, oldest first; empty when there is none. */
+export function chatHistoryText(history: ChatHistory): string {
+  if (history.length === 0) return ''
+  const speaker = { user: 'Researcher', assistant: 'Assistant', note: 'Note' } as const
+  // Notes say which Source Document each part of the conversation was about: the one you read is only the current one.
+  const notes = history.some(({ role }) => role === 'note')
+    ? ' Notes are Studio\'s, not said by anyone: earlier messages may be about another Source Document than the one you read now.'
+    : ''
+  return `Conversation so far, oldest first (the researcher's latest message may refer to it).${notes}
+${history.map(({ role, text }) => `${speaker[role]}: ${text.trim()}`).join('\n')}`
 }
 
 /** The longest schema-suggestion input sent whole; past it, a source is excerpted. */

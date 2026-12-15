@@ -45,10 +45,19 @@
     9
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s0",
+      "start": 0,
+      "end": 5
+     }
+    ],
+    "raw": "Viega"
+   }
   },
   {
    "path": [
@@ -67,10 +76,19 @@
     9
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s0",
+      "start": 49,
+      "end": 54
+     }
+    ],
+    "raw": "77000"
+   }
   },
   {
    "path": [
@@ -89,10 +107,19 @@
     9
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s0",
+      "start": 55,
+      "end": 62
+     }
+    ],
+    "raw": "elbow 0"
+   }
   },
   {
    "path": [
@@ -111,10 +138,19 @@
     9
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s0",
+      "start": 63,
+      "end": 70
+     }
+    ],
+    "raw": "per 100"
+   }
   },
   {
    "path": [
@@ -133,10 +169,19 @@
     9
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s0",
+      "start": 71,
+      "end": 74
+     }
+    ],
+    "raw": "7.5"
+   }
   },
   {
    "path": [
@@ -155,10 +200,19 @@
     19
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s1",
+      "start": 32,
+      "end": 37
+     }
+    ],
+    "raw": "77001"
+   }
   },
   {
    "path": [
@@ -177,10 +231,28 @@
     19
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
-   "precision": "segment"
+   "precision": "segment",
+   "location": {
+    "spans": [
+     {
+      "segment": "p1_s1",
+      "start": 38,
+      "end": 45
+     }
+    ],
+    "raw": "per 100",
+    "alternatives": [
+     [
+      {
+       "segment": "p1_s1",
+       "start": 65,
+       "end": 72
+      }
+     ]
+    ]
+   }
   },
   {
    "path": [
@@ -199,7 +271,6 @@
     19
    ],
    "verbatim": true,
-   "hits": 1,
    "linked_by": "model",
    "cell": null,
    "precision": "segment"
@@ -249,6 +320,22 @@
  ],
  "unverified": [],
  "issues": [
+  {
+   "code": "resolution_not_applied",
+   "detail": "{\"path\": [\"items\"], \"reason\": \"invalid_list_reply\"}",
+   "record": 0,
+   "path": [
+    "records",
+    0,
+    "items"
+   ]
+  },
+  {
+   "code": "resolution_exceeds_budget",
+   "detail": "the resolution request does not fit; assembled values are retained",
+   "record": 0,
+   "path": null
+  },
   {
    "code": "conflicting_values",
    "detail": "{\"path\": [\"currency\"], \"candidates\": [\"USD\", \"EUR\"]}",
@@ -363,13 +450,14 @@
   }
  ],
  "grounding": {
-  "claims": 14,
+  "claims": 15,
   "excluded": 1,
-  "eligible": 13,
+  "eligible": 14,
   "supported": 8,
   "unsupported": 1,
-  "not_completed": 4,
+  "not_completed": 5,
   "reasons": {
+   "conflicting_values": 1,
    "grounding_exceeds_budget": 4
   },
   "excluded_policies": {
@@ -393,15 +481,10 @@
  "options": {
   "strategy": "article",
   "models": null,
-  "discovery_chars": 48000,
-  "record_chars": 24000,
   "article": {
    "context": "bounded",
    "context_tokens": 8192,
    "overlap_passages": 0,
-   "identity": "reference",
-   "identity_fields": [],
-   "prompt": "reference",
    "grounding": "quoted",
    "evidence_policy": "schema"
   }

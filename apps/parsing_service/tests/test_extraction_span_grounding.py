@@ -10,7 +10,7 @@ from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.spans import MAX_PROSE_CHARS, source_spans
 from kei_exp.kie.extract.grounding import verify
 from kei_exp.pagefile import PageTable, TableCell
-from tests.test_extract_grounded import CountingChat, WordCounter
+from tests.helpers.extraction import CountingChat, WordCounter
 from tests.test_extract_stages import SCHEMA, evidence, passages
 from tests.test_extraction_rendering import table_passage
 
@@ -123,7 +123,7 @@ def test_larger_batches_retain_every_claim_and_refuse_oversized_source():
     assert issues[0].code == "grounding_exceeds_budget"
 
 
-def test_truncation_and_cancellation_do_not_accept_span_decisions():
+def test_truncation_does_not_accept_span_decisions():
     class CutChat(CountingChat):
         def complete(self, **kwargs):
             return replace(super().complete(**kwargs), finish="length")
@@ -131,13 +131,6 @@ def test_truncation_and_cancellation_do_not_accept_span_decisions():
     links, calls, issues = verify(passages(["Hill 1827"]), {"year": 1827}, SCHEMA, chat,
         record=0, counter=WordCounter(), record_context="Hill", span_ids=True)
     assert not links and not calls[-1].ok and issues[0].code == "call_failed"
-    def cancel():
-        raise RuntimeError("cancelled")
-    chat = span_chat()
-    with pytest.raises(RuntimeError, match="cancelled"):
-        verify(passages(["Hill 1827"]), {"year": 1827}, SCHEMA, chat, record=0,
-               counter=WordCounter(), record_context="Hill", span_ids=True, before_call=cancel)
-    assert not chat.calls
 
 
 def test_skip_paths_distinguish_records_and_array_positions():
@@ -148,8 +141,7 @@ def test_skip_paths_distinguish_records_and_array_positions():
     assert [link.path for link in links] == [("records", 1, "finds", 1)]
 
 
-@pytest.mark.parametrize("schedule,expected", [(None, [1, 1]), ("unresolved", [1, 1])])
-def test_each_claim_is_checked_where_its_value_is_printed_whatever_the_schedule(monkeypatch, schedule, expected):
+def test_each_claim_is_checked_where_its_value_is_printed(monkeypatch):
     """Article routes every claim to the context printing its value first and stops at support (`ARTICLE_VERSION` 4),
     so the research schedule no longer changes its calls: one check per claim here, under either schedule."""
     source = passages(["Hill", "1827"])
@@ -162,24 +154,24 @@ def test_each_claim_is_checked_where_its_value_is_printed_whatever_the_schedule(
                 for claim in schema["properties"]}
     chat = CountingChat(reasoning)
     request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {
-        "context": "bounded", "grounding": "spans", "grounding_schedule": schedule,
-        "identity": "conservative", "identity_fields": ["site"]}})
+        "context": "bounded", "grounding": "spans",
+         }})
     result = run.extract(None, request, Router(CountingChat(lambda *_: {"site": "Hill", "year": 1827}), chat),
         counter={role: WordCounter() for role in ("fields", "reasoning")})
     grounding = [c for c in chat.calls if "### Claims" in c["user"]]
-    assert [len(c["schema"]["required"]) for c in grounding] == expected
+    assert [len(c["schema"]["required"]) for c in grounding] == [1, 1]
     assert result["span_grounding_version"] == 2 and result["quoted_support"]
     assert {tuple(link["path"]) for link in result["evidence"]} == {
         ("records", 0, "site"), ("records", 0, "year")}
 
 
-def test_factors_are_independent_and_old_serialization_omits_new_defaults():
+def test_grounding_modes_have_distinct_fingerprints():
     assert "grounding_schedule" not in ArticleOptions().model_dump()
-    with pytest.raises(ValueError, match="requires verification"):
-        ArticleOptions(grounding="off", grounding_schedule="unresolved")
+    with pytest.raises(ValueError, match="require verification"):
+        ArticleOptions(grounding="off", grounding_overflow="windows")
     requests = [run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": settings})
                 for settings in [{"grounding": "quoted"}, {"grounding": "spans"},
-                                 {"grounding": "spans", "grounding_schedule": "unresolved"}]]
+                                 {"grounding": "semantic"}]]
     assert len({assembly.fingerprint({"generation": "g", "digest": "d"}, r, {}) for r in requests}) == 3
 
 
@@ -200,7 +192,7 @@ def test_filtered_cell_labels_stay_stable_across_budget_splits():
     assert [p["span"] for p in proofs] == ["p1_s0/r2_c0", "p1_s0/r2_c1"]
     assert [p["quote"] for p in proofs] == ["37", "42"]
     for call, claim, label in zip(chat.calls, ("C1", "C2"), ("E5", "E6")):
-        assert call["schema"]["properties"][claim]["properties"]["label"]["enum"] == ["E1", label, "NONE"]
+        assert call["schema"]["properties"][claim]["properties"]["label"]["enum"] == [label, "NONE"]
         assert f"{label}: p1_s0 Table" in call["user"]
         assert "row/header context" in call["user"] and "Group α" in call["user"]
 

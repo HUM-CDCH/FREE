@@ -39,17 +39,13 @@ function asTransportError(error: unknown): unknown {
   switch (error.code) {
     case 'not_found':
       return new ApiError(404, 'not_found', error.message, { cause: error })
-    case 'invalid_source_representation':
-      return new ApiError(
-        503,
-        'source_artifact_unavailable',
-        'The pinned Source Representation is unavailable.',
-        { cause: error },
-      )
     case 'extraction_id_conflict':
     case 'invalid_extraction_pins':
     case 'source_representation_superseded':
       return new ApiError(409, error.code, error.message, { cause: error })
+    // Names the unfinished Extraction, so Studio can open it (ADR 0020).
+    case 'extraction_in_progress':
+      return new ApiError(409, error.code, error.message, { details: { extractionId: error.extractionId }, cause: error })
     case 'invalid_request':
       return new ApiError(422, error.code, error.message, { cause: error })
     default:
@@ -81,7 +77,6 @@ export function createResearcherApiHandlers(
       sourceRepresentationRevisionId: parsed.data.sourceRepresentationRevisionId,
       schemaRevisionId: parsed.data.schemaRevisionId,
       strategy: parsed.data.strategy,
-      ...(parsed.data.catalogRecipe ? { catalogRecipe: parsed.data.catalogRecipe } : {}),
       method: parsed.data.method,
       startPage: parsed.data.startPage ?? null,
     }

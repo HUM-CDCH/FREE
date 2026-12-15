@@ -50,7 +50,7 @@ describe('record scope contract', () => {
 
   it('names the subject and both selections in a mismatch', () => {
     assert.throws(() => refuseRecordScope('document', 'CATALOG', 'Schema Revision 3'),
-      /^ExtractionError: Schema Revision 3 is saved as Article \(document scope\); it cannot run as Catalog\.$/)
+      /^ExtractionError: Schema Revision 3 is saved as one record per document; it cannot run as many records per document\.$/)
   })
 
   it('accepts the artifact cardinalities the contract lists, and refuses the others', () => {

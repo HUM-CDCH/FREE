@@ -14,7 +14,7 @@ from kei_exp.kie.extract.assembly import document_values
 from kei_exp.kie.extract.contexts import Context
 from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.schema import Schema
-from tests.test_extract_grounded import CountingChat, WordCounter
+from tests.helpers.extraction import CountingChat, WordCounter
 from tests.test_extract_stages import evidence, passages
 from tests.test_unified_catalog import SCHEMA as CATALOG
 from tests.test_unified_catalog import Model, candidate, extract
@@ -30,7 +30,6 @@ def test_equal_items_of_one_reading_are_distinct_occurrences():
     for shared in (contexts.assemble_document.__defaults__[0], every):
         root, conflicts, repeats, joined = contexts.assemble_document(readings, shared)
         assert root == {"fees": [10, 10, 5], "refs": ["A"]} and (conflicts, repeats, joined) == ([], [], [])
-    assert contexts.reconcile_values(readings)[0]["fees"] == [10, 5]  # the legacy union this replaces
 
 
 def test_the_same_occurrence_read_by_overlapping_readings_is_joined_once_and_named():
@@ -136,22 +135,21 @@ def reader(system, user, schema):
 
 def test_article_document_fields_keep_every_occurrence_and_join_an_overlap_repeat():
     document, conflicts, _, issues = document_values(evidence(SOURCE), OVERLAPPING, DOCUMENT_FIELDS,
-                                                     CountingChat(reader), budget=24000, check=lambda: None)
+                                                     CountingChat(reader), counter=WordCounter())
     assert document == {"charges": [10, 10, 20, 10]} and conflicts == []  # the union kept [10, 20]
     codes = {issue.code: issue for issue in issues}
     assert json.loads(codes["overlap_items_joined"].detail) == {"path": ["charges"], "contexts": [0, 1], "index": 2}
     assert codes["overlap_items_joined"].path == ("charges",) and codes["overlap_items_joined"].record is None
     assert json.loads(codes["possible_repeated_items"].detail)["indices"] == [0, 1, 3]
     document, _, _, issues = document_values(evidence(SOURCE), DISJOINT, DOCUMENT_FIELDS, CountingChat(reader),
-                                             budget=24000, check=lambda: None)
+                                             counter=WordCounter())
     assert document == {"charges": [10, 10, 20, 10]} and "overlap_items_joined" not in {i.code for i in issues}
 
 
 def test_the_article_root_joins_a_nested_item_its_overlapping_contexts_both_read():
     counters = {role: WordCounter() for role in ("fields", "reasoning")}
     found = article.document_root(SOURCE, DOCUMENT_FIELDS, CountingChat(reader), counters=counters,
-                                  record_chars=24000, check=lambda: None, method=ArticleOptions(),
-                                  contexts=OVERLAPPING)
+                                  method=ArticleOptions(), contexts=OVERLAPPING)
     (_, root), = found.slices
     assert root["finds"] == [{"kind": "sword", "materials": None}, {"kind": "urn", "materials": ["clay", "clay"]},
                              {"kind": "spear", "materials": None}]
@@ -159,7 +157,7 @@ def test_the_article_root_joins_a_nested_item_its_overlapping_contexts_both_read
     assert json.loads(joined.detail) == {"path": ["finds"], "contexts": [0, 1], "index": 1}
     assert joined.path == ("records", 0, "finds") and joined.record == 0
     found = article.document_root(SOURCE, DOCUMENT_FIELDS, CountingChat(reader), counters=counters,
-                                  record_chars=24000, check=lambda: None, method=ArticleOptions(), contexts=DISJOINT)
+                                  method=ArticleOptions(), contexts=DISJOINT)
     assert [item["kind"] for item in found.slices[0][1]["finds"]] == ["sword", "urn", "spear"]
 
 
@@ -177,7 +175,7 @@ class Careless(Model):
 
 
 def keywords(source, **settings):
-    result, _ = extract(source, Careless(source), schema=KEYWORDS, input_tokens=520, output_tokens=64, **settings)
+    result, _ = extract(source, Careless(source), schema=KEYWORDS, input_tokens=520, output_tokens=64, **{"overlap": 1, **settings})
     issues = {issue["code"]: json.loads(issue["detail"]) for issue in result["issues"]
               if issue["code"] in ("overlap_items_joined", "possible_repeated_items")}
     return result, issues

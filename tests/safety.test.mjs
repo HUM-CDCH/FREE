@@ -13,6 +13,7 @@ import {
   developmentComposeEnvironment,
   deriveDevProfile,
   parseDevOptions,
+  parsingGpuComposeArguments,
   productionComposeArguments,
   renderNginxLocations,
   validateProductionEnvironment,
@@ -35,8 +36,8 @@ function resetDatabase(databaseUrl) {
   )
 }
 
-function renderDevelopmentCompose(profile, entraEnvironment = null, environment = process.env) {
-  const launchArguments = developmentComposeArguments(profile)
+function renderDevelopmentCompose(profile, entraEnvironment = null, environment = process.env, gpuArguments = []) {
+  const launchArguments = developmentComposeArguments(profile, gpuArguments)
   const result = spawnSync(
     'docker',
     [
@@ -61,12 +62,9 @@ function renderDevelopmentCompose(profile, entraEnvironment = null, environment 
   return JSON.parse(result.stdout)
 }
 
-function renderProductionCompose(environment, gpu = false) {
+function renderProductionCompose(environment, gpuArguments = []) {
   const composeEnvironment = { ...process.env, ...environment, COMPOSE_DISABLE_ENV_FILE: '1' }
-  const launchArguments = productionComposeArguments(
-    composeEnvironment,
-    gpu ? ['-f', 'compose.gpu.yaml'] : [],
-  )
+  const launchArguments = productionComposeArguments(composeEnvironment, gpuArguments)
   const result = spawnSync('docker', [
     ...launchArguments.slice(0, launchArguments.indexOf('up')),
     'config', '--format', 'json',
@@ -118,6 +116,8 @@ const completeProductionEnvironment = (certificatePath) => ({
   FREE_SESSION_SECRET: Buffer.alloc(32, 7).toString('base64'),
   FREE_POSTGRES_PASSWORD: 'a'.repeat(64),
   FREE_KEI_POSTGRES_PASSWORD: 'd'.repeat(64),
+  FREE_STUDIO_POSTGRES_PASSWORD: 'e'.repeat(64),
+  FREE_KEI_QUEUE_POSTGRES_PASSWORD: 'f'.repeat(64),
   FREE_ENTRA_TENANT_ID: '11111111-2222-4333-8444-555555555555',
   FREE_ENTRA_CLIENT_ID: '66666666-7777-4888-9999-aaaaaaaaaaaa',
   FREE_ENTRA_CLIENT_CERT_THUMBPRINT: 'b'.repeat(64),
@@ -145,6 +145,7 @@ test('production: missing or weak values are rejected before startup', () => {
   assert.ok(errors.some((error) => error.includes('STUDIO_ORIGIN')))
   assert.ok(errors.some((error) => error.includes('FREE_SESSION_SECRET')))
   assert.ok(errors.some((error) => error.includes('FREE_POSTGRES_PASSWORD')))
+  assert.ok(errors.some((error) => error.includes('FREE_STUDIO_POSTGRES_PASSWORD')))
   assert.ok(errors.some((error) => error.includes('FREE_ENTRA_TENANT_ID')))
 })
 
@@ -173,6 +174,9 @@ for (const gpu of [false, true]) test(`production: compose renders with GPU acce
   const config = JSON.parse(result.stdout)
   assertOwnedParsingTopology(config, gpu)
   assert.equal(new URL(config.services.parsing_worker.environment.KEI_SYSTEM_DATABASE_URL).password, 'd'.repeat(64))
+  const queue = new URL(config.services.studio.environment.FREE_KEI_QUEUE_DATABASE_URL)
+  assert.equal(queue.username, 'free_kei_queue')
+  assert.equal(queue.password, 'f'.repeat(64))
   // Production keeps its host-managed nginx and has no mock identity provider.
   assert.equal(config.services.nginx, undefined)
   assert.equal(config.services['mock-oidc'], undefined)
@@ -214,7 +218,7 @@ for (const nginx of ['host', 'container']) {
           FREE_TLS_CERT_PATH: certificate,
           FREE_TLS_KEY_PATH: certificate,
           FREE_TRACE_CAPTURE: capture,
-        }, gpu)
+        }, gpu ? ['-f', 'compose.gpu.yaml'] : [])
         assertPhoenixTracing(config, capture)
         assertOwnedParsingTopology(config, gpu)
         assert.equal(config.services['mock-oidc'], undefined)
@@ -227,6 +231,95 @@ for (const nginx of ['host', 'container']) {
     }
   }
 }
+
+test('production: the NVFP4 overlay replaces the instruction model and runs fewer calls at once', () => {
+  const config = renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem'),
+    ['-f', 'compose.gpu.yaml', '-f', 'compose.nvfp4.yaml'])
+  assertOwnedParsingTopology(config, true, { chunks: '3' })
+  const command = config.services.extraction_model.command
+  assert.equal(command[0], 'nvidia/Qwen3.8-27B-NVFP4')
+  assert.equal(command[command.indexOf('--kv-cache-memory-bytes') + 1], '8G')
+  assert.equal(command[command.indexOf('--max-num-seqs') + 1], '4')
+  assert.equal(config.services.parsing_service.environment.KEI_EXTRACT_MODEL, command[0])
+  const evaluation = renderProductionCompose({ ...completeProductionEnvironment('/tmp/free-test-client.pem'), FREE_DEVELOPER_EVAL: '1' },
+    ['-f', 'compose.gpu.yaml', '-f', 'compose.nvfp4.yaml'])
+  assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
+})
+
+test('production: the Qwen4 overlay replaces the instruction model, its image and its parsers', () => {
+  const overlays = ['-f', 'compose.gpu.yaml', '-f', 'compose.qwen4.yaml']
+  const config = renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem'), overlays)
+  const image = 'vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286'
+  assertOwnedParsingTopology(config, true, { instructImage: image, remoteCode: true, toolParser: 'qwen4' })
+  const server = config.services.extraction_model
+  const command = server.command
+  const flag = (name) => command[command.indexOf(name) + 1]
+  assert.equal(command[0], 'Qwen/Qwen4-35B-A3B-FP8')
+  assert.equal(flag('--revision'), '4d35041fcd017a5608bd83bb65388757919d029c')
+  assert.equal(flag('--reasoning-parser'), 'qwen4')
+  assert.equal(flag('--max-num-seqs'), '2')
+  assert.deepEqual(JSON.parse(flag('--default-chat-template-kwargs')), { enable_thinking: false })
+  assert.equal(JSON.parse(flag('--speculative-config')).method, 'mtp')
+  assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '1')
+  // The overlay keeps the GPU overlay's cache volume and no host path.
+  assert.deepEqual(server.volumes.map(({ type, source, target }) => [type, source, target]),
+    [['volume', 'parsing-models', '/models']])
+  assert.equal(command.includes('--scheduling-policy'), false)
+  assert.equal(config.services.parsing_worker.environment.KEI_PRIORITY_URLS,
+    'http://nuextract_model:8000/v1/chat/completions')
+  assert.equal(config.services.parsing_service.environment.KEI_EXTRACT_MODEL, command[0])
+  const evaluation = renderProductionCompose({ ...completeProductionEnvironment('/tmp/free-test-client.pem'), FREE_DEVELOPER_EVAL: '1' },
+    overlays)
+  assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
+})
+
+test('Granite Docling v2 changes only OCR alongside the default or the Pi instruction server', () => {
+  const environment = {
+    ...completeProductionEnvironment('/tmp/free-test-client.pem'), OCR_MAX_NUM_SEQS: '3', KEI_OCR_REVISION: '',
+  }
+  for (const instruction of [[], ['-f', 'compose.qwen4.yaml']]) {
+    const base = ['-f', 'compose.gpu.yaml', ...instruction]
+    const before = renderProductionCompose(environment, base).services
+    const after = renderProductionCompose(environment, [...base, '-f', 'compose.granite-docling.yaml']).services
+    for (const name of ['extraction_model', 'nuextract_model']) assert.deepEqual(after[name], before[name])
+    const { command, image } = after.ocr_model
+    assert.deepEqual(after.ocr_model, { ...before.ocr_model, command, image })
+    assert.equal(image, 'vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56')
+    const flag = name => command[command.indexOf(name) + 1]
+    assert.equal(command[0], 'ibm-granite/granite-docling-v2-2b')
+    assert.equal(flag('--revision'), '1188de9c73d1944d15bbd03ea8691fffe9d1ac09')
+    assert.equal(flag('--model-impl'), 'transformers')
+    assert.equal(flag('--max-model-len'), '32768')
+    assert.equal(flag('--max-num-batched-tokens'), '16384')
+    assert.equal(flag('--max-num-seqs'), '3')
+    assert.deepEqual(JSON.parse(flag('--limit-mm-per-prompt')), { image: 1 })
+    assert.equal(command.includes('--trust-remote-code'), false)
+    assert.equal(command.includes('--speculative-config'), false)
+    for (const name of ['parsing_service', 'parsing_worker']) {
+      assert.deepEqual(after[name].environment, {
+        ...before[name].environment,
+        KEI_OCR_MODEL: 'granite_docling_v2_2b',
+        KEI_OCR_REVISION: 'granite-docling-v2-2b-1188de9c73d1-vllm-0.35.0-626d4b152473',
+      })
+    }
+    assert.deepEqual(after.studio.environment, { ...before.studio.environment, FREE_PARSING_OCR_PARALLEL: '1' })
+  }
+})
+
+test('the development launcher pairs Granite OCR with the operator’s revision in both parsing processes', () => {
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  const environment = {
+    ...process.env, FREE_GPU: 'required', KEI_EXTRACT_PROVIDER: '', KEI_OCR_MODEL: 'granite_docling_v2_2b',
+    KEI_OCR_REVISION: 'granite-test-runtime',
+  }
+  const gpu = parsingGpuComposeArguments(environment, () => ({ status: 0, stdout: 'GPU 0: NVIDIA' }))
+  const { services } = renderDevelopmentCompose(profile, null, environment, gpu)
+  assert.equal(services.ocr_model.command[0], 'ibm-granite/granite-docling-v2-2b')
+  for (const name of ['parsing_service', 'parsing_worker']) {
+    assert.equal(services[name].environment.KEI_OCR_MODEL, environment.KEI_OCR_MODEL)
+    assert.equal(services[name].environment.KEI_OCR_REVISION, environment.KEI_OCR_REVISION)
+  }
+})
 
 test('production tracing: enabled by default with content capture off', () => {
   const config = renderProductionCompose({
@@ -247,7 +340,60 @@ test('development tracing: enabled by default with optional LLM input and output
   assert.ok(config.services['mock-oidc'])
 })
 
-function assertOwnedParsingTopology(config, gpu) {
+test('development never renders as the production project, and a second stack moves its host-wide resources', () => {
+  const { COMPOSE_PROJECT_NAME: _, ...environment } = process.env
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  assert.equal(renderDevelopmentCompose(profile, null, environment).name, 'free-dev')
+  assert.notEqual(renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem')).name, 'free-dev')
+
+  const moved = { FREE_PHOENIX_PORT: '16006', FREE_PROXY_SUBNET_PREFIX: '172.31.252' }
+  const development = renderDevelopmentCompose(profile, null, { ...environment, ...moved })
+  for (const nginx of ['host', 'container']) {
+    const production = renderProductionCompose({
+      ...completeProductionEnvironment('/tmp/free-test-client.pem'), ...moved,
+      FREE_NGINX: nginx, FREE_TLS_CERT_PATH: '/tmp/free-test-client.pem', FREE_TLS_KEY_PATH: '/tmp/free-test-client.pem',
+    })
+    assert.equal(production.services.studio.environment.FREE_STUDIO_PROXY_ADDRESS,
+      nginx === 'container' ? '172.31.252.10' : '172.31.252.1')
+    if (nginx === 'container') assert.equal(production.services.nginx.networks.proxy.ipv4_address, '172.31.252.10')
+    for (const config of [development, production]) {
+      assert.deepEqual(config.networks.proxy.ipam.config, [{ subnet: '172.31.252.0/24' }])
+      assert.equal(String(config.services.phoenix.ports[0].published), '16006')
+    }
+  }
+  assert.equal(development.services.studio.environment.FREE_STUDIO_PROXY_ADDRESS, '172.31.252.0/24')
+})
+
+test('a stack can use another stack\'s model servers, which share nothing else with it', () => {
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  const provider = renderDevelopmentCompose(profile, null, process.env,
+    ['-f', 'compose.gpu.yaml', '-f', 'compose.provide-models.yaml'])
+  const user = renderDevelopmentCompose(profile, null, process.env, parsingGpuComposeArguments({ FREE_GPU: 'shared' }))
+  const onModels = (config) => Object.keys(config.services).filter((name) => 'models' in config.services[name].networks).sort()
+  assert.deepEqual(onModels(provider), ['extraction_model', 'nuextract_model', 'ocr_model'])
+  assert.deepEqual(onModels(user), ['parsing_service', 'parsing_worker', 'studio'])
+  for (const { networks } of [provider, user]) assert.deepEqual([networks.models.name, networks.models.external], ['free-models', true])
+  // The using stack runs no model server, and its clients reach the provider's exactly as compose.gpu.yaml's do.
+  for (const name of onModels(provider)) assert.equal(user.services[name], undefined)
+  for (const name of onModels(user))
+    assert.deepEqual(user.services[name].environment, provider.services[name].environment)
+
+  // In production the proxy network stays Studio's gateway, so its trusted proxy address holds.
+  for (const nginx of ['host', 'container']) {
+    const production = renderProductionCompose({
+      ...completeProductionEnvironment('/tmp/free-test-client.pem'),
+      FREE_NGINX: nginx, FREE_TLS_CERT_PATH: '/tmp/free-test-client.pem', FREE_TLS_KEY_PATH: '/tmp/free-test-client.pem',
+    }, parsingGpuComposeArguments({ FREE_GPU: 'shared' }))
+    assert.deepEqual(onModels(production), ['parsing_service', 'parsing_worker', 'studio'])
+    assert.equal(production.services.studio.environment.FREE_STUDIO_PROXY_ADDRESS,
+      nginx === 'container' ? '172.30.0.10' : '172.30.0.1')
+    assert.equal(production.services.studio.networks.models?.gw_priority, undefined)
+  }
+})
+
+// An instruction-server overlay may replace the instruction model's image, run its repository's code and parse its
+// tool calls (compose.qwen4.yaml); the OCR and NuExtract servers keep the shared image and run no repository code.
+function assertOwnedParsingTopology(config, gpu, { chunks, instructImage, remoteCode = false, toolParser } = {}) {
   const services = config.services
   assert.equal(services.studio.environment.KEI_EXP_URL, 'http://parsing_service:8001')
   // Host-run Model Connections still resolve from Studio, independently of parsing.
@@ -314,7 +460,20 @@ function assertOwnedParsingTopology(config, gpu) {
       assert.equal(server.restart, 'unless-stopped', name)
       assert.equal(server.ports, undefined, `${name} stays private`)
     }
-    for (const name of servers) assert.equal(services[name].image, services.ocr_model.image, name)
+    assert.equal(services.nuextract_model.image, services.ocr_model.image)
+    assert.equal(services.extraction_model.image, instructImage ?? services.ocr_model.image)
+    // Each server loads one immutable Hugging Face commit (vLLM loads the tokenizer and processor at the same one).
+    // Only an instruction server that needs its repository's code runs it, bounded by that commit and its image digest.
+    for (const name of servers) {
+      const command = services[name].command
+      assert.match(command[command.indexOf('--revision') + 1], /^[0-9a-f]{40}$/, name)
+      assert.equal(command.includes('--trust-remote-code'), name === 'extraction_model' && remoteCode, name)
+    }
+    if (toolParser) {
+      const command = services.extraction_model.command
+      assert.ok(command.includes('--enable-auto-tool-choice'), 'extraction_model enables auto tool choice')
+      assert.equal(command[command.indexOf('--tool-call-parser') + 1], toolParser)
+    }
     // The worker asks for the model each server serves: vLLM's model id is the repo it was started with.
     assert.equal(services.extraction_model.command[0], services.parsing_worker.environment.KEI_EXTRACT_MODEL)
     assert.equal(services.nuextract_model.command[0], services.parsing_worker.environment.KEI_NUEXTRACT_MODEL)
@@ -329,10 +488,22 @@ function assertOwnedParsingTopology(config, gpu) {
     assert.equal(services.parsing_worker.depends_on.ocr_model.condition, 'service_healthy')
     // A restarted worker recovers its pending workflows, so it starts once the last extraction server is serving.
     assert.equal(services.parsing_worker.depends_on.extraction_model.condition, 'service_healthy')
-    // A Catalog sends as many entry requests at once as NuExtract runs (--max-num-seqs).
+    // A Catalog sends as many entry requests at once as NuExtract runs (--max-num-seqs), unless the instruction
+    // server needs fewer (compose.nvfp4.yaml).
     const nuSeqs = services.nuextract_model.command[services.nuextract_model.command.indexOf('--max-num-seqs') + 1]
-    assert.equal(services.parsing_worker.environment.KEI_CATALOG_CHUNKS, nuSeqs)
+    assert.equal(services.parsing_worker.environment.KEI_CATALOG_CHUNKS, chunks ?? nuSeqs)
     assert.equal(services.parsing_service.environment.KEI_CATALOG_CHUNKS, undefined)
+    // The worker sends a call's priority only to the extraction servers that schedule by it.
+    const scheduled = ['nuextract_model', 'extraction_model'].filter(name =>
+      services[name].command[services[name].command.indexOf('--scheduling-policy') + 1] === 'priority')
+    assert.deepEqual(services.parsing_worker.environment.KEI_PRIORITY_URLS.split(','),
+      scheduled.map(name => `http://${name}:8000/v1/chat/completions`))
+    const priorityUrls = services.parsing_worker.environment.KEI_PRIORITY_URLS.split(',')
+    assert.equal(priorityUrls[0], services.parsing_worker.environment.KEI_NUEXTRACT_URL)
+    // An instruction server in arrival order (compose.qwen4.yaml) is not sent priorities.
+    if (scheduled.includes('extraction_model'))
+      assert.equal(priorityUrls[1], services.parsing_worker.environment.KEI_EXTRACT_URL)
+    assert.equal(services.parsing_service.environment.KEI_PRIORITY_URLS, undefined)
     for (const name of ['nuextract_model', 'extraction_model'])
       assert.equal(services.studio.depends_on[name].condition, 'service_healthy', name)
     // Studio's deployment default names the same served model, on the servers' private addresses.
@@ -380,7 +551,7 @@ test('database tooling: package exposes only supported operator commands', () =>
     'db:reset',
     'db:init',
     'db:verify',
-    'db:kei-role',
+    'db:roles',
   ])
     assert.equal(typeof scripts[supported], 'string', supported)
 
@@ -437,23 +608,108 @@ test('development: mock and real Entra Compose profiles render exclusively', () 
   )
 })
 
-test('kei role: only Studio receives the kei password, after migrations', () => {
-  const services = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {})).services
-  assert.equal(typeof services.studio.environment.FREE_KEI_POSTGRES_PASSWORD, 'string')
-  assert.notEqual(services.studio.environment.FREE_KEI_POSTGRES_PASSWORD, '')
-  for (const [name, service] of Object.entries(services))
-    if (name !== 'studio')
+test('database roles: only Studio\'s entrypoint receives the administrative URL and the kei password', () => {
+  const development = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {}), null, process.env,
+    ['--profile', 'eval']).services
+  const production = renderProductionCompose({
+    ...completeProductionEnvironment('/tmp/free-test-client.pem'), FREE_DEVELOPER_EVAL: '1',
+  }).services
+  for (const [services, adminPassword, runtimePassword] of [
+    [development, 'postgres', 'studio-development'],
+    [production, 'a'.repeat(64), 'e'.repeat(64)],
+  ]) {
+    const admin = new URL(services.studio.environment.FREE_ADMIN_DATABASE_URL)
+    assert.deepEqual([admin.username, admin.password, admin.host, admin.pathname], ['postgres', adminPassword, 'db:5432', '/free'])
+    // Studio and the evaluation watcher run as the restricted runtime role on the same database.
+    for (const name of ['studio', 'eval_watcher']) {
+      const runtime = new URL(services[name].environment.DATABASE_URL)
+      assert.deepEqual([runtime.username, runtime.password, runtime.host, runtime.pathname],
+        ['free_studio', runtimePassword, 'db:5432', '/free'], name)
+    }
+    for (const [name, service] of Object.entries(services)) {
+      if (name === 'studio') continue
+      assert.equal(service.environment?.FREE_ADMIN_DATABASE_URL, undefined, name)
       assert.equal(service.environment?.FREE_KEI_POSTGRES_PASSWORD, undefined, name)
+      assert.equal(service.environment?.FREE_KEI_QUEUE_DATABASE_URL, undefined, name)
+      if (name !== 'db')
+        assert.ok(Object.values(service.environment ?? {}).every((value) => !String(value).includes(`:${adminPassword}@`)),
+          `${name} holds no administrative database credential`)
+    }
+  }
+})
 
-  const production = readFileSync(resolve(ROOT, 'compose.prod.yaml'), 'utf8')
-  assert.ok(production.includes('FREE_KEI_POSTGRES_PASSWORD:?'), 'production must require the kei password')
+test('studio entrypoint: migrates and prepares roles as the administrator, then starts Studio without that access', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'free-entrypoint-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  // A stand-in pnpm records each database command with the credentials it sees, and fails when told to.
+  const bin = join(directory, 'bin')
+  const log = join(directory, 'calls.jsonl')
+  spawnSync('mkdir', [bin])
+  writeFileSync(join(bin, 'pnpm'), `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs')
+const pick = ['DATABASE_URL', 'FREE_KEI_QUEUE_DATABASE_URL', 'FREE_ADMIN_DATABASE_URL', 'FREE_KEI_POSTGRES_PASSWORD']
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2),
+  env: Object.fromEntries(pick.map((name) => [name, process.env[name]])) }) + '\\n')
+process.exit(process.env.FREE_TEST_FAIL === process.argv.at(-1) ? 3 : 0)
+`, { mode: 0o755 })
+  const run = (extra = {}) => spawnSync('sh', [resolve(ROOT, 'docker/studio-entrypoint.sh'),
+    process.execPath, '-e', 'process.stdout.write(JSON.stringify(process.env))'], {
+    env: {
+      PATH: `${bin}:${process.env.PATH}`,
+      CODEX_HOME: join(directory, 'codex'),
+      FREE_ADMIN_DATABASE_URL: 'postgresql://postgres:admin-secret@db:5432/free',
+      DATABASE_URL: 'postgresql://free_studio:runtime-secret@db:5432/free',
+      FREE_KEI_POSTGRES_PASSWORD: 'kei-secret',
+      FREE_KEI_QUEUE_DATABASE_URL: 'postgresql://free_kei_queue:queue-secret@db:5432/free',
+      ...extra,
+    },
+    encoding: 'utf8',
+  })
+  const calls = () => readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
 
-  const entrypoint = readFileSync(resolve(ROOT, 'docker/studio-entrypoint.sh'), 'utf8')
-  const init = entrypoint.indexOf('db:init')
-  const keiRole = entrypoint.indexOf('db:kei-role')
-  const exec = entrypoint.indexOf('exec "$@"')
-  assert.ok(init !== -1 && exec !== -1, 'the entrypoint migrates, then starts Studio')
-  assert.ok(init < keiRole && keiRole < exec, 'the kei role is ensured after migrations and before Studio starts')
+  const started = run()
+  assert.equal(started.status, 0, started.stderr)
+  assert.deepEqual(calls(), [
+    { args: ['--filter', 'db', 'db:init'], env: {
+      DATABASE_URL: 'postgresql://postgres:admin-secret@db:5432/free',
+      FREE_ADMIN_DATABASE_URL: 'postgresql://postgres:admin-secret@db:5432/free',
+      FREE_KEI_POSTGRES_PASSWORD: 'kei-secret',
+      FREE_KEI_QUEUE_DATABASE_URL: 'postgresql://free_kei_queue:queue-secret@db:5432/free' } },
+    { args: ['--filter', 'db', 'db:roles'], env: {
+      DATABASE_URL: 'postgresql://free_studio:runtime-secret@db:5432/free',
+      FREE_ADMIN_DATABASE_URL: 'postgresql://postgres:admin-secret@db:5432/free',
+      FREE_KEI_POSTGRES_PASSWORD: 'kei-secret',
+      FREE_KEI_QUEUE_DATABASE_URL: 'postgresql://free_kei_queue:queue-secret@db:5432/free' } },
+  ])
+  // The running Studio receives its two restricted roles.
+  const studio = JSON.parse(started.stdout)
+  assert.equal(studio.DATABASE_URL, 'postgresql://free_studio:runtime-secret@db:5432/free')
+  assert.equal(studio.FREE_KEI_QUEUE_DATABASE_URL, 'postgresql://free_kei_queue:queue-secret@db:5432/free')
+  assert.equal(studio.FREE_ADMIN_DATABASE_URL, undefined)
+  assert.equal(studio.FREE_KEI_POSTGRES_PASSWORD, undefined)
+  assert.ok(!JSON.stringify(studio).includes('admin-secret') && !JSON.stringify(studio).includes('kei-secret'))
+
+  // A failed role preparation never starts Studio.
+  rmSync(log)
+  const refused = run({ FREE_TEST_FAIL: 'db:roles' })
+  assert.notEqual(refused.status, 0)
+  assert.equal(refused.stdout, '')
+  assert.deepEqual(calls().map(({ args }) => args.at(-1)), ['db:init', 'db:roles'])
+})
+
+test('services that need a migrated Studio start after it, and each nginx container restarts with it', () => {
+  const development = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {})).services
+  const production = renderProductionCompose({
+    ...completeProductionEnvironment('/tmp/free-test-client.pem'),
+    FREE_NGINX: 'container', FREE_DEVELOPER_EVAL: '1',
+    FREE_TLS_CERT_PATH: '/tmp/free-test-client.pem', FREE_TLS_KEY_PATH: '/tmp/free-test-client.pem',
+  }).services
+  // nginx resolves the upstream once; Compose restarts it after recreating or restarting Studio.
+  for (const services of [development, production])
+    assert.deepEqual(services.nginx.depends_on.studio,
+      { condition: 'service_healthy', required: true, restart: true })
+  assert.deepEqual(Object.keys(production.eval_watcher.depends_on), ['studio'])
+  assert.equal(production.eval_watcher.depends_on.studio.condition, 'service_healthy')
 })
 
 test('development enables both CLI deployment connections; the base file leaves them to the operator', () => {
@@ -467,11 +723,23 @@ test('development enables both CLI deployment connections; the base file leaves 
   )
 })
 
+for (const [provider, overlay, login] of [
+  ['Codex', 'compose.codex.yaml', { KEI_CODEX_MODEL: 'synthetic-codex-model' }],
+  ['Claude Code', 'compose.claude.yaml', { KEI_CLAUDE_MODEL: 'synthetic-claude-model', CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-token' }],
+]) for (const serverCapacity of ['1', '4']) test(`${provider} parsing deadlines use the worker limit with server capacity ${serverCapacity}`, () => {
+  const environment = { ...process.env, FREE_GPU: 'off', ...login, OCR_MAX_NUM_SEQS: serverCapacity }
+  const services = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {}), null, environment,
+    ['-f', overlay]).services
+  assert.equal(services.parsing_worker.environment.SURYA_INFERENCE_PARALLEL, '1')
+  assert.equal(services.studio.environment.FREE_PARSING_OCR_PARALLEL,
+    services.parsing_worker.environment.SURYA_INFERENCE_PARALLEL)
+})
+
 test('no deployment admits new Catalog work on the unified method unless its operator sets the gate', () => {
   const services = renderDevelopmentCompose(deriveDevProfile(parseDevOptions([]), {})).services
-  assert.equal(services.studio.environment.FREE_CATALOG_METHOD, '')
+  assert.equal(services.studio.environment.FREE_CATALOG_METHOD, undefined)
   const base = readFileSync(resolve(ROOT, 'compose.yaml'), 'utf8')
-  assert.ok(base.includes('FREE_CATALOG_METHOD: "${FREE_CATALOG_METHOD:-}"'), 'the unified Catalog stays behind its rollout gate')
+  assert.ok(!base.includes('FREE_CATALOG_METHOD'), 'Catalog has no rollout gate')
 })
 
 test('app shell: the production policy is strict about script, workers and framing', async () => {

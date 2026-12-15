@@ -33,6 +33,14 @@ function escapeSegment(segment: string): string {
 function childPath(parent: string, name: string): string {
   return parent ? `${parent}.${escapeSegment(name)}` : escapeSegment(name);
 }
+/** Formats a top-level column name plus relative array/object steps to match Results column headers. */
+export function formatExportPath(column: string, relative: readonly (string | number)[]): string {
+  let path = escapeSegment(column);
+  for (const step of relative) {
+    path = typeof step === "number" ? `${path}.${step}` : childPath(path, step);
+  }
+  return path;
+}
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

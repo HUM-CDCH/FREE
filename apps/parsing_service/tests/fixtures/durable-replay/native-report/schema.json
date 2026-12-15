@@ -1,0 +1,13 @@
+{
+  "recordDescription": "One synthetic field report. Read its printed title, author, and the complete list of finds.",
+  "recordScope": "document",
+  "schemaNodes": [
+    {"id":"report.title","name":"title","type":"verbatim-string","description":"The report title."},
+    {"id":"report.author","name":"author","type":"verbatim-string","description":"The author's printed name."},
+    {"id":"report.finds","name":"finds","type":"array","description":"Every row of the finds table.","children":[
+      {"id":"find.id","name":"find_id","type":"verbatim-string","description":"The printed find identifier."},
+      {"id":"find.material","name":"material","type":"verbatim-string","description":"The find material."},
+      {"id":"find.count","name":"count","type":"integer","description":"The find count."}
+    ]}
+  ]
+}

@@ -52,12 +52,13 @@ const base = { project_context_id: PROJECT, source_representation_revision_id: S
 afterEach(() => vi.restoreAllMocks())
 
 describe('POST /api/generate_schema', () => {
-  it('answers with what the suggestion did not read of the source', async () => {
+  it('answers with the field notes and what the suggestion did not read of the source', async () => {
     const sourceCoverage = { complete: false as const, sourceCharacters: 50_040, omitted: [{ page: 1, start: 23_000, end: 27_040 }] }
-    const { client } = operations({ ok: true, template: { _description: 'x' }, raw: '{}', pages: 3, sourceCoverage, baseSchemaRevisionId: null })
+    const fieldDescriptions = [{ path: ['title'], description: 'The entry heading.' }]
+    const { client } = operations({ ok: true, template: { _description: 'x' }, fieldDescriptions, raw: '{}', pages: 3, sourceCoverage, baseSchemaRevisionId: null })
     const response = await createPostGenerateSchema(store(), () => client)(form(base))
 
-    await expect(response.json()).resolves.toEqual({ template: { _description: 'x' }, raw: '{}', pages: 3, sourceCoverage })
+    await expect(response.json()).resolves.toEqual({ template: { _description: 'x' }, fieldDescriptions, raw: '{}', pages: 3, sourceCoverage })
   })
 
   it("starts suggestion:<operation_id> for the owner with the scope attributes, and answers today's body", async () => {
@@ -65,8 +66,8 @@ describe('POST /api/generate_schema', () => {
     const response = await createPostGenerateSchema(store(), () => client)(form(base))
 
     expect(response.status).toBe(200)
-    // An outcome recorded before the source declaration existed declares nothing.
-    await expect(response.json()).resolves.toEqual({ template: { _description: 'x' }, raw: '{}', pages: 3, sourceCoverage: null })
+    // An outcome recorded before the source declaration and field notes existed declares nothing and has no notes.
+    await expect(response.json()).resolves.toEqual({ template: { _description: 'x' }, fieldDescriptions: [], raw: '{}', pages: 3, sourceCoverage: null })
     expect(enqueued).toEqual([{
       options: {
         queueName: 'studio', workflowName: 'suggestSchema', workflowID: `suggestion:${OPERATION}`, authenticatedUser: ACCOUNT,
@@ -97,6 +98,15 @@ describe('POST /api/generate_schema', () => {
     const missing = store({ getSchemaRevision: vi.fn(async () => null) })
     expect((await createPostGenerateSchema(missing, () => foreign.client)(form({ ...base, extraction_schema_id: SCHEMA, base_schema_revision_id: SCHEMA_REVISION }))).status).toBe(404)
     expect(foreign.enqueued).toEqual([])
+  })
+
+  it('carries the Record Scope chosen before the suggestion; another value is refused and starts nothing', async () => {
+    const scoped = operations()
+    expect((await createPostGenerateSchema(store(), () => scoped.client)(form({ ...base, record_scope: 'records' }))).status).toBe(200)
+    expect(scoped.enqueued[0]!.input).toMatchObject({ recordScope: 'records' })
+    const refused = operations()
+    expect((await createPostGenerateSchema(store(), () => refused.client)(form({ ...base, record_scope: 'catalog' }))).status).toBe(400)
+    expect(refused.enqueued).toEqual([])
   })
 
   it('a missing or non-canonical operation_id is 422', async () => {

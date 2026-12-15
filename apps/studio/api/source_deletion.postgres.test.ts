@@ -35,7 +35,7 @@ afterEach(async () => {
 beforeAll(async () => {
   standIn = await spawnKeiStandIn({ databaseUrl: url, schema: schemas.keiSchema })
   kei = await DBOSClient.create({ systemDatabaseUrl: url, systemDatabaseSchemaName: schemas.keiSchema, applicationName: KEI_APPLICATION })
-  await launchStudioDbos({ databaseUrl: url, ...schemas, register: () => {
+  await launchStudioDbos({ databaseUrl: url, keiDatabaseUrl: url, ...schemas, register: () => {
     DBOS.registerWorkflow(async () => new Promise<void>((resolve) => { held.set(DBOS.workflowID!, resolve) }), { name: 'scopeHeld' })
   } })
 })
@@ -75,8 +75,8 @@ async function status(client: DBOSClient, id: string) {
 async function child(owner: string, project: string, document: string, pdf: Uint8Array, parent: string) {
   const handoff = createKeiHandoff(studioDbos().kei, { pollIntervalMs: 50 })
   await standIn.policy({ convert: 'hold' })
-  await handoff.submit({ workflow: 'convert', workflowId: `kei-convert:${parent}`, queueName: 'kei-convert-small',
-    priority: 1, timeoutMs: 600_000, authenticatedUser: owner,
+  await handoff.submitConversion({ workflowId: `kei-convert:${parent}`, lane: 'kei-convert-small',
+    pageCount: 3, owner,
     attributes: { projectContextId: project, sourceDocumentId: document },
     request: { source: `${project}/${randomUUID()}.pdf`, source_sha256: createHash('sha256').update(pdf).digest('hex'),
       source_name: 'source.pdf', page_source: 'pdf', ingest: null, model: null, layout_model: null, cut: 'auto', debug: false },
@@ -89,7 +89,7 @@ describe('deletion cancels its live DBOS scope', () => {
     const { owner, store, project, document, pdf } = await fixture()
     const suggestion = await db.orm.public.BatchSchemaSuggestion.create({ projectContextId: project,
       selectionKey: randomUUID(), attempt: 2, outcome: null, phase: 'READY',
-      draft: { recordDescription: 'Retained.', schemaNodes: [{ id: 'place', name: 'Place', type: 'string' }] }, draftVersion: 1 })
+      draft: { recordDescription: 'Retained.', schemaNodes: [{ id: 'place', name: 'Place', type: 'string' }] } })
     const snapshot = await store.getDocumentReopenSnapshot(project, document)
     await db.orm.public.BatchSchemaSuggestionSource.create({ batchSchemaSuggestionId: suggestion.id,
       sourceDocumentId: document, sourceRepresentationRevisionId: snapshot!.sourceRepresentation.sourceRepresentationId })
@@ -105,8 +105,8 @@ describe('deletion cancels its live DBOS scope', () => {
     expect(response.status, await response.clone().text()).toBe(204)
     for (const id of ids) expect(await status(studioDbos().admission, id)).toBe('CANCELLED')
     expect(await status(kei, `kei-convert:${ids[0]}`)).toBe('CANCELLED')
-    const interrupted = await db.orm.public.BatchSchemaSuggestion.select('outcome', 'failure', 'draft', 'draftVersion').first({ id: suggestion.id })
-    expect(interrupted).toMatchObject({ outcome: 'FAILED', failure: { code: 'interrupted' }, draftVersion: 1 })
+    const interrupted = await db.orm.public.BatchSchemaSuggestion.select('outcome', 'failure', 'draft').first({ id: suggestion.id })
+    expect(interrupted).toMatchObject({ outcome: 'FAILED', failure: { code: 'interrupted' }, draft: { recordDescription: 'Retained.' } })
     expect(interrupted?.draft).toEqual({ recordDescription: 'Retained.', schemaNodes: [{ id: 'place', name: 'Place', type: 'string' }] })
     expect(await store.getDocumentReopenSnapshot(project, document)).toBeNull()
   })

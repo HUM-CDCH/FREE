@@ -1,0 +1,785 @@
+{
+  "generation": "20261129T222420.976053Z-74734a92",
+  "page": 2,
+  "size_pt": [
+    595.2755737304688,
+    841.8897705078125
+  ],
+  "units": [
+    {
+      "index": 0,
+      "kind": "pdf_page",
+      "bbox_pt": [
+        0.0,
+        0.0,
+        595.2755737304688,
+        841.8897705078125
+      ],
+      "crops": [
+        {
+          "crop": 2,
+          "kind": "band",
+          "order": 0,
+          "bbox_pt": [
+            41.95727566524887,
+            31.087731343152413,
+            291.7992505184899,
+            49.94356094892435
+          ],
+          "ink": 0.16552850356294538,
+          "origin_pt": [
+            42.04655721560157,
+            31.095791797142184
+          ],
+          "pt_per_px": [
+            0.2879901179150792,
+            0.2879239981216869
+          ],
+          "source_px": null,
+          "image_px": [
+            867,
+            66
+          ],
+          "input_tokens": 217,
+          "output_tokens": 2030,
+          "seconds": null,
+          "stop": null,
+          "capped": false,
+          "incomplete": null
+        },
+        {
+          "crop": 3,
+          "kind": "figure",
+          "order": 1,
+          "bbox_pt": [
+            41.95727566524887,
+            52.39029984533183,
+            532.7006067210348,
+            818.8236898903262
+          ],
+          "ink": 0.8344714964370546,
+          "origin_pt": [
+            42.04655721560157,
+            52.402167658147015
+          ],
+          "pt_per_px": [
+            0.2879901179150792,
+            0.2879239981216869
+          ],
+          "source_px": null,
+          "image_px": [
+            1703,
+            2661
+          ],
+          "input_tokens": 4520,
+          "output_tokens": 774,
+          "seconds": null,
+          "stop": null,
+          "capped": false,
+          "incomplete": null
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        15.180000000000001,
+        849.66,
+        19.139999999999997
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        35.466478088629394,
+        286.74024080332777,
+        36.60665712119127
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        19.8,
+        849.66,
+        23.759999999999998
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        36.796686959951586,
+        286.74024080332777,
+        37.93686599251346
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        24.419999999999998,
+        849.66,
+        28.38
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        38.12689583127378,
+        286.74024080332777,
+        39.26707486383566
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        29.04,
+        849.66,
+        33.0
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        39.45710470259597,
+        286.74024080332777,
+        40.59728373515785
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        33.660000000000004,
+        849.66,
+        37.62
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        40.78731357391817,
+        286.74024080332777,
+        41.927492606480044
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        38.279999999999994,
+        849.66,
+        42.24
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        42.117522445240354,
+        286.74024080332777,
+        43.25770147780224
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        42.9,
+        849.66,
+        46.86
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        43.44773131656255,
+        286.74024080332777,
+        44.58791034912443
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        47.519999999999996,
+        849.66,
+        51.480000000000004
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        44.777940187884745,
+        286.74024080332777,
+        45.91811922044663
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.",
+      "html": "<p><i>The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.</i></p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.9776224743579767,
+      "status": "ok",
+      "unit": 0,
+      "crop": 2,
+      "bbox_px": [
+        17.34,
+        52.14,
+        849.66,
+        56.1
+      ],
+      "bbox_pt": [
+        47.04030586024904,
+        46.10814905920694,
+        286.74024080332777,
+        47.24832809176882
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Catalogue entry / OBJ-112874-001",
+      "html": "<b>Catalogue entry / OBJ-112874-001</b>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        90.474,
+        582.426,
+        143.694
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        78.45180346420852,
+        209.77948963240954,
+        93.77511864424469
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Title: River register 1",
+      "html": "<p>Title: River register 1</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        188.93099999999998,
+        342.303,
+        242.15099999999998
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        106.79993654727544,
+        140.62643854828693,
+        122.12325172731161
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Recorded year: 1870",
+      "html": "<p>Recorded year: 1870</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        276.74399999999997,
+        350.818,
+        329.964
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        132.08340659433512,
+        143.07867440233383,
+        147.4067217743713
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Holding institution: Archive 1",
+      "html": "<p>Holding institution: Archive 1</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        369.879,
+        459.81,
+        420.438
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        158.89920815939846,
+        174.46729333413413,
+        173.4563575804328
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Archival box: B215",
+      "html": "<p>Archival box: B215</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        457.69199999999995,
+        316.758,
+        505.59000000000003
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        184.18267820645812,
+        133.26973098614621,
+        197.97366186849072
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: trade",
+      "html": "<p>Theme: trade</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        548.1659999999999,
+        233.311,
+        598.725
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        210.23231401251962,
+        109.23781961648662,
+        224.789463433554
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: waterways",
+      "html": "<p>Theme: waterways</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        638.64,
+        318.461,
+        689.1990000000001
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        236.28194981858113,
+        133.76017815695562,
+        250.83909923961554
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample observations (counts)",
+      "html": "<p>Sample observations (counts)</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        726.4530000000001,
+        483.65199999999993,
+        782.334
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        261.5654198656408,
+        181.33355372546544,
+        277.6549008046788
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample ID\tCount\t\nS1\t60\t\nS2\t28",
+      "html": "<table border=\"1\"><thead><tr><th>Sample ID</th><th>Count</th></tr></thead><tbody><tr><td>S1</td><td>60</td></tr><tr><td>S2</td><td>28</td></tr></tbody></table>",
+      "markdown": null,
+      "label": "Table",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        806.283,
+        778.2710000000001,
+        1061.739
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        284.55039263569506,
+        266.1809142754882,
+        358.10230549986875
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Catalogue entry / OBJ-112874-002",
+      "html": "<b>Catalogue entry / OBJ-112874-002</b>",
+      "markdown": null,
+      "label": "SectionHeader",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        90.474,
+        1493.531,
+        143.694
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        78.45180346420852,
+        472.16872601542775,
+        93.77511864424469
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Title: Workshop ledger 2",
+      "html": "<p>Title: Workshop ledger 2</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        188.93099999999998,
+        1304.498,
+        242.15099999999998
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        106.79993654727544,
+        417.7290900555866,
+        122.12325172731161
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Recorded year: 1815",
+      "html": "<p>Recorded year: 1815</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        276.74399999999997,
+        1251.705,
+        329.964
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        132.08340659433512,
+        402.5252277604958,
+        147.4067217743713
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Holding institution: Archive 2",
+      "html": "<p>Holding institution: Archive 2</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        369.879,
+        1365.806,
+        420.438
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        158.89920815939846,
+        435.3851882047243,
+        173.4563575804328
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Archival box: B242",
+      "html": "<p>Archival box: B242</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        457.69199999999995,
+        1215.942,
+        505.59000000000003
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        184.18267820645812,
+        392.22583717349886,
+        197.97366186849072
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: trade",
+      "html": "<p>Theme: trade</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        548.1659999999999,
+        1132.4950000000001,
+        598.725
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        210.23231401251962,
+        368.19392580383925,
+        224.789463433554
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Theme: craft",
+      "html": "<p>Theme: craft</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        638.64,
+        1122.277,
+        689.1990000000001
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        236.28194981858113,
+        365.25124277898294,
+        250.83909923961554
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample observations (counts)",
+      "html": "<p>Sample observations (counts)</p>",
+      "markdown": null,
+      "label": "Text",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        726.4530000000001,
+        1386.242,
+        782.334
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        261.5654198656408,
+        441.27055425443683,
+        277.6549008046788
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Sample ID\tCount\t\nS1\t24\t\nS2\t78",
+      "html": "<table border=\"1\"><thead><tr><th>Sample ID</th><th>Count</th></tr></thead><tbody><tr><td>S1</td><td>24</td></tr><tr><td>S2</td><td>78</td></tr></tbody></table>",
+      "markdown": null,
+      "label": "Table",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        905.9960000000001,
+        806.283,
+        1674.049,
+        1061.739
+      ],
+      "bbox_pt": [
+        302.9644520861917,
+        284.55039263569506,
+        524.156126121222,
+        358.10230549986875
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Synthetic research material - no historical claims",
+      "html": "<p>Synthetic research material - no historical claims</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        5.109,
+        2594.475,
+        619.8919999999999,
+        2642.373
+      ],
+      "bbox_pt": [
+        43.51789872802971,
+        799.4137826849106,
+        220.56932739021585,
+        813.2047663469432
+      ],
+      "extent": "block",
+      "table": null
+    },
+    {
+      "text": "Page",
+      "html": "<p>Page</p>",
+      "markdown": null,
+      "label": "PageFooter",
+      "confidence": 0.967695244732688,
+      "status": "ok",
+      "unit": 0,
+      "crop": 3,
+      "bbox_px": [
+        1660.425,
+        2594.475,
+        1703.0,
+        2642.373
+      ],
+      "bbox_pt": [
+        520.232548754747,
+        799.4137826849106,
+        532.4937280249815,
+        813.2047663469432
+      ],
+      "extent": "block",
+      "table": null
+    }
+  ],
+  "markdown": "*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n*The Riverton Archives is a research series of archives from the Riverton Archives Library and the Riverton Archives Series Library.*\n\n**Catalogue entry / OBJ-112874-001**\n\nTitle: River register 1\n\nRecorded year: 1870\n\nHolding institution: Archive 1\n\nArchival box: B215\n\nTheme: trade\n\nTheme: waterways\n\nSample observations (counts)\n\n| Sample ID   |   Count |\n|-------------|---------|\n| S1          |      60 |\n| S2          |      28 |\n\n**Catalogue entry / OBJ-112874-002**\n\nTitle: Workshop ledger 2\n\nRecorded year: 1815\n\nHolding institution: Archive 2\n\nArchival box: B242\n\nTheme: trade\n\nTheme: craft\n\nSample observations (counts)\n\n| Sample ID   |   Count |\n|-------------|---------|\n| S1          |      24 |\n| S2          |      78 |\n\nSynthetic research material - no historical claims\n\nPage",
+  "complete": true,
+  "warnings": []
+}

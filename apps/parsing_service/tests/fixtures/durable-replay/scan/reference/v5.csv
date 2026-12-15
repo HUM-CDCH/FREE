@@ -1,0 +1,5 @@
+record_id,title,year,holding.institution,holding.box,themes,observations.0.sample_id,observations.0.count,observations.1.sample_id,observations.1.count,document_id,collection_title,edition
+OBJ-112874-001,River register 1,1870,Archive 1,B215,"trade, waterways",S1,60,S2,28,SUR-112874,Riverton Archives: collection catalogue,2024
+OBJ-112874-002,Workshop ledger 2,1815,Archive 2,B242,"trade, craft",S1,24,S2,78,SUR-112874,Riverton Archives: collection catalogue,2024
+OBJ-112874-003,Harbour inventory 3,1839,Archive 3,B828,"trade, shipping",S1,27,S2,28,SUR-112874,Riverton Archives: collection catalogue,2024
+OBJ-112874-004,Market notebook 4,1814,Archive 4,B778,"trade, markets",S1,17,S2,27,SUR-112874,Riverton Archives: collection catalogue,2024

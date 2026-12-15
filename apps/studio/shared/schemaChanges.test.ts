@@ -3,6 +3,8 @@ import type { ProposedSchemaEdit } from './schemaEdit.contract.js'
 import { nodesToTemplate, templateToNodes, type SchemaNode } from 'extraction/schema'
 import {
   deriveSchemaProposal,
+  diffSchemaRevisions,
+  preserveNodeIdsFromBase,
   replaySchemaChanges,
   summarizeSchemaRevision,
   toggleAcceptedSchemaChange,
@@ -25,9 +27,9 @@ describe('summarizeSchemaRevision', () => {
 
   it('names an explicit Article or Catalog choice, and never reports an inherited scope as a change', () => {
     const tree = { recordDescription: 'One record.', schemaNodes: [{ id: 'a', name: 'site', type: 'string' as const }] }
-    expect(summarizeSchemaRevision({ ...tree, recordScope: null }, { ...tree, recordScope: 'records' })).toBe('Saved as Catalog')
+    expect(summarizeSchemaRevision({ ...tree, recordScope: null }, { ...tree, recordScope: 'records' })).toBe('Saved as many records per document')
     expect(summarizeSchemaRevision({ ...tree, recordScope: 'records' }, { ...tree, recordScope: 'document',
-      recordDescription: 'One article.' })).toBe('Saved as Article, 1 record description updated')
+      recordDescription: 'One article.' })).toBe('Saved as one record per document, 1 record description updated')
     expect(summarizeSchemaRevision({ ...tree, recordScope: 'records' }, { ...tree, recordScope: 'records' })).toBe('No structural changes')
   })
 
@@ -72,6 +74,16 @@ describe('summarizeSchemaRevision', () => {
 })
 
 describe('deriveSchemaProposal', () => {
+  it('keeps arithmetic through a compatible edit and identifies a changed calculation in history', () => {
+    const node: SchemaNode = { id: 'n', name: 'change', type: 'number', evidencePolicy: 'derived', calculation: 'difference' }
+    const before = { recordDescription: 'Report', schemaNodes: [node] }
+    const after = { ...before, schemaNodes: [{ ...node, calculation: 'sum' as const }] }
+    expect(summarizeSchemaRevision(before, after)).toBe('1 calculation updated')
+    const edit = (type: 'integer' | 'string') => deriveSchemaProposal([node], proposed({ n: { name: 'net', type, removed: false } }))
+    expect(edit('integer').nodes[0]?.calculation).toBe('difference')
+    expect(edit('string').nodes[0]?.calculation).toBeUndefined()
+  })
+
   it('preserves evidence policy across a rename and type edit and its review replay', () => {
     const original: SchemaNode[] = [{ id: 'a', name: 'status', type: 'string', evidencePolicy: 'derived' }]
     const result = deriveSchemaProposal(original, proposed({
@@ -199,6 +211,36 @@ describe('deriveSchemaProposal', () => {
     expect(cleared.nodes[0]).toEqual(original[0])
   })
 
+  it.each([
+    ['replace', { description: 'New note.' }, 'New note.', undefined],
+    ['same text', { description: ' Original note. ' }, 'Original note.', 'suggested'],
+    ['rename only', { name: 'heading' }, 'Original note.', 'suggested'],
+    ['rename with the same note', { name: 'heading', description: ' Original note. ' }, 'Original note.', 'suggested'],
+    ['type change only', { type: 'date' }, 'Original note.', 'suggested'],
+    ['change to group', { type: 'object' }, 'Original note.', 'suggested'],
+    ['clear', { description: '' }, undefined, undefined],
+  ] as const)('keeps suggested provenance only for unchanged chat notes: %s', (_label, edit, description, source) => {
+    const original: SchemaNode[] = [{ id: 'a', name: 'title', type: 'string', description: 'Original note.', descriptionSource: 'suggested' }]
+    const field = { name: 'title', type: 'string', removed: false, ...edit } as const
+    const proposal = deriveSchemaProposal(original, proposed({ a: field }))
+    const [saved] = replaySchemaChanges(original, proposal.changes, new Set(['a'])).nodes
+    expect(saved).toMatchObject({ name: field.name, type: field.type })
+    expect(saved.description).toBe(description)
+    expect(saved.descriptionSource).toBe(source)
+  })
+
+  it.each(['source-filename', 'document'] as const)('keeps valueSource %s on a field an applied edit renames and notes', (valueSource) => {
+    const original: SchemaNode[] = [{ id: 'f', name: 'file', type: 'string', valueSource }]
+    const proposal = deriveSchemaProposal(original, proposed({
+      f: { name: 'file_name', type: 'string', removed: false, description: 'Where the record comes from.' },
+    }))
+    const [saved] = replaySchemaChanges(original, proposal.changes, new Set(['f'])).nodes
+    expect(saved).toEqual({ id: 'f', name: 'file_name', type: 'string', description: 'Where the record comes from.', valueSource })
+    // A retype keeps it too, as the editor's field form does.
+    const retyped = deriveSchemaProposal(original, proposed({ f: { name: 'file', type: 'object', removed: false } }))
+    expect(retyped.nodes[0]).toEqual({ id: 'f', name: 'file', type: 'object', valueSource, children: [] })
+  })
+
   it('leaves an untouched allowed set and description when an edit omits them', () => {
     const original: SchemaNode[] = [
       { id: 'e', name: 'gender', type: 'string', allowedValues: ['woman', 'man'], description: 'Recorded sex' },
@@ -250,7 +292,7 @@ describe('deriveSchemaProposal', () => {
     ])
   })
 
-  it('materialises and removes children across the container boundary', () => {
+  it('materialises and removes children across the container boundary, keeping a note the edit omits', () => {
     const original: SchemaNode[] = [
       { id: 'leaf', name: 'leaf', type: 'string' },
       { id: 'group', name: 'group', type: 'object', description: 'rule', children: [{ id: 'child', name: 'child', type: 'string' }] },
@@ -262,7 +304,7 @@ describe('deriveSchemaProposal', () => {
     }))
 
     expect(result.nodes[0]).toEqual({ id: 'leaf', name: 'leaf', type: 'object', children: [] })
-    expect(result.nodes[1]).toEqual({ id: 'group', name: 'group', type: 'string' })
+    expect(result.nodes[1]).toEqual({ id: 'group', name: 'group', type: 'string', description: 'rule' })
     const groupChange = result.changes.find(({ id }) => id === 'group')
     expect(groupChange).toMatchObject({ kind: 'modified', outcome: 'applied' })
     expect(groupChange).not.toHaveProperty('reason')
@@ -453,5 +495,90 @@ describe('deriveSchemaProposal', () => {
       expect.objectContaining({ kind: 'added', outcome: 'unresolved' }),
     ])
     expect(result.issues).toContainEqual({ kind: 'unknown-key', key: 'entries.missing.label' })
+  })
+
+  it('preserves recordIdentity on eligible scalar type changes and drops it on ineligible types', () => {
+    const original: SchemaNode[] = [{ id: 'rid', name: 'record_id', type: 'string', recordIdentity: true }]
+    const kept = deriveSchemaProposal(original, proposed({ rid: { name: 'record_id', type: 'verbatim-string', removed: false } }))
+    expect(kept.nodes[0]).toEqual({ id: 'rid', name: 'record_id', type: 'verbatim-string', recordIdentity: true })
+    const dropped = deriveSchemaProposal(original, proposed({ rid: { name: 'record_id', type: 'boolean', removed: false } }))
+    expect(dropped.nodes[0]).toEqual({ id: 'rid', name: 'record_id', type: 'boolean' })
+  })
+})
+
+describe('preserveNodeIdsFromBase and path-aligned revision diffs', () => {
+  it('reuses existing node IDs at matching field paths and mints fresh IDs for new paths', () => {
+    const base: SchemaNode[] = [
+      { id: 'orig-title', name: 'title', type: 'string' },
+      {
+        id: 'orig-meta',
+        name: 'meta',
+        type: 'object',
+        children: [{ id: 'orig-year', name: 'year', type: 'integer' }],
+      },
+    ]
+    const regenerated: SchemaNode[] = [
+      { id: 'fresh-title', name: 'title', type: 'string', description: 'Main title' },
+      {
+        id: 'fresh-meta',
+        name: 'meta',
+        type: 'object',
+        children: [
+          { id: 'fresh-year', name: 'year', type: 'integer' },
+          { id: 'fresh-place', name: 'place', type: 'string' },
+        ],
+      },
+    ]
+
+    const preserved = preserveNodeIdsFromBase(regenerated, base)
+    expect(preserved[0]?.id).toBe('orig-title')
+    expect(preserved[1]?.id).toBe('orig-meta')
+    expect(preserved[1]?.children?.[0]?.id).toBe('orig-year')
+    expect(preserved[1]?.children?.[1]?.id).toBe('fresh-place')
+  })
+
+  it('aligns regenerated UUIDs by path in diffSchemaRevisions and summarizeSchemaRevision without false add/remove pairs', () => {
+    const rev1 = {
+      recordDescription: 'Work',
+      schemaNodes: [
+        { id: 'uuid-1-title', name: 'title', type: 'string' as const, description: 'Original title' },
+        {
+          id: 'uuid-1-pub',
+          name: 'publication',
+          type: 'object' as const,
+          children: [{ id: 'uuid-1-year', name: 'year', type: 'integer' as const }],
+        },
+        { id: 'uuid-1-dropped', name: 'legacy_code', type: 'string' as const },
+      ],
+    }
+    const rev2 = {
+      recordDescription: 'Work',
+      schemaNodes: [
+        { id: 'uuid-2-title', name: 'title', type: 'string' as const, description: 'Original title' },
+        {
+          id: 'uuid-2-pub',
+          name: 'publication',
+          type: 'object' as const,
+          children: [{ id: 'uuid-2-year', name: 'year', type: 'string' as const }],
+        },
+        { id: 'uuid-2-added', name: 'shelfmark', type: 'string' as const },
+      ],
+    }
+
+    const diff = diffSchemaRevisions(rev1, rev2)
+    expect(diff.beforeIdToAfterId.get('uuid-1-title')).toBe('uuid-2-title')
+    expect(diff.beforeIdToAfterId.get('uuid-1-pub')).toBe('uuid-2-pub')
+    expect(diff.beforeIdToAfterId.get('uuid-1-year')).toBe('uuid-2-year')
+
+    // Unchanged 'title' must produce zero changes (not removed + added), 'year' is modified (not moved/removed+added)
+    expect(diff.counts).toEqual({ added: 1, removed: 1, modified: 1, total: 3 })
+    expect(diff.changes.map((c) => [c.after?.name ?? c.before?.name, c.kind])).toEqual([
+      ['year', 'modified'],
+      ['shelfmark', 'added'],
+      ['legacy_code', 'removed'],
+    ])
+    // In reviewNodes, legacy_code (removed) sits directly above its replacement shelfmark (added)
+    expect(diff.reviewNodes.map((n) => n.name)).toEqual(['title', 'publication', 'legacy_code', 'shelfmark'])
+    expect(summarizeSchemaRevision(rev1, rev2)).toBe('1 added, 1 removed, 1 retyped')
   })
 })

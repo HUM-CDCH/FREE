@@ -2,31 +2,14 @@
 import pytest
 
 from kei_exp.kie.extract import assembly, run
-from kei_exp.kie.extract.article import inventory, reconcile_identities
-from kei_exp.kie.extract.contexts import partition, reconcile_values
+from kei_exp.kie.extract.contexts import partition
 from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.grounding import verify
 from tests.helpers import article_options
 from tests.helpers.contracts import fixture
-from tests.test_extract_grounded import CountingChat, GLOSSED, WordCounter, run as catalog_run
+from tests.helpers.extraction import CountingChat, WordCounter
 from tests.test_extract_stages import SCHEMA, evidence, passages
-
-
-def test_same_name_partial_keys_do_not_collapse_distinct_subjects():
-    method = ArticleOptions(identity="conservative", identity_fields=("site", "year"))
-    items = [{"label": label, "identity": {"site": "Edouard"}, "passages": ["p1_s0"]}
-             for label in ("Edouard in Paris", "Edouard in Lyon")]
-    found, _, issues = inventory(passages(), SCHEMA, CountingChat(lambda *_: {"records": items}),
-                                 counter=WordCounter(), method=method)
-    assert len(found) == 2
-    assert [issue.code for issue in issues] == ["partial_identity", "partial_identity"]
-    items = [{"label": "Hill", "identity": {"site": "Hill", "year": 1827}, "passages": [ref]}
-             for ref in ("p1_s0", "p1_s1")]
-    merged, issues = reconcile_identities(items, method)
-    assert len(merged) == 1 and merged[0]["passages"] == ["p1_s0", "p1_s1"] and not issues
-    items[1]["identity"]["year"] = 1828
-    assert len(reconcile_identities(items, method)[0]) == 2
 
 
 def test_context_primary_ownership_is_exhaustive_and_overlap_never_owns_or_cuts():
@@ -36,13 +19,6 @@ def test_context_primary_ownership_is_exhaustive_and_overlap_never_owns_or_cuts(
     assert any(context.primary == (source[2],) for context in contexts)
     assert all(p in source for context in contexts for p in context.passages)
     assert contexts[-1].primary[0].text == "late"
-
-
-def test_conflicts_remain_null_even_when_a_third_window_repeats_one_candidate():
-    fields, conflicts = reconcile_values([{"year": 1827, "items": ["a"]}, {"year": 1828, "items": ["b"]},
-                                          {"year": 1827, "items": ["a"]}])
-    assert fields == {"year": None, "items": ["a", "b"]}
-    assert conflicts == [{"path": ["year"], "candidates": [1827, 1828]}]
 
 
 @pytest.mark.parametrize("settings", [
@@ -55,11 +31,11 @@ def test_invalid_method_settings_are_rejected(settings):
 
 
 def test_options_validate_schema_identity_fields_and_change_fingerprint():
-    with pytest.raises(ValueError, match="scalar record fields"):
+    with pytest.raises(ValueError, match="Extra inputs"):
         run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {"identity_fields": ["nope"]}})
     base = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
     selected = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {"grounding": "off"}})
-    assert "article" not in base.options.dumped()
+    assert base.options.dumped()["article"]["grounding_overflow"] == "windows"
     assert assembly.fingerprint({"generation": "g", "digest": "d"}, base, {}) != assembly.fingerprint(
         {"generation": "g", "digest": "d"}, selected, {})
 
@@ -74,8 +50,7 @@ def test_bounded_pipeline_reaches_late_evidence_and_never_claims_measured_recall
     def fields(system, user, schema):
         return {"year": 1827 if "Late result" in user else None}
     request = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {
-        "context": "bounded", "context_tokens": 8192, "identity": "conservative", "identity_fields": ["site"],
-        "prompt": "schema", "grounding": "off"}})
+        "context": "bounded", "context_tokens": 8192, "grounding": "off"}})
     result = run.extract(None, request, Router(CountingChat(fields), CountingChat(reason)),
                          counter={role: WordCounter() for role in ("fields", "reasoning")})
     assert result["records"][0]["year"] == 1827 and len(result["contexts"]) >= 2
@@ -84,15 +59,38 @@ def test_bounded_pipeline_reaches_late_evidence_and_never_claims_measured_recall
     assert all(c["counted_input_tokens"] + c["max_output_tokens"] <= 8192 for c in result["calls"])
 
 
-def test_cancel_during_partition_prevents_model_calls(monkeypatch):
-    monkeypatch.setattr(run, "load", lambda _: evidence(passages()))
-    chat = CountingChat(lambda *_: pytest.fail("cancelled call"))
-    def cancel():
-        raise RuntimeError("cancelled")
-    with pytest.raises(RuntimeError, match="cancelled"):
-        run.extract(None, run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": {
-            "context": "bounded"}}), chat, before_entry=cancel,
-            counter={role: WordCounter() for role in ("fields", "reasoning")})
+@pytest.mark.parametrize("selection", ["@1", "@999", "truncated"])
+def test_source_batch_selection_and_refusal_run_through_article(selection):
+    from kei_exp.kie.extract.llm import NuExtractChat, OpenAIChat
+    from kei_exp.kie.extract.models import supports_source_batch
+
+    class ScriptedInstruct(CountingChat, OpenAIChat):
+        pass
+
+    request = run.ExtractRequest(schema={"recordDescription": "One document", "schemaNodes": [
+        {"id": "t", "name": "title", "type": "verbatim-string"}]}, options={"strategy": "article",
+            "article": {"grounding_overflow": "windows", "reading": "source_batch", "document_overflow": "batches"}})
+    source = evidence(passages(["Printed title"]))
+    def read(system, user, schema):
+        from kei_exp.kie.extract.llm import Reply
+        if "@1 [page" in user and selection == "truncated":
+            return Reply('{"title":', 10, 4, "length", 0)
+        return {"title": selection if "@1 [page" in user else "Printed title"}
+    fields = ScriptedInstruct(read)
+    reason = ScriptedInstruct(lambda system, user, schema: {claim: "E1" for claim in schema["properties"]})
+    assert not supports_source_batch(request.options.article, fields, NuExtractChat())
+    result = run.dispatch(None, source, request, Router(fields, reason),
+        counter={role: WordCounter() for role in ("fields", "reasoning")})
+    assert result["records"] == [{"title": "Printed title"}]
+    assert [link["segment"] for link in result["evidence"]] == ["p1_s0"]
+    assert result["grounding"]["supported"] == 1
+    if selection == "@1":
+        assert result["source_batch_version"] == 1 and len(fields.calls) == 1 and not reason.calls
+    else:
+        assert "source_batch_version" not in result and len(fields.calls) == 2 and len(reason.calls) == 1
+        assert "source_batch_fallback" in [issue["code"] for issue in result["issues"]]
+        if selection == "truncated":
+            assert result["calls"][0]["recovered"] and result["completion"]["processing"]
 
 
 @pytest.mark.parametrize("quote,attribution,accepted", [("Hill 1827", True, True),
@@ -107,42 +105,12 @@ def test_quoted_verifier_requires_source_substring_and_attribution(quote, attrib
     assert bool(issues) is not accepted
 
 
-def test_catalog_verification_off_keeps_candidates_proposed_not_grounded(tmp_path):
-    result, _, _ = catalog_run("two-in-one-segment", tmp_path, factors={"verification": False})
-    assert result["raw_candidates"]
-    assert result["records"][0]["mbl_old"] is None
-    assert any(item["reason"] == "verification_disabled" for item in result["proposed"])
-    assert not result["completeness"]["grounding"] and not result["complete"]
-    assert not any(link["path"][-1] == "mbl_old" for link in result["evidence"])
 
 
-def test_catalog_heading_factor_disables_inheritance_and_changes_prompt(tmp_path):
-    enabled, enabled_chat, _ = catalog_run("headings", tmp_path / "on", factors={})
-    disabled, disabled_chat, _ = catalog_run("headings", tmp_path / "off", factors={"headings": False})
-    assert enabled["fingerprint"] != disabled["fingerprint"]
-    assert enabled["records"][0]["kreis"] and disabled["records"][0]["kreis"] is None
-    assert "### Headings" in enabled_chat.calls[0]["user"]
-    assert "### Headings" not in disabled_chat.calls[0]["user"]
 
 
-def test_catalog_glossary_factor_changes_context_and_normalization_only(tmp_path):
-    enabled, on, _ = catalog_run(GLOSSED, tmp_path / "on", factors={})
-    disabled, off, _ = catalog_run(GLOSSED, tmp_path / "off", factors={"glossary": False})
-    assert enabled["records"] == disabled["records"]
-    assert any("### Glossary" in call["user"] for call in on.calls)
-    assert not any("### Glossary" in call["user"] for call in off.calls)
-    assert any(link["normalized"] for link in enabled["evidence"])
-    assert all(link["normalized"] is None for link in disabled["evidence"])
-    assert disabled["normalization"]["rules"] == []
 
 
-def test_catalog_overlap_factor_removes_neighbors_without_changing_primary_entries(tmp_path):
-    enabled, on, _ = catalog_run("two-in-one-segment", tmp_path / "on", factors={})
-    disabled, off, _ = catalog_run("two-in-one-segment", tmp_path / "off", factors={"overlap": False})
-    assert enabled["record_blocks"] == disabled["record_blocks"]
-    assert enabled["coverage"] == disabled["coverage"]
-    assert enabled["records"] == disabled["records"]
-    assert on.calls[0]["user"] != off.calls[0]["user"]
 
 
 def test_contract_cases_and_their_dumps_match_the_shared_fixture():
@@ -151,23 +119,10 @@ def test_contract_cases_and_their_dumps_match_the_shared_fixture():
         assert article_options.accepted(case["input"]) is case["accepted"], case["id"]
         if case["accepted"]:
             assert ArticleOptions.model_validate(case["input"]).model_dump(mode="json") == case["canonical"], case["id"]
-    assert len(shared["cases"]) == 19
+    assert len(shared["cases"]) == 25
 
 
 def test_categorical_inventory_verdicts_match_the_shared_fixture():
     inventory = fixture("article-options")["inventory"]
     assert article_options.verdicts(inventory) == inventory["verdicts"]
-    # The specification's receipt (contract-check.json) pins these counts at one ceiling and key set.
-    assert (inventory["accepted"], inventory["rejected"]) == (1560, 4584)
-
-
-def test_identity_fields_are_checked_against_the_schema_as_the_shared_fixture_says():
-    shared = fixture("identity-fields")
-    for case in shared["cases"]:
-        options = {"strategy": "article", "article": {"identity_fields": case["fields"]}}
-        if not case["issues"]:
-            run.ExtractRequest(schema=shared["schema"], options=options)
-            continue
-        with pytest.raises(ValueError) as refused:
-            run.ExtractRequest(schema=shared["schema"], options=options)
-        assert str(sorted(issue["name"] for issue in case["issues"])) in str(refused.value)
+    assert (inventory["accepted"], inventory["rejected"]) == (462, 690)

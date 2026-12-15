@@ -1,0 +1,33 @@
+{
+  "sourceDocument": "catalog-cross-page.pdf",
+  "extractionId": "dbb2c2d4-337b-5a52-8925-8b3b7028fdd8",
+  "resultsVersion": 1,
+  "decisionsVersion": 0,
+  "reviewed": false,
+  "records": [
+    {
+      "record_id": "OBJ-917241-001",
+      "title": "River register 1",
+      "year": 1847,
+      "holding": {
+        "institution": "Riverton Archive",
+        "box": "B949"
+      },
+      "themes": [
+        "trade",
+        "waterways"
+      ],
+      "observations": [
+        {
+          "sample_id": "S1",
+          "count": 42
+        },
+        {
+          "sample_id": "S2",
+          "count": 42
+        }
+      ]
+    }
+  ],
+  "exportedAt": "2025-01-02T03:04:06.000Z"
+}

@@ -1,7 +1,10 @@
 import { authenticatedFetch } from './auth/authenticatedFetch.ts'
 import { ensureModelKeysSent } from './modelKeys/modelKeyHandoff'
+import type { FieldNote, RecordScope } from 'extraction/schema'
 import { isRecord } from '../shared/template'
 import { schemaEditResponseSchema, type SchemaEditResponse } from '../shared/schemaEdit.contract'
+import { schemaChatReplySchema, type ChatHistory, type ChatView, type ChatWhere, type SchemaChatReply } from '../shared/schemaChat.contract'
+import { resultCorrectionProposalSchema, type ResultCorrectionProposal } from '../shared/resultCorrection.contract'
 import {
   extractionRequestSchema,
   extractionAttemptSchema,
@@ -12,7 +15,7 @@ import {
   type ExtractionModelListing,
 } from '../shared/extraction.contract'
 import { ingestionModelListingSchema, type IngestionModelListing } from '../shared/modelConfig.contract'
-import { modelOperationListingSchema, type ModelOperation } from '../shared/modelOperation.contract'
+import { fieldNoteSchema, modelOperationListingSchema, type ModelOperation } from '../shared/modelOperation.contract'
 import { sourceCoverageSchema, type SourceCoverage } from '../shared/schemaSuggestionSource.contract'
 
 export const API_BASE = '/api'
@@ -33,8 +36,15 @@ export type SchemaModelContext = {
   sourceRepresentationRevisionId?: string
 }
 
-/** `sourceCoverage` is what the model read of the source; null when the outcome did not record it. */
-export type SchemaDone = { template: unknown; raw: string; pages: number | null; sourceCoverage: SourceCoverage | null }
+/** `fieldDescriptions` are the template's scalar field notes; `sourceCoverage` is what the model read of the source,
+ *  null when the outcome did not record it. */
+export type SchemaDone = {
+  template: unknown
+  fieldDescriptions: FieldNote[]
+  raw: string
+  pages: number | null
+  sourceCoverage: SourceCoverage | null
+}
 
 export function decodeSchemaDone(data: unknown): SchemaDone {
   if (!isRecord(data) || !('template' in data)) {
@@ -42,14 +52,20 @@ export function decodeSchemaDone(data: unknown): SchemaDone {
   }
   const sourceCoverage = sourceCoverageSchema.nullable().safeParse(data.sourceCoverage ?? null)
   if (!sourceCoverage.success) throw new Error("generate_schema: invalid 'sourceCoverage' — API contract drift?")
-  return { ...(data as Omit<SchemaDone, 'sourceCoverage'>), sourceCoverage: sourceCoverage.data }
+  const fieldDescriptions = fieldNoteSchema.array().safeParse(data.fieldDescriptions ?? [])
+  if (!fieldDescriptions.success) throw new Error("generate_schema: invalid 'fieldDescriptions' — API contract drift?")
+  return {
+    ...(data as Omit<SchemaDone, 'sourceCoverage' | 'fieldDescriptions'>),
+    fieldDescriptions: fieldDescriptions.data,
+    sourceCoverage: sourceCoverage.data,
+  }
 }
 
-async function readError(response: Response): Promise<{ code: string; message: string } | null> {
+async function readError(response: Response): Promise<{ code: string; message: string; details: unknown } | null> {
   const body = await response.json().catch(() => null)
   const error = isRecord(body) && isRecord(body.error) ? body.error : null
   return error && typeof error.code === 'string' && typeof error.message === 'string'
-    ? { code: error.code, message: error.message }
+    ? { code: error.code, message: error.message, details: error.details }
     : null
 }
 
@@ -164,8 +180,8 @@ export type SchemaBase = { extractionSchemaId: string; schemaRevisionId: string 
 export async function requestSchema(
   context: SourceModelContext,
   signal: AbortSignal | undefined,
-  options: TemplateOptions & { operationId: string; base: SchemaBase | null },
-): Promise<Pick<SchemaDone, 'template' | 'sourceCoverage'>> {
+  options: TemplateOptions & { operationId: string; base: SchemaBase | null; recordScope?: RecordScope | null },
+): Promise<Pick<SchemaDone, 'template' | 'fieldDescriptions' | 'sourceCoverage'>> {
   const form = new FormData()
   form.append('project_context_id', context.projectContextId)
   form.append(
@@ -176,13 +192,59 @@ export async function requestSchema(
     form.append('instruction', options.instruction.trim())
   // The operation ID makes the POST repeatable; the base tells a reloaded page whether the result may still be saved.
   form.append('operation_id', options.operationId)
+  // Chosen before the suggestion, Article or Catalog says what one record of the template is.
+  if (options.recordScope) form.append('record_scope', options.recordScope)
   if (options.base) {
     form.append('extraction_schema_id', options.base.extractionSchemaId)
     form.append('base_schema_revision_id', options.base.schemaRevisionId)
   }
 
   const done = await postModelForm('/generate_schema', form, decodeSchemaDone, signal)
-  return { template: done.template, sourceCoverage: done.sourceCoverage }
+  return { template: done.template, fieldDescriptions: done.fieldDescriptions, sourceCoverage: done.sourceCoverage }
+}
+
+/** A chat message before the first schema: a question's answer, or `instruction` for a message kept for generation. */
+export async function requestSchemaChat(
+  context: SourceModelContext,
+  message: string,
+  signal: AbortSignal | undefined,
+  operationId: string,
+  history: ChatHistory = [],
+  offer: string | null = null,
+): Promise<SchemaChatReply> {
+  const form = new FormData()
+  form.append('project_context_id', context.projectContextId)
+  form.append('source_representation_revision_id', context.sourceRepresentationRevisionId)
+  form.append('message', message)
+  // The whole conversation before the message goes with it, so a follow-up can refer to it.
+  if (history.length) form.append('history', JSON.stringify(history))
+  // What the chat offers beside the message, which a "yes" or a "no" answers.
+  if (offer) form.append('offer', offer)
+  // The operation ID makes the POST repeatable.
+  form.append('operation_id', operationId)
+  return postModelForm('/schema_chat', form, (data) => schemaChatReplySchema.parse(data), signal)
+}
+
+/** A chat message that corrects particular values of a result (ADR 0035): the changes proposed for one snapshot, the
+ *  one named or else the latest. Nothing is saved. */
+export async function requestResultCorrections(
+  target: { extractionId: string; snapshotVersion: number | null },
+  message: string,
+  signal: AbortSignal | undefined,
+  operationId: string,
+  history: ChatHistory = [],
+  /** Where the message was said (ADR 0043). */
+  view: ChatView | null = null,
+): Promise<ResultCorrectionProposal> {
+  const form = new FormData()
+  form.append('extraction_id', target.extractionId)
+  if (view) form.append('view', view)
+  if (target.snapshotVersion !== null) form.append('snapshot_version', String(target.snapshotVersion))
+  form.append('message', message)
+  if (history.length) form.append('history', JSON.stringify(history))
+  // The operation ID makes the POST repeatable.
+  form.append('operation_id', operationId)
+  return postModelForm('/result_chat', form, (data) => resultCorrectionProposalSchema.parse(data), signal)
 }
 
 /** Thrown when a JSON endpoint (an Extraction, or a model listing) answers with an HTTP error status. */
@@ -190,12 +252,15 @@ export class ApiRequestError extends Error {
   readonly status: number
   /** The server's error code (`{ error: { code } }`), when it sent one. */
   readonly code: string | null
+  /** The server's `{ error: { details } }`, unvalidated. */
+  readonly details: unknown
 
-  constructor(message: string, status: number, code: string | null = null) {
+  constructor(message: string, status: number, code: string | null = null, details?: unknown) {
     super(message)
     this.name = 'ApiRequestError'
     this.status = status
     this.code = code
+    this.details = details
   }
 }
 
@@ -217,6 +282,7 @@ async function requestJson(
       error ? `${error.code}: ${error.message}` : `Request to ${path} failed (HTTP ${response.status})`,
       response.status,
       error?.code ?? null,
+      error?.details,
     )
   }
   return response.json()
@@ -269,6 +335,12 @@ export async function requestSchemaEdit(
   instruction: string,
   signal: AbortSignal | undefined,
   operationId: string,
+  history: ChatHistory = [],
+  offer: string | null = null,
+  /** A template change the chat already decided on (ADR 0037): proposed as it is, never read as a message first. */
+  direct = false,
+  /** Where the message was said (ADR 0040), which settles a message that could change the template or the results. */
+  where: ChatWhere | null = null,
 ): Promise<SchemaEditResponse> {
   const form = new FormData()
   form.append('project_context_id', context.projectContextId)
@@ -280,6 +352,13 @@ export async function requestSchemaEdit(
       context.sourceRepresentationRevisionId,
     )
   form.append('instruction', instruction)
+  if (history.length) form.append('history', JSON.stringify(history))
+  if (offer) form.append('offer', offer)
+  if (direct) form.append('direct', 'true')
+  if (where) {
+    form.append('view', where.view)
+    if (where.results) form.append('results', 'true')
+  }
   // The operation ID makes the POST repeatable and names the proposal a reloaded page can reopen.
   form.append('operation_id', operationId)
   return postModelForm('/edit_schema', form, decodeSchemaEdit, signal)

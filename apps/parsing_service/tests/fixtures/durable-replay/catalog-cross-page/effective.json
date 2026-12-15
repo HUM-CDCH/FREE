@@ -1,0 +1,46 @@
+{
+  "id": "0167e58a-92f0-4e5f-ae04-dcea1092e190",
+  "digest": "ef1f70fece6bce22aa961903f2e50372449645f5f944cd1383963a793f70a06d",
+  "configuration": {
+    "models": {
+      "fields": {
+        "key": "nuextract",
+        "url": "http://fields.invalid/v1/chat/completions",
+        "model": "numind/NuExtract3-FP8",
+        "adapter": "nuextract",
+        "timeout": 1800.0,
+        "maxTokens": 8192,
+        "adapterVersion": 1
+      },
+      "reasoning": {
+        "key": "instruct",
+        "url": "http://instruction.invalid/v1/chat/completions",
+        "model": "nvidia/Qwen3.8-27B-NVFP4",
+        "adapter": "instruct",
+        "timeout": 1800.0,
+        "maxTokens": 8192,
+        "adapterVersion": 1
+      }
+    },
+    "options": {
+      "models": {
+        "fields": "nuextract",
+        "reasoning": "instruct"
+      },
+      "unified": {
+        "overlap": null,
+        "defaults": 12,
+        "headings": null,
+        "candidates": null,
+        "input_tokens": null,
+        "output_tokens": null
+      },
+      "strategy": "catalog"
+    },
+    "planner": 1,
+    "protocols": {
+      "calls": 1,
+      "source": "records"
+    }
+  }
+}

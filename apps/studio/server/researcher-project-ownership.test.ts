@@ -1,3 +1,6 @@
+import * as documentSearch from '../../../packages/db/src/document-search.js'
+import { createResearcherApiHandlers as createDocumentSearchHandlers } from '../api/source_document_search.js'
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import {
   emptyProjectContextActivitySummary,
   type DocumentReopenSnapshot,
@@ -21,11 +24,13 @@ import { createSourceRepresentationResource } from '../api/source_representation
 import {
   createGetExtractionSchemas,
   createPatchExtractionSchema,
+  createPostExtractionSchema,
 } from '../api/extraction_schemas.js'
 import { createSchemaRevisionHandlers } from '../api/schema_revisions.js'
 import { createPostGenerateSchema } from '../api/generate_schema.js'
 import { createPostEditSchema } from '../api/edit_schema.js'
 import { createModelOperationHandlers } from '../api/model_operations.js'
+import { createResearcherApiHandlers as createProjectChatHandlers } from '../api/project_chat.js'
 import { createSourceIngestionDismissal, createSourceIngestionListing } from '../api/source_ingestions.js'
 import {
   createResearcherApiHandlers as createDocumentReopenHandlers,
@@ -147,6 +152,8 @@ function accountStore(): ResearcherAccountStore {
     findById: vi.fn(async (id) =>
       accounts.find((candidate) => candidate.id === id) ?? null,
     ),
+    revokeSession: vi.fn(async () => {}),
+    isSessionRevoked: vi.fn(async () => false),
   }
 }
 
@@ -199,7 +206,6 @@ type ModelSpies = {
 type ExtractionEffects = {
   singleExecutions: string[]
   batchExecutions: string[]
-  suggestedBatchExecutions: string[]
 }
 
 type TwoAccountStores = {
@@ -273,11 +279,6 @@ function twoAccountStoreFixture(): TwoAccountStores {
       revisionNumber: 1,
       createdAt: CREATED_AT,
     },
-    annotationSet: {
-      annotationSetId: relationship.annotationId,
-      revisionNumber: 1,
-      snapshot: [],
-    },
     extractionSchema: {
       extractionSchemaId: relationship.schemaId,
       name: 'Private schema',
@@ -320,6 +321,11 @@ function twoAccountStoreFixture(): TwoAccountStores {
       completeEvaluationRound: vi.fn(async () => null),
       listEvaluationRounds: vi.fn(async () => null),
       getEvaluationRound: vi.fn(async () => null),
+      listProjectChatEntries: vi.fn(async () => null),
+      appendProjectChatEntries: vi.fn(async () => null),
+      deleteProjectChatEntry: vi.fn(async () => null),
+      clearProjectChatEntries: vi.fn(async () => null),
+      listLatestExtractions: vi.fn(async () => null),
       createProjectContext: vi.fn(async (name) => {
         const projectContextId =
           accountId === ids.accountA
@@ -440,7 +446,7 @@ function twoAccountStoreFixture(): TwoAccountStores {
       createBatchSchemaSuggestion: vi.fn(async () => null),
       getBatchSchemaSuggestion: vi.fn(async () => null),
       listBatchSchemaSuggestions: vi.fn(async () => null),
-      updateBatchSchemaSuggestionDraft: vi.fn(async () => null),
+      applyBatchSchemaSuggestion: vi.fn(async () => null),
       retryBatchSchemaSuggestion: vi.fn(async () => null),
       createSpreadsheetSchemaSuggestion: vi.fn(async () => null),
       appendProjectSpreadsheetVersion: vi.fn(async () => null),
@@ -456,6 +462,10 @@ function twoAccountStoreFixture(): TwoAccountStores {
               revision: storedRevision(relationship, schemaTree),
             }
           : null
+      }),
+      createExtractionSchema: vi.fn(async (projectContextId, schemaTree) => {
+        const relationship = owned(accountId, projectContextId)
+        return relationship ? storedRevision(relationship, schemaTree) : null
       }),
       listExtractionSchemas: vi.fn(async (projectContextId) => {
         const relationship = owned(accountId, projectContextId)
@@ -608,7 +618,6 @@ function twoAccountStoreFixture(): TwoAccountStores {
   const extractionEffects: ExtractionEffects = {
     singleExecutions: [],
     batchExecutions: [],
-    suggestedBatchExecutions: [],
   }
   const extractionModules: Record<string, ExtractionModule> = {}
   const notFound = () =>
@@ -661,21 +670,6 @@ function twoAccountStoreFixture(): TwoAccountStores {
         extractionEffects.batchExecutions.push(input.projectContextId)
         throw new Error('Authorized Batch execution is outside this test.')
       }),
-      scheduleSuggestedBatch: vi.fn<ExtractionModule['scheduleSuggestedBatch']>(async (input) => {
-        const ownedSuggestionId =
-          accountId === ids.accountA
-            ? ids.batchSuggestionA
-            : ids.batchSuggestionB
-        if (
-          input.projectContextId !== relationship.projectId ||
-          input.batchSchemaSuggestionId !== ownedSuggestionId
-        )
-          throw notFound()
-        extractionEffects.suggestedBatchExecutions.push(
-          input.batchSchemaSuggestionId,
-        )
-        throw new Error('Authorized suggested Batch is outside this test.')
-      }),
       listBatches: vi.fn<ExtractionModule['listBatches']>(async (input) => {
         if (input.projectContextId !== relationship.projectId) throw notFound()
         return []
@@ -723,6 +717,7 @@ function researcherModule(factory: ResearcherApiHandlerFactory) {
 
 function ownershipRegistry(fixture: TwoAccountStores) {
   return createApiHandlerRegistry({
+    '../api/source_document_search.ts': researcherModule(createDocumentSearchHandlers),
     '../api/project_contexts.ts': researcherModule((store) => ({
       GET: createGetProjectContexts(store, fixture.readArtifact),
       ...createProjectContextWrites(store),
@@ -752,6 +747,7 @@ function ownershipRegistry(fixture: TwoAccountStores) {
     }),
     '../api/extraction_schemas.ts': researcherModule((store) => ({
       GET: createGetExtractionSchemas(store),
+      POST: createPostExtractionSchema(store),
       PATCH: createPatchExtractionSchema(store),
     })),
     '../api/schema_revisions.ts': researcherModule((store) =>
@@ -787,6 +783,7 @@ function ownershipRegistry(fixture: TwoAccountStores) {
     '../api/extractions.ts': researcherModule(createExtractionHandlers),
     '../api/batch_extractions.ts': researcherModule(createBatchExtractionHandlers),
     '../api/batch_schema_suggestions.ts': researcherModule(createBatchSuggestionHandlers),
+    '../api/project_chat.ts': researcherModule(createProjectChatHandlers),
   })
 }
 
@@ -927,6 +924,26 @@ const forbiddenB = [
 ] as const
 
 describe('two-account project and source API isolation', () => {
+  it('uses the verified session as the only account identity for document search', async () => {
+    const fixture = await appFixture()
+    const search = vi.spyOn(documentSearch, 'searchDocumentNames').mockResolvedValue({ total: 0, documents: [] })
+    try {
+      const path = `/api/source-document-search?q=Report&page=0&researcherAccountId=${ids.accountB}`
+      const headers = { 'x-user-id': ids.accountB }
+      const anonymous = await fixture.app.request(`${ORIGIN}${path}`, { headers }, CLIENT)
+      expect(anonymous.status).toBe(401)
+      expect(search).not.toHaveBeenCalled()
+
+      for (const account of [ids.accountA, ids.accountB] as const) {
+        const response = await api(fixture, account, path, { headers })
+        expect(response.status).toBe(200)
+        expect(search).toHaveBeenLastCalledWith(account, 'Report', 0, 20)
+      }
+    } finally {
+      search.mockRestore()
+    }
+  })
+
   it('binds list, read, create, rename, and delete to the authenticated account', async () => {
     const fixture = await appFixture()
 
@@ -1035,6 +1052,24 @@ describe('two-account project and source API isolation', () => {
     expect(fixture.ingestion.deleteWorkflows).not.toHaveBeenCalled()
   })
 
+  it("refuses another account's project chat through the owner-scoped store", async () => {
+    const fixture = await appFixture()
+    const aliceStore = fixture.stores.get(ids.accountA)!
+    const entry = { projectChatEntryId: ids.operationB, entry: { kind: 'message', role: 'user', text: 'Hello' } }
+
+    for (const [pathname, init] of [
+      [`/api/project-contexts/${ids.projectB}/chat`, {}],
+      [`/api/project-contexts/${ids.projectB}/chat`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ entries: [entry] }) }],
+      [`/api/project-contexts/${ids.projectB}/chat/${ids.operationB}`, { method: 'DELETE' }],
+      [`/api/project-contexts/${ids.projectB}/chat`, { method: 'DELETE' }],
+    ] as const)
+      await expectPrivateNotFound(await api(fixture, ids.accountA, pathname, init), forbiddenB)
+    expect(aliceStore.listProjectChatEntries).toHaveBeenCalledWith(ids.projectB, 1000)
+    expect(aliceStore.appendProjectChatEntries).toHaveBeenCalledWith(ids.projectB, [entry])
+    expect(aliceStore.deleteProjectChatEntry).toHaveBeenCalledWith(ids.projectB, ids.operationB)
+    expect(aliceStore.clearProjectChatEntries).toHaveBeenCalledWith(ids.projectB)
+  })
+
   it('rejects cross-owner ingest and deletion before staging, a workflow, or mutation', async () => {
     const fixture = await appFixture()
     const aliceStore = fixture.stores.get(ids.accountA)!
@@ -1091,6 +1126,18 @@ describe('two-account schema, revision, suggestion, and editing isolation', () =
         fixture,
         ids.accountA,
         `/api/extraction-schemas?projectContextId=${ids.projectB}`,
+      ),
+      forbiddenB,
+    )
+    await expectPrivateNotFound(
+      await api(
+        fixture,
+        ids.accountA,
+        '/api/extraction-schemas',
+        jsonRequest('POST', {
+          projectContextId: ids.projectB,
+          ...schemaDefinition,
+        }),
       ),
       forbiddenB,
     )
@@ -1300,7 +1347,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
             sourceRepresentationRevisionId,
             schemaRevisionId,
             strategy: 'ARTICLE',
-            method: { models: null, settings: { article: null } },
+            method: { models: null, settings: { article: REFERENCE_ARTICLE } },
           }),
         ),
         forbiddenB,
@@ -1334,7 +1381,7 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
             schemaRevisionId,
             strategy: 'ARTICLE',
             sourceDocumentIds,
-            method: { models: null, settings: { article: null } },
+            method: { models: null, settings: { article: REFERENCE_ARTICLE } },
           }),
         ),
         forbiddenB,
@@ -1395,20 +1442,8 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
       await api(
         fixture,
         ids.accountA,
-        `/api/batch-schema-suggestions/${ids.batchSuggestionB}/draft?projectContextId=${ids.projectA}`,
-        jsonRequest('PATCH', {
-          expectedDraftVersion: 1,
-          ...schemaDefinition,
-        }),
-      ),
-      forbiddenB,
-    )
-    await expectPrivateNotFound(
-      await api(
-        fixture,
-        ids.accountA,
-        `/api/batch-schema-suggestions/${ids.batchSuggestionB}/run?projectContextId=${ids.projectA}`,
-        jsonRequest('POST', { strategy: 'ARTICLE', method: { models: null, settings: { article: null } } }),
+        `/api/batch-schema-suggestions/${ids.batchSuggestionB}/apply?projectContextId=${ids.projectA}`,
+        jsonRequest('POST', {}),
       ),
       forbiddenB,
     )
@@ -1426,13 +1461,11 @@ describe('two-account reopen, extraction, result, review, and batch isolation', 
       ids.projectA,
       [ids.documentB],
     )
-    expect(aliceStore.updateBatchSchemaSuggestionDraft).toHaveBeenCalled()
     expect(aliceStore.retryBatchSchemaSuggestion).toHaveBeenCalledWith(
       ids.projectA,
       ids.batchSuggestionB,
       1,
     )
-    expect(fixture.extractionEffects.suggestedBatchExecutions).toEqual([])
   })
 })
 

@@ -1,13 +1,17 @@
 import {
+  EXTRACTION_SCHEMA_INITIAL_NAME,
   EXTRACTION_SCHEMA_NAME_LIMIT,
   type ResearcherProjectStore,
 } from '../../../packages/db/src/project-store.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
 import {
+  extractionSchemaCreateRequestSchema,
+  extractionSchemaInitialName,
   extractionSchemaNameLimit,
   extractionSchemaResponseSchema,
   extractionSchemaWriteRequestSchema,
 } from '../shared/schemaRevision.contract.js'
+import { revisionDto } from './schema_revisions.js'
 import {
   ApiError,
   boundedLimit,
@@ -17,6 +21,8 @@ import {
   persistenceUnavailable,
   parseJsonRequest,
 } from './_http.js'
+import type { ModelOperationClient } from './_model_operation.js'
+import { studioDbos } from '../server/dbos.js'
 
 const ITEM_ROUTE = /^\/api\/extraction-schemas\/([^/]+)$/
 
@@ -112,8 +118,36 @@ export function createPatchExtractionSchema(
   }
 }
 
+/**
+ * The project's finished first generations: they were recorded on no schema, so they outlive every schema they made,
+ * and the schema panel saves the newest one again whenever the project has no schema. Once a schema has existed each
+ * has been saved or dropped, so deleting a schema deletes them, and opening a document does not bring the deleted
+ * schema back. A first generation still running is left to finish.
+ */
+async function deleteFinishedFirstGenerations(
+  client: ModelOperationClient,
+  researcherAccountId: string,
+  projectContextId: string,
+): Promise<void> {
+  const finished = await client.listWorkflows({
+    workflow_id_prefix: 'suggestion:',
+    // An explicit null matches only a first generation's recorded null (JSONB containment).
+    attributes: { projectContextId, extractionSchemaId: null },
+    authenticatedUser: researcherAccountId,
+    status: 'SUCCESS',
+    loadInput: false,
+    loadOutput: false,
+  })
+  if (finished.length > 0)
+    await client.deleteWorkflows(finished.map((status) => status.workflowID))
+}
+
 export function createDeleteExtractionSchema(
-  store: Pick<ResearcherProjectStore, 'deleteExtractionSchema'>,
+  store: Pick<
+    ResearcherProjectStore,
+    'researcherAccountId' | 'deleteExtractionSchema' | 'modelOperationScopeExists'
+  >,
+  operations: () => ModelOperationClient = () => studioDbos().admission,
 ) {
   return async function DELETE(request: Request): Promise<Response> {
     try {
@@ -132,6 +166,21 @@ export function createDeleteExtractionSchema(
           'projectContextId and extractionSchemaId must be canonical lowercase UUIDs.',
         )
       const force = url.searchParams.get('force') === 'true'
+      // Only an owned schema clears the project's workflows; they go first, so a schema is never deleted with them left.
+      const owned = await store
+        .modelOperationScopeExists(projectContextId, match[1])
+        .catch((cause) => {
+          throw persistenceUnavailable(cause)
+        })
+      if (!owned)
+        throw new ApiError(404, 'not_found', 'Extraction Schema was not found.')
+      await deleteFinishedFirstGenerations(
+        operations(),
+        store.researcherAccountId,
+        projectContextId,
+      ).catch((cause) => {
+        throw persistenceUnavailable(cause, 'Model operations are unavailable.')
+      })
       const result = await store
         .deleteExtractionSchema(projectContextId, match[1], force)
         .catch((cause) => {
@@ -154,6 +203,33 @@ export function createDeleteExtractionSchema(
 
 if (extractionSchemaNameLimit !== EXTRACTION_SCHEMA_NAME_LIMIT)
   throw new Error('Extraction Schema name limits must match.')
+if (extractionSchemaInitialName !== EXTRACTION_SCHEMA_INITIAL_NAME)
+  throw new Error('Extraction Schema initial names must match.')
+
+/** Creates an Extraction Schema beside the project's others, as an import starts one. */
+export function createPostExtractionSchema(
+  store: Pick<ResearcherProjectStore, 'createExtractionSchema'>,
+) {
+  return async function POST(request: Request): Promise<Response> {
+    try {
+      if (new URL(request.url).pathname !== '/api/extraction-schemas')
+        throw new ApiError(404, 'not_found', 'Extraction Schema route was not found.')
+      const parsed = extractionSchemaCreateRequestSchema.safeParse(await parseJsonRequest(request))
+      if (!parsed.success)
+        throw new ApiError(422, 'invalid_request', 'Extraction Schema request is invalid.')
+      const { projectContextId, name, ...definition } = parsed.data
+      const revision = await store
+        .createExtractionSchema(projectContextId, definition, name)
+        .catch((cause) => {
+          throw persistenceUnavailable(cause)
+        })
+      if (!revision) throw new ApiError(404, 'not_found', 'Project Context was not found.')
+      return json({ revision: revisionDto(revision) }, { status: 201, headers: noStore })
+    } catch (error) {
+      return noStoreError(error)
+    }
+  }
+}
 
 export function createResearcherApiHandlers(
   store: ResearcherProjectStore,
@@ -162,6 +238,7 @@ export function createResearcherApiHandlers(
 > {
   return {
     GET: createGetExtractionSchemas(store),
+    POST: createPostExtractionSchema(store),
     PATCH: createPatchExtractionSchema(store),
     DELETE: createDeleteExtractionSchema(store),
   }

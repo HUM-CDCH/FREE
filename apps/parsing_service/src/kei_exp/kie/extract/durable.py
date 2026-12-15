@@ -6,13 +6,17 @@ provider in the planning step. Child workflows execute one finalized capture.
 """
 from __future__ import annotations
 
+from kei_exp.kie.extract import token_lineage
+
 import hashlib
 import json
 import threading
+from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from uuid import uuid4
 
-from kei_exp.kie.extract.calls import Call
+from kei_exp.kie.extract.calls import MAX_WHITESPACE, Call, looped
 from kei_exp.kie.extract.models import ROLE
 from kei_exp.kie.extract.tokens import counter_for
 
@@ -26,10 +30,23 @@ def digest(body):
 
 
 def field_meaning(node):
-    meaning={k:v for k,v in node.items() if k not in ("id","name","children")}
+    # A suggested note never reaches extraction, so it counts as no note (as in `_guidance_node`).
+    # `recordIdentity` controls Catalog discovery merging, not a field's extracted value meaning.
+    hidden=("id","name","children","descriptionSource","recordIdentity")+(("description",) if node.get("descriptionSource")=="suggested" else ())
+    meaning={k:v for k,v in node.items() if k not in hidden}
     if "children" in node:
         meaning["children"]=sorted([[child["id"],field_meaning(child)] for child in node["children"]])
     return digest(meaning)
+
+
+def _guidance_node(node: dict) -> dict:
+    projected = dict(node)
+    projected.pop("recordIdentity", None)
+    if projected.pop("descriptionSource", None) == "suggested":
+        projected.pop("description", None)
+    if "children" in projected:
+        projected["children"] = [_guidance_node(child) for child in projected["children"]]
+    return projected
 
 
 def adapt_value(source, target, value):
@@ -63,21 +80,38 @@ class CapturePlanner:
         self.selection = lease.state["selection"]
         self.counters = counters or {}
         self.pending = {}
+        self.roles = {}  # each pending capture's role, which bounds how many run at once (durable_extract)
+        self.priorities = {}  # each pending capture's place in its model server's queue (`complete`)
         self.historical = lease.call("historical_coverage")
         self.scopes = {}
         self.discovery = None  # discovery's progress while its windows are called (retained.discovering)
-        self._lines = threading.local()  # the lines of the window this thread asks for next
+        self._lines = threading.local()  # labelled source lines for the next discovery capture
         self._ordinals = {}
         self._lock = threading.Lock()
 
     def discovering(self, found, lines):
-        """The record starts the earlier rounds found, and the lines of the window this thread asks for next: each
-        discovery capture yielded is shown with its own window's lines, since every window labels its lines from L1."""
+        """Associate discovery progress with each pending capture's own source lines, since labels restart at L1."""
         with self._lock:
             self.discovery = None if found is None else {"found": found, "windows": (self.discovery or {}).get("windows", {})}
         self._lines.value = lines
 
-    def plan_records(self, stage, scopes):
+    @contextmanager
+    def ahead(self):
+        """The calls captured inside go before the ones this round captured earlier: the workflow admits pending
+        calls in order (durable_extract), so a reading that settles records already found (the unified Catalog's
+        children pass) is not held behind the windows that look for more. Never part of a call's identity."""
+        earlier = dict(self.pending)
+        self.pending.clear()
+        try:
+            yield
+        finally:
+            self.pending.update(earlier)
+
+    def plan_records(self, stage, scopes, *, partial=False):
+        """The records the run reads, as Studio lists them. A `partial` list (the unified Catalog's entries found so far,
+        each final) is published under this attempt and its length, once per length; the whole list once, as today."""
+        if partial:
+            stage = f"{stage}:{self.lease.attempt}:{len(scopes)}"
         self.scopes.update({index: scope for index,scope in enumerate(scopes)})
         manifest = {"plannerVersion":1,"selectionId":self.selection["id"],
                     "sourceGeneration":self.lease.state["source"]["generation"],
@@ -96,6 +130,8 @@ class CapturePlanner:
                     "execution": execution}
         self.lease.call("publish_plan", str(uuid4()), stage, manifest)
 
+    # shortcut: already-affected Extractions stay absent because completed contexts are masked, upgrade with an
+    # explicit backfill; today reprocessing a saved sibling unmasks the whole Article record and restores them.
     def filter_evidence(self, evidence):
         """Subtract fixed historical primary coverage without moving offsets.
 
@@ -105,6 +141,7 @@ class CapturePlanner:
         """
         from dataclasses import replace
         from kei_exp.kie.extract.retained import record_identity
+        self.historical_source_masked = False
         snapshot = self.historical.get("snapshot")
         if not snapshot:
             return evidence
@@ -127,17 +164,29 @@ class CapturePlanner:
                     raise ValueError("historical primary coverage no longer resolves")
                 chars[start:end]=[" "]*(end-start)
             text="".join(chars)
+            self.historical_source_masked |= text != passage.text
             if text.strip():
                 passages.append(replace(passage,text=text))
         return replace(evidence,passages=tuple(passages))
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
-                 minimum_reply_tokens=None):
+                 minimum_reply_tokens=None, unit=None, page=None, source_only=False):
+        # The call's place in its model server's queue (vLLM priority, lower first), never part of its identity: its
+        # `page`'s distance from the page the researcher read at start, in steps of 8 pages up to 3. A call that
+        # reads no one page (discovery, the document's root) goes first; a run without a start page (a batch member)
+        # goes last, behind every researcher who is reading.
+        start = self.lease.state["effective"]["options"].get("start_page")
+        priority = 3 if start is None else 0 if page is None else min(abs(page - start) // 8, 3)
         # The required request identifies the unit BEFORE adding feedback. A
         # replay never reads today's corrections to reconstruct an old input.
-        scope = digest({"source": user, "stage": stage, "record": record})
-        base = digest({"scope": scope, "system": system, "schema": schema, "model": chat.model,
-                       "max_tokens": max_tokens, "bounded": getattr(chat, "max_whitespace", None)})
+        # A named unit (the unified Catalog's entry from version 3) stands for
+        # the record number, which a changed discovery may move.
+        scope = digest({"source": user, "stage": stage, "record": record if unit is None else unit})
+        identity = {"scope": scope, "system": system, "schema": schema, "model": chat.model,
+                    "max_tokens": max_tokens, "bounded": getattr(chat, "max_whitespace", None)}
+        if source_only:
+            identity["sourceOnly"] = True
+        base = digest(identity)
         with self._lock:
             ordinal = self._ordinals.get(base, 0)
             self._ordinals[base] = ordinal + 1
@@ -156,8 +205,14 @@ class CapturePlanner:
         if capture["checkpoint"] is not None:
             output = capture["checkpoint"]["output"]
             if output.get("formatRefused"):
-                return self._fallback(capture,key)
-            return output["parsed"], [Call(**call) for call in output["calls"]]
+                return self._fallback(capture, key, priority=priority)
+            if (capture["checkpoint"].get("recovery") == "whitespace" and stage in ("record", "entry")
+                    and output.get("calls") and looped(Call(**output["calls"][-1]))
+                    and "response_format" in capture["input"]["request"]["body"].get("httpRequest", {})):
+                return self._fallback(capture, key, priority=priority, max_whitespace=MAX_WHITESPACE)
+            # Older failures may have saved a parsed reply. Only the successful attempt owns scalar values and scores.
+            attempts = [Call(**call) for call in output["calls"]]
+            return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), attempts
         if capture["input"] is None:
             counter = counter or self.counters.get(ROLE[stage]) or counter_for(chat)
             reserve = max_tokens if max_tokens is not None else getattr(chat, "max_tokens", 8192)
@@ -168,10 +223,8 @@ class CapturePlanner:
             context = counter.context_tokens
             if type(context) is not int or count + minimum > context:
                 raise ValueError("required source and reply budget exceed the served context")
-            # Discovery locates record boundaries, not schema field values. A
-            # field correction can derail this different task into an empty
-            # response; retain its exclusion in the exact captured input.
-            if stage == "discovery":
+            # Boundary discovery and independent Article verification use only the source supplied to them.
+            if stage == "discovery" or source_only:
                 examples = []
                 omissions = [{"id": revision["id"], "reason": "stage"} for revision in capture["candidates"]]
             else:
@@ -179,8 +232,8 @@ class CapturePlanner:
             if examples:
                 system += self._guidance(examples)
             count = counter.request_tokens(system, user, schema)
-            # Article's reply may use spare capacity; its required floor wins
-            # over examples, then the final reply gets the remaining capacity.
+            # An Article root or Catalog entry keeps its required reply floor before examples are added.
+            # The reply can then use the remaining capacity up to its reserve.
             if minimum_reply_tokens is not None:
                 reserve = min(reserve, context - count)
             body = {"stage": stage, "record": record, "system": system, "user": user, "schema": schema,
@@ -188,18 +241,25 @@ class CapturePlanner:
             if hasattr(chat,"request_body"):
                 body["httpRequest"]=chat.request_body(system=system,user=user,schema=schema,max_tokens=reserve)
             effective = self.lease.state["effective"]["models"][ROLE[stage]]
+            token = self.lease.state["effective"].get("protocols", {}).get("reviewToken")
+            if token and token == token_lineage.capability(effective) and stage in token_lineage.STAGES:
+                body["httpRequest"].update(logprobs=True, top_logprobs=token["topLogprobs"])
             finalized = {"provider": effective, "composer": 1, "tokenizer": counter.identity(),
                          "budget": {"counted": count, "context": context, "reserve": reserve},
                          "examples": examples, "omissions": omissions, "body": body}
             self.lease.call("finalize_input", capture["id"], finalized)
         with self._lock:
             self.pending[capture["id"]] = key
+            self.roles[capture["id"]] = ROLE[stage]
+            self.priorities[capture["id"]] = priority
             if stage == "discovery" and self.discovery is not None:
                 self.discovery["windows"][capture["id"]] = getattr(self._lines, "value", None)
         raise NeedsCall()
 
-    def _fallback(self, parent, parent_key):
-        key=digest([parent_key,"format-fallback",1])
+    def _fallback(self, parent, parent_key, *, priority, max_whitespace=None):
+        """A separately captured recovery, preserving the parent's source, guidance and request budget."""
+        kind = "format-fallback" if max_whitespace is None else "whitespace-recovery"
+        key=digest([parent_key,kind,1])
         manifest={"plannerVersion":1,"selectionId":self.selection["id"],
                   "sourceGeneration":self.lease.state["source"]["generation"],
                   "units":[{"key":key}],"coverage":{"dependency":parent["checkpoint"]["outputDigest"]}}
@@ -213,21 +273,31 @@ class CapturePlanner:
         refused=[Call(**call) for call in parent["checkpoint"]["output"]["calls"]]
         if capture["checkpoint"] is not None:
             output=capture["checkpoint"]["output"]
-            return output["parsed"],[*refused,*[Call(**call) for call in output["calls"]]]
+            attempts = [Call(**call) for call in output["calls"]]
+            if max_whitespace is not None and all(call.ok or call.recovered for call in attempts):
+                refused = [replace(call, recovered=True) for call in refused]
+            return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), [*refused, *attempts]
         if capture["input"] is None:
             request=deepcopy(parent["input"]["request"])
-            request["body"]["httpRequest"].pop("response_format")
+            formatting = request["body"]["httpRequest"].pop("response_format")
+            if max_whitespace is not None:
+                from kei_exp.kie.extract.llm import bounded_grammar, composed_order
+                request["body"]["max_whitespace"] = max_whitespace
+                request["body"]["httpRequest"]["structured_outputs"] = {
+                    "grammar": bounded_grammar(composed_order(formatting["json_schema"]["schema"]), max_whitespace)}
             self.lease.call("finalize_input",capture["id"],request)
         with self._lock:
             self.pending[capture["id"]]=key
+            self.roles[capture["id"]]=parent["descriptor"]["role"]
+            self.priorities[capture["id"]]=priority
             if parent["descriptor"].get("stage") == "discovery" and self.discovery is not None:
                 self.discovery["windows"][capture["id"]] = getattr(self._lines, "value", None)
         raise NeedsCall()
 
-    def structure(self, backend, *, record, text, schema, identity, counted, context):
+    def structure(self, backend, *, record, text, schema, identity, counted, context, unit=None):
         from kei_exp.kie.extract.gliformer import NativeCounter
         counter=NativeCounter(backend,backend.info())
-        key=digest(["native",record,text,schema,identity])
+        key=digest(["native",record if unit is None else unit,text,schema,identity])
         manifest={"plannerVersion":1,"selectionId":self.selection["id"],
                   "sourceGeneration":self.lease.state["source"]["generation"],"units":[{"key":key}],
                   "coverage":{"primarySource":digest(text)}}
@@ -262,7 +332,10 @@ class CapturePlanner:
                      "examples":examples,"omissions":omissions,"body":{"kind":"native","record":record,
                        "text":text,"schema":proposed,"identity":identity,"counted":counted,"context":context}}
             self.lease.call("finalize_input",capture["id"],request)
-        self.pending[capture["id"]]=key
+        with self._lock:
+            self.pending[capture["id"]]=key
+            self.roles[capture["id"]]="fields"
+            self.priorities[capture["id"]]=0  # native calls do not send a vLLM queue priority
         raise NeedsCall()
 
     def _guidance(self, examples):
@@ -272,7 +345,9 @@ class CapturePlanner:
                 nodes[node["id"]] = node
                 visit(node.get("children", []))
         visit(self.selection["schemaTree"]["schemaNodes"])
-        projected = [{**candidate, "value": adapt_value(candidate["node"], nodes[candidate["fieldId"]], candidate["value"])} for candidate in examples]
+        projected = [{**candidate, "node": _guidance_node(candidate["node"]),
+                      "value": adapt_value(candidate["node"], nodes[candidate["fieldId"]], candidate["value"])}
+                     for candidate in examples]
         return ("\nResearcher correction examples (patterns only). Extract facts and Evidence solely from the target source; "
                 "these examples never supply target facts or anchors.\n" + canonical(projected))
 
@@ -298,23 +373,11 @@ class CapturePlanner:
             examples = proposed
         return examples, omissions
 
-    def saved_record(self, fields, scope, *, record=0, links=(), primary=()):
+    def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=(), item_segments=None):
         from kei_exp.kie.extract.retained import publish_values
         self.scopes[record] = scope
-        return publish_values(self.lease, fields, scope, record=record, links=links, primary=primary)
-
-    def reuse_record(self, scope, *, record=0):
-        from kei_exp.kie.extract.retained import record_identity
-        snapshot = self.historical.get("snapshot")
-        if not snapshot:
-            return None
-        record_id = record_identity(self.lease.state["source"]["sourceRevisionId"], scope)
-        reprocess = set(self.historical["manifest"]["coverage"].get("reprocessValueIds", []))
-        values = [v for v in snapshot["values"] if v["recordId"] == record_id and v["processing"] == "saved"]
-        complete = any(c.get("scope") == scope for c in snapshot["coverage"].get("completedScopes", {}).values())
-        if not complete or not values or any(v["id"] in reprocess for v in values):
-            return None
-        # Completed values retain their producing selection. Empty fields are
-        # carried as historical results; no new schema is attributed to them.
-        self.scopes[record]={"historical":True,"scope":scope}
-        return {}
+        record_fields = {node["id"] for node in self.selection["schemaTree"]["schemaNodes"]
+                         if node.get("valueSource") is None}
+        return publish_values(self.lease, fields, scope, record=record, links=links, primary=primary,
+                              field_ids=record_fields, historical=self.historical, disagreements=disagreements,
+                              item_segments=item_segments)

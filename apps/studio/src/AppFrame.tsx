@@ -6,12 +6,12 @@ import ProviderConfigPage from './providerConfig/ProviderConfigPage'
 import DocumentTabBar from './DocumentTabBar'
 import PanelToggleIcon from './PanelToggleIcon'
 import { useOpenDocumentTabs } from './useOpenDocumentTabs'
-import { usePilotRoundProgress } from './usePilotRoundProgress'
 import { useShiftWheelHorizontalScroll } from './useShiftWheelHorizontalScroll'
-import type { NavigableRoute, Route } from './projectNavigation'
+import type { DocumentCompareRoute, NavigableRoute, Route } from './projectNavigation'
 import type { DocumentSnapshot } from './projectContexts/transport'
 import type { ProjectContextRouteState } from './projectContexts/useProjectContexts'
 import type { projectContextErrorSchema } from '../shared/projectContext.contract'
+import { isLiveIngestion } from '../shared/sourceDocumentIngestion.contract'
 import type { z } from 'zod'
 import RouteLoadBoundary from './RouteLoadBoundary.tsx'
 import { Button, EmptyState, ModalDialog, Spinner } from './ui'
@@ -43,11 +43,13 @@ type AppFrameProps = {
   openDocument: DocumentSnapshot | null
   opening: boolean
   failure: Failure | null
-  onNavigate: (route: NavigableRoute) => void
+  onNavigate: (route: NavigableRoute, replace?: boolean, fromExtractionId?: string) => void
   onRetry: () => void
   onInitialResourceLoadFailure: () => void
   /** Reads the open Source Document again and swaps it in only once that read succeeds. */
   onRefreshDocument: () => void
+  /** Reads "Latest reviewed" again and swaps in only that, once the read succeeds. */
+  onRefreshReviewed: () => void
 }
 
 const DocumentWorkspace = lazy(() => import('./App'))
@@ -68,8 +70,13 @@ function EmptyWorkspace({
   failure: Failure | null
   onRetry: () => void
 }) {
-  let title = 'That project reference is invalid'
-  let description = 'Choose a valid project from the navigation.'
+  const invalidBatchCompare = route.kind === 'badReference' && route.resource === 'batchCompare'
+  let title = invalidBatchCompare
+    ? 'That Batch Extraction reference is invalid'
+    : 'That project reference is invalid'
+  let description = invalidBatchCompare
+    ? 'Open Extractions in the project and choose two batches to compare.'
+    : 'Choose a valid project from the navigation.'
   let tone: 'neutral' | 'danger' = 'danger'
   let retry = false
 
@@ -119,7 +126,7 @@ function EmptyWorkspace({
   return (
     <div className="flex h-full flex-col items-center justify-center gap-4 p-8">
       <EmptyState
-        className="max-w-sm bg-surface"
+        className="max-w-sm bg-surface [overflow-wrap:anywhere]"
         icon="▢"
         title={title}
         description={description}
@@ -144,16 +151,19 @@ export default function AppFrame({
   onRetry,
   onInitialResourceLoadFailure,
   onRefreshDocument,
+  onRefreshReviewed,
 }: AppFrameProps) {
   const [navOpen, setNavOpen] = useState(true)
   const [narrowNavOpen, setNarrowNavOpen] = useState(false)
-  const [navWidth, setNavWidth] = useState(212)
+  const [customNavWidth, setNavWidth] = useState<number | null>(null)
+  const navElement = useRef<HTMLDivElement>(null)
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const [providersOpen, setProvidersOpen] = useState(false)
   const providerTrigger = useRef<HTMLButtonElement>(null)
   const providerInitialFocus = useRef<HTMLButtonElement>(null)
   const [tabBarSlot, setTabBarSlot] = useState<HTMLDivElement | null>(null)
   const [tabRingSlot, setTabRingSlot] = useState<HTMLSpanElement | null>(null)
+  const [chatColumn, setChatColumn] = useState<HTMLDivElement | null>(null)
   const resizeControllerRef = useRef<AbortController | null>(null)
   const contentRef = useRef<HTMLElement>(null)
   const routeFocusKey =
@@ -164,7 +174,7 @@ export default function AppFrame({
         : JSON.stringify(route)
   const previousRouteFocusKey = useRef(routeFocusKey)
   const tabs = useOpenDocumentTabs()
-  const { projects, refreshProjects } = useProjectContexts()
+  const { projects, refreshProjects, branches, addSources, ingestingSources, ingestions } = useProjectContexts()
   useShiftWheelHorizontalScroll()
 
   useEffect(() => {
@@ -176,6 +186,7 @@ export default function AppFrame({
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  const navWidth = customNavWidth ?? Math.round(Math.max(212, Math.min(290, viewportWidth * 0.151)))
   const narrowViewport = viewportWidth < 860
   // On a narrow viewport the rail is an overlay, so anything that moves the
   // researcher somewhere else also dismisses it.
@@ -228,9 +239,22 @@ export default function AppFrame({
           openDocument.sourceRepresentation.resources.parsedDocumentUrl,
         extractionSchema: openDocument.extractionSchema,
         persistedExtraction: openDocument.latestAttempt,
+        routeExtractionId: route.kind==='document'?route.extractionId:undefined,
         latestReviewedExtraction: openDocument.latestReviewed,
+        newestExtraction: openDocument.newestAttempt ?? null,
+        sourceDocumentId: openDocument.sourceDocument.sourceDocumentId,
         persistedReviewCut: route.kind === 'document' && route.extractionId === openDocument.latestAttempt?.extractionId
           ? route.reviewCut ?? null
+          : null,
+        // A value link names its Extraction, else the routed document's latest one once it has opened: while a reopen is
+        // pending the old snapshot stays, and its attempt is another document's or an Extraction opened by name.
+        routedValue: route.kind === 'document' && route.value
+          ? {
+              key: route.value,
+              extractionId: route.extractionId ?? (!opening && route.sourceDocumentId === openDocument.sourceDocument.sourceDocumentId
+                ? openDocument.latestAttempt?.extractionId ?? null
+                : null),
+            }
           : null,
         onOpenExtraction: (extractionId: string, reviewCut?: SavedReviewCut) => onNavigate({
           kind: 'document',
@@ -238,22 +262,55 @@ export default function AppFrame({
           sourceDocumentId: openDocument.sourceDocument.sourceDocumentId,
           extractionId,
           ...(reviewCut ? { reviewCut } : {}),
+          ...(route.kind === 'document' && route.fromBatchExtractionId
+            ? { fromBatchExtractionId: route.fromBatchExtractionId }
+            : {}),
+          ...(route.kind === 'document' && route.fromBatchCompare
+            ? { fromBatchCompare: route.fromBatchCompare }
+            : {}),
         }),
+        // A new Run supersedes an explicit old-result address only after admission is acknowledged.
+        onExtractionAdmitted:(extractionId:string,fromExtractionId?:string)=>{
+          if(!fromExtractionId||fromExtractionId===extractionId)return
+          onNavigate({kind:'document',projectContextId:openDocument.projectContext.projectContextId,
+            sourceDocumentId:openDocument.sourceDocument.sourceDocumentId,extractionId,
+            ...(route.kind==='document'&&route.fromBatchExtractionId?{fromBatchExtractionId:route.fromBatchExtractionId}:{}),
+            ...(route.kind==='document'&&route.fromBatchCompare?{fromBatchCompare:route.fromBatchCompare}:{})},true,fromExtractionId)
+        },
         // A run refused as superseded means this snapshot's Source Representation may be stale.
         onSourceSuperseded: onRefreshDocument,
         fromSchemaBuilder:
           route.kind === 'document' && route.fromSchemaBuilder === true,
+        routedCompare: route.kind === 'document' ? (route.compare ?? null) : null,
+        onCompareRouteChange: (compare: DocumentCompareRoute | null, replace = false) => {
+          if (route.kind !== 'document') return
+          const nextRoute: NavigableRoute = {
+            kind: 'document',
+            projectContextId: route.projectContextId,
+            sourceDocumentId: route.sourceDocumentId,
+            ...(route.extractionId ? { extractionId: route.extractionId } : {}),
+            ...(route.reviewCut ? { reviewCut: route.reviewCut } : {}),
+            ...(route.value ? { value: route.value } : {}),
+            ...(route.fromBatchExtractionId ? { fromBatchExtractionId: route.fromBatchExtractionId } : {}),
+            ...(route.fromBatchCompare ? { fromBatchCompare: route.fromBatchCompare } : {}),
+            ...(compare ? { compare } : {}),
+            ...(route.fromSchemaBuilder ? { fromSchemaBuilder: true } : {}),
+          }
+          onNavigate(nextRoute, replace)
+        },
         tabBarSlot,
         tabRingSlot,
       },
-    [openDocument, route, tabBarSlot, tabRingSlot, onNavigate, onRefreshDocument],
+    [openDocument, opening, route, tabBarSlot, tabRingSlot, onNavigate, onRefreshDocument],
   )
 
   // Keeps open tabs in sync with routes reached other than a tab-strip or
   // rail click — a deep link, browser back/forward, or the Project Context
   // page's own document list.
   useEffect(() => {
-    if (route.kind !== 'document' || !workspace) return
+    if (route.kind !== 'document' || !workspace || opening ||
+      workspace.projectContextId !== route.projectContextId ||
+      workspace.sourceDocumentId !== route.sourceDocumentId) return
     if (
       tabs.activeSourceDocumentIdFor(route.projectContextId) ===
       route.sourceDocumentId
@@ -263,7 +320,7 @@ export default function AppFrame({
     // `tabs` itself is a fresh object every render; its individual functions
     // are the stable (useCallback) identities this effect actually depends on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, workspace, tabs.activeSourceDocumentIdFor, tabs.open])
+  }, [route, workspace, opening, tabs.activeSourceDocumentIdFor, tabs.open])
 
   useEffect(() => () => {
     if (!resizeControllerRef.current) return
@@ -346,14 +403,47 @@ export default function AppFrame({
     )?.name ?? null
   const backToBatchExtractionId =
     route.kind === 'document' ? (route.fromBatchExtractionId ?? null) : null
-  const [reviewRevision,setReviewRevision]=useState(0)
-  const reviewFinalized=useCallback(()=>{void refreshProjects();setReviewRevision(revision=>revision+1)},[refreshProjects])
-  const pilotRoundProgress = usePilotRoundProgress(
-    route.kind === 'document' ? route.projectContextId : null,
-    backToBatchExtractionId,
-    route.kind === 'document' ? route.sourceDocumentId : null,
-    reviewRevision,
+  const backToBatchCompare =
+    route.kind === 'document' ? (route.fromBatchCompare ?? null) : null
+  const initialCompare = useMemo(
+    () => {
+      if (route.kind !== 'document' || !route.compare) return null
+      if (route.compare.mode === 'runs') {
+        return {
+          mode: 'runs' as const,
+          baselineExtractionId: route.compare.baselineExtractionId,
+          targetExtractionId: route.compare.targetExtractionId,
+          baselineCut: route.compare.baselineCut,
+          targetCut: route.compare.targetCut,
+        }
+      }
+      return {
+        mode: 'template' as const,
+        fromRevisionId: route.compare.fromRevisionId,
+        toRevisionId: route.compare.toRevisionId,
+      }
+    },
+    [route],
   )
+  const reviewFinalized=useCallback(()=>{void refreshProjects();onRefreshReviewed()},[refreshProjects,onRefreshReviewed])
+  // The project around the open document, for the chat to lead its workflow: its summary, documents and round.
+  const routedSummary = projects.find((project) => project.projectContextId === routedProjectContextId)?.summary ?? null
+  const routedBranchState = routedProjectContextId ? branches[routedProjectContextId] : undefined
+  const routedDocuments = useMemo(() => routedBranchState?.status === 'ready'
+    ? routedBranchState.detail.sourceDocuments.map(({ sourceDocumentId, name }) => ({ id: sourceDocumentId, name }))
+    : null, [routedBranchState])
+  // `refresh` is the provider's own, stable across reads: the workspace re-reads the summary when its saved revision
+  // changes, and a callback made anew with each summary would make every read ask for the next one.
+  // The chat's second trial adds PDFs here: they upload, then parse, before the project's documents hold them.
+  const addDocuments = useCallback((files: readonly File[]) => {
+    if (routedProjectContextId) addSources(files.map((file) => ({ projectContextId: routedProjectContextId, file })))
+  }, [addSources, routedProjectContextId])
+  const uploading = !!routedProjectContextId && (
+    ingestingSources.some((source) => source.projectContextId === routedProjectContextId && source.status !== 'failed')
+    || (ingestions[routedProjectContextId]?.ingestions.some(isLiveIngestion) ?? false))
+  const workspaceProject = useMemo(() => routedSummary && routedDocuments
+    ? { summary: routedSummary, documents: routedDocuments, roundId: backToBatchExtractionId, refresh: refreshProjects, addDocuments, uploading }
+    : null, [routedSummary, routedDocuments, backToBatchExtractionId, refreshProjects, addDocuments, uploading])
   const hasOpenDocumentTabs = Boolean(
     routedProjectContextId && openProjectTabs.length > 0,
   )
@@ -378,13 +468,17 @@ export default function AppFrame({
     resizeControllerRef.current = controller
     const startX = event.clientX
     const startWidth = navWidth
-    const onMove = (moveEvent: MouseEvent) =>
-      setNavWidth(clampNavWidth(startWidth + moveEvent.clientX - startX))
+    let width = startWidth
+    const onMove = (moveEvent: MouseEvent) => {
+      width = clampNavWidth(startWidth + moveEvent.clientX - startX)
+      navElement.current?.style.setProperty('--nav-width', `${width}px`)
+    }
     const onUp = () => {
       controller.abort()
       if (resizeControllerRef.current === controller)
         resizeControllerRef.current = null
       document.body.style.cursor = ''
+      setNavWidth(width)
     }
     document.body.style.cursor = 'col-resize'
     window.addEventListener('mousemove', onMove, { signal: controller.signal })
@@ -416,9 +510,10 @@ export default function AppFrame({
       <title>
         {workspace ? `FREE Studio — ${workspace.filename}` : 'FREE Studio'}
       </title>
+      {/* Above the document's chat rail (z-30) and its toast (z-40), which overlay the page under 860px too. */}
       {narrowViewport && effectiveNavOpen && (
         <button
-          className="fixed inset-0 z-30 cursor-default bg-ink/45 backdrop-blur-[1px]"
+          className="fixed inset-0 z-45 cursor-default bg-ink/45 backdrop-blur-[1px]"
           type="button"
           aria-label="Close project navigation"
           onClick={closeNarrowNav}
@@ -426,22 +521,23 @@ export default function AppFrame({
       )}
       <div
         data-project-rail
-        style={{ width: effectiveNavWidth }}
-        className={`flex shrink-0 flex-col overflow-hidden border-r border-line bg-surface transition-[width] duration-200 motion-reduce:transition-none ${
+        ref={navElement}
+        style={{ width: 'var(--nav-width)', '--nav-width': `${effectiveNavWidth}px` } as React.CSSProperties}
+        className={`flex shrink-0 flex-col overflow-hidden group/nav border-r border-line/60 bg-navigation transition-[width] duration-200 motion-reduce:transition-none ${
           narrowViewport
-            ? 'fixed inset-y-0 left-0 z-40 shadow-xl'
+            ? 'fixed inset-y-0 left-0 z-46 shadow-xl'
             : 'relative'
         }`}
       >
         <div
-          className={`flex h-14 shrink-0 items-center gap-2.5 border-b border-line ${
-            effectiveNavOpen ? 'justify-start px-4' : 'justify-center px-2'
+          className={`flex h-14 shrink-0 items-center gap-2.5 ${
+            effectiveNavOpen ? 'justify-start px-6' : 'justify-center px-2'
           }`}
         >
           <a
             href={browserStudioPath('/projects')}
             aria-label="Studio home"
-            className="outline-none"
+            className="inline-flex items-center rounded-control outline-none"
             onClick={(event) => {
               if (
                 event.button !== 0 ||
@@ -456,11 +552,7 @@ export default function AppFrame({
             }}
           >
             {effectiveNavOpen ? (
-              <img
-                src={browserStudioPath('/free-logo.png')}
-                alt=""
-                className="size-20 shrink-0 -translate-y-1 object-contain"
-              />
+              <img src={browserStudioPath('/free-logo.png')} alt="" className="h-12 w-[104px] shrink-0 object-contain" />
             ) : (
               <img
                 src={browserStudioPath('/favicon.png')}
@@ -512,9 +604,7 @@ export default function AppFrame({
           onKeyDown={(event) => {
             if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
             event.preventDefault()
-            setNavWidth((width) =>
-              clampNavWidth(width + (event.key === 'ArrowLeft' ? -10 : 10)),
-            )
+            setNavWidth(clampNavWidth(navWidth + (event.key === 'ArrowLeft' ? -10 : 10)))
           }}
         />
       )}
@@ -551,25 +641,15 @@ export default function AppFrame({
                     })
                 : undefined
             }
-            pilotRoundProgress={
-              pilotRoundProgress && backToBatchExtractionId
-                ? {
-                    reviewed: pilotRoundProgress.reviewed,
-                    total: pilotRoundProgress.total,
-                    onNext: pilotRoundProgress.nextMember
-                      ? () =>
-                          onNavigate({
-                            kind: 'document',
-                            projectContextId: routedProjectContextId,
-                            sourceDocumentId:
-                              pilotRoundProgress.nextMember!.sourceDocumentId,
-                            extractionId:
-                              pilotRoundProgress.nextMember!.extractionId,
-                            fromBatchExtractionId:
-                              backToBatchExtractionId,
-                          })
-                      : undefined,
-                  }
+            onBackToBatchCompare={
+              backToBatchCompare
+                ? () =>
+                    onNavigate({
+                      kind: 'project',
+                      projectContextId: routedProjectContextId,
+                      tab: 'extractions',
+                      compare: backToBatchCompare,
+                    })
                 : undefined
             }
             slotRef={setTabBarSlot}
@@ -605,10 +685,13 @@ export default function AppFrame({
                 <DocumentWorkspace
                   key={workspace.projectContextId}
                   {...workspace}
+                  initialCompare={initialCompare}
                   onInitialResourceLoadFailure={onInitialResourceLoadFailure}
                   onNavigate={onNavigate}
-                  onSchemaApproved={refreshProjects}
+                  project={workspaceProject}
                   onReviewFinalized={reviewFinalized}
+                  chatColumn={chatColumn}
+                  projectName={activeProjectName}
                 />
               </Suspense>
             </RouteLoadBoundary>
@@ -632,7 +715,7 @@ export default function AppFrame({
               </Suspense>
             </RouteLoadBoundary>
           ) : route.kind === 'root' ? (
-            <StudioHome onNavigate={onNavigate} />
+            <StudioHome onNavigate={onNavigate} onOpenSourceDocument={openSourceDocument} />
           ) : (
             <EmptyWorkspace
               route={route}
@@ -652,6 +735,10 @@ export default function AppFrame({
           )}
         </section>
       </div>
+      {/* The project's chat: a full-height column of its own beside the document area and its tabs, as the
+          navigation is on the left, so it reads as the project's rather than the open document's. The workspace
+          portals its chat here; with none open the column is empty and takes no width. */}
+      <div ref={setChatColumn} data-project-chat className="relative flex min-h-0 shrink-0" />
       {providersOpen && (
         <ModalDialog
           className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-4xl overflow-visible border-0 bg-transparent p-0 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"

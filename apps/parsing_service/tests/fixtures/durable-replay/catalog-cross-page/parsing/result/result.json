@@ -1,0 +1,61 @@
+{
+  "result_version": 5,
+  "generation": "20261129T211636.722012Z-692b865e",
+  "digest": "573eb085416b34c26c49549ea4c0f734c14542b12fea0d9af73388151daa045d",
+  "fingerprint": "d2efebef39e94409f14243122db299cbceaf874d7b20a066d1aa8de4f671dd9c",
+  "recipe": {
+    "result_version": 5,
+    "source_sha256": "f96b4a8a951bf96d7b85d6e0d031fb35d80fa4f0af19bd745992c76f5c51178e",
+    "ingest_digest": null,
+    "transcriber": "native",
+    "model": null,
+    "repo": null,
+    "cut": "none",
+    "crop_dpi": null,
+    "layout_model": null,
+    "page_source": "pdf",
+    "pages_requested": null,
+    "max_image_size": null,
+    "max_output_tokens": null,
+    "record": null,
+    "versions": {
+      "docling": "2.127.0",
+      "surya-ocr": "0.22.1",
+      "pypdfium2": "5.13.0",
+      "pillow": "10.4.0"
+    },
+    "text_rules": 7
+  },
+  "source_name": "catalog-cross-page.pdf",
+  "page_count": 4,
+  "effective": {
+    "max_size": null,
+    "scale": 1.0
+  },
+  "started": "2026-11-29T21:16:32.198079+00:00",
+  "seconds": 4.522367564029992,
+  "status": "success",
+  "incomplete": null,
+  "pages": {
+    "1": {
+      "sha256": "4f5e3ea14b59cd9001121e54ab460cc8e500b6f0352add60b607acc433d2a826",
+      "complete": true
+    },
+    "2": {
+      "sha256": "88a2325b26e5d3ec7462363c5936bb25f4d84a29842d5100b58bf44aa5398980",
+      "complete": true
+    },
+    "3": {
+      "sha256": "18e301642a72a8fcb8b768cd61cce3c63c2ef1f3991ee9b7372f6729f8565694",
+      "complete": true
+    },
+    "4": {
+      "sha256": "816eedb81f63a54fd996d7593df352cd77b6a2245a9a8acc7e8869b2f4557706",
+      "complete": true
+    }
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0
+  }
+}

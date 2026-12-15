@@ -1,9 +1,11 @@
-"""A finished parse run's canonical result as the recipe stages and extraction see it: passages in reading order,
-named by identity. It imports neither.
+"""A finished parse run's canonical result as extraction sees it: passages in reading order, named by identity. It
+imports no extraction module.
 
 Extraction never reparses the PDF. It reads `result/result.json` and the page files through
 `pagefile.load_result`, which proves they belong together, and projects every readable segment into a `Passage`
 named `p{page}_s{index}`: the physical PDF page and the segment's position in that page file's `segments` list.
+The one exception is a value mark (ADR 0031, `kie/extract/value_mark.py`): the linker reads the run's own `input.pdf`
+to place, inside a passage's box, a printing these passages already located, and for nothing else.
 That name is the evidence identity every extracted value points at; it holds for the generation it was read from
 and means nothing outside it. FREE derives its anchor ids from the same pair.
 """
@@ -14,7 +16,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-from kei_exp.pagefile import CropResult, PageResult, PageTable, ResultError, load_result, page_path, segment_id
+from kei_exp.pagefile import CropResult, LoadedResult, PageResult, PageTable, ResultError, load_result, page_path, segment_id
 
 
 class EvidenceUnavailable(Exception):
@@ -41,6 +43,12 @@ class Passage:
     crop_bbox_pt: tuple[float, float, float, float] | None = None
     status: str = "ok"
     table: PageTable | None = None
+    # every box of a block printed in several places on its page, `bbox_pt` the first; None when in one place
+    boxes_pt: tuple[tuple[float, float, float, float], ...] | None = None
+    # the OCR model read it: any crop, or a transcriber other than native or hybrid (whose crop-free blocks are the
+    # PDF's own text); a value mark on it needs its page image's check (ADR 0031)
+    ocr: bool = False
+    page_height_pt: float | None = None
 
     @property
     def precision(self) -> str:
@@ -88,8 +96,14 @@ def load(run_dir: Path) -> Evidence:
         loaded = load_result(run_dir / "result", require_complete=True)
     except ResultError as error:
         raise EvidenceUnavailable(str(error)) from error
+    return project(run_dir, loaded)
+
+
+def project(run_dir: Path, loaded: LoadedResult) -> Evidence:
+    """Project one verified generation into extraction passages without reopening its page files."""
     passages: list[Passage] = []
     withheld: list[Passage] = []
+    text_layer = loaded.manifest.recipe.get("transcriber") in ("native", "hybrid")
     for number in sorted(loaded.pages):
         page = loaded.pages[number]
         crops = _placement(page, page_path(run_dir / "result", number))
@@ -97,11 +111,17 @@ def load(run_dir: Path) -> Evidence:
             if segment.status == "ok" and not segment.text.strip():
                 continue
             crop = crops[segment.crop] if segment.crop is not None else None
-            passage = Passage(id=segment_id(number, index), page=number, index=index, text=segment.text,
+            text, table = segment.text, segment.table
+            if "\x00" in text:  # an undecodable font glyph; stored as U+FFFD, so quotes of it must match that
+                text = text.replace("\x00", "\ufffd")
+                table = table and table.model_copy(update={"cells": [
+                    cell.model_copy(update={"text": cell.text.replace("\x00", "\ufffd")}) for cell in table.cells]})
+            passage = Passage(id=segment_id(number, index), page=number, index=index, text=text,
                               label=segment.label, bbox_pt=tuple(segment.bbox_pt), extent=segment.extent,
                               unit=segment.unit, crop=segment.crop, crop_order=crop.order if crop else None,
                               crop_bbox_pt=tuple(crop.bbox_pt) if crop else None, status=segment.status,
-                              table=segment.table)
+                              table=table, boxes_pt=tuple(map(tuple, segment.boxes_pt)) if segment.boxes_pt else None,
+                              ocr=not text_layer or segment.crop is not None, page_height_pt=page.size_pt[1])
             (passages if segment.status == "ok" else withheld).append(passage)
     manifest = loaded.manifest
     return Evidence(run_id=run_dir.name, generation=manifest.generation, digest=manifest.digest,

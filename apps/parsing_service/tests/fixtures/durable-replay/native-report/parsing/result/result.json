@@ -1,0 +1,77 @@
+{
+  "result_version": 5,
+  "generation": "20261129T211511.460802Z-11b95c84",
+  "digest": "efbc1b0aafdc6cba0c12869db933955abe04772b563144a43764b6f0cf39495a",
+  "fingerprint": "2ac9b07ca6e27d860f266e9134bee432ded440634eb245dd17ff8f78d2fda7aa",
+  "recipe": {
+    "result_version": 5,
+    "source_sha256": "dcd3cc5abcc1ebd5a1f447ff0a9d8d409daf8b2456f259068e974934401850a9",
+    "ingest_digest": null,
+    "transcriber": "native",
+    "model": null,
+    "repo": null,
+    "cut": "none",
+    "crop_dpi": null,
+    "layout_model": null,
+    "page_source": "pdf",
+    "pages_requested": null,
+    "max_image_size": null,
+    "max_output_tokens": null,
+    "record": null,
+    "versions": {
+      "docling": "2.127.0",
+      "surya-ocr": "0.22.1",
+      "pypdfium2": "5.13.0",
+      "pillow": "10.4.0"
+    },
+    "text_rules": 7
+  },
+  "source_name": "native-report.pdf",
+  "page_count": 8,
+  "effective": {
+    "max_size": null,
+    "scale": 1.0
+  },
+  "started": "2026-11-29T21:15:05.825370+00:00",
+  "seconds": 5.633790637366474,
+  "status": "success",
+  "incomplete": null,
+  "pages": {
+    "1": {
+      "sha256": "8c21cc39284daf0d361411c028df2811396c3083d259f451db22139afa2a61e5",
+      "complete": true
+    },
+    "2": {
+      "sha256": "0a0ce32c76c914ebd5b38cf3430fb86ce94d3b9722d236f9388c28dd8ecbecba",
+      "complete": true
+    },
+    "3": {
+      "sha256": "102c85601213820b9624a3e0ef43fa00008ef6b6ea85f039ec65bb6420113d6b",
+      "complete": true
+    },
+    "4": {
+      "sha256": "29b79e014f3fa651f4ae4e1b0fae57b1e23bd47818685f85e81a901f608a0468",
+      "complete": true
+    },
+    "5": {
+      "sha256": "786b58478e338462d3d787bb4f547e938e1ad4bb8c889c93c527d3088413e3ed",
+      "complete": true
+    },
+    "6": {
+      "sha256": "b3f20d23b9f567f302fab57d077abbe77b50bfc97a9b8b139a2a97267b6c5d62",
+      "complete": true
+    },
+    "7": {
+      "sha256": "d2b09f1f1e3b28cb62fe2a5f9641716e8e6b599b9cf073d0362f9d2140a2ee36",
+      "complete": true
+    },
+    "8": {
+      "sha256": "a8609b680db244a2a9842261aed142d048fbc876d610f5ac992191bc8fffda0f",
+      "complete": true
+    }
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0
+  }
+}
