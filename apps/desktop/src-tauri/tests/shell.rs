@@ -281,3 +281,38 @@ fn restored_pdf_reads_only_the_selected_archive() {
     fs::hard_link(&selector, dir.join("other")).unwrap();
     assert!(!allowed(&dir, &pdfs));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires dbus-run-session, gnome-keyring-daemon and gdbus"]
+fn secret_service() {
+    if let Ok(expected) = std::env::var("FREE_TEST_SECRET_STATUS") {
+        assert_eq!(
+            tauri::async_runtime::block_on(linux::availability()),
+            expected
+        );
+        return;
+    }
+    let home = tempdir().unwrap();
+    let status = Command::new("dbus-run-session")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", home.path())
+        .args(["--", "sh", "-ec", r#"
+        check() { FREE_TEST_SECRET_STATUS="$1" "$exe" --ignored --exact tests::secret_service; }
+        exe="$1"
+        check missing
+        printf %s synthetic | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+        gnome-keyring-daemon --start --components=secrets >/dev/null
+        check available
+        gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets \
+          --method org.freedesktop.Secret.Service.Lock '["/org/freedesktop/secrets/collection/login"]'
+        check locked
+        check locked
+        "#, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

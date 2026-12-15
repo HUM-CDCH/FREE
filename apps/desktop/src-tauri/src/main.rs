@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod bridge;
+#[cfg(target_os = "linux")]
+mod linux;
 mod panel;
 #[cfg(test)]
 #[path = "../tests/shell.rs"]
@@ -239,6 +241,17 @@ async fn api(
 ) -> Result<Value, String> {
     let fields = params.as_object().ok_or(INVALID)?;
     let empty = fields.is_empty();
+    #[cfg(target_os = "linux")]
+    if (method == "keyring" && empty) || (method == "addConnection" && params["remember"] == true) {
+        let status = linux::availability().await;
+        if status != "available" {
+            return if method == "keyring" {
+                Ok(json!(status))
+            } else {
+                Err("keyring_unavailable".into())
+            };
+        }
+    }
     match method.as_str() {
         "exit" if empty => {
             window::exit(&app);
