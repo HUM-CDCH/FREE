@@ -6,7 +6,7 @@ import { Button } from '../../studio/src/ui'
 import type { ProjectResource } from '../../studio/src/projectNavigation'
 import type { WorkspaceState } from '../src/workspace.ts'
 import { call } from './native.ts'
-import { useSession } from './session.ts'
+import { hasOpenJob, useSession } from './session.ts'
 
 type Props = {
   data: WorkspaceState
@@ -31,6 +31,7 @@ export function pendingExtractSource(
   // The first document the current template has not extracted yet (its newest extraction decides), else the current one.
   const template = data.schemas.at(-1)?.id
   return data.sources.find(s => {
+    if (hasOpenJob(data.jobs, s.id)) return false
     const newest = data.jobs.find(j => j.documentId === s.documentId)
     return newest?.state !== 'complete' || newest.inputs.sourceRevisionId !== s.id || newest.inputs.schemaRevisionId !== template
   }) ?? current

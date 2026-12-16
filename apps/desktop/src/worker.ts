@@ -111,6 +111,19 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
           snapshot.coverage.processingComplete = false
           snapshot.coverage.incomplete = true
           delete snapshot.coverage.finalizedAttempt
+          if (done) {
+            // Drop terminal truncated leaves so Retry re-asks them instead of replaying failure forever,
+            // while keeping already-halved parents cached when the failing leaf came from this round.
+            let dropped = false
+            for (const key of answered.keys()) {
+              if (answers[key]?.finish === 'length') { delete answers[key]; dropped = true }
+            }
+            if (!dropped) {
+              for (const key of Object.keys(answers)) {
+                if (answers[key]?.finish === 'length') delete answers[key]
+              }
+            }
+          }
         }
         const packet = { snapshot, answers }
         validate(cursor, packet)

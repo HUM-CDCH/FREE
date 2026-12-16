@@ -274,18 +274,12 @@ impl Bridge {
     }
 
     pub async fn call_timeout(&self, method: &str, params: Value, limit: Duration) -> Reply {
-        let (id, receive) = self.enqueue(method, params)?;
+        let (_, receive) = self.enqueue(method, params)?;
+        // Leave timed-out IDs in `pending` so a late reply drops harmlessly in `deliver()`
+        // instead of disconnecting the bridge as an unknown ID.
         match tokio::time::timeout(limit, receive).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => Err(OFFLINE.into()),
-            Err(_) => {
-                if let Ok(mut active) = self.0.session.lock()
-                    && let Some(session) = active.as_mut()
-                {
-                    session.pending.remove(&id);
-                }
-                Err(OFFLINE.into())
-            }
+            Ok(Err(_)) | Err(_) => Err(OFFLINE.into()),
         }
     }
 

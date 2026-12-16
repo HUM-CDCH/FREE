@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
 const EXITING: u8 = 2;
+const UPDATING: u8 = 3;
 const TRAY_NAME: &str = "FREE";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -225,7 +226,7 @@ async fn apply(
     install: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     phase
-        .compare_exchange(OPEN, DRAINING, SeqCst, SeqCst)
+        .compare_exchange(OPEN, UPDATING, SeqCst, SeqCst)
         .map_err(|_| "update_busy")?;
     let result = match drain(bridge, confirm).await {
         Ok(true) if install().is_ok() => Ok(()),
@@ -236,7 +237,11 @@ async fn apply(
         Err(code) if code == "service_unavailable" => Err(code),
         Err(_) => Err("save_failed".into()),
     };
-    phase.store(if result.is_ok() { EXITING } else { OPEN }, SeqCst);
+    if result.is_ok() {
+        phase.store(EXITING, SeqCst);
+    } else {
+        let _ = phase.compare_exchange(UPDATING, OPEN, SeqCst, SeqCst);
+    }
     result
 }
 
@@ -304,7 +309,14 @@ async fn finish_exit(
             let result = drain_with_timeout(bridge, confirm_save, limit).await;
             let quit = match result {
                 Ok(saved) => saved,
-                Err(error) if error == "service_unavailable" => confirm_force(),
+                Err(error) if error == "service_unavailable" => {
+                    let forced = confirm_force();
+                    if !forced {
+                        // If a slow writer actually received prepareExit, unfreeze it cleanly.
+                        let _ = cancel_exit(bridge, limit).await;
+                    }
+                    forced
+                }
                 Err(_) => {
                     on_save_error();
                     false
@@ -319,6 +331,7 @@ async fn finish_exit(
             quit
         }
         Err(EXITING) => true,
+        Err(UPDATING) => false,
         Err(_) => {
             if force_prompt
                 .compare_exchange(false, true, SeqCst, SeqCst)

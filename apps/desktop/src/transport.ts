@@ -111,6 +111,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
     child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
   let mcp_servers = {}
   let waiting = 1, thread = '', turn = '', text = '', inputTokens = -1, outputTokens = -1
+  let submitted = false
   try {
     send('initialize', 1, { clientInfo: { name: 'free-desktop', version: '1' },
       capabilities: { experimentalApi: true, requestAttestation: false } })
@@ -120,8 +121,8 @@ async function codex(model: string, request: Request, cwd: string, executable: s
       const issue = error ?? p?.error ?? p?.turn?.error
       if (issue) {
         const info = issue.codexErrorInfo ?? issue.data?.codexErrorInfo
-        if (info === 'unauthorized' || id === 3) reject('credential_rejected', true)
-        if (info === 'modelNotFound' || /model.{0,64}(not found|does not exist)/i.test(issue.message)) reject('model_not_found', true)
+        if (info === 'unauthorized' || id === 3) reject('credential_rejected', !submitted)
+        if (info === 'modelNotFound' || /model.{0,64}(not found|does not exist)/i.test(issue.message)) reject('model_not_found', !submitted)
         if (info === 'badRequest' || /schema|format/i.test(issue.message)) reject()
         reject('provider_unavailable')
       }
@@ -150,6 +151,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
           if (!result.thread.id || !result.thread.ephemeral || result.instructionSources?.length ||
               result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) reject()
           thread = result.thread.id
+          submitted = true
           send('turn/start', 5, { threadId: thread, model, effort: 'low', environments: [], outputSchema: request.schema,
             input: [{ type: 'text', text: request.user, text_elements: [] }] })
         } else if (id === 5 && result?.turn?.id) turn = result.turn.id
@@ -157,7 +159,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
         continue
       }
       if ((thread && p?.threadId && p.threadId !== thread) || (turn && p?.turnId && p.turnId !== turn)) reject()
-      if (method === 'model/rerouted') reject('model_not_found', true)
+      if (method === 'model/rerouted') reject('model_not_found', !submitted)
       if (method === 'thread/compacted' || method === 'hook/started' || method === 'mcpServer/startupStatus/updated') reject()
       if (method === 'item/started' || method === 'item/completed') {
         if (!['userMessage', 'agentMessage', 'reasoning'].includes(p?.item?.type)) reject()

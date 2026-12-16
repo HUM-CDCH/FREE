@@ -408,6 +408,13 @@ test('definite unbilled provider rejections clear call receipt and confirmed res
     assert.deepEqual(q.unknown(id), [], `Codex ${mode} must not leave unknown call`)
   }
 
+  // Post-turn/start Codex reroute may already have incurred usage -> MUST stay unknown-outcome.
+  const rerouted = await runOneCall((req, signal) =>
+    complete(cliConfig, { ...sampleRequest, max_tokens: req.max_tokens }, signal, [process.execPath, fixturePath, 'reroute']),
+  )
+  assert.equal(rerouted.q.get(rerouted.id).state, 'failed')
+  assert.equal(rerouted.q.unknown(rerouted.id).length, 1, 'post-turn/start reroute must stay unknown')
+
   const { q, lib, file } = fixture(t)
   const projectId = lib.create('M3').id
   const schemaId = lib.saveSchema(projectId, definition).id
@@ -452,4 +459,80 @@ test('definite unbilled provider rejections clear call receipt and confirmed res
   engine.resume(job.id, false)
   await engine.idle()
   assert.equal(q.get(job.id).state, 'complete')
+})
+
+test('terminal truncated leaf is dropped on incomplete done so Retry re-asks only the leaf while keeping halved parent cached', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const q = new Queue(db)
+  const inputs = {
+    selectionId: randomUUID(),
+    sourceRevisionId: 's1',
+    schemaRevisionId: 'r1',
+    projectId: 'p1',
+    model: 'requested',
+    strategy: 'ARTICLE',
+    generation: 'g1',
+  }
+  const { id } = q.admit('req-leaf-retry', inputs)
+  const childCode = `
+    import { createInterface } from 'node:readline';
+    let inputs, answers, round = 0;
+    const kParent = 'a'.repeat(64), kLeaf = 'b'.repeat(64);
+    for await (const line of createInterface({ input: process.stdin })) {
+      if (!round++) ({ inputs, answers } = JSON.parse(line));
+      else Object.assign(answers, JSON.parse(line));
+      const pending = [];
+      let complete = false;
+      if (!answers[kParent]) {
+        pending.push({ key: kParent, stage: 'record', system: 's', user: 'p12', schema: { type: 'object' }, max_tokens: 256 });
+      } else if (!answers[kLeaf]) {
+        pending.push({ key: kLeaf, stage: 'record', system: 's', user: 'p1', schema: { type: 'object' }, max_tokens: 256 });
+      } else {
+        complete = answers[kLeaf].finish !== 'length';
+      }
+      const done = pending.length === 0;
+      console.log(JSON.stringify({
+        pending, rejected: [], done,
+        snapshot: {
+          records: complete ? [{ title: 'Atlante' }] : [],
+          values: [],
+          coverage: { sourceGeneration: inputs.generation, processingComplete: complete },
+        },
+      }));
+      if (done) break;
+    }
+  `
+  const asked: string[] = []
+  async function runAttempt(leafMode: 'cut' | 'stop') {
+    const job = q.claim()!
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childCode])
+    const worker = start(
+      q,
+      job,
+      { runDir: 'none', pdf: 'fake' } as never,
+      async () => async (req, signal) => {
+        asked.push(req.user)
+        httpMode = req.user === 'p12' ? 'cut' : leafMode
+        return complete(httpConfig, { ...sampleRequest, max_tokens: req.max_tokens }, signal)
+      },
+      child,
+      (_job, p) => durableValueSchema.array().parse(p.snapshot.values),
+    )
+    await worker.finished
+  }
+
+  // Attempt 1: parent truncates -> halves -> leaf also truncates -> done & incomplete (failed).
+  await runAttempt('cut')
+  assert.equal(q.get(id).state, 'failed')
+  assert.deepEqual(asked, ['p12', 'p1'])
+  const afterFail = q.latest(id)!
+  assert.equal(afterFail.answers['a'.repeat(64)]?.finish, 'length', 'halved parent stays cached')
+  assert.equal(afterFail.answers['b'.repeat(64)], undefined, 'indivisible truncated leaf must be dropped')
+
+  // Attempt 2 (Retry): replays cached parent, re-asks ONLY leaf, and completes cleanly!
+  q.resume(id)
+  await runAttempt('stop')
+  assert.equal(q.get(id).state, 'complete')
+  assert.deepEqual(asked, ['p12', 'p1', 'p1'])
 })

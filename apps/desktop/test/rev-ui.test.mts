@@ -103,6 +103,16 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   }, 'src-2')
   assert.equal(staleSchema?.id, 'src-1')
 
+  // doc-1 blocked by a paused/failed job is skipped in favor of unblocked doc-2.
+  const skipsBlocked = pendingExtractSource({
+    sources,
+    schemas,
+    jobs: [
+      makeJob({ id: 'j1', documentId: 'doc-1', state: 'paused', intent: 'PAUSE', inputs: { ...makeJob().inputs, sourceRevisionId: 'src-1', schemaRevisionId: 'schema-2' } }),
+    ],
+  }, 'src-1')
+  assert.equal(skipsBlocked?.id, 'src-2')
+
   // When every source is up to date, falls back to activeDocumentId.
   const allDone = pendingExtractSource({
     sources,
@@ -143,19 +153,22 @@ test('keepLoadedPage retains the current results page during version polling and
 
   const initial = keepLoadedPage(undefined, 'job-1', query, v1)
   assert.equal(initial?.page, v1)
+  assert.equal(initial?.failed, false)
 
-  // Transient poll failure for same job & query preserves the currently mounted page.
+  // Transient poll failure for same job & query preserves the mounted page AND flags failed refresh for Retry.
   const afterError = keepLoadedPage(initial, 'job-1', query, undefined)
-  assert.equal(afterError, initial)
   assert.equal(afterError?.page, v1)
+  assert.equal(afterError?.failed, true)
 
-  // New version replaces page cleanly without unmounting.
+  // New version replaces page cleanly and clears the failed flag.
   const updated = keepLoadedPage(afterError, 'job-1', query, v2)
   assert.equal(updated?.page, v2)
+  assert.equal(updated?.failed, false)
 
   // Switching to a different query or job clears stale page on failure.
   const otherQuery = { version: 1 }
   const switched = keepLoadedPage(updated, 'job-1', otherQuery, undefined)
   assert.equal(switched?.page, undefined)
+  assert.equal(switched?.failed, true)
   assert.equal(switched?.query, otherQuery)
 })

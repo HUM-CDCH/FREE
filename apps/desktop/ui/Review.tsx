@@ -39,12 +39,14 @@ export function reduceEditor(state: Editing, next: { key?: string; open?: boolea
 export const activeEdit = (editor: Editing, key: string | undefined) => !!key && editor?.key === key
 
 export function keepLoadedPage(
-  last: { query: Query; id: string; page?: Page } | undefined,
+  last: { query: Query; id: string; page?: Page; failed?: boolean } | undefined,
   id: string,
   query: Query,
   page?: Page,
 ) {
-  return page || last?.id !== id || last.query !== query ? { query, id, page } : last
+  if (page) return { query, id, page, failed: false }
+  if (last?.id === id && last.query === query && last.page) return { ...last, failed: true }
+  return { query, id, page: undefined, failed: true }
 }
 const field = 'min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2 py-1 text-secondary text-ink'
 const source = { exact: 'Exact citation', indirect: 'Indirect support', none: 'No evidence' }
@@ -103,7 +105,8 @@ function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }
 
 export default function Review({ job, mark, selection }: Props) {
   const [query, open] = useState<Query>({})
-  const [shown, show] = useState<{ query: Query; id: string; page?: Page }>()
+  const [attempt, retry] = useState(0)
+  const [shown, show] = useState<{ query: Query; id: string; page?: Page; failed?: boolean }>()
   const [format, setFormat] = useState('csv')
   const { work, busy } = useSession()
   const { id, version } = job
@@ -111,14 +114,14 @@ export default function Review({ job, mark, selection }: Props) {
   useEffect(() => {
     let current = true
     if (wanted) {
-      // A newer version that fails to load leaves the page already open in place.
+      // A newer version that fails to load leaves the page already open in place and flags the failed refresh.
       const loaded = (page?: Page) => {
         if (current) show(last => keepLoadedPage(last, id, query, page))
       }
       call<Page>('review', { id, ...query }).then(loaded, () => loaded())
     }
     return () => { current = false }
-  }, [id, wanted, query])
+  }, [id, wanted, query, attempt])
   // The last page stays open while a running extraction publishes the next version: the review under it keeps its state.
   const loaded = shown?.id === id && shown.query === query
   const page = loaded ? shown.page : undefined
@@ -132,10 +135,14 @@ export default function Review({ job, mark, selection }: Props) {
   </div>
   const pair = { id, version: page.version, revision: page.revision }
   return <>
+    {shown.failed && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 text-compact text-danger">
+      <span>Could not refresh the latest results.</span>
+      <Button size="sm" disabled={!!busy} onClick={() => retry(n => n + 1)}>Retry</Button>
+    </div>}
     <Results job={job} mark={mark} selection={selection} page={page} open={open} history={query.version !== undefined}
       save={(decision) => work(decision ? 'Saving decision…' : 'Finalizing review…', async () => {
         const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
-        show(current => current === shown ? { ...shown, page: next } : current)
+        show(current => current === shown ? { ...shown, page: next, failed: false } : current)
       })} />
     <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
       <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>

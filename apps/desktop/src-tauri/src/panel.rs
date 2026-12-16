@@ -92,6 +92,7 @@ pub async fn manage(app: &AppHandle, bridge: &Bridge, method: &str) -> Result<Va
         }
         _ => return Err("invalid_request".into()),
     };
+    ensure_open(!crate::window::busy(app))?;
     if !bridge.call(method, params).await?.is_null() {
         return Err("invalid_status".into());
     }
