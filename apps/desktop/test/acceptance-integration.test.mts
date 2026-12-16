@@ -229,7 +229,6 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
   let stallFirst = true
 
   server = createServer((req, res) => {
-    res.setHeader('Connection', 'close')
     const reqPath = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
     const range = req.headers.range
     seenRequests.push({ path: reqPath, range })
@@ -244,7 +243,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
       res.writeHead(200, { 'Content-Length': String(body.length) })
       res.write(body.subarray(0, 16_384))
       // Keep stream open until aborted by caller
-      req.on('close', () => res.destroy())
+      res.on('close', () => res.destroy())
       return
     }
     if (range) {
@@ -271,7 +270,6 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
     res.writeHead(200, { 'Content-Length': String(body.length) })
     res.end(body)
   })
-  server.keepAliveTimeout = 0
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
 
   const port = (server!.address() as { port: number }).port

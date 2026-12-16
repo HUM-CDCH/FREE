@@ -19,23 +19,55 @@ pnpm desktop
 Studio and Desktop compile the same React views. The local build includes fonts
 and assets for offline use. The Studio development packages are build inputs only.
 
-On a fresh archive, the **Easy setup: PDF parsing models** wizard opens automatically so
-you can choose and download local PDF parsing models before getting started (or skip it
-and return later via **Local archive → Setup wizard** or **PDF models → Open setup wizard**).
-Choose **Create your first project** to begin locally, or **Configure Codex** to open
-the connection settings. Import a PDF and create an Article or Unified Catalog template.
-Select a connection before testing a sample. Codex uses the signed-in local CLI
-(sign in with `codex login` if necessary) and populates the **Model** dropdown
-dynamically from available Codex models; use **Refresh models** to reload the list.
-**Configure models** also accepts OpenAI and an OpenAI-compatible Chat Completions
-endpoint with a manual model ID. Use HTTPS for a remote key. The server must support
-structured JSON, token usage and the requested model ID; OpenAI-compatible endpoints have
-no model discovery or tokenizer endpoint requirement. Set the three role selectors
-separately or select **Use for all**.
+On a fresh archive, the two-step **Easy setup** wizard opens automatically (and
+can be reopened anytime via **Local archive → Setup wizard** or **PDF models →
+Open setup wizard**):
 
-Keys are session-only by default. **Remember in system keychain** uses the OS keychain and is
-disabled when persistent storage is unavailable. Re-enter a session key for
-the same saved destination after restart. **Forget** revokes the connection.
+1. **Step 1 of 2 · Account & AI model**: choose **Codex CLI** and click
+   **Sign in with Codex** (guided in-app ChatGPT/OpenAI sign-in, no terminal
+   required), or choose **OpenAI** (API key) or **OpenAI compatible** (Base URL
+   + optional API key). You can add and keep multiple saved connections, assign
+   them to **Chat**, **Template suggestions**, and **Extraction** (or click
+   **Use for all**), and click **Continue**—or click **Skip for now** to
+   proceed to Step 2 and configure AI models later.
+2. **Step 2 of 2 · PDF parsing models**: select and download **Layout ·
+   Heron-101** (required for local PDF reading), **OCR · Surya 2** (default
+   local OCR engine), **OCR · Granite Docling v2 2B** (alternative local OCR
+   engine), and optional **CUDA** (when a signed runtime offer is present), or
+   click **Back** / **Skip for now**.
+
+Choose **Create your first project** to begin locally, or **Configure Codex**
+(or **Local archive → Configure models**) to manage connections. Import a PDF
+and create an Article or Unified Catalog template. Select a connection before
+testing a sample.
+
+For **Codex CLI**, clicking **Sign in with Codex** starts the bundled
+`codex-app-server` OAuth flow and opens the official `https://auth.openai.com`
+sign-in page in your system browser through a restricted native opener
+(`openCodexLoginUrl`), keeping the app webview confined to its local origin.
+While waiting, you can use **Open browser**, copy the **Sign-in link** with
+**Copy link**, or click **Cancel** to abort cleanly. Once signed in, the
+**Model** dropdown refreshes automatically (use **Refresh models** to reload
+on demand), and **Sign out** or **Use another account** clears or replaces the
+session. FREE isolates Codex in a private `CODEX_HOME` (`codex-home`, a
+sibling of `archive/` in release builds, separate from `~/.codex` and excluded
+from backups, archives, exports, SQLite, and logs) and stores Codex session
+credentials in the OS system keychain (`cli_auth_credentials_store="keyring"`,
+with no plaintext `auth.json` fallback).
+
+**Configure models** also accepts **OpenAI** and **OpenAI compatible** Chat
+Completions endpoints with a manual model ID, alongside or instead of Codex.
+Use HTTPS for a remote key (loopback HTTP is permitted for local servers). The
+server must support structured JSON, token usage and the requested model ID;
+OpenAI-compatible endpoints have no model discovery or tokenizer endpoint
+requirement. Set the three role selectors (**Chat**, **Template suggestions**,
+**Extraction**) separately or select **Use for all**.
+
+API keys are session-only in memory by default. **Remember in system keychain**
+uses the OS keychain (`@napi-rs/keyring`) bound to the profile, connection,
+provider, model, and endpoint, and is disabled when persistent storage is
+unavailable. Re-enter a session key for the same saved destination after
+restart. **Forget** revokes the connection and deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
 schema. It verifies a real save and readback using an isolated in-memory SQLite
 database. This test precedes every extraction, including a resumed one.
@@ -140,11 +172,12 @@ pnpm --filter free-desktop checkpoints
 
 The optional native tests run in an interactive Windows session with the
 development build closed. The tests create separate directories under
-`apps/desktop/.scratch`. The model tests send only generated examples to
-Codex. They require a signed-in CLI and cached Docling weights. In PowerShell,
-set `FREE_TEST_MODEL` to an accessible model ID before running them.
-For `advice` also set `FREE_TEST_CHAT_MODEL` and `FREE_TEST_SCHEMA_MODEL`.
-Choose three different Codex model IDs for this test.
+`apps/desktop/.scratch`. The model tests (`m1`, `advice`, `quit`) send only
+generated examples to Codex; they require a signed-in Codex session in the
+active `CODEX_HOME` and cached Docling weights (`notray` needs no Codex session
+or `FREE_TEST_MODEL`). In PowerShell, set `FREE_TEST_MODEL` to an accessible
+model ID before running them. For `advice` also set `FREE_TEST_CHAT_MODEL` and
+`FREE_TEST_SCHEMA_MODEL`. Choose three different Codex model IDs for this test.
 The `notray` test starts FREE on a private Windows desktop without Explorer,
 checks that closing minimizes it and reopens it with a second launch.
 It leaves the active desktop and its taskbar alone.
@@ -173,10 +206,27 @@ fail the test.
 ## Packaging
 
 On the target OS, install the locked environments above and fetch the native
-Rust dependencies for the host. A full Node distribution with its matching
-LICENSE is required. If the executable was installed without the text, put
-the matching official file at `apps/desktop/.scratch/node-v<version>-LICENSE`.
-For example, Node 24.22.1 uses `node-v24.22.1-LICENSE`.
+Rust dependencies for the host. `build.mjs` requires **Node.js 24** (`v24.x`,
+tested with `v24.22.1`) with its matching `LICENSE` file.
+
+- **Host Node.js 24 on `PATH`**: If another Node version (for example, Node 26
+  via `nvm`) is active on your default `PATH`, prepend the Node 24 `bin` folder
+  in your shell before running `licenses` or `bundle` (in PowerShell:
+  `$env:PATH = "<path-to-node-24-bin>;$env:PATH"` and verify `node -v`).
+- **Missing Node `LICENSE` file**: If the Node executable was installed without
+  an adjacent `LICENSE` text, `pnpm --filter free-desktop run licenses` fetches
+  and SHA-256-verifies the official `v24.22.1` license into
+  `apps/desktop/.scratch/node-v24.22.1-LICENSE` automatically (or you can place
+  the matching official file there).
+- **Windows MSVC CRT (`FREE_DESKTOP_CRT`)**: For a Windows release, set
+  `FREE_DESKTOP_CRT` to the directory containing the complete x64 MSVC 14
+  redistributable DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
+  `vcruntime140_threads.dll`, `msvcp140.dll`, `msvcp140_atomic_wait.dll`, plus
+  any sibling `concrt140`/`msvcp140_*`/`vccorlib140` DLLs) from an authorized
+  toolchain. If unset, `build.mjs` looks in the directory containing `node.exe`.
+  Check the supplier, version, signature and redistribution terms before
+  bundling. Both `runtime/node` and `runtime/python` receive copies so clean
+  Windows machines need no preinstalled redistributable.
 
 ```sh
 cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
@@ -184,26 +234,98 @@ pnpm --filter free-desktop run licenses
 pnpm --filter free-desktop bundle
 ```
 
-For a Windows release, set `FREE_DESKTOP_CRT` to the directory containing
-the complete x64 MSVC 14 redistributable DLLs from an authorized toolchain.
-If unset, the build looks next to Node. Check the supplier, version, signature
-and redistribution terms before bundling. Both Node and Python need those
-libraries on a clean PC. Update both copies by rebuilding the package.
-The candidate minimum for macOS arm64 is 15.0 to match the locked wheels.
-This lower bound does not certify a platform for release.
+`pnpm --filter free-desktop run licenses` downloads and SHA-256-verifies:
+- Supplemental third-party notices missing from upstream archives (Node
+  `v24.22.1`, Codex `rust-v0.178.0` `LICENSE`/`NOTICE`, Ripgrep `16.0.0`
+  `LICENSE-MIT`/`UNLICENSE`/`COPYING`, plus pinned Rust and Python notices)
+  into `apps/desktop/.scratch/`.
+- The pinned `codex-app-server-package-<target>.tar.gz` (`0.178.0`) into
+  `apps/desktop/.scratch/codex/0.178.0/<target>/`.
 
-The licenses command obtains and checks pinned upstream texts missing from
-some package archives. Bundling reads those files offline. Inspect
-`runtime/licenses/THIRD-PARTY.txt` and resolve every `GAP` before release.
-It covers Node, SQLite, CPython, installed wheels, bundled JavaScript and
-normal Cargo dependencies on the build host. Check the original terms,
-embedded native libraries, installer, optional components and model downloads
-separately. A package inventory alone cannot establish redistribution rights.
+`pnpm --filter free-desktop bundle` runs `node build.mjs --bundle` and
+`node bundle.mjs` (Tauri release build with `src-tauri/tauri.release.conf.json`):
+- Stages `runtime/node`, `runtime/python` (Python 3.13 + locked CPU wheels
+  from `uv.lock`, including Docling and Surya 2), `runtime/codex`
+  (`codex-app-server`, `codex-exec-server`, `rg`, Windows helpers,
+  `codex-package.json`, and per-file SHA-256 digests in `runtime/versions.json`),
+  `runtime/service`, and `runtime/licenses/`.
+- Generates `runtime/licenses/THIRD-PARTY.txt` covering Node.js, SQLite, CPython,
+  `codex-app-server`, `ripgrep`, installed wheels, bundled JavaScript, Vite UI
+  assets, and normal Cargo dependencies, and **fails the build** if any `GAP`
+  remains in its inventory index block. Check original terms, embedded native
+  libraries, installer components, optional components, and model downloads
+  separately.
+- On Windows, produces the self-contained NSIS installer at
+  `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
+  (for example `FREE_1.0.0_x64-setup.exe`), keeping Tauri 2's default online
+  WebView2 bootstrapper (`downloadBootstrapper`) when WebView2 is absent.
 
-The release build stages Node, the SQLite writer, the CPU Python environment, the native readers
-and required libraries separately from model weights. Development builds
-reference the local Python environment and must not be distributed. A
-successful local build alone does not grant release approval.
+The release build stages Node, the SQLite writer, the CPU Python environment,
+the bundled Codex runtime, and required libraries separately from model weights.
+Development builds reference the local Python environment (and allow
+`FREE_CODEX_DEV_FALLBACK=1` only when `runtime/codex` is absent) and must not be
+distributed. A successful local build alone does not grant release approval.
+
+### Windows Sandbox verification procedure
+
+Test the built installer inside a clean **Windows Sandbox** (no Node, no Python,
+no Codex CLI, and no MSVC toolchain on `PATH`; networking enabled for the WebView2
+bootstrapper if absent and for Hugging Face model downloads):
+
+1. Map a folder containing
+   `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
+   and a sample PDF into Windows Sandbox (`<Networking>Enable</Networking>` in
+   your `.wsb` configuration).
+2. In the sandbox, verify the clean baseline (`where.exe node python codex`
+   finds nothing and `%USERPROFILE%\.codex` does not exist).
+3. Install `FREE_<version>_x64-setup.exe` via the installer UI or silently
+   (`FREE_1.0.0_x64-setup.exe /S`); Tauri's online bootstrapper installs
+   WebView2 automatically if absent.
+4. Launch **FREE** and verify **Easy setup** Step 1 (**Account & AI model**):
+   test **Sign in with Codex** (OS browser launch, copyable **Sign-in link**,
+   **Cancel**, **Sign out**, and automatic **Model** dropdown refresh) and/or an
+   **OpenAI** / **OpenAI compatible** API key connection.
+5. Advance to **Easy setup** Step 2 (**PDF parsing models**): confirm and
+   download **Layout · Heron-101** and **OCR · Surya 2**, and verify SHA-256
+   completion.
+6. Verify `CODEX_HOME` isolation: confirm `%USERPROFILE%\.codex` remains
+   absent/untouched while `%APPDATA%\org.free.desktop\codex-home` is created as
+   a sibling of `%APPDATA%\org.free.desktop\archive` (never inside `archive/`).
+7. Create a project, import a PDF with **Local OCR** enabled (exercising Surya 2),
+   verify page rendering/reading, and quit cleanly via **Local archive → Quit FREE**
+   (or the tray menu).
+
+### macOS packaging, nested signing & notarization
+
+`src-tauri/tauri.conf.json` and `src-tauri/tauri.release.conf.json` configure
+`bundle.macOS` with `minimumSystemVersion: "15.0"` (matching the locked Python
+wheels), `hardenedRuntime: true`, and `entitlements: "entitlements.plist"`
+(`apps/desktop/src-tauri/entitlements.plist`, granting JIT, unsigned executable
+memory, disable-library-validation, and outbound network client entitlements for
+bundled Node, Python, and Codex). A candidate minimum version does not certify a
+platform for release, and bundling the macOS runtime must run on a macOS host:
+
+1. Run `pnpm --filter free-desktop run licenses` and
+   `pnpm --filter free-desktop bundle` on the macOS host.
+2. Sign every nested Mach-O executable and shared library (binaries, `.dylib`,
+   `.so`, and `.node`) inside `FREE.app/Contents/Resources/runtime/{codex,node,python,service}`
+   from the inside out before signing the outer app bundle:
+
+```sh
+find "FREE.app/Contents/Resources/runtime" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' -o -name '*.node' \) -print0 |
+  xargs -0 codesign --force --options runtime --entitlements apps/desktop/src-tauri/entitlements.plist --timestamp --sign "$APPLE_SIGNING_IDENTITY"
+codesign --force --options runtime --entitlements apps/desktop/src-tauri/entitlements.plist --timestamp --sign "$APPLE_SIGNING_IDENTITY" "FREE.app"
+codesign --verify --deep --strict --verbose=2 "FREE.app"
+```
+
+3. Submit the signed `.dmg` or zipped `.app` for notarization, wait for approval,
+   staple the ticket, and verify Gatekeeper acceptance:
+
+```sh
+xcrun notarytool submit "<artifact>" --keychain-profile "<profile>" --wait
+xcrun stapler staple "<artifact>"
+spctl --assess -vv --type exec "FREE.app"
+```
 
 ### Optional NVIDIA runtime for release builds
 

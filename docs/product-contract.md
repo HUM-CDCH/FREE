@@ -12,22 +12,49 @@ evidence-grounded extraction results and review them.
 ## FREE Desktop
 
 The installed desktop application serves one researcher in a local OS profile.
-Tauri locks its private archive and starts one TypeScript writer over inherited
-pipes. There is no HTTP listener for project data. The local writer uses SQLite
-with WAL and full synchronization. A committed turn binds the attempt, input
-selection, result version, values, evidence and coverage. Following an unclean
-exit the researcher must request resumption. A request with an unknown outcome
-requires confirmation before retry. A stopped extraction cannot be resumed.
+Release desktop builds bundle pinned Node.js 24 (with required MSVC 14 CRT
+libraries on Windows), Python 3.13 with locked CPU dependencies (Docling and
+Surya 2), and the pinned Codex runtime (`codex-app-server`) inside `runtime/`,
+requiring no manual CLI or toolchain prerequisites. The Windows installer keeps
+Tauri 2's online WebView2 bootstrapper when WebView2 is absent. Tauri locks its
+private archive and starts one TypeScript writer over inherited pipes. There is
+no HTTP listener for project data. The local writer uses SQLite with WAL and
+full synchronization. A committed turn binds the attempt, input selection,
+result version, values, evidence and coverage. Following an unclean exit the
+researcher must request resumption. A request with an unknown outcome requires
+confirmation before retry. A stopped extraction cannot be resumed.
 
 The desktop uses the same Article and Unified Catalog readers, schema and
 durable value contracts as the web service. Source files are copied locally.
-Layout and optional OCR run locally. Only the selected provider may receive the
-approved inputs. The desktop uses an existing Codex session or credentials
-provided for the selected connection. API keys stay in memory by default.
-Remembered credentials require the persistent system keychain and are bound
-to the local profile, connection, provider and endpoint. Project data, history
-and exports must never contain a credential. The desktop does not use OIDC,
-PostgreSQL or DBOS. It does not import, expose or synchronize web projects.
+Layout and optional OCR run locally; local PDF model weights and optional CUDA
+downloads require explicit user confirmation and SHA-256 verification. Release
+builds fail closed if the bundled Codex package, manifest, or staged file
+checksums are missing or invalid, and never fall back to a global `codex`
+binary on `PATH`. Explicit consent precedes every remote send, and only the
+selected provider may receive the approved inputs.
+
+For Codex (`codex-cli`), researchers sign in from the app via a restricted OS
+browser launch (`openCodexLoginUrl`), strictly limited to official
+`https://auth.openai.com` OAuth and device endpoints (`/oauth/authorize` and
+`/codex/device`) while keeping the Tauri webview confined to the app origin
+(`http://tauri.localhost` on Windows, `tauri://localhost` on macOS/Linux) with
+new windows and downloads denied. FREE runs Codex with a private `CODEX_HOME`
+(`codex-home`, a canonical non-symlink sibling directory of `archive/` in
+release builds), separate from `~/.codex` and excluded from backups, archives,
+exports, SQLite, and logs. Persistent Codex session credentials use the OS
+system keychain via Codex's native keychain store
+(`cli_auth_credentials_store="keyring"`, keyed per canonical `CODEX_HOME` under
+`"Codex Auth"`), cleared on in-app sign-out, with zero plaintext `auth.json`
+fallback; if the OS keychain is locked or unavailable, sign-in surfaces
+`keyring_unavailable`.
+
+API key connections (`openai` and `openai-compatible`) remain memory/session-only
+by default, with optional persistent OS keychain storage (`@napi-rs/keyring`)
+bound to the local profile, connection, provider, model, and endpoint. No
+credentials, session secrets, or auth URLs ever enter project data, backups,
+archives, history, SQLite, diagnostics, or exports. The desktop does not use
+OIDC, PostgreSQL or DBOS. It does not import, expose or synchronize web
+projects.
 
 The rules below govern the web deployment. Its authentication, ownership and
 durable execution requirements continue to apply independently.
