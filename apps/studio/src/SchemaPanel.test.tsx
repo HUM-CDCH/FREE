@@ -266,6 +266,17 @@ describe.sequential('SchemaPanel template proposal review', () => {
     expect(setup.schema.snapshot().draft?.schemaNodes).toEqual(setup.edits[0].schemaNodes)
   })
 
+  it('keeps the open edit when a different row receives Enter or Delete', () => {
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit title' }))
+    const row = screen.getByRole('listitem', { name: 'gender' })
+    fireEvent.keyDown(row, { key: 'Enter' })
+    fireEvent.keyDown(row, { key: 'Delete' })
+    expect(screen.getByDisplayValue('title')).toBeInTheDocument()
+    expect(row).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('keeps the name, id and note provenance when changing only a field type', () => {
     const field = { id: 'key', name: 'Archive_ID', type: 'string', description: 'From the cover.', descriptionSource: 'suggested' } as const
     const setup = renderPanel({ panelNodes: [field] })
