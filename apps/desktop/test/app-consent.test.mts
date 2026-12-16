@@ -1,0 +1,172 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import * as React from 'react'
+import type { Target } from '../src/connections.ts'
+import type { Ticket } from '../ui/native.ts'
+import type { Send } from '../ui/App.tsx'
+
+// tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
+;(globalThis as { React?: typeof React }).React = React
+
+// Stub browser-only PDF.js and static asset imports pulled in transitively by App.tsx in Node.
+registerHooks({
+  load(url, context, nextLoad) {
+    if (/\.(css|png|svg)$|\?url$/.test(url)) return { shortCircuit: true, format: 'module', source: 'export default ""' }
+    if (url.endsWith('/ui/Pdf.tsx')) return { shortCircuit: true, format: 'module', source: 'export default function Pdf() { return null }' }
+    return nextLoad(url, context)
+  },
+})
+
+const { batchJobForSource, bindDrop, consentState, sameTarget } = await import('../ui/App.tsx')
+
+const makeTarget = (overrides: Partial<Target> = {}): Target => ({
+  id: 'conn-1',
+  provider: 'openai-compatible',
+  model: 'Model-Original',
+  baseUrl: 'http://127.0.0.1:38371/v1',
+  credential: 'none',
+  contextTokens: 32000,
+  maxTokens: 4096,
+  ...overrides,
+})
+
+test('batchJobForSource selects the active PDF job by index and never falls back to index 0', () => {
+  assert.equal(batchJobForSource(['src-1', 'src-2'], ['job-1', 'job-2'], 'src-2'), 'job-2')
+  assert.equal(batchJobForSource(['src-1', 'src-2'], ['job-1', 'job-2'], 'src-1'), 'job-1')
+  assert.equal(batchJobForSource(['src-2'], ['job-2'], 'src-2'), 'job-2')
+  assert.equal(batchJobForSource(['src-1', 'src-2'], ['job-1', 'job-2'], 'src-missing'), undefined)
+})
+
+test('sameTarget checks every pinned connection field', () => {
+  const base = makeTarget()
+  assert.equal(sameTarget(undefined, base), false)
+  assert.equal(sameTarget({ ...base }, base), true)
+  for (const field of [
+    { id: 'conn-2' },
+    { provider: 'openai' as const },
+    { model: 'Model-Other' },
+    { baseUrl: 'http://127.0.0.1:38372/v1' },
+    { credential: 'session' as const },
+    { contextTokens: 64000 },
+    { maxTokens: 8192 },
+  ]) {
+    assert.equal(sameTarget(makeTarget(field), base), false)
+  }
+})
+
+test('admit consent pins destination and blocks confirmation if live extract target changes or expires', () => {
+  const pinned = makeTarget({ id: 'conn-a', model: 'Model-A' })
+  const other = makeTarget({ id: 'conn-b', model: 'Model-B' })
+  const send: Send = { kind: 'admit', target: pinned, names: ['alpha.pdf', 'beta.pdf'], description: 'Entry', perform: async () => {} }
+
+  const steady = consentState(send, { ...pinned }, undefined, false)
+  assert.deepEqual(steady.target, pinned)
+  assert.equal(steady.changed, false)
+  assert.equal(steady.canSwitch, false)
+  assert.equal(steady.canConfirm, true)
+
+  const diverged = consentState(send, other, undefined, false)
+  assert.deepEqual(diverged.target, pinned)
+  assert.equal(diverged.changed, true)
+  assert.equal(diverged.canConfirm, false)
+
+  const expired = consentState(send, undefined, undefined, false)
+  assert.equal(expired.changed, true)
+  assert.equal(expired.canConfirm, false)
+})
+
+test('resume consent enforces preview/call destination identity, missing-session hiding, revert on mid-dialog change, and unknown-outcome gating', () => {
+  const orig = makeTarget({ id: 'conn-orig', model: 'Model-Original' })
+  const alt1 = makeTarget({ id: 'conn-alt1', model: 'Model-Current', baseUrl: 'http://127.0.0.1:38372/v1' })
+  const alt2 = makeTarget({ id: 'conn-alt2', model: 'Model-MidDialog', baseUrl: 'http://127.0.0.1:38373/v1' })
+
+  const paused: Send = { kind: 'resume', id: 'job-paused', target: orig, unknown: 0, names: ['doc.pdf'], description: 'Entry' }
+
+  // Missing session (destination() returns undefined): switch option is hidden, keeping original stays allowed.
+  const noSession = consentState(paused, undefined, undefined, false)
+  assert.equal(noSession.canSwitch, false)
+  assert.equal(noSession.changed, false)
+  assert.equal(noSession.canConfirm, true)
+  assert.deepEqual(noSession.target, orig)
+  assert.equal(noSession.resumeTarget, undefined)
+
+  // Different live destination: switch option is offered and preview matches exact resume target.
+  const canSwitch = consentState(paused, alt1, undefined, false)
+  assert.equal(canSwitch.canSwitch, true)
+  assert.equal(canSwitch.resumeTarget, undefined)
+
+  const switched = consentState(paused, alt1, { ...alt1 }, false)
+  assert.deepEqual(switched.target, alt1)
+  assert.deepEqual(switched.resumeTarget, alt1)
+  assert.equal(switched.changed, false)
+  assert.equal(switched.canConfirm, true)
+
+  // Mid-dialog change after checking switch blocks stale target while keeping checkbox visible so user can uncheck to revert.
+  const staleSwitch = consentState(paused, alt2, { ...alt1 }, false)
+  assert.deepEqual(staleSwitch.target, alt1)
+  assert.equal(staleSwitch.changed, true)
+  assert.equal(staleSwitch.canConfirm, false)
+  assert.equal(staleSwitch.canSwitch, true)
+
+  const lostSessionSwitch = consentState(paused, undefined, { ...alt1 }, false)
+  assert.equal(lostSessionSwitch.changed, true)
+  assert.equal(lostSessionSwitch.canConfirm, false)
+  assert.equal(lostSessionSwitch.canSwitch, true)
+
+  // Unchecking reverts cleanly to the job's original destination.
+  const reverted = consentState(paused, alt2, undefined, false)
+  assert.deepEqual(reverted.target, orig)
+  assert.equal(reverted.resumeTarget, undefined)
+  assert.equal(reverted.changed, false)
+  assert.equal(reverted.canConfirm, true)
+
+  // Checking switch after mid-dialog change captures the live target (alt2) identically for preview and call.
+  const freshSwitch = consentState(paused, alt2, { ...alt2 }, false)
+  assert.deepEqual(freshSwitch.target, alt2)
+  assert.deepEqual(freshSwitch.resumeTarget, alt2)
+  assert.equal(freshSwitch.changed, false)
+  assert.equal(freshSwitch.canConfirm, true)
+
+  // Interrupted job with unknown calls requires explicit double-charge confirmation.
+  const interrupted: Send = { kind: 'resume', id: 'job-int', target: orig, unknown: 2, names: ['doc.pdf'], description: 'Entry' }
+  assert.equal(consentState(interrupted, alt1, undefined, false).canConfirm, false)
+  assert.equal(consentState(interrupted, alt1, { ...alt1 }, false).canConfirm, false)
+  assert.equal(consentState(interrupted, alt1, undefined, true).canConfirm, true)
+  assert.equal(consentState(interrupted, alt2, { ...alt1 }, true).canConfirm, false)
+})
+
+test('bindDrop ignores drops while a dialog is open and stops receiving after unmount cleanup', async () => {
+  let listener: ((files: Ticket[]) => void) | undefined
+  const received: Ticket[][] = []
+  let dialogOpen = false
+
+  const cleanup = bindDrop(
+    async (cb) => { listener = cb },
+    (files) => received.push(files),
+    () => dialogOpen,
+  )
+
+  assert.ok(listener)
+  listener([{ ticket: 1, name: 'first.pdf' }])
+  assert.deepEqual(received, [[{ ticket: 1, name: 'first.pdf' }]])
+
+  // Drops while a confirmation or modal dialog is open must be ignored.
+  dialogOpen = true
+  listener([{ ticket: 2, name: 'during-dialog.pdf' }])
+  assert.equal(received.length, 1)
+
+  dialogOpen = false
+  listener([{ ticket: 3, name: 'after-dialog.pdf' }])
+  assert.equal(received.length, 2)
+
+  // After Board unmounts (navigating to Home), stale channel callbacks must be ignored.
+  cleanup()
+  listener([{ ticket: 4, name: 'after-home.pdf' }])
+  assert.equal(received.length, 2)
+
+  // Failed subscription rejects safely without unhandled rejection.
+  const stopFailed = bindDrop(async () => { throw new Error('no_tauri') }, () => {}, () => false)
+  stopFailed()
+  await Promise.resolve()
+})
