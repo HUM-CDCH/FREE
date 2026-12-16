@@ -482,6 +482,7 @@ export function createCodexAuthController(
   let disposed = false
   let inMemoryStatus: CodexAuthStatus | null = null
   let activeLogin: ActiveLogin | null = null
+  let cancelPendingCount = 0
   const retiringCleanups = new Set<Promise<void>>()
   let startupAbort: AbortController | null = null
   let opQueue: Promise<unknown> = Promise.resolve()
@@ -586,10 +587,12 @@ export function createCodexAuthController(
 
   const status = async (): Promise<CodexAuthStatus> => {
     if (disposed || shutdown?.aborted) return { state: 'unauthenticated' }
-    if (inMemoryStatus) return { ...inMemoryStatus }
+    const awaitedCancel = cancelPendingCount > 0
+    if (!awaitedCancel && inMemoryStatus) return { ...inMemoryStatus }
     return enqueueOp(async () => {
       if (disposed || shutdown?.aborted) return { state: 'unauthenticated' }
       if (inMemoryStatus) return { ...inMemoryStatus }
+      if (awaitedCancel) return { state: 'unauthenticated' }
       const session = await spawnSession()
       if (session.kind === 'not_installed') return { state: 'not_installed' }
       if (session.kind === 'env_error') return { state: 'error', errorCode: 'provider_unavailable' }
@@ -800,6 +803,7 @@ export function createCodexAuthController(
       loginTimer.unref()
 
       void (async () => {
+        let completed = false
         try {
           while (true) {
             const step = await iter.next()
@@ -821,6 +825,7 @@ export function createCodexAuthController(
             }
             if (method === 'account/login/completed') {
               if (p?.loginId != null && p.loginId !== loginId) continue
+              completed = true
               if (!cancelledByUs && !disposed) {
                 if (p?.success === true) {
                   inMemoryStatus = { state: 'authenticated' }
@@ -839,6 +844,9 @@ export function createCodexAuthController(
             inMemoryStatus = { state: 'error', errorCode: 'codex_login_failed' }
           }
         } finally {
+          if (!completed && !cancelledByUs && !disposed && inMemoryStatus?.state === 'pending') {
+            inMemoryStatus = { state: 'error', errorCode: 'codex_login_failed' }
+          }
           const cleanupTask = trackCleanup(finalizeCleanup())
           try {
             await cleanupTask
@@ -853,12 +861,20 @@ export function createCodexAuthController(
   }
 
   const cancelLogin = async (): Promise<{ cancelled: true }> => {
+    cancelPendingCount += 1
+    if (inMemoryStatus?.state === 'pending' || inMemoryStatus?.state === 'error') {
+      inMemoryStatus = null
+    }
     startupAbort?.abort()
-    return enqueueOp(async () => {
-      await cancelActiveLogin(true)
-      if (inMemoryStatus?.state === 'pending' || inMemoryStatus?.state === 'error') inMemoryStatus = null
-      return { cancelled: true }
-    })
+    try {
+      return await enqueueOp(async () => {
+        await cancelActiveLogin(true)
+        if (inMemoryStatus?.state === 'pending' || inMemoryStatus?.state === 'error') inMemoryStatus = null
+        return { cancelled: true as const }
+      })
+    } finally {
+      cancelPendingCount -= 1
+    }
   }
 
   const logout = async (): Promise<{ state: 'unauthenticated' }> => {

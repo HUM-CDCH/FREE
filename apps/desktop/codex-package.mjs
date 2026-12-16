@@ -196,6 +196,9 @@ export function parseTarGz(gzBuffer) {
     const typeByte = hdr[156]
     const typeflag = typeByte === 0 ? '0' : String.fromCharCode(typeByte)
 
+    if (pax?.size != null && !/^(?:0|[1-9][0-9]*)$/.test(pax.size)) {
+      throw Error(`Invalid PAX entry size: ${pax.size}`)
+    }
     const size = pax?.size != null ? Number(pax.size) : rawSize
     if (!Number.isSafeInteger(size) || size < 0) throw Error('Invalid tar entry size')
     const dataStart = off + 512
@@ -217,23 +220,25 @@ export function parseTarGz(gzBuffer) {
     const rawPath = pax?.path ?? (prefix ? `${prefix}/${name}` : name)
     pax = null
     const relPath = validateRelPath(rawPath, { allowTrailingSlash: typeflag === '5' })
+    const foldedKey = relPath.toLowerCase()
 
-    if (seen.has(relPath)) throw Error(`Duplicate tar entry: ${relPath}`)
-    seen.add(relPath)
+    if (seen.has(foldedKey)) throw Error(`Duplicate tar entry: ${relPath}`)
+    seen.add(foldedKey)
+
+    const parts = foldedKey.split('/')
+    for (let i = 1; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join('/')
+      if (files.has(parent)) throw Error(`Tar entry parent conflicts with file: ${parent}`)
+    }
 
     if (typeflag === '5') {
       if (size !== 0) throw Error(`Directory tar entry must have zero size: ${relPath}`)
-      if (files.has(relPath)) throw Error(`Tar directory conflicts with file: ${relPath}`)
-      dirs.add(relPath)
+      if (files.has(foldedKey)) throw Error(`Tar directory conflicts with file: ${relPath}`)
+      dirs.add(foldedKey)
       entries.push({ path: relPath, type: 'dir', mode: 0o755 })
     } else {
-      if (dirs.has(relPath)) throw Error(`Tar file conflicts with directory: ${relPath}`)
-      const parts = relPath.split('/')
-      for (let i = 1; i < parts.length; i++) {
-        const parent = parts.slice(0, i).join('/')
-        if (files.has(parent)) throw Error(`Tar entry parent conflicts with file: ${parent}`)
-      }
-      files.add(relPath)
+      if (dirs.has(foldedKey)) throw Error(`Tar file conflicts with directory: ${relPath}`)
+      files.add(foldedKey)
       const mode = (rawMode & 0o111) !== 0 ? 0o755 : 0o644
       entries.push({
         path: relPath,

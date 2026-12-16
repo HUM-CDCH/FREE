@@ -153,6 +153,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       setTimeout(() => {
         emit({ method: 'account/login/completed', params: { loginId: 'login-linger-1', success: true, error: null } })
       }, 20)
+    } else if (mode === 'login-eof-early') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-eof-1',
+        authUrl: 'https://auth.openai.com/oauth/authorize?state=fake-eof',
+      })
+      setTimeout(() => {
+        process.exit(0)
+      }, 20)
     } else {
       emit({ id, error: { code: -32000, message: 'unexpected login mode' } })
     }

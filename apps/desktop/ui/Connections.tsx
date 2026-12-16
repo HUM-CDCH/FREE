@@ -434,9 +434,9 @@ export function NewConnection({
   useEffect(() => {
     if (provider !== 'codex-cli') return
     let current = true
-    const generation = authGenerationRef.current
+    const generation = ++authGenerationRef.current
     void fetchCodexAuthStatus(call).then(status => {
-      if (!current || authGenerationRef.current !== generation) return
+      if (!current || !mountedRef.current || authGenerationRef.current !== generation) return
       setCodexAuth(status)
     })
     return () => { current = false }
@@ -617,19 +617,21 @@ export function NewConnection({
       <ConnectionField label="Provider">
         <select className={FIELD_CLASS} name="provider" value={provider} onChange={event => {
           const next = event.target.value as Spec['provider']
-          if (provider === 'codex-cli' && next !== 'codex-cli') {
+          if (next !== provider) {
             const generation = ++authGenerationRef.current
-            const hadPending = pendingLoginRef.current
-            loginInFlightRef.current = false
-            pendingLoginRef.current = false
-            setAuthBusy(false)
-            setBrowserLaunchFailed(false)
-            setCopiedState('idle')
-            setCodexAuth({ state: 'unauthenticated' })
-            if (hadPending) {
-              void cancelCodexLoginFlow(call).then(status => {
-                if (mountedRef.current && authGenerationRef.current === generation) setCodexAuth(status)
-              })
+            if (provider === 'codex-cli') {
+              const hadPending = pendingLoginRef.current
+              loginInFlightRef.current = false
+              pendingLoginRef.current = false
+              setAuthBusy(false)
+              setBrowserLaunchFailed(false)
+              setCopiedState('idle')
+              setCodexAuth({ state: 'unauthenticated' })
+              if (hadPending) {
+                void cancelCodexLoginFlow(call).then(status => {
+                  if (mountedRef.current && authGenerationRef.current === generation) setCodexAuth(status)
+                })
+              }
             }
           }
           clear()

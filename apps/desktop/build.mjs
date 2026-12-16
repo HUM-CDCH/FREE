@@ -254,6 +254,8 @@ function stageCodexLicenses(root, requirePresent) {
   }
 }
 
+const isGapToken = (value) => value === 'GAP' || value.startsWith('GAP ')
+
 export function hasLicenseGap(report) {
   if (typeof report !== 'string') return true
   const normalized = report.replace(/\r\n?/g, '\n')
@@ -262,7 +264,19 @@ export function hasLicenseGap(report) {
   const body = normalized.slice(headerEnd + 2)
   const textStart = body.startsWith('[Text ') ? 0 : body.indexOf('\n[Text ')
   const indexBlock = textStart === -1 ? body : body.slice(0, textStart)
-  return /\bGAP\b/.test(indexBlock)
+  for (const rawLine of indexBlock.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const columns = line.split('|').map((col) => col.trim())
+    if (columns.length < 5) {
+      if (columns.length >= 2 && isGapToken(columns[1])) return true
+      continue
+    }
+    if (isGapToken(columns[3])) return true
+    const sources = columns[4].split(',').map((item) => item.trim())
+    if (sources.some(isGapToken)) return true
+  }
+  return false
 }
 
 if (import.meta.main) {

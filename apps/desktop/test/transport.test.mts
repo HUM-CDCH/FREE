@@ -727,3 +727,34 @@ test('createCodexAuthController awaits child termination on concurrent completio
   const timeoutPid = Number(readFileSync(timeoutPidFile, 'utf8').trim())
   assert.throws(() => process.kill(timeoutPid, 0))
 })
+
+test('createCodexAuthController transitions pending login to error on early EOF and avoids transient pending during cancelLogin', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-auth-challenger-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+
+  // 1. Unexpected EOF without account/login/completed transitions immediately from pending to codex_login_failed.
+  const eofCtrl = createCodexAuthController(() => fixtureExe('login-eof-early'))
+  await eofCtrl.startLogin()
+  let eofStatus = await eofCtrl.status()
+  for (let i = 0; i < 50 && eofStatus.state === 'pending'; i++) {
+    await new Promise((r) => setTimeout(r, 20))
+    eofStatus = await eofCtrl.status()
+  }
+  assert.deepEqual(eofStatus, { state: 'error', errorCode: 'codex_login_failed' })
+  await eofCtrl.dispose()
+
+  // 2. Concurrent status() during cancelLogin()'s 500ms hung-cancel grace period awaits cleanup and never returns pending.
+  const cancelMarker = join(dir, 'grace-cancel.txt')
+  const pidFile = join(dir, 'grace-cancel.pid')
+  const cancelCtrl = createCodexAuthController(() => fixtureExe(`login-pending-hung-cancel:${cancelMarker}|${pidFile}`))
+  await cancelCtrl.startLogin()
+  const cancelPromise = cancelCtrl.cancelLogin()
+  const statusPromise = cancelCtrl.status()
+  const [cancelRes, statusRes] = await Promise.all([cancelPromise, statusPromise])
+  assert.deepEqual(cancelRes, { cancelled: true })
+  assert.deepEqual(statusRes, { state: 'unauthenticated' })
+  assert.equal(readFileSync(cancelMarker, 'utf8'), 'cancel-called')
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  assert.throws(() => process.kill(pid, 0))
+  await cancelCtrl.dispose()
+})

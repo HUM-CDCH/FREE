@@ -247,9 +247,44 @@ test('parseTarGz and extractCodexArchive reject traversal, links, reserved names
       ],
     },
     {
+      label: 'case-colliding duplicate files',
+      entries: [
+        { name: 'bin/codex.exe', data: 'a' },
+        { name: 'bin/CODEX.EXE', data: 'b' },
+      ],
+    },
+    {
+      label: 'case-colliding file/dir conflict',
+      entries: [
+        { name: 'Bin', data: 'file' },
+        { name: 'bin/sub.txt', data: 'sub' },
+      ],
+    },
+    {
       label: 'PAX linkpath',
       entries: [
         { name: '././@PaxHeader', type: 'x', data: paxRecord('linkpath', '/etc/passwd') },
+        { name: 'bin/ok', data: 'x' },
+      ],
+    },
+    {
+      label: 'PAX empty size',
+      entries: [
+        { name: '././@PaxHeader', type: 'x', data: paxRecord('size', '') },
+        { name: 'bin/ok', data: 'x' },
+      ],
+    },
+    {
+      label: 'PAX hex size',
+      entries: [
+        { name: '././@PaxHeader', type: 'x', data: paxRecord('size', '0x10') },
+        { name: 'bin/ok', data: 'x' },
+      ],
+    },
+    {
+      label: 'PAX scientific size',
+      entries: [
+        { name: '././@PaxHeader', type: 'x', data: paxRecord('size', '1e1') },
         { name: 'bin/ok', data: 'x' },
       ],
     },
@@ -419,6 +454,7 @@ test('hasLicenseGap inspects only the inventory index block', () => {
     '',
     'Runtime | Node.js | v24.22.1 | MIT | licenses/node/LICENSE',
     'Runtime | codex-app-server | 0.178.0 | Apache-2.0 | licenses/codex/LICENSE, licenses/codex/NOTICE',
+    'Wheel | my-GAP-pkg | 1.0.0-GAP | MIT | licenses/my-GAP-pkg/LICENSE',
     '',
     '[Text 1]',
     'This license text happens to mention GAP in prose.',
@@ -426,16 +462,23 @@ test('hasLicenseGap inspects only the inventory index block', () => {
   ].join('\n')
   assert.equal(hasLicenseGap(clean), false)
 
-  const withGap = [
-    'FREE Desktop — third-party notices',
-    'Paths refer to files in the runtime. GAP requires review before release.',
-    '',
+  for (const gapRow of [
     'Runtime | Node.js | v24.22.1 | MIT | GAP license text',
-    '',
-    '[Text 1]',
-    'MIT',
-    '',
-  ].join('\n')
-  assert.equal(hasLicenseGap(withGap), true)
+    'Wheel | foo | 1.0.0 | GAP license identifier | licenses/foo/LICENSE',
+    'Wheel | foo | 1.0.0 | MIT | licenses/foo/LICENSE, GAP declared license file',
+    'Rust | GAP missing or invalid package metadata for foo',
+  ]) {
+    const withGap = [
+      'FREE Desktop — third-party notices',
+      'Paths refer to files in the runtime. GAP requires review before release.',
+      '',
+      gapRow,
+      '',
+      '[Text 1]',
+      'MIT',
+      '',
+    ].join('\n')
+    assert.equal(hasLicenseGap(withGap), true, `expected GAP detection for ${gapRow}`)
+  }
   assert.equal(hasLicenseGap('invalid report without separator'), true)
 })
