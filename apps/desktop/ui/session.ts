@@ -75,6 +75,10 @@ export function jobControls(job: Pick<JobSummary, 'state' | 'intent'>) {
   }
 }
 
+/** A PDF whose extraction has not ended (running, paused, failed or interrupted) admits no other one. */
+export const hasOpenJob = (jobs: readonly JobSummary[], sourceId: string) =>
+  jobs.some(j => j.inputs.sourceRevisionId === sourceId && !jobControls(j).terminal)
+
 export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
   const target = data.roles[role]
   if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target

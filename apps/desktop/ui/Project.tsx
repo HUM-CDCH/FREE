@@ -13,6 +13,8 @@ type Props = {
   projectId: string
   activeDocumentId: string | null
   openDocument: (id: string) => void
+  /** Opens a document on its template, where an extraction is run. */
+  onExtract: (id: string) => void
   onHome: () => void
   onImport: () => void
   onReprocess: (id: string) => void
@@ -21,8 +23,21 @@ type Props = {
   runs: ReactNode
 }
 
+export function pendingExtractSource(
+  data: Pick<WorkspaceState, 'sources' | 'schemas' | 'jobs'>,
+  activeDocumentId: string | null,
+) {
+  const current = data.sources.find(s => s.id === activeDocumentId) ?? data.sources[0]
+  // The first document the current template has not extracted yet (its newest extraction decides), else the current one.
+  const template = data.schemas.at(-1)?.id
+  return data.sources.find(s => {
+    const newest = data.jobs.find(j => j.documentId === s.documentId)
+    return newest?.state !== 'complete' || newest.inputs.sourceRevisionId !== s.id || newest.inputs.schemaRevisionId !== template
+  }) ?? current
+}
+
 export default function Project({
-  data, projectId, activeDocumentId, openDocument, onHome, onImport, onReprocess, modelControls, templates, runs,
+  data, projectId, activeDocumentId, openDocument, onExtract, onHome, onImport, onReprocess, modelControls, templates, runs,
 }: Props) {
   const { work } = useSession()
   const [tab, setTab] = useState<ProjectResource['tab']>('sources')
@@ -30,6 +45,7 @@ export default function Project({
   const project = data.projects.find(p => p.id === projectId)
   if (!project) return null
   const current = data.sources.find(s => s.id === activeDocumentId) ?? data.sources[0]
+  const pending = pendingExtractSource(data, activeDocumentId)
 
   async function write(name?: string) {
     const saved = name === undefined
@@ -60,7 +76,11 @@ export default function Project({
           onContinue={current ? () => openDocument(current.id) : null}
           batch={{
             upload: onImport,
-            controls: () => (
+            // Extraction starts on a document's template, where it is confirmed; the runs lead once there is nothing left to extract.
+            controls: (_, lead) => lead === 'extract' && pending ? <>
+              <Button variant="positive" size="md" onClick={() => onExtract(pending.id)}>Run extraction</Button>
+              {project.summary.extractionCount > 0 && <Button variant="secondary" size="md" onClick={showRuns}>View runs</Button>}
+            </> : (
               <Button variant="positive" size="md" onClick={showRuns}>View runs</Button>
             ),
           }}

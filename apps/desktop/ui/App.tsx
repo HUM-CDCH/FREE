@@ -13,7 +13,8 @@ import Connections from './Connections.tsx'
 import Archive, { type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, destination, jobControls, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
+import { Session, useSession, destination, hasOpenJob, jobControls, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
+import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { ChatStep } from '../../studio/src/ChatStep'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
@@ -55,7 +56,11 @@ function Dialog({ title, close, children, confirm }: DialogProps) {
   </ModalDialog>
 }
 
-export type Send = { target: Target; names: string[]; description: string } & (
+export type Send = {
+  target: Target; names: string[]; description: string
+  /** The template revision sent, as numbered in the template's own list, and its records per document. */
+  revision?: number; scope?: SavedSchemaDefinition['recordScope']
+} & (
   | { kind: 'admit'; perform: (target: Target) => Promise<void> }
   | { kind: 'resume'; id: string; unknown: number }
 )
@@ -78,14 +83,15 @@ export function workflowActionsState({
   const hasTrial = (id: string, sourceRevisionId?: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
     (sourceRevisionId === undefined || j.inputs.sourceRevisionId === sourceRevisionId) &&
     j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0)
-  const canRun = !!schema?.approved && !jobs.some(j => j.inputs.sourceRevisionId === sourceId && jobControls(j).running)
+  const open = hasOpenJob(jobs, sourceId)
+  const canRun = !!schema?.approved && !open
   // Ignore trial samples after approval so primary Run extraction is offered before the compact Re-run icon.
   const rerun = canRun && jobs.some(j => j.inputs.sourceRevisionId === sourceId &&
     j.inputs.schemaRevisionId === schema?.id && j.inputs.mode !== 'sample' && j.state === 'complete')
   return {
     hasTrial,
     showCreate: !schema,
-    showTry: !!schema && !schema.approved && !hasTrial(schema.id, sourceId),
+    showTry: !!schema && !schema.approved && !open && !hasTrial(schema.id, sourceId),
     showRun: canRun && !rerun,
     showRerun: rerun,
   }
@@ -129,6 +135,9 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
   const current = destination(data, 'extract')
   const { target, changed, unknown, canSwitch, canConfirm, resumeTarget } = consentState(send, current, replacement, confirmedUnknown)
+  // Two revisions can share a description: the number and the records per document tell them apart.
+  const template = [send.revision && `Revision ${send.revision}`, send.scope && RECORD_SCOPE_WORDS[send.scope].perDocument]
+    .filter(Boolean).join(' · ')
   return <Dialog title="Confirm extraction" close={close} confirm={{
     label: 'Confirm send', disabled: !canConfirm,
     run: () => work(send.kind === 'admit' ? 'Starting extraction…' : 'Resuming extraction…', async () => {
@@ -144,7 +153,8 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
         Switch to the current connection and restart extraction
       </label>}
     <ChatStep title="Extraction model"
-      detail={[['Provider', providers[target.provider]], ['Model', target.model], ['Destination', target.baseUrl]]}
+      detail={[...template ? [['Template', template] as const] : [],
+        ['Provider', providers[target.provider]], ['Model', target.model], ['Destination', target.baseUrl]]}
       error={changed ? explain('connection_changed') : undefined}>
       <strong>{send.description}</strong>
       <ul className="list-disc pl-5">{send.names.map((name, i) => <li key={i}>{name}</li>)}</ul>
@@ -229,6 +239,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
     const sourceIds = list.map(s => s.id)
     open({
       kind: 'admit', target: { ...target }, names: list.map(s => s.name), description: definition.recordDescription,
+      revision: schemas.indexOf(schema) + 1, scope: definition.recordScope,
       perform: async target => {
         const ids = await call<string[]>('admit', { request, mode, projectId, schemaId: schema.id, sourceIds, target })
         select(source.id, batchJobForSource(sourceIds, ids, source.id))
@@ -236,16 +247,18 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
     })
   }
   function resume(job: JobSummary) {
+    const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
     open({
       kind: 'resume', id: job.id, target: { ...job.inputs.target }, unknown: job.unknown, names: [job.inputs.sourceName],
-      description: (jobSchema?.definition as SavedSchemaDefinition | undefined)?.recordDescription ?? '',
+      description: sent?.recordDescription ?? '',
+      revision: jobSchema && schemas.indexOf(jobSchema) + 1, scope: sent?.recordScope,
     })
   }
   const workflow = workflowActionsState({ schema, sourceId, jobs })
   const approve = (id: string) => workflow.hasTrial(id) ?
     <Button size="sm" onClick={() => work('Approving…', () => call('approveSchema', { id }))}>Approve template</Button> :
     <small>Try this draft on a PDF before approving it.</small>
-  const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !jobControls(j).terminal)
+  const unavailable = (id: string) => hasOpenJob(jobs, id)
   const controls = job ? jobControls(job) : undefined
   const blocked = !source || !definition?.recordScope || unavailable(source.id)
   const admitDisabled = !!busy || !target || blocked
@@ -281,6 +294,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   return <>
     {!sourceId ? <Project
       data={data} projectId={projectId} activeDocumentId={activeDocumentId} openDocument={select} onHome={onHome}
+      onExtract={id => { setSchema(''); setPanel('schema'); setRailOpen(true); select(id) }}
       onImport={() => importFiles()} onReprocess={id => open({ kind: 'reprocess', id })}
       modelControls={
         <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-compact text-ink-muted">
@@ -397,11 +411,14 @@ export default function App() {
   useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>
     let active = !!data?.active
+    // Read once: the polling below repeats `read`, and the archive status changes only through `refresh`.
+    let known = !!archive
     async function read() {
       try {
-        if (!archive) {
+        if (!known) {
           const status = await call<Status>('archive')
           if (!alive) return
+          known = true
           setArchive(status)
           if (status.recovery || status.restart) return
         }

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { tableCellReview } from 'extraction/table-cell-review'
 import { durableRailModel, durableRailRow, partKey, valueParts, type ValuePart } from '../../studio/src/durableRailModel'
 import { nextToCheck, oneByOneQueue, previousInQueue } from '../../studio/src/reviewQueue'
@@ -28,6 +28,24 @@ export type Hit = ReturnType<typeof evidence>[number] & {
 export type Mark = { extractionId: string; all: Hit[]; focus: boolean; target?: { hit?: Hit; navigate: boolean } }
 type Props = { job: JobSummary; mark: (m?: Mark) => void; selection: SelectionChannel }
 type Query = { version?: number; revision?: number }
+export type Editing = { key: string; draft?: string } | undefined
+
+export function reduceEditor(state: Editing, next: { key?: string; open?: boolean; draft?: string }): Editing {
+  if (next.draft !== undefined) return next.key ? { key: next.key, draft: next.draft } : undefined
+  if (next.open) return next.key ? { key: next.key, draft: state?.key === next.key ? state.draft : undefined } : undefined
+  return undefined
+}
+
+export const activeEdit = (editor: Editing, key: string | undefined) => !!key && editor?.key === key
+
+export function keepLoadedPage(
+  last: { query: Query; id: string; page?: Page } | undefined,
+  id: string,
+  query: Query,
+  page?: Page,
+) {
+  return page || last?.id !== id || last.query !== query ? { query, id, page } : last
+}
 const field = 'min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2 py-1 text-secondary text-ink'
 const source = { exact: 'Exact citation', indirect: 'Indirect support', none: 'No evidence' }
 const labels = { saveLabel: 'Save correction', undoLabel: 'Undo decision' }
@@ -85,7 +103,7 @@ function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }
 
 export default function Review({ job, mark, selection }: Props) {
   const [query, open] = useState<Query>({})
-  const [shown, show] = useState<{ query: Query; id: string; version: number; page?: Page }>()
+  const [shown, show] = useState<{ query: Query; id: string; page?: Page }>()
   const [format, setFormat] = useState('csv')
   const { work, busy } = useSession()
   const { id, version } = job
@@ -93,12 +111,16 @@ export default function Review({ job, mark, selection }: Props) {
   useEffect(() => {
     let current = true
     if (wanted) {
-      const loaded = (page?: Page) => { if (current) show({ query, id, version: wanted, page }) }
+      // A newer version that fails to load leaves the page already open in place.
+      const loaded = (page?: Page) => {
+        if (current) show(last => keepLoadedPage(last, id, query, page))
+      }
       call<Page>('review', { id, ...query }).then(loaded, () => loaded())
     }
     return () => { current = false }
   }, [id, wanted, query])
-  const loaded = shown?.query === query && shown?.id === id && shown?.version === wanted
+  // The last page stays open while a running extraction publishes the next version: the review under it keeps its state.
+  const loaded = shown?.id === id && shown.query === query
   const page = loaded ? shown.page : undefined
   useLayoutEffect(() => { if (!page) mark() }, [page, mark])
 
@@ -137,7 +159,8 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
   const [filter, setFilter] = useState<ValueFilter>('all')
   const [closed, collapse] = useState<Set<string>>(none)
   const [focus, setFocus] = useState(false)
-  const [editing, edit] = useState(false)
+  // The open edit, scoped to the active value/cell key so drafts cannot bleed across selection changes.
+  const [editor, dispatchEdit] = useReducer(reduceEditor, undefined)
   const [priority, prioritize] = useState(true)
   const [selected, select] = useState<{ id: string; part?: string; occurrence?: number; fromPdf?: boolean }>()
   const heading = useRef<HTMLHeadingElement>(null)
@@ -152,6 +175,10 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
     .map(item => [item.key, item])), [active, original])
   const part = selected?.part ? parts.get(selected.part) : undefined
   const current = part?.key ?? active?.id
+  const editing = activeEdit(editor, current)
+  const edit = (next: boolean | string) => dispatchEdit(
+    typeof next === 'string' ? { key: current, draft: next } : { key: current, open: next },
+  )
   const hits = citations.get(current ?? '') ?? []
   const hit = hits[selected?.occurrence ?? 0] ?? hits[0]
   // Isolate an unanchored scalar too, so another value's marks cannot stand in for its source.
@@ -194,7 +221,9 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
 
   const blocked = history || !!busy || page.version !== job.version
   const decideWhole = !blocked && !cells && !part && (active?.processing === 'saved' || active?.processing === 'absent')
-  const decideCell = !blocked && (!action || cells)
+  // A save in flight locks the page (`inert`) but leaves the cells open, so a refused correction is still in its editor.
+  const openCells = !history && page.version === job.version && (!action || cells)
+  const decideCell = !blocked && openCells
   const article = job.inputs.strategy === 'ARTICLE'
   const item = queue.find(entry => entry.key === current) ?? queue.find(entry => entry.ownerKey === active?.id)
   function pick(id: string, key?: string) {
@@ -221,9 +250,9 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
   const pickPart: PartPick | undefined = active && parts.size ? {
     valueId: active.id, parts, selected: part?.key ?? null, onPick: key => pick(active.id, key ?? undefined),
     review: {
-      single: true, open: decideCell, wholeApproved: action === 'APPROVED', ...labels,
+      single: true, open: openCells, wholeApproved: action === 'APPROVED', ...labels,
       onApproval: ([cell], approved) => cellDecision(cell, { action: approved ? 'APPROVED' : 'PENDING' }),
-      edit: { active: editing, start: () => edit(true), cancel: () => edit(false), save: (cell, value) => cellDecision(cell, { action: 'EDITED', value }) },
+      edit: { active: editing, draft: editing ? editor?.draft : undefined, typed: edit, start: () => edit(true), cancel: () => edit(false), save: (cell, value) => cellDecision(cell, { action: 'EDITED', value }) },
     },
   } : undefined
 

@@ -37,7 +37,7 @@ export default function Inspector({
       {view === 'chat' && (
         <WorkflowCard
           template={schema && { nodes: definition?.schemaNodes, scope: definition?.recordScope, approved: schema.approved }}
-          shown={job && { executionStatus: jobStatus(job), strategy: job.inputs.strategy }}
+          shown={job && { executionStatus: jobStatus(job) }}
           sourceDocumentName={job?.inputs.sourceName}
           onView={onView}
           repeat={repeat}
