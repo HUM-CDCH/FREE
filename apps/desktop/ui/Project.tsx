@@ -11,6 +11,7 @@ import { useSession } from './session.ts'
 type Props = {
   data: WorkspaceState
   projectId: string
+  activeDocumentId: string | null
   openDocument: (id: string) => void
   onHome: () => void
   onImport: () => void
@@ -21,14 +22,14 @@ type Props = {
 }
 
 export default function Project({
-  data, projectId, openDocument, onHome, onImport, onReprocess, modelControls, templates, runs,
+  data, projectId, activeDocumentId, openDocument, onHome, onImport, onReprocess, modelControls, templates, runs,
 }: Props) {
   const { work } = useSession()
   const [tab, setTab] = useState<ProjectResource['tab']>('sources')
   const runsTrigger = useRef<HTMLButtonElement>(null)
   const project = data.projects.find(p => p.id === projectId)
   if (!project) return null
-  const first = data.sources[0]
+  const current = data.sources.find(s => s.id === activeDocumentId) ?? data.sources[0]
 
   async function write(name?: string) {
     const saved = name === undefined
@@ -56,7 +57,7 @@ export default function Project({
       status={
         <ProjectStatusView
           summary={project.summary}
-          onContinue={first ? () => openDocument(first.id) : null}
+          onContinue={current ? () => openDocument(current.id) : null}
           batch={{
             upload: onImport,
             controls: () => (

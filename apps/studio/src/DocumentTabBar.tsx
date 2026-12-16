@@ -24,7 +24,7 @@ export type DocumentTabBarProps = {
   /** DocumentWorkspace (App.tsx) portals its indexing and template-save status
       into this node, so they share the tab-strip row instead of costing a
       second one. */
-  slotRef: (element: HTMLDivElement | null) => void
+  slotRef?: (element: HTMLDivElement | null) => void
   /** The active tab's review ring slot, portalled into by DocumentWorkspace. */
   ringSlotRef?: (element: HTMLSpanElement | null) => void
   navigationToggle?: ReactNode
@@ -117,6 +117,7 @@ function DocumentTabBar({
             }`}
             onClick={() => onActivate(tab.sourceDocumentId)}
             onKeyDown={(event) => {
+              if (event.target !== event.currentTarget) return
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault()
                 onActivate(tab.sourceDocumentId)

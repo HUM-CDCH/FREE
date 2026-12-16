@@ -49,8 +49,9 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
   </Dialog>
 }
 
-function Board({ projectId, sourceId, jobId, select, onHome }: {
+function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome }: {
   projectId: string
+  activeDocumentId: string | null
   sourceId: string
   jobId: string
   select: (source: string, job?: string) => void
@@ -146,7 +147,7 @@ function Board({ projectId, sourceId, jobId, select, onHome }: {
   </>
   return <>
     {!sourceId ? <Project
-      data={data} projectId={projectId} openDocument={select} onHome={onHome}
+      data={data} projectId={projectId} activeDocumentId={activeDocumentId} openDocument={select} onHome={onHome}
       onImport={() => importFiles()} onReprocess={setReprocessing}
       modelControls={
         <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-compact text-ink-muted">
@@ -312,7 +313,7 @@ export default function App() {
           onClick={connect} title="Use a signed-in Codex CLI session. No API key required.">Configure Codex</button>}
         {settings}
       </div> : settings}>
-      {project && data.projectId === projectId ? <Board key={project.id}
+      {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active}
         projectId={project.id} sourceId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>

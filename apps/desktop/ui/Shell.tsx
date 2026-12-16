@@ -1,5 +1,7 @@
 import { useMemo, type ReactNode } from 'react'
 import { documentSearchPageSize } from '../../studio/shared/projectNames'
+import DocumentTabBar from '../../studio/src/DocumentTabBar'
+import { useDocumentNavigation } from '../../studio/src/useOpenDocumentTabs'
 import StudioFrame from '../../studio/src/StudioFrame'
 import { ProjectContextRailView } from '../../studio/src/projectContexts/ProjectContextRailView'
 import { StudioHomeView } from '../../studio/src/projectContexts/StudioHomeView'
@@ -19,7 +21,8 @@ type Props = {
   onProject: (id: string, documentId?: string) => void
   onConfigure: () => void
   session: ReactNode
-  children: ReactNode
+  panels?: ReactNode
+  children: (activeDocumentId: string | null) => ReactNode
 }
 
 const createProject: ProjectList['createProject'] = async (name) => {
@@ -54,7 +57,7 @@ function directory({ projects, projectSources }: WorkspaceState) {
   return { rows, branches, search }
 }
 
-export default function Shell({ data, onProject, onConfigure, session, children, projectId, sourceId }: Props) {
+export default function Shell({ data, onProject, onConfigure, session, panels, children, projectId, sourceId }: Props) {
   useShiftWheelHorizontalScroll()
   const { rows, branches, search } = useMemo(() => directory(data), [data])
   const list = { ...useProjectPins(rows), branches, listState: { status: 'ready' as const }, createProject }
@@ -66,10 +69,19 @@ export default function Shell({ data, onProject, onConfigure, session, children,
     if (next.kind === 'root') onProject('')
     else onProject(next.projectContextId, next.kind === 'document' ? next.sourceDocumentId : undefined)
   }
+  const sources = branches[projectId]?.detail.sourceDocuments
+  const { openSourceDocument, tabBar } = useDocumentNavigation(
+    route, navigate, sources?.find(source => source.sourceDocumentId === sourceId)?.name, sources,
+  )
   return (
     <StudioFrame
       route={route} title="FREE" homeHref="#main-content" logo={logo} icon={icon}
-      onNavigate={navigate} onOpenSourceDocument={onProject}
+      onNavigate={navigate} onOpenSourceDocument={openSourceDocument}
+      panels={panels}
+      tabs={tabBar ? toggle => (
+        <DocumentTabBar {...tabBar} projectName={rows.find(row => row.projectContextId === projectId)?.name ?? null}
+          navigationToggle={toggle} />
+      ) : undefined}
       rail={navigation => (
         <ProjectContextRailView
           {...navigation}
@@ -81,7 +93,7 @@ export default function Shell({ data, onProject, onConfigure, session, children,
         />
       )}
     >
-      {open => projectId ? children : (
+      {open => projectId ? children(tabBar?.activeSourceDocumentId ?? null) : (
         <StudioHomeView list={list} search={search} onNavigate={navigate} onOpenSourceDocument={open} />
       )}
     </StudioFrame>

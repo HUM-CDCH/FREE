@@ -1,11 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from 'react'
 import { ProjectContextRail } from './projectContexts/ProjectContextRail'
 import { StudioHome } from './projectContexts/StudioHome'
 import { useProjectContexts } from './projectContexts/useProjectContexts'
 import ProviderConfigPage from './providerConfig/ProviderConfigPage'
 import DocumentTabBar from './DocumentTabBar'
 import StudioFrame from './StudioFrame'
-import { useOpenDocumentTabs } from './useOpenDocumentTabs'
+import { useDocumentNavigation } from './useOpenDocumentTabs'
 import { useShiftWheelHorizontalScroll } from './useShiftWheelHorizontalScroll'
 import type { DocumentCompareRoute, NavigableRoute, Route } from './projectNavigation'
 import type { DocumentSnapshot } from './projectContexts/transport'
@@ -153,7 +153,6 @@ export default function AppFrame({
   const [tabBarSlot, setTabBarSlot] = useState<HTMLDivElement | null>(null)
   const [tabRingSlot, setTabRingSlot] = useState<HTMLSpanElement | null>(null)
   const [chatColumn, setChatColumn] = useState<HTMLDivElement | null>(null)
-  const tabs = useOpenDocumentTabs()
   const { projects, refreshProjects, branches, addSources, ingestingSources, ingestions } = useProjectContexts()
   useShiftWheelHorizontalScroll()
 
@@ -262,80 +261,11 @@ export default function AppFrame({
     [openDocument, opening, route, tabBarSlot, tabRingSlot, onNavigate, onRefreshDocument],
   )
 
-  // Keeps open tabs in sync with routes reached other than a tab-strip or
-  // rail click — a deep link, browser back/forward, or the Project Context
-  // page's own document list.
-  useEffect(() => {
-    if (route.kind !== 'document' || !workspace || opening ||
-      workspace.projectContextId !== route.projectContextId ||
-      workspace.sourceDocumentId !== route.sourceDocumentId) return
-    if (
-      tabs.activeSourceDocumentIdFor(route.projectContextId) ===
-      route.sourceDocumentId
-    )
-      return
-    tabs.open(route.projectContextId, route.sourceDocumentId, workspace.filename)
-    // `tabs` itself is a fresh object every render; its individual functions
-    // are the stable (useCallback) identities this effect actually depends on.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, workspace, opening, tabs.activeSourceDocumentIdFor, tabs.open])
-
-  function isRoutedDocument(projectContextId: string, sourceDocumentId: string) {
-    return (
-      route.kind === 'document' &&
-      route.projectContextId === projectContextId &&
-      route.sourceDocumentId === sourceDocumentId
-    )
-  }
-
-  function openSourceDocument(
-    projectContextId: string,
-    sourceDocumentId: string,
-    name: string,
-  ) {
-    tabs.open(projectContextId, sourceDocumentId, name)
-    if (!isRoutedDocument(projectContextId, sourceDocumentId))
-      onNavigate({ kind: 'document', projectContextId, sourceDocumentId })
-  }
-
-  function activateTab(sourceDocumentId: string) {
-    if (!routedProjectContextId) return
-    tabs.activate(routedProjectContextId, sourceDocumentId)
-    if (!isRoutedDocument(routedProjectContextId, sourceDocumentId))
-      onNavigate({
-        kind: 'document',
-        projectContextId: routedProjectContextId,
-        sourceDocumentId,
-      })
-  }
-
-  function closeTab(sourceDocumentId: string) {
-    if (!routedProjectContextId) return
-    const nextActiveSourceDocumentId = tabs.close(
-      routedProjectContextId,
-      sourceDocumentId,
-    )
-    if (!isRoutedDocument(routedProjectContextId, sourceDocumentId)) return
-    if (nextActiveSourceDocumentId)
-      onNavigate({
-        kind: 'document',
-        projectContextId: routedProjectContextId,
-        sourceDocumentId: nextActiveSourceDocumentId,
-      })
-    else
-      onNavigate({
-        kind: 'project',
-        projectContextId: routedProjectContextId,
-        tab: 'sources',
-      })
-  }
-
-  const openProjectTabs = routedProjectContextId
-    ? tabs.tabsFor(routedProjectContextId)
-    : []
-  const activeTabSourceDocumentId = routedProjectContextId
-    ? tabs.activeSourceDocumentIdFor(routedProjectContextId)
-    : null
+  const { openSourceDocument, tabBar } = useDocumentNavigation(
+    route, onNavigate,
+    !opening && route.kind === 'document' && workspace?.projectContextId === route.projectContextId &&
+      workspace.sourceDocumentId === route.sourceDocumentId ? workspace.filename : undefined,
+  )
   const activeProjectName =
     projects.find(
       (project) => project.projectContextId === routedProjectContextId,
@@ -403,27 +333,11 @@ export default function AppFrame({
           }}
         />
       )}
-      tabs={routedProjectContextId && openProjectTabs.length > 0
+      tabs={routedProjectContextId && tabBar
         ? (narrowNavToggle) => (
           <DocumentTabBar
+            {...tabBar}
             projectName={activeProjectName}
-            tabs={openProjectTabs}
-            activeSourceDocumentId={activeTabSourceDocumentId}
-            onActivate={activateTab}
-            onClose={closeTab}
-            onNavigateProject={() =>
-              onNavigate({
-                kind: 'project',
-                projectContextId: routedProjectContextId,
-                // Opened via the Schemas tab's document picker: back should
-                // return there, so picking a different document stays a
-                // one-click round trip instead of also re-selecting the tab.
-                tab:
-                  route.kind === 'document' && route.fromSchemaBuilder
-                    ? 'schemas'
-                    : 'sources',
-              })
-            }
             onBackToBatch={
               backToBatchExtractionId
                 ? () =>
@@ -514,6 +428,7 @@ export default function AppFrame({
                 <ProjectContextPage
                   key={route.projectContextId}
                   projectContextId={route.projectContextId}
+                  activeDocumentId={tabBar?.activeSourceDocumentId}
                   resource={route}
                   onNavigate={onNavigate}
                   onOpenSourceDocument={openSourceDocument}

@@ -34,12 +34,12 @@ import {
 import { useSourceDocumentDownload } from './useSourceDocumentDownload'
 import { pendingSources, useProjectContexts } from './useProjectContexts'
 import ProjectStatus from './ProjectStatus'
-import { useOpenDocumentTabs } from '../useOpenDocumentTabs'
 import { liveIngestionLabel, parsingSummary, useNow } from './ingestionEstimate'
 import { EvaluationRoundsPanel } from './EvaluationRoundsPanel'
 
 export type ProjectContextPageProps = {
   projectContextId: string
+  activeDocumentId?: string | null
   /** The routed view. The route owns which resource tab is open, so a tab is
    * linkable, survives a refresh, and takes part in browser history. */
   resource: ProjectResource
@@ -287,6 +287,7 @@ function localStatus(source: SourceIngestionItem): string {
 
 export default function ProjectContextPage({
   projectContextId,
+  activeDocumentId,
   resource,
   onNavigate,
   onOpenSourceDocument,
@@ -603,8 +604,6 @@ export default function ProjectContextPage({
   const allSourceDocuments =
     branch?.status === 'ready' ? branch.detail.sourceDocuments : []
   // Continue opens the chat where the researcher left it: the project's open document, else its first.
-  const { activeSourceDocumentIdFor } = useOpenDocumentTabs()
-  const activeDocumentId = activeSourceDocumentIdFor(projectContextId)
   const continueDocument = allSourceDocuments.find(({ sourceDocumentId }) => sourceDocumentId === activeDocumentId)
     ?? allSourceDocuments[0] ?? null
 
