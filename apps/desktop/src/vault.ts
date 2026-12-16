@@ -116,7 +116,7 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
       throw Error(restart ? 'restart_required' : 'recovery_required')
     }
     if (method !== 'restore' && method !== 'backup' && method !== 'rollback') {
-      if (method === 'pdf' && readSelector() !== original) throw Error('invalid_archive')
+      if ((method === 'pdf' || method === 'markdown') && readSelector() !== original) throw Error('invalid_archive')
       pending++
       try {
         const value = await workspace!(method, params)

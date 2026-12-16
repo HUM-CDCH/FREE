@@ -121,6 +121,11 @@ export class Workspace {
         this.closing = false
         return null
       case 'pdf': return this.library.source(byId.parse(params).id).pdf
+      case 'markdown': {
+        const { id, page } = byId.extend({ page: version.max(2000) }).parse(params)
+        try { return this.library.markdown(id, page) }
+        catch { throw Error('invalid_source') }
+      }
       case 'review': {
         const p = pair.partial({ version: true, revision: true }).parse(params)
         return this.display(p.id, this.reviews.read(p.id, p.version, p.revision))

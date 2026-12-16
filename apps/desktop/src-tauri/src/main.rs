@@ -179,6 +179,7 @@ fn forwarded(method: &str) -> bool {
             | "weights"
             | "downloadWeights"
             | "cancelDownload"
+            | "markdown"
             | "review"
             | "keyring"
             | "addConnection"

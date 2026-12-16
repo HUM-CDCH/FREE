@@ -30,7 +30,7 @@ export function fixture(t, action) {
       hashes = {}
     mkdirSync(join(result, 'pages'), { recursive: true })
     for (let page = 1; page <= 12; page++) {
-      const body = JSON.stringify({ generation, page, complete: true, segments: [], size_pt: [300, 500], units: [] })
+      const body = JSON.stringify({ generation, page, complete: true, markdown: `${ocr ? 'OCR' : 'Text'} · ${page}`, segments: [], size_pt: [300, 500], units: [] })
       writeFileSync(join(result, 'pages', page + '.json'), body)
       hashes[page] = hash(body)
       pages[page] = { sha256: hashes[page], complete: true }

@@ -97,6 +97,13 @@ function testApp(t) {
     lib: () => lib,
   }
 }
+test('document views stop reading the prior archive when its selector changes', async (t) => {
+  const x = testApp(t)
+  x.boot()
+  writeFileSync(join(x.dir, 'selector.json'), JSON.stringify({ active: 'original' }))
+  for (const method of ['pdf', 'markdown']) await assert.rejects(x.call(method), /invalid_archive/)
+  assert.deepEqual(x.events, [])
+})
 test('local report excludes content, rejects caller input and works during recovery', async (t) => {
   const x = testApp(t)
   x.boot()

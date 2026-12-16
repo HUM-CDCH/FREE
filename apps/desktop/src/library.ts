@@ -84,43 +84,50 @@ function pdfHash(path: string, copy?: string) {
   }
 }
 
-function resultFiles(runDir: string, publishing = false) {
+type ResultSource = Pick<Source, 'runDir' | 'generation' | 'digest' | 'sha256'>
+
+function resultFiles({ runDir, generation, digest, sha256 }: ResultSource, publishing = false) {
   const result = join(runDir, 'result'), pages = join(result, 'pages')
   if (![runDir, result, pages].every(path => lstatSync(path).isDirectory()))
     throw Error('Source changed')
-  function read(path: string) {
-    if (!lstatSync(path).isFile()) throw Error('Invalid result file')
+  function read(path: string, limitMiB: number) {
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limitMiB * 1024 * 1024) throw Error('Invalid result file')
     if (publishing) flush(path)
     return readFileSync(path)
   }
-  const raw = read(join(result, 'result.json'))
-  const manifest = JSON.parse(raw.toString())
-  function readPage(n: number) {
-    if (!Number.isSafeInteger(n) || !manifest.pages[n]?.sha256) throw Error('Invalid page')
-    const bytes = read(join(pages, n + '.json'))
-    if (sha(bytes) !== manifest.pages[n].sha256) throw Error('Invalid page')
-    return bytes.toString()
-  }
-  return { result, pages, manifest, hash: sha(raw), readPage }
-}
-
-export function verify(source: Pick<Source, 'runDir' | 'generation' | 'digest' | 'sha256' | 'pdf' | 'info'>, publishing = false) {
-  const { runDir, generation, digest, sha256, pdf } = source
-  if (pdfHash(pdf) !== sha256) throw Error('Source changed')
-  const { result, pages, manifest, hash, readPage } = resultFiles(runDir, publishing)
-  const keys = Object.keys(manifest.pages).sort()
+  const decode = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  const raw = read(join(result, 'result.json'), 32)
+  const manifest = JSON.parse(decode.decode(raw)), count = manifest.page_count
   if (!generation || manifest.result_version !== 5 ||
       manifest.generation !== generation || manifest.recipe.source_sha256 !== sha256 || manifest.digest !== digest ||
-      !keys.length || keys.length > 2000 || manifest.page_count !== keys.length ||
-      readdirSync(pages).length !== keys.length) throw Error('Invalid manifest')
+      !Number.isInteger(count) || count < 1 || count > 2000) throw Error('Invalid manifest')
+  function readPage(n: number) {
+    if (!Number.isInteger(n) || n < 1 || n > count || !manifest.pages[n]?.sha256) throw Error('Invalid page')
+    const bytes = read(join(pages, n + '.json'), 128)
+    if (sha(bytes) !== manifest.pages[n].sha256) throw Error('Invalid page')
+    return decode.decode(bytes)
+  }
+  function checkedPage(n: number) {
+    const data = JSON.parse(readPage(n))
+    if (typeof data.complete !== 'boolean' || data.complete !== manifest.pages[n].complete ||
+        data.page !== n || data.generation !== generation) throw Error('Invalid page')
+    return data
+  }
+  return { result, pages, manifest, hash: sha(raw), readPage, checkedPage }
+}
+
+export function verify(source: ResultSource & Pick<Source, 'pdf' | 'info'>, publishing = false) {
+  const { runDir, digest, sha256, pdf } = source
+  if (pdfHash(pdf) !== sha256) throw Error('Source changed')
+  const { result, pages, manifest, hash, checkedPage } = resultFiles(source, publishing)
+  const keys = Object.keys(manifest.pages).sort()
+  if (manifest.page_count !== keys.length || readdirSync(pages).length !== keys.length) throw Error('Invalid manifest')
   const hashes: Record<string, string> = {}
   const incomplete: number[] = []
   for (let n = 1; n <= keys.length; n++) {
-    const page = JSON.parse(readPage(n)), entry = manifest.pages[n]
-    hashes[n] = entry.sha256
-    if (typeof page.complete !== 'boolean' || entry.complete !== page.complete ||
-        page.page !== n || page.generation !== generation) throw Error('Invalid page')
-    if (!page.complete) incomplete.push(n)
+    if (!checkedPage(n).complete) incomplete.push(n)
+    hashes[n] = manifest.pages[n].sha256
   }
   if (manifest.status !== (incomplete.length ? 'incomplete' : 'success') ||
       JSON.stringify(source.info.incompletePages ?? []) !== JSON.stringify(incomplete))
@@ -204,15 +211,26 @@ export class Library {
     if (check && verify(source) !== manifest) throw Error('Manifest changed')
     return source
   }
-  // Reviews need only the cited canonical pages. Bind each read to the original verified manifest.
-  reviewSource(inputs: Inputs) {
-    const row = this.q.db.prepare(sourceQuery + ' WHERE s.id=? AND d.projectId=?').get(inputs.sourceRevisionId, inputs.projectId)
+  // Bind selective reads to the manifest verified when this revision was published.
+  private published(id: string, inputs?: Inputs) {
+    const row = this.q.db.prepare(sourceQuery + ' WHERE s.id=?').get(id)
     const source = this.sourceRow(row)
-    if (source.generation !== inputs.generation || source.digest !== inputs.sourceDigest || source.sha256 !== inputs.sourceSha256)
-      throw Error('Source changed')
-    const { hash, readPage } = resultFiles(source.runDir)
-    if (hash !== row!.manifest) throw Error('Manifest changed')
-    return { ...source, readPage }
+    if (inputs && (source.projectId !== inputs.projectId || source.generation !== inputs.generation ||
+        source.digest !== inputs.sourceDigest || source.sha256 !== inputs.sourceSha256)) throw Error('Source changed')
+    if (![this.root, join(this.root, 'runs')].every(dir => lstatSync(dir).isDirectory())) throw Error('Unsafe archive')
+    const files = resultFiles(source)
+    if (files.hash !== row!.manifest) throw Error('Manifest changed')
+    return { source, files }
+  }
+  reviewSource(inputs: Inputs) {
+    const { source, files } = this.published(inputs.sourceRevisionId, inputs)
+    return { ...source, readPage: files.readPage }
+  }
+  markdown(id: string, page: number) {
+    const { files } = this.published(id)
+    const { markdown, complete } = files.checkedPage(page)
+    if (typeof markdown !== 'string' || !markdown.isWellFormed()) throw Error('Invalid page')
+    return { page, pageCount: files.manifest.page_count, markdown, complete }
   }
   source(id: string): Source {
     return this.sourceRow(this.q.db.prepare(sourceQuery + ' WHERE s.id=?').get(id), true)

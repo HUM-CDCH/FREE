@@ -1,4 +1,6 @@
 import { test } from 'node:test'
+import { appendFileSync } from 'node:fs'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { reading } from './reading.mts'
@@ -81,6 +83,20 @@ test('RPC strict method boundary', async (t) => {
     await assert.rejects(call(fn, {}))
   await assert.rejects(call('createProject', { name: 123 }))
   assert.deepEqual((await call('state')).projects, [])
+})
+test('Markdown reads one verified page of the requested revision after reprocessing', async (t) => {
+  const { call, id, lib } = await project(t)
+  const { runDir } = lib.source(id)
+  const current = await call('reprocess', { id, ocr: true })
+  const page = { page: 2, pageCount: 12, complete: true }
+  assert.deepEqual(await call('markdown', { id: current.id, page: 2 }), { ...page, markdown: 'OCR · 2' })
+  for (const params of [{ id, page: 0 }, { id, page: 13 }, { id, page: '1' }, { id, page: 1, path: runDir }])
+    await assert.rejects(call('markdown', params))
+  appendFileSync(join(runDir, 'result', 'pages', '1.json'), ' ')
+  await assert.rejects(call('markdown', { id, page: 1 }), /invalid_source/)
+  assert.deepEqual(await call('markdown', { id, page: 2 }), { ...page, markdown: 'Text · 2' })
+  appendFileSync(join(runDir, 'result', 'result.json'), ' ')
+  await assert.rejects(call('markdown', { id, page: 2 }), /invalid_source/)
 })
 test('visibility, isolated immutable copy, rename and delete', async (t) => {
   const { call, id, projectId, lib } = await project(t)
