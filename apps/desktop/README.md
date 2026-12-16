@@ -106,7 +106,8 @@ SHA-256 checks detect damage. Only open backups from a trusted source.
 
 Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies
 remain separate. Suspended work requires explicit resumption. After a restore,
-configure a connection and explicitly select it when resuming. An incompatible
+configure a connection and explicitly select it when resuming; switching to a
+different connection restarts extraction cleanly from the saved source. An incompatible
 archive stays locked against writes. You can restore a verified backup from
 the recovery screen without discarding the original.
 

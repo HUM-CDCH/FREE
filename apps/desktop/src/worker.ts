@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
 
-import type { Request } from './transport.ts'
+import { isUnbilledFailure, type Request } from './transport.ts'
 type Ask = (request: Request & {key:string}, signal: AbortSignal) => Promise<Packet['answers'][string]>
 type Frame = { snapshot: Packet['snapshot']; pending: (Request & {key:string})[]; done: boolean; rejected: string[] }
 const failures = new Set([
@@ -128,20 +128,36 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       answered.clear()
       await Promise.all(pending.slice(0, concurrency).map(async request => {
         const call = randomUUID()
+        let called = false
         try {
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           const ask = await authorize()
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           save(() => q.calling(cursor, call))
-          const { text, inputTokens, outputTokens } = await ask(request, abort.signal)
-          const parsed = typeof text === 'string' && JSON.parse(text)
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
-              !Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
+          called = true
+          const { text, inputTokens, outputTokens, finish } = await ask(request, abort.signal)
+          if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
               !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
             throw Error('invalid_answer')
-          replies[request.key] = { text, inputTokens, outputTokens }
+          if (finish === 'length') {
+            if (text !== '') throw Error('invalid_answer')
+            replies[request.key] = { text: '', inputTokens, outputTokens, finish: 'length' }
+          } else if (finish === undefined) {
+            const parsed = typeof text === 'string' && JSON.parse(text)
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+              throw Error('invalid_answer')
+            replies[request.key] = { text, inputTokens, outputTokens }
+          } else {
+            throw Error('invalid_answer')
+          }
           answered.set(request.key, call)
         } catch (error) {
+          if (called && isUnbilledFailure(error) && !unsaved) {
+            try {
+              const active = intent()
+              if (active && active !== 'STOP') q.answered(cursor, call)
+            } catch { /* Attempt lost its lease or became inactive. */ }
+          }
           failure ??= error instanceof SyntaxError ? 'invalid_answer' :
             error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
         }

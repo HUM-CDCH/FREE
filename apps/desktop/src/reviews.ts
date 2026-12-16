@@ -163,8 +163,11 @@ export class Reviews {
     const raw = this.q.latest(job, version)?.snapshot.values ?? []
     const values = durableValueSchema.array().parse(raw).map(value => project(value, changes.get(value.id)))
     const remaining = values.filter(v => v.processing === 'saved' && !v.correction).length
-    const finalized = !!db.prepare('SELECT 1 FROM finalization WHERE job=? AND version=? AND revision=?')
-      .get(job, version, revision)
+    const finalized = !!db.prepare(`SELECT 1 FROM finalization
+      WHERE job=? AND version=?
+        AND revision >= coalesce((SELECT max(revision) FROM correction WHERE job=? AND version<=? AND revision<=?), 0)
+        AND revision <= ?`)
+      .get(job, version, job, version, revision, revision)
     return { version, revision, values, remaining, finalized }
   }
 

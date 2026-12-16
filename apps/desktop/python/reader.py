@@ -7,7 +7,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from kei_exp.kie.extract import llm, retained
-from kei_exp.kie.extract.calls import Call
+from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.codex import CodexCounter
 from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest
 from kei_exp.kie.extract.models import Router, supports_source_batch
@@ -111,11 +111,22 @@ class Replay(CapturePlanner):
         if key in self.answered:
             reply = self.answered[key]
             try:
-                parsed = llm.parse_json(reply["text"])
+                if not isinstance(reply, dict):
+                    raise TypeError()
                 used, sent = reply["inputTokens"], reply["outputTokens"]
                 if (type(used) is not int or not 0 <= used <= counter.context_tokens - request["max_tokens"]
-                        or type(sent) is not int or not 0 <= sent <= request["max_tokens"]
-                        or not Draft202012Validator(schema).is_valid(parsed)):
+                        or type(sent) is not int or not 0 <= sent <= request["max_tokens"]):
+                    raise ValueError()
+                finish = reply.get("finish")
+                if finish == "length":
+                    if reply.get("text") != "":
+                        raise ValueError()
+                    return None, [Call(stage, record, used, sent, 0, "length", False, TRUNCATED_REPLY,
+                                       counted, counter.context_tokens, request["max_tokens"])]
+                if finish is not None:
+                    raise ValueError()
+                parsed = llm.parse_json(reply["text"])
+                if not Draft202012Validator(schema).is_valid(parsed):
                     raise ValueError()
             except (KeyError, TypeError, ValueError, RecursionError):
                 # Leave this call pending so the native reader can still publish its peers.

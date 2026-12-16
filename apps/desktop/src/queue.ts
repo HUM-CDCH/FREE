@@ -29,7 +29,7 @@ export type Packet = {
     coverage: { processingComplete: boolean; openWriteErrors?: unknown[]; pendingListRanges?: unknown[]; [key: string]: unknown }
     [key: string]: unknown
   }
-  answers: Record<string, { text: string; inputTokens: number; outputTokens: number }>
+  answers: Record<string, { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }>
 }
 type Hook = (point: 'admit' | 'snapshot' | 'commit') => void
 
@@ -350,17 +350,17 @@ export class Queue {
 
   recover() {
     this.write(() => this.db.exec(`
-      UPDATE job SET intent='PAUSE' WHERE state='queued';
+      UPDATE job SET state='paused',intent='PAUSE' WHERE state='queued';
       UPDATE job SET attempt=NULL WHERE state='complete' AND attempt IS NOT NULL;
       UPDATE job SET attempt=NULL,state=CASE intent
         WHEN 'STOP' THEN 'stopped' WHEN 'PAUSE' THEN 'paused' ELSE 'interrupted' END WHERE state='running';
     `))
   }
 
-  resume(id: string, changed?: Inputs) {
+  resume(id: string, changed?: Inputs, clearUnknown = false) {
     this.write(() => {
-      const { state, intent, inputs } = this.get(id)
-      if (!['interrupted', 'paused', 'failed'].includes(state) && !(state === 'queued' && intent === 'PAUSE'))
+      const { state, inputs } = this.get(id)
+      if (!['interrupted', 'paused', 'failed'].includes(state))
         throw Error('Cannot resume extraction')
       if (changed) {
         if (changed.sourceRevisionId !== inputs.sourceRevisionId || changed.projectId !== inputs.projectId ||
@@ -368,6 +368,8 @@ export class Queue {
           throw Error('Incompatible selection')
         this.db.prepare('INSERT INTO selection VALUES(?,?,?)').run(id, changed.selectionId, json(changed))
       }
+      if (clearUnknown === true)
+        this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
       this.db.prepare("UPDATE job SET state='queued',intent='RUN',error=NULL,selection=? WHERE id=?")
         .run(changed?.selectionId ?? inputs.selectionId, id)
     })

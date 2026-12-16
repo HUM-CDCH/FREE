@@ -7,18 +7,36 @@ import { format } from './format.ts'
 import { validateConfig, type ModelConfig } from './connections.ts'
 
 export type Request = { stage: string; system: string; user: string; schema: Record<string, unknown>; max_tokens: number }
-type Reply = { text: string; inputTokens: number; outputTokens: number }
+type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
 
-class Failure extends Error {}
-function reject(code = 'incompatible_schema'): never { throw new Failure(code) }
+class Failure extends Error {
+  readonly unbilled: boolean
+  constructor(code: string, unbilled = false) {
+    super(code)
+    this.unbilled = unbilled
+  }
+}
+function reject(code = 'incompatible_schema', unbilled = false): never { throw new Failure(code, unbilled) }
+export function isUnbilledFailure(error: unknown): boolean {
+  return error instanceof Failure && error.unbilled
+}
 
-// Scan validated JSON strings, including field names and overwritten duplicate fields.
+// Scan JSON strings, including field names, overwritten duplicate fields, and truncated strings.
 export function rejectEcho(text: string, key?: string) {
   if (!key) return
   if (text.includes(key)) reject()
   if (text.includes('\\')) {
-    for (const [literal] of text.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
-      if (literal.includes('\\') && JSON.parse(literal).includes(key)) reject()
+    for (const [, content] of text.matchAll(/"((?:[^"\\]|\\.)*)(?:"|\\?$)/gs)) {
+      if (!content.includes('\\')) continue
+      let decoded: string
+      try { decoded = JSON.parse('"' + content + '"') }
+      catch {
+        decoded = content.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (_, hex, esc) =>
+          hex ? String.fromCharCode(parseInt(hex, 16))
+            : esc === 'b' ? '\b' : esc === 'f' ? '\f' : esc === 'n' ? '\n'
+              : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc)
+      }
+      if (decoded.includes(key)) reject()
     }
   }
 }
@@ -45,17 +63,23 @@ async function http(config: ModelConfig, request: Request, signal?: AbortSignal)
   })
   if (!response.ok) {
     const body = await response.text()
-    if ([401, 403].includes(response.status)) reject('credential_rejected')
-    if (response.status === 429 || response.status >= 500) reject('provider_unavailable')
-    if (response.status === 404 || /model.{0,64}(not[_ ]found|does not exist)/i.test(body)) reject('model_not_found')
+    if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+    if (response.status === 429) reject('provider_unavailable', true)
+    if (response.status >= 500) reject('provider_unavailable')
+    if (response.status === 404) reject('model_not_found', true)
+    if (/model.{0,64}(not[_ ]found|does not exist)/i.test(body)) reject('model_not_found')
     reject()
   }
   const body = object(await response.text())
   if (body.model && body.model !== id) reject('model_not_found')
   const choice = body.choices?.[0]
-  if (body.choices?.length !== 1 || choice?.finish_reason !== 'stop' || choice.message?.refusal ||
+  const finish = choice?.finish_reason
+  if (body.choices?.length !== 1 || (finish !== 'stop' && finish !== 'length') || choice.message?.refusal ||
       choice.message?.tool_calls?.length || choice.message?.function_call) reject()
-  return { text: choice.message?.content, inputTokens: body.usage?.prompt_tokens, outputTokens: body.usage?.completion_tokens }
+  const inputTokens = body.usage?.prompt_tokens, outputTokens = body.usage?.completion_tokens
+  if (finish === 'length')
+    return { text: typeof choice.message?.content === 'string' ? choice.message.content : '', inputTokens, outputTokens, finish: 'length' }
+  return { text: choice.message?.content, inputTokens, outputTokens }
 }
 
 const disabled = [
@@ -96,8 +120,8 @@ async function codex(model: string, request: Request, cwd: string, executable: s
       const issue = error ?? p?.error ?? p?.turn?.error
       if (issue) {
         const info = issue.codexErrorInfo ?? issue.data?.codexErrorInfo
-        if (info === 'unauthorized' || id === 3) reject('credential_rejected')
-        if (info === 'modelNotFound' || /model.{0,64}(not found|does not exist)/i.test(issue.message)) reject('model_not_found')
+        if (info === 'unauthorized' || id === 3) reject('credential_rejected', true)
+        if (info === 'modelNotFound' || /model.{0,64}(not found|does not exist)/i.test(issue.message)) reject('model_not_found', true)
         if (info === 'badRequest' || /schema|format/i.test(issue.message)) reject()
         reject('provider_unavailable')
       }
@@ -114,7 +138,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
           mcp_servers = Object.fromEntries(Object.keys(c.mcp_servers ?? {}).map(id => [id, {enabled: false}]))
           send('account/read', 3, { refreshToken: false })
         } else if (id === 3) {
-          if (result?.account?.type !== 'chatgpt') reject('credential_rejected')
+          if (result?.account?.type !== 'chatgpt') reject('credential_rejected', true)
           send('thread/start', 4, {
             model, modelProvider: 'openai', allowProviderModelFallback: false, cwd, ephemeral: true, config: { ...restrictions, mcp_servers },
             approvalPolicy: 'never', sandbox: 'read-only', environments: [], selectedCapabilityRoots: [], dynamicTools: [],
@@ -122,7 +146,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
           })
         } else if (id === 4) {
           if (result?.model !== model || result.modelProvider !== 'openai' || result.thread?.modelProvider !== 'openai')
-            reject('model_not_found')
+            reject('model_not_found', true)
           if (!result.thread.id || !result.thread.ephemeral || result.instructionSources?.length ||
               result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) reject()
           thread = result.thread.id
@@ -133,7 +157,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
         continue
       }
       if ((thread && p?.threadId && p.threadId !== thread) || (turn && p?.turnId && p.turnId !== turn)) reject()
-      if (method === 'model/rerouted') reject('model_not_found')
+      if (method === 'model/rerouted') reject('model_not_found', true)
       if (method === 'thread/compacted' || method === 'hook/started' || method === 'mcpServer/startupStatus/updated') reject()
       if (method === 'item/started' || method === 'item/completed') {
         if (!['userMessage', 'agentMessage', 'reasoning'].includes(p?.item?.type)) reject()
@@ -146,7 +170,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
         return { text, inputTokens, outputTokens }
       }
     }
-    return reject(child.pid ? 'provider_unavailable' : 'credential_rejected')
+    return child.pid ? reject('provider_unavailable') : reject('credential_rejected', true)
   } finally {
     signal?.removeEventListener('abort', kill)
     lines.close()
@@ -177,6 +201,11 @@ export async function complete(config: ModelConfig, request: Request, signal?: A
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()
+    if (reply.finish === 'length') {
+      rejectEcho(reply.text, config.apiKey)
+      if (request.stage === 'probe' || request.stage === 'chat' || request.stage === 'schema') reject()
+      return { text: '', inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, finish: 'length' }
+    }
     const result = object(reply.text)
     rejectEcho(reply.text, config.apiKey)
     if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()

@@ -229,7 +229,7 @@ test('no automatic service after reopen, resume queued', (t) => {
   const { q } = fixture(t)
   const j = q.admit('r', inputs)
   q.recover()
-  assert.equal(q.get(j.id).state, 'queued')
+  assert.equal(q.get(j.id).state, 'paused')
   assert.equal(q.claim(), undefined)
   q.resume(j.id)
   assert.equal(q.claim().id, j.id)

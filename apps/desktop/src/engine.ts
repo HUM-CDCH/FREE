@@ -101,7 +101,7 @@ export class Engine {
     if (!replacement.success) throw Error('invalid_connection')
     this.q.resume(id, replacement.data && {
       ...this.q.get(id).inputs, target: replacement.data, model: replacement.data.model, selectionId: randomUUID(),
-    })
+    }, confirmedUnknown === true)
     this.schedule()
   }
 
