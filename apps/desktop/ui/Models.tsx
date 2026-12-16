@@ -1,80 +1,300 @@
 import { useState } from 'react'
 import { Button, Pill } from '../../studio/src/ui'
-import { models } from '../src/models.ts'
+import { OCR_MODEL_LABELS, OCR_MODELS, ocrModelKind, type OcrModel } from '../src/models.ts'
+import type { ComponentInventory, ComponentKind, Status } from '../src/preparation.ts'
+import { fallbackInventory, formatBytes } from './SetupWizard.tsx'
 import { call } from './native.ts'
 import { useSession } from './session.ts'
 
-const kinds = ['layout', 'ocr', 'cuda'] as const
-type Kind = typeof kinds[number]
-const labels = { layout: 'Layout', ocr: 'OCR', cuda: 'CUDA' }
-const purpose = {
-  layout: 'Docling uses Heron to read text and page layout.',
-  ocr: 'Granite Docling reads scans and missing text. OCR is optional.',
+const ORDER: readonly ComponentKind[] = ['layout', 'surya', 'ocr', 'cuda']
+
+const LABELS: Record<ComponentKind, string> = {
+  layout: 'Layout · Heron-101',
+  surya: 'OCR · Surya 2',
+  ocr: 'OCR · Granite Docling v2 2B',
+  cuda: 'CUDA',
+}
+
+const PURPOSE: Record<ComponentKind, string> = {
+  layout: 'Docling uses Heron-101 to read text and page layout.',
+  surya: 'Surya 2 reads scans and missing text locally (recommended OCR engine).',
+  ocr: 'Granite Docling v2 2B reads scans and missing text locally. OCR is optional.',
   cuda: 'Optional acceleration for layout and OCR on compatible NVIDIA GPUs. You can continue using the CPU.',
 }
 
-function size(bytes: number) {
-  if (bytes < 1e6) return bytes.toLocaleString('en-US') + ' bytes'
-  const gb = bytes >= 1e9
-  return (bytes / (gb ? 1e9 : 1e6)).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (gb ? ' GB' : ' MB')
+export function isComponentDownloading(item: ComponentInventory, preparation: Status | null | undefined): boolean {
+  if (!preparation || preparation.state !== 'downloading') return false
+  if (preparation.queue?.length) {
+    return preparation.queue.some(q => q.kind === item.kind && q.state === 'downloading')
+  }
+  return preparation.kind === item.kind
 }
 
-export default function Models() {
-  const { data: { preparation, cuda }, work } = useSession()
-  const [preview, select] = useState<{ kind: Kind; revision: string }>()
-  const choices = { ...models, cuda }
-  const active = preparation?.state === 'downloading' ? preparation : null
-  const confirm = preview && preview.revision === choices[preview.kind]?.revision ? preview : undefined
-  const selected = active?.kind ?? confirm?.kind
-  const checking = active?.kind === 'cuda' && active.bytes === active.total
+export function componentStatus(
+  item: ComponentInventory,
+  preparation: Status | null | undefined,
+): { label: string; tone: 'neutral' | 'accent' | 'success' | 'stale' } {
+  if (isComponentDownloading(item, preparation)) return { label: 'Downloading', tone: 'accent' }
+  if (item.installed) return { label: 'Installed', tone: 'success' }
+  if (item.partialBytes > 0) return { label: `Partial (${formatBytes(item.partialBytes)})`, tone: 'stale' }
+  return { label: 'Not installed', tone: 'neutral' }
+}
 
-  return <section className="space-y-3 text-compact text-ink-muted [overflow-wrap:anywhere]">
-    <p>FREE reads PDFs on this device. Downloads come from Hugging Face only when you confirm. Your PDFs stay here.</p>
-    {kinds.map(kind => {
-      const item = choices[kind]
-      if (!item || selected && selected !== kind) return null
-      const { repo, revision } = item
-      const bytes = 'size' in item ? item.size : item.files.reduce((sum, file) => sum + file.size, 0)
-      const last = preparation?.kind === kind && !selected ? preparation.state : null
-      return <section key={kind} className="space-y-2 rounded-xl border border-line bg-surface p-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-secondary font-bold text-ink">{labels[kind]}</h3>
-          <Pill>{size(bytes)}</Pill>
-          {!selected && <Button className="ml-auto" onClick={() => select({ kind, revision })}>Download {labels[kind]}</Button>}
-        </div>
-        <p>{purpose[kind]}</p>
-        {'expanded' in item && <>
-          <p>Allow {size(bytes)} for the archive and {size(item.expanded)} for installed files.</p>
-          {item.installed && !selected && <p>CUDA is installed. FREE checks it before each reading. Download again to verify or repair it.</p>}
-        </>}
-        {selected && <>
-          <p className="font-mono text-ink">{repo}</p>
-          <p>Revision <code>{revision}</code></p>
-          <p>Up to {bytes.toLocaleString('en-US')} bytes. FREE verifies and reuses local files.</p>
-          {kind === 'cuda' && <p>Confirming also installs CUDA. FREE verifies the component and tests the GPU before activation.</p>}
-        </>}
-        {last === 'failed' && <p role="alert" className="text-danger">{kind === 'cuda'
-          ? 'CUDA setup failed. You can use the CPU. Check the connection, disk space and NVIDIA driver before retrying.'
-          : 'Download failed. Check the connection and disk space before retrying.'}</p>}
-        {last === 'cancelled' && <p role="status">{kind === 'cuda' ? 'CUDA setup cancelled.' : 'Download cancelled.'}</p>}
-        {last === 'ready' && <p role="status" className="font-bold text-ink">{'installed' in item && !item.installed
-          ? 'CUDA is missing. Download it again.' : 'Download complete and verified.'}</p>}
-      </section>
-    })}
-    {active ? <>
-      {checking && <p role="status" className="font-bold text-ink">Verifying and installing CUDA. This can take several minutes.</p>}
-      <div className="flex flex-wrap items-center gap-2">
-        <progress className="min-w-0 flex-1 accent-green" aria-label={'Download ' + labels[active.kind]} value={active.bytes} max={active.total} />
-        <span>{size(active.bytes)} of {size(active.total)}</span>
-        <Button variant="outline-danger" onClick={() => work('Cancelling…', () => call('cancelDownload', {}))}>Cancel download</Button>
+export function downloadButtonLabel(item: ComponentInventory): string {
+  return item.partialBytes > 0 ? `Resume ${LABELS[item.kind]}` : `Download ${LABELS[item.kind]}`
+}
+
+export function ocrEngineOptions(inventory: readonly ComponentInventory[]) {
+  return OCR_MODELS.map(id => {
+    const kind = ocrModelKind(id)
+    const installed = inventory.some(item => item.kind === kind && item.installed)
+    return {
+      id,
+      label: installed ? OCR_MODEL_LABELS[id] : `${OCR_MODEL_LABELS[id]} (not downloaded)`,
+      installed,
+    }
+  })
+}
+
+type ModelsProps = {
+  onOpenWizard?: () => void
+  initialConfirm?: { kind: ComponentKind; revision: string }
+  initialRemoving?: ComponentKind
+  initialVerification?: Partial<Record<ComponentKind, 'valid' | 'invalid'>>
+}
+
+export default function Models({
+  onOpenWizard,
+  initialConfirm,
+  initialRemoving,
+  initialVerification,
+}: ModelsProps = {}) {
+  const { data, busy, work } = useSession()
+  const { preparation, cuda, preferences } = data
+  const inventory = data.modelInventory.length ? data.modelInventory : fallbackInventory(cuda)
+
+  const [preview, select] = useState<{ kind: ComponentKind; revision: string } | undefined>(initialConfirm)
+  const [removing, setRemoving] = useState<ComponentKind | undefined>(initialRemoving)
+  const [verified, setVerified] = useState<Partial<Record<ComponentKind, 'valid' | 'invalid'>>>(initialVerification ?? {})
+
+  const active = preparation?.state === 'downloading' ? preparation : null
+  const confirm = preview && inventory.some(item => item.kind === preview.kind && item.revision === preview.revision)
+    ? preview
+    : undefined
+  const confirmItem = confirm ? inventory.find(item => item.kind === confirm.kind) : undefined
+  const checkingCuda = active?.kind === 'cuda' && active.bytes === active.total
+  const ocrOptions = ocrEngineOptions(inventory)
+
+  return (
+    <section className="space-y-3 text-compact text-ink-muted [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 flex-1">
+          FREE reads PDFs on this device. Downloads come from Hugging Face only when you confirm. Your PDFs stay here.
+        </p>
+        {onOpenWizard && (
+          <Button type="button" size="sm" disabled={!!active || !!busy} onClick={onOpenWizard}>
+            Open setup wizard
+          </Button>
+        )}
       </div>
-    </> : confirm && <div className="flex flex-wrap justify-end gap-2">
-      <Button autoFocus onClick={() => select(undefined)}>Cancel</Button>
-      <Button variant="positive" onClick={() => work('Starting download…', async () => {
-        select(undefined)
-        await call('downloadWeights', confirm)
-      })}>Confirm download</Button>
-    </div>}
-    <p>To resume an interrupted download, choose the same component again.</p>
-  </section>
+
+      <div className="rounded-xl border border-line bg-surface p-3">
+        <label className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-semibold text-ink">Active OCR engine</span>
+          <select
+            aria-label="Active OCR engine"
+            className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
+            value={preferences.ocrModel}
+            disabled={!!busy}
+            onChange={event => {
+              const ocrModel = event.target.value as OcrModel
+              void work('Saving OCR engine…', async () => {
+                await call('setPreferences', { ocrModel })
+                return `Active OCR engine set to ${OCR_MODEL_LABELS[ocrModel]}.`
+              })
+            }}
+          >
+            {ocrOptions.map(opt => (
+              <option key={opt.id} value={opt.id}>{opt.label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      {ORDER.map(kind => {
+        const item = inventory.find(entry => entry.kind === kind)
+        if (!item) return null
+        const status = componentStatus(item, preparation)
+        const isConfirming = confirm?.kind === kind
+        const isRemoving = removing === kind
+        const verifyState = verified[kind]
+        const last = preparation?.kind === kind && !active ? preparation.state : null
+        const itemQueueLast = !active && preparation?.queue?.find(q => q.kind === kind)?.state
+
+        return (
+          <section key={kind} className="space-y-2 rounded-xl border border-line bg-surface p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-secondary font-bold text-ink">{LABELS[kind]}</h3>
+              <Pill tone={status.tone}>{status.label}</Pill>
+              <Pill>{formatBytes(item.size)}</Pill>
+              {!active && !isConfirming && !isRemoving && (
+                <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                  {!item.installed && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={!!busy}
+                      onClick={() => {
+                        setRemoving(undefined)
+                        select({ kind, revision: item.revision })
+                      }}
+                    >
+                      {downloadButtonLabel(item)}
+                    </Button>
+                  )}
+                  {item.installed && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={!!busy}
+                        onClick={() => void work(`Verifying ${LABELS[kind]}…`, async () => {
+                          const res = await call<{ kind: ComponentKind; valid: boolean }>('verifyWeights', { kind })
+                          setVerified(prev => ({ ...prev, [kind]: res.valid ? 'valid' : 'invalid' }))
+                          return res.valid ? `${LABELS[kind]} verified.` : `${LABELS[kind]} failed verification.`
+                        })}
+                      >
+                        Verify
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline-danger"
+                        disabled={!!busy}
+                        onClick={() => {
+                          select(undefined)
+                          setRemoving(kind)
+                        }}
+                      >
+                        Remove
+                      </Button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <p>{PURPOSE[kind]}</p>
+            <p className="font-mono text-ink">{item.repo}</p>
+            <p>Revision <code>{item.revision}</code></p>
+            {item.expanded && (
+              <p>Allow {formatBytes(item.size)} for the archive and {formatBytes(item.expanded)} for installed files.</p>
+            )}
+            {kind === 'cuda' && item.installed && !active && (
+              <p>CUDA is installed. FREE checks it before each reading.</p>
+            )}
+
+            {verifyState === 'valid' && (
+              <p role="status" className="font-semibold text-ink">Verification passed (SHA-256 matched).</p>
+            )}
+            {verifyState === 'invalid' && (
+              <p role="alert" className="text-danger">Verification failed. Remove and download again.</p>
+            )}
+
+            {isRemoving && !active && (
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-2">
+                <p className="mr-auto text-ink">Remove {LABELS[kind]} from this device?</p>
+                <Button type="button" size="sm" onClick={() => setRemoving(undefined)}>Cancel</Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  disabled={!!busy}
+                  onClick={() => void work(`Removing ${LABELS[kind]}…`, async () => {
+                    await call('deleteWeights', { kind })
+                    setRemoving(undefined)
+                    setVerified(prev => {
+                      const next = { ...prev }
+                      delete next[kind]
+                      return next
+                    })
+                    return `${LABELS[kind]} removed.`
+                  })}
+                >
+                  Confirm removal
+                </Button>
+              </div>
+            )}
+
+            {isConfirming && confirmItem && !active && (
+              <div className="space-y-2 border-t border-line pt-2">
+                <p>Up to {confirmItem.size.toLocaleString('en-US')} bytes. FREE verifies and reuses local files.</p>
+                {kind === 'cuda' && (
+                  <p>Confirming also installs CUDA. FREE verifies the component and tests the GPU before activation.</p>
+                )}
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button type="button" autoFocus onClick={() => select(undefined)}>Cancel</Button>
+                  <Button
+                    type="button"
+                    variant="positive"
+                    disabled={!!busy}
+                    onClick={() => void work('Starting download…', async () => {
+                      const req = confirm
+                      select(undefined)
+                      await call('downloadWeights', req)
+                    })}
+                  >
+                    Confirm download
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {(last === 'failed' || itemQueueLast === 'failed') && (
+              <p role="alert" className="text-danger">
+                {kind === 'cuda'
+                  ? 'CUDA setup failed. You can use the CPU. Check the connection, disk space and NVIDIA driver before retrying.'
+                  : 'Download failed. Check the connection and disk space before retrying.'}
+              </p>
+            )}
+            {(last === 'cancelled' || itemQueueLast === 'cancelled') && (
+              <p role="status">{kind === 'cuda' ? 'CUDA setup cancelled.' : 'Download cancelled.'}</p>
+            )}
+            {(last === 'ready' || itemQueueLast === 'ready') && (
+              <p role="status" className="font-bold text-ink">
+                {kind === 'cuda' && !item.installed ? 'CUDA is missing. Download it again.' : 'Download complete and verified.'}
+              </p>
+            )}
+          </section>
+        )
+      })}
+
+      {active && (
+        <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
+          {checkingCuda && (
+            <p role="status" className="font-bold text-ink">Verifying and installing CUDA. This can take several minutes.</p>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <progress
+              className="min-w-0 flex-1 accent-green"
+              aria-label={'Download ' + LABELS[active.kind]}
+              value={active.bytes}
+              max={active.total || 1}
+            />
+            <span>{formatBytes(active.bytes)} of {formatBytes(active.total)}</span>
+            <Button
+              type="button"
+              variant="outline-danger"
+              disabled={!!busy}
+              onClick={() => void work('Cancelling…', () => call('cancelDownload', {}))}
+            >
+              Cancel download
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <p>To resume an interrupted download, choose the same component again.</p>
+    </section>
+  )
 }

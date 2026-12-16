@@ -1,4 +1,6 @@
-import { lstatSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { constants, lstatSync, readdirSync, rmdirSync, rmSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -6,12 +8,37 @@ import { destination, download } from './download.ts'
 import { models } from './models.ts'
 
 type Install = (folder: string, spec: string, signal: AbortSignal) => Promise<void>
-type Status = {
-  kind: keyof typeof models | 'cuda'
-  state: 'downloading' | 'ready' | 'cancelled' | 'failed'
+type VerifyCuda = (folder: string, spec: string, signal: AbortSignal) => Promise<boolean>
+
+export type ComponentKind = keyof typeof models | 'cuda'
+export type QueueItemStatus = {
+  kind: ComponentKind
+  state: 'pending' | 'downloading' | 'ready' | 'cancelled' | 'failed'
   bytes: number
   total: number
 }
+export type Status = {
+  kind: ComponentKind
+  state: 'downloading' | 'ready' | 'cancelled' | 'failed'
+  bytes: number
+  total: number
+  overallBytes?: number
+  overallTotal?: number
+  queue?: QueueItemStatus[]
+}
+export type ComponentInventory = {
+  kind: ComponentKind
+  repo: string
+  revision: string
+  size: number
+  expanded?: number
+  installed: boolean
+  partialBytes: number
+  verified?: boolean
+}
+
+const allKinds = ['layout', 'ocr', 'surya', 'cuda'] as const
+const inventoryOrder = ['layout', 'surya', 'ocr', 'cuda'] as const
 
 function component(root: string, spec?: string, install?: Install) {
   if (!spec || typeof install !== 'function' || !isAbsolute(root) ||
@@ -46,14 +73,22 @@ export class Preparation {
   readonly #root: string
   readonly #transfer: typeof download
   readonly #cuda: ReturnType<typeof component>
+  readonly #verifyCuda?: VerifyCuda
   #last: Status | null = null
   #active?: AbortController
   #pending = Promise.resolve()
 
-  constructor(root: string, transfer: typeof download = download, descriptor?: string, install?: Install) {
+  constructor(
+    root: string,
+    transfer: typeof download = download,
+    descriptor?: string,
+    install?: Install,
+    verifyCuda?: VerifyCuda,
+  ) {
     this.#root = root
     this.#transfer = transfer
     this.#cuda = component(root, descriptor, install)
+    this.#verifyCuda = verifyCuda
   }
 
   get runtime() {
@@ -71,13 +106,170 @@ export class Preparation {
   }
 
   get local() { return { root: this.#root, models } }
-  read() { return this.#last && { ...this.#last } }
+  read(): Status | null {
+    if (!this.#last) return null
+    return {
+      ...this.#last,
+      ...(this.#last.queue ? { queue: this.#last.queue.map(item => ({ ...item })) } : {}),
+    }
+  }
   cancel() { this.#active?.abort() }
   finish() { return this.#pending }
 
+  private inspectModel(kind: keyof typeof models): ComponentInventory {
+    const { repo, revision, files } = models[kind]
+    const size = files.reduce((sum, file) => sum + file.size, 0)
+    let installed = false, partialBytes = 0
+    try {
+      const folder = dirname(destination(this.#root, { ...files[0], repo, revision }, false))
+      const folderStat = lstatSync(folder, { throwIfNoEntry: false })
+      if (folderStat?.isDirectory()) {
+        const expected = new Set<string>(files.map(file => file.name))
+        const nonPart = readdirSync(folder).filter(name => !name.endsWith('.part'))
+        let complete = nonPart.length === files.length && nonPart.every(name => expected.has(name))
+        for (const file of files) {
+          const path = destination(this.#root, { ...file, repo, revision }, false)
+          const st = lstatSync(path, { throwIfNoEntry: false })
+          const ok = !!(st && st.isFile() && st.nlink === 1 && st.size === file.size)
+          if (!ok) complete = false
+          if (ok) {
+            partialBytes += file.size
+          } else {
+            const pst = lstatSync(path + '.part', { throwIfNoEntry: false })
+            const fileBytes = st && st.isFile() && st.nlink === 1 ? Math.min(st.size, file.size) : 0
+            const partBytes = pst && pst.isFile() && pst.nlink === 1 ? Math.min(pst.size, file.size) : 0
+            partialBytes += Math.max(fileBytes, partBytes)
+          }
+        }
+        installed = complete
+      }
+    } catch {
+      installed = false
+      partialBytes = 0
+    }
+    return { kind, repo, revision, size, installed, partialBytes }
+  }
+
+  inventory(): ComponentInventory[] {
+    const result: ComponentInventory[] = []
+    for (const kind of inventoryOrder) {
+      if (kind === 'cuda') {
+        if (!this.#cuda) continue
+        const { repo, revision, expanded, files } = this.#cuda
+        const size = files[0].size
+        const installed = !!this.runtime
+        let partialBytes = 0
+        try {
+          const zipPath = destination(this.#root, { ...files[0], repo, revision }, false)
+          const st = lstatSync(zipPath, { throwIfNoEntry: false })
+          const pst = lstatSync(zipPath + '.part', { throwIfNoEntry: false })
+          if (installed) partialBytes = size
+          else if (st && st.isFile() && st.nlink === 1) partialBytes = Math.min(st.size, size)
+          else if (pst && pst.isFile() && pst.nlink === 1) partialBytes = Math.min(pst.size, size)
+        } catch { partialBytes = 0 }
+        result.push({ kind, repo, revision, size, expanded, installed, partialBytes })
+      } else {
+        result.push(this.inspectModel(kind))
+      }
+    }
+    return result
+  }
+
+  verify(kind: ComponentKind, signal?: AbortSignal): Promise<{ kind: ComponentKind; valid: boolean }> {
+    const choices = { ...models, cuda: this.#cuda }
+    if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
+    if (this.#active) throw Error('download_busy')
+
+    const controller = new AbortController()
+    const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
+    this.#active = controller
+
+    const run = (async (): Promise<{ kind: ComponentKind; valid: boolean }> => {
+      try {
+        combined.throwIfAborted()
+        if (kind === 'cuda') {
+          const cuda = this.#cuda!
+          const { folder, installed } = cuda.locate()
+          if (!installed) return { kind, valid: false }
+          if (this.#verifyCuda) {
+            const valid = await this.#verifyCuda(folder, cuda.spec, combined)
+            combined.throwIfAborted()
+            return { kind, valid }
+          }
+          return { kind, valid: true }
+        }
+        const { repo, revision, files } = models[kind]
+        const folder = dirname(destination(this.#root, { ...files[0], repo, revision }, false))
+        const folderStat = lstatSync(folder, { throwIfNoEntry: false })
+        if (!folderStat?.isDirectory()) return { kind, valid: false }
+        const expected = new Set<string>(files.map(file => file.name))
+        const nonPart = readdirSync(folder).filter(name => !name.endsWith('.part'))
+        if (nonPart.length !== files.length || !nonPart.every(name => expected.has(name))) return { kind, valid: false }
+        const noFollow = constants.O_NOFOLLOW ?? 0
+        for (const file of files) {
+          combined.throwIfAborted()
+          const filePath = destination(this.#root, { ...file, repo, revision }, false)
+          const lst = lstatSync(filePath, { throwIfNoEntry: false })
+          if (!lst || !lst.isFile() || lst.nlink !== 1 || lst.size !== file.size) return { kind, valid: false }
+          await using handle = await open(filePath, constants.O_RDONLY | noFollow)
+          const st = await handle.stat()
+          if (!st.isFile() || st.nlink !== 1 || st.size !== file.size || st.ino !== lst.ino || st.dev !== lst.dev)
+            return { kind, valid: false }
+          const hash = createHash('sha256')
+          const chunk = Buffer.allocUnsafe(Math.min(file.size, 1024 * 1024))
+          for (let at = 0; at < file.size;) {
+            combined.throwIfAborted()
+            const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, file.size - at), at)
+            if (!bytesRead) return { kind, valid: false }
+            hash.update(chunk.subarray(0, bytesRead))
+            at += bytesRead
+          }
+          if (hash.digest('hex') !== file.sha256) return { kind, valid: false }
+        }
+        return { kind, valid: true }
+      } catch {
+        if (combined.aborted) throw Error('cancelled')
+        return { kind, valid: false }
+      } finally {
+        if (this.#active === controller) this.#active = undefined
+      }
+    })()
+
+    this.#pending = run.then(() => {}, () => {})
+    return run
+  }
+
+  remove(kind: ComponentKind): void {
+    const choices = { ...models, cuda: this.#cuda }
+    if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
+    if (this.#active) throw Error('download_busy')
+    const choice = choices[kind]!
+    let folder: string
+    try {
+      folder = dirname(destination(this.#root, { ...choice.files[0], repo: choice.repo, revision: choice.revision }, false))
+    } catch {
+      throw Error('save_failed')
+    }
+    const stat = lstatSync(folder, { throwIfNoEntry: false })
+    if (stat && !stat.isDirectory()) throw Error('save_failed')
+    if (stat) {
+      try {
+        rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
+        const revDir = dirname(folder)
+        const revStat = lstatSync(revDir, { throwIfNoEntry: false })
+        if (revStat?.isDirectory() && readdirSync(revDir).length === 0) rmdirSync(revDir)
+      } catch {
+        throw Error('save_failed')
+      }
+    }
+    if (this.#last && (this.#last.kind === kind || this.#last.queue?.some(item => item.kind === kind))) {
+      this.#last = null
+    }
+  }
+
   start(raw: unknown) {
     const choices = { ...models, cuda: this.#cuda }
-    const kind = (['layout', 'ocr', 'cuda'] as const).find(kind =>
+    const kind = allKinds.find(kind =>
       choices[kind] && isDeepStrictEqual(raw, { kind, revision: choices[kind].revision }))
     if (!kind) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
@@ -109,6 +301,90 @@ export class Preparation {
         status.state = 'ready'
       } catch {
         status.state = signal.aborted ? 'cancelled' : 'failed'
+      } finally {
+        this.#active = undefined
+      }
+    })()
+  }
+
+  startBatch(raw: unknown) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype)
+      throw Error('invalid_request')
+    const keys = Object.keys(raw)
+    if (keys.length !== 1 || keys[0] !== 'items') throw Error('invalid_request')
+    const items = (raw as { items: unknown }).items
+    if (!Array.isArray(items) || !items.length) throw Error('invalid_request')
+
+    const choices = { ...models, cuda: this.#cuda }
+    const seen = new Set<ComponentKind>()
+    const plan = items.map(entry => {
+      const kind = allKinds.find(k =>
+        choices[k] && isDeepStrictEqual(entry, { kind: k, revision: choices[k]!.revision }))
+      if (!kind || seen.has(kind)) throw Error('invalid_request')
+      seen.add(kind)
+      const choice = choices[kind]!
+      const { repo, revision, files } = choice
+      const gpu = 'install' in choice ? choice : null
+      const assets = files.map(file => ({ ...file, repo, revision }))
+      const total = assets.reduce((sum, file) => sum + file.size, 0)
+      return { kind, gpu, assets, total }
+    })
+    if (this.#active) throw Error('download_busy')
+
+    const queue: QueueItemStatus[] = plan.map(({ kind, total }) => ({ kind, state: 'pending', bytes: 0, total }))
+    const overallTotal = queue.reduce((sum, item) => sum + item.total, 0)
+    const status: Status = {
+      kind: plan[0].kind,
+      state: 'downloading',
+      bytes: 0,
+      total: plan[0].total,
+      overallBytes: 0,
+      overallTotal,
+      queue,
+    }
+    const controller = new AbortController()
+    this.#last = status
+    this.#active = controller
+    this.#pending = (async () => {
+      const { signal } = controller
+      let index = 0
+      let completed = 0
+      try {
+        for (let i = 0; i < plan.length; i++) {
+          index = i
+          const step = plan[i]
+          const item = queue[i]
+          item.state = 'downloading'
+          status.kind = step.kind
+          status.bytes = 0
+          status.total = step.total
+          step.gpu?.locate()
+          await this.#transfer(this.#root, step.assets, signal, bytes => {
+            if (this.#active === controller && !signal.aborted &&
+                Number.isSafeInteger(bytes) && bytes > item.bytes && bytes <= step.total) {
+              item.bytes = bytes
+              status.bytes = bytes
+              status.overallBytes = completed + bytes
+            }
+          })
+          signal.throwIfAborted()
+          item.bytes = step.total
+          status.bytes = step.total
+          completed += step.total
+          status.overallBytes = completed
+          if (step.gpu) {
+            await step.gpu.install(step.gpu.locate().folder, step.gpu.spec, signal)
+            signal.throwIfAborted()
+            if (!step.gpu.locate().installed) throw Error()
+          }
+          item.state = 'ready'
+        }
+        status.state = 'ready'
+      } catch {
+        const cancelled = signal.aborted
+        queue[index].state = cancelled ? 'cancelled' : 'failed'
+        for (let j = index + 1; j < queue.length; j++) queue[j].state = 'cancelled'
+        status.state = cancelled ? 'cancelled' : 'failed'
       } finally {
         this.#active = undefined
       }

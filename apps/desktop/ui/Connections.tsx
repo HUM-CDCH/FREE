@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ConnectionField, FIELD_CLASS } from '../../studio/src/providerConfig/ConnectionField'
 import { Button, Pill } from '../../studio/src/ui'
 import type { Role, Spec, Target } from '../src/connections.ts'
+import type { CodexCatalogResult } from '../src/transport.ts'
 import { call } from './native.ts'
 import { providers, useSession } from './session.ts'
 
@@ -9,10 +10,92 @@ const roles = { chat: 'Chat', schema: 'Template suggestions', extract: 'Extracti
 const credentials = { none: 'No API key', session: 'Session only', remembered: 'System keychain', forgotten: 'Removal pending' }
 const keyProps = { type: 'password', autoComplete: 'off', spellCheck: false, maxLength: 4096, className: FIELD_CLASS }
 
-function NewConnection() {
+export type CodexCatalogState =
+  | { phase: 'loading' }
+  | { phase: 'done'; result: CodexCatalogResult }
+  | { phase: 'error' }
+
+export function resolveCodexSelection(current: string, result: CodexCatalogResult): string {
+  if (result.status !== 'ready' || !result.models.length) return ''
+  if (current && result.models.some(m => m.id === current)) return current
+  return result.models.find(m => m.isDefault)?.id ?? result.models[0].id
+}
+
+export function codexCatalogMessage(state: CodexCatalogState): { tone: 'status' | 'alert'; text: string } | null {
+  if (state.phase === 'loading') return { tone: 'status', text: 'Checking available Codex models…' }
+  if (state.phase === 'error') {
+    return { tone: 'alert', text: 'Could not read available Codex models. Check Codex CLI and click Refresh models.' }
+  }
+  const { status, models } = state.result
+  if (status === 'not_installed') {
+    return { tone: 'alert', text: 'Codex CLI was not found. Install Codex CLI, sign in with codex login, then click Refresh models.' }
+  }
+  if (status === 'unauthenticated') {
+    return { tone: 'alert', text: 'Codex CLI is not signed in. Run codex login, then click Refresh models.' }
+  }
+  if (status === 'error') {
+    return { tone: 'alert', text: 'Could not load Codex models. Check your Codex CLI session and click Refresh models.' }
+  }
+  if (!models.length) {
+    return { tone: 'status', text: 'No compatible Codex models were returned. Run codex login or click Refresh models.' }
+  }
+  return null
+}
+
+export function canSubmitConnection(
+  provider: Spec['provider'],
+  codexState: CodexCatalogState,
+  codexModel: string,
+): boolean {
+  if (provider !== 'codex-cli') return true
+  return codexState.phase === 'done' &&
+    codexState.result.status === 'ready' &&
+    codexState.result.models.some(m => m.id === codexModel)
+}
+
+export async function fetchCodexModels(
+  invoke: <T>(method: string, params?: object) => Promise<T>,
+  currentModel: string,
+): Promise<{ state: CodexCatalogState; model: string }> {
+  try {
+    const result = await invoke<CodexCatalogResult>('codexModels', {})
+    return {
+      state: { phase: 'done', result },
+      model: resolveCodexSelection(currentModel, result),
+    }
+  } catch {
+    return { state: { phase: 'error' }, model: '' }
+  }
+}
+
+export async function saveAndAssignConnection(
+  invoke: <T>(method: string, params?: object) => Promise<T>,
+  spec: Spec,
+): Promise<Target> {
+  const target = await invoke<Target>('addConnection', spec)
+  await invoke('assign', { extract: target.id })
+  return target
+}
+
+type NewConnectionProps = {
+  initialProvider?: Spec['provider']
+  initialCatalog?: CodexCatalogState
+  initialModel?: string
+}
+
+export function NewConnection({
+  initialProvider = 'codex-cli',
+  initialCatalog = { phase: 'loading' },
+  initialModel = '',
+}: NewConnectionProps = {}) {
   const { work } = useSession()
-  const [provider, setProvider] = useState<Spec['provider']>('codex-cli')
+  const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
   const [ring, setRing] = useState('checking'), [attempt, retry] = useState(0)
+  const [codexState, setCodexState] = useState<CodexCatalogState>(initialCatalog)
+  const [codexModel, setCodexModel] = useState(initialModel)
+  const [codexAttempt, setCodexAttempt] = useState(0)
+  const codexModelRef = useRef(codexModel)
+  codexModelRef.current = codexModel
   const password = useRef<HTMLInputElement>(null), remember = useRef<HTMLInputElement>(null)
   function clear() {
     if (password.current) password.current.value = ''
@@ -24,20 +107,37 @@ function NewConnection() {
     void call<string>('keyring').catch(() => 'missing').then(value => { if (current) setRing(value) })
     return () => { current = false }
   }, [provider, attempt])
+  useEffect(() => {
+    if (provider !== 'codex-cli') return
+    let current = true
+    setCodexState({ phase: 'loading' })
+    void fetchCodexModels(call, codexModelRef.current).then(({ state, model }) => {
+      if (!current) return
+      setCodexState(state)
+      setCodexModel(model)
+    })
+    return () => { current = false }
+  }, [provider, codexAttempt])
+
+  const codexLoading = codexState.phase === 'loading'
+  const codexModels = codexState.phase === 'done' && codexState.result.status === 'ready' ? codexState.result.models : []
+  const codexMessage = provider === 'codex-cli' ? codexCatalogMessage(codexState) : null
+  const submitEnabled = canSubmitConnection(provider, codexState, codexModel)
 
   return <form className="space-y-2.5" autoComplete="off" onInvalid={clear} onSubmit={event => {
     event.preventDefault()
+    if (!canSubmitConnection(provider, codexState, codexModel)) return
     const form = event.currentTarget
     const apiKey = password.current?.value || undefined
     const persist = ring === 'available' && !!remember.current?.checked
     clear()
     const fields = new FormData(form)
-    const model = String(fields.get('model')).trim(), baseUrl = fields.get('url') || undefined
+    const model = provider === 'codex-cli' ? codexModel : String(fields.get('model') ?? '').trim()
+    const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
     void work('Saving connection…', async () => {
-      const target = await call<Target>('addConnection', { provider, model, baseUrl, apiKey, remember: persist })
+      await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist })
       // form.reset() also reverts the controlled provider to the first option.
       for (const input of form.querySelectorAll<HTMLInputElement>('input[name=model], input[name=url]')) input.value = ''
-      await call('assign', { extract: target.id })
       return 'Connection saved for new extractions.'
     })
   }}>
@@ -52,12 +152,49 @@ function NewConnection() {
           {Object.entries(providers).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select>
       </ConnectionField>
-      <ConnectionField label="Model">
-        <input key={provider} className={FIELD_CLASS} name="model" placeholder="Model ID" required spellCheck={false} maxLength={256} onChange={clear} />
-      </ConnectionField>
+      {provider === 'codex-cli' ? (
+        <div className="flex items-end gap-2">
+          <div className="min-w-0 flex-1">
+            <ConnectionField label="Model">
+              <select
+                className={FIELD_CLASS}
+                name="model"
+                aria-label="Model"
+                value={codexModel}
+                onChange={event => setCodexModel(event.target.value)}
+                required
+                disabled={codexLoading || codexModels.length === 0}
+              >
+                {codexModels.length === 0 ? (
+                  <option value="">{codexLoading ? 'Loading Codex models…' : 'No models available'}</option>
+                ) : codexModels.map(m => (
+                  <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
+                ))}
+              </select>
+            </ConnectionField>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={codexLoading}
+            onClick={() => {
+              setCodexState({ phase: 'loading' })
+              setCodexAttempt(n => n + 1)
+            }}
+          >
+            Refresh models
+          </Button>
+        </div>
+      ) : (
+        <ConnectionField label="Model">
+          <input key={provider} className={FIELD_CLASS} name="model" placeholder="Model ID" required spellCheck={false} maxLength={256} onChange={clear} />
+        </ConnectionField>
+      )}
     </div>
-    {provider === 'codex-cli' ?
-      <p>Codex uses your ChatGPT account. To sign in, run <code>codex login</code>.</p> :
+    {provider === 'codex-cli' ? <>
+      {codexMessage && <p role={codexMessage.tone} className={codexMessage.tone === 'alert' ? 'text-danger' : 'text-ink-muted'}>{codexMessage.text}</p>}
+      <p>Codex uses your ChatGPT account. To sign in, run <code>codex login</code>.</p>
+    </> :
       <div key={provider} className="space-y-2.5">
         {provider === 'openai-compatible' ?
           <ConnectionField label="Base URL">
@@ -79,7 +216,7 @@ function NewConnection() {
         </div>}
       </div>}
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="submit" variant="positive">Save connection</Button>
+      <Button type="submit" variant="positive" disabled={!submitEnabled}>Save connection</Button>
       <p>Saving sets this model for new extractions.</p>
     </div>
   </form>

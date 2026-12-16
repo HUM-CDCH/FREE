@@ -5,6 +5,7 @@ import {
 } from 'node:fs'
 import { basename, join, resolve, win32 } from 'node:path'
 import type { Inputs, Queue } from './queue.ts'
+import type { OcrModel } from './models.ts'
 
 export type Project = { id: string; name: string }
 export type Source = {
@@ -12,7 +13,7 @@ export type Source = {
   generation: string; digest: string; info: Record<string, unknown>; runDir: string; pdf: string
 }
 export type Schema = { id: string; projectId: string; definition: unknown; approved: boolean }
-export type Parse = (pdf: string, runDir: string, ocr: boolean) =>
+export type Parse = (pdf: string, runDir: string, ocr: boolean, ocrModel?: OcrModel) =>
   Promise<{ generation: string; digest: string; [key: string]: unknown }>
 
 export const tables = `
@@ -240,15 +241,15 @@ export class Library {
       SELECT max(ordinal) FROM source_revision WHERE documentId=d.id) ORDER BY d.rowid`)
       .all(projectId).map(row => this.sourceRow(row))
   }
-  importPDF(projectId: string, path: string, ocr = false): Promise<Source> {
-    return this.ingest(projectId, path, ocr)
+  importPDF(projectId: string, path: string, ocr = false, ocrModel?: OcrModel): Promise<Source> {
+    return this.ingest(projectId, path, ocr, undefined, ocrModel)
   }
-  reprocess(sourceRevisionId: string, ocr: boolean): Promise<Source> {
+  reprocess(sourceRevisionId: string, ocr: boolean, ocrModel?: OcrModel): Promise<Source> {
     const prior = this.source(sourceRevisionId)
-    return this.ingest(prior.projectId, prior.pdf, ocr, prior)
+    return this.ingest(prior.projectId, prior.pdf, ocr, prior, ocrModel)
   }
 
-  private async ingest(projectId: string, path: string, ocr: boolean, prior?: Source): Promise<Source> {
+  private async ingest(projectId: string, path: string, ocr: boolean, prior?: Source, ocrModel?: OcrModel): Promise<Source> {
     const { db } = this.q
     if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
     const name = prior?.name ?? basename(path)
@@ -265,7 +266,7 @@ export class Library {
       const existing = current()
       if (existing) return this.sourceRow(existing, true)
       mkdirSync(run)
-      const info = await this.parse(copy, run, ocr)
+      const info = await this.parse(copy, run, ocr, ocrModel)
       const concurrent = current()
       if (concurrent) return this.sourceRow(concurrent, true)
       const { generation, digest } = info

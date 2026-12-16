@@ -19,15 +19,19 @@ pnpm desktop
 Studio and Desktop compile the same React views. The local build includes fonts
 and assets for offline use. The Studio development packages are build inputs only.
 
+On a fresh archive, the **Easy setup: PDF parsing models** wizard opens automatically so
+you can choose and download local PDF parsing models before getting started (or skip it
+and return later via **Local archive → Setup wizard** or **PDF models → Open setup wizard**).
 Choose **Create your first project** to begin locally, or **Configure Codex** to open
 the connection settings. Import a PDF and create an Article or Unified Catalog template.
-Select a connection before testing a sample. Choose a model ID available to
-your provider. Codex uses the signed-in local CLI. Sign in with
-`codex login` if necessary. **Configure models** also accepts OpenAI and an
-OpenAI-compatible Chat Completions endpoint with a manual model ID. Use HTTPS
-for a remote key. The server must support structured JSON, token usage and the
-requested model ID. There is no model discovery or tokenizer endpoint requirement.
-Set the three role selectors separately or select **Use for all**.
+Select a connection before testing a sample. Codex uses the signed-in local CLI
+(sign in with `codex login` if necessary) and populates the **Model** dropdown
+dynamically from available Codex models; use **Refresh models** to reload the list.
+**Configure models** also accepts OpenAI and an OpenAI-compatible Chat Completions
+endpoint with a manual model ID. Use HTTPS for a remote key. The server must support
+structured JSON, token usage and the requested model ID; OpenAI-compatible endpoints have
+no model discovery or tokenizer endpoint requirement. Set the three role selectors
+separately or select **Use for all**.
 
 Keys are session-only by default. **Remember in system keychain** uses the OS keychain and is
 disabled when persistent storage is unavailable. Re-enter a session key for
@@ -65,23 +69,36 @@ Open the results and decisions header to read or export an earlier version.
 
 ## PDF models and offline work
 
-Open **PDF models** in a project. **Download Layout** offers
-[Heron](https://huggingface.co/docling-project/docling-layout-heron-101)
-(307 MB). **Download OCR** offers
-[Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
-(5.38 GB). Check the source, revision and size, then confirm each download.
-Repeat that action to resume an interrupted transfer. FREE verifies SHA-256
-against the bundled list before using these files. Weights live beside the
-archive, outside backups. A compatible existing Docling or Hugging Face cache
-also works. The reader itself runs offline.
+Use the **Setup wizard** (**Local archive → Setup wizard** or **PDF models → Open setup
+wizard**) to select and download local PDF parsing models in one batch, or open
+**PDF models** in a project to manage each component individually:
 
-Select **Local OCR** for scans. If it is off, FREE identifies unread pages.
-Choose **Read with OCR** to create a new source revision. Earlier jobs keep
-their own PDF and evidence. **PDF reading details** shows the recorded model,
-version, device and reason for CPU fallback. A compatible accelerator is used
-only if the installed runtime supports it.
+- **Layout · Heron-101**: [Heron](https://huggingface.co/docling-project/docling-layout-heron-101)
+  (307 MB), required for local PDF reading.
+- **OCR · Surya 2**: [Surya 2](https://huggingface.co/datalab-to/surya-ocr-2)
+  (1.37 GB), the default local OCR engine for scanned pages and missing text.
+- **OCR · Granite Docling v2 2B**: [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
+  (5.38 GB), an alternative local OCR engine.
 
-**Download CUDA** appears only on Windows and Linux x64 builds that include
+Check the source, revision and size, then confirm each download. Repeat a download
+(or use **Resume** / **Retry remaining**) to resume an interrupted transfer. In
+**PDF models**, installed components can be checked on demand with **Verify** or
+deleted with **Remove**, and **Active OCR engine** sets the default OCR model
+(**Surya 2** or **Granite Docling v2 2B**). FREE verifies SHA-256 against the
+bundled list before using these files. Weights live beside the archive, outside
+backups. A compatible existing Docling or Hugging Face cache also works. The
+reader itself runs offline.
+
+Select **Local OCR** for scans and choose the **OCR model** if you want to override
+the active default for that import or reprocess. If **Local OCR** is off, FREE
+identifies unread pages. Choose **Read with OCR** to create a new source revision
+using the active OCR engine. Earlier jobs keep their own PDF and evidence.
+**PDF reading details** shows the recorded model, version, device and reason for
+CPU fallback. A compatible accelerator is used only if the installed runtime
+supports it.
+
+Optional **CUDA** acceleration (**Download CUDA** in **PDF models**, or selectable
+in the **Setup wizard**) appears only on Windows and Linux x64 builds that include
 a verified offer. Confirm the download after checking both the compressed
 and installed sizes. FREE checks the files and tests the device before use.
 If installation fails, CPU reading remains available. Check free space and

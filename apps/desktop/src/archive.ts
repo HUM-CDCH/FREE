@@ -14,10 +14,16 @@ import { tables as reviews } from './reviews.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
+export const preferencesDdl = `
+CREATE TABLE IF NOT EXISTS preference(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL CHECK(json_valid(value))
+) STRICT;`
+
 // Compare the declared version against its complete schema, including indexes and triggers.
 function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2) throw new ArchiveError('unsupported_version')
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3) throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
     "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type<>'table' OR name NOT IN ('sqlite_stat1','sqlite_stat4') ORDER BY type,name"
@@ -28,7 +34,8 @@ function catalog(db: DatabaseSync, opening = false) {
   try {
     if (!opening || initialized || version !== 0) {
       expected.exec(queue + library)
-      if (version === 2) expected.exec(advice)
+      if (version === 2 || version === 3) expected.exec(advice)
+      if (version === 3) expected.exec(preferencesDdl)
       if (hasConnections) expected.exec(connections)
       if (actual.some(row => row.name === 'correction')) expected.exec(reviews)
     }
@@ -50,7 +57,7 @@ function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
         !/^[a-f0-9]{64}$/.test(String(row.sha256))) invalid()
   }
   // Only moves and upgrades scan history. A unique (job,version) and these bounds prove contiguity.
-  if (!opening || version !== 2) {
+  if (!opening || version !== 3) {
     if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok' ||
         db.prepare('PRAGMA foreign_key_check').get()) invalid()
     if (initialized && db.prepare(`SELECT 1 FROM job j LEFT JOIN checkpoint c ON c.job=j.id GROUP BY j.id
@@ -147,18 +154,18 @@ export function migrate(db: DatabaseSync) {
         const dir = join(root, name), stat = lstatSync(dir, { throwIfNoEntry: false })
         if (stat && (!stat.isDirectory() || !initialized && readdirSync(dir).length)) invalid()
       }
-      if (version !== 2) assets(rows, root)
+      if (version !== 3) assets(rows, root)
     }
-    if (version === 2) return
+    if (version === 3) return
     // Queue does not own the writer yet. Publish the entire schema and version together.
     try {
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
       if (!initialized) db.exec(queue + library)
-      db.exec(advice)
-      db.exec('PRAGMA user_version=2')
+      db.exec(advice + preferencesDdl)
+      db.exec('PRAGMA user_version=3')
       // Check the actual result even if SQLite ignored a statement without reporting an error.
-      if (catalog(db).version !== 2) invalid()
+      if (catalog(db).version !== 3) invalid()
       db.exec('COMMIT')
       if (db.isTransaction) invalid()
     } finally { if (db.isTransaction) db.exec('ROLLBACK') }

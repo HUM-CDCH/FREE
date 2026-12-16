@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom'
 import Inspector from './Inspector.tsx'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import Advice from './Advice.tsx'
-import Models from './Models.tsx'
+import Models, { ocrEngineOptions } from './Models.tsx'
+import SetupWizard from './SetupWizard.tsx'
 import Editor from './Editor.tsx'
 import Template from './Template.tsx'
+import type { OcrModel } from '../src/models.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
@@ -117,6 +119,23 @@ export function consentState(
   return { target, changed, unknown, canSwitch, canConfirm, resumeTarget: replacement }
 }
 
+export function shouldAutoOpenWizard(
+  data: WorkspaceState | undefined,
+  archive: Status | undefined,
+  wizardDismissed: boolean,
+): boolean {
+  return !!data?.preferences.wizardNeeded && !archive?.recovery && !archive?.restart && !wizardDismissed
+}
+
+export function syncOcrPreference(
+  currentOcr: OcrModel,
+  prevPrefOcr: OcrModel,
+  nextPrefOcr: OcrModel,
+): { ocrModel: OcrModel; prefOcr: OcrModel } {
+  if (nextPrefOcr !== prevPrefOcr) return { ocrModel: nextPrefOcr, prefOcr: nextPrefOcr }
+  return { ocrModel: currentOcr, prefOcr: prevPrefOcr }
+}
+
 export function bindDrop(
   subscribe: (receive: (files: Ticket[]) => void) => Promise<void>,
   onFiles: (files: Ticket[]) => void,
@@ -169,7 +188,7 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
   </Dialog>
 }
 
-function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, column }: {
+function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, onOpenWizard, column }: {
   column: HTMLElement | null
   projectId: string
   activeDocumentId: string | null
@@ -177,6 +196,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   jobId: string
   select: (source: string, job?: string) => void
   onHome: () => void
+  onOpenWizard?: () => void
 }) {
   const { data, busy, error, work } = useSession()
   const { jobs, schemas, sources, preparation } = data
@@ -186,6 +206,13 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   const [selection] = useState(createSelectionChannel)
   const [schemaId, setSchema] = useState('')
   const [ocr, setOcr] = useState(false)
+  const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
+  const prevPrefOcr = useRef<OcrModel>(data.preferences.ocrModel)
+  useEffect(() => {
+    const synced = syncOcrPreference(ocrModel, prevPrefOcr.current, data.preferences.ocrModel)
+    prevPrefOcr.current = synced.prefOcr
+    if (synced.ocrModel !== ocrModel) setOcrModel(synced.ocrModel)
+  }, [data.preferences.ocrModel, ocrModel])
   const [dialog, open] = useState<BoardDialog>()
   const [evidence, setEvidence] = useState<{ jobId: string; mark: Mark }>()
   const close = () => open(undefined)
@@ -216,12 +243,12 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
     work('Importing PDFs…', async () => {
       const picked = files ?? await call<Ticket[]>('choosePDF')
       if (!picked.length) return
-      await call('weights', { ocr })
+      await call('weights', { ocr, ocrModel })
       const failures = []
       let first = ''
       for (const { ticket, name } of picked) {
         try {
-          const saved = await call<{ id: string }>('importPDF', { projectId, ticket, ocr })
+          const saved = await call<{ id: string }>('importPDF', { projectId, ticket, ocr, ocrModel })
           first ||= saved.id
         } catch (reason) { failures.push(name + ' · ' + explain(reason)) }
       }
@@ -262,10 +289,10 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   const controls = job ? jobControls(job) : undefined
   const blocked = !source || !definition?.recordScope || unavailable(source.id)
   const admitDisabled = !!busy || !target || blocked
-  function reprocess(id: string, useOcr: boolean) {
+  function reprocess(id: string, useOcr: boolean, selectedOcr: OcrModel = ocrModel) {
     work('Reading PDF…', async () => {
-      await call('weights', { ocr: useOcr })
-      const saved = await call<{ id: string }>('reprocess', { id, ocr: useOcr })
+      await call('weights', { ocr: useOcr, ocrModel: selectedOcr })
+      const saved = await call<{ id: string }>('reprocess', { id, ocr: useOcr, ocrModel: selectedOcr })
       close()
       if (sourceId) select(saved.id)
     })
@@ -275,9 +302,26 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   const template = <Template schema={schema} source={source} select={setSchema} create={() => edit()}
     edit={edit} chat={() => sourceId ? show('chat') : open({ kind: 'chat' })} approve={approve}
     admit={admit} reprocess={reprocess} unavailable={unavailable}/>
-  const localOcr = <label className="flex cursor-pointer items-center gap-1.5">
-    <input type="checkbox" className="accent-accent" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR
-  </label>
+  const ocrOptions = ocrEngineOptions(data.modelInventory)
+  const localOcr = (
+    <div className="flex flex-wrap items-center gap-2">
+      <label className="flex cursor-pointer items-center gap-1.5">
+        <input type="checkbox" className="accent-accent" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR
+      </label>
+      {ocr && (
+        <select
+          aria-label="OCR model"
+          className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
+          value={ocrModel}
+          onChange={event => setOcrModel(event.target.value as OcrModel)}
+        >
+          {ocrOptions.map(opt => (
+            <option key={opt.id} value={opt.id}>{opt.label}</option>
+          ))}
+        </select>
+      )}
+    </div>
+  )
   function runs(entries: JobSummary[]) {
     return (
         <nav aria-label="Extractions" className="mt-3 divide-y divide-line">
@@ -363,7 +407,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
         </Panel>
       </ModalDialog>
     )}
-    {dialog?.kind === 'models' && <Dialog title="PDF models" close={close}><Models/></Dialog>}
+    {dialog?.kind === 'models' && <Dialog title="PDF models" close={close}><Models onOpenWizard={onOpenWizard ? () => { close(); onOpenWizard() } : undefined}/></Dialog>}
     {dialog?.kind === 'reprocess' && <Dialog title="Reprocess PDF" close={close}
       confirm={{ label: 'Reprocess', run: () => reprocess(dialog.id, ocr) }}>
       <p>Read the local copy of {sources.find(s => s.id === dialog.id)?.name} again. Previous extractions will keep their original sources.</p>
@@ -389,6 +433,8 @@ export default function App() {
   const [documentId, setDocument] = useState('')
   const [jobId, setJob] = useState('')
   const [dialog, open] = useState<'connections' | 'archive'>()
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [wizardDismissed, setWizardDismissed] = useState(false)
   const [column, setColumn] = useState<HTMLDivElement | null>(null)
   const [archive, setArchive] = useState<Status>()
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
@@ -447,9 +493,12 @@ export default function App() {
     open(undefined); setError(''); setNotice('')
   }
   const connect = () => { setError(''); setNotice(''); open('connections') }
+  const openWizard = () => { setError(''); setNotice(''); setWizardOpen(true) }
+  const showWizard = wizardOpen || shouldAutoOpenWizard(data, archive, wizardDismissed)
   const settings = (
     <ProfileMenu label="Local archive" description="Desktop actions" displayName="Local archive">
       <Button onClick={connect}>Configure models</Button>
+      <Button disabled={!!busy} onClick={openWizard}>Setup wizard</Button>
       <Button disabled={!!busy} onClick={() => open('archive')}>Backup &amp; updates</Button>
       <Button onClick={() => void call('exit').catch(e => setError(explain(e)))}>Quit FREE</Button>
     </ProfileMenu>
@@ -465,14 +514,16 @@ export default function App() {
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
         projectId={project.id} sourceId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
+        onOpenWizard={openWizard}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>
     </div>
-    {!dialog && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
+    {!dialog && !showWizard && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
       <Toast message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
         action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }}/>
     </div>}
     {dialog === 'archive' && panel}
     {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections/></Dialog>}
+    {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }}/>}
   </Session.Provider>
 }

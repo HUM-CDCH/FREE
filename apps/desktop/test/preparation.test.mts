@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
-import { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { models } from '../src/models.ts'
+import { dirname, join, resolve } from 'node:path'
+import { OCR_MODELS, OCR_MODEL_LABELS, models, ocrModelKind } from '../src/models.ts'
 import { Preparation } from '../src/preparation.ts'
 const root = resolve('private-models')
 const layout = { kind: 'layout', revision: models.layout.revision }
 const ocr = { kind: 'ocr', revision: models.ocr.revision }
+const surya = { kind: 'surya', revision: models.surya.revision }
 const bytes = (kind) => models[kind].files.reduce((s, f) => s + f.size, 0)
 
 for (const raw of [
@@ -46,11 +58,11 @@ test('no startup work, fixed manifest, snapshots contain only safe transfer coun
   assert.equal(p.read(), null)
   const local = p.local
   assert.equal(local.root, root)
-  for (const k of ['layout', 'ocr']) assert.deepEqual(local.models[k], models[k])
+  for (const k of ['layout', 'ocr', 'surya']) assert.deepEqual(local.models[k], models[k])
   p.cancel()
   await p.finish()
   assert.equal(log.length, 0)
-  for (const request of [layout, ocr]) {
+  for (const request of [layout, ocr, surya]) {
     const { kind } = request
     const payload = { ...request }
     p.start(payload)
@@ -69,7 +81,7 @@ test('no startup work, fixed manifest, snapshots contain only safe transfer coun
     result.bytes = 0
     assert.equal(p.read().bytes, bytes(kind))
   }
-  assert.equal(log.length, 2)
+  assert.equal(log.length, 3)
 })
 test('concurrent starts, ordered progress, stale callbacks, release after cancellation', async () => {
   const active = []
@@ -240,3 +252,226 @@ test(
     assert.equal(restart.runtime, null)
   },
 )
+
+test('models.surya manifest and OCR model helpers are valid', () => {
+  assert.deepEqual(OCR_MODELS, ['surya', 'granite_docling_v2_2b'])
+  assert.equal(OCR_MODEL_LABELS.surya, 'Surya 2')
+  assert.equal(OCR_MODEL_LABELS.granite_docling_v2_2b, 'Granite Docling v2 2B')
+  assert.equal(ocrModelKind('surya'), 'surya')
+  assert.equal(ocrModelKind('granite_docling_v2_2b'), 'ocr')
+  assert.equal(models.surya.repo, 'datalab-to/surya-ocr-2')
+  assert.match(models.surya.revision, /^[a-f0-9]{40}$/)
+  assert.equal(models.surya.files.length, 9)
+  for (const file of models.surya.files) {
+    assert.ok(Number.isSafeInteger(file.size) && file.size > 0)
+    assert.match(file.sha256, /^[a-f0-9]{64}$/)
+  }
+})
+
+test('Preparation.inventory detects missing, partial, complete, extra, and symlinked files', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-inv-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const p = new Preparation(dir)
+  const initial = p.inventory()
+  assert.deepEqual(
+    initial.map((i) => [i.kind, i.installed, i.partialBytes]),
+    [
+      ['layout', false, 0],
+      ['surya', false, 0],
+      ['ocr', false, 0],
+    ],
+  )
+  const folder = join(dir, models.layout.revision, models.layout.repo.replace('/', '--'))
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, 'config.json.part'), Buffer.alloc(500))
+  let inv = p.inventory().find((i) => i.kind === 'layout')
+  assert.equal(inv.installed, false)
+  assert.equal(inv.partialBytes, 500)
+
+  for (const file of models.layout.files) {
+    const fp = join(folder, file.name)
+    writeFileSync(fp, '')
+    truncateSync(fp, file.size)
+  }
+  inv = p.inventory().find((i) => i.kind === 'layout')
+  assert.equal(inv.installed, true)
+  assert.equal(inv.partialBytes, bytes('layout'))
+
+  writeFileSync(join(folder, 'unexpected.txt'), 'x')
+  inv = p.inventory().find((i) => i.kind === 'layout')
+  assert.equal(inv.installed, false)
+  unlinkSync(join(folder, 'unexpected.txt'))
+
+  const outside = join(dir, 'outside')
+  mkdirSync(outside)
+  const hardTarget = join(outside, 'config.json')
+  writeFileSync(hardTarget, Buffer.alloc(models.layout.files[0].size))
+  unlinkSync(join(folder, 'config.json'))
+  linkSync(hardTarget, join(folder, 'config.json'))
+  inv = p.inventory().find((i) => i.kind === 'layout')
+  assert.equal(inv.installed, false)
+
+  try {
+    unlinkSync(join(folder, 'config.json'))
+    symlinkSync(hardTarget, join(folder, 'config.json'), 'file')
+    inv = p.inventory().find((i) => i.kind === 'layout')
+    assert.equal(inv.installed, false)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'EPERM') throw err
+  }
+
+  const suryaFolder = join(dir, models.surya.revision, models.surya.repo.replace('/', '--'))
+  mkdirSync(dirname(suryaFolder), { recursive: true })
+  symlinkSync(outside, suryaFolder, 'junction')
+  inv = p.inventory().find((i) => i.kind === 'surya')
+  assert.equal(inv.installed, false)
+  assert.equal(inv.partialBytes, 0)
+})
+
+test('Preparation.verify detects missing/corrupt snapshots and CUDA verification', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-ver-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const descriptor = JSON.stringify(spec)
+  let cudaValid = true
+  const p = new Preparation(
+    dir,
+    async () => {},
+    descriptor,
+    async () => {},
+    async () => cudaValid,
+  )
+  assert.throws(() => p.verify('unknown' as never), /invalid_request/)
+  assert.deepEqual(await p.verify('layout'), { kind: 'layout', valid: false })
+  const folder = join(dir, models.layout.revision, models.layout.repo.replace('/', '--'))
+  mkdirSync(folder, { recursive: true })
+  for (const file of models.layout.files) {
+    const fp = join(folder, file.name)
+    writeFileSync(fp, '')
+    truncateSync(fp, file.size)
+  }
+  assert.deepEqual(await p.verify('layout'), { kind: 'layout', valid: false })
+
+  if (process.arch === 'x64' && ['win32', 'linux'].includes(process.platform)) {
+    assert.deepEqual(await p.verify('cuda'), { kind: 'cuda', valid: false })
+    const site = join(dir, spec.revision, 'example--component', spec.tree)
+    mkdirSync(site, { recursive: true })
+    assert.deepEqual(await p.verify('cuda'), { kind: 'cuda', valid: true })
+    cudaValid = false
+    assert.deepEqual(await p.verify('cuda'), { kind: 'cuda', valid: false })
+  }
+})
+
+test('Preparation.startBatch validates, runs sequentially, handles cancel and failure', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-batch-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const bad of [
+    null,
+    {},
+    { items: [] },
+    { items: [layout, layout] },
+    { items: [layout], kind: 'layout' },
+    { items: [{ kind: 'layout', revision: '0'.repeat(40) }] },
+    JSON.parse('{"items":[{"kind":"layout","revision":"' + layout.revision + '"}],"__proto__":{}}'),
+  ]) {
+    const p = new Preparation(dir, async () => {})
+    assert.throws(() => p.startBatch(bad), /invalid_request/)
+  }
+
+  const runs = []
+  let failSecond = false
+  let holdSecond = false
+  let releaseSecond
+  const p = new Preparation(dir, async (_root, files, signal, progress) => {
+    runs.push(files[0].repo)
+    const size = files.reduce((s, f) => s + f.size, 0)
+    if (runs.length === 2 && holdSecond) {
+      progress(100)
+      await new Promise((resolve, reject) => {
+        releaseSecond = resolve
+        signal.addEventListener('abort', () => reject(Error('aborted')), { once: true })
+      })
+    }
+    if (runs.length === 2 && failSecond) throw Error('boom')
+    progress(size)
+  })
+  p.startBatch({ items: [layout, surya] })
+  assert.throws(() => p.startBatch({ items: [layout] }), /download_busy/)
+  await p.finish()
+  assert.deepEqual(runs, [models.layout.repo, models.surya.repo])
+  const total = bytes('layout') + bytes('surya')
+  assert.deepEqual(p.read(), {
+    kind: 'surya',
+    state: 'ready',
+    bytes: bytes('surya'),
+    total: bytes('surya'),
+    overallBytes: total,
+    overallTotal: total,
+    queue: [
+      { kind: 'layout', state: 'ready', bytes: bytes('layout'), total: bytes('layout') },
+      { kind: 'surya', state: 'ready', bytes: bytes('surya'), total: bytes('surya') },
+    ],
+  })
+
+  runs.length = 0
+  failSecond = true
+  p.startBatch({ items: [layout, surya, ocr] })
+  await p.finish()
+  assert.equal(p.read().state, 'failed')
+  assert.deepEqual(
+    p.read().queue.map((q) => q.state),
+    ['ready', 'failed', 'cancelled'],
+  )
+
+  runs.length = 0
+  failSecond = false
+  holdSecond = true
+  p.startBatch({ items: [layout, surya, ocr] })
+  await tick()
+  p.cancel()
+  await p.finish()
+  releaseSecond?.()
+  assert.equal(p.read().state, 'cancelled')
+  assert.deepEqual(
+    p.read().queue.map((q) => q.state),
+    ['ready', 'cancelled', 'cancelled'],
+  )
+})
+
+test('Preparation.remove deletes only target snapshot, no-ops when absent, rejects busy and symlinks', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-rm-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const p = new Preparation(
+    dir,
+    (_root, _files, signal) =>
+      new Promise((_, reject) => signal.addEventListener('abort', () => reject(Error('aborted')), { once: true })),
+  )
+  assert.throws(() => p.remove('bad' as never), /invalid_request/)
+  assert.throws(() => p.remove('cuda'), /invalid_request/)
+  p.remove('surya')
+
+  const suryaFolder = join(dir, models.surya.revision, models.surya.repo.replace('/', '--'))
+  const layoutFolder = join(dir, models.layout.revision, models.layout.repo.replace('/', '--'))
+  mkdirSync(suryaFolder, { recursive: true })
+  mkdirSync(layoutFolder, { recursive: true })
+  writeFileSync(join(suryaFolder, 'config.json.part'), 'partial')
+  writeFileSync(join(layoutFolder, 'config.json'), 'keep')
+
+  p.remove('surya')
+  assert.equal(existsSync(suryaFolder), false)
+  assert.equal(existsSync(dirname(suryaFolder)), false)
+  assert.equal(existsSync(join(layoutFolder, 'config.json')), true)
+
+  const outside = join(dir, 'outside')
+  mkdirSync(outside)
+  writeFileSync(join(outside, 'secret'), 'safe')
+  const revParent = join(dir, models.surya.revision)
+  mkdirSync(revParent, { recursive: true })
+  symlinkSync(outside, suryaFolder, 'junction')
+  assert.throws(() => p.remove('surya'), /save_failed/)
+  assert.equal(existsSync(join(outside, 'secret')), true)
+
+  p.start(layout)
+  assert.throws(() => p.remove('layout'), /download_busy/)
+  p.cancel()
+  await p.finish()
+})

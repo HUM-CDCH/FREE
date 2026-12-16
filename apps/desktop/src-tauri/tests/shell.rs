@@ -143,6 +143,11 @@ fn operations() {
         "weights",
         "downloadWeights",
         "cancelDownload",
+        "codexModels",
+        "verifyWeights",
+        "deleteWeights",
+        "setPreferences",
+        "markdown",
         "review",
         "keyring",
         "addConnection",
@@ -166,6 +171,40 @@ fn operations() {
     ] {
         assert!(forwarded(name), "{name}");
     }
+    let path = Path::new("sample.pdf");
+    let without: Import =
+        serde_json::from_value(json!({"projectId": "p1", "ocr": true, "ticket": 7})).unwrap();
+    assert_eq!(
+        without.payload(path),
+        json!({"path": "sample.pdf", "projectId": "p1", "ocr": true})
+    );
+    assert!(without.payload(path).get("ocrModel").is_none());
+
+    let null_model: Import = serde_json::from_value(
+        json!({"projectId": "p1", "ocr": false, "ticket": 8, "ocrModel": null}),
+    )
+    .unwrap();
+    assert_eq!(
+        null_model.payload(path),
+        json!({"path": "sample.pdf", "projectId": "p1", "ocr": false})
+    );
+    assert!(null_model.payload(path).get("ocrModel").is_none());
+
+    let with_model: Import = serde_json::from_value(
+        json!({"projectId": "p1", "ocr": true, "ticket": 9, "ocrModel": "surya"}),
+    )
+    .unwrap();
+    assert_eq!(
+        with_model.payload(path),
+        json!({"path": "sample.pdf", "projectId": "p1", "ocr": true, "ocrModel": "surya"})
+    );
+
+    assert!(
+        serde_json::from_value::<Import>(
+            json!({"projectId": "p1", "ocr": true, "ticket": 10, "extra": 1})
+        )
+        .is_err()
+    );
 }
 #[test]
 fn private_operations() {

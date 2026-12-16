@@ -168,6 +168,13 @@ async function boot(offline = false, recovery = false) {
     if (['warning', 'error'].includes(m.type())) log('console', m.text().slice(0, 130))
   })
   await button(recovery ? 'Restore from backup' : 'Local archive').waitFor()
+  if (!recovery) {
+    const wizard = page.getByRole('dialog', { name: 'Easy setup: PDF parsing models', exact: true })
+    if (await wizard.isVisible().catch(() => false)) {
+      await wizard.getByRole('button', { name: 'Skip for now', exact: true }).click()
+      await wizard.waitFor({ state: 'hidden' })
+    }
+  }
   log('UI ready', page.url())
 }
 async function exit() {
@@ -202,7 +209,7 @@ async function project() {
   await click('Create')
   await page.getByRole('heading', { name: 'Collezione cartografica', exact: true }).first().waitFor()
   await openDesktopAction('Configure models')
-  await page.locator('input[name="model"]').fill(model)
+  await page.locator('select[name="model"]').selectOption(model)
   await click('Save connection')
   await button('Test connection').waitFor()
   await click('Close')
@@ -301,7 +308,7 @@ async function verifyBackup() {
   mkdirSync(picked, { recursive: true })
   const original = 'Collezione cartografica'
   const originalJob = latest()
-  assert.equal(query('pragma user_version')[0].user_version, 2)
+  assert.equal(query('pragma user_version')[0].user_version, 3)
   await openDesktopAction('Backup & updates')
   const archiveDialog = page.getByRole('dialog', { name: 'Backup & updates', exact: true })
   await archiveDialog.getByRole('button', { name: 'Create backup', exact: true }).click()
@@ -379,7 +386,7 @@ async function suggestion() {
   await openDesktopAction('Configure models')
   const combo = (name) => page.getByRole('combobox', { name, exact: true })
   for (const name of [chat, schemaModel]) {
-    await page.locator('input[name="model"]').fill(name)
+    await page.locator('select[name="model"]').selectOption(name)
     await click('Save connection')
     await combo('Extraction').locator('option').filter({ hasText: name }).waitFor({ state: 'attached' })
   }
@@ -503,7 +510,7 @@ async function main() {
     await archiveDialog.getByRole('button', { name: 'Generate report', exact: true }).click()
     const report = await archiveDialog.getByRole('textbox', { name: 'Local report', exact: true }).inputValue()
     assert.match(report, /^FREE [0-9.]+\nSystem win32 x64\n/)
-    assert.match(report, /Archive ready\nSchema 2\n/)
+    assert.match(report, /Archive ready\nSchema 3\n/)
     assert(!report.includes(root))
     await archiveDialog.locator('summary').filter({ hasText: 'Updates' }).click()
     await archiveDialog.getByRole('button', { name: 'Check for updates', exact: true }).click()

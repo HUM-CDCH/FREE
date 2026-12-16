@@ -20,4 +20,31 @@ export const models = {
       { name: 'tokenizer_config.json', size: 118519, sha256: 'bd6d42822612120f084dfedaf9774a6ea66df8ad262e90ec3a0855c87cde56ca' },
     ],
   },
+  surya: {
+    repo: 'datalab-to/surya-ocr-2', revision: 'a4f629809eec889a2c4fa23e197e85b6027e4d96',
+    files: [
+      { name: 'chat_template.jinja', size: 2872, sha256: '86f17a85672e7f367b5e6c6de6f67f53ede0fba4abb3d67c583a6ef647c1aa85' },
+      { name: 'config.json', size: 2582, sha256: 'd83e969a656380a048fc53818d391771a852d488d132d7b49f87661805de84ec' },
+      { name: 'generation_config.json', size: 131, sha256: 'fcd6cd2c517d0216bac9fad71663bd5cfadc6234afbd7f52cc481299814e7f79' },
+      { name: 'model.safetensors', size: 1372368672, sha256: '5755f82a997dd0b111964fa8b31cc2daef7aeb7a706bbd17d73d6a93ef3f723e' },
+      { name: 'preprocessor_config.json', size: 482, sha256: '957eb01d1ea95341a92d543daec95857a7cbeff5803834bc0603b27ba7b41b3f' },
+      { name: 'processor_config.json', size: 1301, sha256: 'bea20de99600980eaa9022d59bc460ae8ff16e00c9655ff279c56b5390533beb' },
+      { name: 'tokenizer.json', size: 1656690, sha256: '7ecfe936390e39869c683e451974eb11d8c2d9057c42e68cd715098884809c05' },
+      { name: 'tokenizer_config.json', size: 571, sha256: 'e76647013232039c96f277961522b1043411ad235697b2ae7e4d0a6ad465b728' },
+      { name: 'video_preprocessor_config.json', size: 615, sha256: '35e8751e716b66223ad93cac50cce693be954cc36c84ee1b38248e948c5c0a10' },
+    ],
+  },
 } as const
+
+export const OCR_MODELS = ['surya', 'granite_docling_v2_2b'] as const
+export type OcrModel = (typeof OCR_MODELS)[number]
+export type ModelKind = keyof typeof models
+
+export const OCR_MODEL_LABELS: Record<OcrModel, string> = {
+  surya: 'Surya 2',
+  granite_docling_v2_2b: 'Granite Docling v2 2B',
+}
+
+export function ocrModelKind(model: OcrModel): 'ocr' | 'surya' {
+  return model === 'surya' ? 'surya' : 'ocr'
+}

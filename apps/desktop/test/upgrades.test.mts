@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { Queue } from '../src/queue.ts'
 import { Connections } from '../src/connections.ts'
-import { Advice } from '../src/advice.ts'
+import { Advice, tables as adviceTables } from '../src/advice.ts'
 import { Library } from '../src/library.ts'
 import { Reviews } from '../src/reviews.ts'
 import { fixture } from './archive.mts'
@@ -15,7 +15,10 @@ import { access } from '../src/vault.ts'
 const ver = (db) => db.prepare('PRAGMA user_version').get().user_version
 const count = (db) =>
   db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('advice','project_advice')").get().n
-for (const old of [0, 1])
+const hasPref = (db) =>
+  db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='preference'").get().n
+
+for (const old of [0, 1, 2])
   test('archive v' + old + ' pause, verify before opening, upgrade, chat, restore and rollback', async (t) => {
     let live
     t.after(() => live?.close())
@@ -41,13 +44,15 @@ for (const old of [0, 1])
       answers: {},
       snapshot: { records: [{ a: 1 }], values: [], coverage: { processingComplete: false } },
     })
+    if (old === 2) db.exec(adviceTables)
     db.exec('PRAGMA user_version=' + old)
     db.close()
     let current, history, retrieved
     const boot = () => {
       const app = access(root, (db, profile) => {
-        assert.equal(ver(db), 2)
+        assert.equal(ver(db), 3)
         assert.equal(count(db), 2)
+        assert.equal(hasPref(db), 1)
         assert.equal(db.isTransaction, false)
         current = new Queue(db)
         current.recover()
@@ -75,7 +80,8 @@ for (const old of [0, 1])
     const original = new DatabaseSync(join(safe, 'archive.sqlite'), { readOnly: true })
     try {
       assert.equal(ver(original), old)
-      assert.equal(count(original), 0)
+      assert.equal(count(original), old === 2 ? 2 : 0)
+      assert.equal(hasPref(original), 0)
     } finally {
       original.close()
     }
@@ -84,19 +90,19 @@ for (const old of [0, 1])
     app = boot()
     assert.deepEqual(history.list(p.id), [turn])
     assert.equal(copies().length, 1)
-    const v2 = join(parent, 'v2')
-    await app.call('backup', { destination: v2 })
+    const v3 = join(parent, 'v3')
+    await app.call('backup', { destination: v3 })
     await app.call('restore', { source: safe })
     app.close()
     app = boot()
     assert.equal(copies().length, 1)
-    assert.deepEqual(history.list(p.id), [])
+    assert.deepEqual(history.list(p.id), old === 2 ? [] : [])
     assert.equal(retrieved, undefined)
     await app.call('rollback', {})
     app.close()
     app = boot()
     assert.deepEqual(history.list(p.id), [turn])
-    await app.call('restore', { source: v2 })
+    await app.call('restore', { source: v3 })
     app.close()
     app = boot()
     assert.deepEqual(history.list(p.id), [turn])
@@ -104,32 +110,37 @@ for (const old of [0, 1])
     assert.equal(retrieved, undefined)
     app.close()
   })
-for (const old of [0, 1])
+for (const old of [0, 1, 2])
   test('disk full at v' + old + ' rolls back DDL and header', async (t) => {
     const { db, lib } = fixture(t)
     lib.create('Keep')
+    if (old === 2) db.exec(adviceTables)
     db.exec('PRAGMA user_version=' + old)
     const pages = db.prepare('PRAGMA page_count').get().page_count
     db.exec('PRAGMA max_page_count=' + pages)
     assert.throws(() => migrate(db))
     assert.equal(ver(db), old)
-    assert.equal(count(db), 0)
+    assert.equal(count(db), old === 2 ? 2 : 0)
+    assert.equal(hasPref(db), 0)
     assert.equal(db.isTransaction, false)
     assert.equal(lib.projects()[0].name, 'Keep')
     db.exec('PRAGMA max_page_count=100000')
     migrate(db)
-    assert.equal(ver(db), 2)
+    assert.equal(ver(db), 3)
     assert.equal(count(db), 2)
+    assert.equal(hasPref(db), 1)
   })
-for (const old of [0, 1])
+for (const old of [0, 1, 2])
   test('tampered source at v' + old + ' cannot bypass verification', async (t) => {
     const { db, lib, root, file } = fixture(t)
     const s = await lib.importPDF(lib.create('Keep').id, file)
+    if (old === 2) db.exec(adviceTables)
     db.exec('PRAGMA user_version=' + old)
     writeFileSync(s.pdf, 'tampered')
     assert.throws(() => migrate(db))
     assert.equal(ver(db), old)
-    assert.equal(count(db), 0)
+    assert.equal(count(db), old === 2 ? 2 : 0)
+    assert.equal(hasPref(db), 0)
     db.close()
     let opened = false
     const app = access(root, () => {
@@ -139,7 +150,7 @@ for (const old of [0, 1])
     assert(!opened)
     app.close()
   })
-for (const n of [1, 2])
+for (const n of [1, 2, 3])
   test('missing DDL in v' + n + ' is incompatible', (t) => {
     const db = new DatabaseSync(':memory:')
     try {
@@ -147,6 +158,7 @@ for (const n of [1, 2])
       assert.throws(() => migrate(db))
       assert.equal(ver(db), n)
       assert.equal(count(db), 0)
+      assert.equal(hasPref(db), 0)
     } finally {
       db.close()
     }
@@ -174,8 +186,9 @@ test('new profile is coherent after process loss immediately after migrate()', (
   const db = new DatabaseSync(file)
   try {
     migrate(db)
-    assert.equal(ver(db), 2)
+    assert.equal(ver(db), 3)
     assert.equal(count(db), 2)
+    assert.equal(hasPref(db), 1)
   } finally {
     db.close()
   }
@@ -183,7 +196,7 @@ test('new profile is coherent after process loss immediately after migrate()', (
   try {
     migrate(db2)
     new Library(new Queue(db2), path, async () => {}).create('ok')
-    db2.exec('DROP INDEX project_advice')
+    db2.exec('DROP TABLE preference')
     assert.throws(() => migrate(db2))
     assert.throws(() => backup(db2, path, join(dirname(root), 'copy')))
   } finally {
@@ -211,21 +224,23 @@ test('migrating a live source checks unexpected page files before publication', 
 test('interruption before publishing the version leaves all old tables intact', async (t) => {
   const { db, lib } = fixture(t)
   lib.create('Keep')
-  db.exec('PRAGMA user_version=1')
+  db.exec(adviceTables)
+  db.exec('PRAGMA user_version=2')
   const { constants } = await import('node:sqlite')
   db.setAuthorizer((op, name, value) =>
-    op === constants.SQLITE_PRAGMA && name === 'user_version' && value === '2'
+    op === constants.SQLITE_PRAGMA && name === 'user_version' && value === '3'
       ? constants.SQLITE_DENY
       : constants.SQLITE_OK,
   )
   assert.throws(() => migrate(db))
   db.setAuthorizer(null)
-  assert.equal(ver(db), 1)
-  assert.equal(count(db), 0)
+  assert.equal(ver(db), 2)
+  assert.equal(hasPref(db), 0)
   assert.equal(db.isTransaction, false)
   assert.equal(lib.projects()[0].name, 'Keep')
   migrate(db)
-  assert.equal(ver(db), 2)
+  assert.equal(ver(db), 3)
+  assert.equal(hasPref(db), 1)
 })
 for (const action of ['begin', 'commit', 'ddl', 'version'])
   test('skipped schema operation ' + action + ' cannot publish an inconsistent upgrade', async (t) => {
@@ -236,9 +251,9 @@ for (const action of ['begin', 'commit', 'ddl', 'version'])
     db.setAuthorizer((op, name, value) => {
       const ignore =
         action === 'ddl'
-          ? op === c.SQLITE_CREATE_INDEX && name === 'project_advice'
+          ? op === c.SQLITE_CREATE_TABLE && name === 'preference'
           : action === 'version'
-            ? op === c.SQLITE_PRAGMA && name === 'user_version' && value === '2'
+            ? op === c.SQLITE_PRAGMA && name === 'user_version' && value === '3'
             : op === c.SQLITE_TRANSACTION && name.toLowerCase() === action
       return ignore ? c.SQLITE_IGNORE : c.SQLITE_OK
     })
@@ -249,6 +264,6 @@ for (const action of ['begin', 'commit', 'ddl', 'version'])
       db.setAuthorizer(null)
     }
     assert.equal(db.isTransaction, false)
-    assert.deepEqual([ver(db), count(db)], [1, 0])
+    assert.deepEqual([ver(db), count(db), hasPref(db)], [1, 0, 0])
     assert.equal(lib.projects()[0].name, 'Keep')
   })

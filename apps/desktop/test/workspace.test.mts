@@ -1,5 +1,6 @@
 import { test } from 'node:test'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -7,16 +8,18 @@ import { reading } from './reading.mts'
 import { fixture, definition } from './archive.mts'
 import { Connections } from '../src/connections.ts'
 import { Engine } from '../src/engine.ts'
+import { Library } from '../src/library.ts'
 import { Reviews } from '../src/reviews.ts'
 import { render } from '../src/export.ts'
 import { Workspace } from '../src/workspace.ts'
 import { Preparation } from '../src/preparation.ts'
 import { models } from '../src/models.ts'
 const key = 'private-secret-0101'
-function start(t, action?, preparation?) {
+function start(t, action?, preparation?, options?: { weights?; codexModels? }) {
   const { q, lib, root, file } = fixture(t, action)
   const probes = [],
-    starts = []
+    starts = [],
+    weightCalls = []
   const c = new Connections(q, 'profile', async () => {
     throw Error('missing')
   })
@@ -48,12 +51,16 @@ function start(t, action?, preparation?) {
       probes.push(config)
     },
     render,
-    async () => ({ ready: true }),
+    async (ocr, ocrModel) => {
+      weightCalls.push({ ocr, ocrModel })
+      return options?.weights ? options.weights(ocr, ocrModel) : { ready: true }
+    },
     undefined,
     preparation,
+    options?.codexModels,
   )
   const call = (m, p = {}) => app.call(m, p)
-  return { call, q, lib, file, root, c, engine, probes, starts, reviews }
+  return { call, q, lib, file, root, c, engine, probes, starts, reviews, weightCalls }
 }
 async function project(t) {
   const service = start(t),
@@ -324,3 +331,187 @@ test('exit confirmation counts a transfer, cancellation of exit keeps it running
   assert.equal(ended.active, false)
   assert.equal(ended.preparation.state, 'cancelled')
 })
+
+test('codexModels RPC, strict validation, and saving discovered Codex model connection', async (t) => {
+  const fallback = start(t)
+  assert.deepEqual(await fallback.call('codexModels'), { status: 'not_installed', models: [] })
+
+  const catalog = {
+    status: 'ready',
+    models: [
+      { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', isDefault: true },
+      { id: 'gpt-5.1-codex-mini', label: 'GPT-5.1 Codex Mini', isDefault: false },
+    ],
+  }
+  const { call } = start(t, undefined, undefined, { codexModels: async () => catalog })
+  await assert.rejects(call('codexModels', { unexpected: true }))
+  const reply = await call('codexModels')
+  assert.deepEqual(reply, catalog)
+  const target = await call('addConnection', { provider: 'codex-cli', model: reply.models[0].id })
+  await call('assign', { extract: target.id })
+  const state = await call('state')
+  assert.equal(state.roles.extract.model, 'gpt-5.3-codex')
+})
+
+test('preferences, wizardNeeded logic, batch downloadWeights, verifyWeights, deleteWeights, and ocrModel passthrough', async (t) => {
+  const modelDir = mkdtempSync(join(tmpdir(), 'free-ws-models-'))
+  t.after(() => rmSync(modelDir, { recursive: true, force: true }))
+  const ocrFolder = join(modelDir, models.ocr.revision, models.ocr.repo.replace('/', '--'))
+  mkdirSync(ocrFolder, { recursive: true })
+  for (const file of models.ocr.files) {
+    const fp = join(ocrFolder, file.name)
+    writeFileSync(fp, '')
+    truncateSync(fp, file.size)
+  }
+
+  const preparation = new Preparation(modelDir, async () => {})
+  const { call, file, weightCalls, q } = start(t, undefined, preparation)
+
+  // Granite installed and Surya absent -> default ocrModel is granite_docling_v2_2b, wizardNeeded is true
+  let st = await call('state')
+  assert.equal(st.preferences.ocrModel, 'granite_docling_v2_2b')
+  assert.equal(st.preferences.wizardNeeded, true)
+  assert.equal(st.modelInventory.find((i) => i.kind === 'ocr').installed, true)
+  assert.equal(st.modelInventory.find((i) => i.kind === 'surya').installed, false)
+
+  await assert.rejects(call('setPreferences', { ocrModel: 'invalid' }))
+  await assert.rejects(call('setPreferences', { extra: 1 }))
+  const updated = await call('setPreferences', { setupWizard: { completed: true }, ocrModel: 'surya' })
+  assert.deepEqual(updated, {
+    setupWizard: { completed: true, skipped: false },
+    ocrModel: 'surya',
+    wizardNeeded: false,
+  })
+  // Nullish ocrModel preserves saved preference
+  const kept = await call('setPreferences', { setupWizard: { skipped: true }, ocrModel: null })
+  assert.equal(kept.ocrModel, 'surya')
+
+  await call('weights', { ocr: true })
+  await call('weights', { ocr: true, ocrModel: null })
+  await call('weights', { ocr: true, ocrModel: 'granite_docling_v2_2b' })
+  assert.deepEqual(weightCalls, [
+    { ocr: true, ocrModel: 'surya' },
+    { ocr: true, ocrModel: 'surya' },
+    { ocr: true, ocrModel: 'granite_docling_v2_2b' },
+  ])
+
+  const { id: projectId } = await call('createProject', { name: 'P' })
+  const src = await call('importPDF', { projectId, path: file, ocr: true, ocrModel: 'surya' })
+  const re = await call('reprocess', { id: src.id, ocr: true, ocrModel: null })
+  assert.notEqual(re.id, src.id)
+
+  // Upgraded archive with an existing document and no saved setupWizard row has wizardNeeded === false
+  q.write(() => q.db.exec("DELETE FROM preference WHERE key='setupWizard'"))
+  assert.equal((await call('state')).preferences.wizardNeeded, false)
+
+  await call('downloadWeights', {
+    items: [
+      { kind: 'layout', revision: models.layout.revision },
+      { kind: 'surya', revision: models.surya.revision },
+    ],
+  })
+  await preparation.finish()
+  st = await call('state')
+  assert.equal(st.preparation.state, 'ready')
+  assert.equal(st.preparation.queue.length, 2)
+
+  assert.deepEqual(await call('verifyWeights', { kind: 'ocr' }), { kind: 'ocr', valid: false })
+  await call('deleteWeights', { kind: 'ocr' })
+  st = await call('state')
+  assert.equal(st.modelInventory.find((i) => i.kind === 'ocr').installed, false)
+})
+
+test('verifyWeights and deleteWeights reject while importPDF is active', async (t) => {
+  const modelDir = mkdtempSync(join(tmpdir(), 'free-ws-busy-'))
+  t.after(() => rmSync(modelDir, { recursive: true, force: true }))
+  const preparation = new Preparation(modelDir)
+  const gate = Promise.withResolvers(),
+    started = Promise.withResolvers()
+  const { call, file } = start(
+    t,
+    async () => {
+      started.resolve()
+      await gate.promise
+    },
+    preparation,
+  )
+  const { id: projectId } = await call('createProject', { name: 'Busy' })
+  const importing = call('importPDF', { projectId, path: file, ocr: false })
+  await started.promise
+  await assert.rejects(call('verifyWeights', { kind: 'layout' }), /download_busy/)
+  await assert.rejects(call('deleteWeights', { kind: 'layout' }), /download_busy/)
+  gate.resolve()
+  await importing
+})
+
+test('importPDF and reprocess forward ocrModel through Workspace and Library to Parse', async (t) => {
+  const { q, root, file, parse } = fixture(t)
+  const seen = []
+  const lib = new Library(q, root, async (pdfPath, runDir, ocr, ocrModel) => {
+    seen.push({ ocr, ocrModel })
+    return parse(pdfPath, runDir, ocr, ocrModel)
+  })
+  const c = new Connections(q, 'profile', async () => {
+    throw Error('missing')
+  })
+  const app = new Workspace(
+    q,
+    lib,
+    c,
+    new Engine(q, lib, async () => {
+      throw Error('unused')
+    }),
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const { id: projectId } = await app.call('createProject', { name: 'OCR Passthrough' })
+  const src = await app.call('importPDF', { projectId, path: file, ocr: true, ocrModel: 'granite_docling_v2_2b' })
+  await app.call('reprocess', { id: src.id, ocr: true })
+  assert.deepEqual(seen, [
+    { ocr: true, ocrModel: 'granite_docling_v2_2b' },
+    { ocr: true, ocrModel: 'surya' },
+  ])
+})
+
+test(
+  'prepareExit and drain succeed cleanly when verifyWeights is in progress',
+  { skip: process.arch !== 'x64' || !['win32', 'linux'].includes(process.platform) },
+  async (t) => {
+    const modelDir = mkdtempSync(join(tmpdir(), 'free-ws-drain-verify-'))
+    t.after(() => rmSync(modelDir, { recursive: true, force: true }))
+    const spec = {
+      format: 'free-cuda-1',
+      target: process.platform === 'win32' ? 'win-amd64-cpython-313' : 'linux-x86_64-cpython-313',
+      repo: 'example/component',
+      revision: 'f'.repeat(40),
+      tree: 'a'.repeat(64),
+      lock: 'b'.repeat(64),
+      sha256: 'c'.repeat(64),
+      name: 'runtime.zip',
+      size: 10,
+      expanded: 20,
+    }
+    mkdirSync(join(modelDir, spec.revision, 'example--component', spec.tree), { recursive: true })
+    const started = Promise.withResolvers()
+    const preparation = new Preparation(
+      modelDir,
+      async () => {},
+      JSON.stringify(spec),
+      async () => {},
+      (_folder, _spec, signal) => {
+        started.resolve()
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(Error('aborted')), { once: true })
+        })
+      },
+    )
+    const { call } = start(t, undefined, preparation)
+    const verifying = call('verifyWeights', { kind: 'cuda' })
+    await started.promise
+    assert.equal(await call('prepareExit'), true)
+    await call('drain')
+    assert.deepEqual(await verifying, { kind: 'cuda', valid: false })
+  },
+)

@@ -1,0 +1,489 @@
+import { useEffect, useState } from 'react'
+import { Button, ModalDialog, Panel, Pill } from '../../studio/src/ui'
+import { OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
+import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
+import type { WorkspaceState } from '../src/workspace.ts'
+import { call } from './native.ts'
+import { useSession } from './session.ts'
+
+export type WizardStep = 'select' | 'progress'
+export type WizardSelection = Record<ComponentKind, boolean>
+export type DownloadItem = { kind: ComponentKind; revision: string }
+
+export const WIZARD_ORDER: readonly ComponentKind[] = ['layout', 'surya', 'ocr', 'cuda']
+
+const CARD_META: Record<ComponentKind, { title: string; role: string; description: string }> = {
+  layout: {
+    title: 'Layout Detection — Heron-101',
+    role: 'Required for PDFs',
+    description: 'Reads document structure, columns, tables, and reading order locally.',
+  },
+  surya: {
+    title: 'OCR — Surya 2',
+    role: 'OCR',
+    description: 'Recommended local OCR engine for scanned pages and missing text.',
+  },
+  ocr: {
+    title: 'OCR — Granite Docling v2 2B',
+    role: 'OCR',
+    description: 'Alternative local OCR engine for scanned pages and dense layouts.',
+  },
+  cuda: {
+    title: 'NVIDIA GPU Acceleration (CUDA)',
+    role: 'GPU Accelerator',
+    description: 'Optional acceleration for compatible NVIDIA GPUs. CPU parsing works without it.',
+  },
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1e6) return bytes.toLocaleString('en-US') + ' bytes'
+  const gb = bytes >= 1e9
+  return (bytes / (gb ? 1e9 : 1e6)).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (gb ? ' GB' : ' MB')
+}
+
+export function isKindInstalled(inventory: readonly ComponentInventory[], kind: ComponentKind): boolean {
+  return inventory.some(item => item.kind === kind && item.installed)
+}
+
+export function initialWizardSelection(
+  inventory: readonly ComponentInventory[],
+  preferredOcr?: OcrModel,
+): WizardSelection {
+  const layoutInstalled = isKindInstalled(inventory, 'layout')
+  const suryaInstalled = isKindInstalled(inventory, 'surya')
+  const ocrInstalled = isKindInstalled(inventory, 'ocr')
+  return {
+    layout: !layoutInstalled,
+    surya: !suryaInstalled && !ocrInstalled,
+    ocr: ocrInstalled || preferredOcr === 'granite_docling_v2_2b',
+    cuda: false,
+  }
+}
+
+export function showWizardOcrSelector(
+  selected: WizardSelection,
+  inventory: readonly ComponentInventory[],
+): boolean {
+  const suryaActive = selected.surya || isKindInstalled(inventory, 'surya')
+  const ocrActive = selected.ocr || isKindInstalled(inventory, 'ocr')
+  return suryaActive && ocrActive
+}
+
+export function resolveWizardOcrModel(
+  selected: WizardSelection,
+  inventory: readonly ComponentInventory[],
+  chosen: OcrModel,
+): OcrModel {
+  const suryaActive = selected.surya || isKindInstalled(inventory, 'surya')
+  const ocrActive = selected.ocr || isKindInstalled(inventory, 'ocr')
+  if (suryaActive && !ocrActive) return 'surya'
+  if (ocrActive && !suryaActive) return 'granite_docling_v2_2b'
+  return chosen
+}
+
+export function wizardDownloadItems(
+  selected: WizardSelection,
+  inventory: readonly ComponentInventory[],
+): DownloadItem[] {
+  const items: DownloadItem[] = []
+  for (const kind of WIZARD_ORDER) {
+    if (!selected[kind]) continue
+    const inv = inventory.find(entry => entry.kind === kind)
+    if (!inv || inv.installed) continue
+    items.push({ kind, revision: inv.revision })
+  }
+  return items
+}
+
+export function wizardMissingTotalBytes(
+  selected: WizardSelection,
+  inventory: readonly ComponentInventory[],
+): number {
+  let total = 0
+  for (const kind of WIZARD_ORDER) {
+    if (!selected[kind]) continue
+    const inv = inventory.find(entry => entry.kind === kind)
+    if (!inv || inv.installed) continue
+    total += inv.size
+  }
+  return total
+}
+
+export function remainingQueueItems(
+  preparation: Status | null | undefined,
+  inventory: readonly ComponentInventory[],
+  fallbackItems: readonly DownloadItem[],
+): DownloadItem[] {
+  if (preparation?.queue?.length) {
+    const remaining: DownloadItem[] = []
+    for (const item of preparation.queue) {
+      if (item.state === 'ready') continue
+      const inv = inventory.find(entry => entry.kind === item.kind)
+      const revision = inv?.revision ?? (item.kind !== 'cuda' ? models[item.kind].revision : undefined)
+      if (revision) remaining.push({ kind: item.kind, revision })
+    }
+    return remaining
+  }
+  if (fallbackItems.length) {
+    return fallbackItems.filter(item => !isKindInstalled(inventory, item.kind))
+  }
+  if (preparation && preparation.state !== 'ready' && !isKindInstalled(inventory, preparation.kind)) {
+    const inv = inventory.find(entry => entry.kind === preparation.kind)
+    const revision = inv?.revision ?? (preparation.kind !== 'cuda' ? models[preparation.kind].revision : undefined)
+    if (revision) return [{ kind: preparation.kind, revision }]
+  }
+  return []
+}
+
+export function isWizardDismissDisabled(downloading: boolean, starting: boolean, busy: string): boolean {
+  return downloading || starting || !!busy
+}
+
+export function pendingQueueItems(
+  submittedItems: readonly DownloadItem[],
+  inventory: readonly ComponentInventory[],
+): QueueItemStatus[] {
+  return submittedItems.map(({ kind }) => {
+    const inv = inventory.find(entry => entry.kind === kind)
+    return { kind, state: 'pending', bytes: 0, total: inv?.size ?? 0 }
+  })
+}
+
+export function queueRowStatus(item: QueueItemStatus): { label: string; tone: 'neutral' | 'accent' | 'success' | 'stale' | 'danger' } {
+  switch (item.state) {
+    case 'pending': return { label: 'Pending', tone: 'neutral' }
+    case 'downloading':
+      if (item.kind === 'cuda' && item.bytes === item.total) {
+        return { label: 'Verifying & installing…', tone: 'accent' }
+      }
+      return { label: `Downloading ${formatBytes(item.bytes)} / ${formatBytes(item.total)}`, tone: 'accent' }
+    case 'ready': return { label: 'Ready', tone: 'success' }
+    case 'cancelled': return { label: 'Cancelled', tone: 'stale' }
+    case 'failed': return { label: 'Failed', tone: 'danger' }
+  }
+}
+
+export function fallbackInventory(cuda: { repo: string; revision: string; size: number; expanded: number; installed: boolean } | null): ComponentInventory[] {
+  const base: ComponentInventory[] = (['layout', 'surya', 'ocr'] as const).map(kind => ({
+    kind,
+    repo: models[kind].repo,
+    revision: models[kind].revision,
+    size: models[kind].files.reduce((sum, f) => sum + f.size, 0),
+    installed: false,
+    partialBytes: 0,
+  }))
+  if (cuda) {
+    base.push({
+      kind: 'cuda',
+      repo: cuda.repo,
+      revision: cuda.revision,
+      size: cuda.size,
+      expanded: cuda.expanded,
+      installed: cuda.installed,
+      partialBytes: 0,
+    })
+  }
+  return base
+}
+
+type SetupWizardProps = {
+  onClose: () => void
+  initialStep?: WizardStep
+  initialSelected?: Partial<WizardSelection>
+  initialOcrModel?: OcrModel
+  initialStarting?: boolean
+}
+
+export default function SetupWizard({
+  onClose,
+  initialStep,
+  initialSelected,
+  initialOcrModel,
+  initialStarting = false,
+}: SetupWizardProps) {
+  const { data, busy, error, notice, work } = useSession()
+  const { preparation, cuda, preferences } = data
+  const inventory = data.modelInventory.length ? data.modelInventory : fallbackInventory(cuda)
+
+  const [step, setStep] = useState<WizardStep>(
+    initialStep ?? (preparation?.state === 'downloading' ? 'progress' : 'select'),
+  )
+  const [selected, setSelected] = useState<WizardSelection>(() => ({
+    ...initialWizardSelection(inventory, preferences.ocrModel),
+    ...initialSelected,
+  }))
+  const [ocrChoice, setOcrChoice] = useState<OcrModel>(initialOcrModel ?? preferences.ocrModel)
+  const [submittedItems, setSubmittedItems] = useState<DownloadItem[]>([])
+  const [pendingRefreshFrom, setPendingRefreshFrom] = useState<WorkspaceState>()
+
+  useEffect(() => {
+    if (pendingRefreshFrom && data !== pendingRefreshFrom) {
+      setPendingRefreshFrom(undefined)
+    }
+  }, [data, pendingRefreshFrom])
+
+  const downloading = preparation?.state === 'downloading'
+  const starting = initialStarting || (!!pendingRefreshFrom && data === pendingRefreshFrom && !downloading)
+  const dismissDisabled = isWizardDismissDisabled(downloading, starting, busy)
+  const itemsToDownload = wizardDownloadItems(selected, inventory)
+  const missingBytes = wizardMissingTotalBytes(selected, inventory)
+  const showOcrPicker = showWizardOcrSelector(selected, inventory)
+  const effectiveOcr = resolveWizardOcrModel(selected, inventory, ocrChoice)
+
+  const pendingQueue = pendingQueueItems(
+    submittedItems.length ? submittedItems : itemsToDownload,
+    inventory,
+  )
+  const queue: QueueItemStatus[] = starting
+    ? pendingQueue
+    : preparation?.queue?.length
+      ? preparation.queue
+      : preparation
+        ? [{ kind: preparation.kind, state: preparation.state, bytes: preparation.bytes, total: preparation.total }]
+        : []
+
+  const overallBytes = starting ? 0 : (preparation?.overallBytes ?? preparation?.bytes ?? 0)
+  const overallTotal = starting
+    ? pendingQueue.reduce((sum, item) => sum + item.total, 0)
+    : (preparation?.overallTotal ?? preparation?.total ?? 0)
+  const installingCuda = !starting && downloading && preparation?.kind === 'cuda' && preparation.bytes === preparation.total
+
+  async function skipWizard() {
+    const ok = await work('Saving preferences…', async () => {
+      await call('setPreferences', { setupWizard: { skipped: true } })
+    })
+    if (ok) onClose()
+  }
+
+  async function startDownload() {
+    if (!itemsToDownload.length) {
+      const ok = await work('Saving preferences…', async () => {
+        await call('setPreferences', {
+          setupWizard: { completed: true, skipped: false },
+          ocrModel: effectiveOcr,
+        })
+      })
+      if (ok) onClose()
+      return
+    }
+    setSubmittedItems(itemsToDownload)
+    setPendingRefreshFrom(data)
+    const ok = await work('Starting download…', async () => {
+      await call('downloadWeights', { items: itemsToDownload })
+    })
+    if (ok) setStep('progress')
+    else setPendingRefreshFrom(undefined)
+  }
+
+  async function finishWizard() {
+    const ok = await work('Saving preferences…', async () => {
+      await call('setPreferences', {
+        setupWizard: { completed: true, skipped: false },
+        ocrModel: effectiveOcr,
+      })
+    })
+    if (ok) onClose()
+  }
+
+  async function retryRemaining() {
+    const remaining = remainingQueueItems(preparation, inventory, submittedItems)
+    if (!remaining.length) {
+      await finishWizard()
+      return
+    }
+    setSubmittedItems(remaining)
+    setPendingRefreshFrom(data)
+    const ok = await work('Retrying download…', async () => {
+      await call('downloadWeights', { items: remaining })
+    })
+    if (!ok) setPendingRefreshFrom(undefined)
+  }
+
+  return (
+    <ModalDialog
+      ariaLabel="Easy setup: PDF parsing models"
+      onDismiss={onClose}
+      dismissDisabled={dismissDisabled}
+      className="m-auto w-[min(94vw,40rem)] overflow-hidden rounded-card border border-line bg-surface text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
+    >
+      <Panel
+        className="max-h-[90dvh]"
+        header={<>
+          <h2 className="text-content font-semibold">Easy setup: PDF parsing models</h2>
+          <Button disabled={dismissDisabled} onClick={onClose}>Close</Button>
+        </>}
+        footer={(busy || error || notice) && (
+          <p className={`text-secondary ${error ? 'text-danger' : 'text-ink-muted'}`} role={error ? 'alert' : 'status'}>
+            {busy || error || notice}
+          </p>
+        )}
+      >
+        {step === 'select' ? (
+          <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
+            <p>
+              Choose which local PDF parsing models to download. You can also manage, verify, or remove models later in PDF models.
+            </p>
+            <div className="space-y-2.5">
+              {WIZARD_ORDER.map(kind => {
+                const inv = inventory.find(entry => entry.kind === kind)
+                if (!inv) return null
+                const meta = CARD_META[kind]
+                const statusLabel = inv.installed
+                  ? 'Installed'
+                  : inv.partialBytes > 0
+                    ? `Partial (${formatBytes(inv.partialBytes)})`
+                    : 'Not installed'
+                const statusTone = inv.installed ? 'success' : inv.partialBytes > 0 ? 'stale' : 'neutral'
+                return (
+                  <label
+                    key={kind}
+                    className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-3 hover:border-line-strong"
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-1 accent-accent"
+                      checked={selected[kind]}
+                      disabled={!!busy}
+                      onChange={event => setSelected(prev => ({ ...prev, [kind]: event.target.checked }))}
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-secondary font-bold text-ink">{meta.title}</span>
+                        <Pill tone="accent">{meta.role}</Pill>
+                        <Pill>{formatBytes(inv.size)}</Pill>
+                        <Pill tone={statusTone}>{statusLabel}</Pill>
+                      </div>
+                      <p>{meta.description}</p>
+                      {inv.expanded && (
+                        <p>Requires {formatBytes(inv.size)} to download and {formatBytes(inv.expanded)} installed.</p>
+                      )}
+                    </div>
+                  </label>
+                )
+              })}
+            </div>
+
+            {showOcrPicker && (
+              <div className="rounded-xl border border-line bg-surface-muted p-3">
+                <label className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-ink">Default OCR engine</span>
+                  <select
+                    aria-label="Default OCR engine"
+                    className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
+                    value={ocrChoice}
+                    disabled={!!busy}
+                    onChange={event => setOcrChoice(event.target.value as OcrModel)}
+                  >
+                    {OCR_MODELS.map(id => (
+                      <option key={id} value={id}>{OCR_MODEL_LABELS[id]}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            <div className="space-y-1 rounded-xl border border-line bg-surface p-3">
+              <p className="font-semibold text-ink">
+                Total download size for missing selected items: {formatBytes(missingBytes)}
+              </p>
+              <p>
+                Downloads come from Hugging Face only when you confirm and are verified locally with SHA-256. Your PDFs stay on this device.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
+                Skip for now
+              </Button>
+              <Button type="button" variant="positive" disabled={!!busy} onClick={() => void startDownload()}>
+                Download selected
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
+            <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-secondary font-bold text-ink">Overall progress</span>
+                <span>{formatBytes(overallBytes)} of {formatBytes(overallTotal)}</span>
+              </div>
+              <progress
+                className="w-full accent-green"
+                aria-label="Overall download progress"
+                value={overallBytes}
+                max={overallTotal || 1}
+              />
+              {installingCuda && (
+                <p role="status" className="font-bold text-ink">
+                  Verifying and installing CUDA. This can take several minutes.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              {queue.map(item => {
+                const row = queueRowStatus(item)
+                return (
+                  <div
+                    key={item.kind}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface p-3"
+                  >
+                    <span className="font-semibold text-ink">{CARD_META[item.kind].title}</span>
+                    <Pill tone={row.tone}>{row.label}</Pill>
+                  </div>
+                )
+              })}
+            </div>
+
+            {starting && (
+              <p role="status" className="font-bold text-ink">Starting download…</p>
+            )}
+            {!starting && preparation?.state === 'failed' && (
+              <p role="alert" className="text-danger">
+                Download failed. Check your connection and disk space, then retry remaining items or skip for now.
+              </p>
+            )}
+            {!starting && preparation?.state === 'cancelled' && (
+              <p role="status">Download cancelled. You can resume remaining items or skip for now.</p>
+            )}
+            {!starting && preparation?.state === 'ready' && (
+              <p role="status" className="font-bold text-ink">
+                All selected components downloaded and verified.
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {starting ? (
+                <Button type="button" variant="outline-danger" disabled>
+                  Cancel
+                </Button>
+              ) : downloading ? (
+                <Button
+                  type="button"
+                  variant="outline-danger"
+                  disabled={!!busy}
+                  onClick={() => void work('Cancelling…', () => call('cancelDownload', {}))}
+                >
+                  Cancel
+                </Button>
+              ) : preparation?.state === 'ready' ? (
+                <Button type="button" variant="positive" disabled={!!busy} onClick={() => void finishWizard()}>
+                  Done
+                </Button>
+              ) : (
+                <>
+                  <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
+                    Skip for now
+                  </Button>
+                  <Button type="button" variant="positive" disabled={!!busy} onClick={() => void retryRemaining()}>
+                    Retry remaining
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </Panel>
+    </ModalDialog>
+  )
+}

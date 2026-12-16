@@ -179,6 +179,10 @@ fn forwarded(method: &str) -> bool {
             | "weights"
             | "downloadWeights"
             | "cancelDownload"
+            | "codexModels"
+            | "verifyWeights"
+            | "deleteWeights"
+            | "setPreferences"
             | "markdown"
             | "review"
             | "keyring"
@@ -213,6 +217,22 @@ struct Import {
     project_id: String,
     ocr: bool,
     ticket: u64,
+    #[serde(default)]
+    ocr_model: Option<String>,
+}
+
+impl Import {
+    fn payload(&self, path: &Path) -> Value {
+        let mut payload = json!({
+            "path": path,
+            "projectId": self.project_id,
+            "ocr": self.ocr,
+        });
+        if let Some(model) = &self.ocr_model {
+            payload["ocrModel"] = json!(model);
+        }
+        payload
+    }
 }
 
 #[tauri::command]
@@ -286,12 +306,7 @@ async fn api(
         "importPDF" => {
             let import: Import = serde_json::from_value(params).map_err(|_| INVALID)?;
             let path = archive.consume(import.ticket)?;
-            bridge
-                .call(
-                    "importPDF",
-                    json!({"path":path,"projectId":import.project_id,"ocr":import.ocr}),
-                )
-                .await
+            bridge.call("importPDF", import.payload(&path)).await
         }
         "export" => {
             let format = match params["format"].as_str() {

@@ -3,11 +3,13 @@ name = "free-desktop-pdf"
 version = "1.0.0"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+  "beautifulsoup4>=4.12",
   "docling==2.158.0",
   "docling-parse>=7.29.1",
   "filelock>=3",
   "ftfy>=6.2",
   "jsonschema>=4.26",
+  "numpy>=2",
   "opentelemetry-api>=1.40",
   "pypdf[crypto]>=6.21.2",
   "pypdfium2>=5.13.0",

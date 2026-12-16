@@ -8,10 +8,11 @@ import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
 import { Library } from './library.ts'
+import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete } from './transport.ts'
+import { complete, listCodexModels } from './transport.ts'
 import { probe } from './probe.ts'
 import { start } from './worker.ts'
 import { access } from './vault.ts'
@@ -51,7 +52,7 @@ const preparation = new Preparation(profile + '-models', undefined, process.env.
     child.stdin!.on('error', cancel)
   }))
 
-function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
+function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
   const gpu = request.pdf && !retry ? preparation.runtime : null
   const args = gpu ? [...cudaScript, 'run', gpu.folder] : ['-u', resolve(scripts, 'pdf.py')]
   const env = gpu ? { ...isolated.env, FREE_CUDA: gpu.spec }
@@ -97,7 +98,7 @@ function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.
 function open(db: DatabaseSync, profile: string) {
   const q = new Queue(db)
   q.recover()
-  const library = new Library(q, profile, (pdfPath, run, ocr) => pdf({ pdf: pdfPath, run, ocr }, manifest))
+  const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel) => pdf({ pdf: pdfPath, run, ocr, ocrModel }, manifest))
   library.reconcile()
   const connections = new Connections(q, profile)
   const check = (config: ModelConfig, signal = shutdown.signal) =>
@@ -116,7 +117,7 @@ function open(db: DatabaseSync, profile: string) {
       return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]))
     }, child, validator(document))
   })
-  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, ocr => pdf({ ocr }, ready), shutdown.signal, preparation)
+  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready), shutdown.signal, preparation, signal => listCodexModels(signal))
   return app.call.bind(app)
 }
 

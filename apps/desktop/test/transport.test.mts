@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
 import { probe } from '../src/probe.ts'
-import { complete } from '../src/transport.ts'
+import { complete, listCodexModels } from '../src/transport.ts'
 const key = randomUUID()
 const request = {
   stage: 'record',
@@ -252,3 +252,83 @@ for (const mode of [
       )
   })
 }
+
+const fixtureExe = (mode: string) => [
+  process.execPath,
+  fileURLToPath(new URL('./transport-fixture.mjs', import.meta.url)),
+  mode,
+]
+
+test('listCodexModels paginates, filters hidden/effort/invalid IDs, deduplicates, and ignores benign notifications', async () => {
+  const result = await listCodexModels(AbortSignal.timeout(9000), fixtureExe('catalog-paginated'))
+  assert.deepEqual(result, {
+    status: 'ready',
+    models: [
+      { id: 'gpt-5.4', label: 'GPT-5.4', isDefault: true },
+      { id: 'o4-mini', label: 'O4 Mini', isDefault: false },
+      { id: 'codex-plain', label: 'codex-plain', isDefault: false },
+    ],
+  })
+  for (const rejected of ['.dot-model', ':colon-model', '-dash-model', 'bad/slash', 'bad space']) {
+    assert.equal(result.models.some((m) => m.id === rejected), false)
+  }
+})
+
+test('listCodexModels handles empty catalog', async () => {
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000), fixtureExe('catalog-empty')), {
+    status: 'ready',
+    models: [],
+  })
+})
+
+test('listCodexModels classifies missing binary ENOENT as not_installed', async () => {
+  assert.deepEqual(
+    await listCodexModels(AbortSignal.timeout(9000), ['nonexistent-codex-binary-' + randomUUID()]),
+    { status: 'not_installed', models: [] },
+  )
+})
+
+for (const mode of ['unauth', 'non-chatgpt', 'unauth-error', 'account-error', 'catalog-unauth-midstream']) {
+  test('listCodexModels classifies ' + mode + ' as unauthenticated', async () => {
+    assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000), fixtureExe(mode)), {
+      status: 'unauthenticated',
+      models: [],
+    })
+  })
+}
+
+for (const mode of [
+  'cursor-loop',
+  'page-limit',
+  'catalog-malformed',
+  'catalog-server-request',
+  'catalog-bad-data',
+  'catalog-eof',
+]) {
+  test('listCodexModels classifies ' + mode + ' as error', async () => {
+    assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000), fixtureExe(mode)), {
+      status: 'error',
+      models: [],
+    })
+  })
+}
+
+test('listCodexModels returns error when only internal timeout expires', async (t) => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+  t.mock.method(AbortSignal, 'timeout', () => realTimeout(80))
+  assert.deepEqual(await listCodexModels(undefined, fixtureExe('wait')), {
+    status: 'error',
+    models: [],
+  })
+})
+
+test('listCodexModels rejects with cancelled when caller AbortSignal is aborted', async () => {
+  await assert.rejects(
+    listCodexModels(AbortSignal.abort(), fixtureExe('catalog-paginated')),
+    (err: Error) => err.message === 'cancelled',
+  )
+  await assert.rejects(
+    listCodexModels(AbortSignal.timeout(150), fixtureExe('wait')),
+    (err: Error) => err.message === 'cancelled',
+  )
+})

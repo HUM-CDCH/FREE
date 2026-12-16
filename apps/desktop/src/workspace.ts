@@ -5,12 +5,15 @@ import { approveSample, parseDraft } from './definition.ts'
 import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
 import { Advice } from './advice.ts'
+import { preferencesDdl } from './archive.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
-import type { Preparation } from './preparation.ts'
+import { OCR_MODELS, type OcrModel } from './models.ts'
+import type { ComponentInventory, Preparation } from './preparation.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
+import type { CodexCatalogResult } from './transport.ts'
 
 const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
 const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
@@ -35,6 +38,15 @@ const summary = z.object({
 })
 export type JobSummary = z.infer<typeof summary>
 export type WorkspaceState = ReturnType<Workspace['state']>
+export type WorkspacePreferences = {
+  setupWizard: { completed: boolean; skipped: boolean }
+  ocrModel: OcrModel
+  wizardNeeded: boolean
+}
+export const ocrModelSchema = z.enum(OCR_MODELS)
+const componentKindSchema = z.enum(['layout', 'ocr', 'surya', 'cuda'])
+const setupWizardPatch = z.strictObject({ completed: z.boolean().optional(), skipped: z.boolean().optional() })
+const setPreferencesSchema = z.strictObject({ setupWizard: setupWizardPatch.optional(), ocrModel: ocrModelSchema.nullish() })
 type Probe = (config: ModelConfig) => Promise<void>
 type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
 
@@ -52,11 +64,55 @@ export class Workspace {
     private readonly reviews: Reviews,
     private readonly probe: Probe,
     private readonly render: Render,
-    private readonly weights: (ocr: boolean) => Promise<{ ready: true }>,
+    private readonly weights: (ocr: boolean, ocrModel?: OcrModel) => Promise<{ ready: true }>,
     private readonly shutdown?: AbortSignal,
     private readonly preparation?: Preparation,
+    private readonly codexModels?: (signal: AbortSignal) => Promise<CodexCatalogResult>,
   ) {
     this.advice = new Advice(q, connections)
+    q.write(() => q.db.exec(preferencesDdl))
+  }
+
+  private readPreferences(inventory: ComponentInventory[]): WorkspacePreferences {
+    const rows = this.q.db.prepare("SELECT key, value FROM preference WHERE key IN ('setupWizard', 'ocrModel')").all()
+    let setupWizard = { completed: false, skipped: false }
+    let ocrModel: OcrModel | undefined
+    for (const row of rows) {
+      if (row.key === 'setupWizard') {
+        try {
+          const parsed = z.strictObject({ completed: z.boolean(), skipped: z.boolean() }).safeParse(JSON.parse(String(row.value)))
+          if (parsed.success) setupWizard = parsed.data
+        } catch { /* ignore malformed */ }
+      } else if (row.key === 'ocrModel') {
+        try {
+          const parsed = ocrModelSchema.safeParse(JSON.parse(String(row.value)))
+          if (parsed.success) ocrModel = parsed.data
+        } catch { /* ignore malformed */ }
+      }
+    }
+    if (!ocrModel) {
+      const graniteInstalled = inventory.some(item => item.kind === 'ocr' && item.installed)
+      const suryaInstalled = inventory.some(item => item.kind === 'surya' && item.installed)
+      ocrModel = graniteInstalled && !suryaInstalled ? 'granite_docling_v2_2b' : 'surya'
+    }
+    const hasAnyDocument = !!this.q.db.prepare('SELECT 1 FROM document LIMIT 1').get()
+    const wizardNeeded = !setupWizard.completed && !setupWizard.skipped && !hasAnyDocument
+    return { setupWizard, ocrModel, wizardNeeded }
+  }
+
+  private savePreferences(patch: z.infer<typeof setPreferencesSchema>): WorkspacePreferences {
+    const inventory = this.preparation?.inventory() ?? []
+    const current = this.readPreferences(inventory)
+    const nextWizard = patch.setupWizard ? { ...current.setupWizard, ...patch.setupWizard } : undefined
+    const nextOcr = patch.ocrModel ?? undefined
+    this.q.write(() => {
+      const upsert = this.q.db.prepare(
+        'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+      )
+      if (nextWizard) upsert.run('setupWizard', JSON.stringify(nextWizard))
+      if (nextOcr) upsert.run('ocrModel', JSON.stringify(nextOcr))
+    })
+    return this.readPreferences(inventory)
   }
 
   private active() {
@@ -75,10 +131,14 @@ export class Workspace {
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => summary.parse({ ...row, inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
+    const modelInventory = this.preparation?.inventory() ?? []
+    const preferences = this.readPreferences(modelInventory)
     return {
       ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
       sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
       cuda: this.preparation?.cuda ?? null,
+      modelInventory,
+      preferences,
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
       sources: projectId ? library.sources(projectId).map(visible) : [],
       schemas: projectId ? library.schemas(projectId) : [],
@@ -147,13 +207,41 @@ export class Workspace {
         const timeout = AbortSignal.timeout(180_000)
         return this.advice.ask(params, this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout)
       }
+      case 'codexModels': {
+        empty.parse(params)
+        const timeout = AbortSignal.timeout(20_000)
+        const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
+        return this.codexModels ? this.codexModels(signal) : { status: 'not_installed', models: [] }
+      }
       case 'downloadWeights':
         if (!this.preparation) throw Error('invalid_request')
+        if (Object.hasOwn(params, 'items')) return this.preparation.startBatch(params)
         return this.preparation.start(params)
       case 'cancelDownload':
         empty.parse(params)
         return this.preparation?.cancel()
-      case 'weights': return this.weights(z.strictObject({ ocr: z.boolean() }).parse(params).ocr)
+      case 'verifyWeights': {
+        if (!this.preparation) throw Error('invalid_request')
+        if (this.active()) throw Error('download_busy')
+        const { kind } = z.strictObject({ kind: componentKindSchema }).parse(params)
+        return this.preparation.verify(kind, this.shutdown).catch(err => {
+          if (this.closing && err instanceof Error && err.message === 'cancelled') return { kind, valid: false }
+          throw err
+        })
+      }
+      case 'deleteWeights': {
+        if (!this.preparation) throw Error('invalid_request')
+        if (this.active()) throw Error('download_busy')
+        const { kind } = z.strictObject({ kind: componentKindSchema }).parse(params)
+        return this.preparation.remove(kind)
+      }
+      case 'setPreferences':
+        return this.savePreferences(setPreferencesSchema.parse(params))
+      case 'weights': {
+        const p = z.strictObject({ ocr: z.boolean(), ocrModel: ocrModelSchema.nullish() }).parse(params)
+        const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
+        return this.weights(p.ocr, ocrModel)
+      }
       case 'keyring':
         empty.parse(params)
         return connections.availability()
@@ -177,12 +265,14 @@ export class Workspace {
       }
       case 'deleteProject': return library.delete(byId.parse(params).id)
       case 'importPDF': {
-        const p = z.strictObject({ projectId: uuid, path: z.string().min(1), ocr: z.boolean() }).parse(params)
-        return library.importPDF(p.projectId, p.path, p.ocr).then(visible)
+        const p = z.strictObject({ projectId: uuid, path: z.string().min(1), ocr: z.boolean(), ocrModel: ocrModelSchema.nullish() }).parse(params)
+        const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
+        return library.importPDF(p.projectId, p.path, p.ocr, ocrModel).then(visible)
       }
       case 'reprocess': {
-        const p = byId.extend({ ocr: z.boolean() }).parse(params)
-        return library.reprocess(p.id, p.ocr).then(visible)
+        const p = byId.extend({ ocr: z.boolean(), ocrModel: ocrModelSchema.nullish() }).parse(params)
+        const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
+        return library.reprocess(p.id, p.ocr, ocrModel).then(visible)
       }
       case 'saveSchema': {
         const p = z.strictObject({ projectId: uuid, definition: z.unknown() }).parse(params)

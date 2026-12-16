@@ -182,6 +182,138 @@ async function codex(model: string, request: Request, cwd: string, executable: s
   }
 }
 
+export type CodexModelInfo = {
+  id: string
+  label: string
+  isDefault: boolean
+}
+export type CodexCatalogStatus = 'ready' | 'not_installed' | 'unauthenticated' | 'error'
+export type CodexCatalogResult = {
+  status: CodexCatalogStatus
+  models: CodexModelInfo[]
+}
+
+export async function listCodexModels(signal?: AbortSignal, executable = ['codex']): Promise<CodexCatalogResult> {
+  if (signal?.aborted) reject('cancelled')
+  if (!executable.length || !executable[0]) return { status: 'not_installed', models: [] }
+  const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
+  try {
+    if (signal?.aborted) reject('cancelled')
+    const timeout = AbortSignal.timeout(15_000)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const env = Object.fromEntries(inherited.map(k => [k, process.env[k]]))
+    const child = spawn(executable[0], [...executable.slice(1), ...args], {
+      cwd,
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+    let spawnError: NodeJS.ErrnoException | undefined
+    const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
+    const onAbort = () => {
+      kill()
+      lines.close()
+    }
+    combined.addEventListener('abort', onAbort, { once: true })
+    child.once('error', error => {
+      spawnError = error as NodeJS.ErrnoException
+      lines.close()
+    })
+    child.stdin.on('error', kill)
+    const send = (method: string, id?: number, params?: unknown) =>
+      child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
+    let waiting = 1
+    let pages = 0
+    const models: CodexModelInfo[] = []
+    const seenIds = new Set<string>()
+    const seenCursors = new Set<string>()
+    try {
+      send('initialize', 1, {
+        clientInfo: { name: 'free-desktop', version: '1' },
+        capabilities: { experimentalApi: true, requestAttestation: false },
+      })
+      for await (const line of lines) {
+        if (signal?.aborted) reject('cancelled')
+        if (timeout.aborted) return { status: 'error', models: [] }
+        let msg: Record<string, any>
+        try { msg = object(line) }
+        catch { return { status: 'error', models: [] } }
+        const { id, method, result, error } = msg
+        if (error) {
+          const info = error.codexErrorInfo ?? error.data?.codexErrorInfo
+          if (info === 'unauthorized' || (id === 2 && waiting === 2)) {
+            return { status: 'unauthenticated', models: [] }
+          }
+          return { status: 'error', models: [] }
+        }
+        if (id == null) {
+          if (typeof method !== 'string') return { status: 'error', models: [] }
+          continue
+        }
+        if (method != null || id !== waiting++) return { status: 'error', models: [] }
+        if (id === 1) {
+          send('initialized')
+          send('account/read', 2, { refreshToken: false })
+        } else if (id === 2) {
+          if (result?.account?.type !== 'chatgpt') return { status: 'unauthenticated', models: [] }
+          pages = 1
+          send('model/list', 3, { includeHidden: false, limit: 100, cursor: null })
+        } else {
+          if (!Array.isArray(result?.data)) return { status: 'error', models: [] }
+          for (const entry of result.data) {
+            if (!entry || typeof entry !== 'object') continue
+            if (entry.hidden === true) continue
+            const modelId = typeof entry.model === 'string' ? entry.model : entry.id
+            if (typeof modelId !== 'string' || !/^[\w][\w.:-]{0,121}$/.test(modelId)) continue
+            if (Array.isArray(entry.supportedReasoningEfforts) &&
+                !entry.supportedReasoningEfforts.some((o: any) => o?.reasoningEffort === 'low')) continue
+            if (seenIds.has(modelId)) continue
+            seenIds.add(modelId)
+            const label =
+              (typeof entry.displayName === 'string' && entry.displayName.trim()) ||
+              (typeof entry.name === 'string' && entry.name.trim()) ||
+              modelId
+            models.push({ id: modelId, label, isDefault: entry.isDefault === true })
+          }
+          const cursor = result.nextCursor
+          if (cursor == null) return { status: 'ready', models }
+          if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor) || pages >= 100) {
+            return { status: 'error', models: [] }
+          }
+          seenCursors.add(cursor)
+          pages += 1
+          send('model/list', waiting, { includeHidden: false, limit: 100, cursor })
+        }
+      }
+      child.stdin.destroy()
+      kill()
+      await closed
+      if (signal?.aborted) reject('cancelled')
+      if (timeout.aborted) return { status: 'error', models: [] }
+      if (spawnError?.code === 'ENOENT') return { status: 'not_installed', models: [] }
+      return { status: 'error', models: [] }
+    } catch (error) {
+      if (signal?.aborted) reject('cancelled')
+      if (error instanceof Failure && error.message === 'cancelled') throw error
+      child.stdin.destroy()
+      kill()
+      await closed
+      if (spawnError?.code === 'ENOENT') return { status: 'not_installed', models: [] }
+      return { status: 'error', models: [] }
+    } finally {
+      combined.removeEventListener('abort', onAbort)
+      lines.close()
+      child.stdin.destroy()
+      kill()
+      await closed
+    }
+  } finally {
+    await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
+  }
+}
+
 export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable = ['codex']): Promise<Reply> {
   config = { ...config }
   validateConfig(config)

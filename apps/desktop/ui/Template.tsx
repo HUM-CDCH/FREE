@@ -3,6 +3,7 @@ import type { SavedSchemaDefinition } from 'extraction/schema'
 import { ChatStep, StepChoice } from '../../studio/src/ChatStep'
 import SchemaView from '../../studio/src/SchemaView'
 import { Button, EmptyState, Pill } from '../../studio/src/ui'
+import { OCR_MODEL_LABELS, type OcrModel } from '../src/models.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
 import { destination, providers, useSession } from './session.ts'
 
@@ -15,7 +16,7 @@ type Props = {
   chat: () => void
   approve: (id: string) => ReactNode
   admit: (mode: 'sample' | 'single' | 'batch') => void
-  reprocess: (id: string, ocr: boolean) => void
+  reprocess: (id: string, ocr: boolean, ocrModel?: OcrModel) => void
   unavailable: (id: string) => boolean
 }
 
@@ -82,8 +83,8 @@ export default function Template({ schema, source, select, create, edit, chat, a
           </details>
           {source.info.incompletePages.length > 0 && <div className="space-y-2 rounded-md bg-stale-soft p-2 text-stale-ink">
             <p>Incomplete pages: {source.info.incompletePages.join(', ')}</p>
-            <p>For offline OCR, prepare the PDF models first.</p>
-            <Button disabled={!!busy} onClick={() => reprocess(source.id, true)}>Read with OCR</Button>
+            <p>For offline OCR ({OCR_MODEL_LABELS[data.preferences.ocrModel]}), prepare the PDF models first.</p>
+            <Button disabled={!!busy} onClick={() => reprocess(source.id, true, data.preferences.ocrModel)}>Read with OCR</Button>
           </div>}
         </div>
         <ChatStep title="Extraction model" notice={[connection, blocked ?? batchBlock].filter(Boolean).join(' ')}

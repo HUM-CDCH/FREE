@@ -7,7 +7,7 @@ export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-c
 const errors: Record<string, string> = {
   download_busy: 'A download is in progress. Check PDF models.',
   layout_missing: 'Open PDF models and download Layout before importing a PDF.',
-  ocr_missing: 'Download OCR in PDF models or turn off local OCR.',
+  ocr_missing: 'Download the selected OCR model in PDF models or turn off local OCR.',
   conversion_failed: 'FREE could not read this PDF. Check that the file opens and try again.',
   invalid_pdf: 'Choose a valid PDF.',
   invalid_pdf_size: 'Choose a PDF within the 100 MB size limit.',
