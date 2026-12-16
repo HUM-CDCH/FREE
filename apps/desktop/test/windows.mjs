@@ -238,7 +238,7 @@ async function schema(article) {
     await editor.getByRole('combobox', { name: 'Field type', exact: true }).selectOption(type)
     await editor.getByRole('button', { name: 'Save', exact: true }).click()
     if (notes) {
-      await editor.getByRole('listitem', { name, exact: true }).getByRole('button', { name: 'Add notes' }).click()
+      await editor.getByRole('button', { name: 'Add note to ' + name, exact: true }).click()
       await editor.getByRole('textbox', { name: 'Field notes', exact: true }).fill(notes)
       await editor.getByRole('button', { name: 'Save', exact: true }).click()
     }
@@ -600,10 +600,11 @@ async function main() {
   await boot()
   await openLatestRun('Collezione cartografica')
   await right().getByRole('button', { name: 'Resume', exact: true }).click()
-  await confirmDialog.waitFor()
-  const pending = confirmDialog.locator('input[type="checkbox"][required]')
+  const resumeDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
+  await resumeDialog.waitFor()
+  const pending = resumeDialog.locator('input[type="checkbox"][required]')
   if (await pending.count()) await pending.check()
-  await confirmDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
+  await resumeDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
   await right().getByText('1891', { exact: true }).first().waitFor({ timeout: 140000 })
   log('T1 Catalog', latest())
   assert.equal(latest().id, catalog)
