@@ -82,6 +82,7 @@ fn install_only_after_saving_or_restore_access() {
         ("active", 1, true, true, "update_busy", 1, false, false, ""),
         ("active", 2, true, true, "update_busy", 2, false, false, ""),
         ("active", 3, true, true, "update_busy", 3, false, false, ""),
+        ("active", 4, true, true, "update_busy", 4, false, false, ""),
         (
             "full",
             0,
@@ -197,7 +198,7 @@ fn install_only_after_saving_or_restore_access() {
                     &phase,
                     &b,
                     || {
-                        assert_eq!(phase.load(SeqCst), super::DRAINING);
+                        assert_eq!(phase.load(SeqCst), super::PREPARING);
                         asked = true;
                         confirm
                     },
@@ -307,7 +308,10 @@ fn cancelled_exit_returns_false_and_reopens_phase() {
             &force_prompt,
             &b,
             Duration::from_secs(2),
-            || false,
+            || {
+                assert_eq!(phase.load(SeqCst), super::PREPARING);
+                false
+            },
             || panic!("cancel should not force quit"),
             || panic!("cancel should not report save error"),
         ));
@@ -373,6 +377,10 @@ fn phase_guard_refuses_archive_manage_while_draining() {
     );
     assert_eq!(
         crate::panel::ensure_open(super::phase_open(super::UPDATING)),
+        Err("archive_busy".into())
+    );
+    assert_eq!(
+        crate::panel::ensure_open(super::phase_open(super::PREPARING)),
         Err("archive_busy".into())
     );
 }
@@ -505,4 +513,30 @@ fn quit_during_update_does_not_offer_force_quit() {
     ));
     assert!(!quit);
     assert_eq!(phase.load(SeqCst), super::UPDATING);
+}
+
+#[test]
+fn quit_during_preparing_returns_false_without_force_quit() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    let mut cmd = Command::new("node");
+    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("mute");
+    let b = Bridge::spawn(cmd).unwrap();
+    let phase = AtomicU8::new(super::PREPARING);
+    let force_prompt = AtomicBool::new(false);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let quit = rt.block_on(super::finish_exit(
+        &phase,
+        &force_prompt,
+        &b,
+        Duration::from_millis(100),
+        || panic!("preparing should not ask to save again"),
+        || panic!("preparing should not offer force quit"),
+        || panic!("preparing should not report save error"),
+    ));
+    assert!(!quit);
+    assert_eq!(phase.load(SeqCst), super::PREPARING);
 }

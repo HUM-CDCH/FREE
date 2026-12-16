@@ -94,7 +94,7 @@ class Replay(CapturePlanner):
         self.binding = digest([inputs, source_digest])
         self.answered = answered
         self.rejected = set()
-        self.seen_calls = []
+        self.truncated = []
         self.budget = (CodexCounter(inputs["model"], inputs["contextTokens"])
                        if inputs["target"]["provider"] == "codex-cli" else
                        Budget("desktop-json-bytes-v1", inputs["model"], inputs["contextTokens"]))
@@ -122,8 +122,8 @@ class Replay(CapturePlanner):
                 if finish == "length":
                     if reply.get("text") != "":
                         raise ValueError()
-                    self.seen_calls.append((key, stage, record, len(user), schema,
-                                            frozenset(user.splitlines()) if stage == "record" else None, True))
+                    sig = (stage, record, used, sent, counted, counter.context_tokens, request["max_tokens"])
+                    self.truncated.append((key, sig))
                     return None, [Call(stage, record, used, sent, 0, "length", False, TRUNCATED_REPLY,
                                        counted, counter.context_tokens, request["max_tokens"])]
                 if finish is not None:
@@ -135,8 +135,6 @@ class Replay(CapturePlanner):
                 # Leave this call pending so the native reader can still publish its peers.
                 self.rejected.add(key)
             else:
-                self.seen_calls.append((key, stage, record, len(user), schema,
-                                        frozenset(user.splitlines()) if stage == "record" else None, False))
                 return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
                                      request["max_tokens"])]
         self.pending[key] = {"key": key, **request}
@@ -180,16 +178,19 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         from kei_exp.kie.extract.value_mark import place_links
         place_links(result.get("evidence", []), evidence.passages, pdf)
     unrecovered = []
-    if result is not None and not retained.processing_complete(result):
-        for i, (key, stage, record, user_len, schema, lines, is_length) in enumerate(replay.seen_calls):
-            if not is_length:
-                continue
-            subdivided = any(
-                s == stage and r == record and ul < user_len
-                and (stage != "record" or (sc == schema and cl <= lines))
-                for _, s, r, ul, sc, cl, _ in replay.seen_calls[i + 1:]
-            )
-            if not subdivided and key not in unrecovered:
+    if result is not None and not retained.processing_complete(result) and replay.truncated:
+        seen_counts: dict[tuple, int] = {}
+        for _, sig in replay.truncated:
+            seen_counts[sig] = seen_counts.get(sig, 0) + 1
+        recovered_counts: dict[tuple, int] = {}
+        for call in result.get("calls", ()):
+            if call.get("finish") == "length" and not call.get("ok") and call.get("recovered"):
+                sig = (call.get("stage"), call.get("record"), call.get("input_tokens"),
+                       call.get("output_tokens"), call.get("counted_input_tokens"),
+                       call.get("context_tokens"), call.get("max_output_tokens"))
+                recovered_counts[sig] = recovered_counts.get(sig, 0) + 1
+        for key, sig in replay.truncated:
+            if recovered_counts.get(sig, 0) < seen_counts[sig] and key not in unrecovered:
                 unrecovered.append(key)
     return {"pending": list(replay.pending.values()), "done": result is not None,
             "rejected": sorted(replay.rejected),

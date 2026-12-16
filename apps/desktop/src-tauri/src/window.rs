@@ -15,6 +15,7 @@ const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
 const EXITING: u8 = 2;
 const UPDATING: u8 = 3;
+const PREPARING: u8 = 4;
 const TRAY_NAME: &str = "FREE";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -173,13 +174,14 @@ pub fn status(app: &AppHandle, active: bool) {
 
 #[cfg(test)]
 pub async fn drain(bridge: &Bridge, confirm: impl FnOnce() -> bool) -> Result<bool, String> {
-    drain_with_timeout(bridge, confirm, CONTROL_TIMEOUT).await
+    drain_with_timeout(bridge, confirm, CONTROL_TIMEOUT, || {}).await
 }
 
 pub(crate) async fn drain_with_timeout(
     bridge: &Bridge,
     confirm: impl FnOnce() -> bool,
     limit: Duration,
+    on_drain: impl FnOnce(),
 ) -> Result<bool, String> {
     // Only a service already absent or unresponsive on entry may offer an explicit exit without saving.
     let active = bridge
@@ -187,14 +189,23 @@ pub(crate) async fn drain_with_timeout(
         .await?;
     let result = match active {
         Value::Bool(true) if !confirm() => Ok(false),
-        Value::Bool(_) => match bridge.call("drain", serde_json::json!({})).await {
-            Ok(Value::Null | Value::Bool(true)) => return Ok(true),
-            _ => Err("save_failed".into()),
-        },
+        Value::Bool(_) => {
+            on_drain();
+            match bridge.call("drain", serde_json::json!({})).await {
+                Ok(Value::Null | Value::Bool(true)) => return Ok(true),
+                _ => Err("save_failed".into()),
+            }
+        }
         _ => Err("invalid_status".into()),
     };
     cancel_exit(bridge, limit).await?;
     result
+}
+
+fn reopen_if_stopping(phase: &AtomicU8) {
+    let _ = phase
+        .compare_exchange(DRAINING, OPEN, SeqCst, SeqCst)
+        .or_else(|_| phase.compare_exchange(PREPARING, OPEN, SeqCst, SeqCst));
 }
 
 async fn cancel_exit(bridge: &Bridge, limit: Duration) -> Result<(), String> {
@@ -236,11 +247,14 @@ async fn apply_with_timeout(
     confirm: impl FnOnce() -> bool,
     install: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    // Stay in DRAINING during pre-install drain so a hung drain can still be force-quit.
+    // Stay in PREPARING during prepareExit/confirmation, then DRAINING only while awaiting drain.
     phase
-        .compare_exchange(OPEN, DRAINING, SeqCst, SeqCst)
+        .compare_exchange(OPEN, PREPARING, SeqCst, SeqCst)
         .map_err(|_| "update_busy")?;
-    match drain_with_timeout(bridge, confirm, limit).await {
+    let enter_drain = || {
+        let _ = phase.compare_exchange(PREPARING, DRAINING, SeqCst, SeqCst);
+    };
+    match drain_with_timeout(bridge, confirm, limit, enter_drain).await {
         Ok(true) => {
             if phase
                 .compare_exchange(DRAINING, UPDATING, SeqCst, SeqCst)
@@ -259,17 +273,17 @@ async fn apply_with_timeout(
             result
         }
         Ok(false) => {
-            let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            reopen_if_stopping(phase);
             Err("cancelled".into())
         }
         Err(code) if code == "service_unavailable" => {
             // If a slow writer received prepareExit before timeout, unfreeze it cleanly.
             let _ = cancel_exit(bridge, limit).await;
-            let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            reopen_if_stopping(phase);
             Err(code)
         }
         Err(_) => {
-            let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            reopen_if_stopping(phase);
             Err("save_failed".into())
         }
     }
@@ -334,9 +348,12 @@ async fn finish_exit(
     confirm_force: impl FnOnce() -> bool,
     on_save_error: impl FnOnce(),
 ) -> bool {
-    match phase.compare_exchange(OPEN, DRAINING, SeqCst, SeqCst) {
+    match phase.compare_exchange(OPEN, PREPARING, SeqCst, SeqCst) {
         Ok(_) => {
-            let result = drain_with_timeout(bridge, confirm_save, limit).await;
+            let enter_drain = || {
+                let _ = phase.compare_exchange(PREPARING, DRAINING, SeqCst, SeqCst);
+            };
+            let result = drain_with_timeout(bridge, confirm_save, limit, enter_drain).await;
             let quit = match result {
                 Ok(saved) => saved,
                 Err(error) if error == "service_unavailable" => {
@@ -356,12 +373,12 @@ async fn finish_exit(
                 phase.store(EXITING, SeqCst);
                 bridge.shutdown();
             } else {
-                let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+                reopen_if_stopping(phase);
             }
             quit
         }
         Err(EXITING) => true,
-        Err(UPDATING) => false,
+        Err(PREPARING | UPDATING) => false,
         Err(_) => {
             if force_prompt
                 .compare_exchange(false, true, SeqCst, SeqCst)
