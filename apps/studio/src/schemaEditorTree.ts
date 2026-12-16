@@ -332,3 +332,18 @@ export function newSchemaTreeViolation(before: readonly SchemaNode[], after: rea
   for (const [key, message] of violations(after)) if (!previous.has(key)) return message
   return null
 }
+
+export function editedDescription(node: SchemaNode, text: string | undefined): Pick<SchemaNode, 'description' | 'descriptionSource'> {
+  const description = text?.trim()
+  if (!description) return {}
+  return description === node.description?.trim()
+    ? { description: node.description, ...(node.descriptionSource && { descriptionSource: node.descriptionSource }) }
+    : { description }
+}
+
+export function withEditedDescription(node: SchemaNode, text: string | undefined, original = node): SchemaNode {
+  const next = { ...node }
+  delete next.description
+  delete next.descriptionSource
+  return { ...next, ...editedDescription(original, text) }
+}

@@ -38,19 +38,7 @@
   .actions { flex-wrap: wrap; gap: 6px }
   .actions:empty { display: none }
   .stack { display: grid; gap: 15px; align-content: start; grid-template-columns: minmax(0, 1fr) }
-  .pair, .field { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
-  .field { align-items: end; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 7px }
-  .field > textarea, .schema-fields .schema-fields { grid-column: 1 / -1 }
-  .field > textarea { height: auto; min-height: 2.85em; max-height: 12em; field-sizing: content; font-size: 13px }
-  .schema-fields .schema-fields { padding-inline-start: 10px; border-inline-start: 2px solid var(--line) }
-  .schema-fields > button { justify-self: start }
-  .schema-editor .row { flex-wrap: wrap }
-  .schema-editor .row small { flex: 1 1 200px }
-  .schema-editor input, .schema-editor select { height: auto }
-  @media (max-width: 500px) {
-    .field { grid-template-columns: minmax(0, 1fr) auto }
-    .field > label:first-child { grid-column: 1 / -1 }
-  }
+  .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
   .icon, .subtle, .link { background: transparent; border-color: transparent }
   .icon { width: 34px; font-size: 20px; padding: 4px }
   .link { font-size: 13px; color: var(--primary); justify-content: start; padding: 3px 0 }

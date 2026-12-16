@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import type { Turn } from '../src/advice.ts'
-import { fieldTypes } from './Editor.tsx'
+import { fieldTypeWords } from '../../studio/src/fieldTypeWords'
 import { providers } from './Connections.tsx'
 import { call } from './native.ts'
 import { explain, useSession } from './session.ts'
@@ -90,7 +90,7 @@ export default function Advice({ projectId, scope: initial, edit }: Props) {
             <strong>Proposta · {scopes[scope]}</strong>
             <p>{definition.recordDescription}</p>
             <ul>{definition.schemaNodes.map(field => <li key={field.id}>
-              <strong>{field.name}</strong> · {fieldTypes[field.type]}
+              <strong>{field.name}</strong> · {fieldTypeWords(field)}
               {field.description && <p>{field.description}</p>}
             </li>)}</ul>
           </>}

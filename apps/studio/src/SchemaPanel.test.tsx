@@ -266,6 +266,15 @@ describe.sequential('SchemaPanel template proposal review', () => {
     expect(setup.schema.snapshot().draft?.schemaNodes).toEqual(setup.edits[0].schemaNodes)
   })
 
+  it('keeps the name, id and note provenance when changing only a field type', () => {
+    const field = { id: 'key', name: 'Archive_ID', type: 'string', description: 'From the cover.', descriptionSource: 'suggested' } as const
+    const setup = renderPanel({ panelNodes: [field] })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Archive_ID' }))
+    fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'integer' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(setup.schema.snapshot().draft?.schemaNodes).toEqual([{ ...field, type: 'integer' }])
+  })
+
   it('shows a proposed scalar note clear before it can be applied', async () => {
     const setup = renderPanel()
     await send({

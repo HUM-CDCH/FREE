@@ -4,7 +4,8 @@ import Inspector from './Inspector.tsx'
 import { strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
 import Advice from './Advice.tsx'
 import Models, { Details } from './Models.tsx'
-import Editor, { fieldTypes } from './Editor.tsx'
+import Editor from './Editor.tsx'
+import { fieldTypeWords } from '../../studio/src/fieldTypeWords'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
@@ -14,7 +15,7 @@ import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
 import { Session, useSession, explain, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
-import { Button } from '../../studio/src/ui'
+import { Button, ModalDialog } from '../../studio/src/ui'
 import Shell from './Shell.tsx'
 import Project from './Project.tsx'
 import './style.css'
@@ -60,7 +61,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   select: (source: string, job?: string) => void
   onHome: () => void
 }) {
-  const { data, busy, work, connect } = useSession()
+  const { data, busy, error, work, connect } = useSession()
   const { jobs, schemas, sources, roles, preparation } = data
   const [panel, setPanel] = useState<'chat' | 'schema' | 'results' | 'history'>('chat')
   const view = jobId ? 'results' : panel
@@ -154,7 +155,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
           <div className="row"><h3>{definition.recordScope && strategyOf(definition.recordScope) === 'ARTICLE' ? 'Article' : 'Catalog'}</h3>
             <span className="badge">{schema.approved ? 'Approvato' : 'Bozza'}</span></div>
           <p>{definition.recordDescription}</p>
-          <div>{definition.schemaNodes.map(n => <div key={n.id} className="row field-summary"><span>{n.name}</span><small>{fieldTypes[n.type]}</small></div>)}</div>
+          <div>{definition.schemaNodes.map(n => <div key={n.id} className="row field-summary"><span>{n.name}</span><small>{fieldTypeWords(n)}</small></div>)}</div>
           {!schema.approved && approve(schema.id)}
         </> : <p>Definisci i campi da estrarre. Scegli Article per un singolo oggetto o Catalog per una raccolta di schede.</p>}
   </>
@@ -236,14 +237,27 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
         column,
       )}
     </div>}
+    {dialog && dialog !== 'chat' && dialog !== 'models' && (
+      <ModalDialog ariaLabel="Template" onDismiss={() => open(undefined)} dismissDisabled={!!busy}
+        className="m-auto h-[min(90dvh,48rem)] w-full max-w-xl rounded-card border border-line bg-surface text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]">
+        <div className="flex h-full flex-col">
+          <header className="flex items-center justify-between border-b border-line px-4 py-2.5">
+            <h2 className="text-content font-semibold">{dialog === 'new' ? 'Create template' : 'Edit template'}</h2>
+            <Button size="sm" disabled={!!busy} onClick={() => open(undefined)}>Cancel</Button>
+          </header>
+          <div className="min-h-0 flex-1">
+            <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}
+              select={id => { setSchema(id); if (sourceId) show('schema'); open(undefined) }}/>
+          </div>
+          {error && <p className="px-4 pb-2 text-compact text-danger" role="alert">{error}</p>}
+        </div>
+      </ModalDialog>
+    )}
     <div className="local-controls">
     {dialog === 'models' ? <Dialog title="Modelli PDF" close={() => open(undefined)}><Models/></Dialog> :
       dialog === 'chat' ? <Dialog title="Chat e suggerimenti" close={() => open(undefined)}>
       <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
-    </Dialog> : dialog && <Dialog title={dialog === 'new' ? 'Nuovo schema' : 'Modifica schema'} close={() => open(undefined)}>
-      <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}
-        select={id => { setSchema(id); if (sourceId) show('schema'); open(undefined) }}/>
-    </Dialog>}
+    </Dialog> : null}
     {reprocessing && <Dialog title="Reprocess PDF" close={() => setReprocessing('')}>
       <p>Read the local copy of {sources.find(s => s.id === reprocessing)?.name} again. Previous extractions will keep their original sources.</p>
       <label className="check"><input type="checkbox" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR</label>
