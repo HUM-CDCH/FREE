@@ -2,13 +2,12 @@ import {
   authenticatedFetch,
   reportAuthenticationRequired,
 } from './auth/authenticatedFetch.ts'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { EvidenceLink } from 'extraction/durable-types'
 import { createPortal } from 'react-dom'
-import * as pdfjsLib from 'pdfjs-dist'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.mjs?url'
-import { PDFViewer, EventBus } from 'pdfjs-dist/web/pdf_viewer.mjs'
-import type { PDFViewerOptions } from 'pdfjs-dist/types/web/pdf_viewer'
+import { ResponseException } from 'pdfjs-dist'
+import { isEditableTarget, usePdfViewer } from './usePdfViewer'
+import DocumentPane from './DocumentPane'
 import RightRail from './RightRail'
 import DocumentHistory from './DocumentHistory'
 import ValueHistory from './ValueHistory'
@@ -38,12 +37,7 @@ import { ADMISSION_UNCERTAIN, METHOD_CHANGED, isActive, useExtraction } from './
 import { useToast } from './useToast'
 import { savedMethodFor, useSavedMethod } from './savedMethod'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
-import { SegmentedControl, Spinner, Toast } from './ui'
-import { PageNavigation } from './PageNavigation'
-import { DisclosureGlyph, FitWidthGlyph, MinusGlyph, PlusGlyph, ThumbnailsGlyph } from './ui/icons'
-import { createThumbnailRenderer } from './PageThumbnails'
-import PagePager from './PagePager'
-import { AnnotationEditorType, AnnotationMode } from 'pdfjs-dist'
+import { SegmentedControl, Toast } from './ui'
 import type { DocumentSnapshot, ProjectContextActivitySummary } from './projectContexts/transport'
 import { BatchRequestError, openBatchExtraction } from './projectContexts/batchExtractions'
 import ApproveSchemaDialog from './projectContexts/ApproveSchemaDialog'
@@ -58,61 +52,9 @@ import { browserStudioPath } from './studioUrl.js'
 import { extractionSchemaInitialName } from '../shared/schemaRevision.contract'
 import { CHOOSE_RECORD_SCOPE } from '../shared/recordScopeWords'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
-
-/** The largest decoded image pdf.js keeps per page, in RGBA bytes (about 8 megapixels); its worker downscales anything
- *  larger. A 600 dpi A3 scan decodes to 70 megapixels (279 MB), which every repaint then resamples onto a canvas of
- *  under 2. 8 megapixels still covers an A3 page at 200% zoom, or at 100% on a 2x display. */
-const DECODED_IMAGE_BYTES = 2 ** 25
-
 const COLLAPSED_WIDTH = 46
 const RAIL_MIN = 264
 const RAIL_MAX = 560
-const ANNOTATION_HIGHLIGHT_COLORS = 'annotation=#FFF066'
-
-// Highlight-on-selection is temporarily disabled: pdf.js's HIGHLIGHT editor
-// mode calls `selection.empty()` on mouseup to turn a text selection into a
-// highlight annotation, which left nothing for the browser's native copy to
-// act on. Flip this back to true to restore highlight creation once that's
-// worth the copy/paste tradeoff again.
-// pdf.js's `.page:has(.annotationEditorLayer.nonEditing) … .editorAnnotation` rule is inert while this is off.
-// Re-profile overlay painting before enabling highlights: this dependency selector can invalidate the page's styles.
-const HIGHLIGHT_ANNOTATIONS_ENABLED = false
-
-// Mirrors the target check in pdf.js's free-highlight pointerdown handler
-// (AnnotationEditorLayer #textLayerPointerDown): the text-layer background
-// and its non-text children.
-function isFreeHighlightTarget(target: EventTarget | null) {
-  if (!(target instanceof Element)) {
-    return false
-  }
-
-  const textLayer = target.closest('.textLayer')
-  if (!textLayer) {
-    return false
-  }
-
-  return (
-    target === textLayer ||
-    target.getAttribute('role') === 'img' ||
-    target.classList.contains('endOfContent') ||
-    target.classList.contains('textLayerImages') ||
-    target.classList.contains('textLayerImagePlaceholder')
-  )
-}
-
-function isEditableTarget(target: EventTarget | null) {
-  return (
-    target instanceof Element &&
-    target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') !==
-      null
-  )
-}
-
-type LoadState =
-  | { status: 'loading' }
-  | { status: 'ready'; pageCount: number }
-  | { status: 'error'; message: string }
 
 // The parsing service's Markdown index of the current document, built on upload.
 type DocIndex =
@@ -268,17 +210,26 @@ export function DocumentWorkspace({
   project = null,
   onReviewFinalized,
 }: DocumentWorkspaceProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const viewerRef = useRef<HTMLDivElement | null>(null)
-  const [pdfViewer, setPdfViewer] = useState<PDFViewer | null>(null)
+  const source = useMemo(() => ({
+    annotations: true,
+    read: () => ({
+      url: browserStudioPath(pdfUrl),
+      wasmUrl: browserStudioPath('/assets/pdfjs-wasm/'),
+    }),
+    failure(error: unknown) {
+      if (error instanceof ResponseException && error.status === 401)
+        reportAuthenticationRequired()
+      onInitialResourceLoadFailure?.()
+      return error instanceof Error ? error.message : 'Unable to load the PDF.'
+    },
+  }), [onInitialResourceLoadFailure, pdfUrl])
+  const reader = usePdfViewer(source)
+  const { containerRef, pdfViewer, loadState, currentPage } = reader
   const activeSourceRepresentationIdRef = useRef(sourceRepresentationId)
   useEffect(() => {
     activeSourceRepresentationIdRef.current = sourceRepresentationId
   }, [sourceRepresentationId])
 
-  const [loadState, setLoadState] = useState<LoadState>({ status: 'loading' })
-  const [pdfDocument, setPdfDocument] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
-  const [zoomPercent, setZoomPercent] = useState(100)
   const { toast, showToast, dismissToast, holdToast, consumeSwitch } = useToast()
   const schema = useDurableCurrentSchemaRevision({
     projectContextId,
@@ -379,11 +330,6 @@ export function DocumentWorkspace({
   const [savingForRun, setSavingForRun] = useState(false)
   const [controlling, setControlling] = useState(false)
   const [projectError, setProjectError] = useState<string | null>(null)
-  // The page the viewer shows (pdf.js `pagechanging`).
-  const [currentPage, setCurrentPage] = useState(1)
-  const [pagesOpen, setPagesOpen] = useState(false)
-  const pageNavigationId = useId()
-  const pagesToggleRef = useRef<HTMLButtonElement>(null)
   // Article or Catalog is the schema's own saved record scope (the Current Schema Revision's, or the choice its next
   // save declares); null until one is chosen. The selector never changes the strategy of an active or persisted attempt.
   const nextExtractionStrategy: ExtractionStrategy | null =
@@ -451,8 +397,6 @@ export function DocumentWorkspace({
   }
   if (renderedSourceRepresentationId !== sourceRepresentationId) {
     setRenderedSourceRepresentationId(sourceRepresentationId)
-    setLoadState({ status: 'loading' })
-    setZoomPercent(100)
     setSelectedInspectionId(persistedExtraction?.extractionId ?? null)
     setProjectError(null)
     if (toast?.outlivesSwitch) consumeSwitch()
@@ -469,178 +413,6 @@ export function DocumentWorkspace({
   const indexing = docIndex.status === 'parsing'
   const documentMarkdown = docIndex.status === 'ready' ? docIndex.markdown : null
   const parsedDocument = docIndex.status === 'ready' ? docIndex.document : null
-  const setContainerNode = useCallback((node: HTMLDivElement | null) => {
-    containerRef.current = node
-  }, [])
-
-  const setViewerNode = useCallback((node: HTMLDivElement | null) => {
-    viewerRef.current = node
-  }, [])
-
-  // The toolbar floats over the document area. Its bottom edge moves as its controls wrap, so the pane carries it
-  // as --toolbar-inset for the scrollers under it (index.css).
-  const measureToolbar = useCallback((toolbar: HTMLDivElement | null) => {
-    const pane = toolbar?.parentElement
-    if (!toolbar || !pane || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => pane.style.setProperty('--toolbar-inset', `${toolbar.offsetTop + toolbar.offsetHeight}px`))
-    observer.observe(toolbar)
-    return () => observer.disconnect()
-  }, [])
-
-  useEffect(() => {
-    const container = containerRef.current
-    const viewer = viewerRef.current
-    if (!container || !viewer) {
-      return
-    }
-
-    const abortController = new AbortController()
-    const eventBus = new EventBus()
-
-    const viewerOptions: PDFViewerOptions = {
-      container,
-      viewer,
-      eventBus,
-      annotationMode: AnnotationMode.ENABLE,
-      annotationEditorMode: HIGHLIGHT_ANNOTATIONS_ENABLED
-        ? AnnotationEditorType.HIGHLIGHT
-        : AnnotationEditorType.NONE,
-      annotationEditorHighlightColors: ANNOTATION_HIGHLIGHT_COLORS,
-    }
-
-    // pdfjs-dist 6 supports abortSignal at runtime, but its PDFViewerOptions type omits it.
-    const abortableViewerOptions = {
-      ...viewerOptions,
-      abortSignal: abortController.signal,
-    }
-
-    const pdfViewer = new PDFViewer(abortableViewerOptions)
-
-    // pdf.js starts a free (rectangular) highlight from pointerdown on blank
-    // text-layer areas; intercept those during capture, before its own
-    // text-layer listener, so only text selections can create highlights.
-    // Moot while highlight creation is disabled, but kept alongside the flag
-    // so re-enabling HIGHLIGHT_ANNOTATIONS_ENABLED restores this too.
-    if (HIGHLIGHT_ANNOTATIONS_ENABLED) {
-      container.addEventListener(
-        'pointerdown',
-        (event) => {
-          if (isFreeHighlightTarget(event.target)) {
-            event.preventDefault()
-            event.stopPropagation()
-          }
-        },
-        { capture: true, signal: abortController.signal },
-      )
-    }
-
-    const syncZoom = ({ scale }: { scale: number }) => {
-      setZoomPercent(Math.round(scale * 100))
-    }
-    eventBus.on('scalechanging', syncZoom, { signal: abortController.signal })
-    eventBus.on('pagechanging', ({ pageNumber }: { pageNumber: number }) => setCurrentPage(pageNumber),
-      { signal: abortController.signal })
-    setCurrentPage(1)
-
-    container.addEventListener(
-      'wheel',
-      (event) => {
-        if (!event.ctrlKey && !event.metaKey) return
-        event.preventDefault()
-        // Ctrl/Cmd + wheel zooms around the cursor; trackpad pinch arrives
-        // as ctrlKey wheel events with small deltas, so scale smoothly.
-        const lineHeight = event.deltaMode === 1 ? 25 : event.deltaMode === 2 ? 120 : 1
-        pdfViewer.updateScale({
-          drawingDelay: 150,
-          scaleFactor: Math.exp(-event.deltaY * 0.0015 * lineHeight),
-          origin: [event.clientX, event.clientY],
-        })
-      },
-      { signal: abortController.signal, passive: false },
-    )
-    document.addEventListener(
-      'keydown',
-      (event) => {
-        if (isEditableTarget(event.target)) return
-        const key = event.key
-        if (key === '+' || key === '=' || key === 'Add') {
-          event.preventDefault()
-          pdfViewer.increaseScale()
-        } else if (key === '-' || key === 'Subtract') {
-          event.preventDefault()
-          pdfViewer.decreaseScale()
-        } else if (key === '0' || key === 'Numpad0') {
-          event.preventDefault()
-          pdfViewer.currentScale = 1
-        }
-      },
-      { signal: abortController.signal },
-    )
-
-    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null
-    setPdfViewer(pdfViewer)
-    setLoadState({ status: 'loading' })
-
-    async function loadPdf() {
-      try {
-        loadingTask = pdfjsLib.getDocument({
-          url: browserStudioPath(pdfUrl),
-          wasmUrl: browserStudioPath('/assets/pdfjs-wasm/'),
-          canvasMaxAreaInBytes: DECODED_IMAGE_BYTES,
-        })
-        const pdf = await loadingTask.promise
-        if (abortController.signal.aborted) {
-          return
-        }
-
-        setPdfDocument(pdf)
-        pdfViewer.setDocument(pdf)
-        // setDocument initializes page views asynchronously. Setting a scale
-        // before the first page exists makes pdf.js try (and fail) to scroll
-        // to page 1 while updating the scale.
-        const firstPage = await pdfViewer.firstPagePromise
-        if (abortController.signal.aborted) {
-          return
-        }
-
-        // Open fitted to the pane width. PDF.js scales the canvas and the evidence layers together.
-        pdfViewer.currentScaleValue = firstPage && (containerRef.current?.clientWidth ?? 0) > 32
-          ? 'page-width'
-          : String(pdfViewer.currentScale)
-        setZoomPercent(Math.round(pdfViewer.currentScale * 100))
-        setLoadState({ status: 'ready', pageCount: pdf.numPages })
-      } catch (error) {
-        if (abortController.signal.aborted) {
-          return
-        }
-
-        if (error instanceof pdfjsLib.ResponseException && error.status === 401)
-          reportAuthenticationRequired()
-        setLoadState({
-          status: 'error',
-          message: error instanceof Error ? error.message : 'Unable to load the PDF.',
-        })
-        onInitialResourceLoadFailure?.()
-      }
-    }
-
-    void loadPdf()
-
-    return () => {
-      setPdfViewer(null)
-      setPdfDocument(null)
-      // Runtime setDocument(null) clears viewer state, but the shipped type omits null.
-      ;(pdfViewer.setDocument as (pdfDocument: pdfjsLib.PDFDocumentProxy | null) => void).call(
-        pdfViewer,
-        null,
-      )
-      abortController.abort()
-      if (loadingTask) void loadingTask.destroy()
-    }
-  }, [onInitialResourceLoadFailure, pdfUrl])
-
-  const thumbnails = useMemo(() => (pdfDocument ? createThumbnailRenderer(pdfDocument) : null), [pdfDocument])
-  useEffect(() => () => thumbnails?.dispose(), [thumbnails])
 
   // Read the retained canonical index separately from the viewer so it never
   // reloads the PDF or clears annotations.
@@ -1540,14 +1312,6 @@ export function DocumentWorkspace({
     </aside>
     </>
   )
-  // pdf.js lands a page at the pane's top edge, under the floating toolbar: step back by the pane's scroll padding.
-  const goToPage = (page: number) => {
-    if (!pdfViewer) return
-    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
-    pdfViewer.currentPageNumber = page
-    const container = containerRef.current
-    if (container) container.scrollTop -= parseFloat(getComputedStyle(container).scrollPaddingTop) || 0
-  }
   const approveRevisionId =
     schemaSnap.extractableSchemaRevisionId ??
     project?.summary.currentSchemaRevisionId ??
@@ -1623,135 +1387,35 @@ export function DocumentWorkspace({
       <div className="min-h-0 flex-1 overflow-hidden">
         <div className="relative flex h-full min-h-0 overflow-hidden">
           {/* Reserve COLLAPSED_WIDTH for the schema rail when it becomes an overlay. */}
-          <section className="document-pane relative flex min-h-0 min-w-0 flex-1 flex-col max-[860px]:mr-[46px]" aria-label="PDF document">
-            <div ref={measureToolbar} className="document-toolbar flex shrink-0 flex-wrap items-center gap-2 rounded-card border border-line bg-surface shadow-lift">
-              {/* Above the thumbnail rail it opens; held down while the rail is shown. */}
-              <button ref={pagesToggleRef} type="button" aria-label="Page thumbnails" aria-expanded={pagesOpen} aria-controls={pageNavigationId}
-                title={pagesOpen ? 'Hide page thumbnails' : 'Show page thumbnails'}
-                disabled={loadState.status !== 'ready'} onClick={() => setPagesOpen((open) => !open)}
-                className="tool-button size-8 aria-expanded:bg-surface-muted aria-expanded:text-ink">
-                <ThumbnailsGlyph />
-              </button>
-              {loadState.status === 'ready' ? (
-                <PagePager page={currentPage} pageCount={loadState.pageCount}
-                  // eslint-disable-next-line react-hooks/immutability -- goToPage sets a pdf.js command setter from an event, never during render
-                  onNavigate={goToPage} />
-              ) : (
-                <p role="status" aria-live="polite" className={`min-w-0 truncate text-compact font-medium ${loadState.status === 'error' ? 'text-danger' : 'text-ink-muted'}`}>
-                  <span title={loadState.status === 'error' ? loadState.message : undefined}>
-                    {loadState.status === 'loading' ? 'Loading PDF…' : loadState.message}
-                  </span>
-                </p>
-              )}
-              {loadState.status === 'ready' && (
-                <div className="flex shrink-0 items-center gap-1" role="group" aria-label="PDF zoom">
-                  <button
-                    type="button"
-                    aria-label="Zoom out"
-                    title="Zoom out (Ctrl + -)"
-                    disabled={zoomPercent <= 10}
-                    onClick={() => pdfViewer?.decreaseScale()}
-                    className="tool-button size-8"
-                  >
-                    <MinusGlyph />
-                  </button>
-                  {/* One field, two actions: the percentage resets the zoom, the caret lists the presets. */}
-                  <div className="flex h-8 items-stretch rounded-control border border-line text-ink-muted">
-                  <button
-                    type="button"
-                    aria-label="Reset zoom to 100%"
-                    title="Reset zoom to 100%"
-                    onClick={() => {
-                      // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
-                      if (pdfViewer) pdfViewer.currentScale = 1
-                    }}
-                    className="min-w-11 cursor-pointer rounded-l-[7px] pl-2 pr-1 text-center text-secondary font-medium tabular-nums outline-none transition-colors hover:bg-surface-muted hover:text-ink"
-                  >
-                    {zoomPercent}%
-                  </button>
-                  <label className="relative grid w-6 shrink-0 place-items-center rounded-r-[7px] transition-colors hover:bg-surface-muted hover:text-ink has-focus-visible:outline-2 has-focus-visible:outline-accent">
-                    <DisclosureGlyph open />
-                    <select aria-label="Zoom presets" title="Zoom presets" value="" className="absolute inset-0 w-full cursor-pointer opacity-0"
-                      onChange={(event) => {
-                        // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
-                        if (pdfViewer) pdfViewer.currentScale = Number(event.target.value) / 100
-                      }}>
-                      <option value="" disabled>Zoom level</option>
-                      {[50, 75, 100, 125, 150, 200].map(percent => <option key={percent} value={percent}>{percent}%</option>)}
-                    </select>
-                  </label>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Zoom in"
-                    title="Zoom in (Ctrl + +)"
-                    disabled={zoomPercent >= 2500}
-                    onClick={() => pdfViewer?.increaseScale()}
-                    className="tool-button size-8"
-                  >
-                    <PlusGlyph />
-                  </button>
-                </div>
-              )}
-              {loadState.status === 'ready' && documentView === 'pdf' && (
-                <button type="button" aria-label="Fit page width" title="Fit page width"
-                  className="tool-button size-8"
-                  onClick={() => {
-                    // eslint-disable-next-line react-hooks/immutability -- pdf.js command setter; React owns the instance identity, not its internal state
-                    if (pdfViewer) pdfViewer.currentScaleValue = 'page-width'
-                  }}><FitWidthGlyph /></button>
-              )}
-              {/* One group, so a narrow pane wraps both to the next row together, still at the far end. */}
+          <DocumentPane
+            reader={reader}
+            marksShown={marksShown}
+            className="max-[860px]:mr-[46px]"
+            toolbar={
+              /* One group, so a narrow pane wraps both to the next row together, still at the far end. */
               <div className="view-controls ml-auto flex shrink-0 items-center gap-2">
-              <button type="button" aria-label="Highlight everything" title="Highlight everything" aria-pressed={marksShown} onClick={() => sendHighlight({ type: 'toggle' })}
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink aria-pressed:text-ink">
-                <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Highlight everything</span>
-              </button>
-              <SegmentedControl aria-label="Document view" value={documentView} onChange={setDocumentView}
-                options={[{ value: 'pdf', label: 'PDF' }, { value: 'markdown', label: 'Markdown' }]} />
+                <button type="button" aria-label="Highlight everything" title="Highlight everything" aria-pressed={marksShown} onClick={() => sendHighlight({ type: 'toggle' })}
+                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink aria-pressed:text-ink">
+                  <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Highlight everything</span>
+                </button>
+                <SegmentedControl aria-label="Document view" value={documentView} onChange={setDocumentView}
+                  options={[{ value: 'pdf', label: 'PDF' }, { value: 'markdown', label: 'Markdown' }]} />
               </div>
-            </div>
-            <div className="relative flex min-h-0 flex-1">
-              {loadState.status === 'ready' && pagesOpen && <PageNavigation
-                id={pageNavigationId} pageCount={loadState.pageCount} currentPage={currentPage}
-                // eslint-disable-next-line react-hooks/immutability -- goToPage sets a pdf.js command setter from an event, never during render
-                onNavigate={goToPage}
-                onClose={() => { setPagesOpen(false); pagesToggleRef.current?.focus() }}
-                thumbnails={thumbnails} />}
-              <div className="relative min-w-0 flex-1">
-                <div className={`pdf-viewer scrollbar-subtle absolute inset-0 overflow-auto py-4 sm:py-6.5 ${marksShown ? '' : 'evidence-marks-off'}`} ref={setContainerNode}>
-                  <div className="pdfViewer" ref={setViewerNode} />
-                </div>
-                {/* Where the Evidence sits in the whole document: ticks over the PDF's scrollbar (pdf-viewer.css). */}
-                <div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />
-                {/* Over the PDF, which stays mounted with its marks and position. The Markdown's marks show only while the
-                    rail is open. */}
-                {documentView === 'markdown' && (<>
-                  <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
-                    <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={effectiveRailOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
-                  </div>
-                  {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
-                  <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />
-                </>)}
+            }
+            overlay={<div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />}
+            markdown={documentView === 'markdown' && (<>
+              <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
+                <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={effectiveRailOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
               </div>
-              {/* Under the document toolbar, over the page: the toast never covers the toolbar's controls. Above the loading
-                  cover (z-20), which a notice outliving a switch of Source Representation shows under, and above the
-                  rail (z-30), which under 860px overlays the page's right side when open: the toast and its action
-                  stay visible and take the pointer there. No ancestor up to the workspace sets a stacking context, so
-                  this z-40 competes with the rail's z-30 directly. */}
-              {toast && (
-                <div className="pointer-events-none absolute inset-x-4 top-[calc(var(--toolbar-inset,0px)+0.75rem)] z-40 flex justify-center">
-                  <Toast key={toast.id} wrap className="[overflow-wrap:anywhere]" message={toast.message} action={toast.action} onDismiss={dismissToast} onHoldChange={holdToast} />
-                </div>
-              )}
-            </div>
-            {loadState.status === 'loading' && (
-              <Spinner
-                className="absolute inset-0 z-20 justify-center bg-canvas/85 backdrop-blur-[1px]"
-                ariaLabel="Loading Source Document"
-              />
+              {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
+              <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />
+            </>)}
+            notice={toast && (
+              <div className="pointer-events-none absolute inset-x-4 top-[calc(var(--toolbar-inset,0px)+0.75rem)] z-40 flex justify-center">
+                <Toast key={toast.id} wrap className="[overflow-wrap:anywhere]" message={toast.message} action={toast.action} onDismiss={dismissToast} onHoldChange={holdToast} />
+              </div>
             )}
-          </section>
+          />
           {/* The project's chat: AppFrame's own column beside the whole document area, else (a bare workspace) here. */}
           {chatColumn === undefined ? railColumn : chatColumn && createPortal(railColumn, chatColumn)}
         </div>

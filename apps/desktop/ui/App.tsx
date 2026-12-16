@@ -169,7 +169,7 @@ function Board({ projectId, sourceId, jobId, select, onHome }: {
         </nav>
       }
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
-      <div className="min-h-0 min-w-0 flex-1">{pdfId && <Pdf key={pdfId} id={pdfId} page={mark?.page} boxes={mark?.boxes}/>}</div>
+      {pdfId && <Pdf key={pdfId} id={pdfId} page={mark?.page} boxes={mark?.boxes}/>}
       <aside className="local-controls flex w-[clamp(332px,29vw,450px)] shrink-0 flex-col">
         <div className="inspector h-full">
           <div className="tabs">
