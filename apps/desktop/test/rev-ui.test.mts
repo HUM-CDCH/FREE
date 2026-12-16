@@ -123,6 +123,17 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
     ],
   }, 'src-2')
   assert.equal(allDone?.id, 'src-2')
+
+  // When every source (including activeDocumentId) has an open job, returns undefined.
+  const allBlocked = pendingExtractSource({
+    sources,
+    schemas,
+    jobs: [
+      makeJob({ id: 'j1', documentId: 'doc-1', state: 'paused', intent: 'PAUSE', inputs: { ...makeJob().inputs, sourceRevisionId: 'src-1', schemaRevisionId: 'schema-2' } }),
+      makeJob({ id: 'j2', documentId: 'doc-2', state: 'failed', intent: 'RUN', inputs: { ...makeJob().inputs, sourceRevisionId: 'src-2', schemaRevisionId: 'schema-2' } }),
+    ],
+  }, 'src-2')
+  assert.equal(allBlocked, undefined)
 })
 
 test('Review cell editor state is scoped to the active key and never bleeds across selection changes', () => {

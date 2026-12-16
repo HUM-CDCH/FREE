@@ -94,6 +94,7 @@ class Replay(CapturePlanner):
         self.binding = digest([inputs, source_digest])
         self.answered = answered
         self.rejected = set()
+        self.seen_calls = []
         self.budget = (CodexCounter(inputs["model"], inputs["contextTokens"])
                        if inputs["target"]["provider"] == "codex-cli" else
                        Budget("desktop-json-bytes-v1", inputs["model"], inputs["contextTokens"]))
@@ -121,6 +122,8 @@ class Replay(CapturePlanner):
                 if finish == "length":
                     if reply.get("text") != "":
                         raise ValueError()
+                    self.seen_calls.append((key, stage, record, len(user), schema,
+                                            frozenset(user.splitlines()) if stage == "record" else None, True))
                     return None, [Call(stage, record, used, sent, 0, "length", False, TRUNCATED_REPLY,
                                        counted, counter.context_tokens, request["max_tokens"])]
                 if finish is not None:
@@ -132,6 +135,8 @@ class Replay(CapturePlanner):
                 # Leave this call pending so the native reader can still publish its peers.
                 self.rejected.add(key)
             else:
+                self.seen_calls.append((key, stage, record, len(user), schema,
+                                        frozenset(user.splitlines()) if stage == "record" else None, False))
                 return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
                                      request["max_tokens"])]
         self.pending[key] = {"key": key, **request}
@@ -174,8 +179,21 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
     if result is not None and pdf is not None:
         from kei_exp.kie.extract.value_mark import place_links
         place_links(result.get("evidence", []), evidence.passages, pdf)
+    unrecovered = []
+    if result is not None and not retained.processing_complete(result):
+        for i, (key, stage, record, user_len, schema, lines, is_length) in enumerate(replay.seen_calls):
+            if not is_length:
+                continue
+            subdivided = any(
+                s == stage and r == record and ul < user_len
+                and (stage != "record" or (sc == schema and cl <= lines))
+                for _, s, r, ul, sc, cl, _ in replay.seen_calls[i + 1:]
+            )
+            if not subdivided and key not in unrecovered:
+                unrecovered.append(key)
     return {"pending": list(replay.pending.values()), "done": result is not None,
             "rejected": sorted(replay.rejected),
+            "truncated": unrecovered,
             "snapshot": replay.lease.snapshot(result)}
 
 if __name__ == "__main__":

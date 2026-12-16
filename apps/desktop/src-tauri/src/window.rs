@@ -171,6 +171,7 @@ pub fn status(app: &AppHandle, active: bool) {
     }
 }
 
+#[cfg(test)]
 pub async fn drain(bridge: &Bridge, confirm: impl FnOnce() -> bool) -> Result<bool, String> {
     drain_with_timeout(bridge, confirm, CONTROL_TIMEOUT).await
 }
@@ -225,24 +226,53 @@ async fn apply(
     confirm: impl FnOnce() -> bool,
     install: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    apply_with_timeout(phase, bridge, CONTROL_TIMEOUT, confirm, install).await
+}
+
+async fn apply_with_timeout(
+    phase: &AtomicU8,
+    bridge: &Bridge,
+    limit: Duration,
+    confirm: impl FnOnce() -> bool,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Stay in DRAINING during pre-install drain so a hung drain can still be force-quit.
     phase
-        .compare_exchange(OPEN, UPDATING, SeqCst, SeqCst)
+        .compare_exchange(OPEN, DRAINING, SeqCst, SeqCst)
         .map_err(|_| "update_busy")?;
-    let result = match drain(bridge, confirm).await {
-        Ok(true) if install().is_ok() => Ok(()),
-        Ok(true) => cancel_exit(bridge, CONTROL_TIMEOUT)
-            .await
-            .and(Err("update_failed".into())),
-        Ok(false) => Err("cancelled".into()),
-        Err(code) if code == "service_unavailable" => Err(code),
-        Err(_) => Err("save_failed".into()),
-    };
-    if result.is_ok() {
-        phase.store(EXITING, SeqCst);
-    } else {
-        let _ = phase.compare_exchange(UPDATING, OPEN, SeqCst, SeqCst);
+    match drain_with_timeout(bridge, confirm, limit).await {
+        Ok(true) => {
+            if phase
+                .compare_exchange(DRAINING, UPDATING, SeqCst, SeqCst)
+                .is_err()
+            {
+                return Err("cancelled".into());
+            }
+            if install().is_ok() {
+                phase.store(EXITING, SeqCst);
+                return Ok(());
+            }
+            let result = cancel_exit(bridge, limit)
+                .await
+                .and(Err("update_failed".into()));
+            let _ = phase.compare_exchange(UPDATING, OPEN, SeqCst, SeqCst);
+            result
+        }
+        Ok(false) => {
+            let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            Err("cancelled".into())
+        }
+        Err(code) if code == "service_unavailable" => {
+            // If a slow writer received prepareExit before timeout, unfreeze it cleanly.
+            let _ = cancel_exit(bridge, limit).await;
+            let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            Err(code)
+        }
+        Err(_) => {
+            let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            Err("save_failed".into())
+        }
     }
-    result
 }
 
 pub async fn upgrade(app: &AppHandle, expected: &str) -> Result<(), String> {
@@ -341,11 +371,15 @@ async fn finish_exit(
             }
             let quit = confirm_force();
             force_prompt.store(false, SeqCst);
-            if quit {
-                phase.store(EXITING, SeqCst);
+            if quit
+                && phase
+                    .compare_exchange(DRAINING, EXITING, SeqCst, SeqCst)
+                    .is_ok()
+            {
                 bridge.shutdown();
+                return true;
             }
-            quit
+            false
         }
     }
 }

@@ -34,7 +34,7 @@ export function pendingExtractSource(
     if (hasOpenJob(data.jobs, s.id)) return false
     const newest = data.jobs.find(j => j.documentId === s.documentId)
     return newest?.state !== 'complete' || newest.inputs.sourceRevisionId !== s.id || newest.inputs.schemaRevisionId !== template
-  }) ?? current
+  }) ?? (current && !hasOpenJob(data.jobs, current.id) ? current : undefined)
 }
 
 export default function Project({

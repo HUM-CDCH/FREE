@@ -7,7 +7,7 @@ for await(const s of createInterface({input:process.stdin})){
  let result=null, error
  if(method==='prepareExit'){
     if(which==='mute')continue
-    if(which==='slow'){setTimeout(()=>console.log(JSON.stringify({id,result:true})),350);continue}
+    if(which==='slow'){setTimeout(()=>{log.push('late');console.log(JSON.stringify({id,result:true}))},350);continue}
     if(which==='offline')error='service_unavailable'
     else if(which==='broken')result='unknown'
     else result=which!=='idle'

@@ -492,8 +492,9 @@ test('terminal truncated leaf is dropped on incomplete done so Retry re-asks onl
         complete = answers[kLeaf].finish !== 'length';
       }
       const done = pending.length === 0;
+      const truncated = done && !complete && answers[kLeaf]?.finish === 'length' ? [kLeaf] : [];
       console.log(JSON.stringify({
-        pending, rejected: [], done,
+        pending, rejected: [], truncated, done,
         snapshot: {
           records: complete ? [{ title: 'Atlante' }] : [],
           values: [],
@@ -535,4 +536,119 @@ test('terminal truncated leaf is dropped on incomplete done so Retry re-asks onl
   await runAttempt('stop')
   assert.equal(q.get(id).state, 'complete')
   assert.deepEqual(asked, ['p12', 'p1', 'p1'])
+})
+
+test('Pause and incompletePages never delete cached finish:length entries', async (t) => {
+  const kParent = 'c'.repeat(64)
+  const kLeaf = 'd'.repeat(64)
+  const makeChild = () => `
+    import { createInterface } from 'node:readline';
+    let inputs, answers, round = 0;
+    const kParent = '${kParent}', kLeaf = '${kLeaf}';
+    for await (const line of createInterface({ input: process.stdin })) {
+      if (!round++) ({ inputs, answers } = JSON.parse(line));
+      else Object.assign(answers, JSON.parse(line));
+      const pending = [];
+      let complete = false;
+      if (!answers[kParent]) {
+        pending.push({ key: kParent, stage: 'record', system: 's', user: 'p12', schema: { type: 'object' }, max_tokens: 256 });
+      } else if (!answers[kLeaf]) {
+        pending.push({ key: kLeaf, stage: 'record', system: 's', user: 'p1', schema: { type: 'object' }, max_tokens: 256 });
+      } else {
+        complete = answers[kLeaf].finish !== 'length';
+      }
+      const done = pending.length === 0;
+      const truncated = done && !complete && answers[kLeaf]?.finish === 'length' ? [kLeaf] : [];
+      console.log(JSON.stringify({
+        pending, rejected: [], truncated, done,
+        snapshot: {
+          records: complete ? [{ title: 'Atlante' }] : [],
+          values: [],
+          coverage: { sourceGeneration: inputs.generation, processingComplete: complete },
+        },
+      }));
+      if (done) break;
+    }
+  `
+
+  // Case 1: Pause arrives while final leaf call is in flight -> neither parent nor leaf is deleted.
+  for (const leafMode of ['stop', 'cut'] as const) {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const q = new Queue(db)
+    const { id } = q.admit('req-pause-' + leafMode, {
+      selectionId: randomUUID(),
+      sourceRevisionId: 's1',
+      schemaRevisionId: 'r1',
+      projectId: 'p1',
+      model: 'requested',
+      strategy: 'ARTICLE',
+      generation: 'g1',
+      incompletePages: [],
+    })
+    const job = q.claim()!
+    const child = spawn(process.execPath, ['--input-type=module', '-e', makeChild()])
+    const worker = start(
+      q,
+      job,
+      { runDir: 'none', pdf: 'fake' } as never,
+      async () => async (req, signal) => {
+        if (req.user === 'p12') {
+          httpMode = 'cut'
+          return complete(httpConfig, { ...sampleRequest, max_tokens: req.max_tokens }, signal)
+        }
+        q.command(id, 'PAUSE')
+        worker.control('PAUSE')
+        httpMode = leafMode
+        return complete(httpConfig, { ...sampleRequest, max_tokens: req.max_tokens }, signal)
+      },
+      child,
+      (_job, p) => durableValueSchema.array().parse(p.snapshot.values),
+    )
+    await worker.finished
+    assert.equal(q.get(id).state, 'paused', `pause(${leafMode}) should end paused`)
+    const saved = q.latest(id)!
+    assert.equal(saved.answers[kParent]?.finish, 'length', `pause(${leafMode}) must preserve cached parent`)
+    if (leafMode === 'cut') {
+      assert.equal(saved.answers[kLeaf]?.finish, 'length', 'pause(cut) must not prune truncated leaf on pause')
+    }
+  }
+
+  // Case 2: Source has incompletePages (missing === true) -> cached finish:length entries survive.
+  for (const leafMode of ['stop', 'cut'] as const) {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const q = new Queue(db)
+    const { id } = q.admit('req-missing-' + leafMode, {
+      selectionId: randomUUID(),
+      sourceRevisionId: 's1',
+      schemaRevisionId: 'r1',
+      projectId: 'p1',
+      model: 'requested',
+      strategy: 'ARTICLE',
+      generation: 'g1',
+      incompletePages: [2],
+    })
+    const job = q.claim()!
+    const child = spawn(process.execPath, ['--input-type=module', '-e', makeChild()])
+    const worker = start(
+      q,
+      job,
+      { runDir: 'none', pdf: 'fake' } as never,
+      async () => async (req, signal) => {
+        httpMode = req.user === 'p12' ? 'cut' : leafMode
+        return complete(httpConfig, { ...sampleRequest, max_tokens: req.max_tokens }, signal)
+      },
+      child,
+      (_job, p) => durableValueSchema.array().parse(p.snapshot.values),
+    )
+    await worker.finished
+    assert.equal(q.get(id).state, 'failed', `missing(${leafMode}) should fail with source_incomplete`)
+    assert.equal((db.prepare('SELECT error FROM job WHERE id=?').get(id) as { error: string | null }).error, 'source_incomplete')
+    const saved = q.latest(id)!
+    assert.equal(saved.answers[kParent]?.finish, 'length', `missing(${leafMode}) must preserve cached parent`)
+    if (leafMode === 'cut') {
+      assert.equal(saved.answers[kLeaf]?.finish, 'length', 'missing(cut) must preserve truncated leaf on source_incomplete')
+    }
+  }
 })

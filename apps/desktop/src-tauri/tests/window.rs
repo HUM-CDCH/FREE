@@ -113,7 +113,7 @@ fn install_only_after_saving_or_restore_access() {
             0,
             false,
             false,
-            "prepareExit",
+            "prepareExit/cancelExit",
         ),
         (
             "broken",
@@ -197,7 +197,7 @@ fn install_only_after_saving_or_restore_access() {
                     &phase,
                     &b,
                     || {
-                        assert_eq!(phase.load(SeqCst), super::UPDATING);
+                        assert_eq!(phase.load(SeqCst), super::DRAINING);
                         asked = true;
                         confirm
                     },
@@ -377,6 +377,18 @@ fn phase_guard_refuses_archive_manage_while_draining() {
     );
 }
 
+fn wait_for_history(rt: &tokio::runtime::Runtime, bridge: &Bridge, expected: Value) {
+    let mut last = Value::Null;
+    for _ in 0..40 {
+        last = rt.block_on(bridge.call("history", Value::Null)).unwrap();
+        if last == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(last, expected);
+}
+
 #[test]
 fn slow_writer_timeout_cancel_keeps_bridge_alive_and_sends_cancel_exit() {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
@@ -406,10 +418,67 @@ fn slow_writer_timeout_cancel_keeps_bridge_alive_and_sends_cancel_exit() {
     assert!(forced_asked);
     assert!(!quit);
     assert_eq!(phase.load(SeqCst), super::OPEN);
-    // Wait past the 350ms delayed prepareExit reply and confirm the bridge stayed connected!
-    std::thread::sleep(Duration::from_millis(450));
-    let history = rt.block_on(b.call("history", Value::Null)).unwrap();
-    assert_eq!(history, json!(["prepareExit", "cancelExit"]));
+    // Poll until the delayed prepareExit reply fires and confirm the bridge stayed connected.
+    wait_for_history(&rt, &b, json!(["prepareExit", "cancelExit", "late"]));
+}
+
+#[test]
+fn apply_timeout_sends_cancel_exit_and_reopens_phase() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    let mut cmd = Command::new("node");
+    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("slow");
+    let b = Bridge::spawn(cmd).unwrap();
+    let phase = AtomicU8::new(super::OPEN);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let result = rt.block_on(super::apply_with_timeout(
+        &phase,
+        &b,
+        Duration::from_millis(120),
+        || panic!("timed out prepareExit should not ask to save"),
+        || panic!("timed out prepareExit should not install"),
+    ));
+    assert_eq!(result, Err("service_unavailable".into()));
+    assert_eq!(phase.load(SeqCst), super::OPEN);
+    wait_for_history(&rt, &b, json!(["prepareExit", "cancelExit", "late"]));
+}
+
+#[test]
+fn stale_force_quit_cannot_kill_update_in_updating_phase() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    let mut cmd = Command::new("node");
+    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("idle");
+    let b = Bridge::spawn(cmd).unwrap();
+    let phase = AtomicU8::new(super::DRAINING);
+    let force_prompt = AtomicBool::new(false);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let quit = rt.block_on(super::finish_exit(
+        &phase,
+        &force_prompt,
+        &b,
+        Duration::from_millis(120),
+        || panic!("already draining"),
+        || {
+            // Simulate apply() completing drain and entering UPDATING while the force-quit dialog is open.
+            phase.store(super::UPDATING, SeqCst);
+            true
+        },
+        || panic!("already draining"),
+    ));
+    assert!(!quit);
+    assert_eq!(phase.load(SeqCst), super::UPDATING);
+    assert!(!force_prompt.load(SeqCst));
+    assert_eq!(
+        rt.block_on(b.call("history", Value::Null)).unwrap(),
+        json!([])
+    );
 }
 
 #[test]

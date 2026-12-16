@@ -5,7 +5,7 @@ import type { Source } from './library.ts'
 
 import { isUnbilledFailure, type Request } from './transport.ts'
 type Ask = (request: Request & {key:string}, signal: AbortSignal) => Promise<Packet['answers'][string]>
-type Frame = { snapshot: Packet['snapshot']; pending: (Request & {key:string})[]; done: boolean; rejected: string[] }
+type Frame = { snapshot: Packet['snapshot']; pending: (Request & {key:string})[]; done: boolean; rejected: string[]; truncated: string[] }
 const failures = new Set([
   'credential_missing', 'connection_changed', 'connection_missing', 'keyring_unavailable',
   'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
@@ -13,12 +13,13 @@ const failures = new Set([
 ])
 
 function frame(line: Buffer, answers: Packet['answers'], generation: string): Frame {
-  const { snapshot, pending, done, error, rejected = [] } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
+  const { snapshot, pending, done, error, rejected = [], truncated = [] } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
   if (error) throw Error(error)
-  if (!Array.isArray(rejected) || rejected.length > 4 || !Array.isArray(pending) || done !== !pending.length ||
+  if (!Array.isArray(rejected) || rejected.length > 4 || !Array.isArray(truncated) || !Array.isArray(pending) || done !== !pending.length ||
       !Array.isArray(snapshot?.values) || !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== generation ||
       typeof snapshot.coverage.processingComplete !== 'boolean' ||
-      !done && snapshot.coverage.processingComplete) throw Error('reader_failed')
+      !done && snapshot.coverage.processingComplete ||
+      (!done || snapshot.coverage.processingComplete) && truncated.length > 0) throw Error('reader_failed')
   const keys = new Set<string>()
   for (const p of pending) {
     if (!p || typeof p.key !== 'string' || !/^[a-f0-9]{64}$/.test(p.key) || keys.has(p.key) ||
@@ -29,7 +30,9 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
     keys.add(p.key)
   }
   if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
-  return { snapshot, pending, done, rejected }
+  if (truncated.some(key => typeof key !== 'string' || !Object.hasOwn(answers, key) || answers[key]?.finish !== 'length'))
+    throw Error('reader_failed')
+  return { snapshot, pending, done, rejected, truncated }
 }
 
 export function start(q: Queue, job: Job, source: Source, authorize: () => Promise<Ask>, child: ChildProcessWithoutNullStreams,
@@ -97,7 +100,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
     const answered = new Map<string, string>()
     let failure: string | undefined
     for (;;) {
-      const { snapshot, pending, done, rejected } = await exchange(message, answers)
+      const { snapshot, pending, done, rejected, truncated } = await exchange(message, answers)
       const command = intent()
       if (!command || command === 'STOP') return
       for (const key of rejected) {
@@ -105,24 +108,17 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
         delete answers[key]
         failure ??= 'invalid_answer'
       }
-      const complete = done && !missing && snapshot.coverage.processingComplete && command === 'RUN' && !failure
+      const readerComplete = snapshot.coverage.processingComplete
+      const complete = done && !missing && readerComplete && command === 'RUN' && !failure
       if (done || answered.size) {
         if (!complete) {
           snapshot.coverage.processingComplete = false
           snapshot.coverage.incomplete = true
           delete snapshot.coverage.finalizedAttempt
-          if (done) {
-            // Drop terminal truncated leaves so Retry re-asks them instead of replaying failure forever,
-            // while keeping already-halved parents cached when the failing leaf came from this round.
-            let dropped = false
-            for (const key of answered.keys()) {
-              if (answers[key]?.finish === 'length') { delete answers[key]; dropped = true }
-            }
-            if (!dropped) {
-              for (const key of Object.keys(answers)) {
-                if (answers[key]?.finish === 'length') delete answers[key]
-              }
-            }
+          if (done && !readerComplete && command === 'RUN' && !missing) {
+            // Drop only reader-identified unrecovered truncated leaves so Retry re-asks them
+            // without wiping subdivided parents or anything on Pause / incomplete-source stops.
+            for (const key of truncated) delete answers[key]
           }
         }
         const packet = { snapshot, answers }
