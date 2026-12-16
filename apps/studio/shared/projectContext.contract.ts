@@ -1,6 +1,7 @@
 import { CANONICAL_UUID } from 'studio-configuration'
 import { z } from 'zod'
 import { extractionAttemptSchema } from './extraction.contract'
+import { documentSearchPageSize, projectContextNameSchema } from './projectNames.js'
 import { sourceCoverageSchema } from './schemaSuggestionSource.contract'
 import {
   recordDescriptionSchema,
@@ -8,11 +9,12 @@ import {
   schemaNodesSchema,
 } from 'extraction/schema'
 
+export { documentSearchPageSize, projectContextNameLimit, projectContextNameSchema } from './projectNames.js'
+
 export const canonicalUuidSchema = z
   .string()
   .regex(CANONICAL_UUID, 'Must be a canonical lowercase UUID.')
 
-export const documentSearchPageSize = 20
 export const documentSearchResponseSchema = z.object({
   total: z.number().int().nonnegative(),
   documents: z.array(z.object({
@@ -92,17 +94,6 @@ export const sourceDocumentSummarySchema = z
 const projectContextSourceDocumentSchema = sourceDocumentSummarySchema
   .extend({ pageCount: z.number().int().positive().nullable() })
   .strict()
-/**
- * One name contract for creating and renaming a Project Context. The durable
- * limit lives in `ResearcherProjectStore`; the module-load guard in
- * `api/project_contexts.ts` fails if the two ever disagree.
- */
-export const projectContextNameLimit = 512
-export const projectContextNameSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(projectContextNameLimit)
 export const projectContextWriteRequestSchema = z
   .object({ name: projectContextNameSchema })
   .strict()

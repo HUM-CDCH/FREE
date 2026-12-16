@@ -13,7 +13,7 @@ import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AuthApplication from './AuthApplication.tsx'
 import type { ProjectNavigationLoader } from './AuthApplication.tsx'
-import { SessionControls } from './AuthForms.tsx'
+import { SessionControls } from './SessionControls.tsx'
 import {
   authenticatedFetch,
   resetModelKeyResendForTesting,

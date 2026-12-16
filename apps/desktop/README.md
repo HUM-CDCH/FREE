@@ -11,12 +11,15 @@ Install pnpm 12.8.1, uv, stable Rust and the [Tauri build prerequisites](https:/
 for the platform. On Windows use the MSVC toolchain and WebView2.
 
 ```sh
-pnpm install --frozen-lockfile --ignore-scripts --filter free-desktop...
+pnpm install --frozen-lockfile --ignore-scripts --filter free-desktop... --filter studio...
 uv sync --frozen --no-dev --managed-python --project apps/desktop/python
 pnpm desktop
 ```
 
-Choose **Nuovo progetto** to begin locally, or **Configura Codex** to open
+Studio and Desktop compile the same React views. The local build includes fonts
+and assets for offline use. The Studio development packages are build inputs only.
+
+Choose **Create your first project** to begin locally, or **Configure Codex** to open
 the connection settings. Import a PDF and create an Article or Unified Catalog schema.
 Select a connection before testing a sample. Choose a model ID available to
 your provider. Codex uses the signed-in local CLI. Sign in with

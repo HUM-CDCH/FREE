@@ -146,7 +146,10 @@ export function notices(root) {
     rows.push(['Server', name, p?.version, p?.license, refs])
   }
   const ui = JSON.parse(entry(process.cwd(), 'dist/.vite/license.json') || '[]')
-  const expected = new Set(['react', 'react-dom', '@tauri-apps/api', 'pdfjs-dist'])
+  const expected = new Set([
+    'react', 'react-dom', '@tauri-apps/api', 'pdfjs-dist',
+    '@fontsource-variable/albert-sans', '@fontsource-variable/source-serif-4', '@fontsource/ibm-plex-mono',
+  ])
   for (const p of ui) {
     expected.delete(p?.name)
     rows.push([p?.name === 'pdfjs-dist' ? 'UI + PDF worker' : 'UI', p?.name, p?.version, p?.identifier, [], [p?.text]])

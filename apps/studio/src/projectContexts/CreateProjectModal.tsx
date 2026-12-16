@@ -2,9 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import {
   projectContextNameLimit,
   projectContextNameSchema,
-} from '../../shared/projectContext.contract'
+} from '../../shared/projectNames'
 import { Button, ModalDialog } from '../ui'
-import type { WriteResult } from './useProjectContexts'
 
 /**
  * Accessible modal creation. The dialog owns its draft and shows a retryable
@@ -14,7 +13,7 @@ export function CreateProjectModal({
   onSubmit,
   onClose,
 }: {
-  onSubmit: (name: string) => WriteResult
+  onSubmit: (name: string) => Promise<{ message: string } | null>
   onClose: () => void
 }) {
   const initialFocus = useRef<HTMLInputElement>(null)

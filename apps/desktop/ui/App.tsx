@@ -11,7 +11,9 @@ import Archive, { showModal, type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
 import { Session, useSession, explain, type Work } from './session.ts'
-import logo from '../src-tauri/icons/128x128.png'
+import ProfileMenu from '../../studio/src/ui/ProfileMenu'
+import { Button } from '../../studio/src/ui'
+import Shell from './Shell.tsx'
 import './style.css'
 
 const states = { queued: 'In coda', running: 'In corso', interrupted: 'Interrotta', complete: 'Completata', failed: 'Errore', stopped: 'Fermata', paused: 'In pausa' }
@@ -46,10 +48,10 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
   </Dialog>
 }
 
-function Board({ projectId }: { projectId: string }) {
+function Board({ projectId, initialSource }: { projectId: string; initialSource: string }) {
   const { data: { jobs, schemas, sources, roles, preparation }, busy, work, connect } = useSession()
-  const [reading, setReading] = useState(!!jobs.length)
-  const [schemaId, setSchema] = useState(''), [jobId, setJob] = useState(''), [sourceId, setSource] = useState('')
+  const [reading, setReading] = useState(!initialSource && !!jobs.length)
+  const [schemaId, setSchema] = useState(''), [jobId, setJob] = useState(''), [sourceId, setSource] = useState(initialSource)
   const [ocr, setOcr] = useState(false), [stop, setStop] = useState(false)
   const [dialog, open] = useState<'new' | 'chat' | 'models' | SavedSchemaDefinition>()
   const [send, setSend] = useState<Send>(), [mark, setMark] = useState<Mark>()
@@ -213,7 +215,8 @@ function Board({ projectId }: { projectId: string }) {
 export default function App() {
   const [data, setData] = useState<WorkspaceState>()
   const [projectId, setProject] = useState('')
-  const [dialog, open] = useState<'new' | 'connections' | 'manage' | 'archive'>()
+  const [documentId, setDocument] = useState('')
+  const [dialog, open] = useState<'connections' | 'manage' | 'archive'>()
   const [archive, setArchive] = useState<Status>()
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
@@ -239,8 +242,8 @@ export default function App() {
         }
         const next = await call<WorkspaceState>('state', projectId ? { projectId } : {})
         if (!alive) return
-        if (!next.projects.some(p => p.id === projectId) && next.projects.length) setProject(next.projects.at(-1)!.id)
-        else setData(next)
+        if (projectId && !next.projects.some(p => p.id === projectId)) { setProject(''); setDocument('') }
+        setData(next)
         active = next.active
       } catch (reason) { if (alive) setError(explain(reason)) }
       if (alive && (busy || active)) timer = setTimeout(read, 1000)
@@ -250,59 +253,58 @@ export default function App() {
   }, [projectId, revision, busy])
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }}/>
-  if (archive?.recovery || archive?.restart) return panel
-  if (!data) return <main className="placeholder"><p>{error || 'Apertura archivio…'}</p>{error && <button onClick={() => update(v => v + 1)}>Riprova</button>}</main>
+  if (archive?.recovery || archive?.restart) return <div className="local-controls grid h-dvh">{panel}</div>
+  if (!data) return <main className="grid h-dvh place-content-center text-secondary"><p>{error || 'Opening archive…'}</p>{error && <button onClick={() => update(v => v + 1)}>Riprova</button>}</main>
   const project = data.projects.find(p => p.id === projectId)
-  const firstRun = !data.projects.length && !data.connections.length
-  const choose = (id: string) => { setProject(id); setData(undefined); open(undefined); setError(''); setNotice('') }
+  const choose = (id: string, documentId = '') => {
+    if (busy) return
+    setProject(id)
+    setDocument(documentId)
+    open(undefined); setError(''); setNotice('')
+  }
   const connect = () => { setError(''); setNotice(''); open('connections') }
+  const settings = (
+    <ProfileMenu label="Local archive" description="Desktop actions" displayName="Local archive">
+      <Button onClick={connect}>Configure models</Button>
+      <Button disabled={!!busy} onClick={() => open('archive')}>Backup &amp; updates</Button>
+      {project && <Button disabled={!!busy} onClick={() => open('manage')}>Manage project</Button>}
+      <Button onClick={() => void call('exit').catch(e => setError(explain(e)))}>Quit FREE</Button>
+    </ProfileMenu>
+  )
   return <Session.Provider value={{ data, busy, error, notice, work, connect }}>
-    <header className="top">
-      <div className="brand"><img src={logo} alt=""/>FREE</div>
-      {project && <>
-        <select aria-label="Progetto" value={project.id} onChange={e => choose(e.target.value)} disabled={!!busy}>
-          {data.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
-        <button className="icon" aria-label="Gestisci progetto" onClick={() => open('manage')}>•••</button>
-        <button onClick={() => open('new')}>Nuovo progetto</button>
-      </>}
-      <i/>
-      <button onClick={() => open('archive')} disabled={!!busy}>Archivio</button>
-      <button onClick={connect} aria-label="Connessioni"><span className={'dot' + (data.roles.extract ? ' active' : '')}/>Connessioni</button>
-      <button className="subtle" onClick={() => void call('exit').catch(e => setError(explain(e)))}>Esci</button>
-    </header>
-    {project ? <Board key={project.id} projectId={project.id}/> : <main className="placeholder welcome">
-      <img src={logo} width="58" alt=""/><h1>Archivio progetti</h1>
-      <p>{firstRun
-        ? 'Crea un progetto e lavora subito in locale. Puoi configurare le connessioni più avanti.'
-        : 'Ogni progetto raccoglie i PDF, gli schemi e le revisioni sul tuo dispositivo.'}</p>
-      <button className="primary" aria-haspopup="dialog" onClick={() => open('new')}>Nuovo progetto</button>
-      {firstRun && <aside className="actions" aria-label="Connessione facoltativa">
-        <p id="codex-session">Con una sessione di Codex CLI già attiva puoi estrarre dati senza una chiave API.</p>
-        <button aria-haspopup="dialog" aria-describedby="codex-session" onClick={connect}>Configura Codex</button>
-      </aside>}
-    </main>}
-    <footer><span>{data.active ? 'In elaborazione' : 'Archivio locale'}</span>
-      <span className={error ? 'warning' : ''} role={error ? 'alert' : 'status'}>{busy || error || notice}</span>
-      <span>{data.roles.extract?.model ?? 'Modello da configurare'}</span></footer>
-    {dialog === 'archive' && panel}
-    {dialog === 'connections' && <Dialog title="Connessioni" close={() => open(undefined)}><Connections/></Dialog>}
-    {(dialog === 'new' || dialog === 'manage') && <Dialog title={dialog === 'new' ? 'Nuovo progetto' : 'Gestisci progetto'} close={() => open(undefined)}>
-      <form className="stack" onSubmit={e => {
-        e.preventDefault()
-        const name = String(new FormData(e.currentTarget).get('name')).trim()
-        work('Salvataggio…', async () => {
-          if (dialog === 'new') choose((await call<{id:string}>('createProject', { name })).id)
-          else { await call('renameProject', { id: projectId, name }); open(undefined) }
-        })
-      }}>
-        <label>Nome progetto<input name="name" required maxLength={1000} defaultValue={dialog === 'manage' ? project?.name : ''}/></label>
-        <button className="primary">{dialog === 'new' ? 'Crea progetto' : 'Rinomina progetto'}</button>
-      </form>
-      {dialog === 'manage' && <details><summary>Elimina progetto</summary>
-        <p>Eliminerai tutti i documenti e le revisioni di questo progetto.</p>
-        <button className="danger" onClick={() => work('Eliminazione…', async () => { await call('deleteProject', { id: projectId }); choose('') })}>Conferma eliminazione</button>
-      </details>}
-    </Dialog>}
+    <Shell data={data} projectId={projectId} sourceId={documentId} onProject={choose} onConfigure={connect}
+      session={!data.connections.length ? <div className="min-w-0 flex-1">
+        {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
+          onClick={connect} title="Use a signed-in Codex CLI session. No API key required.">Configure Codex</button>}
+        {settings}
+      </div> : settings}>
+      {project && data.projectId === projectId ? <div className="local-controls h-full">
+        <Board key={documentId || project.id} projectId={project.id} initialSource={documentId} />
+      </div> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
+    </Shell>
+    {!dialog && (busy || error || notice) && <div className={`fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2 rounded-card border border-line bg-surface px-4 py-2 text-sm shadow-lift ${error ? 'text-danger' : 'text-ink'}`} role={error ? 'alert' : 'status'}>
+      {busy || error || notice}
+      {!busy && <button aria-label="Dismiss" className="ml-3 cursor-pointer" onClick={() => {setError('');setNotice('')}}>×</button>}
+    </div>}
+    <div className="local-controls">
+      {dialog === 'archive' && panel}
+      {dialog === 'connections' && <Dialog title="Connessioni" close={() => open(undefined)}><Connections/></Dialog>}
+      {dialog === 'manage' && <Dialog title="Gestisci progetto" close={() => open(undefined)}>
+        <form className="stack" onSubmit={e => {
+          e.preventDefault()
+          const name = String(new FormData(e.currentTarget).get('name')).trim()
+          work('Salvataggio…', async () => { await call('renameProject', { id: projectId, name }); open(undefined) })
+        }}>
+          <label>Nome progetto<input name="name" required maxLength={1000} defaultValue={project?.name}/></label>
+          <button className="primary">Rinomina progetto</button>
+        </form>
+        <details><summary>Elimina progetto</summary>
+          <p>Eliminerai tutti i documenti e le revisioni di questo progetto.</p>
+          <button className="danger" onClick={() => work('Eliminazione…', async () => {
+            await call('deleteProject', { id: projectId }); setProject(''); setDocument(''); open(undefined)
+          })}>Conferma eliminazione</button>
+        </details>
+      </Dialog>}
+    </div>
   </Session.Provider>
 }

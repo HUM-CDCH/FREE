@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { isRecord } from 'extraction/schema'
 import { approveSample, parseDraft } from './definition.ts'
 import { reviewExcerpts } from './evidence.ts'
+import { directory } from './directory.ts'
 import { Advice } from './advice.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
@@ -74,7 +75,7 @@ export class Workspace {
       .map(row => summary.parse({ ...row, inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
     return {
-      projects: library.projects(), jobs, active: this.active(), connections: targets,
+      ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
       sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
       cuda: this.preparation?.cuda ?? null,
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
