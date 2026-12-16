@@ -73,13 +73,13 @@ const unit = (label: string, text: string, note?: string, inactive = false): Fig
 export const GUIDE_TOPICS: readonly GuideTopic[] = [
   {
     id: 'scope', title: 'Full source or bounded source units',
-    purpose: 'Choose whether each model call reads the whole Source Document or bounded units that fit a token ceiling.',
+    purpose: 'Choose whether to read the whole Source Document when feasible (new source-span admissions may partition long multi-page sources for recall while keeping fitting document metadata whole) or partition it into bounded units that fit a token ceiling.',
     stage: 'Source context for record values and verification.',
     example: {
       caption: 'Six labelled source blocks: one heading, one table and four paragraphs.',
       options: [
         { label: 'Full source', blocks: [unit('Unit 1', 'H1 heading · P1 · P2 · T1 table · P3 · P4', 'owns every block')],
-          outcome: 'One unit holds every block; the served model’s context size is the limit.' },
+          outcome: 'One unit holds every block up to the served model’s context size; long multi-page source-span admissions may split record reading into bounded parts for recall while keeping fitting document metadata whole.' },
         { label: 'Bounded source units', blocks: [
             unit('Unit 1', 'H1 heading · P1 · P2', 'owns these blocks'),
             unit('Unit 2', 'P2 · T1 table', 'P2 repeated as a previous passage, context only; owns T1 whole'),
@@ -141,7 +141,7 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
       { source: 'r1r3r4', finding: 'With declared identity, schema-driven instructions changed mean accuracy by −0.76 [−2.27, 0.00].' },
     ],
     gaps: [{ kind: 'Not measured', text: 'Structured blocks and tables with bounded source units: they were compared on full source only.' }],
-    technical: 'rendering=structured (plain text is omitted). Bounded source sizing counts the document-value request. Runs record rendering_version.',
+    technical: 'rendering=structured (plain text is omitted). Bounded record sizing counts the record-value request; document metadata is budgeted separately on v2 and wholly masked runs. Runs record rendering_version.',
   },
   {
     id: 'grounding', title: 'Verification',
@@ -151,7 +151,7 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
       caption: 'Source: “ASC: 18.6 °C. PSC: 15.6 °C.” Claim: ASC temperature = 18.6.',
       options: [
         { label: 'Source labels', blocks: [unit('Passage p1_s0', 'ASC: 18.6 °C. PSC: 15.6 °C.', 'linked as a whole')],
-          outcome: 'The model picks the labelled passage that supports the claim; the whole passage is linked, not an exact range.' },
+          outcome: 'The model picks the labelled passage that supports the claim; the whole passage is linked, except where exact source selections (`source_spans`/`source_batch`) already link exact spans or cells.' },
         { label: 'Generated quotes', blocks: [unit('Quote', 'ASC: 18.6 °C', 'must occur verbatim in the source')],
           outcome: 'A quote that does not occur verbatim in the source is refused; whether it supports the claim is the model’s judgement.' },
         { label: 'Source span E1', blocks: [
@@ -186,13 +186,13 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
       caption: 'Parent notes is derived; its child temperature is quoted; its child method inherits derived.',
       options: [
         { label: 'All populated record fields', blocks: [unit('notes › temperature', 'checked'), unit('notes › method', 'checked')],
-          outcome: 'Every populated record value is checked.' },
+          outcome: 'Every populated record value is eligible for verification (claims that cannot fit the reasoning budget stay visibly ungrounded).' },
         { label: 'Follow template policies', blocks: [unit('notes › temperature', 'checked', 'quoted: eligible'), unit('notes › method', 'kept, not checked', 'derived (inherited): skipped', true)],
           outcome: 'Only quoted values are checked; skipped values stay visibly ungrounded with their policy. Results count all and eligible values separately.' },
       ],
     },
     combinations: 'Needs generated quotes or source spans. Policies belong to the Extraction Template; this choice never edits them.',
-    takeaway: '“Quoted” means source support required, including with span grounding; derived does not compute/validate a value; skipped leaves remain ungrounded.',
+    takeaway: '“Quoted” means source support required, including with span grounding; under schema-policy grounding (`quoted`/`spans`), derived leaves skip quote checks and remain visibly ungrounded (while the default Article reader separately verifies declared calculations and derived premises).',
     evidence: [
       { source: 'pilot', finding: 'With source spans on one selected document, template policies used 10 versus 16 calls and 84 versus 156 claim–source decisions and kept all 35 linked paths; one selected proof changed.' },
       { source: 'pilot', finding: '36 status leaves were derived, leaving 42 of 78 claims eligible; skipped fields are not verified or presumed correct.' },
@@ -216,14 +216,14 @@ export const GUIDE_TOPICS: readonly GuideTopic[] = [
           outcome: 'More requests read the same admitted source. Text is split rather than clipped.' },
       ],
     },
-    combinations: 'For many records per document, input and reply budgets change how the source is split into requests, never how much of it is read; with overlap 0 a record continues across a split only when both sides say so; each value is read once: a value code locates in its own entry is linked by rule, unverified, and one without a locatable quote stays for review; a value inherited from a shared heading is accepted only when an independent reading agrees.',
-    takeaway: "With many records per document, each value is read once. Values without locatable quotes stay for review.",
+    combinations: 'For many records per document, input and reply budgets change how the source is split into requests, never how much of it is read; with overlap 0 a record continues across a split only when both sides say so; in the quoted reader each entry is read in its entry window(s) (which may overlap, split on failure, or arbitrate disagreements, while values inherited from a shared heading receive an independent verification reading): a value code locates in its own entry is linked by rule, unverified, and one without a locatable quote stays for review; a value inherited from a shared heading is accepted only when that independent reading agrees. Native GLiFormer fields instead return ungrounded raw predictions directly from entry windows without heading context or independent verification.',
+    takeaway: 'With many records per document, the quoted reader extracts each entry in its window(s) and verifies inherited heading values independently (values without locatable quotes stay for review); native GLiFormer fields return ungrounded raw predictions without heading context.',
     evidence: [{ source: 'r1catalog', finding: 'An earlier study compared the retired recipe and generic methods for many records. Those counts do not measure the current method for many records.' }],
     gaps: [
       { kind: 'Not measured', text: 'Current accuracy and exhaustive recall on independent documents of many records.' },
       { kind: 'Not measured', text: 'The current method for many records on independent document families; its default reserves and overlap are engineering choices, not measured settings.' },
     ],
-    technical: 'unified.{defaults,input_tokens,output_tokens,overlap,candidates,headings}, result version 3 with its execution and discovery records (unified).',
+    technical: 'unified.{defaults,entry_version,input_tokens,output_tokens,overlap,candidates,headings}, result version 3 with its execution and discovery records (unified).',
   },
 ]
 

@@ -296,3 +296,17 @@ test("keeps resolved disagreement decisions, sparse record indices, and disambig
     ],
   });
 });
+
+test("omits retired native-empty-reconciled placeholders from JSON and table exports (R12-04)", async () => {
+  const { buildDurableEvidenceTable, buildDurableExportTable, durableRecords } = await import("./durable.js");
+  const node = { id: "s", name: "site", type: "string" as const };
+  const values: DurableExportValue[] = [
+    { id: "v0", recordId: "r0", path: ["records", 0, "site"], node, schemaRevisionId: "rev", modelValue: "Lake-A", processing: "saved", grounding: "ungrounded", lineage: [] },
+    { id: "v1", recordId: "r1", path: ["records", 1, "site"], node, schemaRevisionId: "rev", modelValue: "Lake-B", processing: "saved", grounding: "ungrounded", lineage: [] },
+    { id: "v2", recordId: "r2", path: ["records", 2, "site"], node, schemaRevisionId: "rev", modelValue: null, processing: "absent", grounding: "ungrounded", lineage: ["native-empty-reconciled"] },
+  ];
+  assert.deepEqual(durableJsonResults(values), { records: [{ site: "Lake-A" }, { site: "Lake-B" }] });
+  assert.equal(durableRecords(values).length, 2);
+  assert.equal(buildDurableExportTable(values, { rowsRepresent: "$", otherRepeatedFields: "preserve" }).rows.length, 2);
+  assert.equal(buildDurableEvidenceTable(values).rows.length, 2);
+});

@@ -47,6 +47,7 @@ export const articleSettingsSchema = z.object({
   grounding_overflow: optionalFactor('windows'),
   reading: z.enum(['source_batch', 'source_spans']).nullable().optional(),
   document_overflow: optionalFactor('batches'),
+  batches_version: z.union([z.literal(1), z.literal(2)]).optional(),
 }).strict()
 export type ArticleSettings = z.output<typeof articleSettingsSchema>
 
@@ -57,17 +58,20 @@ export const ARTICLE_KEYS = [
 ] as const satisfies readonly (keyof ArticleSettings)[]
 
 /** Execution pins preserve the source reader and document-field budget policy across resumed selections. */
-export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow'] as const
+export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow', 'batches_version'] as const
 /** Article's shared default: batched source selections on instruction models, with oversized checks read in windows. */
-export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({ grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches' }))
+export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({
+  grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches', batches_version: 2,
+}))
 
 export const UNIFIED_CATALOG_DEFAULTS_VERSION = 12 as const
 /** The unified Catalog's service defaults (`unified.py` `DEFAULTS`), pinned to it by the shared contract fixture:
  *  reply reserves per stage, overlap in source lines, heading context, window halvings, and an entry reply that may
- *  use the context its counted input leaves (its reserve the floor). Each value is read once; a value located in its
- *  record's own text is linked by rule; one inherited from a heading is accepted only when an independent reading
- *  agrees. Auto input is the served context minus the stage's reserve. Only `UNIFIED_CATALOG_DEFAULTS_VERSION` is
- *  admitted: the number is provenance, never a switch. */
+ *  use the context its counted input leaves (its reserve the floor). Each entry is read in its entry window(s) (which
+ *  may overlap, split on failure, or arbitrate disagreements); a value located in its record's own text is linked by
+ *  rule, while one inherited from a heading is accepted only when an independent reading agrees. Auto input is the
+ *  served context minus the stage's reserve. Only `UNIFIED_CATALOG_DEFAULTS_VERSION` is admitted: the number is
+ *  provenance, never a switch. */
 export const UNIFIED_CATALOG_DEFAULTS = {
   [UNIFIED_CATALOG_DEFAULTS_VERSION]: {
     reserves: { discovery: 4_096, entry: 4_096, verification: 2_048, arbitration: 512, document: 2_048 },
@@ -88,7 +92,7 @@ export type UnifiedCatalogPreference = z.output<typeof unifiedCatalogPreferenceS
  *  and the overrides, so it stays identifiable when every control is left to the defaults. */
 export const unifiedCatalogSettingsSchema = unifiedCatalogPreferenceSchema.extend({
   defaults: z.literal(UNIFIED_CATALOG_DEFAULTS_VERSION),
-  entry_version: z.union([z.literal(10), z.literal(11), z.literal(12)]).optional(),
+  entry_version: z.union([z.literal(10), z.literal(11), z.literal(12), z.literal(13)]).optional(),
 }).strict()
 export type UnifiedCatalogSettings = z.output<typeof unifiedCatalogSettingsSchema>
 /** Unified option order: saved, compared and sent unified settings keep it, so equal drafts serialize alike. */
@@ -197,9 +201,17 @@ export function sourceBatchReading(article: Readonly<Partial<Record<keyof Articl
 
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
-  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 12 } }
+  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 13 } }
   const article = canonical.article ?? REFERENCE_ARTICLE
-  return { article: canonicalArticle({ ...article, reading: sourceBatchReading(article), document_overflow: 'batches' }) }
+  const reading = sourceBatchReading(article)
+  return {
+    article: canonicalArticle({
+      ...article,
+      reading,
+      document_overflow: 'batches',
+      batches_version: reading === 'source_spans' ? 2 : undefined,
+    }),
+  }
 }
 
 /** What a start view shows and submits, and what admission compares and pins: the Extraction Model Choice and the

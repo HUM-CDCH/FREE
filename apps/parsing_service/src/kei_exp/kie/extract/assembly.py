@@ -164,21 +164,31 @@ def _document_batches(evidence, contexts, schema, counter, method):
 
 
 def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Schema, chat: Router, *,
-                    counter: TokenCounter, structured: bool = False, method: ArticleOptions | None = None
+                    counter: TokenCounter, structured: bool = False, method: ArticleOptions | None = None,
+                    preflight_refused: Sequence[Call] = (),
+                    completed_fields: set[str] | None = None
                     ) -> tuple[dict, list[dict], list[Call], list[Issue]]:
     from kei_exp.kie.extract.durable import NeedsCall
     from kei_exp.kie.extract.retained import document_inputs, saved_document
     from kei_exp.kie.extract.token_lineage import Reading
+    orig_document_nodes = schema.document_nodes
     schema, carried = document_inputs(chat, schema)
+    if completed_fields is not None:
+        completed_fields.update(node.id for node in orig_document_nodes if node.name in carried)
     saved_document(chat, {node.name: evidence.source_name for node in schema.filename_nodes}, complete=True)
     if not schema.document_nodes:
         return carried, [], [], []
-    batches, unread = (_document_batches(evidence, contexts, schema, counter, method) if method and method.document_overflow
-                       else ([(schema, contexts, [])], []))
+    if method and method.document_overflow:
+        batches, unread = _document_batches(evidence, contexts, schema, counter, method)
+        if preflight_refused:
+            unread = [*preflight_refused, *unread]
+    else:
+        batches, unread = ([(schema, contexts, list(preflight_refused))], [])
     values, sources = dict(carried), {}
     conflicts, calls, issues = [], list(unread), [Issue("call_failed", call.error) for call in unread]
     waiting = False
     count, window_count = 0, 0
+    withheld_nonblank = any(passage.text.strip() for passage in evidence.withheld)
     for group, windows, refused in batches:
         count += 1
         window_count += len(windows)
@@ -193,6 +203,9 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
         except NeedsCall:
             waiting = True
             continue
+        if (completed_fields is not None and not unread and not refused and not withheld_nonblank
+                and attempts and all(call.ok or call.recovered for call in attempts)):
+            completed_fields.update(node.id for node in group.document_nodes)
         values.update(fields)
         if isinstance(fields, Reading):
             sources.update(fields.sources)
@@ -226,9 +239,15 @@ def _read_document_fields(evidence, contexts, schema, chat, counter, *, structur
         calls += document_calls
         issues += document_issues
         if document_calls and document_calls[-1].ok:
-            interim = assemble_document(documents, sharing(contexts[:index]))[0] if index > 1 else document
+            if index > 1:
+                interim, interim_conflicts, _, _ = assemble_document(documents, sharing(contexts[:index]))
+            else:
+                interim, interim_conflicts = document, []
             complete = index == len(contexts) and source_read and all(call.ok or call.recovered for call in calls)
-            saved_document(chat, interim, complete=complete)
+            if interim_conflicts:
+                saved_document(chat, interim, complete=complete, conflicts=interim_conflicts)
+            else:
+                saved_document(chat, interim, complete=complete)
     item_sources = {}
     document, conflicts, repeats, joined = (assemble_document(documents, sharing(contexts), item_sources=item_sources) if len(documents) > 1
                                             else (documents[0], [], [], []))

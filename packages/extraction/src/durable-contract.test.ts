@@ -259,3 +259,20 @@ test('record ranges exclude shared notes and keep a multi-page child in scope or
   ]
   assert.deepEqual(plannedRecords(scopes.map((scope, ordinal) => ({ scope, ordinal }))).map(record => record.ranges), scopes)
 })
+
+test('plannedRecords preserves segment, page, ranges, recordId and entryOrdinal across ordinary and v13 native scopes', () => {
+  const line = (segment: string, start: number, end: number) => ({ segment, start, end })
+  assert.deepEqual(plannedRecords([
+    { ordinal: 0, scope: [line('p1_s0', 0, 14), line('p1_s1', 2, 10)], recordId: 'rid-0' },
+    { ordinal: 1, scope: { ranges: [line('p1_s0', 0, 14), line('p1_s1', 2, 10)], row: 1 }, recordId: 'rid-1' },
+    { ordinal: 2, scope: { ranges: [line('p2_s1', 5, 22)], row: 0 }, recordId: 'rid-2', entryOrdinal: 1 },
+    { ordinal: 3, scope: { ranges: [{ segment: 'p3_s0' }], row: 0 } },
+    { ordinal: 4, scope: { ranges: [], row: 0 } },
+  ]), [
+    { ordinal: 0, segment: 'p1_s0', page: 1, ranges: [line('p1_s0', 0, 14), line('p1_s1', 2, 10)], recordId: 'rid-0' },
+    { ordinal: 1, segment: 'p1_s0', page: 1, ranges: [line('p1_s0', 0, 14), line('p1_s1', 2, 10)], recordId: 'rid-1' },
+    { ordinal: 2, segment: 'p2_s1', page: 2, ranges: [line('p2_s1', 5, 22)], recordId: 'rid-2', entryOrdinal: 1 },
+    { ordinal: 3, segment: 'p3_s0', page: 3 },
+    { ordinal: 4, segment: null, page: null },
+  ])
+})

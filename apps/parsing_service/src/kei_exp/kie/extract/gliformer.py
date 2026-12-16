@@ -6,11 +6,13 @@ both; source ranges identify the input, not proof that a predicted relationship 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import requests
 
 from kei_exp.kie.extract.calls import structure
 from kei_exp.kie.extract.discovery import plan, ranges_json
+from kei_exp.kie.extract.durable import digest
 from kei_exp.kie.extract.schema import Schema, notes
 from kei_exp.kie.extract.windows import Unit
 
@@ -101,9 +103,14 @@ class NativeCounter:
 
 def read_entry(backend: GLiFormerFields, counter: NativeCounter, schema: Schema, entry: dict,
                texts: dict[str, str], *, ceiling: int, overlap: int, number: int,
-               unit: str | None = None) -> tuple[list, list]:
+               unit: str | None = None, breaks: frozenset[int] = frozenset(),
+               window_identity: bool = False, outputs: list | None = None) -> tuple[list, list]:
     """Window only inside a settled entry; never inject its discovered label or neighboring text. `unit` as for
-    `calls.complete`."""
+    `calls.complete`. When `breaks` marks non-contiguous fragments, plan each contiguous fragment independently
+    so neither concatenation nor overlap crosses the boundary. When `window_identity` is enabled (v13+), include
+    the window ordinal and canonical range digest in each capture unit so identical fragments never alias.
+    When `outputs` is supplied, each completed window is appended in place before the next window is requested
+    so completed prefixes remain available if a later window raises `NeedsCall` or `Boundary`."""
     shape = native_schema(schema)
     units = [Unit(row["segment"], row["start"], row["end"]) for row in entry["ranges"]]
 
@@ -114,18 +121,35 @@ def read_entry(backend: GLiFormerFields, counter: NativeCounter, schema: Schema,
     def fits(window):
         return counter.request_tokens("", source(window)[0], shape) <= ceiling
 
-    windows = plan(units, texts, fits, overlap=overlap)
-    if windows is None:
-        raise ValueError("GLiFormer schema and one source character exceed the input budget")
-    outputs, calls = [], []
-    for window in windows:
+    if breaks:
+        cuts = [0, *(index for index in sorted(breaks) if 0 < index < len(units)), len(units)]
+        windows = []
+        for start, stop in pairwise(cuts):
+            part_windows = plan(units[start:stop], texts, fits, overlap=overlap)
+            if part_windows is None:
+                raise ValueError("GLiFormer schema and one source character exceed the input budget")
+            windows.extend(part_windows)
+    else:
+        windows = plan(units, texts, fits, overlap=overlap)
+        if windows is None:
+            raise ValueError("GLiFormer schema and one source character exceed the input budget")
+    if outputs is None:
+        outputs = []
+    calls = []
+    for window_index, window in enumerate(windows):
         text, ranges = source(window)
+        primary_ranges = ranges_json(window.primary)
         count = counter.request_tokens("", text, shape)
         if count > ceiling:
             raise ValueError("GLiFormer request exceeds its pinned input budget")
+        call_unit = (
+            f"{number if unit is None else unit}:w{window_index}:{digest(ranges)[:12]}"
+            if window_identity
+            else unit
+        )
         reply, call = structure(backend, record=number, text=text, schema=shape, identity=counter.info["identity"],
-                                counted=count, context=counter.context_tokens, unit=unit)
-        outputs.append({**reply, "ranges": ranges, "input_text": text})
+                                counted=count, context=counter.context_tokens, unit=call_unit)
+        outputs.append({**reply, "ranges": ranges, "primary_ranges": primary_ranges, "input_text": text})
         calls.append(call)
     return outputs, calls
 

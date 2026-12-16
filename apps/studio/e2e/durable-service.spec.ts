@@ -1,9 +1,9 @@
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import ExcelJS from 'exceljs'
-import {randomUUID} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {readFile,writeFile} from 'node:fs/promises'
 import {expect,test,type Page} from '@playwright/test'
-import {withPoolClientTransaction} from 'db'
+import {stableJson,withPoolClientTransaction} from 'db'
 import {initializeDurableExtraction} from 'extraction/durable'
 import type {DurableValue} from 'extraction/durable-contract'
 import type {SchemaNode} from 'extraction/schema'
@@ -19,7 +19,7 @@ type Method=typeof methods[number]
 const hasColumn=(header:string,name:string)=>header.split(',').some(column=>column===name||column.startsWith(`${name}.`))
 
 async function seedNative(page:Page,project:string,sourceId:string,method:Method,
-  options:{nodes?:SchemaNode[];schemaRevisionId?:string;articleContext?:'full'|'bounded';models?:{fields:'gliformer'|'instruct';reasoning:'instruct'};defaults?:12;entry_version?:10|11|12}={}) {
+  options:{nodes?:SchemaNode[];schemaRevisionId?:string;articleContext?:'full'|'bounded';models?:{fields:'gliformer'|'instruct';reasoning:'instruct'};defaults?:12;entry_version?:10|11|12|13}={}) {
   const reopen=await (await page.request.get(`/api/project-contexts/${project}/source-documents/${sourceId}/reopen`)).json()
   const sourceRevisionId=reopen.sourceRepresentation.sourceRepresentationId as string
   const nodes=options.nodes??(method==='article'?[{id:'sites',name:'sites',type:'array' as const,children:siteNodes}]
@@ -34,7 +34,9 @@ async function seedNative(page:Page,project:string,sourceId:string,method:Method
   const id=randomUUID()
   const strategy=method==='article'?'ARTICLE':'CATALOG'
   const settings={[method]:method==='unified'?{defaults:options.defaults??12,...(options.entry_version && {entry_version:options.entry_version})}:method==='article'
-    ?{...REFERENCE_ARTICLE,...(options.articleContext?{context:options.articleContext,context_tokens:8192}:{})}:null},models=options.models??null
+    ?(options.articleContext==='bounded'
+      ?{context:'bounded',context_tokens:8192,overlap_passages:0,grounding:'semantic',grounding_overflow:'windows',document_overflow:'batches'}
+      :{...REFERENCE_ARTICLE,...(options.articleContext?{context:options.articleContext,context_tokens:8192}:{})}):null},models=options.models??null
   // All callers start the service helper, which refuses every database except
   // its owned guarded stack. Use the normal initializer to seed saved producer data.
   await withPoolClientTransaction(async(_tx,client)=>{
@@ -226,7 +228,7 @@ test('native unified: a Pause while discovery still reads keeps and shows every 
     const sourceId=ingestion.sourceDocumentId
     // The last page's discovery call is held (its window labels entry 5): the entries before it are read meanwhile.
     service.holdExtractionMatching(/^\[L\d+[^\]]*\] 5\. /m)
-    const id=await seedNative(page,project,sourceId,'unified',{defaults: 12})
+    const id=await seedNative(page,project,sourceId,'unified',{defaults: 12, entry_version: 13})
     await service.reconcileDurable()
     const state=async()=>(await page.request.get(`/api/extractions/${id}/durable`)).json()
     const shown=async()=>new Set(((await (await page.request.get(`/api/extractions/${id}/durable/values?limit=500`)).json()).values as {path:unknown[];modelValue:unknown}[])
@@ -464,21 +466,25 @@ test('deleting a project fences its held native worker and retains another proje
   } finally {service.releaseExtraction();await service.close()}
 })
 
-for(const method of ['article','unified'] as const) {
-  test(`native ${method} retains real provider requests and saved output`,async({page},info)=>{
+for(const {method,label,entry_version} of [
+  {method:'article' as const,label:'article',entry_version:undefined},
+  {method:'unified' as const,label:'unified (historical v9)',entry_version:undefined},
+  {method:'unified' as const,label:'unified (v13)',entry_version:13 as const},
+]) {
+  test(`native ${label} retains real provider requests and saved output`,async({page},info)=>{
     test.skip(!process.env.FREE_REAL_EXTRACT_URL,'Requires an explicitly selected real reasoning server.')
     test.skip(method==='unified'&&!process.env.FREE_REAL_GLIFORMER_URL,'Requires the real native fields server.')
     const service=await startRealService(info.outputPath('durable-live-worker.log'))
     try {
       await loginResearcher(page,randomUUID())
-      const created=await page.request.post('/api/project-contexts',{headers:{Origin:E2E_ORIGIN},data:{name:`Native live ${method}`}})
+      const created=await page.request.post('/api/project-contexts',{headers:{Origin:E2E_ORIGIN},data:{name:`Native live ${label}`}})
       expect(created.status()).toBe(201)
       const project=(await created.json()).projectContext.projectContextId as string
       const ingestion=await settle(page,project,await admit(page,project,cataloguePdf(),'live-native.pdf'),180_000)
       expect(ingestion.status).toBe('succeeded')
       if(ingestion.status!=='succeeded')throw new Error('Live source was not published.')
       const id=await seedNative(page,project,ingestion.sourceDocumentId,method,method==='unified'
-        ?{models:{fields:'gliformer',reasoning:'instruct'},nodes:siteNodes.filter(node=>node.type==='verbatim-string')}: {})
+        ?{models:{fields:'gliformer',reasoning:'instruct'},nodes:siteNodes.filter(node=>node.type==='verbatim-string'),...(entry_version?{entry_version}:{})}: {})
       await service.reconcileDurable()
       const state=async()=>await (await page.request.get(`/api/extractions/${id}/durable`)).json()
       await expect.poll(async()=>{
@@ -495,9 +501,95 @@ for(const method of ['article','unified'] as const) {
         const native=captures.filter((capture:{request:{provider:{adapter:string}}})=>capture.request.provider.adapter==='gliformer')
         expect(native.length).toBeGreaterThan(0)
         expect(native.every((capture:{request:{provider:{nativeInfo:{protocol:number}}}})=>capture.request.provider.nativeInfo.protocol===1)).toBe(true)
+        const execPlan=history.plans.find((plan:{stage:string})=>plan.stage.startsWith('unified-execution:')) as
+          | {manifest:{execution?:{entry_version?:number;effective?:{entry_version?:number}}}}
+          | undefined
+        expect(execPlan?.manifest.execution?.entry_version).toBe(entry_version ?? 9)
+        expect(execPlan?.manifest.execution?.effective?.entry_version).toBe(entry_version)
+        const head=await state()
+        expect(head.recordsFinal).toBe(true)
+        const recordsPlan=history.plans.find((plan:{stage:string})=>plan.stage==='unified-records') as
+          | {manifest:{units:{ordinal:number;scope:unknown}[]}}
+          | undefined
+        expect(recordsPlan?.manifest.units.length).toBeGreaterThan(0)
+        if(entry_version===13) {
+          const isValidRange=(item:unknown)=>typeof item==='object'&&item!==null
+            &&typeof (item as {segment?:unknown}).segment==='string'&&(item as {segment:string}).segment.length>0
+            &&Number.isInteger((item as {start?:unknown}).start)&&Number.isInteger((item as {end?:unknown}).end)
+            &&(item as {start:number}).start>=0&&(item as {end:number}).end>(item as {start:number}).start
+          const units=recordsPlan!.manifest.units
+          expect(units.map(unit=>unit.ordinal)).toEqual(units.map((_,idx)=>idx))
+          const expectedPairs: [number, string][] = []
+          const seenRecordIds = new Set<string>()
+          const closedPrimaries = new Set<string>()
+          let currentPrimary: string | null = null
+          let expectedNextRow = 0
+          for (const unit of units) {
+            const scope=unit.scope
+            let primaryRanges: unknown[]
+            let rowIndex: number
+            if (Array.isArray(scope)) {
+              primaryRanges = scope
+              rowIndex = 0
+            } else if (typeof scope==='object'&&scope!==null
+              &&Array.isArray((scope as {ranges?:unknown}).ranges)
+              &&Number.isInteger((scope as {row?:unknown}).row)&&(scope as {row:number}).row>=1) {
+              primaryRanges = (scope as {ranges:unknown[]}).ranges
+              rowIndex = (scope as {row:number}).row
+            } else {
+              throw new Error(`Invalid v13 native scope shape: ${JSON.stringify(scope)}`)
+            }
+            expect(primaryRanges.length).toBeGreaterThan(0)
+            expect(primaryRanges.every(isValidRange)).toBe(true)
+            const primaryKey = stableJson(primaryRanges)
+            // Assert emitted group contiguity (no interleaved `[A0, B0, A1]`) and exact in-order sibling
+            // sequence `0, 1, ..., k-1` (no orphan row >= 1 and no reversed `[row1, row0]`).
+            if (primaryKey !== currentPrimary) {
+              expect(closedPrimaries.has(primaryKey)).toBe(false)
+              if (currentPrimary !== null) closedPrimaries.add(currentPrimary)
+              currentPrimary = primaryKey
+              expectedNextRow = 0
+            }
+            expect(rowIndex).toBe(expectedNextRow)
+            expectedNextRow += 1
+            const rid=createHash('sha256').update(stableJson(['record',head.sourceRevisionId,scope])).digest('hex')
+            expect(seenRecordIds.has(rid)).toBe(false)
+            seenRecordIds.add(rid)
+            expectedPairs.push([unit.ordinal, rid])
+          }
+          const headRecords = (head.records ?? []) as {ordinal:number;recordId?:string}[]
+          expect(headRecords.map(r=>[r.ordinal, r.recordId])).toEqual(expectedPairs)
+        }
       }
-      const saved=await (await page.request.get(`/api/extractions/${id}/durable/values`)).json()
-      expect(saved.values.some((value:{processing:string})=>value.processing==='saved')).toBe(true)
+      type SavedValueRow = {recordId:string;path:(string|number)[];processing:string;node:{name:string;valueSource?:string}}
+      type SavedValuesPage = {values:SavedValueRow[];next:{snapshotVersion:number;assessmentVersion:number;feedbackVersion:number;offset:number;limit:number}|null}
+      const allSavedValues: SavedValueRow[] = []
+      let nextPage: SavedValuesPage['next'] = null
+      for (;;) {
+        const query = nextPage
+          ? `?snapshotVersion=${nextPage.snapshotVersion}&assessmentVersion=${nextPage.assessmentVersion}&feedbackVersion=${nextPage.feedbackVersion}&offset=${nextPage.offset}&limit=${nextPage.limit}`
+          : ''
+        const pageBody = await (await page.request.get(`/api/extractions/${id}/durable/values${query}`)).json() as SavedValuesPage
+        allSavedValues.push(...pageBody.values)
+        if (!pageBody.next) break
+        nextPage = pageBody.next
+      }
+      const saved = { values: allSavedValues }
+      expect(saved.values.some(value=>value.processing==='saved')).toBe(true)
+      if(method==='unified'&&entry_version===13) {
+        const head=await state()
+        const expectedPairs = ((head.records ?? []) as {ordinal:number;recordId?:string}[]).map(r=>[r.ordinal, r.recordId] as const)
+        const savedByOrd = new Map<number, string>()
+        for(const val of saved.values) {
+          if(val.node.valueSource) continue
+          expect(typeof val.path[1]).toBe('number')
+          const ord = val.path[1] as number
+          if (savedByOrd.has(ord)) expect(savedByOrd.get(ord)).toBe(val.recordId)
+          else savedByOrd.set(ord, val.recordId)
+        }
+        const distinctSavedPairs = [...savedByOrd.entries()].sort((a, b) => a[0] - b[0])
+        expect(distinctSavedPairs).toEqual(expectedPairs)
+      }
       await page.goto(`/projects/${project}/documents/${ingestion.sourceDocumentId}?extractionId=${id}`)
       await openRailView(page,'Results')
       await expect(page.getByText('Completed',{exact:true}).first()).toBeVisible()
@@ -537,7 +629,7 @@ for(const defaults of [12] as const) test(`native unified live results (defaults
     if(ingestion.status!=='succeeded')throw new Error(`Live source was not published: ${JSON.stringify(ingestion)}`)
     const sourceId=ingestion.sourceDocumentId
     // The reasoning server also reads the fields: its values carry verification links, so Evidence is highlighted.
-    const id=await seedNative(page,project,sourceId,'unified',{models:{fields:'instruct',reasoning:'instruct'},defaults})
+    const id=await seedNative(page,project,sourceId,'unified',{models:{fields:'instruct',reasoning:'instruct'},defaults,entry_version:13})
     await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${id}`)
     await openRailView(page,'Results')
     const rail=page.getByRole('complementary',{name:'Chat, template and results'})
@@ -623,7 +715,7 @@ for(const defaults of [12] as const) test(`native unified live results (defaults
     if(nextSource.status!=='succeeded')throw new Error('The follow-up source was not published.')
     const final=await values()
     const next=await seedNative(page,project,nextSource.sourceDocumentId,'unified',{
-      schemaRevisionId:final.values[0].schemaRevisionId,models:{fields:'instruct',reasoning:'instruct'},defaults})
+      schemaRevisionId:final.values[0].schemaRevisionId,models:{fields:'instruct',reasoning:'instruct'},defaults,entry_version:13})
     await service.reconcileDurable()
     await expect.poll(async()=>{
       const head=await (await page.request.get(`/api/extractions/${next}/durable`)).json()

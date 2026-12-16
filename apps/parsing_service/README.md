@@ -370,8 +370,9 @@ the support judgment is `unavailable` if there are Evidence links and
   declared scope must match `options.strategy`; an undeclared one (CLI,
   harness) is the strategy's. A `document` result that is not exactly one
   record fails (`record_scope_violation: ...`) and is never retained; so does an
-  Article whose root no value context answered (`article_root_unanswered: ...`)
-  rather than retain an all-null root.
+  Article whose root no value context answered (or, for metadata-only Articles with
+  required document calls, none of whose document calls answered without carried values:
+  `article_root_unanswered: ...`) rather than retain an all-null root.
 - Article extracts the document as one object, which may contain arrays; `options.article` holds its settings.
   New full-source semantic methods on instruction models pin `reading: "source_spans"`. The body and eligible
   repeated-list passages can be read in parallel. The reader materializes accepted selections from canonical text and
@@ -384,11 +385,55 @@ the support judgment is `unavailable` if there are Evidence links and
   Invalid or ambiguous addresses can be retried in counted windows and then abstain. A window only accepts addresses
   it actually offered. Other record fields keep their own value and verification protocols. The earlier
   `source_batch` reader retains its printed-text joining and literal fallback on replay.
-  New admissions also pin `document_overflow: "batches"`. If the metadata request exceeds the fields model's context,
-  Article splits top-level document fields into independent batches over the same source. An oversized source
-  or single field uses whole passage windows. Arrays keep their item schema and source order.
+  New admissions also pin `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2`. Under
+  `batches_version: 2` on `source_spans`, an eligible non-derived document with at least three nonblank pages, no bulk
+  `@rows` list, an exact token counter, both role contexts at least `8192` tokens (`2 * REPLY_TOKENS`), prompt and
+  schema overhead at most half of the window's usable input capacity (`min(limit // 2, limit - REPLY_TOKENS)`), and
+  more than `6144` source tokens (above prompt and schema overhead) that still fits the served context preflights
+  bounded windows (each satisfying the `12288`-token partition feasibility ceiling `counted + max(REPLY_TOKENS, counted) <= 12288`,
+  preferring section boundaries without carrying earlier section headings forward; actual max generation may still use
+  remaining capacity in the served context) and switches to bounded reading only when at least two reply-reserve-feasible
+  windows within that ceiling result; fitting document metadata remains on the complete source under the fields
+  endpoint's original budget (including on automatic full-context v2 record overflow fallback, while explicit
+  `context=bounded` keeps its explicit ceiling), and `batches_version: 2` Articles (independent of the effective
+  record reader, including NuExtract admissions, and across both full and bounded context modes) skip nonexistent
+  record-request overflow planning when metadata-only, start document-metadata planning from the complete unmasked
+  canonical source independently of record partitions or record-primary masking (resolving outstanding document and
+  `source-filename` fields before any empty-source `historicalOnly` shortcut), and preflight `document_request` on
+  outstanding non-carried document fields plus `DOCUMENT_REPLY_TOKENS` when `document_overflow` is absent (keeping one
+  request when it fits, otherwise partitioning whole passages while refusing indivisible oversized passages before
+  capture, carrying per-batch document completion through final publication so failed sibling batches do not downgrade
+  completed fields, confirming successful rereads of unmarked document fields, restoring displaced historical document
+  values at conflicted scalar or nested composite paths (including on interrupted multi-window prefixes before
+  Pause/Boundary adoption and when a sibling document batch fails) while preserving updated non-conflicted siblings,
+  clearing stale `completedDocumentFields` markers even when absent from the immutable cut, and keeping historical
+  conflicted fields provisional and observable (fresh non-historical conflicts with all windows succeeding remain
+  settled `absent` for null roots or `saved` for surviving composites per baseline behavior), excluding individually completed current-selection document fields from mixed provisional
+  publications, invalidating prior `completedDocumentFields` markers strictly against the immutable generation cut,
+  supporting historical-only final publication and acknowledgement, and raising `RootUnanswered` on metadata-only
+  Articles when all required document calls fail without any carried value containing a populated scalar leaf). Wholly masked canonical sources (including after schema replacement removes record fields) also preflight
+  outstanding canonical metadata regardless of `batches_version` when `document_overflow` is absent, skip compiling
+  unread record fields so no missing `absent` record rows are fabricated, and suppress false `derived_unavailable`
+  diagnostics when historical derived records are wholly masked.
+  Genuine served-context overflow keeps the existing served-context bounded fallback. Under `batches_version: 2` on
+  `source_spans`, `select_pointer` accepts exact single-block or single-cell literal substrings longer than 96 code
+  points (validating multi-block range integrity and rejecting any ambiguous endpoint anchor independently, including
+  overlapping occurrences, before permitting single-block recovery when no endpoint boundary pair exists), batch-body
+  and archival selection prompts (`BODY_PROMPT_V2` and `ARCHIVE_V2`, including `PremiseWindows` when archival leaves
+  are present, preserving canonical table-cell selections; ordinary bounded non-archival string reads and premise
+  windows without archival leaves keep their earlier instructions) discourage printed field-name prefixes, streamed
+  preview recognizes `BODY_PROMPT_V2`, and resolution explicitly recognizes repeated or reprinted entries for the same
+  item. Selections without `batches_version` or pinned to `1` keep the earlier single-call behavior, prompts,
+  unmasked document-window planning (except on wholly masked canonical sources, which preflight canonical metadata),
+  batch eligibility, and pointer semantics (and non-`source_spans` readers under `batches_version: 2` keep their own
+  record readers while inheriting v2's independent metadata preflight). If the
+  metadata request exceeds the fields model's context under
+  `document_overflow: "batches"`, Article splits top-level document fields into independent batches over the same
+  source. An oversized source or single field uses whole passage windows (refusing indivisible oversized passages
+  before capture). Arrays keep their item schema and source order.
   Quoted record dates returned as ISO days retain the exact supported spelling and offsets when the selected
-  passage or cell has a unique matching date. See [Normalized dates and numbers](docs/extraction-experiments.md#normalized-dates-and-numbers-in-article).
+  passage or cell has matching dates (storing the primary match in `location.spans` and any repeated equivalent
+  spellings in `location.alternatives`). See [Normalized dates and numbers](docs/extraction-experiments.md#normalized-dates-and-numbers-in-article).
   When a complete source exceeds the model budget, this reader gathers the premises for each top-level derived scalar
   in the same windows that read the ordinary fields. Proposal and verification receive only those source blocks.
   A numeric derived field with a declared calculation stores its computed value only when two readers agree on
@@ -407,9 +452,45 @@ the support judgment is `unavailable` if there are Evidence links and
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
   `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted. New selections pin `entry_version: 12` and use the quoted reader with cross-page
-  aligned table-row continuation. Recorded selections without an entry pin use version 9. Explicit versions 10 and 11
-  keep their original reader and source checks.
+  version 12 is accepted. New selections pin `entry_version: 13`, keeping version 12's quoted reader and cross-page
+  aligned table-row continuation while excluding repeated top/bottom-margin `SectionHeader` running banners after their
+  first observed page from discovery windows (classified on the original unmasked canonical passages before historical
+  filtering, only when corroborated by parser-labelled `PageHeader`/`PageFooter` at the same slot and text, or
+  appearing on consecutive pages in a margin slot uncontested by any other heading or furniture text, including single-
+  or multi-box `Title` blocks, accounting for them as `other` in the ledger without advancing unread prefix frontiers),
+  adding discovery prompt guidance for labeled cross-break record continuations (prompt guidance, not a hard model
+  guarantee), reading outstanding document-level metadata from a canonical unmasked document context (text, tables,
+  ordering, applicable source tools, and artifact candidates) while keeping record work on the filtered source,
+  isolating non-contiguous fragments across intervening entries, nonblank withheld passages regardless of
+  label, and every nonempty historically masked primary interval during durable adoption (including masked furniture,
+  splitting v13 discovery units, preventing `_nearby` cross-mask joins and ledger coalescing, requiring table-continuation,
+  inherited table-recovery, split identifying-cell, row cells, and every item-anchored leaf — direct or nested
+  enclosing and local anchors, repeated identifying text within a fragment, single-cell, multi-cell, or spanning,
+  across literal, supporting, repaired, and alternative spans — to share the intersection of every applicable anchor's
+  contiguous fragment, and splitting reconstructed verification/shared context across masks — for all v13 owned
+  records with or without `recordIdentity`, child enclosing context including partial window omissions, canonicalized
+  non-parent admitted context rendering and recovery, shared verification, arbitration snippets, and v13 native
+  GLiFormer fragment windows with unique window capture keys, canonical primary-range scopes for row 0 reconciled
+  across reader transitions and `{ranges, row}` for sibling rows `row >= 1`, deterministic order-independent spatially
+  overlapping coverage-group membership across both native and ordinary live and final publication paths without
+  importing disjoint siblings across multi-generation splits, native GLiFormer provisional confirmation when a completed
+  reread produces the matching saved value or confirms an absent/unprocessed field while preserving completed unselected sibling
+  contributions, Pause/Stop publication of completed native windows including completed prefixes of unfinished entries
+  before boundary propagation, non-colliding live and final ordinals keeping producer result indices separate from
+  visible ordinals with record-scoped Evidence and token-signal path remapping, and reconciled Studio display scopes
+  (including completed retained-only historical adoptions, completed historical native runs with zero-row entries and
+  omitted retired placeholders, reopened split prefixes with identical live/final ordinals for 1-row-per-entry splits
+  and non-colliding provisional live / compact final ordinals for variable-cardinality native splits, active
+  reprocessing previews alongside retained values without inflating unreviewable counts, overlapping exact span labels,
+  and denominators)), and recording
+  `possible_duplicate_record_label` diagnostics over final post-children source-ordered entries when non-adjacent
+  entries share a printed label without `recordIdentity: true` (preserving discovery entry indices in
+  `discovery.issues` and mapping to result record indices, or `null` when a native entry yields no rows, in top-level
+  `issues`). Recorded selections without an entry pin use version 9. Explicit versions 10, 11, and 12 keep their
+  original reader, discovery behavior, prompts, capture identities, exact owner-scope historical coverage filtering,
+  immutable `unified-records` plans (deriving collision-free per-row scopes from `native_fields.windows` and
+  `discovery.entries`, establishing canonical `completedScopes` coverage for every emitted row and sibling scope, and
+  reconciling interrupted pre-upgrade empty placeholders on historical native outputs without altering plan bytes), and source checks.
   With an instruction model in the fields role, version 11 asks for a source address instead of a generated
   value and quotation for `verbatim-string` leaves whose effective Evidence policy is `quoted`. This applies
   to record fields, nested lists and document metadata. Other adapters keep their own field-reading protocols.
@@ -436,7 +517,8 @@ the support judgment is `unavailable` if there are Evidence links and
   prompts (`[...]`), `BlockText` gaps, children carving, and earliest-fragment table-row grounding. An entry's reply may use the served context its input leaves, with its reply reserve as
   the floor. Field instructions preserve complete source expressions and identifying qualifications, without
   field-specific cleanup.
-  Each value is read once, and a value located in its record's own text is linked by rule (`lexical`): locality uses
+  In a single-window uncontested entry, each value is read once (overlapping windows, failure recovery, arbitration,
+  and independent heading verification may make additional readings), and a value located in its record's own text is linked by rule (`lexical`): locality uses
   the record's owned ranges, not a list item's identifying anchor cell. A missing or unlocated quote stays a proposal
   without Evidence. A record field's value its located quote does not print stays a proposal too
   (`value_not_in_quote`); where the record keeps it, that quote is linked as where the model read it: supporting,
@@ -460,13 +542,21 @@ the support judgment is `unavailable` if there are Evidence links and
   Disagreeing accepted values go to arbitration with their source.
   Known limits: a heading value reaches this check only when the entry model quotes the heading, although the
   entry prompt says CONTEXT is not part of the record; a model that obeys strictly leaves the field null.
-  For a list item located in a single table row, entry versions 10, 11, and 12 check its direct fields against
-  that row. A quote located only in a sibling row leaves an ungrounded proposal. Merged cells belonging to the
+  For a list item located in a single table row, entry versions 10, 11, and 12 check direct fields of top-level list
+  items against that row (nested lists use record-wide lookup); version 13 also applies direct-field table-row checks
+  relative to each owning top-level or nested list item whenever its anchor resolves unambiguously to a single table
+  row (including repeated identifiers within one cell/row, multi-cell single-row identifiers, and direct-key fallback
+  inferred independently of an enclosing table row while retaining enclosing fragment constraints when `_item_text` is
+  absent, while enforcing strict exact-single-cell cross-page continuation across every quote, repaired, alternative,
+  and supporting lookup path). A quote located only in a sibling row leaves an ungrounded proposal. Merged cells belonging to the
   row can supply Evidence. On versions 10 and 11, linear text lookup can bridge an aligned blank-key continuation
-  when trailing columns on the first page are empty; version 12 additionally checks aligned two-cell pairs across
-  non-empty trailing columns, page furniture or isolated page numbers, and repeated headers, and falls back to
-  a unique key cell when `_item_text` is absent or spans multiple cells.
-  Items without a known table row and nested lists use record-wide lookup. The independent reading
+  when trailing columns on the first page are empty; versions 12 and 13 additionally check aligned two-cell pairs across
+  non-empty trailing columns, page furniture or isolated page numbers, and repeated headers; version 12 falls back to
+  a unique key cell when `_item_text` is absent or spans multiple cells, while version 13 treats an unambiguous
+  multi-cell single-row anchor as its own row descriptor and falls back to unique direct keys when `_item_text` is
+  absent or ambiguous.
+  Items without a known table row (and nested lists on versions 10–12) use record-wide lookup (still subject to all
+  applicable enclosing/local contiguous-fragment constraints on version 13). The independent reading
   names no source: when it agrees, nothing tells a value it took from another record's text from one it read at
   the admitted heading. The verification reserve (2048 tokens) can cut off a long inherited value's reading, which
   then stays an unresolved proposal.

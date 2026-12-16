@@ -66,6 +66,10 @@ class Evidence:
     passages: tuple[Passage, ...]      # pages ascending, then page-file order: the reading order
     withheld: tuple[Passage, ...] = () # segments the engine did not read ok, blank or not: never extracted from
     order_issues: tuple[str, ...] = () # where the page files' order disagrees with the cut's own order
+    # Historically completed primary intervals masked during durable adoption: (segment_id, page, index, start, end).
+    masked_ranges: tuple[tuple[str, int, int, int, int], ...] = ()
+    # Original unmasked eligible passages before historical primary masking (empty when unfiltered).
+    canonical_passages: tuple[Passage, ...] = ()
 
     def by_id(self, passage_id: str) -> Passage:
         for passage in self.passages:

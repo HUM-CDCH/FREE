@@ -19,6 +19,55 @@ HEADINGS = {"Title", "SectionHeader"}
 FURNITURE = {"PageHeader", "PageFooter"}
 
 
+def repeated_section_headers(passages: Sequence[Passage]) -> frozenset[str]:
+    """Repeated top/bottom-margin `SectionHeader` running banners after their first page.
+
+    Constrained geometrically to top (<= 10%) or bottom (>= 90%) page margins with matching rounded `bbox_pt`
+    and `page_height_pt`, and identical normalized non-empty text across >= 2 distinct pages. To avoid
+    suppressing real record identifiers printed in a fixed top-margin slot, a group of `SectionHeader` copies
+    without corroboration from a parser-labelled `PageHeader`/`PageFooter` at the same text and margin slot
+    is suppressed only when no other heading text occupies that slot anywhere in the document and the copies
+    appear on consecutive pages. Keeps the banner's first page visible while excluding later-page copies from
+    discovery windows.
+    """
+    placements: dict[tuple, list[Passage]] = {}
+    slot_texts: dict[tuple, set[str]] = {}
+    for p in passages:
+        if (p.label not in HEADINGS | FURNITURE
+                or p.status != "ok" or p.precision != "segment" or p.table
+                or not p.page_height_pt):
+            continue
+        printed = " ".join(p.text.split())
+        if not printed:
+            continue
+        h = p.page_height_pt
+        boxes = p.boxes_pt if p.boxes_pt else ((p.bbox_pt,) if p.bbox_pt else ())
+        for box in boxes:
+            _, top, _, bottom = box
+            top_margin = 0 <= top < bottom <= h * 0.1
+            bottom_margin = h * 0.9 <= top < bottom <= h
+            if not (top_margin or bottom_margin):
+                continue
+            slot = (top_margin, tuple(round(point) for point in box), round(h))
+            slot_texts.setdefault(slot, set()).add(printed)
+            if not p.boxes_pt and p.label in {"SectionHeader", "PageHeader", "PageFooter"}:
+                placements.setdefault((printed, slot), []).append(p)
+    repeated: set[str] = set()
+    for (printed, slot), copies in placements.items():
+        pages = {p.page for p in copies}
+        if len(pages) < 2:
+            continue
+        corroborated = any(p.label in FURNITURE for p in copies)
+        consecutive = pages == set(range(min(pages), max(pages) + 1))
+        if not corroborated and not (consecutive and len(slot_texts[slot]) == 1):
+            continue
+        first_page = min(pages)
+        for p in copies:
+            if p.label == "SectionHeader" and p.page > max(1, first_page):
+                repeated.add(p.id)
+    return frozenset(repeated)
+
+
 @dataclass(frozen=True)
 class Context:
     primary: tuple[Passage, ...]
@@ -56,7 +105,7 @@ def _structural_ends(passages: Sequence[Passage]) -> list[int]:
     return sorted(ends)
 
 
-def halves(group: Context, overlap: int, structural: bool) -> tuple[Context, ...]:
+def halves(group: Context, overlap: int, structural: bool, *, carry_heading: bool = True) -> tuple[Context, ...]:
     """Two smaller reads of a truncated context, with the same structural boundaries and optional orientation."""
     primary = group.primary
     ends = _structural_ends(primary)[:-1] if structural else range(1, len(primary))
@@ -65,7 +114,7 @@ def halves(group: Context, overlap: int, structural: bool) -> tuple[Context, ...
     middle = min(ends, key=lambda end: abs(2 * end - len(primary)))
     left = Context(primary[:middle], group.overlap, group.heading)
     heading = None
-    if structural and primary[middle].label not in HEADINGS:
+    if structural and carry_heading and primary[middle].label not in HEADINGS:
         heading = next((p for p in reversed(left.primary) if p.label in HEADINGS), group.heading)
     before = (*group.overlap, *left.primary)
     extra = before[-overlap:] if overlap else ()
@@ -78,7 +127,7 @@ def halves(group: Context, overlap: int, structural: bool) -> tuple[Context, ...
 
 
 def partition(passages: Sequence[Passage], fits: Callable[[Sequence[Passage]], bool], *, overlap: int = 0,
-              structural: bool = False
+              structural: bool = False, carry_heading: bool = True
               ) -> list[Context]:
     contexts = []
     ends = _structural_ends(passages) if structural else list(range(1, len(passages) + 1))
@@ -89,7 +138,7 @@ def partition(passages: Sequence[Passage], fits: Callable[[Sequence[Passage]], b
             heading = None  # this unit owns its new heading
         candidates = [end for end in ends if end > start]
         def context(end, extra=()):
-            return Context(tuple(passages[start:end]), extra, heading if structural else None)
+            return Context(tuple(passages[start:end]), extra, heading if (structural and carry_heading) else None)
         # Binary search avoids one tokenizer HTTP request per passage in a long document.
         low, high, end = 0, len(candidates) - 1, candidates[0]
         while low <= high:
@@ -108,9 +157,10 @@ def partition(passages: Sequence[Passage], fits: Callable[[Sequence[Passage]], b
         while extra and not fits(context(end, extra).passages):
             extra = extra[1:]
         contexts.append(context(end, extra))
-        for passage in passages[start:end]:
-            if passage.label in HEADINGS:
-                heading = passage
+        if structural and carry_heading:
+            for passage in passages[start:end]:
+                if passage.label in HEADINGS:
+                    heading = passage
         start = end
     return contexts
 

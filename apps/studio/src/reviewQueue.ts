@@ -124,7 +124,7 @@ export function oneByOneQueue(model: RailModel, prioritize = true, sampled?: Ret
   append(model.document, null)
   const records = [...model.records].sort((first, second) => first.index - second.index)
   for (const record of records) {
-    if (record.state === 'finished') append(record.rows, record)
+    if (record.state === 'finished' || record.retained) append(record.rows, record)
   }
   if (!prioritize) return queue
   const first = queue.filter(({ row }) => checkFirst(row)).sort((a, b) => checkRank(a.row) - checkRank(b.row))

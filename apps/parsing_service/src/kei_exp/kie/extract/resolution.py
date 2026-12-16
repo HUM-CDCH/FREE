@@ -84,6 +84,12 @@ RESOLUTION = (
     "the other lacks, are both OWN, unless one is marked 'a form of' the other and its source only prints it again. "
     "Each item is shown whole, with the source around its value printed the fewest "
     "times. Return only the JSON object.")
+RESOLUTION_V2 = RESOLUTION.replace(
+    "(a running header or footer, a repeated byline, a name shortened in a running header)",
+    "(a running header or footer, a repeated byline, a name shortened in a running header, "
+    "or a repeated or reprinted entry for the same item)",
+    1,
+)
 
 
 def _places(nodes: Sequence[Node], path: tuple[str, ...] = ()):
@@ -316,15 +322,17 @@ def _request(opening: str, sections: Sequence[dict]) -> tuple[str, dict, int]:
 
 def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, contested: list[dict],
             repeats: list[dict], joined: list[dict], schema: Schema, chat, counter: TokenCounter, *,
-            item_sources: dict[tuple, list[dict]]) -> tuple[dict, list[dict], list[dict], list[dict], list[Call], list[Issue]]:
+            item_sources: dict[tuple, list[dict]],
+            repeated_entries_prompt: bool = False) -> tuple[dict, list[dict], list[dict], list[dict], list[Call], list[Issue]]:
     """`root`, its remaining conflicts, repeats and overlap joins, the calls and the issues once each part's readings
     (`readings`, one per value context in `groups`, in source order) are resolved: sections are packed into as few
     reasoning calls as `counter`'s context fits, each call's labels settle its places, and a place left unsettled
     (UNSURE, a failed call, an answer outside its labels, a list part unsettled) keeps assembly's result.
     Kept list occurrences remap `item_sources` and overlap joins to their new positions, without matching by value."""
     nodes = schema.record_nodes
-    system = RESOLUTION.format(description=schema.record_description,
-                               notes="".join(f"{line}\n" for line in notes(nodes)))
+    template = RESOLUTION_V2 if repeated_entries_prompt else RESOLUTION
+    system = template.format(description=schema.record_description,
+                             notes="".join(f"{line}\n" for line in notes(nodes)))
     opening = " ".join(text_of([p for group in groups for p in group.primary]).split())[:OPENING_CHARS]
 
     def fits(section: dict) -> bool:

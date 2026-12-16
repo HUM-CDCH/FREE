@@ -107,16 +107,38 @@ class CapturePlanner:
         finally:
             self.pending.update(earlier)
 
-    def plan_records(self, stage, scopes, *, partial=False):
+    def plan_records(self, stage, scopes, *, partial=False, display_units=None):
         """The records the run reads, as Studio lists them. A `partial` list (the unified Catalog's entries found so far,
-        each final) is published under this attempt and its length, once per length; the whole list once, as today."""
+        each final) is published under this attempt and its length, once per length; the whole list once, as today.
+        When `display_units` is given as `(ordinal, scope, entry_ordinal)` triples (used on v13 durable adoption so
+        retained historical records keep their visible ordinals, remain in the displayed denominator, and carry each
+        active discovery entry's `entryOrdinal` separately), `self.scopes` maps the current attempt's planned units
+        (`0..len(scopes)-1`); historical native GLiFormer runs refine `self.scopes` to per-row scopes after reading
+        without altering the immutable `unified-records` plan."""
         if partial:
             stage = f"{stage}:{self.lease.attempt}:{len(scopes)}"
+        else:
+            self.scopes.clear()
         self.scopes.update({index: scope for index,scope in enumerate(scopes)})
+        if display_units is not None:
+            units = [
+                {
+                    "key": digest(scope),
+                    "scope": scope,
+                    "ordinal": ordinal,
+                    **({"entryOrdinal": entry_ord} if entry_ord is not None and entry_ord != ordinal else {}),
+                }
+                for ordinal, scope, entry_ord in display_units
+            ]
+            primary_scopes = [scope for _, scope, _ in display_units]
+        else:
+            units = [{"key":digest(scope),"scope":scope,"ordinal":index} for index,scope in enumerate(scopes)]
+            primary_scopes = scopes
         manifest = {"plannerVersion":1,"selectionId":self.selection["id"],
                     "sourceGeneration":self.lease.state["source"]["generation"],
-                    "units":[{"key":digest(scope),"scope":scope,"ordinal":index} for index,scope in enumerate(scopes)],
-                    "coverage":{"primaryScopes":scopes,"historicalSnapshot":self.historical.get("manifest",{}).get("coverage",{}).get("snapshotId")}}
+                    "units":units,
+                    "coverage":{"primaryScopes":primary_scopes,
+                                "historicalSnapshot":self.historical.get("manifest",{}).get("coverage",{}).get("snapshotId")}}
         if self.lease.call("publish_plan",str(uuid4()),stage,manifest) is None:
             raise Boundary()
 
@@ -133,41 +155,118 @@ class CapturePlanner:
     # shortcut: already-affected Extractions stay absent because completed contexts are masked, upgrade with an
     # explicit backfill; today reprocessing a saved sibling unmasks the whole Article record and restores them.
     def filter_evidence(self, evidence):
-        """Subtract fixed historical primary coverage without moving offsets.
+        """Subtract fixed historical primary coverage for record extraction without moving offsets.
 
-        Masked characters cannot be extracted again; canonical character indices
-        for the remaining source stay valid. Context overlap does not count as
-        completed coverage. Explicit reprocessing retains the selected scope.
+        Masked characters cannot be extracted again by record extraction; canonical character
+        indices for the remaining source stay valid, and outstanding document-level metadata
+        rereads the unmasked canonical passages on Article v2, Catalog v13, or wholly masked
+        sources. Context overlap does not count as completed coverage. Legacy Catalog pins
+        (omitted/9..12) preserve exact `origin/dev` owner-scope (`completed['scope']`) filtering
+        on both ungrouped and grouped coverage cuts so immutable adopted plans never conflict on
+        replay; Catalog v13 reopens spatially overlapping members and overlapping ancestors while
+        keeping disjoint siblings masked.
         """
         from dataclasses import replace
-        from kei_exp.kie.extract.retained import record_identity
+        from kei_exp.kie.extract.retained import (
+            _ranges_overlap,
+            _scope_overlaps_primary,
+            _scope_primary_ranges,
+            record_identity,
+        )
         self.historical_source_masked = False
         snapshot = self.historical.get("snapshot")
         if not snapshot:
             return evidence
         reprocess = set(self.historical["manifest"]["coverage"].get("reprocessValueIds",[]))
         source_revision = self.lease.state["source"]["sourceRevisionId"]
-        ranges = {}
-        for completed in snapshot["coverage"].get("completedScopes",{}).values():
-            record_id = record_identity(source_revision,completed["scope"])
-            if any(value["recordId"]==record_id and value["grounding"]=="provisional" for value in snapshot["values"]):
+        reopened_rids = {
+            value["recordId"]
+            for value in snapshot["values"]
+            if value["grounding"] == "provisional" or value["id"] in reprocess
+        }
+        retired_rids = {
+            value["recordId"]
+            for value in snapshot["values"]
+            if value.get("lineage") == ["native-empty-reconciled"]
+        }
+        effective_opts = (self.lease.state.get("effective") or {}).get("options") or {}
+        strategy = effective_opts.get("strategy")
+        entry_version = (effective_opts.get("unified") or {}).get("entry_version")
+        legacy_catalog_filter = strategy == "catalog" and (entry_version is None or int(entry_version) < 13)
+        completed_entries = list(snapshot["coverage"].get("completedScopes",{}).values())
+        reopened_primaries: list = []
+        active_entries: list[dict] = []
+        for completed in completed_entries:
+            primary = completed.get("primary") or []
+            if legacy_catalog_filter:
+                # Exact `origin/dev` owner-only check, plus canonical native sibling row scopes sharing this
+                # entry's exact primary (and child scopes of a retired pre-upgrade placeholder) so preserved
+                # v12 reprocessing of persisted multi-row / multi-window native entries unmasks selected rows.
+                owner_rid = record_identity(source_revision, completed["scope"])
+                if owner_rid in retired_rids:
+                    checked_scopes = completed.get("scopes") or [completed["scope"]]
+                else:
+                    checked_scopes = [completed["scope"]] + [
+                        member_scope
+                        for member_scope in completed.get("scopes", ())
+                        if isinstance(member_scope, dict) and member_scope.get("ranges") == primary
+                    ]
+                if any(record_identity(source_revision, s) in reopened_rids for s in checked_scopes):
+                    continue
+                active_entries.append(completed)
                 continue
-            if any(value["recordId"]==record_id and value["id"] in reprocess for value in snapshot["values"]):
+            member_scopes = completed.get("scopes") or [completed["scope"]]
+            # Only scopes owning or spatially overlapping this entry's primary can reopen it;
+            # a disjoint transitive sibling can never unmask an unrelated primary.
+            relevant_members = [
+                member_scope
+                for member_scope in member_scopes
+                if member_scope == completed.get("scope") or _scope_overlaps_primary(member_scope, primary)
+            ]
+            reopened_members = [
+                member_scope
+                for member_scope in relevant_members
+                if record_identity(source_revision, member_scope) in reopened_rids
+            ]
+            if reopened_members:
+                if any(
+                    member_scope == completed.get("scope")
+                    or (primary and _scope_primary_ranges(member_scope) == primary)
+                    for member_scope in reopened_members
+                ):
+                    reopened_primaries.append(primary)
+                continue
+            active_entries.append(completed)
+        ranges = {}
+        for completed in active_entries:
+            # On v13/non-legacy runs, an earlier ancestor coverage entry whose primary overlaps a
+            # reopened/reprocessed split child must not keep that child's source masked, while
+            # disjoint completed siblings stay masked.
+            if not legacy_catalog_filter and any(
+                _ranges_overlap(completed["primary"], reopened) for reopened in reopened_primaries
+            ):
                 continue
             for primary in completed["primary"]:
                 ranges.setdefault(primary["segment"],[]).append((primary["start"],primary["end"]))
         passages=[]
+        masked_ranges: list[tuple[str, int, int, int, int]] = []
         for passage in evidence.passages:
             chars=list(passage.text)
             for start,end in ranges.get(passage.id,[]):
                 if not 0 <= start < end <= len(chars):
                     raise ValueError("historical primary coverage no longer resolves")
                 chars[start:end]=[" "]*(end-start)
+                masked_ranges.append((passage.id, passage.page, passage.index, start, end))
             text="".join(chars)
             self.historical_source_masked |= text != passage.text
             if text.strip():
                 passages.append(replace(passage,text=text))
-        return replace(evidence,passages=tuple(passages))
+        return replace(
+            evidence,
+            passages=tuple(passages),
+            masked_ranges=(*evidence.masked_ranges, *masked_ranges),
+            canonical_passages=evidence.canonical_passages or evidence.passages,
+        )
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
@@ -373,11 +472,15 @@ class CapturePlanner:
             examples = proposed
         return examples, omissions
 
-    def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=(), item_segments=None):
+    def saved_record(self, fields, scope, *, record=0, links=(), primary=(), disagreements=(), item_segments=None,
+                     coverage_scopes=None, scope_index=None):
         from kei_exp.kie.extract.retained import publish_values
-        self.scopes[record] = scope
+        if scope_index is None:
+            self.scopes[record] = scope
+        elif scope_index >= 0:
+            self.scopes[scope_index] = scope
         record_fields = {node["id"] for node in self.selection["schemaTree"]["schemaNodes"]
                          if node.get("valueSource") is None}
         return publish_values(self.lease, fields, scope, record=record, links=links, primary=primary,
                               field_ids=record_fields, historical=self.historical, disagreements=disagreements,
-                              item_segments=item_segments)
+                              item_segments=item_segments, coverage_scopes=coverage_scopes)

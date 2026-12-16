@@ -245,11 +245,13 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
                 project = None
                 if body["stage"] == "record" and (reading := selected["resolved"]["options"].get("article", {}).get("reading")) in ("source_batch", "source_spans"):
                     from kei_exp.kie.extract.schema import Schema
-                    from kei_exp.kie.extract.source_batch import BODY_PROMPT, archive_fields, source_preview
+                    from kei_exp.kie.extract.source_batch import BODY_PROMPT, BODY_PROMPT_V2, archive_fields, source_preview
                     nodes = Schema.model_validate(selected["schemaTree"]).record_nodes
                     archive = archive_fields(nodes) if reading == "source_spans" else {}
-                    if body["system"].startswith(BODY_PROMPT + "\n"):
-                        project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1], archive=archive)
+                    if body["system"].startswith((BODY_PROMPT + "\n", BODY_PROMPT_V2 + "\n")):
+                        v2_batch = body["system"].startswith(BODY_PROMPT_V2 + "\n")
+                        project = source_preview(nodes, lambda: planned_source(lease, CapturePlanner(lease))[1],
+                                                 archive=archive, allow_long_literal=v2_batch)
                     else:
                         from kei_exp.kie.extract.derived import derived_fields, without_derived
                         if generated := derived_fields(nodes) | archive:
@@ -339,7 +341,10 @@ def plan_next(extraction: str, attempt: str) -> dict:
             router.fields.runtime=planner
         directory, evidence = planned_source(lease, planner)
         if not evidence.passages:
-            return {"historicalOnly":True}
+            from kei_exp.kie.extract.retained import document_inputs, has_outstanding_filename_nodes
+            outstanding_doc, _ = document_inputs(router, request.schema_)
+            if not outstanding_doc.document_nodes and not has_outstanding_filename_nodes(router, request.schema_, evidence.source_name):
+                return {"historicalOnly": True}
         try:
             with tokens.counting(f"{extraction}/{attempt}"):  # each round replays the earlier rounds' counts
                 result = dispatch(directory, evidence, request, router, chunks=config.CATALOG_CHUNKS)
