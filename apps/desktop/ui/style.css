@@ -16,7 +16,7 @@
   button:disabled, input:disabled, select:disabled { cursor: default; opacity: .48 }
   button.primary { background: var(--primary); color: white; border-color: var(--primary) }
   button.primary:enabled:hover { background: var(--color-green) }
-  button.danger, .warning, nav b { color: var(--color-danger) }
+  button.danger, .warning { color: var(--color-danger) }
   button.danger:hover { background: var(--color-danger-soft) }
   :focus-visible { outline: 3px solid var(--color-accent); outline-offset: 2px }
   input:not([type=checkbox]), textarea, select { width: 100%; font-weight: 400; height: 38px }
@@ -33,7 +33,7 @@
   p, strong, small, li, span { overflow-wrap: anywhere }
   hr { border: 0; border-top: 1px solid var(--line); margin: 5px 0 }
   svg:not(.pdf-sheet svg) { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; flex-shrink: 0 }
-  .row, .actions, .top { display: flex; align-items: center; gap: 10px }
+  .row, .actions { display: flex; align-items: center; gap: 10px }
   .row { justify-content: space-between }
   .actions { flex-wrap: wrap; gap: 6px }
   .actions:empty { display: none }
@@ -54,23 +54,7 @@
   .icon, .subtle, .link { background: transparent; border-color: transparent }
   .icon { width: 34px; font-size: 20px; padding: 4px }
   .link { font-size: 13px; color: var(--primary); justify-content: start; padding: 3px 0 }
-  .badge, .count { color: var(--primary); background: var(--pale); font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 5px }
-  .count { color: #526371; background: #e7ecef; font-variant-numeric: tabular-nums }
-  .workspace { height: 100%; display: grid; min-height: 0; grid-template-columns: clamp(195px, 18vw, 270px) minmax(0, 1fr) clamp(332px, 29vw, 450px) }
-  .library { display: grid; grid-template-rows: auto minmax(100px, 1.2fr) auto minmax(100px, 1fr); min-height: 0; min-width: 0; border-right: 1px solid var(--line) }
-  .library section { display: grid; gap: 12px; padding: var(--pad) var(--pad) 12px }
-  .library > .row { border-top: 1px solid var(--line); padding: 14px var(--pad) 7px }
-  nav { overflow: auto; padding: 2px 8px 10px; min-width: 0 }
-  nav button { width: 100%; padding: 11px 9px; gap: 9px; margin-bottom: 2px; justify-content: start; border: 0; background: transparent; text-align: left; font-weight: 500; font-size: 13px }
-  nav .job { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px }
-  nav span, .filename, footer span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden }
-  nav button[aria-pressed=true], nav button[aria-pressed=true]:hover { color: var(--primary); background: var(--pale); font-weight: 650 }
-  nav p { font-size: 13px; padding: 12px }
-  .reader { display: flex; flex-direction: column; min-height: 0; background: var(--color-canvas) }
-  .preview { flex: 1; min-height: 0 }
-  .filename { font-size: 13px; text-align: center; font-weight: 600; background: #fff; padding: 12px 12px 0; flex-shrink: 0 }
-  .placeholder { display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; gap: 11px; text-align: center; padding: 32px }
-  .placeholder > svg { color: #779098; margin-bottom: 10px }
+  .badge { color: var(--primary); background: var(--pale); font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 5px }
   .inspector { display: flex; flex-direction: column; background: white; border-left: 1px solid var(--line); min-height: 0 }
   .tabs { display: flex; border-bottom: 1px solid var(--line) }
   .tabs button { flex: 1; padding: 14px; border: 0; border-radius: 0; color: var(--muted) }

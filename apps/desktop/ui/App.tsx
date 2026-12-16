@@ -14,6 +14,7 @@ import { Session, useSession, explain, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { Button } from '../../studio/src/ui'
 import Shell from './Shell.tsx'
+import Project from './Project.tsx'
 import './style.css'
 
 const states = { queued: 'In coda', running: 'In corso', interrupted: 'Interrotta', complete: 'Completata', failed: 'Errore', stopped: 'Fermata', paused: 'In pausa' }
@@ -48,24 +49,35 @@ function Consent({ send, close }: { send: Send; close: () => void }) {
   </Dialog>
 }
 
-function Board({ projectId, initialSource }: { projectId: string; initialSource: string }) {
-  const { data: { jobs, schemas, sources, roles, preparation }, busy, work, connect } = useSession()
-  const [reading, setReading] = useState(!initialSource && !!jobs.length)
-  const [schemaId, setSchema] = useState(''), [jobId, setJob] = useState(''), [sourceId, setSource] = useState(initialSource)
+function Board({ projectId, sourceId, jobId, select, onHome }: {
+  projectId: string
+  sourceId: string
+  jobId: string
+  select: (source: string, job?: string) => void
+  onHome: () => void
+}) {
+  const { data, busy, work, connect } = useSession()
+  const { jobs, schemas, sources, roles, preparation } = data
+  const [schemaId, setSchema] = useState('')
+  const [reprocessing, setReprocessing] = useState('')
   const [ocr, setOcr] = useState(false), [stop, setStop] = useState(false)
   const [dialog, open] = useState<'new' | 'chat' | 'models' | SavedSchemaDefinition>()
-  const [send, setSend] = useState<Send>(), [mark, setMark] = useState<Mark>()
+  const [send, setSend] = useState<Send>()
+  const [evidence, setEvidence] = useState<{ jobId: string; mark: Mark }>()
+  const mark = evidence?.jobId === jobId ? evidence.mark : undefined
   const schema = schemas.find(s => s.id === schemaId) ?? schemas.at(-1)
   const definition = schema?.definition as SavedSchemaDefinition | undefined
-  const source = sources.find(s => s.id === sourceId) ?? sources.at(-1)
-  const job = jobId ? jobs.find(j => j.id === jobId) : jobs[0]
+  const source = sources.find(s => s.id === sourceId)
+  const job = jobs.find(j => j.id === jobId)
+  const latest = jobs.find(j => j.documentId === source?.documentId)
   const jobSchema = schemas.find(s => s.id === job?.inputs.schemaRevisionId)
-  const title = reading && job ? job.inputs.sourceName : source?.name
-  const pdfId = reading && job ? job.inputs.sourceRevisionId : source?.id
+  const pdfId = job?.inputs.sourceRevisionId ?? source?.id
   const target = roles.extract
   function selectJob(j: JobSummary) {
-    setReading(true); setJob(j.id); setMark(undefined)
-    setSource(j.inputs.sourceRevisionId); setSchema(j.inputs.schemaRevisionId)
+    const current = sources.find(s => s.documentId === j.documentId)
+    if (!current) return
+    select(current.id, j.id)
+    setSchema(j.inputs.schemaRevisionId)
   }
   function importFiles(files?: Ticket[]) {
     work('Importazione in corso…', async () => {
@@ -80,7 +92,7 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
           first ||= saved.id
         } catch (reason) { failures.push(name + ' · ' + explain(reason)) }
       }
-      if (first) { setSource(first); setReading(false); setMark(undefined) }
+      if (first && sourceId) select(first)
       if (failures.length) return failures.join(' · ')
       return picked.length === 1 ? 'PDF importato.' : picked.length + ' PDF importati.'
     })
@@ -93,7 +105,7 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
     const request = crypto.randomUUID()
     setSend({ target, names: list.map(s => s.name), description: definition.recordDescription, perform: async () => {
       const [id] = await call<string[]>('admit', { request, mode, projectId, schemaId: schema.id, sourceIds: list.map(s => s.id), target })
-      setJob(id); setMark(undefined); setReading(true)
+      select(source.id, id)
     } })
   }
   function resume(job: JobSummary) {
@@ -107,48 +119,15 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
     <small>Prova questa bozza su un PDF per poterla approvare.</small>
   const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !['complete','stopped'].includes(j.state))
   const blocked = !source || unavailable(source.id)
-  return <main className="workspace">
-    <aside className="library">
-      <section>
-        <div className="row"><h3>Documenti</h3><span className="count">{sources.length}</span></div>
-        <button className="wide" disabled={!!busy} onClick={() => importFiles()}>
-          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20"><path d="M10 13V3m-5 5 5-5 5 5M3 12v5h14v-5"/></svg>Importa PDF</button>
-        <label className="check"><input type="checkbox" checked={ocr} onChange={e => setOcr(e.target.checked)}/>OCR locale</label>
-        <button disabled={!!busy} onClick={() => open('models')}>Modelli PDF{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}</button>
-      </section>
-      <nav aria-label="Documenti del progetto">
-        {sources.map(s => <button key={s.id} aria-pressed={s.id === pdfId} title={s.name} onClick={() => {
-          setSource(s.id); setReading(false); setMark(undefined)
-        }}>
-          <svg aria-hidden="true" width="18" height="22" viewBox="0 0 20 24"><path d="M3 2h9l5 5v15H3ZM12 2v6h5M6 13h8M6 17h6"/></svg>
-          <span>{s.name}</span>{!!s.info.incompletePages.length && <b title="Pagine incomplete">!</b>}
-        </button>)}
-        {!sources.length && <p>Trascina qui uno o più PDF.</p>}
-      </nav>
-      <div className="row"><h3>Estrazioni</h3><span className="count">{jobs.length}</span></div>
-      <nav aria-label="Estrazioni">
-        {jobs.map((j, i) => <button className="job" key={j.id} aria-pressed={reading && job?.id === j.id} onClick={() => selectJob(j)}>
-          <span title={j.inputs.sourceName}>{j.inputs.sourceName}</span>
-          <small>{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {jobs.length - i} · {j.inputs.mode === 'sample' && 'Prova · '}{stateOf(j)}</small>
-        </button>)}
-        {!jobs.length && <p>Nessuna estrazione</p>}
-      </nav>
-    </aside>
-    <section className="reader">
-      {pdfId ? <><div className="filename">{title}</div><div className="preview">
-        <Pdf key={pdfId} id={pdfId} page={mark?.page} boxes={mark?.boxes}/>
-      </div></> : <div className="placeholder">
-        <svg width="64" height="68" viewBox="0 0 64 68" aria-hidden="true">
-          <path d="M10 8l-5 50 36 4M18 5h28l12 12v39H18ZM45 5v13h13M28 27h20M28 34h20M28 41h14"/>
-        </svg><h2>Anteprima del documento</h2><p>Importa un PDF o trascinalo in questa finestra.</p>
-      </div>}
-    </section>
-    <aside className="inspector">
-      <div className="tabs">
-        <button aria-pressed={!reading} onClick={() => { setReading(false); setMark(undefined) }}>Schema</button>
-        <button aria-pressed={reading} disabled={!job} onClick={() => job && selectJob(job)}>Revisione</button>
-      </div>
-      {!reading ? <section className="stack setup">
+  function reprocess(id: string, useOcr: boolean) {
+    work('Reading PDF…', async () => {
+      await call('weights', { ocr: useOcr })
+      const saved = await call<{ id: string }>('reprocess', { id, ocr: useOcr })
+      setReprocessing('')
+      if (sourceId) select(saved.id)
+    })
+  }
+  const template = <>
         <div className="row"><h2>Schema</h2><button onClick={() => open('new')}>Nuovo schema</button></div>
         <div className="actions">
           <button onClick={() => open('chat')}>Chat e suggerimenti</button>
@@ -164,15 +143,47 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
           <div>{definition.schemaNodes.map(n => <div key={n.id} className="row field-summary"><span>{n.name}</span><small>{fieldTypes[n.type]}</small></div>)}</div>
           {!schema.approved && approve(schema.id)}
         </> : <p>Definisci i campi da estrarre. Scegli Article per un singolo oggetto o Catalog per una raccolta di schede.</p>}
+  </>
+  return <>
+    {!sourceId ? <Project
+      data={data} projectId={projectId} openDocument={select} onHome={onHome}
+      onImport={() => importFiles()} onReprocess={setReprocessing}
+      modelControls={
+        <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-compact text-ink-muted">
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" className="accent-accent" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR
+          </label>
+          <Button size="sm" onClick={() => open('models')}>PDF models{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}</Button>
+        </div>
+      }
+      templates={<div className="local-controls"><section className="stack setup">{template}</section></div>}
+      runs={
+        <nav aria-label="Extractions" className="mt-3 divide-y divide-line">
+          {jobs.map((j, i) => <button key={j.id}
+            className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-control px-2 py-3 text-left text-compact text-ink hover:bg-surface-muted"
+            disabled={!!busy} onClick={() => selectJob(j)}>
+            <span className="min-w-0 flex-1 truncate font-semibold" title={j.inputs.sourceName}>{j.inputs.sourceName}</span>
+            <span className="text-ink-muted">{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {jobs.length - i} · {j.inputs.mode === 'sample' && 'Trial · '}{stateOf(j)}</span>
+          </button>)}
+          {!jobs.length && <p className="py-4 text-center text-compact text-ink-muted">No extractions yet.</p>}
+        </nav>
+      }
+    /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
+      <div className="min-h-0 min-w-0 flex-1">{pdfId && <Pdf key={pdfId} id={pdfId} page={mark?.page} boxes={mark?.boxes}/>}</div>
+      <aside className="local-controls flex w-[clamp(332px,29vw,450px)] shrink-0 flex-col">
+        <div className="inspector h-full">
+          <div className="tabs">
+            <button aria-pressed={!job} onClick={() => select(sourceId)}>Schema</button>
+            <button aria-pressed={!!job} disabled={!latest} onClick={() => latest && selectJob(latest)}>Revisione</button>
+          </div>
+          {!job ? <section className="stack setup">
+            {template}
         <hr/>
         <h3>Modello di estrazione</h3>
         <button className="endpoint" onClick={connect}>{target ? <><strong>{target.model}</strong><small>{target.baseUrl}</small></> : 'Configura una connessione'}</button>
         {source && <Details info={source.info}/>}
         {source && !!source.info.incompletePages.length && <div className="stack warning">Pagine incomplete · {source.info.incompletePages.join(', ')}
-          <button onClick={() => work('Lettura con OCR…', async () => {
-            await call('weights',{ocr:true})
-            setSource((await call<{id:string}>('reprocess',{id:source.id,ocr:true})).id)
-          })}>Rileggi con OCR</button>
+          <button onClick={() => reprocess(source.id, true)}>Rileggi con OCR</button>
         </div>}
         {source && unavailable(source.id) && <p>Riprendi o ferma l’estrazione aperta per questo PDF.</p>}
         <div className="pair">
@@ -180,7 +191,8 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
           <button className="primary" disabled={!!busy || !schema?.approved || !target || blocked} onClick={() => admit('single')}>Estrai</button>
         </div>
         {sources.length > 1 && schema?.approved && <button disabled={!!busy || !target || sources.some(s => unavailable(s.id))} onClick={() => admit('batch')}>Estrai tutti i PDF ({sources.length})</button>}
-      </section> : job && <>
+
+          </section> : <>
         <div className="job-info">
           <div className="row"><h3>{stateOf(job)}</h3><small>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</small></div>
           <small>{job.inputs.target.model} · {job.inputs.target.baseUrl}</small>
@@ -192,15 +204,27 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
             {jobSchema && !jobSchema.approved && job.state === 'complete' && approve(jobSchema.id)}
           </div>
         </div>
-        <Review key={job.id} job={job} mark={setMark}/>
-      </>}
-    </aside>
+        <Review key={job.id} job={job} mark={mark => setEvidence(mark && { jobId, mark })}/>
+
+          </>}
+        </div>
+      </aside>
+    </div>}
+    <div className="local-controls">
     {dialog === 'models' ? <Dialog title="Modelli PDF" close={() => open(undefined)}><Models/></Dialog> :
       dialog === 'chat' ? <Dialog title="Chat e suggerimenti" close={() => open(undefined)}>
       <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
     </Dialog> : dialog && <Dialog title={dialog === 'new' ? 'Nuovo schema' : 'Modifica schema'} close={() => open(undefined)}>
       <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}
-        select={id => { setSchema(id); setReading(false); open(undefined) }}/>
+        select={id => { setSchema(id); if (job) select(sourceId); open(undefined) }}/>
+    </Dialog>}
+    {reprocessing && <Dialog title="Reprocess PDF" close={() => setReprocessing('')}>
+      <p>Read the local copy of {sources.find(s => s.id === reprocessing)?.name} again. Previous extractions will keep their original sources.</p>
+      <label className="check"><input type="checkbox" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR</label>
+      <div className="actions">
+        <button onClick={() => setReprocessing('')}>Cancel</button>
+        <button className="primary" onClick={() => reprocess(reprocessing, ocr)}>Reprocess</button>
+      </div>
     </Dialog>}
     {send && <Consent send={send} close={() => setSend(undefined)}/>}
     {stop && job && <Dialog title="Fermare l’estrazione?" close={() => setStop(false)}>
@@ -209,25 +233,33 @@ function Board({ projectId, initialSource }: { projectId: string; initialSource:
         await call('control', { id: job.id, intent: 'STOP' }); setStop(false)
       })}>Conferma stop</button>
     </Dialog>}
-  </main>
+    </div>
+  </>
 }
 
 export default function App() {
   const [data, setData] = useState<WorkspaceState>()
   const [projectId, setProject] = useState('')
   const [documentId, setDocument] = useState('')
-  const [dialog, open] = useState<'connections' | 'manage' | 'archive'>()
+  const [jobId, setJob] = useState('')
+  const [dialog, open] = useState<'connections' | 'archive'>()
   const [archive, setArchive] = useState<Status>()
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
   const lock = useRef(false)
-  const work: Work = (label, operation) => {
-    if (lock.current) return
+  const work: Work = async (label, operation) => {
+    if (lock.current) return false
     lock.current = true
     setBusy(label); setError(''); setNotice('')
-    operation().then(msg => setNotice(msg || ''), reason => setError(explain(reason))).finally(() => {
+    try {
+      setNotice(await operation() || '')
+      return true
+    } catch (reason) {
+      setError(explain(reason))
+      return false
+    } finally {
       lock.current = false; setBusy(''); update(v => v + 1)
-    })
+    }
   }
   useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>
@@ -242,7 +274,7 @@ export default function App() {
         }
         const next = await call<WorkspaceState>('state', projectId ? { projectId } : {})
         if (!alive) return
-        if (projectId && !next.projects.some(p => p.id === projectId)) { setProject(''); setDocument('') }
+        if (projectId && !next.projects.some(p => p.id === projectId)) { setProject(''); setDocument(''); setJob('') }
         setData(next)
         active = next.active
       } catch (reason) { if (alive) setError(explain(reason)) }
@@ -256,10 +288,12 @@ export default function App() {
   if (archive?.recovery || archive?.restart) return <div className="local-controls grid h-dvh">{panel}</div>
   if (!data) return <main className="grid h-dvh place-content-center text-secondary"><p>{error || 'Opening archive…'}</p>{error && <button onClick={() => update(v => v + 1)}>Riprova</button>}</main>
   const project = data.projects.find(p => p.id === projectId)
+  const select = (source = '', job = '') => {
+    setDocument(source); setJob(job)
+  }
   const choose = (id: string, documentId = '') => {
-    if (busy) return
     setProject(id)
-    setDocument(documentId)
+    select(documentId)
     open(undefined); setError(''); setNotice('')
   }
   const connect = () => { setError(''); setNotice(''); open('connections') }
@@ -267,21 +301,22 @@ export default function App() {
     <ProfileMenu label="Local archive" description="Desktop actions" displayName="Local archive">
       <Button onClick={connect}>Configure models</Button>
       <Button disabled={!!busy} onClick={() => open('archive')}>Backup &amp; updates</Button>
-      {project && <Button disabled={!!busy} onClick={() => open('manage')}>Manage project</Button>}
       <Button onClick={() => void call('exit').catch(e => setError(explain(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
   return <Session.Provider value={{ data, busy, error, notice, work, connect }}>
+    <div className="contents" inert={!!busy}>
     <Shell data={data} projectId={projectId} sourceId={documentId} onProject={choose} onConfigure={connect}
       session={!data.connections.length ? <div className="min-w-0 flex-1">
         {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
           onClick={connect} title="Use a signed-in Codex CLI session. No API key required.">Configure Codex</button>}
         {settings}
       </div> : settings}>
-      {project && data.projectId === projectId ? <div className="local-controls h-full">
-        <Board key={documentId || project.id} projectId={project.id} initialSource={documentId} />
-      </div> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
+      {project && data.projectId === projectId ? <Board key={project.id}
+        projectId={project.id} sourceId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
+      /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>
+    </div>
     {!dialog && (busy || error || notice) && <div className={`fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2 rounded-card border border-line bg-surface px-4 py-2 text-sm shadow-lift ${error ? 'text-danger' : 'text-ink'}`} role={error ? 'alert' : 'status'}>
       {busy || error || notice}
       {!busy && <button aria-label="Dismiss" className="ml-3 cursor-pointer" onClick={() => {setError('');setNotice('')}}>×</button>}
@@ -289,22 +324,6 @@ export default function App() {
     <div className="local-controls">
       {dialog === 'archive' && panel}
       {dialog === 'connections' && <Dialog title="Connessioni" close={() => open(undefined)}><Connections/></Dialog>}
-      {dialog === 'manage' && <Dialog title="Gestisci progetto" close={() => open(undefined)}>
-        <form className="stack" onSubmit={e => {
-          e.preventDefault()
-          const name = String(new FormData(e.currentTarget).get('name')).trim()
-          work('Salvataggio…', async () => { await call('renameProject', { id: projectId, name }); open(undefined) })
-        }}>
-          <label>Nome progetto<input name="name" required maxLength={1000} defaultValue={project?.name}/></label>
-          <button className="primary">Rinomina progetto</button>
-        </form>
-        <details><summary>Elimina progetto</summary>
-          <p>Eliminerai tutti i documenti e le revisioni di questo progetto.</p>
-          <button className="danger" onClick={() => work('Eliminazione…', async () => {
-            await call('deleteProject', { id: projectId }); setProject(''); setDocument(''); open(undefined)
-          })}>Conferma eliminazione</button>
-        </details>
-      </Dialog>}
     </div>
   </Session.Provider>
 }

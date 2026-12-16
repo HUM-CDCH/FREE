@@ -33,7 +33,7 @@ const errors: Record<string, string> = {
   reader_failed: 'Lettore interrotto. Verifica il PDF e riprendi dall’ultimo salvataggio.',
 }
 export const explain = (reason: unknown) => errors[reason instanceof Error ? reason.message : String(reason)] ?? 'Operazione non riuscita. Controlla i dati e riprova.'
-export type Work = (label: string, operation: () => Promise<void | string>) => void
+export type Work = (label: string, operation: () => Promise<void | string>) => Promise<boolean>
 export const Session = createContext<{
   data: WorkspaceState; work: Work; busy: string; error: string; notice: string; connect: () => void
 }>(null!)

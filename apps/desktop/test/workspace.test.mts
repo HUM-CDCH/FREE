@@ -118,6 +118,7 @@ test('home lists the current source for each project without exposing its conten
   assert.equal(data.projectId, projectId)
   assert.deepEqual(data.projectSources, [{ id: latest.id, projectId, name: latest.name }])
   assert.equal(data.jobs[0].inputs.sourceRevisionId, id)
+  assert.equal(data.jobs[0].documentId, latest.documentId)
   const current = await summary()
   assert.equal(current.phase, 'batch')
   assert.equal(current.extractionCount, 1)

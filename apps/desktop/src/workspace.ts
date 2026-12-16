@@ -23,7 +23,7 @@ function visible({ id, documentId, projectId, name, generation, sha256, digest, 
 }
 
 const summary = z.object({
-  id: uuid, state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
+  id: uuid, documentId: uuid.nullable(), state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
   version: revision, epoch: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
   error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
   inputs: z.object({
@@ -67,10 +67,11 @@ export class Workspace {
   private state(projectId?: string) {
     const { library, connections, q } = this
     const jobs = projectId ? q.db.prepare(`
-      SELECT j.id,j.state,j.version,j.epoch,j.intent,j.error,
+      SELECT j.id,r.documentId,j.state,j.version,j.epoch,j.intent,j.error,
         (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
         json_remove(s.inputs,'$.schema','$.options') AS inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
+      LEFT JOIN source_revision r ON r.id=j.source
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => summary.parse({ ...row, inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
