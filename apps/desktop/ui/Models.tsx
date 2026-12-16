@@ -1,82 +1,80 @@
 import { useState } from 'react'
+import { Button, Pill } from '../../studio/src/ui'
+import { models } from '../src/models.ts'
 import { call } from './native.ts'
 import { useSession } from './session.ts'
-import { models } from '../src/models.ts'
 
-const kinds = ['layout', 'ocr'] as const
-type Kind = typeof kinds[number] | 'cuda'
-const labels = { layout: 'Layout · Heron', ocr: 'OCR · Granite', cuda: 'CUDA · NVIDIA' }
+const kinds = ['layout', 'ocr', 'cuda'] as const
+type Kind = typeof kinds[number]
+const labels = { layout: 'Layout', ocr: 'OCR', cuda: 'CUDA' }
 const purpose = {
-  layout: 'Docling legge il testo e la struttura del PDF.',
-  ocr: 'Granite Docling legge scansioni e parti illeggibili. È facoltativo.',
-  cuda: 'Componente facoltativo per accelerare layout e OCR su GPU NVIDIA compatibili. La CPU resta disponibile.',
+  layout: 'Docling uses Heron to read text and page layout.',
+  ocr: 'Granite Docling reads scans and missing text. OCR is optional.',
+  cuda: 'Optional acceleration for layout and OCR on compatible NVIDIA GPUs. You can continue using the CPU.',
 }
 
 function size(bytes: number) {
-  if (bytes < 1e6) return bytes.toLocaleString('it-IT') + ' byte'
+  if (bytes < 1e6) return bytes.toLocaleString('en-US') + ' bytes'
   const gb = bytes >= 1e9
-  return (bytes / (gb ? 1e9 : 1e6)).toLocaleString('it-IT', { maximumFractionDigits: 2 }) + (gb ? ' GB' : ' MB')
+  return (bytes / (gb ? 1e9 : 1e6)).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (gb ? ' GB' : ' MB')
 }
 
 export default function Models() {
   const { data: { preparation, cuda }, work } = useSession()
-  const [preview, select] = useState<Kind>()
-  const active = preparation?.state === 'downloading' ? preparation : null
-  const selected = active?.kind ?? preview
+  const [preview, select] = useState<{ kind: Kind; revision: string }>()
   const choices = { ...models, cuda }
-  const visible: Kind[] = selected ? [selected] : [...kinds, 'cuda']
-  const actions = { layout: 'Prepara layout', ocr: 'Prepara OCR', cuda: cuda?.installed ? 'Verifica o ripara CUDA' : 'Prepara CUDA' }
+  const active = preparation?.state === 'downloading' ? preparation : null
+  const confirm = preview && preview.revision === choices[preview.kind]?.revision ? preview : undefined
+  const selected = active?.kind ?? confirm?.kind
   const checking = active?.kind === 'cuda' && active.bytes === active.total
 
-  return <section className="stack">
-    <p>FREE legge i PDF sul dispositivo. Scarica i file da Hugging Face solo su richiesta, senza inviare i PDF.</p>
-    {visible.map(kind => {
+  return <section className="space-y-3 text-compact text-ink-muted [overflow-wrap:anywhere]">
+    <p>FREE reads PDFs on this device. Downloads come from Hugging Face only when you confirm. Your PDFs stay here.</p>
+    {kinds.map(kind => {
       const item = choices[kind]
-      if (!item) return null
+      if (!item || selected && selected !== kind) return null
       const { repo, revision } = item
-      const bytes = 'size' in item ? item.size : item.files.reduce((total, file) => total + file.size, 0)
-      const last = preparation?.kind === kind ? preparation.state : null
-      return <section key={kind} className="connection" style={{ margin: 0 }}>
-        <div className="row">
-          <h3>{labels[kind]} · {size(bytes)}</h3>
-          {!selected && <button onClick={() => select(kind)}>{actions[kind]}</button>}
+      const bytes = 'size' in item ? item.size : item.files.reduce((sum, file) => sum + file.size, 0)
+      const last = preparation?.kind === kind && !selected ? preparation.state : null
+      return <section key={kind} className="space-y-2 rounded-xl border border-line bg-surface p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-secondary font-bold text-ink">{labels[kind]}</h3>
+          <Pill>{size(bytes)}</Pill>
+          {!selected && <Button className="ml-auto" onClick={() => select({ kind, revision })}>Download {labels[kind]}</Button>}
         </div>
         <p>{purpose[kind]}</p>
         {'expanded' in item && <>
-          <small>Archivio compresso di {size(bytes)} più {size(item.expanded)} per i file installati.</small>
-          {item.installed && !selected && <small>Componente presente. FREE lo verifica prima di ogni lettura.</small>}
+          <p>Allow {size(bytes)} for the archive and {size(item.expanded)} for installed files.</p>
+          {item.installed && !selected && <p>CUDA is installed. FREE checks it before each reading. Download again to verify or repair it.</p>}
         </>}
         {selected && <>
-          <strong>{repo}</strong>
-          <small>Versione {revision}</small>
-          <small>Fino a {bytes.toLocaleString('it-IT')} byte. FREE verifica e riusa i file già presenti.</small>
-          {'expanded' in item && <small>Dopo il download FREE verifica il componente e prova la GPU prima di attivarlo.</small>}
+          <p className="font-mono text-ink">{repo}</p>
+          <p>Revision <code>{revision}</code></p>
+          <p>Up to {bytes.toLocaleString('en-US')} bytes. FREE verifies and reuses local files.</p>
+          {kind === 'cuda' && <p>Confirming also installs CUDA. FREE verifies the component and tests the GPU before activation.</p>}
         </>}
-        {!selected && last === 'failed' && <p role="alert" className="warning">{kind === 'cuda'
-          ? 'Preparazione CUDA non riuscita. Puoi usare la CPU. Controlla rete, spazio disponibile e driver NVIDIA, poi riprova.'
-          : 'Download non riuscito. Controlla la rete e lo spazio disponibile, poi riprova.'}</p>}
-        {!selected && last === 'cancelled' && <strong role="status">{kind === 'cuda' ? 'Preparazione CUDA interrotta.' : 'Download interrotto.'}</strong>}
-        {!selected && last === 'ready' && <strong role="status">{'installed' in item && !item.installed
-          ? 'Componente assente. Prepara di nuovo CUDA.' : 'Download completato e verificato.'}</strong>}
+        {last === 'failed' && <p role="alert" className="text-danger">{kind === 'cuda'
+          ? 'CUDA setup failed. You can use the CPU. Check the connection, disk space and NVIDIA driver before retrying.'
+          : 'Download failed. Check the connection and disk space before retrying.'}</p>}
+        {last === 'cancelled' && <p role="status">{kind === 'cuda' ? 'CUDA setup cancelled.' : 'Download cancelled.'}</p>}
+        {last === 'ready' && <p role="status" className="font-bold text-ink">{'installed' in item && !item.installed
+          ? 'CUDA is missing. Download it again.' : 'Download complete and verified.'}</p>}
       </section>
     })}
     {active ? <>
-      {checking && <strong role="status">Verifica e installazione di CUDA in corso. Può richiedere diversi minuti.</strong>}
-      <div className="row">
-        <progress style={{ flex: 1, minWidth: 0, accentColor: 'var(--primary)' }}
-          aria-label={'Download ' + labels[active.kind]} value={active.bytes} max={active.total}/>
-        <span>{size(active.bytes)} di {size(active.total)}</span>
+      {checking && <p role="status" className="font-bold text-ink">Verifying and installing CUDA. This can take several minutes.</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <progress className="min-w-0 flex-1 accent-green" aria-label={'Download ' + labels[active.kind]} value={active.bytes} max={active.total} />
+        <span>{size(active.bytes)} of {size(active.total)}</span>
+        <Button variant="outline-danger" onClick={() => work('Cancelling…', () => call('cancelDownload', {}))}>Cancel download</Button>
       </div>
-      <button onClick={() => work('Interruzione…', () => call('cancelDownload', {}))}>
-        {checking ? 'Interrompi installazione' : 'Interrompi download'}
-      </button>
-    </> : preview && <div className="actions">
-      <button autoFocus onClick={() => select(undefined)}>Annulla</button>
-      <button className="primary" onClick={() => work('Avvio download…', async () => {
+    </> : confirm && <div className="flex flex-wrap justify-end gap-2">
+      <Button autoFocus onClick={() => select(undefined)}>Cancel</Button>
+      <Button variant="positive" onClick={() => work('Starting download…', async () => {
         select(undefined)
-        await call('downloadWeights', { kind: preview, revision: choices[preview]?.revision })
-      })}>{preview === 'cuda' ? 'Conferma download e installazione' : 'Conferma download'}</button>
+        await call('downloadWeights', confirm)
+      })}>Confirm download</Button>
     </div>}
-    <small>Se il download si interrompe, scegli di nuovo «Prepara» per riprenderlo.</small>
+    <p>To resume an interrupted download, choose the same component again.</p>
   </section>
 }

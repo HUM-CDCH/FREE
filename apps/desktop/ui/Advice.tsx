@@ -7,10 +7,9 @@ import { ChatStep, StepChoice } from '../../studio/src/ChatStep'
 import { ChatMessage, Messages } from '../../studio/src/SchemaChatParts'
 import { SchemaDefinitionBody } from '../../studio/src/SchemaView'
 import RecordScopeSelect from '../../studio/src/RecordScopeSelect'
-import { providers } from './Connections.tsx'
 import { Button } from '../../studio/src/ui'
 import { call } from './native.ts'
-import { destination, useSession } from './session.ts'
+import { destination, providers, useSession } from './session.ts'
 
 type Props = { projectId: string; scope: Turn['scope']; edit: (definition: SavedSchemaDefinition) => void }
 type Request = Pick<Turn, 'projectId' | 'role' | 'scope' | 'question' | 'target'>

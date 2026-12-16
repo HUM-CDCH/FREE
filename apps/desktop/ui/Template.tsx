@@ -4,8 +4,7 @@ import { ChatStep, StepChoice } from '../../studio/src/ChatStep'
 import SchemaView from '../../studio/src/SchemaView'
 import { Button, EmptyState, Pill } from '../../studio/src/ui'
 import type { WorkspaceState } from '../src/workspace.ts'
-import { providers } from './Connections.tsx'
-import { destination, useSession } from './session.ts'
+import { destination, providers, useSession } from './session.ts'
 
 type Props = {
   schema?: WorkspaceState['schemas'][number]

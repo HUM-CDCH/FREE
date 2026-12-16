@@ -9,11 +9,11 @@ import Template from './Template.tsx'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
-import Connections, { providers } from './Connections.tsx'
-import Archive, { showModal, type Status } from './Archive.tsx'
+import Connections from './Connections.tsx'
+import Archive, { type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, destination, jobStatus, explain, type Work } from './session.ts'
+import { Session, useSession, destination, jobStatus, providers, explain, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { Button, ModalDialog } from '../../studio/src/ui'
 import Shell from './Shell.tsx'
@@ -22,11 +22,20 @@ import './style.css'
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const { busy, error, notice } = useSession()
-  return <dialog ref={showModal} aria-label={title} onCancel={e => { e.preventDefault(); if (!busy) close() }}>
-    <header className="row"><h2>{title}</h2><button className="icon" aria-label="Chiudi" disabled={!!busy} onClick={close}>×</button></header>
-    <fieldset disabled={!!busy}>{children}</fieldset>
-    {(busy || error || notice) && <p className={error ? 'warning' : 'hint'} role={error ? 'alert' : 'status'}>{busy || error || notice}</p>}
-  </dialog>
+  return <ModalDialog ariaLabel={title} onDismiss={close} dismissDisabled={!!busy}
+    className="m-auto w-[min(94vw,36rem)] overflow-hidden rounded-card border border-line bg-surface text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]">
+    <div className="flex max-h-[90dvh] flex-col">
+      <header className="flex items-center justify-between border-b border-line px-4 py-2.5">
+        <h2 className="text-content font-semibold">{title}</h2>
+        <Button size="sm" disabled={!!busy} onClick={close}>Close</Button>
+      </header>
+      <div className="scrollbar-subtle min-h-0 overflow-y-auto p-4">
+        <fieldset className="min-w-0 space-y-4 text-secondary" disabled={!!busy}>{children}</fieldset>
+      </div>
+      {(busy || error || notice) && <p className={`border-t border-line px-4 py-3 text-secondary ${error ? 'text-danger' : 'text-ink-muted'}`}
+        role={error ? 'alert' : 'status'}>{busy || error || notice}</p>}
+    </div>
+  </ModalDialog>
 }
 
 type Send = { target: Target; names: string[]; description: string; unknown?: number; perform: (replace: boolean) => Promise<void> }
@@ -221,8 +230,8 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
         </div>
       </ModalDialog>
     )}
+    {dialog === 'models' && <Dialog title="PDF models" close={() => open(undefined)}><Models/></Dialog>}
     <div className="local-controls">
-    {dialog === 'models' && <Dialog title="Modelli PDF" close={() => open(undefined)}><Models/></Dialog>}
     {reprocessing && <Dialog title="Reprocess PDF" close={() => setReprocessing('')}>
       <p>Read the local copy of {sources.find(s => s.id === reprocessing)?.name} again. Previous extractions will keep their original sources.</p>
       <label className="check"><input type="checkbox" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR</label>
@@ -292,7 +301,7 @@ export default function App() {
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }}/>
   if (archive?.recovery || archive?.restart) return <div className="local-controls grid h-dvh">{panel}</div>
-  if (!data) return <main className="grid h-dvh place-content-center text-secondary"><p>{error || 'Opening archive…'}</p>{error && <button onClick={() => update(v => v + 1)}>Riprova</button>}</main>
+  if (!data) return <main className="grid h-dvh place-content-center text-secondary"><p>{error || 'Opening archive…'}</p>{error && <button onClick={() => update(v => v + 1)}>Retry</button>}</main>
   const project = data.projects.find(p => p.id === projectId)
   const select = (source = '', job = '') => {
     setDocument(source); setJob(job)
@@ -328,9 +337,7 @@ export default function App() {
       {busy || error || notice}
       {!busy && <button aria-label="Dismiss" className="ml-3 cursor-pointer" onClick={() => {setError('');setNotice('')}}>×</button>}
     </div>}
-    <div className="local-controls">
-      {dialog === 'archive' && panel}
-      {dialog === 'connections' && <Dialog title="Connessioni" close={() => open(undefined)}><Connections/></Dialog>}
-    </div>
+    {dialog === 'archive' && <div className="local-controls">{panel}</div>}
+    {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections/></Dialog>}
   </Session.Provider>
 }
