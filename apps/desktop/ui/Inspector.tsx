@@ -7,7 +7,7 @@ import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 type View = 'chat' | 'schema' | 'results' | 'history'
 
 export default function Inspector({
-  projectName, view, onView, schema, job, chat, template, results, history, actions,
+  projectName, view, onView, schema, job, chat, template, results, history, actions, repeat,
 }: {
   projectName: string
   view: View
@@ -19,6 +19,7 @@ export default function Inspector({
   results: ReactNode
   history: ReactNode
   actions: ReactNode
+  repeat?: ReactNode
 }) {
   const [open, setOpen] = useState(true)
   const definition = schema?.definition as SavedSchemaDefinition | undefined
@@ -35,9 +36,10 @@ export default function Inspector({
       {view === 'chat' && (
         <WorkflowCard
           template={schema && { nodes: definition?.schemaNodes, scope: definition?.recordScope, approved: schema.approved }}
-          shown={job && { executionStatus: jobStatus(job) }}
+          shown={job && { executionStatus: jobStatus(job), strategy: job.inputs.strategy }}
           sourceDocumentName={job?.inputs.sourceName}
           onView={onView}
+          repeat={repeat}
           actions={actions}
         />
       )}

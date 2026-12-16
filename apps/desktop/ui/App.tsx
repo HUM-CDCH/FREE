@@ -13,10 +13,11 @@ import Connections from './Connections.tsx'
 import Archive, { type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, destination, jobStatus, providers, explain, type Work } from './session.ts'
+import { Session, useSession, destination, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { ChatStep } from '../../studio/src/ChatStep'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
+import { PlayGlyph, RerunExtractionGlyph } from '../../studio/src/ui/icons'
 import Shell from './Shell.tsx'
 import Project from './Project.tsx'
 
@@ -64,10 +65,30 @@ type BoardDialog = Send
   | { kind: 'models' }
   | { kind: 'template'; initial?: SavedSchemaDefinition }
 
-export function sameTarget(current: Target | undefined, target: Target) {
-  return !!current && current.id === target.id && current.provider === target.provider && current.model === target.model &&
-    current.baseUrl === target.baseUrl && current.credential === target.credential &&
-    current.contextTokens === target.contextTokens && current.maxTokens === target.maxTokens
+export { sameTarget } from './session.ts'
+
+export function workflowActionsState({
+  schema, sourceId, jobs,
+}: {
+  schema?: WorkspaceState['schemas'][number]
+  sourceId: string
+  jobs: readonly JobSummary[]
+}) {
+  const hasTrial = (id: string, sourceRevisionId?: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
+    (sourceRevisionId === undefined || j.inputs.sourceRevisionId === sourceRevisionId) &&
+    j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0)
+  const canRun = !!schema?.approved && !jobs.some(j => j.inputs.sourceRevisionId === sourceId &&
+    (j.state === 'running' || j.state === 'queued'))
+  // Ignore trial samples after approval so primary Run extraction is offered before the compact Re-run icon.
+  const rerun = canRun && jobs.some(j => j.inputs.sourceRevisionId === sourceId &&
+    j.inputs.schemaRevisionId === schema?.id && j.inputs.mode !== 'sample' && j.state === 'complete')
+  return {
+    hasTrial,
+    showCreate: !schema,
+    showTry: !!schema && !schema.approved && !hasTrial(schema.id, sourceId),
+    showRun: canRun && !rerun,
+    showRerun: rerun,
+  }
 }
 
 export function batchJobForSource(sourceIds: readonly string[], jobIds: readonly string[], activeSourceId: string) {
@@ -218,12 +239,13 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
       description: (jobSchema?.definition as SavedSchemaDefinition | undefined)?.recordDescription ?? '',
     })
   }
-  const approve = (id: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
-    j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0) ?
+  const workflow = workflowActionsState({ schema, sourceId, jobs })
+  const approve = (id: string) => workflow.hasTrial(id) ?
     <Button size="sm" onClick={() => work('Approving…', () => call('approveSchema', { id }))}>Approve template</Button> :
     <small>Try this draft on a PDF before approving it.</small>
   const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !['complete','stopped'].includes(j.state))
   const blocked = !source || !definition?.recordScope || unavailable(source.id)
+  const admitDisabled = !!busy || !target || blocked
   function reprocess(id: string, useOcr: boolean) {
     work('Reading PDF…', async () => {
       await call('weights', { ocr: useOcr })
@@ -233,7 +255,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
     })
   }
   const edit = (initial?: SavedSchemaDefinition) => open({ kind: 'template', initial })
-  const advice = <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={edit}/>
+  const advice = <Advice projectId={projectId} scope={definition?.recordScope ?? null} edit={edit}/>
   const template = <Template schema={schema} source={source} select={setSchema} create={() => edit()}
     edit={edit} chat={() => sourceId ? show('chat') : open({ kind: 'chat' })} approve={approve}
     admit={admit} reprocess={reprocess} unavailable={unavailable}/>
@@ -294,8 +316,16 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
             <div className="flex min-h-0 flex-1 flex-col"><Review key={job.id} job={job} mark={reveal}/></div>
           </div> : <p className="p-4 text-secondary text-ink-muted">No results yet.</p>}
           history={runs(jobs.filter(j => j.documentId === source?.documentId))}
-          actions={schema && schema.id !== latest?.inputs.schemaRevisionId && (
-            <Button disabled={!!busy || !target || blocked} variant="positive" onClick={() => admit('sample')}>Try template</Button>
+          actions={<>
+            {workflow.showCreate && <Button variant="positive" disabled={!!busy} onClick={() => edit()}>Create template</Button>}
+            {workflow.showTry &&
+              <Button variant="positive" disabled={admitDisabled} onClick={() => admit('sample')}>Try template</Button>}
+            {workflow.showRun &&
+              <Button variant="positive" disabled={admitDisabled} onClick={() => admit('single')}><PlayGlyph />Run extraction</Button>}
+          </>}
+          repeat={workflow.showRerun && (
+            <Button className="size-9 !p-0 [&>svg]:size-5" aria-label="Re-run extraction" title="Re-run extraction"
+              disabled={admitDisabled} onClick={() => admit('single')}><RerunExtractionGlyph /></Button>
           )}
         />,
         column,

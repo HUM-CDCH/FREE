@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react'
+import type { Target } from '../src/connections.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
@@ -64,4 +65,10 @@ export function jobStatus({ state, intent }: JobSummary) {
 export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
   const target = data.roles[role]
   if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target
+}
+
+export function sameTarget(current: Target | undefined, target: Target) {
+  return !!current && current.id === target.id && current.provider === target.provider && current.model === target.model &&
+    current.baseUrl === target.baseUrl && current.credential === target.credential &&
+    current.contextTokens === target.contextTokens && current.maxTokens === target.maxTokens
 }
