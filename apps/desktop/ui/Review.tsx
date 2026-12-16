@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { tableCellReview } from 'extraction/table-cell-review'
 import { durableRailModel, durableRailRow, valueParts, type ValuePart } from '../../studio/src/durableRailModel'
 import { nextToCheck, oneByOneQueue, previousInQueue } from '../../studio/src/reviewQueue'
@@ -18,7 +18,8 @@ import { evidence } from '../src/citations.ts'
 import { call } from './native.ts'
 import { useSession } from './session.ts'
 
-export type Mark = ReturnType<typeof evidence>[number]
+type Hit = ReturnType<typeof evidence>[number]
+export type Mark = { selected?: Hit; all: Hit[] }
 type Props = { job: JobSummary; mark: (m?: Mark) => void }
 type Query = { version?: number; revision?: number }
 const field = 'min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2 py-1 text-secondary text-ink'
@@ -28,12 +29,17 @@ const none = new Set<string>()
 
 // Build the same rail from the saved evidence, using the local reader's exactness check once per link.
 function project(page: Page) {
+  const all: Hit[] = []
   const values = page.values.map(value => ({
     ...value,
-    links: value.evidence.map(entry => ({
-      resultPath: entry.producer.path, evidenceAnchorId: entry.anchorId, page: entry.producer.page,
-      verbatim: evidence({ ...value, evidence: [entry] }, entry.producer.path)[0].kind === 'exact',
-    })),
+    links: value.evidence.map(entry => {
+      const hits = evidence({ ...value, evidence: [entry] }, entry.producer.path)
+      for (const hit of hits) if (hit.boxes?.length) all.push(hit)
+      return {
+        resultPath: entry.producer.path, evidenceAnchorId: entry.anchorId, page: entry.producer.page,
+        verbatim: hits[0].kind === 'exact',
+      }
+    }),
   }))
   const byId = new Map(values.map(value => [value.id, value]))
   const model = durableRailModel({ values }, null)
@@ -43,17 +49,13 @@ function project(page: Page) {
     if (!row.parts?.length) continue
     if (value.correction || !tableCellReview(value).wholeValue) row.parts = undefined
   }
-  return { values, byId, model }
+  return { values, byId, model, all }
 }
 
-function reveal(mark: Props['mark'], hit?: Mark) {
-  mark(hit?.page ? { ...hit, boxes: hit.boxes?.slice() } : undefined)
-}
-
-function Citations({ hits, mark }: { hits: Mark[]; mark: Props['mark'] }) {
+function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }) {
   return hits.map((c, i) => c.page ? <div key={i} className="space-y-1 text-secondary">
     <button type="button" className="cursor-pointer rounded text-accent underline" title={c.text}
-      onClick={() => reveal(mark, c)}>{source[c.kind]} · p. {c.page}</button>
+      onClick={() => reveal(c)}>{source[c.kind]} · p. {c.page}</button>
     {c.area && <p className="text-compact text-ink-muted">Only the area is highlighted in the PDF.</p>}
     {c.excerpt && <div dir="auto" role="group" aria-label="Cited excerpt" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
       {c.excerpt.before}<mark>{c.text}</mark>{c.excerpt.after}
@@ -78,7 +80,7 @@ export default function Review({ job, mark }: Props) {
   }, [id, wanted, query])
   const loaded = shown?.query === query && shown?.id === id && shown?.version === wanted
   const page = loaded ? shown.page : undefined
-  useEffect(() => { if (!page) mark() }, [page, mark])
+  useLayoutEffect(() => { if (!page) mark() }, [page, mark])
 
   if (!version) return <p className="p-3 text-secondary">{job.state === 'running' ? 'Waiting for the first results…' : 'No results saved.'}</p>
   if (!loaded) return <p role="status" className="p-3 text-secondary">Opening results…</p>
@@ -120,7 +122,7 @@ function Results({ job, page, mark, history, open, save }: Props & {
   const [priority, prioritize] = useState(true)
   const [selected, select] = useState<{ id: string; part?: string }>()
   const heading = useRef<HTMLHeadingElement>(null)
-  const { values, byId, model } = useMemo(() => project(page), [page])
+  const { values, byId, model, all } = useMemo(() => project(page), [page])
   const queue = useMemo(() => oneByOneQueue(model, priority), [model, priority])
   const active = byId.get(selected?.id ?? '') ?? values[0]
   const action = active?.correction?.decision.action
@@ -130,7 +132,7 @@ function Results({ job, page, mark, history, open, save }: Props & {
     .map(item => [item.key, item])), [active, original])
   const part = selected?.part ? parts.get(selected.part) : undefined
   const hits = useMemo(() => active ? evidence(active, part ? [...part.path] : active.path) : [], [active, part])
-  useEffect(() => { reveal(mark, hits[0]) }, [hits, selected, mark])
+  useLayoutEffect(() => { mark({ all, selected: hits[0] }) }, [all, hits, selected, mark])
   useEffect(() => { if (focus) heading.current?.focus() }, [focus, selected])
 
   const blocked = history || !!busy || page.version !== job.version
@@ -216,7 +218,7 @@ function Results({ job, page, mark, history, open, save }: Props & {
         onChoose={decideWhole && !action ? choices => decide({ action: 'APPROVED', choices }) : undefined} />}
       {!part && parts.size ? <p className="text-compact text-ink-muted">Pick a part to check its source.</p> : <>
         {(original || part?.edited) && <p className="text-compact font-semibold">Source of the original reading</p>}
-        <Citations hits={hits} mark={mark} />
+        <Citations hits={hits} reveal={hit => mark({ all, selected: hit })} />
       </>}
       {part && <Button variant="ghost" className="self-start" onClick={() => pick(value.id)}>Back to whole value</Button>}
       {!history && cells && !tableCellReview(value).wholeValue &&

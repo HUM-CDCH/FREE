@@ -170,7 +170,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
       templates={template}
       runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
-      {pdfId && <Pdf key={pdfId} id={pdfId} page={mark?.page} boxes={mark?.boxes}/>}
+      {pdfId && <Pdf key={pdfId} id={pdfId} mark={mark}/>}
       {column && createPortal(
         <Inspector
           projectName={data.projects.find(p => p.id === projectId)!.name}

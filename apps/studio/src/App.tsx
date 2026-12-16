@@ -26,8 +26,8 @@ import {
 import { useEvidenceOverlays } from './useEvidenceOverlays'
 import { markValueId } from './durableRailModel'
 import { createSelectionChannel } from './selectionChannel'
-import { useMachine } from '@xstate/react'
-import { highlightMachine } from './highlightMachine'
+import { useHighlights } from './highlightMachine'
+import { MarkdownView } from './MarkdownView'
 import { scrollWithinPane } from './scrollWithinPane'
 import DocumentMarkdown from './DocumentMarkdown'
 import { durableRequest, durableRoot, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
@@ -37,7 +37,7 @@ import { ADMISSION_UNCERTAIN, METHOD_CHANGED, isActive, useExtraction } from './
 import { useToast } from './useToast'
 import { savedMethodFor, useSavedMethod } from './savedMethod'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
-import { SegmentedControl, Toast } from './ui'
+import { Toast } from './ui'
 import type { DocumentSnapshot, ProjectContextActivitySummary } from './projectContexts/transport'
 import { BatchRequestError, openBatchExtraction } from './projectContexts/batchExtractions'
 import ApproveSchemaDialog from './projectContexts/ApproveSchemaDialog'
@@ -687,12 +687,8 @@ export function DocumentWorkspace({
   const markdownContainerRef = useRef<HTMLDivElement>(null)
   const evidenceOverviewRef = useRef<HTMLDivElement>(null)
   const markdownOverviewRef = useRef<HTMLDivElement>(null)
-  // "Highlight everything" shows every value's marks; selecting a value isolates its own (highlightMachine).
-  const [highlight, sendHighlight] = useMachine(highlightMachine)
-  const marksShown = highlight.matches('everything')
   const selectedMark = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks?.selected ?? null)
-  // A layout effect, so a new selection never paints among every mark first.
-  useLayoutEffect(() => { sendHighlight({ type: selectedMark ? 'select' : 'deselect' }) }, [selectedMark, sendHighlight])
+  const { marksShown, toggle } = useHighlights(selectedMark)
   // A value link asks Results for its value once per arrival, as soon as its Extraction is known. Leaving it, or
   // another value, withdraws an ask not taken yet; a layout effect, so before Results' effects in the same commit.
   const routedKey = routedValue?.key ?? null, routedExtractionId = routedValue?.extractionId ?? null
@@ -1320,22 +1316,13 @@ export function DocumentWorkspace({
             reader={reader}
             marksShown={marksShown}
             className="max-[860px]:mr-[46px]"
-            toolbar={
-              /* One group, so a narrow pane wraps both to the next row together, still at the far end. */
-              <div className="view-controls ml-auto flex shrink-0 items-center gap-2">
-                <button type="button" aria-label="Highlight everything" title="Highlight everything" aria-pressed={marksShown} onClick={() => sendHighlight({ type: 'toggle' })}
-                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink aria-pressed:text-ink">
-                  <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Highlight everything</span>
-                </button>
-                <SegmentedControl aria-label="Document view" value={documentView} onChange={setDocumentView}
-                  options={[{ value: 'pdf', label: 'PDF' }, { value: 'markdown', label: 'Markdown' }]} />
-              </div>
-            }
+            onToggleMarks={toggle}
+            onView={setDocumentView}
             overlay={<div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />}
             markdown={documentView === 'markdown' && (<>
-              <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
+              <MarkdownView ref={markdownContainerRef} marksShown={marksShown}>
                 <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={railOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={railOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
-              </div>
+              </MarkdownView>
               {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
               <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />
             </>)}

@@ -1,5 +1,5 @@
 import { useCallback, useId, useRef, useState, type ReactNode } from 'react'
-import { Spinner } from './ui'
+import { SegmentedControl, Spinner } from './ui'
 import { PageNavigation } from './PageNavigation'
 import { DisclosureGlyph, FitWidthGlyph, MinusGlyph, PlusGlyph, ThumbnailsGlyph } from './ui/icons'
 import PagePager from './PagePager'
@@ -8,15 +8,16 @@ import type { usePdfViewer } from './usePdfViewer'
 type Props = {
   reader: ReturnType<typeof usePdfViewer>
   className?: string
-  marksShown?: boolean
-  toolbar?: ReactNode
+  marksShown: boolean
+  onToggleMarks: () => void
+  onView: (view: 'pdf' | 'markdown') => void
   overlay?: ReactNode
   markdown?: ReactNode
   notice?: ReactNode
 }
 
 export default function DocumentPane({
-  reader, className = '', marksShown = true, toolbar, overlay, markdown, notice,
+  reader, className = '', marksShown, onToggleMarks, onView, overlay, markdown, notice,
 }: Props) {
   const { containerRef, viewerRef, pdfViewer, loadState, zoomPercent, currentPage, goToPage, thumbnails } = reader
   const [pagesOpen, setPagesOpen] = useState(false)
@@ -110,7 +111,15 @@ export default function DocumentPane({
               if (pdfViewer) pdfViewer.currentScaleValue = 'page-width'
             }}><FitWidthGlyph /></button>
         )}
-        {toolbar}
+        {/* One group so the controls wrap together in a narrow pane. */}
+        <div className="view-controls ml-auto flex shrink-0 items-center gap-2">
+          <button type="button" aria-label="Highlight everything" title="Highlight everything" aria-pressed={marksShown} onClick={onToggleMarks}
+            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-compact font-semibold text-ink-muted outline-none hover:text-ink aria-pressed:text-ink">
+            <span aria-hidden="true" className={`flex h-5 w-9 items-center rounded-full p-0.5 ${marksShown ? 'justify-end bg-accent' : 'bg-ink-faint'}`}><span className="size-4 rounded-full bg-white shadow-sm" /></span><span className="marks-label">Highlight everything</span>
+          </button>
+          <SegmentedControl aria-label="Document view" value={markdown ? 'markdown' : 'pdf'} onChange={onView}
+            options={[{ value: 'pdf', label: 'PDF' }, { value: 'markdown', label: 'Markdown' }]} />
+        </div>
       </div>
       <div className="relative flex min-h-0 flex-1">
         {loadState.status === 'ready' && pagesOpen && <PageNavigation
