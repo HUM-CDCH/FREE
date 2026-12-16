@@ -12,7 +12,7 @@ import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete, listCodexModels } from './transport.ts'
+import { complete, listCodexModels, resolveCodexExecutable } from './transport.ts'
 import { probe } from './probe.ts'
 import { start } from './worker.ts'
 import { access } from './vault.ts'
@@ -114,10 +114,10 @@ function open(db: DatabaseSync, profile: string) {
     return start(q, job, document, async () => {
       // Recheck the pinned credential before the worker records a possible send.
       const current = await connections.load(target)
-      return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]))
+      return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]), resolveCodexExecutable())
     }, child, validator(document))
   })
-  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready), shutdown.signal, preparation, signal => listCodexModels(signal))
+  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready), shutdown.signal, preparation, signal => listCodexModels(signal, resolveCodexExecutable()))
   return app.call.bind(app)
 }
 

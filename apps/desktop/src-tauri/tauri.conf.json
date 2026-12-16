@@ -47,6 +47,10 @@
       "icons/icon.ico"
     ],
     "category": "Productivity",
-    "macOS": { "minimumSystemVersion": "15.0" }
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "hardenedRuntime": true,
+      "entitlements": "entitlements.plist"
+    }
   }
 }

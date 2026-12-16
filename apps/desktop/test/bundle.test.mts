@@ -1,12 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { gzipSync } from 'node:zlib'
 import { buildEnv } from '../bundle.mjs'
 import { notices } from '../notices.mjs'
-import { manifest, portable, stageCrt } from '../build.mjs'
+import { hasLicenseGap, manifest, portable, stageCrt } from '../build.mjs'
+import {
+  extractCodexArchive,
+  parseTarGz,
+  resolveCodexTarget,
+  stageCodexPackage,
+  validateCodexManifest,
+} from '../codex-package.mjs'
 const input = Object.freeze({ PATH: 'kept', LD_LIBRARY_PATH: 'unsafe', secret: 'test-only', NO_STRIP: '0' })
 const tree = (t) => {
   const base = mkdtempSync(join(tmpdir(), 'free release-'))
@@ -140,4 +149,293 @@ test('inventory uses only packaged license texts and reports missing, linked and
   assert.match(report, /bad .*GAP/)
   assert(!report.includes(base) && !report.includes('licenses/bad/LICENSE'))
   assert(!report.includes('/home/person') && !report.includes('../../../../outside'))
+})
+
+function tarHeader(name: string, size: number, typeflag = '0', mode = 0o644) {
+  const hdr = Buffer.alloc(512, 0)
+  hdr.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8')
+  hdr.write(mode.toString(8).padStart(7, '0') + '\0', 100, 8, 'ascii')
+  hdr.write('0000000\0', 108, 8, 'ascii')
+  hdr.write('0000000\0', 116, 8, 'ascii')
+  hdr.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii')
+  hdr.write('00000000000\0', 136, 12, 'ascii')
+  hdr.fill(0x20, 148, 156)
+  hdr[156] = typeflag.charCodeAt(0)
+  hdr.write('ustar\0', 257, 6, 'ascii')
+  hdr.write('00', 263, 2, 'ascii')
+  let sum = 0
+  for (let i = 0; i < 512; i++) sum += hdr[i]
+  hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+  return hdr
+}
+
+function buildTarGz(entries: Array<{ name: string; type?: string; mode?: number; data?: Buffer | string }>) {
+  const chunks: Buffer[] = []
+  for (const entry of entries) {
+    const data =
+      entry.data == null ? Buffer.alloc(0) : Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8')
+    chunks.push(tarHeader(entry.name, data.length, entry.type ?? '0', entry.mode ?? 0o644))
+    if (data.length > 0) {
+      chunks.push(data)
+      const rem = data.length % 512
+      if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0))
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0))
+  return gzipSync(Buffer.concat(chunks))
+}
+
+function paxRecord(key: string, value: string) {
+  const body = ` ${key}=${value}\n`
+  let len = Buffer.byteLength(body) + 1
+  while (String(len).length + Buffer.byteLength(body) !== len) {
+    len = String(len).length + Buffer.byteLength(body)
+  }
+  return Buffer.from(`${len}${body}`, 'utf8')
+}
+
+test('resolveCodexTarget maps all 6 pinned targets and rejects unsupported platforms', () => {
+  const cases = [
+    ['win32', 'x64', 'x86_64-pc-windows-msvc', '340f10be484b461023ebec5a315b27a4de4a770f109efe997c1e301939911b4a'],
+    ['win32', 'arm64', 'aarch64-pc-windows-msvc', 'c70ff0acf3ddfd51cda6aa0c7c9bc46f488041e8cf67f545be775b0e19354dcb'],
+    ['darwin', 'arm64', 'aarch64-apple-darwin', 'e29c972c91061059a441274febf42e372c4082f9a2e744de0dce2d31b3dcc675'],
+    ['darwin', 'x64', 'x86_64-apple-darwin', 'cbdca6ac3c1512861e9137cf02fc4406e97f5fd208ba5e926ca7664582dc776c'],
+    ['linux', 'x64', 'x86_64-unknown-linux-musl', '967f7be97e200ea48919747ffec0cc588083748bc1146d5d0fe388ce9a3dc586'],
+    ['linux', 'arm64', 'aarch64-unknown-linux-musl', 'd64bf2af48f002647043cd2bf416d5ddb2c70f48eb9a6471585bea2cd58601d9'],
+  ] as const
+  for (const [platform, arch, expectedTarget, expectedSha] of cases) {
+    const info = resolveCodexTarget(platform, arch)
+    assert.equal(info.target, expectedTarget)
+    assert.equal(info.sha256, expectedSha)
+    assert.equal(info.version, '0.178.0')
+    assert.equal(info.license, 'Apache-2.0')
+  }
+  assert.throws(() => resolveCodexTarget('freebsd', 'x64'), /Unsupported/)
+})
+
+test('parseTarGz and extractCodexArchive reject traversal, links, reserved names, duplicates and SHA mismatch', (t) => {
+  const { base } = tree(t)
+  const validGz = buildTarGz([
+    { name: '././@PaxHeader', type: 'x', data: paxRecord('mtime', '1700000000') },
+    { name: 'bin/', type: '5', mode: 0o755 },
+    { name: 'bin/codex-app-server', type: '0', mode: 0o755, data: 'bin-data' },
+  ])
+  const entries = parseTarGz(validGz)
+  assert.equal(entries.length, 2)
+  assert.equal(entries[1]?.path, 'bin/codex-app-server')
+  assert.equal(entries[1]?.mode, 0o755)
+
+  assert.throws(
+    () => extractCodexArchive(validGz, join(base, 'out'), '0'.repeat(64)),
+    /SHA-256 mismatch/,
+  )
+
+  const badEntries: Array<{ label: string; entries: Array<{ name: string; type?: string; data?: Buffer | string }> }> = [
+    { label: 'parent traversal', entries: [{ name: '../escape', data: 'x' }] },
+    { label: 'nested traversal', entries: [{ name: 'bin/../escape', data: 'x' }] },
+    { label: 'absolute path', entries: [{ name: '/etc/passwd', data: 'x' }] },
+    { label: 'backslash', entries: [{ name: 'bin\\app', data: 'x' }] },
+    { label: 'control char', entries: [{ name: 'bin/bad\x01name', data: 'x' }] },
+    { label: 'reserved win name', entries: [{ name: 'codex-path/CON.exe', data: 'x' }] },
+    { label: 'symlink', entries: [{ name: 'bin/link', type: '2', data: '' }] },
+    { label: 'hardlink', entries: [{ name: 'bin/hard', type: '1', data: '' }] },
+    {
+      label: 'duplicate',
+      entries: [
+        { name: 'codex-package.json', data: '{}' },
+        { name: 'codex-package.json', data: '{}' },
+      ],
+    },
+    {
+      label: 'PAX linkpath',
+      entries: [
+        { name: '././@PaxHeader', type: 'x', data: paxRecord('linkpath', '/etc/passwd') },
+        { name: 'bin/ok', data: 'x' },
+      ],
+    },
+  ]
+  for (const { label, entries: bad } of badEntries) {
+    assert.throws(() => parseTarGz(buildTarGz(bad)), `expected rejection for ${label}`)
+  }
+})
+
+test('validateCodexManifest validates declared paths across Windows and Unix layouts without hardcoding .exe', (t) => {
+  const { base } = tree(t)
+  const writePkg = (name: string, files: Record<string, string>, execMode = 0o755) => {
+    const dir = join(base, name)
+    for (const [rel, body] of Object.entries(files)) {
+      const full = join(dir, rel)
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, body, { mode: rel.startsWith('bin/') || rel.startsWith('codex-path/') ? execMode : 0o644 })
+    }
+    return dir
+  }
+
+  const winDir = writePkg('win', {
+    'codex-package.json': JSON.stringify({
+      layoutVersion: 1,
+      version: '0.178.0',
+      target: 'x86_64-pc-windows-msvc',
+      variant: 'codex-app-server',
+      entrypoint: 'bin/codex-app-server.exe',
+      execServer: 'bin/codex-exec-server.exe',
+      pathDir: 'codex-path',
+      resourcesDir: 'codex-resources',
+    }),
+    'bin/codex-app-server.exe': 'app',
+    'bin/codex-exec-server.exe': 'exec',
+    'bin/codex-code-mode-host.exe': 'host',
+    'codex-path/rg.exe': 'rg',
+    'codex-resources/codex-command-runner.exe': 'runner',
+  })
+  const winResult = validateCodexManifest(winDir, 'x86_64-pc-windows-msvc')
+  assert.equal(winResult.manifest.entrypoint, 'bin/codex-app-server.exe')
+
+  const unixDir = writePkg('darwin', {
+    'codex-package.json': JSON.stringify({
+      layoutVersion: 1,
+      version: '0.178.0',
+      target: 'aarch64-apple-darwin',
+      variant: 'codex-app-server',
+      entrypoint: 'bin/codex-app-server',
+      execServer: 'bin/codex-exec-server',
+      pathDir: 'codex-path',
+      resourcesDir: 'codex-resources',
+    }),
+    'bin/codex-app-server': 'app',
+    'bin/codex-exec-server': 'exec',
+    'codex-path/rg': 'rg',
+    'codex-resources/helper': 'helper',
+  })
+  const unixResult = validateCodexManifest(unixDir, 'aarch64-apple-darwin')
+  assert.equal(unixResult.manifest.entrypoint, 'bin/codex-app-server')
+
+  // Reject target mismatch and missing execServer.
+  assert.throws(() => validateCodexManifest(unixDir, 'x86_64-apple-darwin'), /target/)
+  symlinkSync(
+    join(unixDir, 'bin'),
+    join(unixDir, 'codex-resources/linked'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  assert.throws(() => validateCodexManifest(unixDir, 'aarch64-apple-darwin'), /link/)
+  rmSync(join(unixDir, 'codex-resources/linked'))
+  rmSync(join(unixDir, 'bin/codex-exec-server'))
+  assert.throws(() => validateCodexManifest(unixDir, 'aarch64-apple-darwin'), /codex-exec-server/)
+})
+
+test('stageCodexPackage stages archive with per-file SHA-256 and rejects missing or tampered archives', (t) => {
+  const { base } = tree(t)
+  const root = join(base, 'runtime')
+  const cacheDir = join(base, 'cache')
+  mkdirSync(root, { recursive: true })
+
+  assert.equal(stageCodexPackage(root, 'x86_64-pc-windows-msvc', cacheDir, false), null)
+  assert.throws(() => stageCodexPackage(root, 'x86_64-pc-windows-msvc', cacheDir, true), /Missing cached Codex archive/)
+
+  const manifestJson = JSON.stringify({
+    layoutVersion: 1,
+    version: '0.178.0',
+    target: 'x86_64-pc-windows-msvc',
+    variant: 'codex-app-server',
+    entrypoint: 'bin/codex-app-server.exe',
+    execServer: 'bin/codex-exec-server.exe',
+    pathDir: 'codex-path',
+    resourcesDir: 'codex-resources',
+  })
+  const gz = buildTarGz([
+    { name: 'codex-package.json', data: manifestJson },
+    { name: 'bin/codex-app-server.exe', mode: 0o755, data: 'server-bytes' },
+    { name: 'bin/codex-exec-server.exe', mode: 0o755, data: 'exec-bytes' },
+    { name: 'codex-path/rg.exe', mode: 0o755, data: 'rg-bytes' },
+    { name: 'codex-resources/codex-command-runner.exe', mode: 0o755, data: 'runner-bytes' },
+  ])
+  const archiveDir = join(cacheDir, '0.178.0/x86_64-pc-windows-msvc')
+  mkdirSync(archiveDir, { recursive: true })
+  const archivePath = join(archiveDir, 'codex-app-server-package-x86_64-pc-windows-msvc.tar.gz')
+  writeFileSync(archivePath, gz)
+
+  // Default pinned SHA rejects synthetic archive.
+  assert.throws(() => stageCodexPackage(root, 'x86_64-pc-windows-msvc', cacheDir, true), /SHA-256 mismatch/)
+
+  const sha = createHash('sha256').update(gz).digest('hex')
+  const meta = stageCodexPackage(root, 'x86_64-pc-windows-msvc', cacheDir, true, { expectedSha256: sha })
+  assert.ok(meta)
+  assert.equal(meta.version, '0.178.0')
+  assert.equal(meta.target, 'x86_64-pc-windows-msvc')
+  assert.equal(meta.variant, 'codex-app-server')
+  assert.equal(meta.entrypoint, 'bin/codex-app-server.exe')
+  assert.equal(
+    meta.files['bin/codex-app-server.exe'],
+    createHash('sha256').update('server-bytes').digest('hex'),
+  )
+  assert.equal(readFileSync(join(root, 'codex/codex-path/rg.exe'), 'utf8'), 'rg-bytes')
+})
+
+test('notices includes Codex and Ripgrep rows and detects missing license files', (t) => {
+  const { base } = tree(t)
+  const root = join(base, 'staged')
+  function file(path: string, text: string) {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), text)
+  }
+  file(
+    'versions.json',
+    JSON.stringify({
+      node: process.version,
+      python: '3.13.18',
+      packages: { dummy: '1' },
+      npm: { app: { version: '1', license: 'MIT' } },
+      codex: { version: '0.178.0', target: 'x86_64-pc-windows-msvc', entrypoint: 'bin/codex-app-server.exe', files: {} },
+    }),
+  )
+  file('licenses/app/LICENSE', 'MIT')
+  file('licenses/node/LICENSE', 'Node')
+  file('licenses/codex/LICENSE', 'Apache-2.0')
+  file('licenses/codex/NOTICE', 'Ratatui MIT notice')
+  file('licenses/ripgrep/LICENSE-MIT', 'MIT')
+  file('licenses/ripgrep/UNLICENSE', 'Unlicense')
+  file('licenses/ripgrep/COPYING', 'Dual MIT/Unlicense')
+  file('python/lib/python3.13/LICENSE.txt', 'PSF')
+  const site = process.platform === 'win32' ? 'Lib' : 'lib/python3.13'
+  const dummyMeta = `python/${site}/site-packages/dummy-1.dist-info/METADATA`
+  file(dummyMeta, 'Name: dummy\nVersion: 1\nLicense-Expression: MIT\n')
+  file(`python/${site}/site-packages/dummy-1.dist-info/LICENSE`, 'MIT')
+
+  const okReport = notices(root)
+  assert.equal(hasLicenseGap(okReport), false)
+  assert.match(okReport, /Runtime \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
+  assert.match(okReport, /Runtime \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
+
+  rmSync(join(root, 'licenses/codex/NOTICE'))
+  const gapReport = notices(root)
+  assert.equal(hasLicenseGap(gapReport), true)
+  assert.match(gapReport, /codex-app-server .*GAP/)
+})
+
+test('hasLicenseGap inspects only the inventory index block', () => {
+  const clean = [
+    'FREE Desktop — third-party notices',
+    'Paths refer to files in the runtime. GAP requires review before release.',
+    '',
+    'Runtime | Node.js | v24.22.1 | MIT | licenses/node/LICENSE',
+    'Runtime | codex-app-server | 0.178.0 | Apache-2.0 | licenses/codex/LICENSE, licenses/codex/NOTICE',
+    '',
+    '[Text 1]',
+    'This license text happens to mention GAP in prose.',
+    '',
+  ].join('\n')
+  assert.equal(hasLicenseGap(clean), false)
+
+  const withGap = [
+    'FREE Desktop — third-party notices',
+    'Paths refer to files in the runtime. GAP requires review before release.',
+    '',
+    'Runtime | Node.js | v24.22.1 | MIT | GAP license text',
+    '',
+    '[Text 1]',
+    'MIT',
+    '',
+  ].join('\n')
+  assert.equal(hasLicenseGap(withGap), true)
+  assert.equal(hasLicenseGap('invalid report without separator'), true)
 })

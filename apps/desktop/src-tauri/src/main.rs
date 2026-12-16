@@ -343,7 +343,61 @@ async fn api(
     }
 }
 
-fn service_command(profile: &Path, root: &Path) -> Command {
+#[cfg(debug_assertions)]
+fn non_empty_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn prepare_codex_home(path: &Path, archive_root: &Path) -> io::Result<PathBuf> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)?;
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let canonical = path.canonicalize()?;
+    if !fs::symlink_metadata(&canonical)?.is_dir()
+        || canonical.starts_with(archive_root)
+        || archive_root.starts_with(&canonical)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(canonical)
+}
+
+fn codex_home_dir_with(
+    app_data_dir: &Path,
+    archive_root: &Path,
+    debug_override: Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    #[cfg(not(debug_assertions))]
+    let candidate = {
+        let _ = debug_override;
+        app_data_dir.join("codex-home")
+    };
+    #[cfg(debug_assertions)]
+    let candidate = debug_override.unwrap_or_else(|| {
+        archive_root
+            .parent()
+            .map(|parent| parent.join("codex-home"))
+            .unwrap_or_else(|| app_data_dir.join("codex-home"))
+    });
+    prepare_codex_home(&candidate, archive_root)
+}
+
+fn codex_home_dir(app_data_dir: &Path, archive_root: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(debug_assertions))]
+    let debug_override = None;
+    #[cfg(debug_assertions)]
+    let debug_override =
+        non_empty_env("FREE_DESKTOP_CODEX_HOME").or_else(|| non_empty_env("CODEX_HOME"));
+    codex_home_dir_with(app_data_dir, archive_root, debug_override)
+}
+
+fn service_command(profile: &Path, codex_home: &Path, root: &Path) -> Command {
     let (node, python) = if cfg!(windows) {
         ("node/node.exe", "python/python.exe")
     } else {
@@ -371,7 +425,6 @@ fn service_command(profile: &Path, root: &Path) -> Command {
         "TMPDIR",
         "LANG",
         "LC_ALL",
-        "CODEX_HOME",
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
@@ -389,6 +442,16 @@ fn service_command(profile: &Path, root: &Path) -> Command {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
         }
+    }
+    let codex_package = root.join("codex");
+    command
+        .env("CODEX_HOME", codex_home)
+        .env("FREE_CODEX_PACKAGE", &codex_package);
+    #[cfg(not(debug_assertions))]
+    command.env("FREE_CODEX_REQUIRED", "1");
+    #[cfg(debug_assertions)]
+    if !codex_package.join("codex-package.json").is_file() {
+        command.env("FREE_CODEX_DEV_FALLBACK", "1");
     }
     command
 }
@@ -420,11 +483,10 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![api, pdf, on_drop])
         .setup(move |app| {
-            let profile = app.path().app_data_dir()?.join("archive");
+            let app_data = app.path().app_data_dir()?;
+            let profile = app_data.join("archive");
             #[cfg(debug_assertions)]
-            let profile = env::var_os("FREE_DESKTOP_PROFILE")
-                .map(PathBuf::from)
-                .unwrap_or(profile);
+            let profile = non_empty_env("FREE_DESKTOP_PROFILE").unwrap_or(profile);
             #[cfg(debug_assertions)]
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
@@ -433,7 +495,8 @@ fn main() {
             #[cfg(not(debug_assertions))]
             let root = app.path().resource_dir()?.join("runtime");
             let archive = Archive::open(profile)?;
-            let mut command = service_command(&archive.root, &root);
+            let codex_home = codex_home_dir(&app_data, &archive.root)?;
+            let mut command = service_command(&archive.root, &codex_home, &root);
             let updater = app.config().plugins.0.get("updater");
             if let Some(spec) = updater.and_then(|config| {
                 verify::verified(

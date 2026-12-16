@@ -4,7 +4,8 @@ import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, 
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { build } from 'esbuild'
-import { notices } from './notices.mjs'
+import { resolveCodexTarget, sha256Hex, stageCodexPackage } from './codex-package.mjs'
+import { CODEX_THIRD_PARTY_LICENSES, NODE_LICENSE_PINS, notices } from './notices.mjs'
 
 const windows = process.platform === 'win32'
 const ownership = 'FREE Desktop runtime v1\n'
@@ -206,9 +207,18 @@ async function service(root) {
     alias:{'@napi-rs/keyring': binary}, loader:{'.node':'copy'}, assetNames:'[name]', supported:{'dynamic-import':false} })
   const node = dirname(process.execPath)
   copy(process.execPath, join(root,windows ? 'node/node.exe' : 'node/bin/node'))
+  const scratchLicense = join('.scratch', 'node-' + process.version + '-LICENSE')
   const license = [join(node,'LICENSE'), join(node,'../LICENSE'),join(node,'../share/doc/node/LICENSE'),
-    join('.scratch','node-'+process.version+'-LICENSE')].find(p => stat(p)?.isFile())
-  if (license) copy(license, join(root,'licenses/node/LICENSE'))
+    scratchLicense].find(p => stat(p)?.isFile())
+  if (license) {
+    if (license === scratchLicense && NODE_LICENSE_PINS[process.version]) {
+      const expected = NODE_LICENSE_PINS[process.version][1]
+      if (sha256Hex(readFileSync(license)) !== expected) {
+        throw Error('Cached Node license SHA-256 mismatch: ' + license)
+      }
+    }
+    copy(license, join(root,'licenses/node/LICENSE'))
+  }
   const dirs = new Set([dirname(keyring)])
   for (const path of Object.keys(result.metafile.inputs)) {
     const match = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(path)
@@ -224,6 +234,37 @@ async function service(root) {
   return {node:process.version, source:process.release.sourceUrl, npm}
 }
 
+function stageCodexLicenses(root, requirePresent) {
+  for (const item of CODEX_THIRD_PARTY_LICENSES) {
+    const src = join('.scratch/third-party', item.component + '.txt')
+    const info = stat(src)
+    if (!info) {
+      if (requirePresent) {
+        throw Error(`Missing cached license file ${src}. Run "pnpm --filter free-desktop run licenses" first.`)
+      }
+      continue
+    }
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+      throw Error(`Invalid cached license file: ${src}`)
+    }
+    if (sha256Hex(readFileSync(src)) !== item.sha256) {
+      throw Error(`License file SHA-256 mismatch: ${src}`)
+    }
+    copy(src, join(root, 'licenses', item.dir, item.file))
+  }
+}
+
+export function hasLicenseGap(report) {
+  if (typeof report !== 'string') return true
+  const normalized = report.replace(/\r\n?/g, '\n')
+  const headerEnd = normalized.indexOf('\n\n')
+  if (headerEnd === -1) return true
+  const body = normalized.slice(headerEnd + 2)
+  const textStart = body.startsWith('[Text ') ? 0 : body.indexOf('\n[Text ')
+  const indexBlock = textStart === -1 ? body : body.slice(0, textStart)
+  return /\bGAP\b/.test(indexBlock)
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2)
   const bundle = args.at(-1) === '--bundle'
@@ -232,7 +273,13 @@ if (import.meta.main) {
   if (process.versions.node.split('.')[0] !== '24') throw Error('Use Node.js 24 to prepare the desktop runtime.')
   await publish(async (root, target) => {
     copy('../../LICENSE',join(root,'LICENSE'))
-    const versions = { ...await service(root), ...python(root,bundle,target) }
+    const codex = stageCodexPackage(root, resolveCodexTarget(), resolve('.scratch/codex'), bundle)
+    if (codex || bundle) stageCodexLicenses(root, bundle)
+    const versions = {
+      ...await service(root),
+      ...python(root,bundle,target),
+      ...(codex ? { codex } : {}),
+    }
     if (windows) stageCrt(root, bundle)
     writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))
     if (bundle) {
@@ -240,7 +287,9 @@ if (import.meta.main) {
       await vite.build({ build: { license: { fileName: '.vite/license.json' } } })
       const report = notices(root)
       writeFileSync(join(root, 'licenses/THIRD-PARTY.txt'), report)
-      if (/^\w+ .*\|.*\bGAP\b/m.test(report)) console.warn('Check missing license data in runtime/licenses/THIRD-PARTY.txt before distribution.')
+      if (hasLicenseGap(report)) {
+        throw Error('Missing or invalid license data in runtime/licenses/THIRD-PARTY.txt (GAP detected).')
+      }
     }
   })
 }

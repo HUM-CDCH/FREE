@@ -1,9 +1,23 @@
+import { writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const mode = process.argv[2]
 const emit = (message) => process.stdout.write(JSON.stringify(message) + '\n')
 const note = (method, params) => emit({ method, params: { threadId: 't', turnId: 'u', ...params } })
 const output = { title: 'Atlante' }
 if (process.env.OPENAI_API_KEY || process.env.KEI_EXTRACT_URL || process.env.FREE_EXAMPLE_PASSWORD) process.exit(8)
+if (mode === 'check-direct-args') {
+  const tail = process.argv.slice(3)
+  const hasKeyringFlag = tail.some((arg, i) => arg === '-c' && tail[i + 1] === 'cli_auth_credentials_store="keyring"')
+  if (tail.includes('app-server') || tail.includes('--stdio') || !hasKeyringFlag) process.exit(10)
+}
+if (mode === 'check-cli-args') {
+  const tail = process.argv.slice(3)
+  const hasKeyringFlag = tail.some((arg, i) => arg === '-c' && tail[i + 1] === 'cli_auth_credentials_store="keyring"')
+  if (tail[0] !== 'app-server' || tail[1] !== '--stdio' || !hasKeyringFlag) process.exit(11)
+}
+if (mode?.startsWith('check-codex-home:')) {
+  writeFileSync(mode.slice('check-codex-home:'.length), process.env.CODEX_HOME ?? '<unset>')
+}
 let seenInitialize = false
 let seenInitialized = false
 let seenAccount = false
@@ -22,6 +36,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     reply({
       config: {
         model_provider: 'openai',
+        cli_auth_credentials_store: mode === 'wrong-store' ? 'file' : 'keyring',
         mcp_servers: { example: {} },
         ...(mode === 'wrong-host' ? { openai_base_url: 'https://example.invalid' } : {}),
       },

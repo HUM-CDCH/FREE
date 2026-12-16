@@ -2,6 +2,11 @@
   "bundle": {
     "resources": { "../runtime/": "runtime/" },
     "targets": ["nsis", "appimage", "dmg"],
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "hardenedRuntime": true,
+      "entitlements": "entitlements.plist"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

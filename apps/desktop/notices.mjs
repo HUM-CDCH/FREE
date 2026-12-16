@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { CODEX_LICENSE, RIPGREP_LICENSE, RIPGREP_VERSION, ensureCodexPackage } from './codex-package.mjs'
 
 const legal = /^(?:unlicen[cs]e|licen[cs]e|notice|copying|copyright)(?:[._-]|$)/i
 const nameOK = /^(?:@[\w.-]+\/)?[\w-][\w.-]*$/
@@ -24,6 +25,56 @@ const supplemental = new Map([
     'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4']],
   ['webview2-com-0.39.1', ['wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE',
     '0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73']],
+  ['codex-0.178.0-LICENSE', ['openai/codex/rust-v0.178.0/LICENSE',
+    'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc']],
+  ['codex-0.178.0-NOTICE', ['openai/codex/rust-v0.178.0/NOTICE',
+    '9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915']],
+  ['ripgrep-16.0.0-LICENSE-MIT', ['BurntSushi/ripgrep/16.0.0/LICENSE-MIT',
+    '0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f']],
+  ['ripgrep-16.0.0-UNLICENSE', ['BurntSushi/ripgrep/16.0.0/UNLICENSE',
+    '7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c']],
+  ['ripgrep-16.0.0-COPYING', ['BurntSushi/ripgrep/16.0.0/COPYING',
+    '01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f']],
+])
+
+export const NODE_LICENSE_PINS = Object.freeze({
+  'v24.22.1': Object.freeze([
+    'nodejs/node/v24.22.1/LICENSE',
+    '5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace',
+  ]),
+})
+
+export const CODEX_THIRD_PARTY_LICENSES = Object.freeze([
+  Object.freeze({
+    dir: 'codex',
+    file: 'LICENSE',
+    component: 'codex-0.178.0-LICENSE',
+    sha256: 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc',
+  }),
+  Object.freeze({
+    dir: 'codex',
+    file: 'NOTICE',
+    component: 'codex-0.178.0-NOTICE',
+    sha256: '9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915',
+  }),
+  Object.freeze({
+    dir: 'ripgrep',
+    file: 'LICENSE-MIT',
+    component: 'ripgrep-16.0.0-LICENSE-MIT',
+    sha256: '0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f',
+  }),
+  Object.freeze({
+    dir: 'ripgrep',
+    file: 'UNLICENSE',
+    component: 'ripgrep-16.0.0-UNLICENSE',
+    sha256: '7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c',
+  }),
+  Object.freeze({
+    dir: 'ripgrep',
+    file: 'COPYING',
+    component: 'ripgrep-16.0.0-COPYING',
+    sha256: '01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f',
+  }),
 ])
 function supplement(name, version) {
   const component = (name === 'webview2-com-sys' ? 'webview2-com' : name) + '-' + version
@@ -33,24 +84,34 @@ function supplement(name, version) {
   if (Buffer.isBuffer(raw) && createHash('sha256').update(raw).digest('hex') === pin[1]) return raw.toString('utf8')
 }
 
+async function fetchPinned(file, path, sha, label) {
+  const prior = entry(process.cwd(), file, true)
+  if (Buffer.isBuffer(prior)) {
+    if (createHash('sha256').update(prior).digest('hex') === sha) return
+    throw Error('Cached license SHA-256 mismatch for ' + label + ': ' + file)
+  }
+  const response = await fetch('https://raw.githubusercontent.com/' + path, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(30000),
+  })
+  if (!response.ok) throw Error('Cannot obtain license for ' + label)
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  if (createHash('sha256').update(bytes).digest('hex') !== sha) throw Error('Review the license for ' + label)
+  writeFileSync(file, bytes, { flag: 'wx' })
+}
+
 if (import.meta.main) {
   for (const dir of ['.scratch', '.scratch/third-party']) {
     if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir)
     if (!lstatSync(dir).isDirectory()) throw Error('Invalid license directory')
   }
   for (const [component, [path, sha]] of supplemental) {
-    const file = '.scratch/third-party/' + component + '.txt'
-    const prior = entry(process.cwd(), file, true)
-    if (Buffer.isBuffer(prior) && createHash('sha256').update(prior).digest('hex') === sha) continue
-    const response = await fetch('https://raw.githubusercontent.com/' + path, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(30000),
-    })
-    if (!response.ok) throw Error('Cannot obtain license for ' + component)
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    if (createHash('sha256').update(bytes).digest('hex') !== sha) throw Error('Review the license for ' + component)
-    writeFileSync(file, bytes, { flag: 'wx' })
+    await fetchPinned('.scratch/third-party/' + component + '.txt', path, sha, component)
   }
+  const nodeVersion = NODE_LICENSE_PINS[process.version] ? process.version : 'v24.22.1'
+  const [nodePath, nodeSha] = NODE_LICENSE_PINS[nodeVersion]
+  await fetchPinned('.scratch/node-' + nodeVersion + '-LICENSE', nodePath, nodeSha, 'node-' + nodeVersion)
+  await ensureCodexPackage()
 }
 
 // Paths below a trusted build directory are package data. Never traverse a link.
@@ -119,7 +180,7 @@ function rust(rows) {
 }
 
 export function notices(root) {
-  const { node, python, npm, packages } = JSON.parse(entry(root, 'versions.json'))
+  const { node, python, npm, packages, codex } = JSON.parse(entry(root, 'versions.json'))
   const nodeRefs = packaged(root, 'licenses/node')
   const rows = [
     ['Runtime', 'Node.js', node, 'MIT', nodeRefs],
@@ -138,6 +199,24 @@ export function notices(root) {
       [...packaged(root, 'python'), ...packaged(root, 'python/lib/python3.13')],
     ],
   ]
+  if (codex !== undefined) {
+    const codexRefs = packaged(root, 'licenses/codex')
+    if (!codexRefs.includes('licenses/codex/LICENSE') || !codexRefs.includes('licenses/codex/NOTICE')) {
+      codexRefs.push('GAP missing codex license')
+    }
+    const ripgrepRefs = packaged(root, 'licenses/ripgrep')
+    if (
+      !ripgrepRefs.includes('licenses/ripgrep/LICENSE-MIT') ||
+      !ripgrepRefs.includes('licenses/ripgrep/UNLICENSE') ||
+      !ripgrepRefs.includes('licenses/ripgrep/COPYING')
+    ) {
+      ripgrepRefs.push('GAP missing ripgrep license')
+    }
+    rows.push(
+      ['Runtime', 'codex-app-server', codex?.version, CODEX_LICENSE, codexRefs],
+      ['Runtime', 'ripgrep', RIPGREP_VERSION, RIPGREP_LICENSE, ripgrepRefs],
+    )
+  }
   if (!Object.keys(npm ?? {}).length) rows.push(['Server', 'empty-inventory'])
   for (const [name, p] of Object.entries(npm ?? {})) {
     const refs = packaged(root, 'licenses/' + name)

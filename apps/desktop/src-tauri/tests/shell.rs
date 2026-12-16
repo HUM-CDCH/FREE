@@ -245,7 +245,8 @@ fn exporter() {
 fn packaged_service() {
     let root = std::env::temp_dir().join("Ü space");
     let profile = std::env::temp_dir().join("dati è");
-    let cmd = service_command(&profile, &root);
+    let codex_home = std::env::temp_dir().join("codex home è");
+    let cmd = service_command(&profile, &codex_home, &root);
     let args: Vec<_> = cmd.get_args().map(Path::new).collect();
     assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
     let node = if cfg!(windows) {
@@ -263,26 +264,120 @@ fn packaged_service() {
         args,
         [
             root.join("service/server.cjs"),
-            profile,
+            profile.clone(),
             root.join(python),
             root.join("service/python"),
             root.join("service/src")
         ]
     );
-    for (key, value) in cmd.get_envs() {
-        if value.is_some() {
-            assert!(
-                ![
-                    "NODE_OPTIONS",
-                    "OPENAI_API_KEY",
-                    "KEI_EXTRACT_URL",
-                    "PYTHONPATH",
-                    "NODE_PATH"
-                ]
-                .contains(&key.to_str().unwrap())
-            )
-        }
+    let envs: BTreeMap<_, _> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_owned())))
+        .collect();
+    assert_eq!(
+        envs.get("CODEX_HOME").map(|v| v.as_os_str()),
+        Some(codex_home.as_os_str())
+    );
+    assert_eq!(
+        envs.get("FREE_CODEX_PACKAGE").map(|v| v.as_os_str()),
+        Some(root.join("codex").as_os_str())
+    );
+    if cfg!(debug_assertions) {
+        assert_eq!(envs.get("FREE_CODEX_REQUIRED"), None);
+        assert_eq!(
+            envs.get("FREE_CODEX_DEV_FALLBACK").and_then(|v| v.to_str()),
+            Some("1")
+        );
+    } else {
+        assert_eq!(
+            envs.get("FREE_CODEX_REQUIRED").and_then(|v| v.to_str()),
+            Some("1")
+        );
+        assert_eq!(envs.get("FREE_CODEX_DEV_FALLBACK"), None);
     }
+    for key in [
+        "NODE_OPTIONS",
+        "OPENAI_API_KEY",
+        "KEI_EXTRACT_URL",
+        "PYTHONPATH",
+        "NODE_PATH",
+    ] {
+        assert!(!envs.contains_key(key), "unexpected inherited env {key}");
+    }
+
+    let staged = tempdir().unwrap();
+    let codex_dir = staged.path().join("codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(codex_dir.join("codex-package.json"), "{}").unwrap();
+    let staged_cmd = service_command(&profile, &codex_home, staged.path());
+    let staged_envs: BTreeMap<_, _> = staged_cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_owned())))
+        .collect();
+    assert_eq!(
+        staged_envs.get("FREE_CODEX_PACKAGE").map(|v| v.as_os_str()),
+        Some(codex_dir.as_os_str())
+    );
+    assert_eq!(staged_envs.get("FREE_CODEX_DEV_FALLBACK"), None);
+    assert_eq!(
+        staged_envs.get("FREE_CODEX_REQUIRED").and_then(|v| v.to_str()),
+        if cfg!(debug_assertions) {
+            None
+        } else {
+            Some("1")
+        }
+    );
+}
+
+#[test]
+fn codex_home_is_isolated_canonical_and_rejects_symlinks_and_archive_overlap() {
+    let dir = tempdir().unwrap();
+    let archive = Archive::open(dir.path().join("archive")).unwrap();
+    let default_home = codex_home_dir_with(dir.path(), &archive.root, None).unwrap();
+    assert_eq!(default_home, dir.path().join("codex-home").canonicalize().unwrap());
+    assert!(!default_home.starts_with(&archive.root));
+    assert!(!archive.root.starts_with(&default_home));
+    assert!(fs::symlink_metadata(&default_home).unwrap().is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::symlink_metadata(&default_home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    // Must never live inside archive/ or overlap archive root.
+    assert!(prepare_codex_home(&archive.root.join("codex-home"), &archive.root).is_err());
+    assert!(prepare_codex_home(&archive.root, &archive.root).is_err());
+    assert!(prepare_codex_home(dir.path(), &archive.root).is_err());
+
+    // Must reject regular file paths.
+    let file_path = dir.path().join("not-a-dir");
+    fs::write(&file_path, b"x").unwrap();
+    assert!(prepare_codex_home(&file_path, &archive.root).is_err());
+
+    // Debug harness override is honored only in debug builds; release always uses app_data_dir/codex-home.
+    let custom_home = dir.path().join("custom-codex-home");
+    let resolved_override =
+        codex_home_dir_with(dir.path(), &archive.root, Some(custom_home.clone())).unwrap();
+    if cfg!(debug_assertions) {
+        assert_eq!(resolved_override, custom_home.canonicalize().unwrap());
+    } else {
+        assert_eq!(resolved_override, default_home);
+    }
+
+    // Must reject symlinked CODEX_HOME directory.
+    let real_target = dir.path().join("real-target");
+    fs::create_dir(&real_target).unwrap();
+    let link_path = dir.path().join("linked-codex-home");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(&real_target, &link_path).is_err() {
+        return;
+    }
+    assert!(prepare_codex_home(&link_path, &archive.root).is_err());
 }
 
 #[test]

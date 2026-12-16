@@ -1,11 +1,15 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
 import { probe } from '../src/probe.ts'
-import { complete, listCodexModels } from '../src/transport.ts'
+import { complete, listCodexModels, resolveCodexExecutable } from '../src/transport.ts'
 const key = randomUUID()
 const request = {
   stage: 'record',
@@ -236,6 +240,7 @@ for (const mode of [
   'compact',
   'mcp',
   'wrong-host',
+  'wrong-store',
   'wait',
 ]) {
   test('CLI ' + mode, async () => {
@@ -331,4 +336,187 @@ test('listCodexModels rejects with cancelled when caller AbortSignal is aborted'
     listCodexModels(AbortSignal.timeout(150), fixtureExe('wait')),
     (err: Error) => err.message === 'cancelled',
   )
+})
+
+test('Codex direct codex-app-server invocation omits app-server --stdio and enforces cli_auth_credentials_store="keyring"', async () => {
+  assert.deepEqual(await complete(cli, request, AbortSignal.timeout(9000), { command: fixtureExe('check-direct-args'), direct: true }), reply)
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000), { command: fixtureExe('check-direct-args'), direct: true }), {
+    status: 'ready',
+    models: [],
+  })
+  assert.deepEqual(await complete(cli, request, AbortSignal.timeout(9000), fixtureExe('check-cli-args')), reply)
+  await assert.rejects(complete(cli, request, AbortSignal.timeout(9000), fixtureExe('wrong-store')), /provider_unavailable/)
+})
+
+function stageCodexFixture(rootDir: string) {
+  const pkgDir = join(rootDir, 'codex')
+  const binDir = join(pkgDir, 'bin')
+  const pathDir = join(pkgDir, 'codex-path')
+  const resourcesDir = join(pkgDir, 'codex-resources')
+  mkdirSync(binDir, { recursive: true })
+  mkdirSync(pathDir, { recursive: true })
+  mkdirSync(resourcesDir, { recursive: true })
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const entrypointRel = `bin/codex-app-server${ext}`
+  const execServerRel = `bin/codex-exec-server${ext}`
+  const entrypointPath = join(pkgDir, entrypointRel)
+  const execServerPath = join(pkgDir, execServerRel)
+  writeFileSync(entrypointPath, 'stub-app-server')
+  writeFileSync(execServerPath, 'stub-exec-server')
+  writeFileSync(join(pathDir, `rg${ext}`), 'stub-rg')
+  if (process.platform !== 'win32') {
+    chmodSync(entrypointPath, 0o755)
+    chmodSync(execServerPath, 0o755)
+  }
+  const manifest = {
+    layoutVersion: 1,
+    version: '0.178.0',
+    target: process.platform === 'win32' ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-musl',
+    variant: 'codex-app-server',
+    entrypoint: entrypointRel,
+    execServer: execServerRel,
+    pathDir: 'codex-path',
+    resourcesDir: 'codex-resources',
+  }
+  writeFileSync(join(pkgDir, 'codex-package.json'), JSON.stringify(manifest))
+  return { pkgDir, entrypointPath, execServerPath, pathDir, resourcesDir, manifest, entrypointRel, execServerRel }
+}
+
+test('resolveCodexExecutable validates codex-package.json, containment, versions.json hashes, and release-vs-dev boundary', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-pkg-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+
+  const prevPkg = process.env.FREE_CODEX_PACKAGE
+  const prevReq = process.env.FREE_CODEX_REQUIRED
+  const prevDev = process.env.FREE_CODEX_DEV_FALLBACK
+  const prevHome = process.env.CODEX_HOME
+  t.after(() => {
+    for (const [k, v] of [
+      ['FREE_CODEX_PACKAGE', prevPkg],
+      ['FREE_CODEX_REQUIRED', prevReq],
+      ['FREE_CODEX_DEV_FALLBACK', prevDev],
+      ['CODEX_HOME', prevHome],
+    ] as const) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+
+  // 1. Valid codex-package.json + versions.json per-file hashes
+  const staged = stageCodexFixture(dir)
+  const sha = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex')
+  writeFileSync(
+    join(dir, 'versions.json'),
+    JSON.stringify({
+      codex: {
+        version: staged.manifest.version,
+        target: staged.manifest.target,
+        entrypoint: staged.entrypointRel,
+        files: {
+          'codex-package.json': sha(join(staged.pkgDir, 'codex-package.json')),
+          [staged.entrypointRel]: sha(staged.entrypointPath),
+          [staged.execServerRel]: sha(staged.execServerPath),
+        },
+      },
+    }),
+  )
+  const resolved = resolveCodexExecutable(staged.pkgDir, { required: true })
+  assert.ok(resolved)
+  assert.equal(resolved.direct, true)
+  assert.deepEqual(resolved.command, [realpathSync.native(staged.entrypointPath), '--listen', 'stdio://'])
+  assert.equal(resolved.env?.PATH?.split(delimiter)[0], realpathSync.native(staged.pathDir))
+
+  // 2. Tampered file fails SHA-256 verification against versions.json
+  writeFileSync(staged.entrypointPath, 'tampered-binary')
+  assert.equal(resolveCodexExecutable(staged.pkgDir, { required: true, devFallback: true }), null)
+  rmSync(join(dir, 'versions.json'))
+  writeFileSync(staged.entrypointPath, 'stub-app-server')
+  if (process.platform !== 'win32') chmodSync(staged.entrypointPath, 0o755)
+  assert.ok(resolveCodexExecutable(staged.pkgDir, { required: true }))
+
+  // 3. Traversal / wrong variant / wrong layoutVersion / Windows missing resourcesDir fail closed (even with devFallback: true)
+  writeFileSync(
+    join(staged.pkgDir, 'codex-package.json'),
+    JSON.stringify({ ...staged.manifest, entrypoint: '../escape' }),
+  )
+  assert.equal(resolveCodexExecutable(staged.pkgDir, { devFallback: true }), null)
+
+  writeFileSync(
+    join(staged.pkgDir, 'codex-package.json'),
+    JSON.stringify({ ...staged.manifest, variant: 'codex-cli' }),
+  )
+  assert.equal(resolveCodexExecutable(staged.pkgDir, { devFallback: true }), null)
+
+  writeFileSync(
+    join(staged.pkgDir, 'codex-package.json'),
+    JSON.stringify({ ...staged.manifest, layoutVersion: 2 }),
+  )
+  assert.equal(resolveCodexExecutable(staged.pkgDir, { devFallback: true }), null)
+
+  const { resourcesDir: _omitResources, ...withoutResources } = staged.manifest
+  writeFileSync(
+    join(staged.pkgDir, 'codex-package.json'),
+    JSON.stringify({ ...withoutResources, target: 'x86_64-pc-windows-msvc' }),
+  )
+  assert.equal(resolveCodexExecutable(staged.pkgDir, { devFallback: true }), null)
+  writeFileSync(
+    join(staged.pkgDir, 'codex-package.json'),
+    JSON.stringify({ ...withoutResources, target: 'x86_64-unknown-linux-musl' }),
+  )
+  assert.ok(resolveCodexExecutable(staged.pkgDir, { required: true }))
+
+  // 4. Symlinked pkgDir / pathDir fails closed
+  const linkedPkg = join(dir, 'codex-link')
+  let symlinkTested = false
+  try {
+    symlinkSync(staged.pkgDir, linkedPkg, process.platform === 'win32' ? 'junction' : 'dir')
+    symlinkTested = true
+  } catch {
+    // Unprivileged Windows sandbox may forbid creating directory links.
+  }
+  if (symlinkTested) {
+    writeFileSync(join(staged.pkgDir, 'codex-package.json'), JSON.stringify(staged.manifest))
+    assert.equal(resolveCodexExecutable(linkedPkg, { devFallback: true }), null)
+  }
+
+  // 5. Missing package boundary: FREE_CODEX_REQUIRED=1 fails closed (even if FREE_CODEX_DEV_FALLBACK=1)
+  const missingPkg = join(dir, 'missing-codex')
+  process.env.FREE_CODEX_PACKAGE = missingPkg
+  process.env.FREE_CODEX_REQUIRED = '1'
+  process.env.FREE_CODEX_DEV_FALLBACK = '1'
+  process.env.CODEX_HOME = join(dir, 'codex-home')
+  assert.equal(resolveCodexExecutable(), null)
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000)), { status: 'not_installed', models: [] })
+  await assert.rejects(complete(cli, request, AbortSignal.timeout(9000)), /provider_unavailable/)
+
+  // 6. Missing package without devFallback also fails closed
+  delete process.env.FREE_CODEX_REQUIRED
+  delete process.env.FREE_CODEX_DEV_FALLBACK
+  assert.equal(resolveCodexExecutable(), null)
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000)), { status: 'not_installed', models: [] })
+  await assert.rejects(complete(cli, request, AbortSignal.timeout(9000)), /provider_unavailable/)
+
+  // 7. FREE_CODEX_DEV_FALLBACK=1 without FREE_CODEX_REQUIRED returns dev fallback
+  process.env.FREE_CODEX_DEV_FALLBACK = '1'
+  assert.deepEqual(resolveCodexExecutable(), { command: ['codex'], direct: false })
+
+  // 8. Required mode with missing CODEX_HOME fails closed without touching ~/.codex
+  delete process.env.FREE_CODEX_DEV_FALLBACK
+  process.env.FREE_CODEX_REQUIRED = '1'
+  delete process.env.CODEX_HOME
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000), fixtureExe('catalog-empty')), {
+    status: 'error',
+    models: [],
+  })
+  await assert.rejects(complete(cli, request, AbortSignal.timeout(9000), fixtureExe('ok')), /provider_unavailable/)
+
+  // 9. Explicit CODEX_HOME is passed through cleanly
+  const isolatedHome = join(dir, 'isolated-codex-home')
+  const marker = join(dir, 'seen-codex-home.txt')
+  process.env.CODEX_HOME = isolatedHome
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(9000), fixtureExe('check-codex-home:' + marker)), {
+    status: 'ready',
+    models: [],
+  })
+  assert.equal(readFileSync(marker, 'utf8'), isolatedHome)
 })

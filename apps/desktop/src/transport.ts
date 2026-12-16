@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { accessSync, constants as fsConstants, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { format } from './format.ts'
 import { validateConfig, type ModelConfig } from './connections.ts'
@@ -88,19 +90,205 @@ const disabled = [
   'remote_plugin', 'remote_control', 'shell_snapshot', 'shell_tool', 'skill_mcp_dependency_install', 'tool_suggest', 'unified_exec',
 ]
 const restrictions = {
-  model_provider: 'openai', model_providers: {}, web_search: 'disabled', 'tools.web_search': false, mcp_servers: {}, notify: [],
+  model_provider: 'openai', model_providers: {}, cli_auth_credentials_store: 'keyring',
+  web_search: 'disabled', 'tools.web_search': false, mcp_servers: {}, notify: [],
   'features.skip_host_skill_discovery': true, project_doc_max_bytes: 0, model_auto_compact_token_limit: 1_000_000_000,
   'analytics.enabled': false, 'otel.exporter': 'none', 'otel.trace_exporter': 'none', 'otel.log_user_prompt': false,
   'history.persistence': 'none', ...Object.fromEntries(disabled.map(k => ['features.' + k, false])),
 }
-const args = ['app-server', '--stdio', ...Object.entries(restrictions).flatMap(([k, v]) => ['-c', k + '=' + JSON.stringify(v)])]
+const configFlags = Object.entries(restrictions).flatMap(([k, v]) => ['-c', k + '=' + JSON.stringify(v)])
 const inherited = ['PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
   'TMP', 'TEMP', 'TMPDIR', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LANG', 'LC_ALL']
 
-async function codex(model: string, request: Request, cwd: string, executable: string[], signal?: AbortSignal): Promise<Reply> {
+export type CodexExecutable = string[] | { command: string[]; direct: boolean; env?: Record<string, string> }
+export type CodexPackageOptions = { required?: boolean; devFallback?: boolean }
+
+const reservedWindowsName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
+
+function resolveContained(pkgReal: string, relPath: string, kind: 'file' | 'dir'): string | null {
+  if (!relPath || typeof relPath !== 'string' || isAbsolute(relPath) || relPath.includes('\0') || relPath.includes('\\')) {
+    return null
+  }
+  const parts = relPath.split('/')
+  if (!parts.length || parts.some(p => !p || p === '.' || p === '..' || /[\x00-\x1f\x7f:]/.test(p) || reservedWindowsName.test(p))) {
+    return null
+  }
+  let cur = pkgReal
+  for (let i = 0; i < parts.length; i++) {
+    cur = join(cur, parts[i])
+    const st = lstatSync(cur, { throwIfNoEntry: false })
+    if (!st || st.isSymbolicLink()) return null
+    const isLast = i === parts.length - 1
+    if (!isLast || kind === 'dir') {
+      if (!st.isDirectory()) return null
+    } else {
+      if (!st.isFile() || st.nlink !== 1) return null
+    }
+  }
+  try {
+    const resolved = realpathSync.native(cur)
+    return resolved.startsWith(pkgReal + sep) ? resolved : null
+  } catch {
+    return null
+  }
+}
+
+function sha256File(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+export function resolveCodexExecutable(
+  pkgDir = process.env.FREE_CODEX_PACKAGE,
+  options?: CodexPackageOptions,
+): { command: string[]; direct: boolean; env?: Record<string, string> } | null {
+  const required = options?.required ?? process.env.FREE_CODEX_REQUIRED === '1'
+  const devFallback = options?.devFallback ?? process.env.FREE_CODEX_DEV_FALLBACK === '1'
+  const fallback = () => (devFallback && !required ? { command: ['codex'], direct: false } : null)
+
+  if (!pkgDir || !pkgDir.trim()) return fallback()
+  const pkgStat = lstatSync(pkgDir, { throwIfNoEntry: false })
+  if (!pkgStat) return fallback()
+  if (pkgStat.isSymbolicLink() || !pkgStat.isDirectory()) return null
+
+  let pkgReal: string
+  try {
+    pkgReal = realpathSync.native(pkgDir)
+    const realStat = lstatSync(pkgReal)
+    if (realStat.isSymbolicLink() || !realStat.isDirectory()) return null
+  } catch {
+    return null
+  }
+
+  const manifestPath = join(pkgReal, 'codex-package.json')
+  const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false })
+  if (!manifestStat) return fallback()
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile() || manifestStat.nlink !== 1 || manifestStat.size > 1024 * 1024) {
+    return null
+  }
+
+  let rawManifest: unknown
+  try {
+    rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  } catch {
+    return null
+  }
+  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) return null
+  const m = rawManifest as Record<string, unknown>
+  if (
+    m.layoutVersion !== 1 ||
+    typeof m.version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(m.version) ||
+    typeof m.target !== 'string' || !/^[\w.-]+$/.test(m.target) ||
+    m.variant !== 'codex-app-server' ||
+    typeof m.entrypoint !== 'string' ||
+    typeof m.execServer !== 'string' ||
+    typeof m.pathDir !== 'string' ||
+    (m.resourcesDir != null && typeof m.resourcesDir !== 'string') ||
+    (m.target.includes('windows') && typeof m.resourcesDir !== 'string')
+  ) {
+    return null
+  }
+
+  const entrypointPath = resolveContained(pkgReal, m.entrypoint, 'file')
+  const execServerPath = resolveContained(pkgReal, m.execServer, 'file')
+  const pathDirPath = resolveContained(pkgReal, m.pathDir, 'dir')
+  const resourcesDirPath = typeof m.resourcesDir === 'string' ? resolveContained(pkgReal, m.resourcesDir, 'dir') : undefined
+  if (!entrypointPath || !execServerPath || !pathDirPath || (m.resourcesDir != null && !resourcesDirPath)) return null
+
+  if (process.platform !== 'win32') {
+    try {
+      accessSync(entrypointPath, fsConstants.X_OK)
+      accessSync(execServerPath, fsConstants.X_OK)
+    } catch {
+      return null
+    }
+  }
+
+  const versionsPath = join(dirname(pkgReal), 'versions.json')
+  const versionsStat = lstatSync(versionsPath, { throwIfNoEntry: false })
+  if (versionsStat) {
+    if (versionsStat.isSymbolicLink() || !versionsStat.isFile() || versionsStat.nlink !== 1 || versionsStat.size > 16 * 1024 * 1024) {
+      return null
+    }
+    let parsedVersions: unknown
+    try {
+      parsedVersions = JSON.parse(readFileSync(versionsPath, 'utf8'))
+    } catch {
+      return null
+    }
+    if (!parsedVersions || typeof parsedVersions !== 'object' || Array.isArray(parsedVersions)) return null
+    const codexMeta = (parsedVersions as Record<string, unknown>).codex
+    if (codexMeta !== undefined) {
+      if (!codexMeta || typeof codexMeta !== 'object' || Array.isArray(codexMeta)) return null
+      const meta = codexMeta as Record<string, unknown>
+      if (meta.version !== m.version || meta.target !== m.target) return null
+      if (meta.entrypoint !== undefined && meta.entrypoint !== m.entrypoint) return null
+      if (meta.files !== undefined) {
+        if (!meta.files || typeof meta.files !== 'object' || Array.isArray(meta.files)) return null
+        const files = meta.files as Record<string, unknown>
+        if (typeof files[m.entrypoint] !== 'string' || typeof files[m.execServer] !== 'string') return null
+        for (const [rel, expected] of Object.entries(files)) {
+          if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected)) return null
+          const contained = resolveContained(pkgReal, rel, 'file')
+          if (!contained || sha256File(contained) !== expected) return null
+        }
+      }
+    }
+  }
+
+  const pathEntries = [pathDirPath, process.env.PATH].filter((v): v is string => !!v)
+  return {
+    command: [entrypointPath, '--listen', 'stdio://'],
+    direct: true,
+    env: { PATH: pathEntries.join(delimiter) },
+  }
+}
+
+function buildCodexLaunch(executable?: CodexExecutable | null) {
+  const resolved = executable === undefined ? resolveCodexExecutable() : executable
+  if (!resolved) return null
+  const descriptor = Array.isArray(resolved) ? { command: resolved, direct: false } : resolved
+  if (!descriptor.command.length || !descriptor.command[0]) return null
+  const launchArgs = descriptor.direct
+    ? [...descriptor.command.slice(1), ...configFlags]
+    : [...descriptor.command.slice(1), 'app-server', '--stdio', ...configFlags]
+  return {
+    bin: descriptor.command[0],
+    args: launchArgs,
+    envOverrides: descriptor.env,
+  }
+}
+
+function buildCodexEnv(envOverrides?: Record<string, string>): Record<string, string> | null {
+  let codexHome = process.env.CODEX_HOME?.trim() ? process.env.CODEX_HOME : undefined
+  if (codexHome && process.platform === 'win32' && /^\\\\\?\\[a-z]:[\\/]/i.test(codexHome)) {
+    codexHome = codexHome.slice(4)
+  }
+  if (process.env.FREE_CODEX_REQUIRED === '1' && !codexHome) return null
+  const env: Record<string, string> = {}
+  for (const k of inherited) {
+    if (k === 'CODEX_HOME') {
+      if (codexHome) env.CODEX_HOME = codexHome
+      continue
+    }
+    const value = process.env[k]
+    if (value !== undefined) env[k] = value
+  }
+  if (envOverrides) {
+    for (const [k, v] of Object.entries(envOverrides)) {
+      if (k === 'CODEX_HOME') continue
+      if (v !== undefined) env[k] = v
+    }
+  }
+  return env
+}
+
+async function codex(model: string, request: Request, cwd: string, executable?: CodexExecutable | null, signal?: AbortSignal): Promise<Reply> {
   signal?.throwIfAborted()
-  const env = Object.fromEntries(inherited.map(k => [k, process.env[k]]))
-  const child = spawn(executable[0], [...executable.slice(1), ...args], { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+  const launch = buildCodexLaunch(executable)
+  if (!launch) reject('provider_unavailable', true)
+  const env = buildCodexEnv(launch.envOverrides)
+  if (!env) reject('provider_unavailable', true)
+  const child = spawn(launch.bin, launch.args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
@@ -135,6 +323,7 @@ async function codex(model: string, request: Request, cwd: string, executable: s
           // Check the CLI's effective destination before sending any extraction content.
           const c = result?.config
           if (!c || (c.model_provider ?? 'openai') !== 'openai' || c.openai_base_url || c.model_providers?.openai ||
+              c.cli_auth_credentials_store !== 'keyring' ||
               (c.chatgpt_base_url && !/^https:\/\/chatgpt\.com\/backend-api\/?$/.test(c.chatgpt_base_url))) reject('provider_unavailable')
           mcp_servers = Object.fromEntries(Object.keys(c.mcp_servers ?? {}).map(id => [id, {enabled: false}]))
           send('account/read', 3, { refreshToken: false })
@@ -193,16 +382,18 @@ export type CodexCatalogResult = {
   models: CodexModelInfo[]
 }
 
-export async function listCodexModels(signal?: AbortSignal, executable = ['codex']): Promise<CodexCatalogResult> {
+export async function listCodexModels(signal?: AbortSignal, executable?: CodexExecutable | null): Promise<CodexCatalogResult> {
   if (signal?.aborted) reject('cancelled')
-  if (!executable.length || !executable[0]) return { status: 'not_installed', models: [] }
+  const launch = buildCodexLaunch(executable)
+  if (!launch) return { status: 'not_installed', models: [] }
+  const env = buildCodexEnv(launch.envOverrides)
+  if (!env) return { status: 'error', models: [] }
   const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
   try {
     if (signal?.aborted) reject('cancelled')
     const timeout = AbortSignal.timeout(15_000)
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const env = Object.fromEntries(inherited.map(k => [k, process.env[k]]))
-    const child = spawn(executable[0], [...executable.slice(1), ...args], {
+    const child = spawn(launch.bin, launch.args, {
       cwd,
       env,
       windowsHide: true,
@@ -314,7 +505,7 @@ export async function listCodexModels(signal?: AbortSignal, executable = ['codex
   }
 }
 
-export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable = ['codex']): Promise<Reply> {
+export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable?: CodexExecutable | null): Promise<Reply> {
   config = { ...config }
   validateConfig(config)
   // Keep the exact native constraints in the prompt and the Python validator.
