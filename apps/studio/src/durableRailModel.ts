@@ -1,5 +1,4 @@
-import type { DurablePage } from 'extraction/durable-types'
-import type { DurableValue } from 'extraction/durable-contract'
+import type { DurablePage, DurableValue } from 'extraction/durable-types'
 import type { DurableExportValue } from 'extraction-result-export'
 import { anchorText, type ParsedDocument } from 'extraction/parsed-document'
 import type { SchemaNode } from 'extraction/schema'

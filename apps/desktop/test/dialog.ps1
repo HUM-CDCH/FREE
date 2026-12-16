@@ -31,7 +31,7 @@ public class FreeTestWindow {
    var title=new StringBuilder(160);GetWindowText(h,title,title.Capacity);
    var name=title.ToString().Replace("&","");
    names+=name+" ";
-   if(confirm ? (name=="Ripristina"||(name.StartsWith("Torna all") && name.EndsWith("archivio precedente"))||name=="Salva ed esci"||name=="OK"||name=="Yes") : (name=="Annulla"||name=="Cancel"||name=="Abbrechen"))button=h;
+   if(confirm ? (name=="Restore"||name=="Open previous archive"||name=="Save and quit"||name=="Save and update"||name=="Quit anyway"||name=="OK"||name=="Yes") : (name=="Cancel"||name=="Abbrechen"))button=h;
    return true;
   },IntPtr.Zero);
   if(button!=IntPtr.Zero && PostMessage(button,245,IntPtr.Zero,IntPtr.Zero))return "selected "+names;

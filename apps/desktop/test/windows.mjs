@@ -46,6 +46,7 @@ const fixture = resolve('.scratch/fixtures')
 const button = (name) => page.getByRole('button', { name, exact: true }).filter({ visible: true }).first()
 const label = (name) => page.getByLabel(name, { exact: true }).filter({ visible: true }).first()
 const byText = (s) => page.getByText(s, { exact: true }).filter({ visible: true }).first()
+const right = () => page.getByRole('complementary', { name: 'Chat, template and results' })
 async function owned() {
   const command =
     "function Find-FreeChild([int]$ParentId){Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$ParentId)|ForEach-Object{$_.ProcessId;Find-FreeChild $_.ProcessId}};Find-FreeChild " +
@@ -77,6 +78,11 @@ async function gone(ids) {
 }
 const click = (name) => button(name).click()
 const shot = async (n) => page.screenshot({ path: join(root, n + '.png'), animations: 'disabled', timeout: 8000 })
+async function openDesktopAction(name) {
+  const menu = page.locator('[aria-label="Desktop actions"]').getByRole('button', { name, exact: true })
+  if (!(await menu.isVisible())) await click('Local archive')
+  await menu.click()
+}
 const os = async (action, file = '') => {
   const result = await run(
     'powershell.exe',
@@ -161,70 +167,98 @@ async function boot(offline = false, recovery = false) {
   page.on('console', (m) => {
     if (['warning', 'error'].includes(m.type())) log('console', m.text().slice(0, 130))
   })
-  await button(recovery ? 'Ripristina da backup' : 'Nuovo progetto').waitFor()
+  await button(recovery ? 'Restore from backup' : 'Local archive').waitFor()
   log('UI ready', page.url())
 }
 async function exit() {
-  await click('Esci')
+  const direct = page.locator('main').getByRole('button', { name: 'Quit FREE', exact: true })
+  if (await direct.isVisible()) await direct.click()
+  else await openDesktopAction('Quit FREE')
   const code = await Promise.race([closed, wait(10000).then(() => -2)])
   assert.equal(code, 0)
   await browser.close().catch(() => {})
   log('exit', code)
   child = null
 }
+async function openProjectPage(name) {
+  const back = page.getByRole('button', { name: 'Open project ' + name, exact: true })
+  if (await back.isVisible()) {
+    await back.click()
+  } else if (!(await page.getByRole('region', { name: 'Project', exact: true }).isVisible())) {
+    await page.getByRole('heading', { name, exact: true }).first().click()
+  }
+  await page.getByRole('region', { name: 'Project', exact: true }).waitFor()
+}
+async function openLatestRun(projectName) {
+  await openProjectPage(projectName)
+  const projectPanel = page.getByRole('region', { name: 'Project', exact: true })
+  await projectPanel.getByRole('button', { name: 'Runs & exports', exact: true }).click()
+  await projectPanel.getByRole('navigation', { name: 'Extractions' }).getByRole('button').first().click()
+  await right().getByRole('region', { name: 'Extraction', exact: true }).waitFor()
+}
 async function project() {
-  await click('Nuovo progetto')
-  await label('Nome progetto').fill('Collezione cartografica')
-  await click('Crea progetto')
-  await click('Connessioni')
+  await click('Create your first project')
+  await label('Project name').fill('Collezione cartografica')
+  await click('Create')
+  await page.getByRole('heading', { name: 'Collezione cartografica', exact: true }).first().waitFor()
+  await openDesktopAction('Configure models')
   await page.locator('input[name="model"]').fill(model)
-  await click('Salva connessione')
-  await button('Prova connessione').waitFor()
-  await click('Chiudi')
+  await click('Save connection')
+  await button('Test connection').waitFor()
+  await click('Close')
   await shot('project')
   log('project + local Codex')
 }
-async function importFile(name) {
+async function importFile(name, projectName = 'Collezione cartografica') {
   const path = join(root, name + '.pdf')
   copyFileSync(join(fixture, name + '.pdf'), path)
   log('import', name)
-  await click('Importa PDF')
+  await openProjectPage(projectName)
+  await page.getByRole('button', { name: /Drop PDFs here or browse/i }).click()
   await os('file', path)
-  await page
-    .getByText(name + '.pdf')
-    .first()
-    .waitFor({ state: 'attached', timeout: 220000 })
+  const docButton = page.getByRole('region', { name: 'Documents' }).getByRole('button', { name: new RegExp('^' + name + '\\.pdf') })
+  await docButton.waitFor({ timeout: 220000 })
+  await docButton.click()
   await page.locator('canvas').first().waitFor({ timeout: 15000 })
   await wait(350)
   await shot('import-' + name)
   log('imported', name)
 }
 async function schema(article) {
-  await click('Nuovo schema')
-  const select = page
-    .locator('select')
-    .filter({ has: page.locator('option[value="records"]') })
-    .first()
-  await select.selectOption(article ? 'document' : 'records')
-  await page.getByRole('textbox', { name: 'Descrizione', exact: true }).fill(article ? 'Article' : 'Catalog entry')
-  const fields = page.getByLabel('Nome campo', { exact: true })
-  const types = page.locator('select').filter({ has: page.locator('option[value="integer"]') })
-  await fields.first().fill(article ? 'title' : 'id')
-  await types.first().selectOption('string')
-  if (!article) {
-    await click('Aggiungi campo')
-    await fields.nth(1).fill('year')
-    await types.nth(1).selectOption('integer')
-  } else
-    await label('Indicazioni per il campo').fill('Only the main title. Exclude subtitles and descriptive sentences.')
-  await click('Salva schema')
-  await click('Prova schema')
-  await button('Conferma invio').waitFor()
-  const confirm = await page.locator('body').innerText()
+  const viewTemplate = right().getByRole('button', { name: /^Open template:/ })
+  if (await viewTemplate.isVisible()) await viewTemplate.click()
+  await right().getByRole('button', { name: 'Create template', exact: true }).click()
+  const editor = page.getByRole('dialog', { name: 'Template', exact: true })
+  await editor.waitFor()
+  await editor.getByRole('combobox', { name: 'Record scope' }).selectOption(article ? 'document' : 'records')
+  await editor.getByRole('textbox', { name: 'Description', exact: true }).fill(article ? 'Article' : 'Catalog entry')
+  const addField = async (name, type, notes) => {
+    await editor.getByRole('button', { name: '+ Add field', exact: true }).click()
+    await editor.getByRole('textbox', { name: 'Field name', exact: true }).fill(name)
+    await editor.getByRole('combobox', { name: 'Field type', exact: true }).selectOption(type)
+    await editor.getByRole('button', { name: 'Save', exact: true }).click()
+    if (notes) {
+      await editor.getByRole('listitem', { name, exact: true }).getByRole('button', { name: 'Add notes' }).click()
+      await editor.getByRole('textbox', { name: 'Field notes', exact: true }).fill(notes)
+      await editor.getByRole('button', { name: 'Save', exact: true }).click()
+    }
+  }
+  if (article) {
+    await addField('title', 'string', 'Only the main title. Exclude subtitles and descriptive sentences.')
+  } else {
+    await addField('id', 'string')
+    await addField('year', 'integer')
+  }
+  await editor.getByRole('button', { name: 'Save template', exact: true }).click()
+  await editor.waitFor({ state: 'hidden' })
+  await right().getByRole('button', { name: 'Try template', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
+  await dialog.waitFor()
+  const confirm = await dialog.innerText()
   assert(confirm.includes(model) && confirm.includes(article ? 'article.pdf' : 'catalog.pdf'))
   await shot('consent-' + (article ? 'article' : 'catalog'))
-  await click('Conferma invio')
-  await button('Pausa').waitFor({ timeout: 20000 })
+  await dialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
+  await right().getByRole('button', { name: 'Pause', exact: true }).waitFor({ timeout: 20000 })
   log('send approved', latest())
 }
 async function restoreWindow() {
@@ -234,59 +268,68 @@ async function restoreWindow() {
   log('T7 second instance', second.pid, child.pid)
 }
 async function clickEvidence() {
-  const view = await page.locator('body').innerText()
+  const view = await right().innerText()
   for (const value of ['A01', '1870', 'A02', '1891']) assert(view.includes(value), value)
-  await byText('1891').click()
+  await right().getByText('1891', { exact: true }).first().click()
   await wait(660)
   await shot('evidence')
-  assert((await page.locator('body').innerText()).includes('Pagina 2 / 2'))
+  assert.equal(await page.getByLabel('Current page').inputValue(), '2')
+}
+async function correctYear(nextValue = '1892') {
+  const reviewPane = right().getByRole('region', { name: 'Review values', exact: true })
+  await reviewPane.getByRole('button', { name: 'Edit', exact: true }).click()
+  const input = reviewPane.locator('input:visible, textarea:visible').first()
+  await input.fill(nextValue)
+  await reviewPane.getByRole('button', { name: 'Save correction', exact: true }).click()
+  await reviewPane.getByText(nextValue, { exact: true }).first().waitFor()
 }
 async function exportCsv() {
   const file = join(root, 'FREE.csv')
   assert(!existsSync(file))
-  await click('Esporta')
+  await click('Export')
   await os('file', file)
   await until(() => existsSync(file), 15000)
   const csv = readFileSync(file, 'utf8')
   log('T2', csv)
   assert.match(csv, /A01.*1870/)
-  assert((await page.locator('body').innerText()).includes('1891'))
+  assert((await right().innerText()).includes('1891'))
   assert.match(csv, /A02.*1892/)
   assert.doesNotMatch(csv, /1891/)
 }
 async function verifyBackup() {
   const picked = join(root, 'Scelta à')
   mkdirSync(picked, { recursive: true })
-  const projectName = async () => await label('Progetto').locator('option:checked').innerText()
-  const original = await projectName()
+  const original = 'Collezione cartografica'
   const originalJob = latest()
   assert.equal(query('pragma user_version')[0].user_version, 2)
-  await click('Archivio')
-  await click('Crea backup')
+  await openDesktopAction('Backup & updates')
+  const archiveDialog = page.getByRole('dialog', { name: 'Backup & updates', exact: true })
+  await archiveDialog.getByRole('button', { name: 'Create backup', exact: true }).click()
   await os('file', picked)
-  const status = await page.getByText(/^Backup verificato nella cartella/).innerText()
+  const status = await archiveDialog.getByText(/^Backup verified in FREE-/).innerText()
   const name = status.match(/FREE-\d+/)[0]
   const path = join(picked, name)
   log('backup', name)
   assert(existsSync(join(path, 'archive.sha256')))
   await shot('backup')
-  await click('Chiudi')
-  await click('Gestisci progetto')
-  await label('Nome progetto').fill('Revisione successiva')
-  await click('Rinomina progetto')
-  await until(async () => (await projectName()) === 'Revisione successiva', 5000)
+  await archiveDialog.getByRole('button', { name: 'Close', exact: true }).click()
+  await openProjectPage(original)
+  await page.getByRole('button', { name: 'Rename', exact: true }).click()
+  await label('Project name').fill('Revisione successiva')
+  await page.getByRole('button', { name: 'Rename', exact: true }).click()
+  await page.getByRole('heading', { name: 'Revisione successiva', exact: true }).first().waitFor()
   async function restore() {
-    await click('Ripristina da backup')
+    await click('Restore from backup')
     await os('file', path)
     await os('confirm')
-    await byText('Archivio pronto').waitFor()
+    await page.getByRole('heading', { name: 'Archive ready', exact: true }).waitFor()
     await exit()
     await boot()
-    assert.equal(await projectName(), original)
-    await byText('1892').click()
+    await openLatestRun(original)
+    await right().getByText('1892', { exact: true }).first().click()
     await page.locator('canvas').first().waitFor()
-    await page.getByText('Pagina 2 / 2', { exact: false }).first().waitFor()
-    assert((await page.locator('body').innerText()).includes('1891'))
+    await until(async () => (await page.getByLabel('Current page').inputValue()) === '2', 8000)
+    assert((await right().innerText()).includes('1891'))
     const selected = JSON.parse(readFileSync(join(archive, 'selector.json'), 'utf8')).active
     const recovered = new DatabaseSync(join(archive, selected, 'archive.sqlite'), { readOnly: true })
     try {
@@ -300,17 +343,17 @@ async function verifyBackup() {
     }
     log('restore OK', selected)
   }
-  await click('Archivio')
+  await openDesktopAction('Backup & updates')
   await restore()
   await shot('restore')
   await exportCsv()
-  await click('Archivio')
-  await click('Torna all’archivio precedente')
+  await openDesktopAction('Backup & updates')
+  await page.getByRole('dialog', { name: 'Backup & updates', exact: true }).getByRole('button', { name: 'Open previous archive', exact: true }).click()
   await os('confirm')
-  await byText('Archivio pronto').waitFor()
+  await page.getByRole('heading', { name: 'Archive ready', exact: true }).waitFor()
   await exit()
   await boot()
-  assert.equal(await projectName(), 'Revisione successiva')
+  await page.getByRole('heading', { name: 'Revisione successiva', exact: true }).first().waitFor()
   await exit()
   log('rollback OK')
   const future = new DatabaseSync(dbPath)
@@ -318,7 +361,7 @@ async function verifyBackup() {
   future.close()
   await boot(true, true)
   await shot('recovery')
-  assert.equal(await button('Nuovo progetto').count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'Local archive', exact: true }).count(), 0)
   await restore()
   await exit()
   assert.equal(query('PRAGMA user_version')[0].user_version, 101)
@@ -326,24 +369,24 @@ async function verifyBackup() {
 }
 async function suggestion() {
   const chat = process.env.FREE_TEST_CHAT_MODEL
-  const schema = process.env.FREE_TEST_SCHEMA_MODEL
+  const schemaModel = process.env.FREE_TEST_SCHEMA_MODEL
   assert(
-    chat && schema && new Set([chat, schema, model]).size === 3,
+    chat && schemaModel && new Set([chat, schemaModel, model]).size === 3,
     'Set distinct FREE_TEST_CHAT_MODEL, FREE_TEST_SCHEMA_MODEL and FREE_TEST_MODEL',
   )
   await project()
   await importFile('catalog')
-  await click('Connessioni')
+  await openDesktopAction('Configure models')
   const combo = (name) => page.getByRole('combobox', { name, exact: true })
-  for (const name of [chat, schema]) {
+  for (const name of [chat, schemaModel]) {
     await page.locator('input[name="model"]').fill(name)
-    await click('Salva connessione')
-    await combo('Estrazione').locator('option').filter({ hasText: name }).waitFor({ state: 'attached' })
+    await click('Save connection')
+    await combo('Extraction').locator('option').filter({ hasText: name }).waitFor({ state: 'attached' })
   }
   for (const [role, name] of [
     ['Chat', chat],
-    ['Suggerimento schema', schema],
-    ['Estrazione', model],
+    ['Template suggestions', schemaModel],
+    ['Extraction', model],
   ]) {
     const select = combo(role)
     const id = await select.locator('option').filter({ hasText: name }).getAttribute('value')
@@ -351,29 +394,30 @@ async function suggestion() {
     await until(async () => (await select.inputValue()) === id)
   }
   await shot('roles')
-  await click('Chiudi')
+  await click('Close')
   await page.evaluate(() => (document.documentElement.style.zoom = '136%'))
-  await click('Chat e suggerimenti')
-  await combo('Tipo di schema').selectOption('records')
+  const manyRecords = right().getByRole('button', { name: /Many records per document/i })
+  if (await manyRecords.isVisible()) await manyRecords.click()
+  else await right().getByRole('combobox', { name: 'Record scope' }).selectOption('records')
   for (const [i, [buttonName, target, question]] of [
     [
-      'Invia alla chat',
+      'Ask',
       chat,
-      'Voglio estrarre il codice e l’anno di ciascuna scheda di un catalogo. Quali tipi di campo consigli? Rispondi in una frase.',
+      'I want to extract the code and year of each catalog entry. Which field types do you recommend? Answer in one sentence.',
     ],
     [
-      'Suggerisci schema',
-      schema,
-      'Proponi esattamente due campi per ogni scheda di catalogo, in questo ordine. id di tipo string per il codice della voce, year di tipo integer per l’anno della voce.',
+      'Suggest template',
+      schemaModel,
+      'Propose exactly two fields for each catalog entry, in this order: id of type string for the entry code, year of type integer for the entry year.',
     ],
   ].entries()) {
-    await label('Messaggio').fill(question)
-    await button(buttonName).press('Enter')
-    await button('Conferma invio').waitFor()
-    const consent = await page.getByRole('dialog').innerText()
+    await right().getByRole('textbox', { name: 'Message', exact: true }).fill(question)
+    await right().getByRole('button', { name: buttonName, exact: true }).click()
+    await right().getByRole('button', { name: 'Confirm send', exact: true }).waitFor()
+    const consent = await right().innerText()
     assert(consent.includes(target) && consent.includes('codex://local') && consent.includes(question))
-    await button('Conferma invio').press('Enter')
-    await page.getByRole('log').locator('article').nth(i).waitFor({ timeout: 180000 })
+    await right().getByRole('button', { name: 'Confirm send', exact: true }).click()
+    await right().getByRole('log').locator('article').nth(i).waitFor({ timeout: 180000 })
     const rows = query('SELECT body FROM advice ORDER BY ordinal')
     assert.equal(rows.length, i + 1)
     assert.equal(JSON.parse(rows[i].body).target.model, target)
@@ -381,22 +425,26 @@ async function suggestion() {
     log('T5a', buttonName)
   }
   await shot('proposal')
-  await button('Apri bozza').press('Enter')
-  await page.getByRole('textbox', { name: 'Descrizione', exact: true }).fill('A single catalogue entry')
-  const names = page.getByLabel('Nome campo', { exact: true })
-  assert.deepEqual(await names.evaluateAll((nodes) => nodes.map((i) => i.value)), ['id', 'year'])
+  await right().getByRole('button', { name: 'Open draft', exact: true }).click()
+  const editor = page.getByRole('dialog', { name: 'Template', exact: true })
+  await editor.waitFor()
+  await editor.getByRole('textbox', { name: 'Description', exact: true }).fill('A single catalogue entry')
+  await editor.getByRole('listitem', { name: 'id', exact: true }).waitFor()
+  await editor.getByRole('listitem', { name: 'year', exact: true }).waitFor()
   await shot('draft')
-  await button('Salva schema').press('Enter')
-  await byText('Bozza').waitFor()
-  assert.equal(await button('Approva schema').count(), 0)
-  assert(await button('Estrai').isDisabled())
-  await button('Prova schema').press('Enter')
-  await button('Conferma invio').waitFor()
-  assert((await page.getByRole('dialog').innerText()).includes(model))
-  await button('Conferma invio').press('Enter')
-  await button('Approva schema').waitFor({ timeout: 200000 })
+  await editor.getByRole('button', { name: 'Save template', exact: true }).click()
+  await editor.waitFor({ state: 'hidden' })
+  await right().getByText('Draft', { exact: true }).waitFor()
+  assert.equal(await right().getByRole('button', { name: 'Approve template', exact: true }).count(), 0)
+  assert(await right().getByRole('button', { name: 'Run extraction', exact: true }).isDisabled())
+  await right().getByRole('button', { name: 'Try template', exact: true }).click()
+  const confirmDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
+  await confirmDialog.waitFor()
+  assert((await confirmDialog.innerText()).includes(model))
+  await confirmDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
+  await right().getByRole('button', { name: 'Approve template', exact: true }).waitFor({ timeout: 200000 })
   assert.equal(latest().state, 'complete')
-  await button('Approva schema').press('Enter')
+  await right().getByRole('button', { name: 'Approve template', exact: true }).click()
   await until(() => query('SELECT approved FROM schema_revision')[0].approved === 1)
   log('T5a approved sample', latest().version)
   await clickEvidence()
@@ -404,18 +452,16 @@ async function suggestion() {
   renameSync(join(root, 'catalog.pdf'), join(root, 'catalog.pdf.moved'))
   await boot(true)
   await page.evaluate(() => (document.documentElement.style.zoom = '136%'))
-  await byText('1891').waitFor()
+  await openLatestRun('Collezione cartografica')
+  await right().getByText('1891', { exact: true }).first().waitFor()
   await clickEvidence()
-  await button('Correggi').press('Enter')
-  await label('Nuovo valore').fill('1892')
-  await button('Salva correzione').press('Enter')
-  await byText('1892').waitFor()
+  await correctYear('1892')
   await shot('corrected')
   await exportCsv()
   for (const format of ['xlsx', 'json']) {
     const file = join(root, 'FREE.' + format)
-    await combo('Formato').selectOption(format)
-    await button('Esporta').press('Enter')
+    await right().getByRole('combobox', { name: 'Format', exact: true }).selectOption(format)
+    await click('Export')
     await os('file', file)
     await until(() => existsSync(file))
   }
@@ -429,11 +475,9 @@ async function suggestion() {
   const book = unzipSync(readFileSync(join(root, 'FREE.xlsx')))
   assert.match(strFromU8(book['xl/worksheets/sheet1.xml']), /<v>1892<\/v>/)
   assert.match(strFromU8(book['xl/worksheets/sheet3.xml']), /<v>1891<\/v>/)
-  await click('Schema')
-  await click('Chat e suggerimenti')
-  await button('Apri bozza').waitFor()
-  assert.equal(await page.getByRole('log').locator('article').count(), 2)
-  await click('Chiudi')
+  await right().getByRole('button', { name: 'Back to chat', exact: true }).click()
+  await right().getByRole('button', { name: 'Open draft', exact: true }).waitFor()
+  assert.equal(await right().getByRole('log').locator('article').count(), 2)
   await exit()
   log('T5a corrected and exported', report.version, report.revision)
 }
@@ -443,7 +487,7 @@ async function main() {
   await shot('start')
   if (mode === 'advice') return suggestion()
   if (mode === 'notray') {
-    const configure = button('Configura Codex')
+    const configure = button('Configure Codex')
     await configure.focus()
     await page.keyboard.press('Enter')
     assert.equal(await page.locator('select[name="provider"]').inputValue(), 'codex-cli')
@@ -453,18 +497,19 @@ async function main() {
     assert.equal(query('SELECT * FROM connection').length, 0)
     assert.match(await os('notray'), /visible=True minimized=True/)
     await restoreWindow()
-    await click('Archivio')
-    await byText('Rapporto locale').click()
-    await click('Genera rapporto')
-    const report = await label('Rapporto locale').inputValue()
-    assert.match(report, /^FREE [0-9.]+\nSistema win32 x64\n/)
-    assert.match(report, /Archivio pronto\nSchema 2\n/)
+    await openDesktopAction('Backup & updates')
+    const archiveDialog = page.getByRole('dialog', { name: 'Backup & updates', exact: true })
+    await archiveDialog.locator('summary').filter({ hasText: 'Local report' }).click()
+    await archiveDialog.getByRole('button', { name: 'Generate report', exact: true }).click()
+    const report = await archiveDialog.getByRole('textbox', { name: 'Local report', exact: true }).inputValue()
+    assert.match(report, /^FREE [0-9.]+\nSystem win32 x64\n/)
+    assert.match(report, /Archive ready\nSchema 2\n/)
     assert(!report.includes(root))
-    await byText('Aggiornamenti').click()
-    await click('Verifica aggiornamenti')
-    await page.getByText('Gli aggiornamenti non sono configurati', { exact: false }).waitFor()
-    assert.equal(await page.getByRole('button', { name: /Scarica e installa/ }).count(), 0)
-    await click('Chiudi')
+    await archiveDialog.locator('summary').filter({ hasText: 'Updates' }).click()
+    await archiveDialog.getByRole('button', { name: 'Check for updates', exact: true }).click()
+    await archiveDialog.getByText('Updates are not configured', { exact: false }).waitFor()
+    assert.equal(await archiveDialog.getByRole('button', { name: /Download and install/ }).count(), 0)
+    await archiveDialog.getByRole('button', { name: 'Close', exact: true }).click()
     await exit()
     return
   }
@@ -475,13 +520,13 @@ async function main() {
     const id = latest().id
     assert.match(await os('close'), /visible=False/)
     await restoreWindow()
-    await click('Esci')
+    await openDesktopAction('Quit FREE')
     await os('cancel')
     await wait(400)
     assert(child.exitCode === null)
     log('T7 cancelled exit', latest())
     const ids = await owned()
-    await click('Esci')
+    await openDesktopAction('Quit FREE')
     await os('confirm')
     assert.equal(await Promise.race([closed, wait(70000).then(() => -2)]), 0)
     await browser.close().catch(() => {})
@@ -497,7 +542,7 @@ async function main() {
   await project()
   await importFile('article')
   await schema(true)
-  await byText('Atlante').waitFor({ timeout: 110000 })
+  await right().getByText('Atlante', { exact: true }).first().waitFor({ timeout: 110000 })
   log('T1 Article', latest())
   await shot('article')
   await importFile('catalog')
@@ -514,35 +559,36 @@ async function main() {
   child = null
   await gone(ids)
   await boot(true)
-  await button('Riprendi').waitFor()
+  await openLatestRun('Collezione cartografica')
+  await right().getByRole('button', { name: 'Resume', exact: true }).waitFor()
   assert.equal(latest().state, 'interrupted')
   log('T3 recovered', latest())
-  await click('Connessioni')
+  await openDesktopAction('Configure models')
   await page
-    .locator('select')
-    .filter({ has: page.locator('option[value="openai-compatible"]') })
-    .first()
+    .locator('select[name="provider"]')
     .selectOption('openai-compatible')
   await page.locator('input[name="model"]').fill('forbidden')
   await page.locator('input[name="url"]').fill(url)
-  await click('Salva connessione')
+  await click('Save connection')
   await page
     .getByText(/forbidden/)
     .first()
     .waitFor({ state: 'attached' })
-  await click('Chiudi')
-  await click('Riprendi')
-  await button('Conferma invio').waitFor()
+  await click('Close')
+  await right().getByRole('button', { name: 'Resume', exact: true }).click()
+  const confirmDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
+  await confirmDialog.waitFor()
   await shot('resume')
-  assert((await page.locator('body').innerText()).includes(model))
-  const accept = page.getByRole('checkbox', { name: /Accetto il possibile/ })
+  assert((await confirmDialog.innerText()).includes(model))
+  const accept = confirmDialog.locator('input[type="checkbox"][required]')
+  const sendBtn = confirmDialog.getByRole('button', { name: 'Confirm send', exact: true })
   if (await accept.count()) {
-    await click('Conferma invio')
+    assert(await sendBtn.isDisabled())
     assert.equal(latest().state, 'interrupted')
     await accept.check()
   }
   const previous = latest().version
-  await click('Conferma invio')
+  await sendBtn.click()
   await until(() => latest().state === 'failed', 55000)
   assert.equal(latest().id, catalog)
   assert.equal(latest().error, 'credential_rejected')
@@ -552,26 +598,25 @@ async function main() {
   await shot('signed-out')
   await exit()
   await boot()
-  await click('Riprendi')
-  await button('Conferma invio').waitFor()
-  const pending = page.getByRole('checkbox', { name: /Accetto il possibile/ })
+  await openLatestRun('Collezione cartografica')
+  await right().getByRole('button', { name: 'Resume', exact: true }).click()
+  await confirmDialog.waitFor()
+  const pending = confirmDialog.locator('input[type="checkbox"][required]')
   if (await pending.count()) await pending.check()
-  await click('Conferma invio')
-  await byText('1891').waitFor({ timeout: 140000 })
+  await confirmDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
+  await right().getByText('1891', { exact: true }).first().waitFor({ timeout: 140000 })
   log('T1 Catalog', latest())
   assert.equal(latest().id, catalog)
   assert.equal(latest().state, 'complete')
   await clickEvidence()
-  await click('Correggi')
-  await label('Nuovo valore').fill('1892')
-  await click('Salva correzione')
-  await byText('1892').waitFor()
+  await correctYear('1892')
   await shot('correction')
   await exit()
   for (const name of ['article', 'catalog']) renameSync(join(root, name + '.pdf'), join(root, name + '.pdf.moved'))
   await boot()
-  await byText('1892').waitFor()
-  await byText('1892').click()
+  await openLatestRun('Collezione cartografica')
+  await right().getByText('1892', { exact: true }).first().waitFor()
+  await right().getByText('1892', { exact: true }).first().click()
   await page.locator('canvas').first().waitFor()
   await wait(500)
   await shot('reopened')

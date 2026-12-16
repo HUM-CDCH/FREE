@@ -20,18 +20,18 @@ Studio and Desktop compile the same React views. The local build includes fonts
 and assets for offline use. The Studio development packages are build inputs only.
 
 Choose **Create your first project** to begin locally, or **Configure Codex** to open
-the connection settings. Import a PDF and create an Article or Unified Catalog schema.
+the connection settings. Import a PDF and create an Article or Unified Catalog template.
 Select a connection before testing a sample. Choose a model ID available to
 your provider. Codex uses the signed-in local CLI. Sign in with
-`codex login` if necessary. **Connessioni** also accepts OpenAI and an
+`codex login` if necessary. **Configure models** also accepts OpenAI and an
 OpenAI-compatible Chat Completions endpoint with a manual model ID. Use HTTPS
 for a remote key. The server must support structured JSON, token usage and the
 requested model ID. There is no model discovery or tokenizer endpoint requirement.
-Set the three role selectors separately or select **Usa per tutto**.
+Set the three role selectors separately or select **Use for all**.
 
-Keys are session-only by default. **Ricorda** uses the OS keychain and is
+Keys are session-only by default. **Remember in system keychain** uses the OS keychain and is
 disabled when persistent storage is unavailable. Re-enter a session key for
-the same saved destination after restart. **Dimentica** revokes the connection.
+the same saved destination after restart. **Forget** revokes the connection.
 The connection test sends “Title: Atlante” and a random challenge in the output
 schema. It verifies a real save and readback using an isolated in-memory SQLite
 database. This test precedes every extraction, including a resumed one.
@@ -39,17 +39,17 @@ Check the model, endpoint, document names and schema before confirming.
 A remote model receives extracted text and source excerpts. Provider fees can
 apply. FREE will ask before repeating an unanswered extraction call after a crash.
 
-## Schemas and review
+## Templates and review
 
-Use **Nuovo schema** for a manual definition or **Chat e suggerimenti** to
+Use **Create template** for a manual definition or **Project chat** to
 request advice. Each message has a separate preview. The selected provider
-receives only the approved message and instructions. **Riprendi messaggio**
+receives only the approved message and instructions. **Reuse message**
 copies the chosen exchange into the draft. The local history belongs to the
 project. Delete the project to remove the history from the active archive.
 
-**Apri bozza** loads a proposal into the editor. Edits to a saved schema create
-a new revision. Run **Prova schema** on one PDF. Check the sample and choose
-**Approva schema** to enable the full extraction or a batch. A completed
+**Open draft** loads a proposal into the editor. Edits to a saved template create
+a new revision. Run **Try template** on one PDF. Check the sample and choose
+**Approve template** to enable the full extraction or a batch. A completed
 Catalog sample can contain zero entries.
 
 Select a value or a cell to inspect the supporting passage. Only a literal
@@ -65,9 +65,9 @@ Open the results and decisions header to read or export an earlier version.
 
 ## PDF models and offline work
 
-Open **Modelli PDF** in a project. **Prepara layout** offers
+Open **PDF models** in a project. **Download Layout** offers
 [Heron](https://huggingface.co/docling-project/docling-layout-heron-101)
-(307 MB). **Prepara OCR** offers
+(307 MB). **Download OCR** offers
 [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
 (5.38 GB). Check the source, revision and size, then confirm each download.
 Repeat that action to resume an interrupted transfer. FREE verifies SHA-256
@@ -75,13 +75,13 @@ against the bundled list before using these files. Weights live beside the
 archive, outside backups. A compatible existing Docling or Hugging Face cache
 also works. The reader itself runs offline.
 
-Select **OCR locale** for scans. If it is off, FREE identifies unread pages.
-Choose **Rileggi con OCR** to create a new source revision. Earlier jobs keep
-their own PDF and evidence. **Dettagli lettura** shows the recorded model,
+Select **Local OCR** for scans. If it is off, FREE identifies unread pages.
+Choose **Read with OCR** to create a new source revision. Earlier jobs keep
+their own PDF and evidence. **PDF reading details** shows the recorded model,
 version, device and reason for CPU fallback. A compatible accelerator is used
 only if the installed runtime supports it.
 
-**Prepara CUDA** appears only on Windows and Linux x64 builds that include
+**Download CUDA** appears only on Windows and Linux x64 builds that include
 a verified offer. Confirm the download after checking both the compressed
 and installed sizes. FREE checks the files and tests the device before use.
 If installation fails, CPU reading remains available. Check free space and
@@ -91,21 +91,20 @@ the verified ZIP and the partial files left by a crash.
 FREE stores an independent PDF copy. Reading, reviewing and exporting existing
 results need no weights or network. For offline extraction, supply a local
 OpenAI-compatible model and select its loopback endpoint. No extraction model
-is bundled. Choose **Estrai tutti i PDF** after approving the schema. Each
+is bundled. Choose **Run all PDFs** after approving the template. Each
 document has independent pause, stop and resume controls. Pause waits for
-pending answers. Stop is permanent. Use **Esci** to suspend active work and
+pending answers. Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend active work and
 close the application.
 
 ## Backups and recovery
 
-Choose **Archivio** when work is idle. Save a backup to a protected folder
+Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder
 outside the live archive. A backup includes the PDFs, source revisions, jobs
 and decisions, plus local conversations, in plain text. Saved jobs retain their model
 and destination for provenance. Credentials and reusable connections are excluded.
 SHA-256 checks detect damage. Only open backups from a trusted source.
 
-Restoring makes a new copy. Exit and restart to open it. **Torna all’archivio
-precedente** switches back after another restart. Changes to the two copies
+Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies
 remain separate. Suspended work requires explicit resumption. After a restore,
 configure a connection and explicitly select it when resuming. An incompatible
 archive stays locked against writes. You can restore a verified backup from
