@@ -4,14 +4,14 @@ const states = ['queued', 'running', 'interrupted', 'paused', 'stopped', 'comple
 const counts = states.map(s => `count(*) FILTER (WHERE state COLLATE BINARY = ?) AS ${s}`)
 
 export function report(db: DatabaseSync | undefined, status: { restart: boolean; error?: string }): string {
-  const system = 'Sistema ' + process.platform + ' ' + process.arch +
-    '\nNode ' + process.versions.node + ' · SQLite ' + process.versions.sqlite + '\nArchivio '
-  if (status.restart) return system + 'riavvio'
-  const recovery = system + 'recupero'
+  const system = 'System ' + process.platform + ' ' + process.arch +
+    '\nNode ' + process.versions.node + ' · SQLite ' + process.versions.sqlite + '\nArchive '
+  if (status.restart) return system + 'restart'
+  const recovery = system + 'recovery'
   if (!db) {
     const code = status.error
     return code && ['unsupported_version', 'migration_failed', 'invalid_archive'].includes(code)
-      ? recovery + '\nErrore ' + code : recovery
+      ? recovery + '\nError ' + code : recovery
   }
 
   try {
@@ -22,7 +22,7 @@ export function report(db: DatabaseSync | undefined, status: { restart: boolean;
     if (!values.every((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)) return recovery
     const [version, ...jobs] = values
     if (jobs.reduce((sum, n) => sum + n, 0) !== row?.total) return recovery
-    return [system + 'pronto', 'Schema ' + version, 'Lavori', ...states.map((s, i) => s + ' ' + jobs[i])].join('\n')
+    return [system + 'ready', 'Schema ' + version, 'Jobs', ...states.map((s, i) => s + ' ' + jobs[i])].join('\n')
   } catch {
     return recovery
   }

@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Button } from '../../studio/src/ui'
 import { call } from './native.ts'
 
 export default function Report() {
@@ -10,14 +11,15 @@ export default function Report() {
     catch { show({ failed: true }) }
   }
 
-  return <details>
-    <summary>Rapporto locale</summary>
-    <div className="connection">
-      <p>FREE non invia il rapporto. Controlla il testo e copialo solo se vuoi condividerlo con l’assistenza.</p>
-      <button disabled={busy} onClick={generate}>Genera rapporto</button>
-      {busy && <p role="status">Preparazione del rapporto…</p>}
-      {failed && <p role="alert" className="warning">Impossibile generare il rapporto. Riprova.</p>}
-      {text && <textarea aria-label="Rapporto locale" readOnly spellCheck={false} rows={8} style={{ height: 'auto' }} value={text}/>}
+  return <details className="rounded-md border border-line p-3">
+    <summary className="cursor-pointer font-semibold text-ink">Local report</summary>
+    <div className="mt-2 space-y-2">
+      <p>FREE keeps the report on this device. Review it and copy it only if you choose to share it with support.</p>
+      <Button disabled={busy} onClick={generate}>Generate report</Button>
+      {busy && <p role="status">Preparing report…</p>}
+      {failed && <p role="alert" className="text-danger">Could not generate the report. Try again.</p>}
+      {text && <textarea aria-label="Local report" className="block w-full rounded-control border border-line bg-canvas p-2 font-mono text-compact text-ink"
+        readOnly spellCheck={false} rows={8} value={text}/>}
     </div>
   </details>
 }

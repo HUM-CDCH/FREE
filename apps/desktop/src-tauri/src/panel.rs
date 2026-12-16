@@ -14,11 +14,11 @@ pub async fn manage(app: &AppHandle, bridge: &Bridge, method: &str) -> Result<Va
     let confirm = |action: &str, message: String| {
         app.dialog()
             .message(message)
-            .title("Archivio di FREE")
+            .title("FREE archive")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(
                 action.into(),
-                "Annulla".into(),
+                "Cancel".into(),
             ))
             .blocking_show()
     };
@@ -27,9 +27,9 @@ pub async fn manage(app: &AppHandle, bridge: &Bridge, method: &str) -> Result<Va
         "backup" | "restore" => {
             let saving = method == "backup";
             let title = if saving {
-                "Scegli dove creare il backup di FREE"
+                "Choose where to create the FREE backup"
             } else {
-                "Scegli la cartella del backup di FREE"
+                "Choose the FREE backup folder"
             };
             let Some(chosen) = app.dialog().file().set_title(title).blocking_pick_folder() else {
                 return Ok(Value::Bool(false));
@@ -60,22 +60,22 @@ pub async fn manage(app: &AppHandle, bridge: &Bridge, method: &str) -> Result<Va
                     .and_then(|t| t.elapsed().ok())
                     .map(|age| {
                         let minutes = age.as_secs() / 60;
-                        format!("La cartella risulta creata circa {} g {} h {} min fa. La data potrebbe riferirsi a una copia.",
+                        format!("Folder created about {} d {} h {} min ago. This may be the date of a copy.",
                             minutes / 1440, minutes / 60 % 24, minutes % 60)
                     })
-                    .unwrap_or_else(|| "Il file system non indica quando è stata creata la cartella.".into());
+                    .unwrap_or_else(|| "The folder creation date is unavailable.".into());
                 let message = format!(
-                    "{label}\n{date}\n\nFREE conserverà l’archivio attuale e aprirà la copia al prossimo avvio. La copia esclude le modifiche successive al backup e le credenziali."
+                    "{label}\n{date}\n\nFREE will keep the current archive and open a separate copy on restart. The copy excludes credentials and changes made after the backup."
                 );
-                if !confirm("Ripristina", message) {
+                if !confirm("Restore", message) {
                     return Ok(Value::Bool(false));
                 }
                 json!({ "source": folder })
             }
         }
         "rollback" => {
-            if !confirm("Torna all’archivio precedente",
-                "Al prossimo avvio FREE aprirà l’archivio precedente. L’archivio attuale e le sue modifiche resteranno separati.".into())
+            if !confirm("Open previous archive",
+                "FREE will open the previous archive on restart. Your current archive and its changes will stay separate.".into())
             {
                 return Ok(Value::Bool(false));
             }

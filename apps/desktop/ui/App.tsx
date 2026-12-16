@@ -300,7 +300,7 @@ export default function App() {
   }, [projectId, revision, busy])
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }}/>
-  if (archive?.recovery || archive?.restart) return <div className="local-controls grid h-dvh">{panel}</div>
+  if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="grid h-dvh place-content-center text-secondary"><p>{error || 'Opening archive…'}</p>{error && <button onClick={() => update(v => v + 1)}>Retry</button>}</main>
   const project = data.projects.find(p => p.id === projectId)
   const select = (source = '', job = '') => {
@@ -337,7 +337,7 @@ export default function App() {
       {busy || error || notice}
       {!busy && <button aria-label="Dismiss" className="ml-3 cursor-pointer" onClick={() => {setError('');setNotice('')}}>×</button>}
     </div>}
-    {dialog === 'archive' && <div className="local-controls">{panel}</div>}
+    {dialog === 'archive' && panel}
     {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections/></Dialog>}
   </Session.Provider>
 }

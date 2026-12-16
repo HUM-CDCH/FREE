@@ -25,9 +25,9 @@ struct WindowState {
 }
 
 fn tray(app: &AppHandle, icon: &tauri::image::Image<'_>) -> tauri::Result<MenuItem<Wry>> {
-    let label = MenuItem::new(app, "Pronto", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "free-open", "Apri FREE", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "free-exit", "Esci", true, None::<&str>)?;
+    let label = MenuItem::new(app, "Ready", false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "free-open", "Open FREE", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "free-exit", "Quit FREE", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&label, &open, &quit])?;
     // Tauri registers the tray in its resource table, so only the mutable label is needed here.
     TrayIconBuilder::with_id(TRAY_NAME)
@@ -160,7 +160,7 @@ pub fn close(app: &AppHandle) {
 pub fn status(app: &AppHandle, active: bool) {
     let state = app.state::<WindowState>();
     let Some(label) = &state.label else { return };
-    let text = if active { "In elaborazione" } else { "Pronto" };
+    let text = if active { "Processing" } else { "Ready" };
     if state.active.load(SeqCst) != active && label.set_text(text).is_ok() {
         state.active.store(active, SeqCst);
     }
@@ -196,7 +196,7 @@ fn confirm(app: &AppHandle, title: &str, message: &str, action: &str) -> bool {
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             action.into(),
-            "Annulla".into(),
+            "Cancel".into(),
         ))
         .blocking_show()
 }
@@ -240,9 +240,9 @@ pub async fn upgrade(app: &AppHandle, expected: &str) -> Result<(), String> {
         let bridge = app.state::<Bridge>();
         let ask = || confirm(
             &app,
-            "Aggiornare FREE?",
-            "Ci sono lavori in corso. FREE salverà i progressi e sospenderà i lavori prima di installare l’aggiornamento.",
-            "Salva e aggiorna",
+            "Update FREE?",
+            "Work is in progress. FREE will save your progress and pause active jobs before installing the update.",
+            "Save and update",
         );
         let install = || release.install(&bytes).map_err(|_| "update_failed".into());
         async_runtime::block_on(apply(phase, &bridge, ask, install))?;
@@ -273,23 +273,23 @@ pub fn exit(app: &AppHandle) {
         let result = async_runtime::block_on(drain(&bridge, || {
             confirm(
                 &app,
-                "Uscire da FREE?",
-                "Ci sono lavori in corso. FREE salverà i progressi e sospenderà i lavori prima di uscire.",
-                "Salva ed esci",
+                "Quit FREE?",
+                "Work is in progress. FREE will save your progress and pause active jobs before quitting.",
+                "Save and quit",
             )
         }));
         let quit = match result {
             Ok(saved) => saved,
             Err(error) if error == "service_unavailable" => confirm(
                 &app,
-                "Uscire da FREE?",
-                "Il servizio locale non risponde. I progressi non salvati potrebbero andare persi.",
-                "Esci comunque",
+                "Quit FREE?",
+                "The local service is not responding. You may lose unsaved progress.",
+                "Quit anyway",
             ),
             Err(_) => {
                 show(&app);
-                app.dialog().message("Impossibile salvare i progressi. FREE rimane aperto. Controlla lo spazio disponibile e riprova.")
-                    .title("Uscita annullata")
+                app.dialog().message("FREE could not save your progress and will stay open. Check available disk space and try again.")
+                    .title("Quit cancelled")
                     .kind(MessageDialogKind::Error)
                     .blocking_show();
                 false
