@@ -319,31 +319,31 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
           {isRevisionChange(change) && <RevisionDiffPills change={change} />}
           {!isDiff && (
             <button type="button" data-row-pill className={PILL_BUTTON}
-              title={`Type: ${typeWords} — click to edit`} disabled={editDisabled || readOnly} onClick={onEdit}>
+              title={`Type: ${typeWords}${readOnly ? '' : ' — click to edit'}`} disabled={editDisabled || readOnly} onClick={onEdit}>
               <Pill tone="neutral" size="compact" className={PILL_FIT}><span className="truncate">{typeWords}</span></Pill>
             </button>
           )}
           {node.recordIdentity && (
-            isDiff ? (
+            isDiff || readOnly ? (
               <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries when a document holds many records)">
                 Record ID
               </Pill>
             ) : (
               <button type="button" data-row-pill className={PILL_BUTTON}
                 title="Identifies each record (merges repeated entries when a document holds many records) — click to edit"
-                disabled={editDisabled || readOnly} onClick={onEdit}>
+                disabled={editDisabled} onClick={onEdit}>
                 <Pill tone="accent" size="compact">Record ID</Pill>
               </button>
             )
           )}
-          {node.allowedValues && (isDiff ? (
+          {node.allowedValues && (isDiff || readOnly ? (
             // A proposal row still shows the closed set it carries; it is reviewed, not edited, here.
             <Pill outline size="compact" className="shrink-0" title={`Allowed values: ${node.allowedValues.join(', ')}`}>
               {valuesWords}
             </Pill>
           ) : (
             <button type="button" data-row-pill className={PILL_BUTTON}
-              title={`Allowed values — click to edit: ${node.allowedValues.join(', ')}`} disabled={editDisabled || readOnly} onClick={onEditValues ?? onEdit}>
+              title={`Allowed values — click to edit: ${node.allowedValues.join(', ')}`} disabled={editDisabled} onClick={onEditValues ?? onEdit}>
               <Pill outline size="compact">{valuesWords}</Pill>
             </button>
           ))}

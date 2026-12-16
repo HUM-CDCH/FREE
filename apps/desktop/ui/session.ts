@@ -49,3 +49,8 @@ export function jobStatus({ state, intent }: JobSummary) {
   if (state === 'queued' && intent !== 'RUN') return intent === 'PAUSE' ? 'PAUSED' : 'STOPPED'
   return states[state]
 }
+
+export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
+  const target = data.roles[role]
+  if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target
+}

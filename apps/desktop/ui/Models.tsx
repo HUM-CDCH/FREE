@@ -2,7 +2,6 @@ import { useState } from 'react'
 import { call } from './native.ts'
 import { useSession } from './session.ts'
 import { models } from '../src/models.ts'
-import type { WorkspaceState } from '../src/workspace.ts'
 
 const kinds = ['layout', 'ocr'] as const
 type Kind = typeof kinds[number] | 'cuda'
@@ -80,29 +79,4 @@ export default function Models() {
     </div>}
     <small>Se il download si interrompe, scegli di nuovo «Prepara» per riprenderlo.</small>
   </section>
-}
-
-const reasons: Record<string, string> = {
-  cpu_only: 'CPU selezionata, nessuna GPU compatibile disponibile',
-  unsupported_device: 'Dispositivo non supportato, lettura su CPU',
-  gpu_oom: 'Memoria GPU insufficiente, lettura ripetuta su CPU',
-}
-
-export function Details({ info }: { info: WorkspaceState['sources'][number]['info'] }) {
-  return <details>
-    <summary>Dettagli lettura</summary>
-    {!info.layout && !info.ocr && <small>Dettagli non disponibili per questa lettura.</small>}
-    {kinds.map(kind => {
-      const phase = info[kind]
-      return phase && <section key={kind} className="connection">
-        <div className="row">
-          <strong>{labels[kind]}</strong>
-          {phase.device && <span className="badge">{phase.device}</span>}
-        </div>
-        <span>{phase.model}</span>
-        {phase.version && <small>Versione {phase.version}</small>}
-        {phase.fallback && <small>{Object.hasOwn(reasons, phase.fallback) ? reasons[phase.fallback] : phase.fallback}</small>}
-      </section>
-    })}
-  </details>
 }

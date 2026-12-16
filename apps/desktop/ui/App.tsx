@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import Inspector from './Inspector.tsx'
-import { strategyOf, type SavedSchemaDefinition } from 'extraction/schema'
+import type { SavedSchemaDefinition } from 'extraction/schema'
 import Advice from './Advice.tsx'
-import Models, { Details } from './Models.tsx'
+import Models from './Models.tsx'
 import Editor from './Editor.tsx'
-import { fieldTypeWords } from '../../studio/src/fieldTypeWords'
+import Template from './Template.tsx'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
@@ -13,7 +13,7 @@ import Connections, { providers } from './Connections.tsx'
 import Archive, { showModal, type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, jobStatus, explain, type Work } from './session.ts'
+import { Session, useSession, destination, jobStatus, explain, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { Button, ModalDialog } from '../../studio/src/ui'
 import Shell from './Shell.tsx'
@@ -57,8 +57,8 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   select: (source: string, job?: string) => void
   onHome: () => void
 }) {
-  const { data, busy, error, work, connect } = useSession()
-  const { jobs, schemas, sources, roles, preparation } = data
+  const { data, busy, error, work } = useSession()
+  const { jobs, schemas, sources, preparation } = data
   const [panel, setPanel] = useState<'chat' | 'schema' | 'results' | 'history'>('chat')
   const view = jobId ? 'results' : panel
   const [schemaId, setSchema] = useState('')
@@ -83,7 +83,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   }
   const jobSchema = schemas.find(s => s.id === job?.inputs.schemaRevisionId)
   const pdfId = view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
-  const target = roles.extract
+  const target = destination(data, 'extract')
   function selectJob(j: JobSummary) {
     const current = sources.find(s => s.documentId === j.documentId)
     if (!current) return
@@ -129,7 +129,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
     <Button size="sm" onClick={() => work('Approving…', () => call('approveSchema', { id }))}>Approve template</Button> :
     <small>Try this draft on a PDF before approving it.</small>
   const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !['complete','stopped'].includes(j.state))
-  const blocked = !source || unavailable(source.id)
+  const blocked = !source || !definition?.recordScope || unavailable(source.id)
   function reprocess(id: string, useOcr: boolean) {
     work('Reading PDF…', async () => {
       await call('weights', { ocr: useOcr })
@@ -139,23 +139,9 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
     })
   }
   const advice = <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
-  const template = <>
-        <div className="row"><h2>Schema</h2><button onClick={() => open('new')}>Nuovo schema</button></div>
-        <div className="actions">
-          {!sourceId && <button onClick={() => open('chat')}>Project chat</button>}
-          {definition && <button onClick={() => open(definition)}>Modifica schema</button>}
-        </div>
-        {schema && definition ? <>
-          <select aria-label="Schema" value={schema.id} onChange={e => setSchema(e.target.value)}>
-            {schemas.map((s, i) => <option key={s.id} value={s.id}>v{i + 1} · {(s.definition as SavedSchemaDefinition).recordDescription}</option>)}
-          </select>
-          <div className="row"><h3>{definition.recordScope && strategyOf(definition.recordScope) === 'ARTICLE' ? 'Article' : 'Catalog'}</h3>
-            <span className="badge">{schema.approved ? 'Approvato' : 'Bozza'}</span></div>
-          <p>{definition.recordDescription}</p>
-          <div>{definition.schemaNodes.map(n => <div key={n.id} className="row field-summary"><span>{n.name}</span><small>{fieldTypeWords(n)}</small></div>)}</div>
-          {!schema.approved && approve(schema.id)}
-        </> : <p>Definisci i campi da estrarre. Scegli Article per un singolo oggetto o Catalog per una raccolta di schede.</p>}
-  </>
+  const template = <Template schema={schema} source={source} select={setSchema} create={() => open('new')}
+    edit={open} chat={() => sourceId ? show('chat') : open('chat')} approve={approve}
+    admit={admit} reprocess={reprocess} unavailable={unavailable}/>
   function runs(entries: JobSummary[]) {
     return (
         <nav aria-label="Extractions" className="mt-3 divide-y divide-line">
@@ -181,7 +167,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
           <Button size="sm" onClick={() => open('models')}>PDF models{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}</Button>
         </div>
       }
-      templates={<div className="local-controls"><section className="stack setup">{template}</section></div>}
+      templates={template}
       runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
       {pdfId && <Pdf key={pdfId} id={pdfId} page={mark?.page} boxes={mark?.boxes}/>}
@@ -190,24 +176,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
           projectName={data.projects.find(p => p.id === projectId)!.name}
           view={view} onView={show} schema={schema} job={job}
           chat={<div className="flex h-full min-h-0 flex-col">{advice}</div>}
-          template={<div className="local-controls h-full overflow-y-auto">
-          <section className="stack setup">
-            {template}
-        <hr/>
-        <h3>Modello di estrazione</h3>
-        <button className="endpoint" onClick={connect}>{target ? <><strong>{target.model}</strong><small>{target.baseUrl}</small></> : 'Configura una connessione'}</button>
-        {source && <Details info={source.info}/>}
-        {source && !!source.info.incompletePages.length && <div className="stack warning">Pagine incomplete · {source.info.incompletePages.join(', ')}
-          <button onClick={() => reprocess(source.id, true)}>Rileggi con OCR</button>
-        </div>}
-        {source && unavailable(source.id) && <p>Riprendi o ferma l’estrazione aperta per questo PDF.</p>}
-        <div className="pair">
-          <button disabled={!!busy || !schema || !target || blocked} onClick={() => admit('sample')}>Prova schema</button>
-          <button className="primary" disabled={!!busy || !schema?.approved || !target || blocked} onClick={() => admit('single')}>Estrai</button>
-        </div>
-        {sources.length > 1 && schema?.approved && <button disabled={!!busy || !target || sources.some(s => unavailable(s.id))} onClick={() => admit('batch')}>Estrai tutti i PDF ({sources.length})</button>}
-          </section>
-          </div>}
+          template={template}
           results={job ? <div className="flex h-full min-h-0 flex-col">
             <section aria-label="Extraction" className="max-h-[36%] shrink-0 overflow-y-auto border-b border-line px-3.5 py-2 text-compact text-ink-muted">
               <div className="flex items-center justify-between gap-2">

@@ -10,7 +10,7 @@ import RecordScopeSelect from '../../studio/src/RecordScopeSelect'
 import { providers } from './Connections.tsx'
 import { Button } from '../../studio/src/ui'
 import { call } from './native.ts'
-import { useSession } from './session.ts'
+import { destination, useSession } from './session.ts'
 
 type Props = { projectId: string; scope: Turn['scope']; edit: (definition: SavedSchemaDefinition) => void }
 type Request = Pick<Turn, 'projectId' | 'role' | 'scope' | 'question' | 'target'>
@@ -45,14 +45,9 @@ function ProjectChat({ projectId, scope: initial, edit }: Props) {
     else if (log.current) log.current.scrollTop = log.current.scrollHeight
   }, [history, preview])
 
-  function destination(role: Turn['role']) {
-    const target = data.roles[role]
-    if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target
-  }
-
   if (preview) {
     const { target, role } = preview
-    const changed = JSON.stringify(destination(role)) !== JSON.stringify(target)
+    const changed = JSON.stringify(destination(data, role)) !== JSON.stringify(target)
     return (
       <ChatDrawer key="review" open fill title="Review before sending" composer={null} bar={
         <ChatStep title={role === 'chat' ? 'Chat' : 'Template suggestion'} busy={!!busy}
@@ -87,10 +82,10 @@ function ProjectChat({ projectId, scope: initial, edit }: Props) {
 
   const question = text.trim()
   const tooLong = question.length > 12_000
-  const chat = destination('chat'), schema = destination('schema')
+  const chat = destination(data, 'chat'), schema = destination(data, 'schema')
   const ready = !!history && !!question && !tooLong && !busy
   function stage(role: Turn['role']) {
-    const target = destination(role)
+    const target = destination(data, role)
     if (ready && target) setPreview({ projectId, role, scope, question, target: { ...target } })
   }
 

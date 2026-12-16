@@ -42,12 +42,7 @@
   .icon, .subtle, .link { background: transparent; border-color: transparent }
   .icon { width: 34px; font-size: 20px; padding: 4px }
   .link { font-size: 13px; color: var(--primary); justify-content: start; padding: 3px 0 }
-  .badge { color: var(--primary); background: var(--pale); font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 5px }
-  .setup { padding: var(--pad); overflow: auto }
-  .setup summary { font-weight: 600; color: var(--primary) }
-  .endpoint, .connection { display: grid; text-align: left; gap: 5px; justify-content: stretch; grid-template-columns: minmax(0,1fr); padding: 12px; background: var(--color-surface-muted); border-radius: 7px }
-  .field-summary { padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px }
-  .field-summary small { flex: none }
+  .connection { display: grid; text-align: left; gap: 5px; justify-content: stretch; grid-template-columns: minmax(0,1fr); padding: 12px; background: var(--color-surface-muted); border-radius: 7px }
   dialog { margin: auto; background: var(--color-surface); width: min(560px, 90vw); border: 1px solid var(--color-line); border-radius: 14px; box-shadow: 0 22px 60px #10243132; padding: 23px; max-height: 90dvh; color: var(--ink) }
   dialog::backdrop { background: #1c303c52 }
   dialog header { margin-bottom: 19px }
