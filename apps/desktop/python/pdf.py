@@ -13,6 +13,31 @@ from pathlib import Path
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                   HF_HUB_DISABLE_PROGRESS_BARS="1")
 
+
+def _load_windows_docling():
+    # The native parser appends "/" to its package path, invalid under the verbatim prefix.
+    # Import from the same CPU or CUDA site at its original priority using a Win32 alias.
+    from importlib.util import find_spec
+
+    site = str(Path(find_spec("docling_parse").origin).parents[1])
+    if not site.startswith("\\\\?\\"):
+        return
+    alias = site[4:]
+    if alias[:4].upper() == "UNC\\":
+        alias = "\\\\" + alias[4:]
+    if not os.path.isabs(alias) or os.path.isreserved(alias) or not os.path.samefile(site, alias):
+        return
+    index = sys.path.index(site)
+    try:
+        sys.path[index] = alias
+        __import__("docling_parse")
+    finally:
+        sys.path[index] = site
+
+
+if os.name == "nt":
+    _load_windows_docling()
+
 import torch
 from docling.datamodel.accelerator_options import AcceleratorOptions
 from docling.datamodel.base_models import ConversionStatus, InputFormat

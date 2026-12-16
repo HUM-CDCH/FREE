@@ -12,6 +12,33 @@ os.environ["FREE_DESKTOP"] = "1"
 connections = []
 
 
+@unittest.skipUnless(os.name == "nt", "Windows package paths")
+class WindowsResources(unittest.TestCase):
+    def test_parser_opens_glyphs_from_the_same_verbatim_site(self):
+        # The native library caches glyphs on first use. Exercise a fresh interpreter.
+        import subprocess
+        from importlib.util import find_spec
+
+        origin = Path(find_spec("docling_parse").origin)
+        site = str(origin.parents[1])
+        if not site.startswith("\\\\?\\"):
+            site = "\\\\?\\" + ("UNC\\" + site[2:] if site.startswith("\\\\") else site)
+        code = """
+import os, sys
+from importlib.util import find_spec
+sys.path[:0] = sys.argv[1:4]
+assert find_spec("docling_parse").origin.startswith(sys.argv[1])
+import pdf
+import docling_parse
+from docling_parse.pdf_parser import DoclingPdfParser
+DoclingPdfParser()
+assert os.path.samefile(docling_parse.__file__, sys.argv[4])
+assert sys.path[0] == sys.argv[1]
+"""
+        subprocess.run([sys.executable, "-IB", "-c", code, site, home / "python",
+                        home.parent / "parsing_service/src", origin], check=True, timeout=120)
+
+
 class Managed(unittest.TestCase):
     def setUp(self):
         cache = tempfile.TemporaryDirectory()
