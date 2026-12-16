@@ -145,6 +145,7 @@ describe('CI without Python', () => {
       'pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm test:safety && pnpm test:postgres && pnpm test:durable-replay && pnpm test:e2e && pnpm test:service',
     )
     assert.ok(!scripts['test:unit:node'].includes('parsing-service'))
+    assert.ok(scripts['test:unit:node'].split(' && ').includes('pnpm --filter free-desktop test'))
     assert.ok(!scripts['test:postgres:node'].includes('parsing-service'))
     assert.ok(scripts.postinstall.includes('install:python'))
     const parsing = JSON.parse(
@@ -205,7 +206,7 @@ describe('CI step reporting', () => {
 })
 
 describe('verify workflow', () => {
-  const workflow = readFileSync(new URL('../.github/workflows/verify.yml', import.meta.url), 'utf8')
+  const workflow = readFileSync(new URL('../.github/workflows/verify.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   const job = (name) => new RegExp(`^  ${name}:\\n((?: {4}.*\\n|\\n)*)`, 'm').exec(workflow)?.[1] ?? ''
   // A job's top-level `env:` block, as the variables its steps see.
   const jobEnvironment = (name) => Object.fromEntries(

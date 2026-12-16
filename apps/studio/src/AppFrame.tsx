@@ -1,11 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from 'react'
 import { ProjectContextRail } from './projectContexts/ProjectContextRail'
 import { StudioHome } from './projectContexts/StudioHome'
 import { useProjectContexts } from './projectContexts/useProjectContexts'
 import ProviderConfigPage from './providerConfig/ProviderConfigPage'
 import DocumentTabBar from './DocumentTabBar'
-import PanelToggleIcon from './PanelToggleIcon'
-import { useOpenDocumentTabs } from './useOpenDocumentTabs'
+import StudioFrame from './StudioFrame'
+import { useDocumentNavigation } from './useOpenDocumentTabs'
 import { useShiftWheelHorizontalScroll } from './useShiftWheelHorizontalScroll'
 import type { DocumentCompareRoute, NavigableRoute, Route } from './projectNavigation'
 import type { DocumentSnapshot } from './projectContexts/transport'
@@ -17,12 +17,6 @@ import RouteLoadBoundary from './RouteLoadBoundary.tsx'
 import { Button, EmptyState, ModalDialog, Spinner } from './ui'
 import { browserStudioPath } from './studioUrl.js'
 import type { SavedReviewCut } from './durableReviewLinks'
-
-const collapsedWidth = 46
-const navMin = 150
-const navMax = 400
-const clampNavWidth = (width: number) =>
-  Math.min(navMax, Math.max(navMin, width))
 
 /** A lazy-route Suspense fallback, centered in the section it replaces —
  *  an unstyled text node here would inherit the browser default font size,
@@ -153,52 +147,15 @@ export default function AppFrame({
   onRefreshDocument,
   onRefreshReviewed,
 }: AppFrameProps) {
-  const [navOpen, setNavOpen] = useState(true)
-  const [narrowNavOpen, setNarrowNavOpen] = useState(false)
-  const [customNavWidth, setNavWidth] = useState<number | null>(null)
-  const navElement = useRef<HTMLDivElement>(null)
-  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const [providersOpen, setProvidersOpen] = useState(false)
   const providerTrigger = useRef<HTMLButtonElement>(null)
   const providerInitialFocus = useRef<HTMLButtonElement>(null)
   const [tabBarSlot, setTabBarSlot] = useState<HTMLDivElement | null>(null)
   const [tabRingSlot, setTabRingSlot] = useState<HTMLSpanElement | null>(null)
   const [chatColumn, setChatColumn] = useState<HTMLDivElement | null>(null)
-  const resizeControllerRef = useRef<AbortController | null>(null)
-  const contentRef = useRef<HTMLElement>(null)
-  const routeFocusKey =
-    route.kind === 'project'
-      ? `project:${route.projectContextId}`
-      : route.kind === 'document'
-        ? `document:${route.projectContextId}:${route.sourceDocumentId}`
-        : JSON.stringify(route)
-  const previousRouteFocusKey = useRef(routeFocusKey)
-  const tabs = useOpenDocumentTabs()
   const { projects, refreshProjects, branches, addSources, ingestingSources, ingestions } = useProjectContexts()
   useShiftWheelHorizontalScroll()
 
-  useEffect(() => {
-    const onResize = () => {
-      setViewportWidth(window.innerWidth)
-      if (window.innerWidth < 860) setNarrowNavOpen(false)
-    }
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
-
-  const navWidth = customNavWidth ?? Math.round(Math.max(212, Math.min(290, viewportWidth * 0.151)))
-  const narrowViewport = viewportWidth < 860
-  // On a narrow viewport the rail is an overlay, so anything that moves the
-  // researcher somewhere else also dismisses it.
-  const closeNarrowNav = () => setNarrowNavOpen(false)
-  const effectiveNavOpen = narrowViewport ? narrowNavOpen : navOpen
-  const effectiveNavWidth = effectiveNavOpen
-    ? narrowViewport
-      ? Math.min(navWidth, viewportWidth - 48)
-      : navWidth
-    : narrowViewport
-      ? 0
-      : collapsedWidth
   const { branch: routedBranch, documentContained: routedDocumentContained } =
     routedProjectContext
   const routedProjectContextId =
@@ -304,99 +261,11 @@ export default function AppFrame({
     [openDocument, opening, route, tabBarSlot, tabRingSlot, onNavigate, onRefreshDocument],
   )
 
-  // Keeps open tabs in sync with routes reached other than a tab-strip or
-  // rail click — a deep link, browser back/forward, or the Project Context
-  // page's own document list.
-  useEffect(() => {
-    if (route.kind !== 'document' || !workspace || opening ||
-      workspace.projectContextId !== route.projectContextId ||
-      workspace.sourceDocumentId !== route.sourceDocumentId) return
-    if (
-      tabs.activeSourceDocumentIdFor(route.projectContextId) ===
-      route.sourceDocumentId
-    )
-      return
-    tabs.open(route.projectContextId, route.sourceDocumentId, workspace.filename)
-    // `tabs` itself is a fresh object every render; its individual functions
-    // are the stable (useCallback) identities this effect actually depends on.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, workspace, opening, tabs.activeSourceDocumentIdFor, tabs.open])
-
-  useEffect(() => () => {
-    if (!resizeControllerRef.current) return
-    resizeControllerRef.current.abort()
-    document.body.style.cursor = ''
-  }, [])
-
-  useEffect(() => {
-    if (previousRouteFocusKey.current === routeFocusKey) return
-    previousRouteFocusKey.current = routeFocusKey
-    queueMicrotask(() => {
-      // The rail is persistent navigation, so leave focus in it: the next
-      // project stays one Tab away and `aria-current` announces the change.
-      // Anywhere else, move focus to the new content.
-      if (document.activeElement?.closest('[data-project-rail]')) return
-      contentRef.current?.focus()
-    })
-  }, [routeFocusKey])
-
-  function isRoutedDocument(projectContextId: string, sourceDocumentId: string) {
-    return (
-      route.kind === 'document' &&
-      route.projectContextId === projectContextId &&
-      route.sourceDocumentId === sourceDocumentId
-    )
-  }
-
-  function openSourceDocument(
-    projectContextId: string,
-    sourceDocumentId: string,
-    name: string,
-  ) {
-    tabs.open(projectContextId, sourceDocumentId, name)
-    if (narrowViewport) closeNarrowNav()
-    if (!isRoutedDocument(projectContextId, sourceDocumentId))
-      onNavigate({ kind: 'document', projectContextId, sourceDocumentId })
-  }
-
-  function activateTab(sourceDocumentId: string) {
-    if (!routedProjectContextId) return
-    tabs.activate(routedProjectContextId, sourceDocumentId)
-    if (!isRoutedDocument(routedProjectContextId, sourceDocumentId))
-      onNavigate({
-        kind: 'document',
-        projectContextId: routedProjectContextId,
-        sourceDocumentId,
-      })
-  }
-
-  function closeTab(sourceDocumentId: string) {
-    if (!routedProjectContextId) return
-    const nextActiveSourceDocumentId = tabs.close(
-      routedProjectContextId,
-      sourceDocumentId,
-    )
-    if (!isRoutedDocument(routedProjectContextId, sourceDocumentId)) return
-    if (nextActiveSourceDocumentId)
-      onNavigate({
-        kind: 'document',
-        projectContextId: routedProjectContextId,
-        sourceDocumentId: nextActiveSourceDocumentId,
-      })
-    else
-      onNavigate({
-        kind: 'project',
-        projectContextId: routedProjectContextId,
-        tab: 'sources',
-      })
-  }
-
-  const openProjectTabs = routedProjectContextId
-    ? tabs.tabsFor(routedProjectContextId)
-    : []
-  const activeTabSourceDocumentId = routedProjectContextId
-    ? tabs.activeSourceDocumentIdFor(routedProjectContextId)
-    : null
+  const { openSourceDocument, tabBar } = useDocumentNavigation(
+    route, onNavigate,
+    !opening && route.kind === 'document' && workspace?.projectContextId === route.projectContextId &&
+      workspace.sourceDocumentId === route.sourceDocumentId ? workspace.filename : undefined,
+  )
   const activeProjectName =
     projects.find(
       (project) => project.projectContextId === routedProjectContextId,
@@ -444,192 +313,31 @@ export default function AppFrame({
   const workspaceProject = useMemo(() => routedSummary && routedDocuments
     ? { summary: routedSummary, documents: routedDocuments, roundId: backToBatchExtractionId, refresh: refreshProjects, addDocuments, uploading }
     : null, [routedSummary, routedDocuments, backToBatchExtractionId, refreshProjects, addDocuments, uploading])
-  const hasOpenDocumentTabs = Boolean(
-    routedProjectContextId && openProjectTabs.length > 0,
-  )
-  const narrowNavToggle = narrowViewport && !effectiveNavOpen && (
-    <button
-      className={`grid size-10 shrink-0 place-items-center rounded-md border border-line bg-surface/95 text-ink-muted shadow-sm backdrop-blur outline-none transition-colors hover:text-ink ${
-        hasOpenDocumentTabs ? 'self-center' : 'fixed left-2 top-2 z-30'
-      }`}
-      type="button"
-      aria-label="Open project navigation"
-      title="Open project navigation"
-      onClick={() => setNarrowNavOpen(true)}
-    >
-      <PanelToggleIcon side="left" />
-    </button>
-  )
-
-  function startResize(event: React.MouseEvent) {
-    event.preventDefault()
-    resizeControllerRef.current?.abort()
-    const controller = new AbortController()
-    resizeControllerRef.current = controller
-    const startX = event.clientX
-    const startWidth = navWidth
-    let width = startWidth
-    const onMove = (moveEvent: MouseEvent) => {
-      width = clampNavWidth(startWidth + moveEvent.clientX - startX)
-      navElement.current?.style.setProperty('--nav-width', `${width}px`)
-    }
-    const onUp = () => {
-      controller.abort()
-      if (resizeControllerRef.current === controller)
-        resizeControllerRef.current = null
-      document.body.style.cursor = ''
-      setNavWidth(width)
-    }
-    document.body.style.cursor = 'col-resize'
-    window.addEventListener('mousemove', onMove, { signal: controller.signal })
-    window.addEventListener('mouseup', onUp, { signal: controller.signal })
-  }
-
-  const toggleNav = () => {
-    if (!narrowViewport) setNavOpen((open) => !open)
-    else setNarrowNavOpen((open) => !open)
-  }
-
-  const navigateFromRail = (nextRoute: NavigableRoute) => {
-    if (narrowViewport) closeNarrowNav()
-    onNavigate(nextRoute)
-  }
-
   return (
-    <main className="flex h-dvh overflow-hidden bg-canvas text-ink">
-      {/* Parked off-screen by transform, not `sr-only`: `focus:not-sr-only`
-          would set `position: static` and drop the link into this flex row,
-          shoving the whole shell sideways on the first Tab. */}
-      <a
-        href="#main-content"
-        className="fixed left-2 top-2 z-50 -translate-y-16 rounded-sm bg-surface px-3 py-2 text-sm font-semibold text-ink shadow-float focus:translate-y-0 motion-safe:transition-transform"
-      >
-        Skip to content
-      </a>
-      {/* React 19 hoists this into <head>; no title-sync effect needed. */}
-      <title>
-        {workspace ? `FREE Studio — ${workspace.filename}` : 'FREE Studio'}
-      </title>
-      {/* Above the document's chat rail (z-30) and its toast (z-40), which overlay the page under 860px too. */}
-      {narrowViewport && effectiveNavOpen && (
-        <button
-          className="fixed inset-0 z-45 cursor-default bg-ink/45 backdrop-blur-[1px]"
-          type="button"
-          aria-label="Close project navigation"
-          onClick={closeNarrowNav}
-        />
-      )}
-      <div
-        data-project-rail
-        ref={navElement}
-        style={{ width: 'var(--nav-width)', '--nav-width': `${effectiveNavWidth}px` } as React.CSSProperties}
-        className={`flex shrink-0 flex-col overflow-hidden group/nav border-r border-line/60 bg-navigation transition-[width] duration-200 motion-reduce:transition-none ${
-          narrowViewport
-            ? 'fixed inset-y-0 left-0 z-46 shadow-xl'
-            : 'relative'
-        }`}
-      >
-        <div
-          className={`flex h-14 shrink-0 items-center gap-2.5 ${
-            effectiveNavOpen ? 'justify-start px-6' : 'justify-center px-2'
-          }`}
-        >
-          <a
-            href={browserStudioPath('/projects')}
-            aria-label="Studio home"
-            className="inline-flex items-center rounded-control outline-none"
-            onClick={(event) => {
-              if (
-                event.button !== 0 ||
-                event.metaKey ||
-                event.ctrlKey ||
-                event.shiftKey ||
-                event.altKey
-              )
-                return
-              event.preventDefault()
-              if (route.kind !== 'root') navigateFromRail({ kind: 'root' })
-            }}
-          >
-            {effectiveNavOpen ? (
-              <img src={browserStudioPath('/free-logo.png')} alt="" className="h-12 w-[104px] shrink-0 object-contain" />
-            ) : (
-              <img
-                src={browserStudioPath('/favicon.png')}
-                alt=""
-                className="size-6 shrink-0 object-contain"
-              />
-            )}
-          </a>
-          {effectiveNavOpen && (
-            <button
-              data-rail-toggle
-              className="ml-auto cursor-pointer rounded-sm p-1 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
-              type="button"
-              aria-label="Collapse projects"
-              title="Collapse projects"
-              onClick={toggleNav}
-            >
-              <PanelToggleIcon side="left" />
-            </button>
-          )}
-        </div>
-        <aside className="min-h-0 flex-1" aria-label="Project navigation">
-          <ProjectContextRail
-            open={effectiveNavOpen}
-            selection={selection}
-            routedProjectContextId={routedProjectContextId}
-            onToggle={toggleNav}
-            onNavigate={navigateFromRail}
-            onOpenSourceDocument={openSourceDocument}
-            onConfigure={(opener) => {
-              providerTrigger.current = opener
-              setProvidersOpen(true)
-            }}
-          />
-        </aside>
-      </div>
-      {effectiveNavOpen && !narrowViewport && (
-        <div
-          className="z-5 -ml-1.25 w-1.25 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-accent-soft focus-visible:bg-accent-soft focus-visible:outline-none"
-          role="separator"
-          aria-label="Resize project navigation"
-          aria-orientation="vertical"
-          aria-valuemin={navMin}
-          aria-valuemax={navMax}
-          aria-valuenow={navWidth}
-          tabIndex={0}
-          title="Drag to resize"
-          onMouseDown={startResize}
-          onKeyDown={(event) => {
-            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-            event.preventDefault()
-            setNavWidth(clampNavWidth(navWidth + (event.key === 'ArrowLeft' ? -10 : 10)))
+    <StudioFrame
+      route={route}
+      title={workspace ? `FREE Studio — ${workspace.filename}` : 'FREE Studio'}
+      homeHref={browserStudioPath('/projects')}
+      logo={browserStudioPath('/free-logo.png')}
+      icon={browserStudioPath('/favicon.png')}
+      onNavigate={onNavigate}
+      onOpenSourceDocument={openSourceDocument}
+      rail={(navigation) => (
+        <ProjectContextRail
+          {...navigation}
+          selection={selection}
+          routedProjectContextId={routedProjectContextId}
+          onConfigure={(opener) => {
+            providerTrigger.current = opener
+            setProvidersOpen(true)
           }}
         />
       )}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {!hasOpenDocumentTabs && narrowNavToggle}
-        {routedProjectContextId && openProjectTabs.length > 0 && (
+      tabs={routedProjectContextId && tabBar
+        ? (narrowNavToggle) => (
           <DocumentTabBar
+            {...tabBar}
             projectName={activeProjectName}
-            tabs={openProjectTabs}
-            activeSourceDocumentId={activeTabSourceDocumentId}
-            onActivate={activateTab}
-            onClose={closeTab}
-            onNavigateProject={() =>
-              onNavigate({
-                kind: 'project',
-                projectContextId: routedProjectContextId,
-                // Opened via the Schemas tab's document picker: back should
-                // return there, so picking a different document stays a
-                // one-click round trip instead of also re-selecting the tab.
-                tab:
-                  route.kind === 'document' && route.fromSchemaBuilder
-                    ? 'schemas'
-                    : 'sources',
-              })
-            }
             onBackToBatch={
               backToBatchExtractionId
                 ? () =>
@@ -656,20 +364,32 @@ export default function AppFrame({
             ringSlotRef={setTabRingSlot}
             navigationToggle={narrowNavToggle}
           />
-        )}
-        <section
-          id="main-content"
-          ref={contentRef}
-          tabIndex={-1}
-          className="relative min-h-0 min-w-0 flex-1"
-          aria-label={
-            route.kind === 'root'
-              ? 'Projects'
-              : route.kind === 'project'
-                ? 'Project'
-                : 'Source Document'
-          }
-        >
+        ) : undefined}
+      panels={
+        <>
+          {/* The project's chat: a full-height column of its own beside the document area and its tabs, as the
+              navigation is on the left, so it reads as the project's rather than the open document's. The workspace
+              portals its chat here; with none open the column is empty and takes no width. */}
+          <div ref={setChatColumn} data-project-chat className="relative flex min-h-0 shrink-0" />
+          {providersOpen && (
+            <ModalDialog
+              className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-4xl overflow-visible border-0 bg-transparent p-0 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
+              ariaLabel="Model configuration"
+              initialFocusRef={providerInitialFocus}
+              returnFocusRef={providerTrigger}
+              onDismiss={() => setProvidersOpen(false)}
+            >
+              <ProviderConfigPage
+                initialFocusRef={providerInitialFocus}
+                onClose={() => setProvidersOpen(false)}
+              />
+            </ModalDialog>
+          )}
+        </>
+      }
+    >
+      {(openSourceDocument) => (
+        <>
           {workspace ? (
             <RouteLoadBoundary
               key="source-document-workspace"
@@ -708,6 +428,7 @@ export default function AppFrame({
                 <ProjectContextPage
                   key={route.projectContextId}
                   projectContextId={route.projectContextId}
+                  activeDocumentId={tabBar?.activeSourceDocumentId}
                   resource={route}
                   onNavigate={onNavigate}
                   onOpenSourceDocument={openSourceDocument}
@@ -733,26 +454,8 @@ export default function AppFrame({
               ariaLabel="Opening Source Document"
             />
           )}
-        </section>
-      </div>
-      {/* The project's chat: a full-height column of its own beside the document area and its tabs, as the
-          navigation is on the left, so it reads as the project's rather than the open document's. The workspace
-          portals its chat here; with none open the column is empty and takes no width. */}
-      <div ref={setChatColumn} data-project-chat className="relative flex min-h-0 shrink-0" />
-      {providersOpen && (
-        <ModalDialog
-          className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-4xl overflow-visible border-0 bg-transparent p-0 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
-          ariaLabel="Model configuration"
-          initialFocusRef={providerInitialFocus}
-          returnFocusRef={providerTrigger}
-          onDismiss={() => setProvidersOpen(false)}
-        >
-          <ProviderConfigPage
-            initialFocusRef={providerInitialFocus}
-            onClose={() => setProvidersOpen(false)}
-          />
-        </ModalDialog>
+        </>
       )}
-    </main>
+    </StudioFrame>
   )
 }

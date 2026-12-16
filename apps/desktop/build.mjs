@@ -1,0 +1,246 @@
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { build } from 'esbuild'
+import { notices } from './notices.mjs'
+
+const windows = process.platform === 'win32'
+const ownership = 'FREE Desktop runtime v1\n'
+const stat = path => lstatSync(path, { throwIfNoEntry: false })
+
+// Never traverse stale directory links or junctions on refresh.
+function discard(path) {
+  if (!lstatSync(path).isDirectory()) return unlinkSync(path)
+  for (const name of readdirSync(path)) discard(join(path, name))
+  rmdirSync(path)
+}
+
+async function publish(populate) {
+  const target = resolve('runtime'), parent = dirname(target)
+  for (let dir = target; dir !== dirname(dir); dir = dirname(dir)) {
+    if (stat(dir)?.isSymbolicLink()) throw Error('Refusing to build through a directory link.')
+  }
+  const marker = join(target, '.free-runtime')
+  const existing = stat(target)
+  if (existing && (!existing.isDirectory() || (readdirSync(target).length &&
+      (!stat(marker)?.isFile() || readFileSync(marker, 'utf8') !== ownership)))) {
+    throw Error('Output already contains files not owned by the desktop build.')
+  }
+  mkdirSync(parent, { recursive: true })
+  const stage = mkdtempSync(join(parent, '.free-build-'))
+  const next = join(stage, 'new'), old = join(stage, 'old')
+  mkdirSync(next)
+  try {
+    await populate(next, target)
+    writeFileSync(join(next, '.free-runtime'), ownership)
+    if (existing) renameSync(target, old)
+    try { renameSync(next, target) }
+    catch (error) {
+      if (existing) renameSync(old, target)
+      throw error
+    }
+  } catch (error) {
+    if (!stat(old)) discard(stage)
+    throw error
+  }
+  discard(stage)
+}
+
+const library = windows ? 'Lib' : 'lib/python3.13'
+const venv = resolve('python/.venv')
+const executable = join(venv, windows ? 'Scripts/python.exe' : 'bin/python3')
+
+// Discover the shared reader's import closure, including local imports inside functions.
+// The distributable site-packages set comes only from the locked wheels' installation records.
+export const manifest = String.raw`
+import ast, json, os, re, sys, tomllib
+from pathlib import Path
+from importlib.metadata import distributions
+if sys.version_info[:2] != (3,13): sys.exit("Python 3.13 required")
+root = Path("../parsing_service/src")
+todo = [Path("python/pdf.py"), Path("python/reader.py")]
+seen = set()
+while todo:
+    p = todo.pop()
+    if p in seen: continue
+    seen.add(p)
+    for n in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+        if isinstance(n,ast.Import):
+            names = [a.name for a in n.names]
+        elif isinstance(n,ast.ImportFrom) and not n.level:
+            names = [n.module, *(n.module+"."+a.name for a in n.names)]
+        else: continue
+        for name in names:
+            if name.split(".")[0] != "kei_exp": continue
+            while name:
+                part = root.joinpath(*name.split("."))
+                candidate = part / "__init__.py" if part.is_dir() else part.with_suffix(".py")
+                if candidate.is_file(): todo.append(candidate)
+                name = name.rpartition(".")[0]
+modules = sorted(p.relative_to(root).as_posix() for p in seen if p.is_relative_to(root))
+site = Path("python/.venv", sys.argv[1], "site-packages")
+locked = {(p["name"], p["version"]) for p in tomllib.loads(Path("python/uv.lock").read_text())["package"]}
+installed, wheels = {}, []
+for dist in distributions(path=[str(site)]):
+    name = re.sub("[-_.]+","-",dist.name).lower()
+    version = dist.version
+    if (name,version) not in locked: sys.exit("Unpinned package in desktop Python environment")
+    installed[name] = version
+    if sys.argv[2] == "bundle":
+        # Some Windows wheels mix separators in RECORD. PackagePath always uses POSIX semantics.
+        wheels.append(sorted({f.as_posix() for f in map(Path, dist.files or [])
+            if f.parts and not f.anchor and ".." not in f.parts
+            and not re.search(r"[:\\\x00-\x1f\x7f]", f.as_posix())
+            and (os.name != "nt" or not os.path.isreserved(f))}))
+required = tomllib.loads(Path("python/pyproject.toml").read_text())["project"]["dependencies"]
+if any(re.match(r"[\w.-]+",p)[0] not in installed for p in required): sys.exit("Missing desktop Python packages")
+print(json.dumps(dict(prefix=sys.base_prefix, python=sys.version.split()[0], modules=modules, packages=installed, wheels=wheels)))
+`
+
+export function portable(path) {
+  // PyTorch lists third-party licenses below paths such as fbgemm_gpu/test/.
+  if (/^[^/]+\.dist-info\/licenses\/(?:[\w-][\w.+-]*\/)*LICENSE(?:\.(?:txt|md|rst))?$/i.test(path)) return true
+  return !/(^|\/)(?:__pycache__|test|tests|examples|demos|benchmarks|\.agents|\.env[^/]*|\.git|sitecustomize\.py|usercustomize\.py)($|\/)/i.test(path) &&
+    !/(?:\.(?:py[co]|pdb|pdf|safetensors|onnx|pt|pth|exe|whl|sqlite|key)|\/(?:direct_url\.json|uv_cache\.json|RECORD|INSTALLER|REQUESTED))$/i.test(path)
+}
+
+function copy(source, destination) {
+  mkdirSync(dirname(destination), { recursive: true })
+  copyFileSync(source, destination)
+}
+
+const crt = /^(?:msvcp|vcruntime|vccorlib|concrt)140(?:_\w+)?\.dll$/i
+
+// Resolve both interpreters' release dependencies from one vendor directory.
+export function stageCrt(root, bundle, source = (bundle ? process.env.FREE_DESKTOP_CRT : undefined) ?? dirname(process.execPath)) {
+  if (!source) throw Error('Expected the MSVC redistributable directory.')
+  const folder = resolve(source)
+  for (let dir = folder; dir !== dirname(dir); dir = dirname(dir))
+    if (!lstatSync(dir).isDirectory()) throw Error('Refusing an MSVC runtime directory link.')
+  const files = new Map()
+  for (const name of readdirSync(folder)) {
+    if (!crt.test(name)) continue
+    const path = join(folder, name), info = lstatSync(path)
+    if (!info.isFile() || !info.size || files.has(name.toLowerCase())) throw Error('Invalid MSVC runtime file.')
+    files.set(name.toLowerCase(), path)
+  }
+  if (bundle) for (const name of ['vcruntime140', 'vcruntime140_1', 'vcruntime140_threads', 'msvcp140', 'msvcp140_atomic_wait']) {
+    if (!files.has(name + '.dll')) throw Error('Missing ' + name + '.dll. Set FREE_DESKTOP_CRT to the x64 MSVC redistributable directory.')
+  }
+  for (const [name, path] of files)
+    for (const dir of bundle ? ['node', 'python'] : ['node']) copy(path, join(root, dir, name))
+}
+
+function copyWheels(site, destination, wheels) {
+  const source = realpathSync.native(site)
+  for (const wheel of wheels) {
+    const files = wheel.filter(file => portable(file) || ['pywin32.pth', 'distutils-precedence.pth'].includes(file))
+    const metadata = files.find(file => /^[^/]+\.dist-info\/METADATA$/.test(file))
+    if (!metadata) throw Error('A desktop wheel is missing package metadata.')
+    for (const file of files) {
+      const path = realpathSync.native(join(site, file))
+      if (!path.startsWith(source + sep)) throw Error('An installed Python file points outside the desktop environment.')
+      copy(path, join(destination, file))
+    }
+    // importlib.metadata.files() locates native libraries (e.g. rtree.libs) via the installed RECORD.
+    const record = dirname(metadata) + '/RECORD'
+    const rows = [...files, record].map(file => '"' + file.replaceAll('"', '""') + '",,\n')
+    writeFileSync(join(destination, record), rows.join(''))
+  }
+}
+
+function python(root, bundle, target) {
+  if (!stat(executable)) throw Error('Create python/.venv with uv sync --frozen in python/.')
+  let info
+  try {
+    info = JSON.parse(execFileSync(executable, ['-I', '-S', '-B', '-c', manifest, library, bundle ? 'bundle' : 'dev'],
+      { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore','pipe','pipe'] }))
+  } catch { throw Error('Python 3.13, the frozen desktop environment and the parsing_service sources are required.') }
+  const { prefix, modules, wheels, packages } = info
+  const base = realpathSync(prefix)
+  for (const file of ['pdf.py', 'reader.py', 'free_cuda.py']) copy(join('python',file), join(root,'service/python',file))
+  for (const name of modules) {
+    if (name.startsWith('kei_exp/workflows/') || name === 'kei_exp/api.py') throw Error('Unexpected web dependency.')
+    copy(join('../parsing_service/src',name), join(root,'service/src',name))
+  }
+  cpSync(base, join(root, 'python'), {
+    recursive: true, dereference: true,
+    filter(path) {
+      if (path === base) return true
+      const rel = relative(base, path).split(sep).join('/')
+      if (rel === library + '/site-packages' || /(^|\/)(ensurepip|idlelib|venv|tkinter|turtledemo)$/.test(rel)) return false
+      if (bundle && windows && crt.test(rel)) return false
+      if (rel !== 'python.exe' && !portable(rel)) return false
+      if (!(rel === library || rel.startsWith(library + '/') || /^LICENSE|^licenses(\/|$)/i.test(rel) ||
+          (windows ? /^(DLLs(\/|$)|python\.exe$|[^/]+\.dll$)/i : /^(bin|bin\/python3|lib|lib\/[^/]+\.(so(\.\d+)*|dylib))$/).test(rel))) return false
+      if (lstatSync(path).isSymbolicLink() && !realpathSync(path).startsWith(base + sep)) throw Error('CPython contains an external link.')
+      return true
+    },
+  })
+  const site = join(venv, library, 'site-packages'), destination = join(root, 'python', library, 'site-packages')
+  if (!bundle) {
+    // Load the development environment (including its Windows DLL hooks) without administrator privileges.
+    const packages = relative(join(target, 'python'), site)
+    if (isAbsolute(packages)) throw Error('Use --bundle when staging on a different drive.')
+    mkdirSync(destination)
+    writeFileSync(join(destination, 'desktop-dev.pth'),
+      'import os, site, sys; site.addsitedir(os.path.join(sys.prefix, ' + JSON.stringify(packages) + '))\n')
+  } else {
+    copyWheels(site, destination, wheels)
+  }
+  return { python: info.python, packages }
+}
+
+const require = createRequire(import.meta.url)
+async function service(root) {
+  const target = [process.platform,process.arch]
+  if (windows) target.push('msvc')
+  if (process.platform === 'linux') target.push(process.report.getReport().header.glibcVersionRuntime ? 'gnu' : 'musl')
+  const keyring = require.resolve('@napi-rs/keyring')
+  const binary = createRequire(keyring).resolve('@napi-rs/keyring-' + target.join('-'))
+  // Node's dynamic import cannot load a .node binary. esbuild writes a relative require at the lazy call site.
+  const result = await build({ entryPoints:['src/server.ts'], outfile:join(root,'service/server.cjs'),
+    platform:'node', format:'cjs', target:'node24', bundle:true, metafile:true, legalComments:'external',
+    alias:{'@napi-rs/keyring': binary}, loader:{'.node':'copy'}, assetNames:'[name]', supported:{'dynamic-import':false} })
+  const node = dirname(process.execPath)
+  copy(process.execPath, join(root,windows ? 'node/node.exe' : 'node/bin/node'))
+  const license = [join(node,'LICENSE'), join(node,'../LICENSE'),join(node,'../share/doc/node/LICENSE'),
+    join('.scratch','node-'+process.version+'-LICENSE')].find(p => stat(p)?.isFile())
+  if (license) copy(license, join(root,'licenses/node/LICENSE'))
+  const dirs = new Set([dirname(keyring)])
+  for (const path of Object.keys(result.metafile.inputs)) {
+    const match = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(path)
+    if (match) dirs.add(match[1])
+  }
+  const npm = {}
+  for (const dir of dirs) {
+    const {name,version,license} = JSON.parse(readFileSync(join(dir,'package.json'),'utf8'))
+    npm[name] = {version,license}
+    for (const file of readdirSync(dir)) if (/^(LICENSE|NOTICE|COPYING)/i.test(file) && stat(join(dir,file)).isFile())
+      copy(join(dir,file), join(root,'licenses',name,file))
+  }
+  return {node:process.version, source:process.release.sourceUrl, npm}
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2)
+  const bundle = args.at(-1) === '--bundle'
+  if (bundle) args.pop()
+  if (args.length) throw Error('Usage: node build.mjs [--bundle]')
+  if (process.versions.node.split('.')[0] !== '24') throw Error('Use Node.js 24 to prepare the desktop runtime.')
+  await publish(async (root, target) => {
+    copy('../../LICENSE',join(root,'LICENSE'))
+    const versions = { ...await service(root), ...python(root,bundle,target) }
+    if (windows) stageCrt(root, bundle)
+    writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))
+    if (bundle) {
+      const vite = await import('vite')
+      await vite.build({ build: { license: { fileName: '.vite/license.json' } } })
+      const report = notices(root)
+      writeFileSync(join(root, 'licenses/THIRD-PARTY.txt'), report)
+      if (/^\w+ .*\|.*\bGAP\b/m.test(report)) console.warn('Check missing license data in runtime/licenses/THIRD-PARTY.txt before distribution.')
+    }
+  })
+}

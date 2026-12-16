@@ -92,7 +92,7 @@ export default function ReviewedValueEditor({ node, initial, saveLabel, fieldCla
               <option value="false">false</option>
             </select>
           ) : type === 'date' || type === 'number' || type === 'integer' ? (
-            <input {...common} name="reviewed-value" autoComplete="off" type={type === 'date' ? 'date' : 'number'} step={type === 'integer' ? 1 : undefined} />
+            <input {...common} name="reviewed-value" autoComplete="off" type={type === 'date' ? 'date' : 'number'} step={type === 'number' ? 'any' : undefined} />
           ) : (
             // The hidden copy of the draft gives the textarea its height: it wraps as the shown value did and grows as it is typed.
             <span className="grid min-w-0 flex-1">

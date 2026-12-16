@@ -2,6 +2,8 @@
 import '@testing-library/jest-dom/vitest'
 import {cleanup, fireEvent, render, screen, within} from '@testing-library/react'
 import {afterEach, expect, it, vi} from 'vitest'
+import DisagreementChoice from './DisagreementChoice'
+import ReviewedValueEditor from './ui/ReviewedValueEditor'
 import ReviewRow from './ReviewRow'
 import ReviewFocus from './ReviewFocus'
 import type {RailRow} from './reviewVocabulary'
@@ -111,4 +113,28 @@ it('renders occurrence navigation only inside open value details when N >= 2',()
     occurrence={{current:2,total:5,onPrevious,onNext}}/>)
   expect(screen.getByText('Page 1')).toBeVisible()
   expect(within(screen.getByRole('group',{name:'Occurrences in the document'})).getByText('2 of 5')).toBeVisible()
+})
+
+it('accepts a fractional review from the form submit button', () => {
+  const save = vi.fn()
+  render(<ReviewedValueEditor node={{ id: 'weight', name: 'weight', type: 'number' }} initial={3} onSave={save} onCancel={() => {}} saveLabel="Save" />)
+  const amount = screen.getByRole('spinbutton')
+  fireEvent.change(amount, { target: { value: '12.7' } })
+  expect(amount).toBeValid()
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(save).toHaveBeenCalledWith(12.7)
+})
+
+it('waits for confirmation after the last choice when a review asks for explicit approval', () => {
+  const choose = vi.fn()
+  render(<DisagreementChoice parts={['x', 'y'].map(part => ({
+      part, path: [part], alternatives: [1, 2].map(value => ({ value, pages: null })),
+    }))} onChoose={choose} confirm="Approve readings" />)
+  const approve = screen.getByRole('button', { name: 'Approve readings' })
+  fireEvent.click(screen.getAllByRole('button', { name: 'Use 2' })[0]!)
+  expect(approve).toBeDisabled()
+  fireEvent.click(screen.getAllByRole('button', { name: 'Use 1' })[1]!)
+  expect(choose).not.toHaveBeenCalled()
+  fireEvent.click(approve)
+  expect(choose).toHaveBeenCalledWith([{ path: ['x'], value: 2 }, { path: ['y'], value: 1 }])
 })

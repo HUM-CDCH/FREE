@@ -1,4 +1,5 @@
-import type { DurablePage } from 'extraction/durable-types'
+import type { DurablePage, DurableValue } from 'extraction/durable-types'
+import type { DurableExportValue } from 'extraction-result-export'
 import { anchorText, type ParsedDocument } from 'extraction/parsed-document'
 import type { SchemaNode } from 'extraction/schema'
 import { tableCellReview } from 'extraction/table-cell-review'
@@ -13,6 +14,8 @@ export { valueEvidenceLink, type ReviewEvidenceLink }
 import { evidenceCheck, isNotReviewable, type AssessmentReason, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
 
 export type RetainedValue = DurablePage['values'][number]
+/** The saved value and reviewed fields needed to draw the rail, independent of the store's revision metadata. */
+type ReviewValue = DurableValue & Omit<DurableExportValue, 'links'> & { links: readonly EvidenceLink[] }
 
 /** What the run has planned: the Catalog records discovery found (by ordinal, with the page each starts on), those
  *  with a model call still unanswered, the record fields a record being read shows as placeholders, and the page the
@@ -36,7 +39,7 @@ export type ValuePart = { key: string; path: readonly (string | number)[]; name:
 
 export const partKey = (valueId: string, path: readonly (string | number)[]) => `${valueId}#${JSON.stringify(path)}`
 /** The keys of the cells the researcher decided, approved or edited. */
-export const decidedCells = (value: RetainedValue) =>
+export const decidedCells = (value: ReviewValue) =>
   new Set([...value.approvedCells ?? [], ...value.editedCells?.map(edit => edit.path) ?? []].map(path => partKey(value.id, path)))
 /** The value a mark key names, itself or through one of its parts (value ids are digests, never with `#`). */
 export const markValueId = (key: string) => key.split('#', 1)[0]!
@@ -56,7 +59,7 @@ function byKey<Item>(items: readonly Item[], key: (item: Item) => string) {
   for (const item of items) { const at = key(item), group = groups.get(at); if (group) group.push(item); else groups.set(at, [item]) }
   return groups
 }
-const linksByPath = indexed((links: RetainedValue['links']) => byKey(links, link => JSON.stringify(link.resultPath)))
+const linksByPath = indexed((links: ReviewValue['links']) => byKey(links, link => JSON.stringify(link.resultPath)))
 const anchorsById = indexed((document: ParsedDocument) => byKey(document.evidence_index.anchors, anchor => anchor.anchor_id))
 type Check = NonNullable<RetainedValue['check']>
 const judgmentsByPath = indexed((check: Extract<Check, { protocol: 1 }>) => byKey(check.judgments, judgment => JSON.stringify(judgment.path)))
@@ -87,7 +90,7 @@ export function reviewLinkDoubt(link: EvidenceLink, value: unknown, document: Pa
  *  scalar value has none. A part keeps the model's link to its path only where the model read the same there. In an
  *  edited list an index can name another item, so an item keeps its links only where the list keeps its length and the
  *  item reads once in the model's and once in the edit, at the same index; no insert, drop or reorder of equal items. */
-export function valueParts(value: RetainedValue): ValuePart[] {
+export function valueParts(value: ReviewValue): ValuePart[] {
   if (value.node.type !== 'object' && value.node.type !== 'array') return []
   const parts: ValuePart[] = []
   const action = value.correction?.decision.action
@@ -165,7 +168,7 @@ export function reviewPriority(check: RetainedValue['check'], path?: readonly (s
   return PRIORITIES.find(each => found.has(each)) ?? null
 }
 
-function linkedModelValue(value: RetainedValue, link: EvidenceLink): unknown {
+function linkedModelValue(value: ReviewValue, link: EvidenceLink): unknown {
   if (!value.path.every((key, index) => link.resultPath[index] === key)) return undefined
   let leaf = value.modelValue
   for (const key of link.resultPath.slice(value.path.length)) {
@@ -178,7 +181,7 @@ function linkedModelValue(value: RetainedValue, link: EvidenceLink): unknown {
 /** Identity and producing types come from the fixed saved page; edits use their correction Evidence.
  * Display paths never identify a correction or transfer a decision. With `part`, the row's Evidence
  * is that part's own link (or none), page and chip; `durableRailModel` sets table cells' own approval kind. */
-export function durableRailRow(value: RetainedValue, document: ParsedDocument | null, part?: ValuePart): RailRow {
+export function durableRailRow(value: ReviewValue, document: ParsedDocument | null, part?: ValuePart): RailRow {
   const action = value.correction?.decision?.action
   const link: ReviewEvidenceLink | null = part ? part.link : valueEvidenceLink(value)
   const anchor = document && link ? anchorsById(document).get(link.evidenceAnchorId)?.[0] : undefined
@@ -186,7 +189,7 @@ export function durableRailRow(value: RetainedValue, document: ParsedDocument | 
   const observation = selectedIds
     ? anchor?.producer_observations.find(each => selectedIds.includes(each.occurrence_id))
     : anchor?.producer_observations[0]
-  const page = observation?.page_number ?? null
+  const page = observation?.page_number ?? link?.page ?? null
   const disagreement=value.disagreement?.map(entry=>({
     part:partName(value.node,entry.path),path:entry.path,
     alternatives:entry.alternatives.map(alternative=>({
@@ -240,7 +243,7 @@ const placeholder = (ordinal: number, name: string, streamed: readonly FieldPrev
   }
 }
 
-export function durableRailModel(page: DurablePage, document: ParsedDocument | null, progress: RunProgress | null = null,
+export function durableRailModel(page: DurablePage | { values: readonly ReviewValue[] }, document: ParsedDocument | null, progress: RunProgress | null = null,
   fieldOrder: readonly string[] = []): RailModel {
   const planned = new Map(progress?.records?.map(record => [record.ordinal, record]) ?? [])
   const plannedById = new Map(progress?.records?.flatMap(record => record.recordId ? [[record.recordId, record] as const] : []) ?? [])

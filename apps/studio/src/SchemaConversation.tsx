@@ -1,9 +1,7 @@
 import { useEffect, useRef } from 'react'
-import ChatDrawer from './ChatDrawer'
+import ChatDrawer, { MessageComposer } from './ChatDrawer'
 import { ChatLabel, ChatTranscript } from './SchemaChatParts'
 import { ProposalReviewBar } from './SchemaProposalReview'
-import AutoResizeTextarea from './ui/AutoResizeTextarea'
-import { SendGlyph, StopGlyph } from './ui/icons'
 import type { SchemaChat } from './useSchemaChat'
 
 export default function SchemaConversation({ chat }: { chat: SchemaChat }) {
@@ -25,24 +23,9 @@ export default function SchemaConversation({ chat }: { chat: SchemaChat }) {
           title="Conversation" label={<ChatLabel />} dot={dot} bodyRef={chatRef}
           bar={pending ? <ProposalReviewBar proposal={pending} canApply={canApply} onApply={applyProposal} onDiscard={discardProposal} /> : undefined}
           composer={
-            <>
-              <AutoResizeTextarea maxLines={6}
-                placeholder="Describe a change to the template…" value={chat.input} disabled={chatBlocked}
-                onChange={(event) => chat.setInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-                    event.preventDefault()
-                    void chat.send(chat.input)
-                  }
-                }} />
-              {chatLoading ? (
-                <button type="button" className="grid h-9 w-10 shrink-0 cursor-pointer place-items-center rounded-control bg-danger text-compact text-white outline-none hover:brightness-108"
-                  onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request"><StopGlyph /></button>
-              ) : (
-                <button type="button" className="grid h-9 w-10 shrink-0 cursor-pointer place-items-center rounded-control bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40"
-                  aria-label="Send" disabled={!chat.input.trim() || chatBlocked} onClick={() => void chat.send(chat.input)}><SendGlyph /></button>
-              )}
-            </>
+            <MessageComposer maxLines={6} placeholder="Describe a change to the template…" value={chat.input}
+              disabled={chatBlocked} onChange={chat.setInput} onSend={() => void chat.send(chat.input)}
+              onStop={chatLoading ? chat.cancel : undefined} />
           }>
           <ChatTranscript chat={chat} empty={CONVERSATION_EMPTY} />
         </ChatDrawer>

@@ -104,6 +104,18 @@ def fingerprint(result: dict, request, model: dict) -> str:
     })).hexdigest()
 
 
+def field_batches(schema, nodes, fits):
+    """Split only between top-level fields. The caller handles an indivisible oversized field."""
+    if fits(schema):
+        yield schema, True
+    elif len(nodes) > 1:
+        middle = len(nodes) // 2
+        for fields in (nodes[:middle], nodes[middle:]):
+            yield from field_batches(schema.model_copy(update={"nodes": fields}), fields, fits)
+    else:
+        yield schema, False
+
+
 def _document_batches(evidence, contexts, schema, counter, method):
     """Plan document-field work and report indivisible source windows that no field batch can read."""
     def count(passages, group):
@@ -143,24 +155,22 @@ def _document_batches(evidence, contexts, schema, counter, method):
                 unread.append(context)
     excluded = {passage.id for context in unread for passage in context.primary}
 
-    def batches(group):
-        if all(fits(context.passages, group) for context in readable):
-            yield group, readable, []
-            return
-        nodes = group.document_nodes
-        if len(nodes) > 1:
-            middle = len(nodes) // 2
-            for fields in (nodes[:middle], nodes[middle:]):
-                yield from batches(group.model_copy(update={"nodes": fields}))
-            return
-        # The entire schema of this field stays together, even when only some of its windows fit.
-        admitted, rejected = [], []
-        for context in windows(group):
-            if not any(p.id in excluded for p in context.primary):
-                (admitted if fits(context.passages, group) else rejected).append(context)
-        yield group, admitted, refusals(rejected, group)
+    def batches():
+        def all_fit(group):
+            return all(fits(context.passages, group) for context in readable)
 
-    return batches(schema), refusals(unread, schema)
+        for group, ready in field_batches(schema, schema.document_nodes, all_fit):
+            if ready:
+                yield group, readable, []
+                continue
+            # The entire schema of this field stays together, even when only some of its windows fit.
+            admitted, rejected = [], []
+            for context in windows(group):
+                if not any(p.id in excluded for p in context.primary):
+                    (admitted if fits(context.passages, group) else rejected).append(context)
+            yield group, admitted, refusals(rejected, group)
+
+    return batches(), refusals(unread, schema)
 
 
 def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Schema, chat: Router, *,

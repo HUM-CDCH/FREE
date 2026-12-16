@@ -1,3 +1,4 @@
+import { MarkdownText } from './MarkdownView'
 import type { ParsedContentBlock, ParsedDocument, TextEvidenceAnchor } from 'extraction/parsed-document'
 import { sameCanonicalSpans, sourceEvidenceLinks, type TextSpan } from './evidenceNavigation'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react'
@@ -345,9 +346,7 @@ function DocumentMarkdown({ markdown, document, selection, extractionId, active 
     at = span.end
   }
   parts.push(...highlighted(at, bytes.length))
-  return <pre ref={root} aria-label="Parsed Markdown" className={`${dimmed ? 'evidence-dimmed ' : ''}mx-auto m-0 w-[calc(100%-2rem)] max-w-[724px] rounded-control bg-surface px-5 py-8 sm:px-10 font-mono text-secondary whitespace-pre-wrap text-ink shadow-page`}>
-    {parts}
-  </pre>
+  return <MarkdownText ref={root} dimmed={dimmed}>{parts}</MarkdownText>
 }
 
 export default memo(DocumentMarkdown)

@@ -1,0 +1,227 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+const legal = /^(?:unlicen[cs]e|licen[cs]e|notice|copying|copyright)(?:[._-]|$)/i
+const nameOK = /^(?:@[\w.-]+\/)?[\w-][\w.-]*$/
+const versionOK = /^[\w][\w.+-]*$/
+
+// Some release archives declare a license but omit the upstream text.
+// Use the exact source tag (Python) or .cargo_vcs_info commit (Rust).
+const supplemental = new Map([
+  ['alloc-stdlib-0.3.0', ['dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE',
+    'c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae']],
+  ['dlopen2-0.8.2', ['OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE',
+    '39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2']],
+  ['docling-2.158.0', ['docling-project/docling/v2.158.0/LICENSE',
+    'edb765d1e3e60d0c7a7d5fba5f2bb2c3c29f7465cecb5c22cf1185c884954e4c']],
+  ['latex2mathml-3.81.1', ['roniemartinez/latex2mathml/3.81.1/LICENSE',
+    '4ac1e1da07f6b343d54191c5e1716840534e08591b3f9eaec90d6800cdc47543']],
+  ['libappindicator-sys-0.10.0', ['tauri-apps/libappindicator-rs/d9cfa26a20f9f1f91869d0253acd7d5adeda9999/LICENSE-MIT',
+    'eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b']],
+  ['tokenizers-0.23.3', ['huggingface/tokenizers/v0.23.3/LICENSE',
+    'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4']],
+  ['webview2-com-0.39.1', ['wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE',
+    '0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73']],
+])
+function supplement(name, version) {
+  const component = (name === 'webview2-com-sys' ? 'webview2-com' : name) + '-' + version
+  const pin = supplemental.get(component)
+  if (!pin) return
+  const raw = entry(process.cwd(), '.scratch/third-party/' + component + '.txt', true)
+  if (Buffer.isBuffer(raw) && createHash('sha256').update(raw).digest('hex') === pin[1]) return raw.toString('utf8')
+}
+
+if (import.meta.main) {
+  for (const dir of ['.scratch', '.scratch/third-party']) {
+    if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir)
+    if (!lstatSync(dir).isDirectory()) throw Error('Invalid license directory')
+  }
+  for (const [component, [path, sha]] of supplemental) {
+    const file = '.scratch/third-party/' + component + '.txt'
+    const prior = entry(process.cwd(), file, true)
+    if (Buffer.isBuffer(prior) && createHash('sha256').update(prior).digest('hex') === sha) continue
+    const response = await fetch('https://raw.githubusercontent.com/' + path, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
+    })
+    if (!response.ok) throw Error('Cannot obtain license for ' + component)
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if (createHash('sha256').update(bytes).digest('hex') !== sha) throw Error('Review the license for ' + component)
+    writeFileSync(file, bytes, { flag: 'wx' })
+  }
+}
+
+// Paths below a trusted build directory are package data. Never traverse a link.
+function entry(base, path, raw = false) {
+  let file = base,
+    stat = lstatSync(file, { throwIfNoEntry: false })
+  for (const part of path.split('/')) {
+    if (!stat?.isDirectory() || !part || /[:\\\x00-\x1f\x7f]|[ .]$/.test(part)) return
+    file = join(file, part)
+    stat = lstatSync(file, { throwIfNoEntry: false })
+  }
+  if (stat?.isDirectory()) return readdirSync(file).sort()
+  if (stat?.isFile() && stat.nlink === 1 && stat.size <= 4 * 1024 * 1024)
+    return raw ? readFileSync(file) : readFileSync(file, 'utf8').replace(/\r\n?/g, '\n').trim()
+}
+
+function packaged(root, dir, metadata = '') {
+  const refs = new Set()
+  const files = entry(root, dir)
+  if (!Array.isArray(files)) return []
+  function add(path) {
+    const body = entry(root, path)
+    if (typeof body !== 'string' || !body) return false
+    refs.add(path)
+    return true
+  }
+  for (const file of files) {
+    if (legal.test(file)) add(dir + '/' + file)
+    if (file === 'licenses')
+      for (const child of entry(root, dir + '/licenses') ?? []) if (legal.test(child)) add(dir + '/licenses/' + child)
+  }
+  // PEP 639 includes nested third-party terms, often without LICENSE in the filename.
+  for (const [, file] of metadata.matchAll(/^License-File: (.+)/gim)) {
+    if (!add(dir + '/licenses/' + file) && !add(dir + '/' + file)) refs.add('GAP declared license file')
+  }
+  return [...refs].sort()
+}
+
+function rust(rows) {
+  const run = (bin, ...args) =>
+    execFileSync(bin, args, {
+      cwd: 'src-tauri',
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  const host = run('rustc', '--print', 'host-tuple').trim()
+  const flags = ['--frozen', '--features=custom-protocol']
+  const tree = run('cargo', 'tree', ...flags, '--prefix=none', '-e', 'normal,no-proc-macro')
+  const wanted = new Set(tree.match(/^\S+ v\S+/gm)?.slice(1))
+  const { packages } = JSON.parse(run('cargo', 'metadata', ...flags, '--format-version=1', '--filter-platform', host))
+  for (const p of packages) {
+    const key = p.name + ' v' + p.version
+    if (!wanted.has(key) || !p.source?.startsWith('registry+')) continue
+    wanted.delete(key)
+    const dir = dirname(p.manifest_path)
+    if (!lstatSync(dir).isDirectory()) throw Error('Linked registry source')
+    const texts = readdirSync(dir)
+      .sort()
+      .filter((f) => legal.test(f) || f === p.license_file)
+      .map((f) => entry(dir, f))
+    rows.push(['Rust', p.name, p.version, p.license, [], texts])
+  }
+  if (wanted.size || !rows.some(([kind]) => kind === 'Rust')) rows.push(['Rust', 'unresolved-packages', String(wanted.size)])
+}
+
+export function notices(root) {
+  const { node, python, npm, packages } = JSON.parse(entry(root, 'versions.json'))
+  const nodeRefs = packaged(root, 'licenses/node')
+  const rows = [
+    ['Runtime', 'Node.js', node, 'MIT', nodeRefs],
+    [
+      'Runtime',
+      'SQLite',
+      node === process.version ? process.versions.sqlite : undefined,
+      'Public domain',
+      ['https://sqlite.org/copyright.html'],
+    ],
+    [
+      'Runtime',
+      'CPython',
+      python,
+      'PSF-2.0',
+      [...packaged(root, 'python'), ...packaged(root, 'python/lib/python3.13')],
+    ],
+  ]
+  if (!Object.keys(npm ?? {}).length) rows.push(['Server', 'empty-inventory'])
+  for (const [name, p] of Object.entries(npm ?? {})) {
+    const refs = packaged(root, 'licenses/' + name)
+    if (name.startsWith('@napi-rs/keyring-') && p?.version === npm['@napi-rs/keyring']?.version)
+      refs.push(...packaged(root, 'licenses/@napi-rs/keyring'))
+    rows.push(['Server', name, p?.version, p?.license, refs])
+  }
+  const ui = JSON.parse(entry(process.cwd(), 'dist/.vite/license.json') || '[]')
+  const expected = new Set([
+    'react', 'react-dom', '@tauri-apps/api', 'pdfjs-dist',
+    '@fontsource-variable/albert-sans', '@fontsource-variable/source-serif-4', '@fontsource/ibm-plex-mono',
+  ])
+  for (const p of ui) {
+    expected.delete(p?.name)
+    rows.push([p?.name === 'pdfjs-dist' ? 'UI + PDF worker' : 'UI', p?.name, p?.version, p?.identifier, [], [p?.text]])
+  }
+  for (const name of expected) rows.push(['UI', name])
+
+  if (!(entry(process.cwd(), 'dist/assets') ?? []).some((n) => /^pdf\.worker-.*\.mjs$/.test(n)))
+    rows.push(['UI', 'pdf-worker'])
+  const site = 'python/' + (process.platform === 'win32' ? 'Lib' : 'lib/python3.13') + '/site-packages'
+  const pending = new Map(Object.entries(packages ?? {}))
+  if (!pending.size) rows.push(['Wheel', 'empty-inventory'])
+  for (const file of entry(root, site) ?? []) {
+    if (!file.endsWith('.dist-info')) continue
+    const dir = site + '/' + file
+    const body = entry(root, dir + '/METADATA')
+    const metadata = typeof body === 'string' ? body.split('\n\n', 1)[0] : ''
+    const name = metadata
+      .match(/^Name: (.+)/im)?.[1]
+      .toLowerCase()
+      .replace(/[-_.]+/g, '-')
+    const version = metadata.match(/^Version: (.+)/im)?.[1]
+    const id =
+      metadata.match(/^License-Expression: (.+)/im)?.[1] ??
+      metadata.match(/^License: (.{1,60})$/im)?.[1] ??
+      metadata.match(/^Classifier: License :: .* :: (.+)/im)?.[1]
+    if (pending.get(name) === version) pending.delete(name)
+    rows.push(['Wheel', name, version, id, packaged(root, dir, metadata)])
+  }
+  for (const [name, version] of pending) rows.push(['Wheel', name, version])
+  try {
+    rust(rows)
+  } catch {
+    rows.push(['Rust', 'offline-inventory-unavailable'])
+  }
+
+  const texts = new Map(), index = new Set()
+  for (const [kind, name, version, id, refs = [], bodies = []] of rows.sort()) {
+    if (!nameOK.test(name ?? '') || !versionOK.test(version ?? '')) {
+      index.add(kind + ' | GAP missing or invalid package metadata' + (nameOK.test(name ?? '') ? ' for ' + name : ''))
+      continue
+    }
+    const sources = [...refs]
+    if (!sources.length && !bodies.length && (kind === 'Rust' || kind === 'Wheel'))
+      bodies.push(supplement(name, version))
+    for (const body of bodies) {
+      if (typeof body !== 'string' || !body.trim()) continue
+      const text = body.replace(/\r\n?/g, '\n').trim()
+      if (/(?:\b[A-Z]:[\\/](?!\/)|\/(?:home|Users|tmp|private|mnt)\/|\x00)/i.test(text)) {
+        sources.push('GAP unsafe text')
+        continue
+      }
+      if (!texts.has(text)) texts.set(text, texts.size + 1)
+      sources.push('[Text ' + texts.get(text) + ']')
+    }
+    const declared =
+      typeof id === 'string' &&
+      !/^(?:unknown|none|noassertion)$/i.test(id) &&
+      /^[\w(][\w+.,() /-]{0,255}$/.test(id) &&
+      !/\/(?:home|Users|tmp|private|mnt)\//i.test(id)
+        ? id
+        : 'GAP license identifier'
+    index.add([kind, name, version, declared, sources.join(', ') || 'GAP license text'].join(' | '))
+  }
+  return [
+    'FREE Desktop — third-party notices',
+    'Paths refer to files in the runtime. GAP requires review before release.',
+    'Inventory covers the staged runtime, Vite chunks and normal native Cargo dependencies.',
+    'Review bundled native libraries, installer components and separately obtained models independently.',
+    'Vite provides a single text per component. License labels include package declarations and classifiers.',
+    '',
+    ...index,
+    ...Array.from(texts, ([text, n]) => '\n[Text ' + n + ']\n' + text),
+    '',
+  ].join('\n')
+}

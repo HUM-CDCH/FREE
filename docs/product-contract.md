@@ -6,8 +6,31 @@ getting-started guide; the [deployment](operations/deployment.md) and
 [local development](operations/local-development.md) runbooks cover running
 FREE.
 
-FREE lets an authenticated humanities researcher turn source documents into
-structured, evidence-grounded extraction results and review them.
+FREE lets humanities researchers turn source documents into structured,
+evidence-grounded extraction results and review them.
+
+## FREE Desktop
+
+The installed desktop application serves one researcher in a local OS profile.
+Tauri locks its private archive and starts one TypeScript writer over inherited
+pipes. There is no HTTP listener for project data. The local writer uses SQLite
+with WAL and full synchronization. A committed turn binds the attempt, input
+selection, result version, values, evidence and coverage. Following an unclean
+exit the researcher must request resumption. A request with an unknown outcome
+requires confirmation before retry. A stopped extraction cannot be resumed.
+
+The desktop uses the same Article and Unified Catalog readers, schema and
+durable value contracts as the web service. Source files are copied locally.
+Layout and optional OCR run locally. Only the selected provider may receive the
+approved inputs. The desktop uses an existing Codex session or credentials
+provided for the selected connection. API keys stay in memory by default.
+Remembered credentials require the persistent system keychain and are bound
+to the local profile, connection, provider and endpoint. Project data, history
+and exports must never contain a credential. The desktop does not use OIDC,
+PostgreSQL or DBOS. It does not import, expose or synchronize web projects.
+
+The rules below govern the web deployment. Its authentication, ownership and
+durable execution requirements continue to apply independently.
 
 ## Product contract
 
@@ -93,8 +116,10 @@ FREE's normative product and safety contract is:
    address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
    valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
    spellings in `location.alternatives`) and preserves its raw text and offsets.
-   Unsupported dates remain ungrounded. New admissions split an oversized document-metadata schema into field batches
-   and pin `batches_version: 2` on `source_spans`. When an eligible non-derived `source_spans` Article has at least
+   Unsupported dates remain ungrounded. Selections with `document_overflow: "batches"` split oversized
+   document-metadata and record schemas separately at top-level field boundaries; new admissions pin
+   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2`. All record groups read the same source and contribute to one root, keeping their evidence,
+   reconciliation and verification rules. When an eligible non-derived `source_spans` Article has at least
    three nonblank pages, no bulk `@rows` list, an exact token counter (not an upper-bound framing budget), both role
    contexts at least 8,192 tokens (`2 * REPLY_TOKENS`), prompt/schema overhead at most half of the window's usable
    input capacity, and more than 6,144 source tokens (beyond prompt and schema overhead) while still fitting the served
@@ -133,7 +158,7 @@ FREE's normative product and safety contract is:
    selection prompts (including `PremiseWindows` when archival leaves are present, retaining canonical table-cell
    selections) discourage printed field-name prefixes, and resolution explicitly recognizes repeated or reprinted
    entries for the same item.
-   With `document_overflow: "batches"`, an oversized source or single document field is read over whole passage windows
+   With `document_overflow: "batches"`, an oversized source or single field is read over whole passage windows
    (indivisible oversized passages are refused before capture). With the new default, a record field explicitly marked
    `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained
    only after a separate check against its cited premises. Numeric record fields may declare a binary `calculation`.

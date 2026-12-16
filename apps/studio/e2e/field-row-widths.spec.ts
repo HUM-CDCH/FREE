@@ -382,6 +382,15 @@ test('a pointer on a pill\'s right edge reaches the pill, never the actions, at 
   await openSchema(page)
   await expect.poll(async () => (await rail(page).boundingBox())!.width).toBe(368)
   await clickPillEdges(page, 368)
+  // Reproduce a wide fallback font even when the host happens to have the design font.
+  const font = await page.addStyleTag({ content: '[data-row-actions] button { font: 600 19px monospace !important }' })
+  const field = page.getByRole('listitem', { name: 'sex', exact: true })
+  await field.hover()
+  await expect.poll(() => field.getByTitle(/^Allowed values/).evaluate(pill => {
+    const box = pill.getBoundingClientRect()
+    return pill.contains(document.elementFromPoint(box.right - 2, box.top + box.height / 2))
+  })).toBe(true)
+  await font.evaluate(node => node.parentNode?.removeChild(node))
   await resizeRail(page, 264)
   await clickPillEdges(page, 264)
 })

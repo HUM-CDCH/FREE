@@ -9,4 +9,4 @@ export type DurablePage = Omit<StoredPage, 'assessmentVersion' | 'next'> & Asses
   next: (Omit<NonNullable<StoredPage['next']>, 'assessmentVersion'> & AssessmentVersion) | null
 }
 export type { AlternativeBoxGroup, EvidenceLink, ValueBox } from './types.js'
-export type { SourceRange } from './durable-contract.js'
+export type { DurableValue, SourceRange } from './durable-contract.js'

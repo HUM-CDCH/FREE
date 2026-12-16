@@ -65,12 +65,12 @@ export default function ResultsHeader({
   filter: ValueFilter
   onFilter: (filter: ValueFilter) => void
   detailsOpen: boolean
-  menuOpen: boolean
+  menuOpen?: boolean
   menuRef?: Ref<HTMLButtonElement>
   /** The rail header's free width: the status line and ⓘ ⋯ are drawn there, leaving the panel to the values. */
   slot?: HTMLElement | null
   onDetails: () => void
-  onMenu: () => void
+  onMenu?: () => void
   onShowDetails: () => void
   onOneByOne: () => void
   onSaveReview: () => void
@@ -111,7 +111,7 @@ export default function ResultsHeader({
         </p>
       </div>
       <button type="button" aria-label="Run details" aria-expanded={detailsOpen} className={iconButton} onClick={onDetails}><InfoGlyph /></button>
-      <button ref={menuRef} type="button" aria-label="More result actions" aria-haspopup="menu" aria-expanded={menuOpen} className={iconButton} onClick={onMenu}><MoreGlyph /></button>
+      {onMenu && <button ref={menuRef} type="button" aria-label="More result actions" aria-haspopup="menu" aria-expanded={menuOpen} className={iconButton} onClick={onMenu}><MoreGlyph /></button>}
     </>
   )
   return (

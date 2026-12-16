@@ -41,7 +41,7 @@ const plural = (count: number, one: string, many = `${one}s`) =>
  * the earliest such step before anything further.
  */
 export function guidedWorkflow(
-  summary: ProjectContextActivitySummary,
+  summary: Omit<ProjectContextActivitySummary, 'lastActivityAt'>,
   { sourcesInFlight = false, nowMs }: { sourcesInFlight?: boolean; nowMs?: number } = {},
 ): GuidedWorkflow {
   const position = phaseOrder.indexOf(summary.phase)

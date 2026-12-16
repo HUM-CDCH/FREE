@@ -26,7 +26,7 @@ const on = (lit: boolean) => lit ? 'bg-ev-soft text-ink' : 'bg-surface-muted'
 const fieldOf = (item: unknown, name: string) => item && typeof item === 'object' ? (item as Record<string, unknown>)[name] : null
 const within = (path: Path, at: Path | undefined) => at && path.every((step, index) => at[index] === step) ? at : undefined
 /** The cells under `path` (the whole value, or one row) that can still be approved. */
-const approvable = (pick: PartPick | undefined, path: Path) => pick?.review?.open
+const approvable = (pick: PartPick | undefined, path: Path) => pick?.review?.open && !pick.review.single
   ? [...pick.parts.values()].filter(part => part.reviewable && !part.approved && within(path, part.path)) : []
 // shortcut: counted characters stand in for the rail's measured width; measure the container if the rail becomes resizable.
 const fitsRail = (columns: readonly SchemaNode[], rows: readonly unknown[]) => columns.reduce((width, column) => width + rows.reduce<number>(
@@ -79,14 +79,14 @@ function CellDecision({ pick, part, node, formId }: { pick: PartPick; part: Valu
     {edit?.active && editable(part) ? <>
       {!formId && <CellEditor pick={pick} part={part} node={node} formId={form} />}
       <span className={segments}>
-        <button type="submit" form={form} title="Enter" className={segment}><ApprovedGlyph />Save{review.advance && <> and next <Kbd>↵</Kbd></>}</button>
+        <button type="submit" form={form} title="Enter" aria-label={review.saveLabel} className={segment}><ApprovedGlyph />Save{review.advance && <> and next <Kbd>↵</Kbd></>}</button>
         <button type="button" title="Esc" className={segment} onClick={() => cancelEdit(pick, part)}>Cancel</button>
       </span>
     </> : state === 'approved' || state === 'edited' ? <>
       <span className={`${said} shrink-0 font-semibold text-ink`}>{PART_STATE_WORD[state]}</span>
       {state === 'edited' && <span className={`${said} text-ink-muted`} title={shownValue(part.extracted)}>Original: <s>{shownValue(part.extracted)}</s></span>}
       {review.open && <span className={segments}>
-        <button type="button" className={segment} onClick={() => review.onApproval([part], false)}><UndoGlyph />{state === 'edited' ? 'Undo edit' : 'Undo approval'}</button>
+        <button type="button" className={segment} aria-label={review.undoLabel} onClick={() => review.onApproval([part], false)}><UndoGlyph />{state === 'edited' ? 'Undo edit' : 'Undo approval'}</button>
       </span>}
     </> : review.open ? <>
       {state === 'unrecorded' && <span className={`${said} text-ink-muted`} title={PART_STATE_WORD[state]}>{PART_STATE_WORD[state]}</span>}
@@ -136,7 +136,7 @@ function Display({ node, value, path = [], pick, formId }: {
     const glyph = <>{state === 'approved' && <ApprovedGlyph />}{state === 'edited' && <EditedGlyph />}{state === 'to-check' && <DoubtGlyph />}</>
     // The editor is the cell itself, made a field: the same box, glyph and wrapping.
     if (selected && edit?.active && formId) return <CellEditor pick={pick} part={part!} node={node} formId={formId} lead={glyph} fieldClass="rounded-sm px-1" />
-    return <button type="button" aria-pressed={selected} data-result-part-key={key}
+    return <button type="button" aria-pressed={selected} data-result-part-key={key} data-review-part={JSON.stringify(path)}
       aria-label={part ? `${part.name}: ${shown}${state && state !== 'unread' ? `, ${PART_STATE_WORD[state].toLowerCase()}` : ''}` : undefined}
       title={linked ? selected && edit ? 'Click to edit' : undefined : 'Source not found'}
       onClick={() => selected && edit ? edit.start() : pick.onPick(selected ? null : key)}

@@ -1,0 +1,265 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { Queue } from '../src/queue.ts'
+import { Connections } from '../src/connections.ts'
+const key = 'opaque-' + randomUUID()
+const spec = { provider: 'openai', model: 'gpt-test', apiKey: key }
+const local = { provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:19000/v1/', model: 'manual/org-model:9b' }
+const codex = { provider: 'codex-cli', model: 'gpt-codex' }
+const clean = (v) => assert.equal(JSON.stringify(v).includes(key), false)
+function store(t) {
+  const root = mkdtempSync(join(tmpdir(), 'free-credentials-'))
+  const file = join(root, 'desktop.sqlite')
+  const entries = new Map<string, string>()
+  const profile = randomUUID()
+  let locked = false,
+    calls = 0
+  const entry = async (service: string, account: string) => {
+    ++calls
+    clean([service, account])
+    const id = service + '/' + account
+    function guard() {
+      if (locked) throw Error('locked ' + key)
+    }
+    return {
+      async setPassword(value) {
+        guard()
+        entries.set(id, value)
+      },
+      async getPassword() {
+        guard()
+        return entries.get(id) ?? null
+      },
+      async deleteCredential() {
+        guard()
+        return entries.delete(id)
+      },
+    }
+  }
+  const databases: DatabaseSync[] = []
+  function open(user = profile) {
+    const db = new DatabaseSync(file)
+    databases.push(db)
+    const q = new Queue(db)
+    return new Connections(q, user, entry)
+  }
+  function scan() {
+    for (const name of readdirSync(root)) assert.equal(readFileSync(join(root, name)).includes(key), false, name)
+  }
+  t.after(() => {
+    for (const db of databases) if (db.isOpen) db.close()
+    try {
+      scan()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+  const c = open()
+  return { open, c, entries, scan, lock: () => (locked = true), unlock: () => (locked = false), count: () => calls }
+}
+test('roles separate, deferred first use, canonical URLs, atomic changes', async (t) => {
+  const { c, open, count } = store(t)
+  assert.equal(c.current('extract'), undefined)
+  const a = await c.add(codex),
+    b = await c.add(local)
+  assert.notEqual(a.id, b.id)
+  assert.equal(a.baseUrl, 'codex://local')
+  assert.equal(b.baseUrl, 'http://127.0.0.1:19000/v1')
+  assert.equal((await c.load(a)).apiKey, undefined)
+  assert.equal((await c.load(b)).apiKey, undefined)
+  assert.equal(count(), 0)
+  c.assign({ chat: a.id, schema: a.id, extract: b.id })
+  assert.throws(() => c.assign({ chat: b.id, schema: randomUUID() }))
+  assert.deepEqual(c.current('chat'), a)
+  assert.deepEqual(open().current('extract'), b)
+  assert.equal((await c.load(a)).providerId, 'codex-cli')
+  c.assign({ chat: null })
+  assert.equal(c.current('chat'), undefined)
+  assert.deepEqual(c.current('schema'), a)
+})
+test('key retained only for current session, route remains fixed', async (t) => {
+  const { c, open, scan, count } = store(t)
+  const a = await c.add(spec)
+  c.assign({ extract: a.id })
+  clean([a, c.list(), c.current('extract')])
+  assert.equal(a.credential, 'session')
+  assert.equal(a.baseUrl, 'https://api.openai.com/v1')
+  assert.equal((await c.load(a)).apiKey, key)
+  scan()
+  const d = open()
+  await assert.rejects(() => d.load(a), /credential_missing/)
+  assert.equal(count(), 0)
+  await c.forget(a.id)
+  await assert.rejects(() => c.load(a))
+  await assert.rejects(() => c.load(c.list().find((x) => x.id === a.id)))
+})
+test('remember, relaunch, independent connections and removal', async (t) => {
+  const { c, open, entries, scan } = store(t)
+  const a = await c.add({ ...spec, remember: true }),
+    b = await c.add({ ...spec, apiKey: 'other-value', remember: true })
+  assert.equal(entries.size, 2)
+  assert.equal(a.credential, 'remembered')
+  const d = open()
+  const model = await d.load(a)
+  assert.equal(model.id, a.model)
+  assert.equal(model.providerId, 'openai')
+  assert.equal(model.apiKey, key)
+  assert.equal(model.baseUrl, a.baseUrl)
+  assert.ok(model.contextTokens > model.maxTokens && model.maxTokens > 0)
+  clean([a, b, d.list()])
+  scan()
+  await d.forget(a.id)
+  assert.equal(entries.size, 1)
+  await assert.rejects(() => d.load(a))
+  assert.equal((await d.load(b)).apiKey, 'other-value')
+  await assert.rejects(() => open().load(a))
+})
+test('profile, id, provider, URL, model, parameters and credential cannot be swapped', async (t) => {
+  const { c, open } = store(t)
+  const a = await c.add({ ...local, remember: true, apiKey: key })
+  for (const delta of [
+    { baseUrl: 'https://example.invalid/v1' },
+    { id: randomUUID() },
+    { provider: 'openai' },
+    { model: 'different' },
+    { credential: 'none' },
+    { maxTokens: 1 },
+  ]) {
+    await assert.rejects(() => c.load({ ...a, ...delta }))
+  }
+  try {
+    const d = open(randomUUID())
+    await assert.rejects(() => d.load(a))
+  } catch (e) {
+    if (e.code === 'ERR_ASSERTION') throw e
+    clean(String(e))
+  }
+  const b = await c.add({ ...local, baseUrl: 'https://example.invalid/v1' })
+  assert.equal((await c.load(b)).apiKey, undefined)
+  assert.equal((await c.load(a)).apiKey, key)
+})
+test('locked keychain surfaces a safe error, session only remains possible', async (t) => {
+  const { c, open, lock, unlock, entries } = store(t)
+  const a = await c.add({ ...spec, remember: true })
+  lock()
+  for (const op of [() => c.add({ ...spec, remember: true }), () => open().load(a), () => c.forget(a.id)])
+    await assert.rejects(op, (e) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    })
+  const b = await c.add(spec)
+  assert.equal((await c.load(b)).apiKey, key)
+  unlock()
+  await c.forget(a.id)
+  assert.equal(entries.size, 0)
+})
+test('provider and model fields cannot smuggle credentials', async (t) => {
+  const { c, entries } = store(t)
+  for (const values of [
+    { ...spec, apiKey: undefined },
+    { ...codex, apiKey: key },
+    { ...spec, provider: 'unknown' },
+    { ...codex, model: '' },
+    { ...spec, apiKey: 'x\r\ny' },
+    { ...spec, model: 'prefix ' + key },
+    { ...spec, model: key },
+    { ...spec, baseUrl: 'https://example.invalid/v1' },
+  ]) {
+    await assert.rejects(
+      () => c.add(values),
+      (e) => {
+        clean(String(e))
+        return true
+      },
+    )
+  }
+  assert.equal(entries.size, 0)
+  assert.deepEqual(c.list(), [])
+})
+test('unsafe destinations rejected before keychain', async (t) => {
+  const { c, count } = store(t)
+  for (const baseUrl of [
+    'https://example.invalid/?access_token=' + key,
+    'https://test:' + key + '@example.invalid/v1',
+    'https://example.invalid/foo#' + key,
+    'https://example.invalid/' + key,
+    'http://remote.invalid/v1',
+    'file:///tmp',
+    'javascript:alert(1)',
+    'http://localhost.example.invalid',
+    'https://no space',
+  ]) {
+    await assert.rejects(
+      () => c.add({ ...local, baseUrl, apiKey: key, remember: true }),
+      (e) => {
+        clean(String(e))
+        return true
+      },
+    )
+  }
+  assert.equal(count(), 0)
+  assert.deepEqual(c.list(), [])
+})
+test('forgotten remembered key cannot be reselected or sent anonymously', async (t) => {
+  const { c } = store(t)
+  const a = await c.add({ ...local, apiKey: key, remember: true })
+  c.assign({ extract: a.id })
+  await c.forget(a.id)
+  await assert.rejects(() => c.load(a))
+  const item = c.list().find((i) => i.id === a.id)
+  if (item) await assert.rejects(() => c.load(item))
+  assert.throws(() => c.assign({ extract: a.id }))
+})
+test('only an empty session at its original target can be authorized again', async (t) => {
+  const { c, open } = store(t)
+  const target = await c.add({ ...local, apiKey: key })
+  const chat = await c.add(codex)
+  c.assign({ extract: target.id, chat: chat.id })
+  assert.deepEqual(c.missingSessions(), [])
+  const second = open()
+  assert.deepEqual(second.missingSessions(), [target.id])
+  await assert.rejects(open('other').reauthorize(target, key))
+  for (const change of [
+    { extra: true },
+    { baseUrl: 'https://example.invalid' },
+    { credential: 'none' },
+    { provider: 'openai' },
+    { model: 'other' },
+    { id: randomUUID() },
+  ])
+    await assert.rejects(second.reauthorize({ ...target, ...change }, key))
+  for (const k of ['', ' ', 'a\nb', null, 7, target.model]) await assert.rejects(second.reauthorize(target, k))
+  const attempts = await Promise.allSettled([second.reauthorize(target, key), second.reauthorize(target, 'other')])
+  assert.deepEqual(
+    attempts.map((r) => r.status),
+    ['fulfilled', 'rejected'],
+  )
+  assert.deepEqual(second.missingSessions(), [])
+  assert.equal((await second.load(target)).apiKey, key)
+  assert.deepEqual(second.current('extract'), target)
+  assert.deepEqual(second.current('chat'), chat)
+  for (const other of [chat, await c.add(local), await c.add({ ...spec, remember: true })])
+    await assert.rejects(second.reauthorize(other, key))
+  await second.forget(target.id)
+  await assert.rejects(second.reauthorize(target, key))
+  await assert.rejects(c.load(target))
+})
+test('only strip an endpoint suffix from the URL path, preserving its host', async (t) => {
+  const { c, open } = store(t)
+  for (const [baseUrl, canonical] of [
+    ['https://chat/completions', 'https://chat/completions'],
+    ['https://example.invalid/v1/chat/completions/', 'https://example.invalid/v1'],
+    ['https://münchen.example.invalid/v1', new URL('https://münchen.example.invalid/v1').href],
+  ]) {
+    const target = await c.add({ ...local, baseUrl, apiKey: key })
+    assert.equal(target.baseUrl, canonical)
+    const second = open()
+    await second.reauthorize(target, key)
+    assert.equal((await second.load(target)).baseUrl, canonical)
+  }
+})

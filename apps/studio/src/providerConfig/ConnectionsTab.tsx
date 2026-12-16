@@ -7,9 +7,7 @@ import { ProbeDot, ProbeStatusLine } from './ProbeStatus'
 import { probeCatalog, probeText, type ProbeView } from './useProbeLifecycle'
 import type { ProviderConfigDraft } from './useProviderConfigDraft'
 import { SettingsViews } from './SettingsViews'
-
-const FIELD_CLASS =
-  'w-full rounded-lg border border-line-strong bg-canvas px-2.75 py-2 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-faint focus-visible:border-accent aria-invalid:border-danger'
+import { ConnectionField, FIELD_CLASS } from './ConnectionField'
 
 type Props = {
   accountId: string
@@ -188,23 +186,21 @@ function ConnectionForm({
         {provider?.label ?? connection.provider} connection
       </h3>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-semibold text-ink-muted">Name</span>
+        <ConnectionField label="Name">
           <input
             value={connection.name}
             onChange={(event) => editor.updateConnection(connection.id, { name: event.target.value })}
             className={FIELD_CLASS}
           />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-semibold text-ink-muted">Base URL</span>
+        </ConnectionField>
+        <ConnectionField label="Base URL">
           <input
             value={connection.baseUrl ?? ''}
             onChange={(event) => editor.updateConnection(connection.id, { baseUrl: event.target.value })}
             spellCheck={false}
             className={`font-mono ${FIELD_CLASS}`}
           />
-        </label>
+        </ConnectionField>
       </div>
       <KeyLine accountId={accountId} connection={connection} provider={provider} editor={editor} replacing={replacing} onReplacing={onReplacing} />
       <div className="flex flex-wrap items-center justify-between gap-3">

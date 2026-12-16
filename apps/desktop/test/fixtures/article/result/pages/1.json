@@ -1,0 +1,32 @@
+{
+  "page": 1,
+  "generation": "20261215T133740.063738Z-76a83dd3",
+  "size_pt": [
+    595,
+    842
+  ],
+  "segments": [
+    {
+      "text": "Atlante",
+      "bbox_pt": [
+        72,
+        64.10199999999998,
+        106.24300000000002,
+        74.27700000000004
+      ],
+      "extent": "block",
+      "status": "ok"
+    },
+    {
+      "text": "An illustrated history of maps and atlases.",
+      "bbox_pt": [
+        72,
+        92.10199999999998,
+        275.58800000000014,
+        102.27700000000004
+      ],
+      "extent": "block",
+      "status": "ok"
+    }
+  ]
+}

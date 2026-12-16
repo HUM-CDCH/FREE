@@ -3,9 +3,11 @@
 @import "tailwindcss/preflight.css" layer(base);
 @import "tailwindcss/utilities.css" layer(utilities);
 
+@source "./";
+
 @theme {
-  --font-sans: "Albert Sans", ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-serif: "Source Serif 4", ui-serif, Georgia, serif;
+  --font-sans: "Albert Sans", "Albert Sans Variable", ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-serif: "Source Serif 4", "Source Serif 4 Variable", ui-serif, Georgia, serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   /* Workspace surfaces and interaction colours */
@@ -208,7 +210,7 @@
   min-height: 3.625rem;
 }
 
-/* The document scrolls under the toolbar. --toolbar-inset is the toolbar's bottom edge, which DocumentWorkspace
+/* The document scrolls under the toolbar. --toolbar-inset is the toolbar's bottom edge, which DocumentPane
    measures because the controls wrap: each scroller starts its content below it and keeps what it scrolls to
    clear of it. */
 .document-pane :is(.pdf-viewer, .markdown-view) {

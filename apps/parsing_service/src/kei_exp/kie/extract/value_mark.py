@@ -354,7 +354,7 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
     placed from the page image), and every refusal by its reason: the page image's, as `scan: ...`, where it was
     read."""
     from kei_exp.kie.extract import scan_mark  # it builds on this module
-    deadline = time.monotonic() + SCAN_SECONDS if scan_mark.available() else None
+    deadline = time.monotonic() + SCAN_SECONDS if pdf is not None and scan_mark.available() else None
     passages = list(passages)
     by_id = {passage.id: passage for passage in passages}
     todo_links: list[tuple[dict, list[list[_Part]]]] = []

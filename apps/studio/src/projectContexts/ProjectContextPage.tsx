@@ -1,9 +1,11 @@
 import { ReprocessSourceModal } from './ReprocessSourceModal'
 import { sourceName } from '../sourceIngestionMachine'
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useEffect, useId, useRef, useState, type RefObject } from 'react'
 import type { NavigableRoute, ProjectResource } from '../projectNavigation'
 import type { SourceIngestionItem, SourceLayout } from '../sourceIngestionMachine'
-import { projectContextNameSchema } from '../../shared/projectContext.contract'
+import ProjectPageView from './ProjectPageView'
+import ProjectSources from './ProjectSources'
+import { PdfIcon } from './projectIcons'
 import type { ProjectSpreadsheetVersion } from '../../shared/projectSpreadsheet.contract'
 import { isLiveIngestion } from '../../shared/sourceDocumentIngestion.contract'
 import {
@@ -32,12 +34,12 @@ import {
 import { useSourceDocumentDownload } from './useSourceDocumentDownload'
 import { pendingSources, useProjectContexts } from './useProjectContexts'
 import ProjectStatus from './ProjectStatus'
-import { useOpenDocumentTabs } from '../useOpenDocumentTabs'
 import { liveIngestionLabel, parsingSummary, useNow } from './ingestionEstimate'
 import { EvaluationRoundsPanel } from './EvaluationRoundsPanel'
 
 export type ProjectContextPageProps = {
   projectContextId: string
+  activeDocumentId?: string | null
   /** The routed view. The route owns which resource tab is open, so a tab is
    * linkable, survives a refresh, and takes part in browser history. */
   resource: ProjectResource
@@ -66,176 +68,6 @@ type SchemaHistoryState =
   | { status: 'loading' }
   | { status: 'ready'; revisions: Awaited<ReturnType<typeof listSchemaRevisions>> }
   | { status: 'error'; message: string }
-
-/**
- * The inline rename form. It keeps the typed name and shows a retryable
- * failure in place; only an acknowledged write closes it.
- */
-function RenameForm({
-  initialName,
-  onSubmit,
-  onCancel,
-}: {
-  initialName: string
-  onSubmit: (name: string) => Promise<{ message: string } | null>
-  onCancel: () => void
-}) {
-  const [name, setName] = useState(initialName)
-  const [failure, setFailure] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  // The shared contract decides, so the field never narrows it: a name that
-  // trims down to the limit stays submittable however it was typed.
-  const named = projectContextNameSchema.safeParse(name)
-
-  return (
-    <form
-      className="flex flex-wrap items-center gap-2"
-      onSubmit={async (event) => {
-        event.preventDefault()
-        if (!named.success) return
-        setSaving(true)
-        setFailure(null)
-        const rejected = await onSubmit(named.data)
-        // A success unmounts this form; a failure keeps the typed name.
-        if (rejected) {
-          setSaving(false)
-          setFailure(rejected.message)
-        }
-      }}
-    >
-      <input
-        autoFocus
-        className="h-7 min-w-0 max-w-md flex-1 border-b border-line-strong bg-transparent px-0 py-0 text-lg font-bold leading-7 text-ink outline-none focus-visible:border-accent disabled:opacity-60"
-        aria-label="Project name"
-        value={name}
-        disabled={saving}
-        aria-invalid={!named.success}
-        aria-describedby={failure ? 'rename-project-context-error' : undefined}
-        onChange={(event) => setName(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape' && !saving) onCancel()
-        }}
-      />
-      {failure && (
-        <p
-          id="rename-project-context-error"
-          className="basis-full text-[11px] leading-snug text-danger [overflow-wrap:anywhere]"
-          role="alert"
-        >
-          {failure}
-        </p>
-      )}
-      <button
-        className="rounded-md p-1.5 leading-none text-green outline-none transition-colors hover:bg-green-soft disabled:opacity-60"
-        type="submit"
-        aria-label="Rename"
-        title="Rename"
-        disabled={saving || !named.success}
-      >
-        <span aria-hidden="true">✓</span>
-      </button>
-      <button
-        className="rounded-md p-1.5 leading-none text-ink-muted outline-none transition-colors hover:bg-line/60 hover:text-ink disabled:opacity-60"
-        type="button"
-        aria-label="Cancel"
-        title="Cancel"
-        onClick={onCancel}
-        disabled={saving}
-      >
-        <span aria-hidden="true">×</span>
-      </button>
-    </form>
-  )
-}
-
-function PencilIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 20 20"
-      fill="currentColor"
-    >
-      <path d="M13.586 3.586a2 2 0 1 1 2.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793 3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
-    </svg>
-  )
-}
-
-function PdfIcon() {
-  return (
-    <span
-      className="flex size-8 shrink-0 items-center justify-center rounded-md border border-line bg-surface text-[9px] font-bold tracking-tight text-danger"
-      aria-hidden="true"
-    >
-      PDF
-    </span>
-  )
-}
-
-function TrashIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="15"
-      height="15"
-      viewBox="0 0 20 20"
-      fill="none"
-    >
-      <path
-        d="M3.5 5.5h13M8 2.5h4l1 3H7l1-3ZM5.5 5.5l.75 11h7.5l.75-11M8.25 8.5v5M11.75 8.5v5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-function DownloadIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="16"
-      height="16"
-      viewBox="0 0 20 20"
-      fill="none"
-    >
-      <path
-        d="M10 2.5v9m0 0 3.5-3.5M10 11.5 6.5 8M3.5 13.5v2.75c0 .69.56 1.25 1.25 1.25h10.5c.69 0 1.25-.56 1.25-1.25V13.5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-/** A part of the project's record that folds away until opened; its state is the route's, so links can open it. */
-function ProjectSection({ title, description, open, onToggle, children }: {
-  title: string
-  description: string
-  open: boolean
-  onToggle: (open: boolean) => void
-  children: ReactNode
-}) {
-  const bodyId = useId(), descriptionId = useId()
-  return (
-    <section aria-label={title} className="mt-6 border-t border-line pt-3">
-      <h2 className="m-0">
-        <button type="button" aria-expanded={open} aria-controls={bodyId} aria-describedby={descriptionId} onClick={() => onToggle(!open)}
-          className="flex w-full min-w-0 cursor-pointer items-baseline gap-2 rounded-sm py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
-          <span aria-hidden="true" className={`inline-block text-[10px] text-ink-muted transition-transform ${open ? 'rotate-90' : ''}`}>▶</span>
-          <span className="shrink-0 text-xs font-bold text-ink">{title}</span>
-        </button>
-        <span id={descriptionId} className="ml-4.5 block truncate text-[11px] font-normal text-ink-faint" title={description}>{description}</span>
-      </h2>
-      {open && <div id={bodyId}>{children}</div>}
-    </section>
-  )
-}
 
 const FORMAT_EXAMPLE_COLUMNS = [
   'filename',
@@ -455,6 +287,7 @@ function localStatus(source: SourceIngestionItem): string {
 
 export default function ProjectContextPage({
   projectContextId,
+  activeDocumentId,
   resource,
   onNavigate,
   onOpenSourceDocument,
@@ -481,8 +314,6 @@ export default function ProjectContextPage({
   } = useProjectContexts()
   const [dismissFailures, setDismissFailures] = useState<Readonly<Record<string, string>>>({})
   const fileInput = useRef<HTMLInputElement>(null)
-  const [renaming, setRenaming] = useState(false)
-  const [deleting, setDeleting] = useState(false)
   const [reprocessingSource, setReprocessingSource] = useState<{
     sourceDocumentId: string
     name: string
@@ -491,7 +322,6 @@ export default function ProjectContextPage({
     sourceDocumentId: string
     name: string
   } | null>(null)
-  const [dragging, setDragging] = useState(false)
   // The status's Extract or Review in grid, handed to Runs & exports once it is open (ADR 0041).
   const [guidedRequest, setGuidedRequest] = useState<'batch' | 'review' | null>(null)
   // How new uploads are read: scanned two-page spreads are split into book
@@ -504,8 +334,6 @@ export default function ProjectContextPage({
   // unless opened, or unless this project already has spreadsheet work.
   const [spreadsheetExpanded, setSpreadsheetExpanded] = useState<boolean | null>(null)
   const [codebookOpen, setCodebookOpen] = useState(false)
-  const [filter, setFilter] = useState('')
-  const [sort, setSort] = useState<'newest' | 'oldest' | 'name'>('newest')
   const [settledSchemaList, setSettledSchemaList] =
     useState<SchemaListState | null>(null)
   const [schemaRetry, setSchemaRetry] = useState(0)
@@ -558,11 +386,7 @@ export default function ProjectContextPage({
     settledSchemaList?.requestKey === schemaRequestKey
       ? settledSchemaList
       : null
-  const renameTrigger = useRef<HTMLButtonElement>(null)
-  const deleteTrigger = useRef<HTMLButtonElement>(null)
   const deleteSourceReturnFocus = useRef<HTMLElement>(null)
-  const restoreRenameFocus = useRef(false)
-  const sourceListRef = useRef<HTMLUListElement>(null)
   const { downloadSource, downloadFailure } =
     useSourceDocumentDownload(projectContextId)
   const branch = branches[projectContextId]
@@ -591,22 +415,6 @@ export default function ProjectContextPage({
     serverIngestions.some(isLiveIngestion)
   const nowMs = useNow(serverIngestions.some(isLiveIngestion))
   const summary = parsingSummary(serverIngestions, nowMs)
-  const sourceDocuments =
-    branch?.status === 'ready'
-      ? branch.detail.sourceDocuments
-          .filter((document) =>
-            document.name
-              .toLocaleLowerCase()
-              .includes(filter.trim().toLocaleLowerCase()),
-          )
-          .toSorted((left, right) => {
-            if (sort === 'name') return left.name.localeCompare(right.name)
-            const difference =
-              new Date(left.createdAt).getTime() -
-              new Date(right.createdAt).getTime()
-            return sort === 'oldest' ? difference : -difference
-          })
-      : []
   const sourceStatus =
     branch?.status === 'loading'
       ? 'Loading Source Documents…'
@@ -700,19 +508,6 @@ export default function ProjectContextPage({
       },
     )
   }
-
-  useEffect(() => {
-    const closeOtherMenus = (event: PointerEvent) => {
-      const openMenus = sourceListRef.current?.querySelectorAll('details[open]')
-      openMenus?.forEach((details) => {
-        if (!details.contains(event.target as Node)) {
-          details.removeAttribute('open')
-        }
-      })
-    }
-    document.addEventListener('pointerdown', closeOtherMenus)
-    return () => document.removeEventListener('pointerdown', closeOtherMenus)
-  }, [])
 
   useEffect(() => {
     if (tab !== 'schemas') return
@@ -809,8 +604,6 @@ export default function ProjectContextPage({
   const allSourceDocuments =
     branch?.status === 'ready' ? branch.detail.sourceDocuments : []
   // Continue opens the chat where the researcher left it: the project's open document, else its first.
-  const { activeSourceDocumentIdFor } = useOpenDocumentTabs()
-  const activeDocumentId = activeSourceDocumentIdFor(projectContextId)
   const continueDocument = allSourceDocuments.find(({ sourceDocumentId }) => sourceDocumentId === activeDocumentId)
     ?? allSourceDocuments[0] ?? null
 
@@ -894,145 +687,48 @@ export default function ProjectContextPage({
     )
 
   return (
-    <div className="scrollbar-subtle flex h-full flex-col overflow-y-auto">
-      <div
-        className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-6 px-4 pt-6 sm:p-8 sm:pb-0"
-      >
-        <header>
-          {renaming && project ? (
-            <RenameForm
-              initialName={project.name}
-              onSubmit={async (name) => {
-                const rejected = await renameProject(projectContextId, name)
-                if (!rejected) {
-                  restoreRenameFocus.current = true
-                  setRenaming(false)
-                }
-                return rejected
-              }}
-              onCancel={() => {
-                restoreRenameFocus.current = true
-                setRenaming(false)
+    <ProjectPageView
+      project={project}
+      onRename={(name) => renameProject(projectContextId, name)}
+      onDelete={() => deleteProject(projectContextId)}
+      onHome={() => onNavigate({ kind: 'root' })}
+      tab={tab}
+      onTab={(tab) => onNavigate({ kind: 'project', projectContextId, tab })}
+      status={
+        <>
+          {projectSummary && (
+            <ProjectStatus
+              summary={projectSummary}
+              sourcesInFlight={sourcesInFlight}
+              onContinue={continueDocument ? () => onOpenSourceDocument(projectContextId, continueDocument.sourceDocumentId, continueDocument.name) : null}
+              batch={{
+                // Extracting and reviewing open in Runs & exports, where the batch's preparation and grid are.
+                extract: () => { setGuidedRequest('batch'); onNavigate({ kind: 'project', projectContextId, tab: 'extractions' }) },
+                review: () => { setGuidedRequest('review'); onNavigate({ kind: 'project', projectContextId, tab: 'extractions' }) },
+                upload: () => fileInput.current?.click(),
+                exported: { projectContextId, name: project?.name ?? 'Project',
+                  documents: allSourceDocuments.map(({ sourceDocumentId, name }) => ({ id: sourceDocumentId, name })) },
               }}
             />
-          ) : (
-            <div className="flex items-center gap-2">
-              <h1 className="min-w-0 text-lg font-bold text-ink [overflow-wrap:anywhere]">
-                {project?.name ?? 'Project'}
-              </h1>
-              <button
-                ref={(button) => {
-                  if (button && restoreRenameFocus.current) {
-                    restoreRenameFocus.current = false
-                    button.focus()
-                  }
-                  renameTrigger.current = button
-                }}
-                className="shrink-0 rounded-md p-1.5 text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink disabled:opacity-60"
-                type="button"
-                aria-label="Rename"
-                title="Rename"
-                onClick={() => setRenaming(true)}
-                disabled={!project}
-              >
-                <PencilIcon />
-              </button>
-              <span className="flex-1" />
-              <button
-                ref={deleteTrigger}
-                className="shrink-0 rounded-md p-1.5 text-danger outline-none transition-colors hover:bg-danger/10 disabled:opacity-60"
-                type="button"
-                aria-label="Delete project"
-                title="Delete project"
-                onClick={() => setDeleting(true)}
-                disabled={!project}
-              >
-                <TrashIcon />
-              </button>
-            </div>
           )}
-        </header>
 
-        {projectSummary && (
-          <ProjectStatus
-            summary={projectSummary}
-            sourcesInFlight={sourcesInFlight}
-            onContinue={continueDocument ? () => onOpenSourceDocument(projectContextId, continueDocument.sourceDocumentId, continueDocument.name) : null}
-            batch={{
-              // Extracting and reviewing open in Runs & exports, where the batch's preparation and grid are.
-              extract: () => { setGuidedRequest('batch'); onNavigate({ kind: 'project', projectContextId, tab: 'extractions' }) },
-              review: () => { setGuidedRequest('review'); onNavigate({ kind: 'project', projectContextId, tab: 'extractions' }) },
-              upload: () => fileInput.current?.click(),
-              exported: { projectContextId, name: project?.name ?? 'Project',
-                documents: allSourceDocuments.map(({ sourceDocumentId, name }) => ({ id: sourceDocumentId, name })) },
-            }}
-          />
-        )}
-
-        <EvaluationRoundsPanel projectContextId={projectContextId} />
-
-      </div>
-
-      <div
-        className="mx-auto w-full max-w-3xl flex-1 px-4 pb-28 sm:p-8 sm:pb-28"
-      >
-        {/* The project's record, not its workflow, which the chat leads: its documents first; the schema's tools
-            and every run with its spreadsheets fold away below until opened. */}
-          <div
-            id="project-sources-panel"
-            role="region"
-            aria-label="Documents"
-          >
-            <p className="sr-only" role="status" aria-atomic="true">
-              {sourceStatus}
-            </p>
-            <label
-              className={`flex cursor-pointer flex-col items-center gap-1 rounded-lg border border-dashed px-6 py-8 text-center outline-none transition-colors focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/40 ${
-                dragging
-                  ? 'border-accent bg-accent-soft'
-                  : 'border-line-strong hover:border-accent'
-              }`}
-              onDragEnter={(event) => {
-                event.preventDefault()
-                setDragging(true)
-              }}
-              onDragOver={(event) => event.preventDefault()}
-              onDragLeave={(event) => {
-                const next = event.relatedTarget
-                if (
-                  !(next instanceof Node) ||
-                  !event.currentTarget.contains(next)
-                )
-                  setDragging(false)
-              }}
-              onDrop={(event) => {
-                event.preventDefault()
-                setDragging(false)
-                // The server owns file validation so invalid uploads remain
-                // visible, retryable failures instead of disappearing here.
-                addFiles(Array.from(event.dataTransfer.files))
-              }}
-            >
-              <span
-                id="project-source-drop-label"
-                className="text-sm font-semibold text-ink"
-              >
-                Drop PDFs here or browse
-              </span>
-              <input
-                ref={fileInput}
-                className="sr-only"
-                type="file"
-                accept=".pdf,application/pdf"
-                aria-labelledby="project-source-drop-label"
-                multiple
-                onChange={(event) => {
-                  const files = Array.from(event.target.files ?? [])
-                  event.target.value = ''
-                  addFiles(files)
-                }}
-              />
-            </label>
+          <EvaluationRoundsPanel projectContextId={projectContextId} />
+        </>
+      }
+      sources={
+        <ProjectSources
+          documents={branch?.status === 'ready' ? branch.detail.sourceDocuments : undefined}
+          picker={{ addFiles }}
+          inputRef={fileInput}
+          status={sourceStatus}
+          onOpen={({ sourceDocumentId, name }) => onOpenSourceDocument(projectContextId, sourceDocumentId, name)}
+          onReprocess={({ sourceDocumentId, name }) => setReprocessingSource({ sourceDocumentId, name })}
+          onDownload={downloadSource}
+          onDelete={({ sourceDocumentId, name }, trigger) => {
+            deleteSourceReturnFocus.current = trigger
+            setDeletingSource({ sourceDocumentId, name })
+          }}
+          controls={
             <label className="mt-2 flex items-center justify-end gap-2 text-xs text-ink-muted">
               Page layout
               <select
@@ -1044,807 +740,608 @@ export default function ProjectContextPage({
                 <option value="spreads">Scanned two-page spreads</option>
               </select>
             </label>
+          }
+          notices={
+            <>
+              {downloadFailure && (
+                <p className="mt-3 text-xs text-danger [overflow-wrap:anywhere]" role="alert">
+                  {downloadFailure}
+                </p>
+              )}
 
-            <div className="mt-3 flex items-center gap-3">
-              <div className="relative min-w-0 flex-1">
-                <svg
-                  aria-hidden="true"
-                  className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint"
-                  width="14"
-                  height="14"
-                  viewBox="0 0 20 20"
-                  fill="none"
+              {listed?.stale && (
+                <p className="py-2 text-xs text-ink-muted">
+                  Ingestion status is unavailable; retrying.
+                </p>
+              )}
+
+              {branch?.status === 'loading' && (
+                <p className="py-4 text-xs text-ink-muted" aria-busy="true">
+                  Loading Source Documents…
+                </p>
+              )}
+
+              {/* Visual only: the countdown would re-announce every tick; the sr-only status names each state. */}
+              {summary && (
+                <p className="py-2 text-xs text-ink-muted">
+                  {summary}
+                </p>
+              )}
+            </>
+          }
+          pending={(queued.length > 0 || serverIngestions.length > 0) && (
+            <>
+              {/* In-flight first: new work stays visible without scrolling. */}
+              {queued.map((source) => (
+                <li
+                  className="flex items-center gap-3 px-1 py-3"
+                  key={source.itemId}
                 >
-                  <circle
-                    cx="8.5"
-                    cy="8.5"
-                    r="5.5"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                  />
-                  <path
-                    d="m13 13 4 4"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                  />
-                </svg>
-                <input
-                  className="h-9 w-full rounded-md border border-line bg-surface pl-9 pr-3 text-xs text-ink outline-none placeholder:text-ink-faint focus-visible:border-accent"
-                  type="search"
-                  aria-label="Filter sources"
-                  placeholder="Filter sources"
-                  value={filter}
-                  onChange={(event) => setFilter(event.target.value)}
-                />
-              </div>
-              <select
-                className="h-9 shrink-0 rounded-md border border-line bg-surface px-3 text-xs text-ink outline-none hover:border-line-strong focus-visible:border-accent"
-                aria-label="Sort sources"
-                value={sort}
-                onChange={(event) => setSort(event.target.value as typeof sort)}
-              >
-                <option value="newest">Newest</option>
-                <option value="oldest">Oldest</option>
-                <option value="name">Name</option>
-              </select>
-            </div>
-
-            {downloadFailure && (
-              <p className="mt-3 text-xs text-danger [overflow-wrap:anywhere]" role="alert">
-                {downloadFailure}
-              </p>
-            )}
-
-            {listed?.stale && (
-              <p className="py-2 text-xs text-ink-muted">
-                Ingestion status is unavailable; retrying.
-              </p>
-            )}
-
-            {branch?.status === 'loading' && (
-              <p className="py-4 text-xs text-ink-muted" aria-busy="true">
-                Loading Source Documents…
-              </p>
-            )}
-
-            {/* Visual only: the countdown would re-announce every tick; the sr-only status names each state. */}
-            {summary && (
-              <p className="py-2 text-xs text-ink-muted">
-                {summary}
-              </p>
-            )}
-
-            {(queued.length > 0 ||
-              serverIngestions.length > 0 ||
-              branch?.status === 'ready') && (
-              <ul className="divide-y divide-line" ref={sourceListRef}>
-                {/* In-flight first: new work stays visible without scrolling. */}
-                {queued.map((source) => (
-                  <li
-                    className="flex items-center gap-3 px-1 py-3"
-                    key={source.itemId}
-                  >
-                    <PdfIcon />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-semibold text-ink" title={sourceName(source)}>
-                        {sourceName(source)}
-                      </span>
-                      {source.status === 'failed' ? (
-                        <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
-                          {source.failure}
-                        </span>
-                      ) : (
-                        <span className="block text-[11px] text-ink-faint">
-                          <span>{localLabel(source)}</span>
-                        </span>
-                      )}
+                  <PdfIcon />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-semibold text-ink" title={sourceName(source)}>
+                      {sourceName(source)}
                     </span>
-                    {source.status === 'failed' &&
-                      source.validationFailure === undefined && (
-                      <Button
-                        onClick={() => retrySource(source.itemId)}
-                        aria-label={`Retry ${sourceName(source)}`}
-                      >
-                        Retry
-                      </Button>
-                      )}
-                  </li>
-                ))}
-                {serverIngestions.map((ingestion) => (
-                  <li
-                    className="flex items-center gap-3 px-1 py-3"
-                    key={ingestion.workflowId}
-                  >
-                    <PdfIcon />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-semibold text-ink" title={ingestion.name}>
-                        {ingestion.name}
+                    {source.status === 'failed' ? (
+                      <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
+                        {source.failure}
                       </span>
-                      {ingestion.status === 'failed' ? (
-                        <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
-                          {ingestion.failure.message}
-                          {dismissFailures[ingestion.workflowId] && (
-                            <span className="block">{dismissFailures[ingestion.workflowId]}</span>
-                          )}
-                        </span>
-                      ) : (
-                        <span className="block text-[11px] text-ink-faint">
-                          {liveIngestionLabel(ingestion, nowMs)}
-                        </span>
-                      )}
-                    </span>
-                    {ingestion.status === 'failed' && (
-                      <span className="flex shrink-0 gap-2">
-                        {/* Studio kept the PDF: Retry needs no new upload. */}
-                        {ingestion.retryable ? (
-                          <Button
-                            onClick={() => void retryIngestionRow(ingestion.workflowId)}
-                            disabled={retrying.has(ingestion.workflowId)}
-                            aria-label={`Retry ${ingestion.name}`}
-                          >
-                            Retry
-                          </Button>
-                        ) : (
-                          <Button
-                            onClick={() => fileInput.current?.click()}
-                            aria-label={`Upload ${ingestion.name} again`}
-                          >
-                            Upload again
-                          </Button>
-                        )}
-                        <Button
-                          onClick={() => void dismiss(ingestion.workflowId)}
-                          aria-label={`Dismiss ${ingestion.name}`}
-                        >
-                          Dismiss
-                        </Button>
+                    ) : (
+                      <span className="block text-[11px] text-ink-faint">
+                        <span>{localLabel(source)}</span>
                       </span>
                     )}
-                  </li>
-                ))}
-                {sourceDocuments.map((document) => (
-                  <li
-                    className="flex items-center px-1 py-3"
-                    key={document.sourceDocumentId}
-                  >
-                    <button
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left outline-none transition-colors hover:bg-line/20"
-                      type="button"
-                      onClick={() =>
-                        onOpenSourceDocument(
-                          projectContextId,
-                          document.sourceDocumentId,
-                          document.name,
-                        )
-                      }
+                  </span>
+                  {source.status === 'failed' &&
+                    source.validationFailure === undefined && (
+                    <Button
+                      onClick={() => retrySource(source.itemId)}
+                      aria-label={`Retry ${sourceName(source)}`}
                     >
-                      <PdfIcon />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-xs font-semibold text-ink" title={document.name}>
-                          {document.name}
-                        </span>
-                        <span className="block text-[11px] text-ink-faint">
-                          {document.pageCount !== null && (
-                            <>
-                              {document.pageCount}{' '}
-                              {document.pageCount === 1 ? 'page' : 'pages'}
-                              {' · '}
-                            </>
-                          )}
-                          {new Date(document.createdAt).toLocaleDateString(
-                            undefined,
-                            { dateStyle: 'medium' },
-                          )}
-                        </span>
+                      Retry
+                    </Button>
+                    )}
+                </li>
+              ))}
+              {serverIngestions.map((ingestion) => (
+                <li
+                  className="flex items-center gap-3 px-1 py-3"
+                  key={ingestion.workflowId}
+                >
+                  <PdfIcon />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-semibold text-ink" title={ingestion.name}>
+                      {ingestion.name}
+                    </span>
+                    {ingestion.status === 'failed' ? (
+                      <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
+                        {ingestion.failure.message}
+                        {dismissFailures[ingestion.workflowId] && (
+                          <span className="block">{dismissFailures[ingestion.workflowId]}</span>
+                        )}
                       </span>
-                    </button>
-                    <details className="relative ml-2 shrink-0">
-                      <summary
-                        className="flex size-8 cursor-pointer list-none items-center justify-center rounded-md text-ink-muted outline-none transition-colors hover:bg-line/60 hover:text-ink [&::-webkit-details-marker]:hidden"
-                        aria-label={`Actions for ${document.name}`}
+                    ) : (
+                      <span className="block text-[11px] text-ink-faint">
+                        {liveIngestionLabel(ingestion, nowMs)}
+                      </span>
+                    )}
+                  </span>
+                  {ingestion.status === 'failed' && (
+                    <span className="flex shrink-0 gap-2">
+                      {/* Studio kept the PDF: Retry needs no new upload. */}
+                      {ingestion.retryable ? (
+                        <Button
+                          onClick={() => void retryIngestionRow(ingestion.workflowId)}
+                          disabled={retrying.has(ingestion.workflowId)}
+                          aria-label={`Retry ${ingestion.name}`}
+                        >
+                          Retry
+                        </Button>
+                      ) : (
+                        <Button
+                          onClick={() => fileInput.current?.click()}
+                          aria-label={`Upload ${ingestion.name} again`}
+                        >
+                          Upload again
+                        </Button>
+                      )}
+                      <Button
+                        onClick={() => void dismiss(ingestion.workflowId)}
+                        aria-label={`Dismiss ${ingestion.name}`}
                       >
-                        <span aria-hidden="true">•••</span>
-                      </summary>
-                      <div className="absolute right-0 top-9 z-10 w-36 rounded-2xl bg-ink p-1.5 text-xs text-white shadow-lg">
-                        <button
-                          className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none"
-                          type="button"
-                          aria-label={`Download ${document.name}`}
-                          onClick={(event) => {
-                            event.currentTarget
-                              .closest('details')
-                              ?.removeAttribute('open')
-                            void downloadSource(
-                              document.sourceDocumentId,
-                              document.name,
-                            )
-                          }}
-                        >
-                          <DownloadIcon />
-                          Download
-                        </button>
-                        <button
-                          className="flex w-full rounded-xl px-3 py-2 text-left hover:bg-white/10"
-                          type="button"
-                          aria-label={`Reprocess ${document.name}`}
-                          onClick={(event) => {
-                            event.currentTarget
-                              .closest('details')
-                              ?.removeAttribute('open')
-                            setReprocessingSource({
-                              sourceDocumentId: document.sourceDocumentId,
-                              name: document.name,
-                            })
-                          }}
-                        >
-                          Reprocess
-                        </button>
-                        <button
-                          className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-danger hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none"
-                          type="button"
-                          aria-label={`Delete Source Document ${document.name}`}
-                          onClick={(event) => {
-                            const details =
-                              event.currentTarget.closest('details')
-                            deleteSourceReturnFocus.current =
-                              details?.querySelector('summary') ?? null
-                            details?.removeAttribute('open')
-                            setDeletingSource({
-                              sourceDocumentId: document.sourceDocumentId,
-                              name: document.name,
-                            })
-                          }}
-                        >
-                          <TrashIcon />
-                          Delete
-                        </button>
-                      </div>
-                    </details>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {branch?.status === 'ready' &&
-              sourceDocuments.length === 0 &&
-              queued.length === 0 &&
-              serverIngestions.length === 0 &&
-              (filter ? (
-                <p className="py-8 text-center text-xs text-ink-muted [overflow-wrap:anywhere]">
-                  No sources match “{filter}”.
+                        Dismiss
+                      </Button>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </>
+          )}
+        />
+      }
+      templates={
+        <>
+          {/* Every template this project has used, in view: the chat makes and changes them, here they are kept. */}
+          <section
+            ref={generateSchemaSectionRef}
+            tabIndex={-1}
+            className="-mx-3 -mt-3 mb-6 space-y-1 rounded-md border-b border-line px-3 pb-6 pt-3 outline-none"
+            aria-label="Your templates"
+          >
+            <h2 className="text-xs font-bold text-ink">Your templates</h2>
+            {schemaList?.status === 'ready' ? (
+              schemaList.schemas.length === 0 ? (
+                <p className="text-[11px] text-ink-faint">
+                  No templates yet. Open any document above: its chat suggests one from it.
                 </p>
               ) : (
-                <p className="py-8 text-center text-xs text-ink-muted">
-                  No Source Documents yet. Drop PDFs above to get started.
-                </p>
-              ))}
-          </div>
-        <ProjectSection
-          title="Template"
-          description="Your templates, and new ones from a codebook or a spreadsheet"
-          open={tab === 'schemas'}
-          onToggle={(open) => onNavigate({ kind: 'project', projectContextId, tab: open ? 'schemas' : 'sources' })}
-        >
-          <div
-            id="project-schemas-panel"
-            className="py-4"
-          >
-            {/* Every template this project has used, in view: the chat makes and changes them, here they are kept. */}
-            <section
-              ref={generateSchemaSectionRef}
-              tabIndex={-1}
-              className="-mx-3 -mt-3 mb-6 space-y-1 rounded-md border-b border-line px-3 pb-6 pt-3 outline-none"
-              aria-label="Your templates"
-            >
-              <h2 className="text-xs font-bold text-ink">Your templates</h2>
-              {schemaList?.status === 'ready' ? (
-                schemaList.schemas.length === 0 ? (
-                  <p className="text-[11px] text-ink-faint">
-                    No templates yet. Open any document above: its chat suggests one from it.
-                  </p>
-                ) : (
-                  <ul className="divide-y divide-line">
-                    {schemaList.schemas.map((schema) => {
-                      const updatedAt =
-                        schema.currentRevision?.createdAt ?? schema.createdAt
-                      const expanded = expandedSchemaHistory.has(
-                        schema.extractionSchemaId,
-                      )
-                      const history = schemaHistory[schema.extractionSchemaId]
-                      const orderedRevisions =
-                        history?.status === 'ready'
-                          ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
-                          : []
-                      const latestRevision = orderedRevisions[0]
-                      const previousRevision = orderedRevisions[1]
-                      return (
-                        <li className="px-1 py-3" key={schema.extractionSchemaId}>
-                          <SchemaNameEditor
-                            name={schema.name}
-                            className="text-xs font-semibold text-ink"
-                            onSubmit={async (name) => {
-                              try {
-                                const renamed = await renameExtractionSchema(
-                                  projectContextId,
-                                  schema.extractionSchemaId,
-                                  name,
-                                )
-                                setSettledSchemaList((current) =>
-                                  current?.status === 'ready' &&
-                                  current.requestKey === schemaRequestKey
-                                    ? {
-                                        ...current,
-                                        schemas: current.schemas.map((item) =>
-                                          item.extractionSchemaId ===
-                                          renamed.extractionSchemaId
-                                            ? { ...item, name: renamed.name }
-                                            : item,
-                                        ),
-                                      }
-                                    : current,
-                                )
-                                return null
-                              } catch (error) {
-                                return error instanceof Error
-                                  ? error.message
-                                  : 'Template could not be renamed.'
-                              }
-                            }}
-                          />
-                          <dl className="mt-1 flex gap-3 text-[11px] text-ink-faint">
-                            <div>
-                              <dt className="sr-only">Current version</dt>
-                              <dd>
-                                {schema.currentRevision
-                                  ? `Current version ${schema.currentRevision.revisionNumber}`
-                                  : 'No current version'}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt className="sr-only">Updated</dt>
-                              <dd>
-                                <time dateTime={updatedAt}>
-                                  Updated{' '}
-                                  {new Date(updatedAt).toLocaleDateString(
-                                    undefined,
-                                    {
-                                      dateStyle: 'medium',
-                                    },
-                                  )}
-                                </time>
-                              </dd>
-                            </div>
-                          </dl>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-3">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                toggleSchemaHistory(schema.extractionSchemaId)
-                              }
-                              aria-expanded={expanded}
-                              className="text-[11px] font-semibold text-accent"
-                            >
-                              {expanded
-                                ? 'Hide version history'
-                                : 'Show version history'}
-                            </button>
-                            {schema.currentRevision && (
-                              <button
-                                type="button"
-                                onClick={(event) => {
-                                  schemaActionReturnFocus.current =
-                                    event.currentTarget
-                                  setPreviewingSchema({
-                                    extractionSchemaId:
-                                      schema.extractionSchemaId,
-                                    schemaRevisionId:
-                                      schema.currentRevision!.schemaRevisionId,
-                                    name: schema.name,
-                                  })
-                                }}
-                                className="text-[11px] font-semibold text-accent"
-                              >
-                                View fields
-                              </button>
-                            )}
+                <ul className="divide-y divide-line">
+                  {schemaList.schemas.map((schema) => {
+                    const updatedAt =
+                      schema.currentRevision?.createdAt ?? schema.createdAt
+                    const expanded = expandedSchemaHistory.has(
+                      schema.extractionSchemaId,
+                    )
+                    const history = schemaHistory[schema.extractionSchemaId]
+                    const orderedRevisions =
+                      history?.status === 'ready'
+                        ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
+                        : []
+                    const latestRevision = orderedRevisions[0]
+                    const previousRevision = orderedRevisions[1]
+                    return (
+                      <li className="px-1 py-3" key={schema.extractionSchemaId}>
+                        <SchemaNameEditor
+                          name={schema.name}
+                          className="text-xs font-semibold text-ink"
+                          onSubmit={async (name) => {
+                            try {
+                              const renamed = await renameExtractionSchema(
+                                projectContextId,
+                                schema.extractionSchemaId,
+                                name,
+                              )
+                              setSettledSchemaList((current) =>
+                                current?.status === 'ready' &&
+                                current.requestKey === schemaRequestKey
+                                  ? {
+                                      ...current,
+                                      schemas: current.schemas.map((item) =>
+                                        item.extractionSchemaId ===
+                                        renamed.extractionSchemaId
+                                          ? { ...item, name: renamed.name }
+                                          : item,
+                                      ),
+                                    }
+                                  : current,
+                              )
+                              return null
+                            } catch (error) {
+                              return error instanceof Error
+                                ? error.message
+                                : 'Template could not be renamed.'
+                            }
+                          }}
+                        />
+                        <dl className="mt-1 flex gap-3 text-[11px] text-ink-faint">
+                          <div>
+                            <dt className="sr-only">Current version</dt>
+                            <dd>
+                              {schema.currentRevision
+                                ? `Current version ${schema.currentRevision.revisionNumber}`
+                                : 'No current version'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="sr-only">Updated</dt>
+                            <dd>
+                              <time dateTime={updatedAt}>
+                                Updated{' '}
+                                {new Date(updatedAt).toLocaleDateString(
+                                  undefined,
+                                  {
+                                    dateStyle: 'medium',
+                                  },
+                                )}
+                              </time>
+                            </dd>
+                          </div>
+                        </dl>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              toggleSchemaHistory(schema.extractionSchemaId)
+                            }
+                            aria-expanded={expanded}
+                            className="text-[11px] font-semibold text-accent"
+                          >
+                            {expanded
+                              ? 'Hide version history'
+                              : 'Show version history'}
+                          </button>
+                          {schema.currentRevision && (
                             <button
                               type="button"
                               onClick={(event) => {
                                 schemaActionReturnFocus.current =
                                   event.currentTarget
-                                setDeletingSchema({
+                                setPreviewingSchema({
                                   extractionSchemaId:
                                     schema.extractionSchemaId,
+                                  schemaRevisionId:
+                                    schema.currentRevision!.schemaRevisionId,
                                   name: schema.name,
-                                  blocked: false,
                                 })
                               }}
-                              className="text-[11px] font-semibold text-danger"
+                              className="text-[11px] font-semibold text-accent"
                             >
-                              Delete
+                              View fields
                             </button>
-                          </div>
-                          {expanded && (
-                            <div className="mt-2 rounded-md border border-line bg-ink/[0.02] p-2">
-                              {!history || history.status === 'loading' ? (
-                                <p
-                                  className="text-[11px] text-ink-muted"
-                                  aria-busy="true"
-                                >
-                                  Loading versions…
-                                </p>
-                              ) : history.status === 'error' ? (
-                                <p
-                                  className="text-[11px] text-danger [overflow-wrap:anywhere]"
-                                  role="alert"
-                                >
-                                  {history.message}
-                                </p>
-                              ) : (
-                                <div className="space-y-2">
-                                  {latestRevision && previousRevision && (
-                                    <div className="flex items-center justify-end">
-                                      <button
-                                        type="button"
-                                        onClick={(event) => {
-                                          schemaActionReturnFocus.current = event.currentTarget
-                                          setComparingSchema({
-                                            extractionSchemaId: schema.extractionSchemaId,
-                                            revisions: history.revisions,
-                                            fromRevisionId: previousRevision.schemaRevisionId,
-                                            toRevisionId: latestRevision.schemaRevisionId,
-                                          })
-                                        }}
-                                        className="cursor-pointer rounded-sm text-[11px] font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40"
-                                      >
-                                        Compare revisions
-                                      </button>
-                                    </div>
-                                  )}
-                                  <ul className="space-y-1.5">
-                                    {history.revisions.map((revision) => (
-                                      <li
-                                        key={revision.schemaRevisionId}
-                                        className="flex items-center justify-between gap-2 text-[11px]"
-                                      >
-                                        <span>
-                                          <span className="font-semibold text-ink">
-                                            v{revision.revisionNumber}
-                                          </span>{' '}
-                                          <span className="text-ink-muted">
-                                            {new Date(
-                                              revision.createdAt,
-                                            ).toLocaleDateString(undefined, {
-                                              dateStyle: 'medium',
-                                            })}
-                                          </span>
-                                        </span>
-                                        <div className="flex items-center gap-2">
-                                          {latestRevision &&
-                                            revision.schemaRevisionId !== latestRevision.schemaRevisionId && (
-                                              <button
-                                                type="button"
-                                                aria-label={`Compare v${revision.revisionNumber} with v${latestRevision.revisionNumber}`}
-                                                onClick={(event) => {
-                                                  schemaActionReturnFocus.current = event.currentTarget
-                                                  setComparingSchema({
-                                                    extractionSchemaId: schema.extractionSchemaId,
-                                                    revisions: history.revisions,
-                                                    fromRevisionId: revision.schemaRevisionId,
-                                                    toRevisionId: latestRevision.schemaRevisionId,
-                                                  })
-                                                }}
-                                                className="cursor-pointer rounded-sm text-[11px] font-medium text-ink-muted outline-none hover:text-ink hover:underline"
-                                              >
-                                                Compare
-                                              </button>
-                                            )}
-                                          <span
-                                            className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                                              revision.stabilisedAt
-                                                ? 'bg-green/10 text-green'
-                                                : 'bg-accent-soft text-accent'
-                                            }`}
-                                          >
-                                            {revision.stabilisedAt
-                                              ? 'Approved'
-                                              : 'Not approved yet'}
-                                          </span>
-                                        </div>
-                                      </li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              )}
-                            </div>
                           )}
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )
-              ) : schemaList?.status === 'error' ? (
-                <div className="flex flex-col items-center gap-3 py-6 text-center">
-                  <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
-                    Could not load templates. {schemaList.message}
-                  </p>
-                  <Button onClick={() => setSchemaRetry((attempt) => attempt + 1)}>
-                    Retry
-                  </Button>
-                </div>
-              ) : (
-                <p
-                  className="py-6 text-center text-xs text-ink-muted"
-                  aria-busy="true"
-                >
-                  Loading templates…
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              schemaActionReturnFocus.current =
+                                event.currentTarget
+                              setDeletingSchema({
+                                extractionSchemaId:
+                                  schema.extractionSchemaId,
+                                name: schema.name,
+                                blocked: false,
+                              })
+                            }}
+                            className="text-[11px] font-semibold text-danger"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                        {expanded && (
+                          <div className="mt-2 rounded-md border border-line bg-ink/[0.02] p-2">
+                            {!history || history.status === 'loading' ? (
+                              <p
+                                className="text-[11px] text-ink-muted"
+                                aria-busy="true"
+                              >
+                                Loading versions…
+                              </p>
+                            ) : history.status === 'error' ? (
+                              <p
+                                className="text-[11px] text-danger [overflow-wrap:anywhere]"
+                                role="alert"
+                              >
+                                {history.message}
+                              </p>
+                            ) : (
+                              <div className="space-y-2">
+                                {latestRevision && previousRevision && (
+                                  <div className="flex items-center justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        schemaActionReturnFocus.current = event.currentTarget
+                                        setComparingSchema({
+                                          extractionSchemaId: schema.extractionSchemaId,
+                                          revisions: history.revisions,
+                                          fromRevisionId: previousRevision.schemaRevisionId,
+                                          toRevisionId: latestRevision.schemaRevisionId,
+                                        })
+                                      }}
+                                      className="cursor-pointer rounded-sm text-[11px] font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40"
+                                    >
+                                      Compare revisions
+                                    </button>
+                                  </div>
+                                )}
+                                <ul className="space-y-1.5">
+                                  {history.revisions.map((revision) => (
+                                    <li
+                                      key={revision.schemaRevisionId}
+                                      className="flex items-center justify-between gap-2 text-[11px]"
+                                    >
+                                      <span>
+                                        <span className="font-semibold text-ink">
+                                          v{revision.revisionNumber}
+                                        </span>{' '}
+                                        <span className="text-ink-muted">
+                                          {new Date(
+                                            revision.createdAt,
+                                          ).toLocaleDateString(undefined, {
+                                            dateStyle: 'medium',
+                                          })}
+                                        </span>
+                                      </span>
+                                      <div className="flex items-center gap-2">
+                                        {latestRevision &&
+                                          revision.schemaRevisionId !== latestRevision.schemaRevisionId && (
+                                            <button
+                                              type="button"
+                                              aria-label={`Compare v${revision.revisionNumber} with v${latestRevision.revisionNumber}`}
+                                              onClick={(event) => {
+                                                schemaActionReturnFocus.current = event.currentTarget
+                                                setComparingSchema({
+                                                  extractionSchemaId: schema.extractionSchemaId,
+                                                  revisions: history.revisions,
+                                                  fromRevisionId: revision.schemaRevisionId,
+                                                  toRevisionId: latestRevision.schemaRevisionId,
+                                                })
+                                              }}
+                                              className="cursor-pointer rounded-sm text-[11px] font-medium text-ink-muted outline-none hover:text-ink hover:underline"
+                                            >
+                                              Compare
+                                            </button>
+                                          )}
+                                        <span
+                                          className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                            revision.stabilisedAt
+                                              ? 'bg-green/10 text-green'
+                                              : 'bg-accent-soft text-accent'
+                                          }`}
+                                        >
+                                          {revision.stabilisedAt
+                                            ? 'Approved'
+                                            : 'Not approved yet'}
+                                        </span>
+                                      </div>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )
+            ) : schemaList?.status === 'error' ? (
+              <div className="flex flex-col items-center gap-3 py-6 text-center">
+                <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
+                  Could not load templates. {schemaList.message}
                 </p>
-              )}
-            </section>
-
-            <section
-              className="mb-6 space-y-1 border-b border-line pb-6"
-              aria-label="From a codebook"
-            >
-              <h2 className="text-xs font-bold text-ink-muted">
-                <button
-                  type="button"
-                  onClick={() => setCodebookOpen(true)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
-                >
-                  <span aria-hidden="true" className="inline-block text-[10px]">
-                    ＋
-                  </span>
-                  Or import an Excel codebook…
-                </button>
-              </h2>
-              <p className="text-[11px] text-ink-faint">
-                Each codebook column becomes a template field.
+                <Button onClick={() => setSchemaRetry((attempt) => attempt + 1)}>
+                  Retry
+                </Button>
+              </div>
+            ) : (
+              <p
+                className="py-6 text-center text-xs text-ink-muted"
+                aria-busy="true"
+              >
+                Loading templates…
               </p>
-              <SchemaImport
-                schema={codebookTarget}
-                disabled={false}
-                open={codebookOpen}
-                onClose={() => setCodebookOpen(false)}
-              />
-            </section>
+            )}
+          </section>
 
-            <section
-              className="mb-6 space-y-3 border-b border-line pb-6"
-              aria-label="From a spreadsheet"
-            >
-              <h2 className="text-xs font-bold text-ink-muted">
-                <button
-                  type="button"
-                  aria-expanded={spreadsheetShown}
-                  aria-controls="project-spreadsheet-schema"
-                  onClick={() => setSpreadsheetExpanded(!spreadsheetShown)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
+          <section
+            className="mb-6 space-y-1 border-b border-line pb-6"
+            aria-label="From a codebook"
+          >
+            <h2 className="text-xs font-bold text-ink-muted">
+              <button
+                type="button"
+                onClick={() => setCodebookOpen(true)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
+              >
+                <span aria-hidden="true" className="inline-block text-[10px]">
+                  ＋
+                </span>
+                Or import an Excel codebook…
+              </button>
+            </h2>
+            <p className="text-[11px] text-ink-faint">
+              Each codebook column becomes a template field.
+            </p>
+            <SchemaImport
+              schema={codebookTarget}
+              disabled={false}
+              open={codebookOpen}
+              onClose={() => setCodebookOpen(false)}
+            />
+          </section>
+
+          <section
+            className="mb-6 space-y-3 border-b border-line pb-6"
+            aria-label="From a spreadsheet"
+          >
+            <h2 className="text-xs font-bold text-ink-muted">
+              <button
+                type="button"
+                aria-expanded={spreadsheetShown}
+                aria-controls="project-spreadsheet-schema"
+                onClick={() => setSpreadsheetExpanded(!spreadsheetShown)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`inline-block text-[10px] transition-transform ${spreadsheetShown ? 'rotate-90' : ''}`}
                 >
-                  <span
-                    aria-hidden="true"
-                    className={`inline-block text-[10px] transition-transform ${spreadsheetShown ? 'rotate-90' : ''}`}
-                  >
-                    ▶
-                  </span>
-                  Or suggest a template from a spreadsheet of examples
+                  ▶
+                </span>
+                Or suggest a template from a spreadsheet of examples
+              </button>
+            </h2>
+            {spreadsheetShown && (
+              <div id="project-spreadsheet-schema" className="space-y-3">
+                <button
+                  ref={formatExampleTrigger}
+                  type="button"
+                  onClick={() => setShowFormatExample(true)}
+                  className="text-[11px] font-semibold text-accent underline decoration-dotted underline-offset-2 outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-accent/40"
+                >
+                  How should I format my spreadsheet?
                 </button>
-              </h2>
-              {spreadsheetShown && (
-                <div id="project-spreadsheet-schema" className="space-y-3">
-                  <button
-                    ref={formatExampleTrigger}
-                    type="button"
-                    onClick={() => setShowFormatExample(true)}
-                    className="text-[11px] font-semibold text-accent underline decoration-dotted underline-offset-2 outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-accent/40"
-                  >
-                    How should I format my spreadsheet?
-                  </button>
-                  {showFormatExample && (
-                    <SpreadsheetFormatExampleDialog
-                      onDismiss={() => setShowFormatExample(false)}
-                      returnFocusRef={formatExampleTrigger}
-                    />
-                  )}
+                {showFormatExample && (
+                  <SpreadsheetFormatExampleDialog
+                    onDismiss={() => setShowFormatExample(false)}
+                    returnFocusRef={formatExampleTrigger}
+                  />
+                )}
 
-                  {spreadsheet.status === 'error' && (
-                    <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
-                      Could not load this project's spreadsheet. {spreadsheet.message}
-                    </p>
-                  )}
-                  {spreadsheet.status === 'ready' && spreadsheet.version && (
-                    <p className="text-[11px] text-ink-faint [overflow-wrap:anywhere]">
-                      Current spreadsheet:{' '}
-                      <span className="font-semibold text-ink">
-                        {spreadsheet.version.originalFilename}
-                      </span>{' '}
-                      (revision {spreadsheet.version.revisionNumber}, uploaded{' '}
-                      {new Date(spreadsheet.version.createdAt).toLocaleDateString(
-                        undefined,
-                        { dateStyle: 'medium' },
-                      )}
+                {spreadsheet.status === 'error' && (
+                  <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
+                    Could not load this project's spreadsheet. {spreadsheet.message}
+                  </p>
+                )}
+                {spreadsheet.status === 'ready' && spreadsheet.version && (
+                  <p className="text-[11px] text-ink-faint [overflow-wrap:anywhere]">
+                    Current spreadsheet:{' '}
+                    <span className="font-semibold text-ink">
+                      {spreadsheet.version.originalFilename}
+                    </span>{' '}
+                    (revision {spreadsheet.version.revisionNumber}, uploaded{' '}
+                    {new Date(spreadsheet.version.createdAt).toLocaleDateString(
+                      undefined,
+                      { dateStyle: 'medium' },
+                    )}
+                    )
+                  </p>
+                )}
+
+                <div className="flex flex-col gap-3">
+                  <label
+                    className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-4 text-center text-xs font-semibold outline-none transition-colors focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/40 ${
+                      spreadsheetDragging
+                        ? 'border-accent bg-accent-soft text-accent'
+                        : 'border-line-strong text-ink hover:border-accent'
+                    }`}
+                    onDragEnter={(event) => {
+                      event.preventDefault()
+                      setSpreadsheetDragging(true)
+                    }}
+                    onDragOver={(event) => event.preventDefault()}
+                    onDragLeave={(event) => {
+                      const next = event.relatedTarget
+                      if (
+                        !(next instanceof Node) ||
+                        !event.currentTarget.contains(next)
                       )
-                    </p>
-                  )}
-
-                  <div className="flex flex-col gap-3">
-                    <label
-                      className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-4 text-center text-xs font-semibold outline-none transition-colors focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/40 ${
-                        spreadsheetDragging
-                          ? 'border-accent bg-accent-soft text-accent'
-                          : 'border-line-strong text-ink hover:border-accent'
-                      }`}
-                      onDragEnter={(event) => {
-                        event.preventDefault()
-                        setSpreadsheetDragging(true)
-                      }}
-                      onDragOver={(event) => event.preventDefault()}
-                      onDragLeave={(event) => {
-                        const next = event.relatedTarget
-                        if (
-                          !(next instanceof Node) ||
-                          !event.currentTarget.contains(next)
-                        )
-                          setSpreadsheetDragging(false)
-                      }}
-                      onDrop={(event) => {
-                        event.preventDefault()
                         setSpreadsheetDragging(false)
-                        const file = event.dataTransfer.files[0]
+                    }}
+                    onDrop={(event) => {
+                      event.preventDefault()
+                      setSpreadsheetDragging(false)
+                      const file = event.dataTransfer.files[0]
+                      if (file) uploadSpreadsheetFile(file)
+                    }}
+                  >
+                    {spreadsheetUploading
+                      ? 'Uploading…'
+                      : spreadsheet.status === 'ready' && spreadsheet.version
+                        ? 'Drop to replace, or click to browse'
+                        : 'Drop a spreadsheet here, or click to browse'}
+                    <input
+                      className="sr-only"
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      disabled={spreadsheetUploading}
+                      onChange={(event) => {
+                        const file = event.target.files?.[0]
+                        event.target.value = ''
                         if (file) uploadSpreadsheetFile(file)
                       }}
-                    >
-                      {spreadsheetUploading
-                        ? 'Uploading…'
-                        : spreadsheet.status === 'ready' && spreadsheet.version
-                          ? 'Drop to replace, or click to browse'
-                          : 'Drop a spreadsheet here, or click to browse'}
-                      <input
-                        className="sr-only"
-                        type="file"
-                        accept=".xlsx,.xls,.csv"
-                        disabled={spreadsheetUploading}
-                        onChange={(event) => {
-                          const file = event.target.files?.[0]
-                          event.target.value = ''
-                          if (file) uploadSpreadsheetFile(file)
-                        }}
-                      />
-                    </label>
+                    />
+                  </label>
 
-                    <details className="text-[11px] text-ink-muted">
-                      <summary className="cursor-pointer select-none font-semibold">
-                        Options
-                      </summary>
-                      <div className="mt-2 flex flex-wrap items-center gap-3">
-                        <label className="inline-flex items-center gap-1.5">
-                          Hierarchy separator
-                          <input
-                            className="h-7 w-14 rounded-md border border-line bg-surface px-2 text-xs text-ink outline-none focus-visible:border-accent"
-                            type="text"
-                            maxLength={1}
-                            placeholder="none"
-                            aria-label="Hierarchy separator (optional)"
-                            value={separator}
-                            onChange={(event) => setSeparator(event.target.value)}
-                          />
-                        </label>
+                  <details className="text-[11px] text-ink-muted">
+                    <summary className="cursor-pointer select-none font-semibold">
+                      Options
+                    </summary>
+                    <div className="mt-2 flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-1.5">
+                        Hierarchy separator
+                        <input
+                          className="h-7 w-14 rounded-md border border-line bg-surface px-2 text-xs text-ink outline-none focus-visible:border-accent"
+                          type="text"
+                          maxLength={1}
+                          placeholder="none"
+                          aria-label="Hierarchy separator (optional)"
+                          value={separator}
+                          onChange={(event) => setSeparator(event.target.value)}
+                        />
+                      </label>
 
-                      </div>
-                    </details>
+                    </div>
+                  </details>
 
-                    <Button
-                      size="sm"
-                      className="self-start"
-                      disabled={
-                        spreadsheet.status !== 'ready' ||
-                        !spreadsheet.version ||
-                        spreadsheetTemplate.status === 'building'
-                      }
-                      onClick={() =>
-                        void createSchemaFromSpreadsheet(
-                          separator.trim() || undefined,
-                        )
-                      }
-                    >
-                      Generate template suggestion
-                    </Button>
-                  </div>
-
-                  {spreadsheetError && (
-                    <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
-                      {spreadsheetError}
-                    </p>
-                  )}
-                  {spreadsheetTemplate.status === 'building' && (
-                    <p className="text-xs text-ink-muted" aria-busy="true">
-                      Building…
-                    </p>
-                  )}
-                  {spreadsheetTemplate.status === 'failed' && (
-                    <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
-                      {spreadsheetTemplate.message}
-                    </p>
-                  )}
-                  {spreadsheetTemplate.status === 'saved' && (
-                    <p className="text-[11px] text-ink-muted" role="status">
-                      Saved as a new Extraction Template named after the spreadsheet, listed above. Open it to review or
-                      edit its fields.
-                    </p>
-                  )}
+                  <Button
+                    size="sm"
+                    className="self-start"
+                    disabled={
+                      spreadsheet.status !== 'ready' ||
+                      !spreadsheet.version ||
+                      spreadsheetTemplate.status === 'building'
+                    }
+                    onClick={() =>
+                      void createSchemaFromSpreadsheet(
+                        separator.trim() || undefined,
+                      )
+                    }
+                  >
+                    Generate template suggestion
+                  </Button>
                 </div>
-              )}
-            </section>
-          </div>
-        </ProjectSection>
-        <ProjectSection
-          title="Runs & exports"
-          description="Every trial round and Batch Extraction, their documents and spreadsheets"
-          open={tab === 'extractions'}
-          onToggle={(open) => onNavigate({ kind: 'project', projectContextId, tab: open ? 'extractions' : 'sources' })}
-        >
-          <BatchExtractionsPanel
-            // A different Project Context is different research state, never a
-            // continuation of what this panel currently shows.
-            key={projectContextId}
-            projectContextId={projectContextId}
-            sourceDocuments={
-              branch?.status === 'ready' ? branch.detail.sourceDocuments : []
-            }
-            openBatchExtractionId={
-              resource.tab === 'extractions'
-                ? (resource.batchExtractionId ?? null)
-                : null
-            }
-            openBatchExtractionView={
-              resource.tab === 'extractions' ? (resource.view ?? null) : null
-            }
-            openBatchCompare={
-              resource.tab === 'extractions' ? (resource.compare ?? null) : null
-            }
-            pilotSchemaRevisionId={
-              resource.tab === 'extractions'
-                ? (resource.pilotSchemaRevisionId ?? null)
-                : null
-            }
-            summary={projectSummary ?? null}
-            guidedRequest={guidedRequest}
-            onGuidedRequestHandled={() => setGuidedRequest(null)}
-            onNavigate={onNavigate}
-            onProgressChange={refreshProjects}
-          />
-        </ProjectSection>
-      </div>
 
-      {deleting && project && (
-        <DeleteDialog
-          title="Delete project"
-          description={
-            <span className="[overflow-wrap:anywhere]">
-              Deleting “{project.name}” permanently removes its Source
-              Documents, Annotations, Extraction Template, Extractions, and Review
-              Decisions. This cannot be undone.
-            </span>
+                {spreadsheetError && (
+                  <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
+                    {spreadsheetError}
+                  </p>
+                )}
+                {spreadsheetTemplate.status === 'building' && (
+                  <p className="text-xs text-ink-muted" aria-busy="true">
+                    Building…
+                  </p>
+                )}
+                {spreadsheetTemplate.status === 'failed' && (
+                  <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
+                    {spreadsheetTemplate.message}
+                  </p>
+                )}
+                {spreadsheetTemplate.status === 'saved' && (
+                  <p className="text-[11px] text-ink-muted" role="status">
+                    Saved as a new Extraction Template named after the spreadsheet, listed above. Open it to review or
+                    edit its fields.
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        </>
+      }
+      runs={
+        <BatchExtractionsPanel
+          // A different Project Context is different research state, never a
+          // continuation of what this panel currently shows.
+          key={projectContextId}
+          projectContextId={projectContextId}
+          sourceDocuments={
+            branch?.status === 'ready' ? branch.detail.sourceDocuments : []
           }
-          onConfirm={async () => {
-            const rejected = await deleteProject(projectContextId)
-            // The page's own Project Context is gone; nothing here can survive
-            // it, so focus moves to the always-mounted rail toggle instead of
-            // dropping onto <body>.
-            if (!rejected) {
-              onNavigate({ kind: 'root' })
-              queueMicrotask(() =>
-                document.querySelector<HTMLElement>('[data-rail-toggle]')?.focus(),
-              )
-            }
-            return rejected
-          }}
-          onCancel={() => {
-            setDeleting(false)
-            deleteTrigger.current?.focus()
-          }}
+          openBatchExtractionId={
+            resource.tab === 'extractions'
+              ? (resource.batchExtractionId ?? null)
+              : null
+          }
+          openBatchExtractionView={
+            resource.tab === 'extractions' ? (resource.view ?? null) : null
+          }
+          openBatchCompare={
+            resource.tab === 'extractions' ? (resource.compare ?? null) : null
+          }
+          pilotSchemaRevisionId={
+            resource.tab === 'extractions'
+              ? (resource.pilotSchemaRevisionId ?? null)
+              : null
+          }
+          summary={projectSummary ?? null}
+          guidedRequest={guidedRequest}
+          onGuidedRequestHandled={() => setGuidedRequest(null)}
+          onNavigate={onNavigate}
+          onProgressChange={refreshProjects}
         />
-      )}
+      }
+    >
       {reprocessingSource && (
         <ReprocessSourceModal
           source={{ ...reprocessingSource, projectContextId }}
@@ -1969,6 +1466,6 @@ export default function ProjectContextPage({
           />
         )
       })()}
-    </div>
+    </ProjectPageView>
   )
 }

@@ -1,13 +1,13 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, SendGlyph, StopGlyph } from './ui/icons'
+import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, StopGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
 import { nodesToTemplate } from 'extraction/schema'
 import { countTemplateFields } from '../shared/template'
 import type { ChatWhere } from '../shared/schemaChat.contract'
-import ChatDrawer from './ChatDrawer'
+import ChatDrawer, { MessageComposer } from './ChatDrawer'
 import { DeleteDialog } from './ui'
-import AutoResizeTextarea from './ui/AutoResizeTextarea'
+import { ChatStep, SetAsideStepView, StepChoice } from './ChatStep'
 import { templateRunBlocker, type SchemaEditorController } from './currentSchemaRevision'
 import { RERUN_LABEL, confirmedOption, correctionStep, extractStep, rerunOfferStep, nextStep, reviewFollowing, type ChatOffer, type GuideInput, type ProjectGuideInput, type StepAction,
   type StepCard, type StepOption } from './chatGuide'
@@ -422,9 +422,6 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       <ClearGlyph /> Clear conversation
     </button>
   )
-  const buttonSize = sayInCard ? 'size-7 rounded-md' : 'h-9 w-10 rounded-control'
-  const sendClass = `grid ${buttonSize} shrink-0 cursor-pointer place-items-center bg-accent text-compact text-white outline-none hover:brightness-108 disabled:opacity-40`
-  const stopClass = `grid ${buttonSize} shrink-0 cursor-pointer place-items-center bg-danger text-compact text-white outline-none hover:brightness-108`
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
   const blockedComposerHint =
     snap.historicalPreview !== null || snap.previewingRevisionId !== null
@@ -439,50 +436,15 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       // With a result shown, a message may change its values as well as the template (ADR 0035).
       : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
   const maxLines = sayInCard ? 4 : mode === 'step' ? 5 : 6
-  const density = sayInCard ? 'compact' : 'default'
-  const handleComposerGrow = sayInCard ? () => {
-    composerRef.current?.scrollIntoView?.({ block: 'nearest' })
-  } : undefined
-  const composer = preSchema ? (
-    <>
-      <AutoResizeTextarea ref={composerRef} maxLines={maxLines} density={density} className={sayInCard ? 'scroll-my-2' : ''}
-        aria-label={composerHint} placeholder={composerHint} value={instructions.draft}
-        onChange={(event) => instructions.setDraft(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-            event.preventDefault()
-            ask()
-          }
-        }}
-        onGrow={handleComposerGrow} />
-      {chat.asking !== null ? (
-        <button type="button" className={stopClass}
-          onClick={chat.stopAsking} title="Stop and edit the message" aria-label="Stop the reply"><StopGlyph /></button>
-      ) : (
-        <button type="button" aria-label="Send message" className={sendClass}
-          disabled={!instructions.draft.trim()} onClick={ask}><SendGlyph /></button>
-      )}
-    </>
-  ) : (
-    <>
-      <AutoResizeTextarea ref={composerRef} maxLines={maxLines} density={density} className={sayInCard ? 'scroll-my-2' : ''}
-        aria-label={composerHint} placeholder={composerHint} value={chat.input} disabled={!editable || blocked}
-        onChange={(event) => chat.setInput(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-            event.preventDefault()
-            send()
-          }
-        }}
-        onGrow={handleComposerGrow} />
-      {chat.loading ? (
-        <button type="button" className={stopClass}
-          onClick={chat.cancel} title="Stop and edit the message" aria-label="Stop template edit request"><StopGlyph /></button>
-      ) : (
-        <button type="button" className={sendClass}
-          aria-label="Send" disabled={!editable || !chat.input.trim() || blocked} onClick={send}><SendGlyph /></button>
-      )}
-    </>
+  const composer = (
+    <MessageComposer ref={composerRef} maxLines={maxLines} density={sayInCard ? 'compact' : 'default'}
+      className={sayInCard ? 'scroll-my-2' : ''} aria-label={composerHint} placeholder={composerHint}
+      value={preSchema ? instructions.draft : chat.input} disabled={!preSchema && (!editable || blocked)}
+      onChange={preSchema ? instructions.setDraft : chat.setInput}
+      onSend={preSchema ? ask : send} sendLabel={preSchema ? 'Send message' : 'Send'}
+      onStop={preSchema ? (chat.asking !== null ? chat.stopAsking : undefined) : (chat.loading ? chat.cancel : undefined)}
+      stopLabel={preSchema ? 'Stop the reply' : 'Stop template edit request'}
+      onGrow={sayInCard ? () => composerRef.current?.scrollIntoView?.({ block: 'nearest' }) : undefined} />
   )
 
   // The instructions and questions show where they were said, in the transcript; a reply still coming follows it.
@@ -538,25 +500,6 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   )
 }
 
-/** The next step, folded or open, is one raised card with one badge, so it is told apart from the conversation and
- *  found again in the same place: tinted where folded (its title line), the same tint heading it when open. */
-const STEP_CARD = 'rounded-card border border-line bg-surface-muted shadow-control'
-function NextStepBadge({ busy = false }: { busy?: boolean }) {
-  return (
-    <span aria-hidden="true" className="flex shrink-0 items-center gap-1 text-overline font-bold tracking-[0.12em] text-ink-muted uppercase">
-      {busy && <span className="size-2.5 shrink-0 animate-spin rounded-full border-2 border-accent/30 border-t-accent" />}
-      Next step
-    </span>
-  )
-}
-
-const optionClass: Record<StepOption['tone'], string> = {
-  positive: 'border-green bg-green text-white hover:brightness-108',
-  secondary: 'border-line bg-surface text-ink hover:border-line-strong hover:bg-surface-muted',
-  danger: 'border-danger/40 bg-surface text-danger hover:border-danger hover:bg-danger-soft',
-  dismiss: 'border-transparent bg-transparent text-ink-muted hover:bg-surface-muted hover:text-ink',
-}
-
 /** The glyph beside an option, the same as the workflow card's for the same action. */
 const OPTION_GLYPHS: Partial<Record<StepAction, ReactNode>> = {
   review: <OpenGlyph />, run: <PlayGlyph />, restart: <PlayGlyph />, resume: <PlayGlyph />, 'apply-run': <PlayGlyph />, retry: <RerunExtractionGlyph />,
@@ -594,36 +537,6 @@ function storedMore(key: string | null): MoreDocuments {
     return value === 'adding' ? value : 'ask'
   } catch { return 'ask' }
 }
-
-/** A step folded to the card's title line (set aside, or under another view): the same card and Next step badge, a
- *  summary, and its actions, which take further lines where the rail is narrow. The title (⌃) brings the whole step back. */
-function SetAsideStepView({ title, label = `${title}, set aside`, busy = false, summary, description, live = false, expandLabel, onExpand, actions }: {
-  /** `live`: the summary carries the step's notice, announced as it changes. */
-  title: string; label?: string; busy?: boolean; summary: string; description?: string | null; live?: boolean; expandLabel: string; onExpand: () => void
-  actions: readonly { label: string; name: string; title?: string; tone?: StepOption['tone']; disabled: boolean; run: () => void }[]
-}) {
-  const descriptionId = useId()
-  return (
-    <section aria-label={label} className={`mx-4 my-2 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 bg-accent-ghost px-2.5 py-1.5 ${STEP_CARD}`}>
-      <button type="button" aria-label={expandLabel} title={expandLabel} onClick={onExpand}
-        className="group/open flex max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-[3px] text-left outline-none">
-        <NextStepBadge busy={busy} />
-        <span className="truncate text-secondary font-bold text-ink group-hover/open:underline">{title}</span>
-        <span aria-hidden="true" className="shrink-0 text-compact leading-none text-accent">⌃</span>
-      </button>
-      {/* Outside the button, whose content is not announced; it also keeps the actions at the line's end. */}
-      <span role={live ? 'status' : undefined} title={summary} className="min-w-0 flex-[1_1_4rem] truncate text-compact text-ink-faint">{summary && `· ${summary}`}</span>
-      {actions.map((action) => (
-        <button key={action.name} type="button" aria-label={action.name} title={action.title ?? action.name} aria-describedby={action.disabled && description ? descriptionId : undefined} disabled={action.disabled} onClick={action.run}
-          className={`max-w-full cursor-pointer truncate rounded-[3px] border px-2 py-0.5 text-compact font-semibold outline-none transition-colors disabled:cursor-default disabled:opacity-50 ${optionClass[action.tone ?? 'positive']}`}>
-          {action.label}
-        </button>
-      ))}
-      {description && <p id={descriptionId} className="basis-full text-compact leading-snug text-ink-muted">{description}</p>}
-    </section>
-  )
-}
-
 /** The next step: a permission card with numbered options. 1–9 choose while it has focus. A step that acts on
  *  documents lists the project's to tick. The way past it (`dismiss`) is the chat's composer, drawn as the card's last
  *  numbered option: its number focuses it (`onSay`), and sending from it says something else instead and sets the step
@@ -646,7 +559,8 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
   // A few plain choices stand side by side, as the review's do; a step that also says something, or offers more, lists them.
   const inline = review || (!onFold && !dismiss && options.length <= 3 && options.every((option) => !option.hint))
   return (
-    <section aria-label={card.title} className={`mx-3.5 ${onFold ? 'max-h-[50dvh]' : 'max-h-[60%]'} shrink-0 overflow-y-auto ${STEP_CARD} ${dismiss ? 'mt-2 mb-3' : 'my-2'}`}
+    <ChatStep title={card.title} detail={card.detail} question={card.question} notice={card.notice} busy={card.busy} error={card.error}
+      review={review} onFold={onFold} onDismiss={dismiss && (() => onChoose(dismiss))}
       onKeyDown={(event) => {
         // Typing goes to the field; only Esc still closes the step from there.
         if ((event.target as HTMLElement).matches('textarea, input') && event.key !== 'Escape') return
@@ -658,84 +572,44 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         if (option.action === 'dismiss' && !escape) onSay()
         else onChoose(option)
       }}>
-      <div className={`flex items-center gap-2 px-4 ${review ? "pt-3.5" : "pt-3"}`}>
-        <NextStepBadge busy={card.busy} />
-        <span className={review ? "sr-only" : "min-w-0 flex-1 truncate text-secondary font-bold text-ink"} title={card.title}>{card.title}</span>
-        {onFold && (
-          <button type="button" aria-label="Fold the step" title="Fold" onClick={onFold}
-            className="shrink-0 cursor-pointer rounded-md px-1 leading-none text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink">
-            <span aria-hidden="true">⌄</span>
-          </button>
-        )}
-        {dismiss && (
-          <button type="button" aria-label="Not yet" title="Not yet (Esc)" onClick={() => onChoose(dismiss)}
-            className="shrink-0 cursor-pointer rounded-md px-1 leading-none text-ink-faint outline-none transition-colors hover:bg-surface-muted hover:text-ink">
-            <span aria-hidden="true">×</span>
-          </button>
-        )}
-      </div>
-      <div className="flex flex-col gap-2.5 px-4 py-3">
-        {card.detail && (
-          <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 text-compact">
-            {card.detail.map(([term, value]) => (
-              <div key={term} className="contents">
-                <dt className="text-ink-faint">{term}</dt>
-                <dd className="min-w-0 font-mono [overflow-wrap:anywhere] text-ink">{value}</dd>
-              </div>
-            ))}
-          </dl>
-        )}
-        {card.error && <p role="alert" className="text-compact leading-snug text-danger [overflow-wrap:anywhere]">{card.error}</p>}
-        {card.notice && <p role="status" className="text-compact leading-snug text-ink-muted [overflow-wrap:anywhere]">{card.notice}</p>}
-        {card.question && <p className="text-secondary text-ink-muted [overflow-wrap:anywhere]">{card.question}</p>}
-        {card.picker && picked && (
-          <fieldset className="scrollbar-subtle flex max-h-44 min-w-0 flex-col gap-0.5 overflow-y-auto rounded-[3px] border border-line bg-surface-muted px-2 py-1.5">
-            <legend className="sr-only">Documents</legend>
-            {card.picker.documents.map((document) => (
-              <label key={document.id} className="flex min-w-0 cursor-pointer items-center gap-2 text-compact text-ink">
-                <input type="checkbox" className="shrink-0 accent-accent" checked={picked.has(document.id)}
-                  onChange={(event) => {
-                    const next = new Set(picked)
-                    if (event.target.checked) next.add(document.id)
-                    else next.delete(document.id)
-                    onPick?.(next)
-                  }} />
-                <span className="min-w-0 truncate" title={document.name}>{document.name}</span>
-              </label>
-            ))}
-          </fieldset>
-        )}
-        {card.picker && count > card.picker.limit && (
-          <p role="status" className="text-compact leading-snug text-danger">At most {plural(card.picker.limit, 'document')} at once.</p>
-        )}
-        {scopeDescription && <p id={scopeDescriptionId} className="text-compact leading-snug text-ink-muted">{scopeDescription}</p>}
-        {options.length > 0 && (
-          <div className={inline ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
-            {options.map((option, index) => option.action === 'dismiss' ? (
-              // The way past the step is the chat's composer itself, numbered as the card's last option.
-              <div key={option.action}
-                className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
-                <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
-                {composer}
-              </div>
-            ) : (
-              <button key={option.action} type="button" disabled={option.disabled}
-                aria-describedby={scopeDescription && option.action.startsWith('scope:') ? scopeDescriptionId : undefined}
-                title={option.description} aria-description={option.description}
-                className={`flex min-h-10 cursor-pointer items-center gap-2 rounded-control border px-2.5 py-1.5 text-left text-compact font-semibold shadow-control outline-none transition-colors disabled:cursor-default disabled:opacity-50 [&>svg]:size-5 ${inline ? 'flex-auto justify-center' : ''} ${review && option.action === 'review' ? 'border-accent bg-accent text-white hover:brightness-110' : optionClass[option.tone]}`}
-                onClick={() => onChoose(option)}>
-                {/* Side by side, an option's number is only a key; listed, it leads the line as in a permission prompt. */}
-                <span aria-hidden="true" className={inline ? 'sr-only' : 'w-3 shrink-0 font-mono opacity-70'}>{index + 1}</span>
-                {option.label === RERUN_LABEL ? <RerunExtractionGlyph /> : OPTION_GLYPHS[option.action]}
-                <span className="min-w-0 [overflow-wrap:anywhere]">
-                  {option.label}
-                  {option.hint && <span className="block font-normal opacity-80">{option.hint}</span>}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-    </section>
+      {card.picker && picked && (
+        <fieldset className="scrollbar-subtle flex max-h-44 min-w-0 flex-col gap-0.5 overflow-y-auto rounded-[3px] border border-line bg-surface-muted px-2 py-1.5">
+          <legend className="sr-only">Documents</legend>
+          {card.picker.documents.map((document) => (
+            <label key={document.id} className="flex min-w-0 cursor-pointer items-center gap-2 text-compact text-ink">
+              <input type="checkbox" className="shrink-0 accent-accent" checked={picked.has(document.id)}
+                onChange={(event) => {
+                  const next = new Set(picked)
+                  if (event.target.checked) next.add(document.id)
+                  else next.delete(document.id)
+                  onPick?.(next)
+                }} />
+              <span className="min-w-0 truncate" title={document.name}>{document.name}</span>
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {card.picker && count > card.picker.limit && (
+        <p role="status" className="text-compact leading-snug text-danger">At most {plural(card.picker.limit, 'document')} at once.</p>
+      )}
+      {scopeDescription && <p id={scopeDescriptionId} className="text-compact leading-snug text-ink-muted">{scopeDescription}</p>}
+      {options.length > 0 && (
+        <div className={inline ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
+          {options.map((option, index) => option.action === 'dismiss' ? (
+            // The way past the step is the chat's composer itself, numbered as the card's last option.
+            <div key={option.action}
+              className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
+              <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
+              {composer}
+            </div>
+          ) : (
+            <StepChoice key={option.action} {...option} inline={inline} index={index} accent={review && option.action === 'review'}
+              describedBy={scopeDescription && option.action.startsWith('scope:') ? scopeDescriptionId : undefined}
+              icon={option.label === RERUN_LABEL ? <RerunExtractionGlyph /> : OPTION_GLYPHS[option.action]}
+              onClick={() => onChoose(option)} />
+          ))}
+        </div>
+      )}
+    </ChatStep>
   )
 }

@@ -1,0 +1,222 @@
+import { isDeepStrictEqual } from 'node:util'
+import { z } from 'zod'
+import { isRecord } from 'extraction/schema'
+import { approveSample, parseDraft } from './definition.ts'
+import { reviewExcerpts } from './evidence.ts'
+import { directory } from './directory.ts'
+import { Advice } from './advice.ts'
+import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
+import type { Engine, Request } from './engine.ts'
+import { displayName, type Library, type Source } from './library.ts'
+import type { Preparation } from './preparation.ts'
+import type { Job, Queue } from './queue.ts'
+import type { Decision, Page, Reviews } from './reviews.ts'
+
+const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
+const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
+const name = z.string().trim().min(1).max(1000)
+const pair = byId.extend({ version, revision })
+const device = z.object({ model: z.string(), device: z.string(), version: z.string().optional(), fallback: z.string().optional() })
+const info = z.object({ layout: device.optional(), ocr: device.nullish(), incompletePages: z.array(version).default([]) })
+function visible({ id, documentId, projectId, name, generation, sha256, digest, info: data }: Source) {
+  return { id, documentId, projectId, name: displayName(name), generation, sha256, digest, info: info.parse(data) }
+}
+
+const summary = z.object({
+  id: uuid, documentId: uuid.nullable(), state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
+  version: revision, epoch: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
+  error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
+  inputs: z.object({
+    sourceName: z.string().transform(displayName), sourceRevisionId: uuid, schemaRevisionId: uuid,
+    selectionId: uuid, strategy: z.enum(['ARTICLE', 'CATALOG']), mode: z.enum(['single', 'batch', 'sample']),
+    target: pinnedTarget.strip(), incompletePages: z.array(version), batchId: uuid.optional(),
+    catalogConcurrency: z.int().positive().optional(),
+  }),
+})
+export type JobSummary = z.infer<typeof summary>
+export type WorkspaceState = ReturnType<Workspace['state']>
+type Probe = (config: ModelConfig) => Promise<void>
+type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
+
+export class Workspace {
+  private readonly advice: Advice
+  private readonly pending = new Set<Promise<unknown>>()
+  private closing = false
+  private drain?: Promise<null>
+
+  constructor(
+    private readonly q: Queue,
+    private readonly library: Library,
+    private readonly connections: Connections,
+    private readonly engine: Engine,
+    private readonly reviews: Reviews,
+    private readonly probe: Probe,
+    private readonly render: Render,
+    private readonly weights: (ocr: boolean) => Promise<{ ready: true }>,
+    private readonly shutdown?: AbortSignal,
+    private readonly preparation?: Preparation,
+  ) {
+    this.advice = new Advice(q, connections)
+  }
+
+  private active() {
+    return this.pending.size > 0 || this.preparation?.read()?.state === 'downloading' ||
+      !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
+  }
+
+  private state(projectId?: string) {
+    const { library, connections, q } = this
+    const jobs = projectId ? q.db.prepare(`
+      SELECT j.id,r.documentId,j.state,j.version,j.epoch,j.intent,j.error,
+        (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
+        json_remove(s.inputs,'$.schema','$.options') AS inputs
+      FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
+      LEFT JOIN source_revision r ON r.id=j.source
+      WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
+      .map(row => summary.parse({ ...row, inputs: JSON.parse(String(row.inputs)) })) : []
+    const targets = connections.list()
+    return {
+      ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
+      sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
+      cuda: this.preparation?.cuda ?? null,
+      roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
+      sources: projectId ? library.sources(projectId).map(visible) : [],
+      schemas: projectId ? library.schemas(projectId) : [],
+    }
+  }
+
+  private display(id: string, page: Page) {
+    reviewExcerpts(page.values, () => this.library.reviewSource(this.q.get(id).inputs))
+    return page
+  }
+
+  private consent(candidate: unknown) {
+    const current = this.connections.current('extract')
+    if (!current || !isDeepStrictEqual(current, candidate)) throw Error('connection_changed')
+  }
+
+  async call(method: string, params: unknown): Promise<unknown> {
+    if (!isRecord(params) || Object.getPrototypeOf(params) !== Object.prototype) throw Error('invalid_request')
+    switch (method) {
+      case 'state': return this.state(z.strictObject({ projectId: uuid.optional() }).parse(params).projectId)
+      case 'prepareExit':
+        empty.parse(params)
+        this.closing = true
+        return this.active()
+      case 'drain':
+        empty.parse(params)
+        this.closing = true
+        this.preparation?.cancel()
+        return this.drain ??= Promise.allSettled([this.engine.drain(), this.preparation?.finish(), ...this.pending]).then(results => {
+          if (results.some(r => r.status === 'rejected')) throw Error('save_failed')
+          return null
+        })
+      case 'cancelExit':
+        empty.parse(params)
+        if (this.drain) {
+          await this.drain.catch(() => {})
+          this.engine.reopen()
+        }
+        this.drain = undefined
+        this.closing = false
+        return null
+      case 'pdf': return this.library.source(byId.parse(params).id).pdf
+      case 'markdown': {
+        const { id, page } = byId.extend({ page: version.max(2000) }).parse(params)
+        try { return this.library.markdown(id, page) }
+        catch { throw Error('invalid_source') }
+      }
+      case 'review': {
+        const p = pair.partial({ version: true, revision: true }).parse(params)
+        return this.display(p.id, this.reviews.read(p.id, p.version, p.revision))
+      }
+    }
+    if (this.closing) throw Error('draining')
+    const result = this.execute(method, params)
+    if (!(result instanceof Promise)) return result ?? null
+    this.pending.add(result)
+    try { return (await result) ?? null }
+    finally { this.pending.delete(result) }
+  }
+
+  private execute(method: string, params: Record<string, unknown>) {
+    const { library, connections, engine, reviews } = this
+    switch (method) {
+      case 'conversation': return this.advice.list(z.strictObject({ projectId: uuid }).parse(params).projectId)
+      case 'ask': {
+        const timeout = AbortSignal.timeout(180_000)
+        return this.advice.ask(params, this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout)
+      }
+      case 'downloadWeights':
+        if (!this.preparation) throw Error('invalid_request')
+        return this.preparation.start(params)
+      case 'cancelDownload':
+        empty.parse(params)
+        return this.preparation?.cancel()
+      case 'weights': return this.weights(z.strictObject({ ocr: z.boolean() }).parse(params).ocr)
+      case 'keyring':
+        empty.parse(params)
+        return connections.availability()
+      case 'addConnection': return connections.add(params as Spec)
+      case 'reauthorize': {
+        const p = z.strictObject({ target: pinnedTarget, apiKey: z.string() }).parse(params)
+        return connections.reauthorize(p.target, p.apiKey)
+      }
+      case 'assign': return connections.assign(params)
+      case 'forget': return connections.forget(byId.parse(params).id)
+      case 'probe': {
+        const { id } = byId.parse(params)
+        const target = connections.list().find(t => t.id === id)
+        if (!target) throw Error('connection_missing')
+        return connections.load(target).then(this.probe).then(() => null)
+      }
+      case 'createProject': return library.create(z.strictObject({ name }).parse(params).name)
+      case 'renameProject': {
+        const p = byId.extend({ name }).parse(params)
+        return library.rename(p.id, p.name)
+      }
+      case 'deleteProject': return library.delete(byId.parse(params).id)
+      case 'importPDF': {
+        const p = z.strictObject({ projectId: uuid, path: z.string().min(1), ocr: z.boolean() }).parse(params)
+        return library.importPDF(p.projectId, p.path, p.ocr).then(visible)
+      }
+      case 'reprocess': {
+        const p = byId.extend({ ocr: z.boolean() }).parse(params)
+        return library.reprocess(p.id, p.ocr).then(visible)
+      }
+      case 'saveSchema': {
+        const p = z.strictObject({ projectId: uuid, definition: z.unknown() }).parse(params)
+        return library.saveSchema(p.projectId, parseDraft(p.definition))
+      }
+      case 'approveSchema': return approveSample(this.q, library, byId.parse(params).id)
+      case 'admit':
+        this.consent(params.target)
+        return engine.admit(params as Request).map(job => job.id)
+      case 'control': {
+        const p = byId.extend({ intent: z.enum(['PAUSE', 'STOP']) }).parse(params)
+        return engine.control(p.id, p.intent)
+      }
+      case 'resume': {
+        const p = byId.extend({ confirmedUnknown: z.boolean(), target: pinnedTarget.optional() }).parse(params)
+        if (p.target) this.consent(p.target)
+        return engine.resume(p.id, p.confirmedUnknown, p.target)
+      }
+      case 'decide': {
+        const p = pair.extend({ valueId: z.string().min(1), decision: z.unknown() }).parse(params)
+        return this.display(p.id, reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision))
+      }
+      case 'finalize': {
+        const p = pair.parse(params)
+        return this.display(p.id, reviews.finalize(p.id, p.version, p.revision))
+      }
+      case 'export': {
+        const { id, version, revision, format } = pair.extend({ format: z.enum(['csv', 'json', 'xlsx']) }).parse(params)
+        const page = reviews.read(id, version, revision)
+        const selected = this.q.db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(id, this.q.selectionAt(id, version))
+        const job = { ...this.q.get(id), version, inputs: JSON.parse(String(selected!.inputs)) }
+        return this.render(job, page, format).then(bytes => Buffer.from(bytes).toString('base64'))
+      }
+      default: throw Error('invalid_request')
+    }
+  }
+}

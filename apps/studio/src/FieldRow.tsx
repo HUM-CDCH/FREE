@@ -43,7 +43,7 @@ const PILL_BUTTON = 'inline-flex min-h-6 min-w-0 max-w-full cursor-pointer items
 const PILL_FIT = 'min-w-0 max-w-full'
 /** The actions overlay the right end of the row's first line, at least 140px: "Edit", "Note" and "Delete" measure
  *  37 + 40 + 49px, 4px apart after a 4px lead (138px). A fallback font or a larger text size widens it to fit its words
- *  (`w-max`), never wrapping or overflowing them, though then past the pills' 140px reserve. Shown, and only then hit by
+ *  (`w-max`), so the row reserves the extra width too. Shown, and only then hit by
  *  a pointer, on hover and on keyboard focus in the row (`:focus-visible`: a field or note clicked keeps focus, and
  *  would otherwise keep the actions over its note until a click elsewhere); at rest a tap there reaches the row, never an
  *  unseen action. On touch screens, focusing the row itself reveals its actions for the next tap. While a pill has keyboard focus the overlay steps aside as well. A note running under it fades out at its left edge. */
@@ -57,14 +57,14 @@ const ACTIONS = 'pointer-events-none absolute right-0 top-px flex w-max min-w-[1
  *  under the pointer while a field is dragged. */
 const ACTIONS_IN_FLOW = '@max-[240px]:static @max-[240px]:basis-full @max-[240px]:w-auto @max-[240px]:min-w-0 @max-[240px]:justify-start @max-[240px]:pl-0'
 /** The pills keep clear of the actions, so a pointer on any part of a pill reaches the pill. On a row line of 296px and
- *  more their line keeps the overlay's 140px clear (they wrap before it), which leaves them at least 110px. A narrower
+ *  more their line keeps the overlay clear, reserving 140px plus any extra a wider font needs. A narrower
  *  row (the 264px rail, nested rows) would squeeze them under a pill's width: there they start on the line below the
  *  name, at its full width, and the name's line holds the name alone. From 240px, where the actions still overlay the
  *  first line, that line is as tall as the overlay (28px; a line height, so a long name wrapping onto more lines keeps it), and the
  *  pills start below it: 3 + 28 + 2 = 33px down, under the overlay's bottom at 29px. Under 240px the actions are in
  *  the flow instead and the name's line keeps its own height. Either way the name, not a control, may run under the
  *  actions (its full text is its title). The row line is the size container (`@container`). */
-const CLEAR_OF_ACTIONS = 'pr-[140px] @max-[296px]:pr-0'
+const CLEAR_OF_ACTIONS = 'pr-[140px] @max-[296px]:pr-0 @min-[296px]:mr-[var(--action-overhang,0px)]'
 const NAME_UNDER_ACTIONS = 'max-w-[calc(100%_+_140px)] @max-[296px]:max-w-full @max-[296px]:basis-full @min-[240px]:@max-[296px]:min-h-7 @min-[240px]:@max-[296px]:leading-7'
 const NOTE_INDENT = 'pl-[46px]'
 /** A note in the pills' flow, after them: closed, one line, ellipsized (its full text is its title); opened, in full in
@@ -77,6 +77,20 @@ const NOTE_INLINE = 'min-w-24 flex-1 basis-0 text-left text-secondary leading-sn
 const NOTE_UNDER_ACTIONS = '-mr-[140px] @max-[296px]:mr-0'
 const NOTE_CLOSED = `${NOTE_INLINE} cursor-pointer truncate`
 const NOTE_OPEN = `${NOTE_INLINE} whitespace-pre-line [overflow-wrap:anywhere]`
+
+// The overlay sizes to its words independently of the content. Use its border box, including the leading padding.
+const actionSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
+  for (const { target, borderBoxSize } of entries) {
+    const extra = Math.max(0, borderBoxSize[0]!.inlineSize - 140)
+    target.parentElement?.style.setProperty('--action-overhang', `${extra}px`)
+  }
+})
+
+function observeActions(actions: HTMLSpanElement | null) {
+  if (!actions || !actionSizes) return
+  actionSizes.observe(actions, { box: 'border-box' })
+  return () => actionSizes.unobserve(actions)
+}
 
 function isRevisionChange(change: Change | undefined): change is SchemaRevisionFieldChange {
   return Boolean(change && 'details' in change)
@@ -275,7 +289,7 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
         if (event.target !== event.currentTarget) return
         // Opening and closing a group is reading, not editing: Space works in read-only and proposal views too.
         if (event.key === ' ' && isGroup) { event.preventDefault(); onToggleExpanded?.(); return }
-        if (readOnly || isDiff) return
+        if (!hasActions || editDisabled) return
         if (event.key === 'Enter') { event.preventDefault(); onEdit() }
         else if (event.key === 'Delete') { event.preventDefault(); onDelete() }
       }}
@@ -305,31 +319,31 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
           {isRevisionChange(change) && <RevisionDiffPills change={change} />}
           {!isDiff && (
             <button type="button" data-row-pill className={PILL_BUTTON}
-              title={`Type: ${typeWords} — click to edit`} disabled={editDisabled || readOnly} onClick={onEdit}>
+              title={`Type: ${typeWords}${readOnly ? '' : ' — click to edit'}`} disabled={editDisabled || readOnly} onClick={onEdit}>
               <Pill tone="neutral" size="compact" className={PILL_FIT}><span className="truncate">{typeWords}</span></Pill>
             </button>
           )}
           {node.recordIdentity && (
-            isDiff ? (
+            isDiff || readOnly ? (
               <Pill tone="accent" size="compact" className="shrink-0" title="Identifies each record (merges repeated entries when a document holds many records)">
                 Record ID
               </Pill>
             ) : (
               <button type="button" data-row-pill className={PILL_BUTTON}
                 title="Identifies each record (merges repeated entries when a document holds many records) — click to edit"
-                disabled={editDisabled || readOnly} onClick={onEdit}>
+                disabled={editDisabled} onClick={onEdit}>
                 <Pill tone="accent" size="compact">Record ID</Pill>
               </button>
             )
           )}
-          {node.allowedValues && (isDiff ? (
+          {node.allowedValues && (isDiff || readOnly ? (
             // A proposal row still shows the closed set it carries; it is reviewed, not edited, here.
             <Pill outline size="compact" className="shrink-0" title={`Allowed values: ${node.allowedValues.join(', ')}`}>
               {valuesWords}
             </Pill>
           ) : (
             <button type="button" data-row-pill className={PILL_BUTTON}
-              title={`Allowed values — click to edit: ${node.allowedValues.join(', ')}`} disabled={editDisabled || readOnly} onClick={onEditValues ?? onEdit}>
+              title={`Allowed values — click to edit: ${node.allowedValues.join(', ')}`} disabled={editDisabled} onClick={onEditValues ?? onEdit}>
               <Pill outline size="compact">{valuesWords}</Pill>
             </button>
           ))}
@@ -358,7 +372,7 @@ export default function FieldRow({ node, isGroup, expanded, onToggleExpanded, ch
           {/* In the pills' flow: an overlay on the row line (absolute, the row line positions it), or below the pills on
               a narrow row line. */}
           {hasActions && (
-            <span data-row-actions className={`${ACTIONS} ${ACTIONS_IN_FLOW}${dragActive ? ' invisible' : ''}`}
+            <span data-row-actions ref={observeActions} className={`${ACTIONS} ${ACTIONS_IN_FLOW}${dragActive ? ' invisible' : ''}`}
               inert={dragActive || undefined}>
               <button type="button" className={ACTION_PLAIN} aria-label={`Edit ${node.name}`} disabled={editDisabled} onClick={onEdit}>Edit</button>
               <button type="button" className={ACTION_PLAIN} aria-label={`Add note to ${node.name}`} disabled={editDisabled} onClick={onAddNote}>Note</button>

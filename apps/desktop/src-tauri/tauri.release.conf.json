@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "resources": { "../runtime/": "runtime/" },
+    "targets": ["nsis", "appimage", "dmg"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma"
+      }
+    }
+  }
+}

@@ -1,0 +1,373 @@
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
+import { tableCellReview } from 'extraction/table-cell-review'
+import { durableRailModel, durableRailRow, partKey, valueParts, type ValuePart } from '../../studio/src/durableRailModel'
+import { nextToCheck, oneByOneQueue, previousInQueue } from '../../studio/src/reviewQueue'
+import { keyAction } from '../../studio/src/reviewKeys'
+import DisagreementChoice from '../../studio/src/DisagreementChoice'
+import { fieldWords, type RailRow, type ReviewAction, type ValueFilter } from '../../studio/src/reviewVocabulary'
+import type { SelectionChannel } from '../../studio/src/selectionChannel'
+import { scrollWithinPane } from '../../studio/src/scrollWithinPane'
+import ReviewList from '../../studio/src/ReviewList'
+import ReviewRow from '../../studio/src/ReviewRow'
+import ReviewFocus from '../../studio/src/ReviewFocus'
+import ResultsHeader, { type StatusLine } from '../../studio/src/ResultsHeader'
+import ReviewedValueDisplay, { type PartPick } from '../../studio/src/ui/ReviewedValueDisplay'
+import { Button } from '../../studio/src/ui'
+import type { JobSummary } from '../src/workspace.ts'
+import type { Decision, Page } from '../src/reviews.ts'
+import { evidence } from '../src/citations.ts'
+import { call } from './native.ts'
+import { jobControls, useSession } from './session.ts'
+
+export type Hit = ReturnType<typeof evidence>[number] & {
+  key: string
+  partKey?: string
+  name: string
+  occurrence: number
+}
+export type Mark = { extractionId: string; all: Hit[]; focus: boolean; target?: { hit?: Hit; navigate: boolean } }
+type Props = { job: JobSummary; mark: (m?: Mark) => void; selection: SelectionChannel }
+type Query = { version?: number; revision?: number }
+export type Editing = { key: string; draft?: string } | undefined
+
+export function reduceEditor(state: Editing, next: { key?: string; open?: boolean; draft?: string }): Editing {
+  if (next.draft !== undefined) return next.key ? { key: next.key, draft: next.draft } : undefined
+  if (next.open) return next.key ? { key: next.key, draft: state?.key === next.key ? state.draft : undefined } : undefined
+  return undefined
+}
+
+export const activeEdit = (editor: Editing, key: string | undefined) => !!key && editor?.key === key
+
+export function keepLoadedPage(
+  last: { query: Query; id: string; page?: Page; failed?: boolean } | undefined,
+  id: string,
+  query: Query,
+  page?: Page,
+) {
+  if (page) return { query, id, page, failed: false }
+  if (last?.id === id && last.query === query && last.page) return { ...last, failed: true }
+  return { query, id, page: undefined, failed: true }
+}
+const field = 'min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2 py-1 text-secondary text-ink'
+const source = { exact: 'Exact citation', indirect: 'Indirect support', none: 'No evidence' }
+const labels = { saveLabel: 'Save correction', undoLabel: 'Undo decision' }
+const none = new Set<string>()
+
+// Build the same rail from the saved evidence, using the local reader's exactness check once per link.
+export function project(page: Page) {
+  const all: Hit[] = []
+  const citations = new Map<string, Hit[]>()
+  const values = page.values.map(value => ({
+    ...value,
+    links: value.evidence.map(entry => {
+      const path = entry.producer.path
+      const hits = evidence({ ...value, evidence: [entry] }, path)
+      const part = path.length > value.path.length ? partKey(value.id, path) : undefined
+      const owner = part ?? value.id
+      const name = [fieldWords(value.node.name), ...path.slice(value.path.length)
+        .map(step => typeof step === 'number' ? `#${step + 1}` : fieldWords(step))].join(' › ')
+      const linked: Hit[] = citations.get(owner) ?? []
+      for (const citation of hits) {
+        if (citation.kind === 'none') continue
+        const hit = { ...citation, key: value.id, partKey: part, name, occurrence: linked.length }
+        linked.push(hit)
+        if (hit.boxes?.length) all.push(hit)
+      }
+      citations.set(owner, linked)
+      return {
+        resultPath: entry.producer.path, evidenceAnchorId: entry.anchorId, page: entry.producer.page,
+        verbatim: hits[0].kind === 'exact',
+      }
+    }),
+  }))
+  const byId = new Map(values.map(value => [value.id, value]))
+  const model = durableRailModel({ values }, null)
+  // A local whole-table decision excludes cell decisions. It must not leave the cells in the queue.
+  for (const row of [...model.document, ...model.records.flatMap(record => record.rows)]) {
+    const value = byId.get(row.key)!
+    if (!row.parts?.length) continue
+    if (value.correction || !tableCellReview(value).wholeValue) row.parts = undefined
+  }
+  return { values, byId, model, all, citations }
+}
+
+function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }) {
+  if (!hits.length) return <p className="text-compact text-ink-muted">{source.none}</p>
+  return hits.map((c, i) => c.page ? <div key={i} className="space-y-1 text-secondary">
+    <button type="button" className="cursor-pointer rounded text-accent underline" title={c.text}
+      onClick={() => reveal(c)}>{source[c.kind]} · p. {c.page}</button>
+    {c.area && <p className="text-compact text-ink-muted">Only the area is highlighted in the PDF.</p>}
+    {c.excerpt && <div dir="auto" role="group" aria-label="Cited excerpt" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {c.excerpt.before}<mark>{c.text}</mark>{c.excerpt.after}
+    </div>}
+  </div> : <p key={i} className="text-compact text-ink-muted">{source[c.kind]}</p>)
+}
+
+export default function Review({ job, mark, selection }: Props) {
+  const [query, open] = useState<Query>({})
+  const [attempt, retry] = useState(0)
+  const [shown, show] = useState<{ query: Query; id: string; page?: Page; failed?: boolean }>()
+  const [format, setFormat] = useState('csv')
+  const { work, busy } = useSession()
+  const { id, version } = job
+  const wanted = query.version ?? version
+  useEffect(() => {
+    let current = true
+    if (wanted) {
+      // A newer version that fails to load leaves the page already open in place and flags the failed refresh.
+      const loaded = (page?: Page) => {
+        if (current) show(last => keepLoadedPage(last, id, query, page))
+      }
+      call<Page>('review', { id, ...query }).then(loaded, () => loaded())
+    }
+    return () => { current = false }
+  }, [id, wanted, query, attempt])
+  // The last page stays open while a running extraction publishes the next version: the review under it keeps its state.
+  const loaded = shown?.id === id && shown.query === query
+  const page = loaded ? shown.page : undefined
+  useLayoutEffect(() => { if (!page) mark() }, [page, mark])
+
+  if (!version) return <p className="p-3 text-secondary">{job.state === 'running' ? 'Waiting for the first results…' : 'No results saved.'}</p>
+  if (!loaded) return <p role="status" className="p-3 text-secondary">Opening results…</p>
+  if (!page) return <div className="space-y-2 p-3">
+    <p className="text-secondary text-danger" role="alert">Could not open this version of the results.</p>
+    <Button onClick={() => open({})}>Open latest</Button>
+  </div>
+  const pair = { id, version: page.version, revision: page.revision }
+  return <>
+    {shown.failed && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 text-compact text-danger">
+      <span>Could not refresh the latest results.</span>
+      <Button size="sm" disabled={!!busy} onClick={() => retry(n => n + 1)}>Retry</Button>
+    </div>}
+    <Results job={job} mark={mark} selection={selection} page={page} open={open} history={query.version !== undefined}
+      save={(decision) => work(decision ? 'Saving decision…' : 'Finalizing review…', async () => {
+        const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
+        show(current => current === shown ? { ...shown, page: next, failed: false } : current)
+      })} />
+    <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
+      <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>
+        {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
+      </select>
+      <Button disabled={!!busy} variant="positive" onClick={() => work('Exporting…', async () => {
+        if (await call<boolean>('export', { ...pair, format })) return 'File exported.'
+      })}>Export</Button>
+    </div>
+  </>
+}
+
+function Results({ job, page, mark, selection, history, open, save }: Props & {
+  page: Page
+  history: boolean
+  open: (query: Query) => void
+  save: (change?: { valueId: string; decision: Decision }) => Promise<boolean>
+}) {
+  const { busy } = useSession()
+  const [details, setDetails] = useState(false)
+  const [filter, setFilter] = useState<ValueFilter>('all')
+  const [closed, collapse] = useState<Set<string>>(none)
+  const [focus, setFocus] = useState(false)
+  // The open edit, scoped to the active value/cell key so drafts cannot bleed across selection changes.
+  const [editor, dispatchEdit] = useReducer(reduceEditor, undefined)
+  const [priority, prioritize] = useState(true)
+  const [selected, select] = useState<{ id: string; part?: string; occurrence?: number; fromPdf?: boolean }>()
+  const heading = useRef<HTMLHeadingElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const { values, byId, model, all, citations } = useMemo(() => project(page), [page])
+  const queue = useMemo(() => oneByOneQueue(model, priority), [model, priority])
+  const active = byId.get(selected?.id ?? '') ?? values[0]
+  const action = active?.correction?.decision.action
+  const cells = !!(active?.approvedCells?.length || active?.editedCells?.length)
+  const original = action === 'EDITED' || !!active?.correction?.decision.choices
+  const parts = useMemo(() => new Map(active && valueParts(original ? { ...active, correction: null } : active)
+    .map(item => [item.key, item])), [active, original])
+  const part = selected?.part ? parts.get(selected.part) : undefined
+  const current = part?.key ?? active?.id
+  const editing = activeEdit(editor, current)
+  const edit = (next: boolean | string) => dispatchEdit(
+    typeof next === 'string' ? { key: current, draft: next } : { key: current, open: next },
+  )
+  const hits = citations.get(current ?? '') ?? []
+  const hit = hits[selected?.occurrence ?? 0] ?? hits[0]
+  // Isolate an unanchored scalar too, so another value's marks cannot stand in for its source.
+  // A whole table still offers its parts until the reviewer picks one.
+  const scalar = !!active && (!!part || !parts.size)
+  // Repeated clicks on a citation are fresh navigation requests. A focus change only repaints.
+  const target = useMemo(() => scalar ? { hit, navigate: !!hit?.page && !selected?.fromPdf } : undefined,
+    [scalar, hit, selected])
+  useLayoutEffect(() => { mark({ extractionId: job.id, all, target, focus }) }, [all, target, focus, job.id, mark])
+  useLayoutEffect(() => selection.subscribe(() => {
+    const request = selection.snapshot().request
+    if (!request || request.extractionId !== job.id) return
+    selection.consume(request.seq)
+    const clicked = citations.get(request.key)?.[Number(request.occurrenceId ?? 0)]
+    if (!clicked) return
+    const record = byId.get(clicked.key)!.recordId
+    collapse(previous => {
+      if (!previous.has(record)) return previous
+      const next = new Set(previous)
+      next.delete(record)
+      return next
+    })
+    setFocus(false)
+    edit(false)
+    select({ id: clicked.key, part: clicked.partKey, occurrence: clicked.occurrence, fromPdf: true })
+  }), [selection, job.id, citations, byId])
+  useLayoutEffect(() => {
+    const container = list.current
+    if (!container || !selected?.fromPdf) return
+    const row = [...container.querySelectorAll<HTMLElement>('[data-result-key]')]
+      .find(element => element.dataset.resultKey === selected.id)
+    if (!row) return
+    const cell = selected.part && [...row.querySelectorAll<HTMLButtonElement>('[data-result-part-key]')]
+      .find(button => button.dataset.resultPartKey === selected.part)
+    scrollWithinPane(container, cell || row)
+    const button = cell || row.querySelector<HTMLButtonElement>('[data-review-value]')
+    button?.focus({ preventScroll: true })
+  }, [selected])
+  useEffect(() => { if (focus) heading.current?.focus() }, [focus, selected])
+
+  const blocked = history || !!busy || page.version !== job.version
+  const decideWhole = !blocked && !cells && !part && (active?.processing === 'saved' || active?.processing === 'absent')
+  // A save in flight locks the page (`inert`) but leaves the cells open, so a refused correction is still in its editor.
+  const openCells = !history && page.version === job.version && (!action || cells)
+  const decideCell = !blocked && openCells
+  const article = job.inputs.strategy === 'ARTICLE'
+  const item = queue.find(entry => entry.key === current) ?? queue.find(entry => entry.ownerKey === active?.id)
+  function pick(id: string, key?: string) {
+    edit(false)
+    select({ id, part: key })
+  }
+  function go(key: string | null) {
+    const to = queue.find(entry => entry.key === key)
+    if (to) pick(to.ownerKey, to.key !== to.ownerKey ? to.key : undefined)
+    else setFocus(false)
+  }
+  function next() { go(nextToCheck(queue, item?.key ?? null)) }
+  function previous() { if (item) go(previousInQueue(queue, item.key)) }
+  async function decide(decision: Decision) {
+    if (blocked || !active) return
+    if (await save({ valueId: active.id, decision })) {
+      edit(false)
+      if (focus && decision.action !== 'PENDING') go(nextToCheck(queue, item?.key ?? null, decision.path ? none : new Set([active.id])))
+    }
+  }
+  function cellDecision(cell: ValuePart, decision: Decision) {
+    if (decideCell && cell.reviewable) void decide({ ...decision, path: [...cell.path] })
+  }
+  const pickPart: PartPick | undefined = active && parts.size ? {
+    valueId: active.id, parts, selected: part?.key ?? null, onPick: key => pick(active.id, key ?? undefined),
+    review: {
+      single: true, open: openCells, wholeApproved: action === 'APPROVED', ...labels,
+      onApproval: ([cell], approved) => cellDecision(cell, { action: approved ? 'APPROVED' : 'PENDING' }),
+      edit: { active: editing, draft: editing ? editor?.draft : undefined, typed: edit, start: () => edit(true), cancel: () => edit(false), save: (cell, value) => cellDecision(cell, { action: 'EDITED', value }) },
+    },
+  } : undefined
+
+  function keyboard(event: KeyboardEvent) {
+    if (!focus || event.defaultPrevented || event.nativeEvent.isComposing || blocked) return
+    const cell = part?.reviewable && decideCell ? part : undefined
+    const whole = decideWhole && active.processing === 'saved'
+    const command = keyAction(event.nativeEvent, {
+      readable: true, saving: false, dialog: false, drawer: details, menu: false, oneByOne: focus, editing,
+      canUndo: cell ? !!cell.approved : whole && !!action,
+      approvable: cell ? !cell.approved : whole && !active.disagreement,
+      current: cell ? (cell.approved ? 'decided' : 'open') : whole && !action ? 'open' : 'decided',
+    })
+    if (!command || command === 'save-edit') return
+    event.preventDefault()
+    if (command === 'cancel-edit') edit(false)
+    if (command === 'close-drawer') setDetails(false)
+    if (command === 'leave') setFocus(false)
+    if (command === 'next') next()
+    if (command === 'previous') previous()
+    if (command === 'edit') edit(true)
+    if (command === 'reject' && whole) void decide({ action: 'REJECTED' })
+    if (command === 'approve' || command === 'undo') {
+      const decision = { action: command === 'approve' ? 'APPROVED' : 'PENDING' } as const
+      if (cell) cellDecision(cell, decision)
+      else void decide(decision)
+    }
+  }
+
+  function render(base: RailRow, pinned: boolean) {
+    const value = byId.get(base.key)!
+    const chosen = value === active
+    const row = chosen && part ? durableRailRow(value, null, part) : base
+    const common = {
+      node: value.node, pick: chosen && !original ? pickPart : undefined, locked: !!busy,
+      editing: chosen && editing && !part, canDecide: chosen && decideWhole,
+      canUndoWhole: decideWhole, onUndo: () => void decide({ action: 'PENDING' }),
+      onDecide: (action: ReviewAction, value?: unknown) => void decide(action === 'EDITED' ? { action, value } : { action }),
+      onEdit: () => edit(true), onCancelEdit: () => edit(false), onTypedEdit: (value: unknown) => void decide({ action: 'EDITED', value }),
+    }
+    const detail = chosen && <>
+      {original && pickPart && <>
+        <strong className="text-secondary">Original values</strong>
+        <ReviewedValueDisplay node={value.node} value={value.modelValue} path={value.path} pick={pickPart} />
+      </>}
+      {row.disagreement && !editing && <DisagreementChoice key={`${value.id}:${page.revision}`}
+        parts={row.disagreement} confirm="Approve readings"
+        onChoose={decideWhole && !action ? choices => decide({ action: 'APPROVED', choices }) : undefined} />}
+      {!part && parts.size ? <p className="text-compact text-ink-muted">Pick a part to check its source.</p> : <>
+        {(original || part?.edited) && <p className="text-compact font-semibold">Source of the original reading</p>}
+        <Citations hits={hits} reveal={hit => select({ id: hit.key, part: hit.partKey, occurrence: hit.occurrence })} />
+      </>}
+      {part && <Button variant="ghost" className="self-start" onClick={() => pick(value.id)}>Back to whole value</Button>}
+      {!history && cells && !tableCellReview(value).wholeValue &&
+        <p className="text-secondary">Undo the cell decisions before deciding on the whole value.</p>}
+    </>
+    return focus ? (
+      <ReviewFocus {...common} current={row} part={part} article={article} queue={queue} valuesLeft={page.remaining}
+        recordLabel={item?.record?.label ?? 'Document'} sameSnapshot blocked={none}
+        order={{ priority, onToggle: () => prioritize(!priority) }} headingRef={heading}
+        onNext={next} onPrevious={previous} onGo={go}>{detail}</ReviewFocus>
+    ) : (
+      <ReviewRow {...common} {...labels} row={row} pinned={pinned} selected={chosen} saved={history}
+        onSelect={() => pick(row.key)}>{detail}</ReviewRow>
+    )
+  }
+  const { running, terminal } = jobControls(job)
+  const status: StatusLine = {
+    mark: history ? 'saved' : job.state === 'complete' ? 'completed' : running ? 'spinner' : job.state === 'failed' ? 'failed' : 'incomplete',
+    word: 'Results ' + page.version, rest: 'Decisions ' + page.revision,
+    onLatest: history ? () => open({}) : undefined,
+  }
+  const finalize = !blocked && !page.finalized && !page.remaining && terminal
+  const focused = focus && item && [...model.document, ...model.records.flatMap(record => record.rows)].find(row => row.key === active?.id)
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" onKeyDown={keyboard}>
+      <ResultsHeader status={status} counts={model.counts} running={running && !history} reviewSaved={page.finalized}
+        hasParts={queue.some(item => item.ownerKey !== item.key)}
+        readOnlyNote={history ? 'Read-only' : undefined} chips={!focused && !!values.length} filter={filter} onFilter={setFilter}
+        detailsOpen={details} onDetails={() => setDetails(!details)} onShowDetails={() => setDetails(true)}
+        actions={{
+          list: !!focused,
+          oneByOne: !focused && !history && queue.length ? { disabled: busy || (editing ? 'Finish editing first.' : null) } : null,
+          saveReview: finalize && !editing ? 'Finalize review' : null,
+        }}
+        onList={() => setFocus(false)} onSaveReview={() => void save()}
+        onOneByOne={() => { go(item?.key ?? nextToCheck(queue, null) ?? queue[0].key); setFocus(true) }} />
+      <div ref={list} aria-label="Review values" role="region" className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-2 text-secondary text-ink">
+        {details && <form className="mb-2 flex flex-wrap items-end gap-2 rounded-md border border-line bg-surface p-3" onSubmit={event => {
+          event.preventDefault()
+          const fields = new FormData(event.currentTarget)
+          open({ version: Number(fields.get('version')), revision: fields.get('revision') ? Number(fields.get('revision')) : undefined })
+        }}>
+          <label className="flex min-w-0 flex-1 flex-col gap-1">Results<input className={field} name="version" type="number" defaultValue={page.version} min={1} max={job.version} required /></label>
+          <label className="flex min-w-0 flex-1 flex-col gap-1">Decisions<input className={field} name="revision" type="number" min={0} placeholder="Latest" /></label>
+          <Button type="submit" disabled={!!busy}>Open read-only</Button>
+        </form>}
+        {focused ? render(focused, false) : !values.length && job.state !== 'complete' ?
+          <p>No values saved yet.</p> :
+          <ReviewList article={article} model={model} finding={false} filter={filter}
+            selectedKey={active?.id ?? null} linkedKeys={none} selection={selection} renderRow={render}
+            isOpen={record => !closed.has(record.key!)}
+            onToggle={record => {
+              const next = new Set(closed)
+              if (!next.delete(record.key!)) next.add(record.key!)
+              collapse(next)
+            }} />}
+      </div>
+    </div>
+  )
+}

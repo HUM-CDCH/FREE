@@ -1,0 +1,53 @@
+import type { ReactNode } from 'react'
+import type { SavedSchemaDefinition } from 'extraction/schema'
+import { RailLayout, RailPanel, WorkflowCard } from '../../studio/src/RailLayout'
+import { jobStatus } from './session.ts'
+import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
+
+type View = 'chat' | 'schema' | 'results' | 'history'
+
+export default function Inspector({
+  open, onToggle, projectName, view, onView, schema, job, chat, template, results, history, actions, repeat,
+}: {
+  open: boolean
+  onToggle: () => void
+  projectName: string
+  view: View
+  onView: (view: View) => void
+  schema?: WorkspaceState['schemas'][number]
+  job?: JobSummary
+  chat: ReactNode
+  template: ReactNode
+  results: ReactNode
+  history: ReactNode
+  actions: ReactNode
+  repeat?: ReactNode
+}) {
+  const definition = schema?.definition as SavedSchemaDefinition | undefined
+
+  return (
+    <RailLayout
+      open={open}
+      onToggle={onToggle}
+      projectName={projectName}
+      view={view}
+      onBack={() => onView('chat')}
+      onHistory={() => onView('history')}
+    >
+      {view === 'chat' && (
+        <WorkflowCard
+          template={schema && { nodes: definition?.schemaNodes, scope: definition?.recordScope, approved: schema.approved }}
+          shown={job && { executionStatus: jobStatus(job) }}
+          sourceDocumentName={job?.inputs.sourceName}
+          onView={onView}
+          repeat={repeat}
+          actions={actions}
+        />
+      )}
+      <RailPanel view="chat" active={view} scroll>{chat}</RailPanel>
+      <RailPanel view="schema" active={view} scroll>{template}</RailPanel>
+      <RailPanel view="results" active={view} scroll>{results}</RailPanel>
+      <RailPanel view="history" active={view}>{history}</RailPanel>
+    </RailLayout>
+  )
+}

@@ -177,6 +177,12 @@ def structure(backend, *, record: int, text: str, schema: dict, identity: dict,
             raise
 
 
+def refused_call(stage, record, counted, context, reserve):
+    return Call(stage, record, None, None, 0.0, None, False,
+                f"{counted} input + {reserve} output tokens exceed the served context {context}; "
+                "complete source was not sent", counted, context, reserve)
+
+
 def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str, schema: dict, max_tokens: int | None,
               counter: TokenCounter | None, span: Span, *, require_object: bool = False) -> tuple[Any, list[Call]]:
     counted = None
@@ -187,9 +193,7 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
         if type(context) is not int or context <= 0:
             raise BudgetUnavailable("Article requires the serving endpoint's context size")
         if counted + max_tokens > context:
-            return None, [Call(stage, record, None, None, 0.0, None, False,
-                f"{counted} input + {max_tokens} output tokens exceed the served context {context}; "
-                "complete source was not sent", counted, context, max_tokens)]
+            return None, [refused_call(stage, record, counted, context, max_tokens)]
     started = time.monotonic()
     try:
         reply = chat.complete(system=system, user=user, schema=schema, max_tokens=max_tokens)

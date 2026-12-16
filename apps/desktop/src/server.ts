@@ -1,0 +1,193 @@
+import { execFile, spawn } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import { Connections, pinnedTarget, type ModelConfig } from './connections.ts'
+import { Engine } from './engine.ts'
+import { validator } from './evidence.ts'
+import { render } from './export.ts'
+import { Library } from './library.ts'
+import { Preparation } from './preparation.ts'
+import { Queue } from './queue.ts'
+import { Reviews } from './reviews.ts'
+import { complete } from './transport.ts'
+import { probe } from './probe.ts'
+import { start } from './worker.ts'
+import { access } from './vault.ts'
+import { Workspace } from './workspace.ts'
+
+const [profile, python, scripts, source] = process.argv.slice(2)
+const shutdown = new AbortController()
+const inherited = ['PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
+  'TMP', 'TEMP', 'TMPDIR', 'XDG_CACHE_HOME', 'LANG', 'LC_ALL', 'DOCLING_ARTIFACTS_PATH',
+  'DOCLING_CACHE_DIR', 'HF_HOME', 'HF_HUB_CACHE', 'HUGGINGFACE_HUB_CACHE', 'TORCH_HOME']
+const isolated = {
+  windowsHide: true, shell: false, cwd: scripts,
+  env: {
+    ...Object.fromEntries(inherited.map(k => [k, process.env[k]])),
+    PYTHONPATH: source, PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONUTF8: '1', HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', FREE_DESKTOP: '1',
+  },
+}
+
+const manifest = z.looseObject({ generation: z.string().min(1), digest: z.string().regex(/^[a-f0-9]{64}$/) })
+const ready = z.strictObject({ ready: z.literal(true) })
+const cudaScript = ['-B', '-u', '-S', resolve(scripts, 'free_cuda.py')]
+const preparation = new Preparation(profile + '-models', undefined, process.env.FREE_CUDA, (folder, spec, signal) =>
+  new Promise<void>((accept, reject) => {
+    const stop = AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(1_800_000)])
+    stop.throwIfAborted()
+    const child = execFile(python, [...cudaScript, 'install', folder], {
+      ...isolated, env: { ...isolated.env, FREE_CUDA: spec, FREE_CUDA_WATCH: '1' },
+    }, error => {
+      stop.removeEventListener('abort', cancel)
+      if (error || stop.aborted) reject(Error('installation_failed'))
+      else accept()
+    })
+    // Close this private, empty pipe to let the installer unwind and stop its probe.
+    const cancel = () => child.stdin!.destroy()
+    stop.addEventListener('abort', cancel, { once: true })
+    child.stdin!.on('error', cancel)
+  }))
+
+function pdf<T>(request: { ocr: boolean; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
+  const gpu = request.pdf && !retry ? preparation.runtime : null
+  const args = gpu ? [...cudaScript, 'run', gpu.folder] : ['-u', resolve(scripts, 'pdf.py')]
+  const env = gpu ? { ...isolated.env, FREE_CUDA: gpu.spec }
+    : retry ? { ...isolated.env, FREE_CUDA_FAILED: '1' } : isolated.env
+  return new Promise((accept, reject) => {
+    const limit = 1024 * 1024
+    let marker = '', sent = false
+    const child = execFile(python, args, {
+      ...isolated, env, encoding: 'buffer', signal: shutdown.signal, killSignal: 'SIGKILL',
+      maxBuffer: limit + (gpu ? 7 : 0), timeout: request.pdf ? 3_600_000 : 120_000,
+    }, async (error, bytes) => {
+      // execFile can report an error before all of the child's pipes have closed.
+      await closed
+      if (shutdown.signal.aborted) return reject(Error('conversion_failed'))
+      if (gpu && !sent && !marker && !bytes.length && !error?.killed) return accept(pdf(request, shape, true))
+      try {
+        if (!sent || bytes.length - marker.length > limit) throw Error()
+        const output = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(marker.length))
+        if (!/^[^\n\r]+\r?\n$/.test(output)) throw Error()
+        const data = JSON.parse(output)
+        if (!error) return accept(shape.parse(data))
+        if (error.code === 1 && (data.error === 'layout_missing' || data.error === 'ocr_missing'))
+          return reject(Error(data.error))
+      } catch { /* Python diagnostics are private. */ }
+      reject(Error('conversion_failed'))
+    })
+    const closed = new Promise<void>(done => child.once('close', () => done()))
+    child.stdin!.on('error', () => child.kill('SIGKILL'))
+    const send = () => {
+      sent = true
+      child.stdin!.end(JSON.stringify({ ...request, local: preparation.local }) + '\n')
+    }
+    if (!gpu) send()
+    else child.stdout!.on('data', (chunk: Buffer) => {
+      if (sent || shutdown.signal.aborted) return
+      marker += chunk.toString('latin1')
+      if (marker === 'READY\n' || marker === 'READY\r\n') send()
+      else if (!'READY\n'.startsWith(marker) && !'READY\r\n'.startsWith(marker)) child.kill('SIGKILL')
+    })
+  })
+}
+
+function open(db: DatabaseSync, profile: string) {
+  const q = new Queue(db)
+  q.recover()
+  const library = new Library(q, profile, (pdfPath, run, ocr) => pdf({ pdf: pdfPath, run, ocr }, manifest))
+  library.reconcile()
+  const connections = new Connections(q, profile)
+  const check = (config: ModelConfig, signal = shutdown.signal) =>
+    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]))
+  const engine = new Engine(q, library, async (job, document, signal) => {
+    const target = pinnedTarget.parse(job.inputs.target)
+    if (target.model !== job.inputs.model) throw Error('connection_changed')
+    const config = await connections.load(target)
+    signal.throwIfAborted()
+    await check(config, signal)
+    signal.throwIfAborted()
+    const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
+    return start(q, job, document, async () => {
+      // Recheck the pinned credential before the worker records a possible send.
+      const current = await connections.load(target)
+      return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]))
+    }, child, validator(document))
+  })
+  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, ocr => pdf({ ocr }, ready), shutdown.signal, preparation)
+  return app.call.bind(app)
+}
+
+const errors = new Set([
+  'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
+  'archive_busy', 'restart_required', 'recovery_required',
+  'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
+  'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'model_not_found', 'incompatible_schema',
+  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
+  'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
+  'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
+  'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction',
+])
+
+async function reply(call: ReturnType<typeof open>, id: number, method: unknown, params: unknown) {
+  let line: string
+  try {
+    if (typeof method !== 'string') throw Error('invalid_request')
+    const result = await call(method, params)
+    line = JSON.stringify({ id, result: result ?? null })
+    if (Buffer.byteLength(line) >= 150 * 1024 * 1024) line = JSON.stringify({ id, error: 'result_too_large' })
+  } catch (reason) {
+    const code = reason instanceof Error ? reason.message.toLowerCase().replaceAll(' ', '_') : ''
+    const error = reason instanceof z.ZodError ? 'invalid_request' : errors.has(code) ? code : 'operation_failed'
+    line = JSON.stringify({ id, error })
+  }
+  await new Promise<void>(resolve => process.stdout.write(line + '\n', () => resolve()))
+}
+
+async function serve(call: ReturnType<typeof open>) {
+  const pending = new Map<number, Promise<void>>()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let pieces: Buffer[] = [], size = 0
+  process.stdout.on('error', () => process.stdin.destroy())
+  try {
+    for await (const chunk of process.stdin) {
+      let start = 0
+      while (start < chunk.length) {
+        const end = chunk.indexOf(10, start)
+        const piece = chunk.subarray(start, end === -1 ? undefined : end)
+        if ((size += piece.length) > 16 * 1024 * 1024) throw Error()
+        pieces.push(piece)
+        if (end === -1) break
+        const frame = JSON.parse(decoder.decode(Buffer.concat(pieces, size)))
+        const { id, method, params } = frame
+        if (!Number.isSafeInteger(id) || id < 1 || pending.has(id)) throw Error()
+        const valid = Object.keys(frame).every(k => k === 'id' || k === 'method' || k === 'params')
+        pending.set(id, reply(call, id, valid ? method : null, params).finally(() => pending.delete(id)))
+        if (pending.size >= 64) await Promise.race(pending.values())
+        pieces = []
+        size = 0
+        start = end + 1
+      }
+    }
+    if (size) throw Error()
+  } finally {
+    // The Rust host normally drains before EOF. A broken pipe must not keep Python or a provider alive.
+    const cutoff = setTimeout(() => shutdown.abort(), 2000)
+    try {
+      const [drained] = await Promise.allSettled([call('drain', {}), ...pending.values()])
+      if (drained.status === 'rejected') throw Error()
+    } finally { clearTimeout(cutoff) }
+  }
+}
+
+async function main() {
+  if (![profile, python, scripts, source].every(path => path && isAbsolute(path))) throw Error()
+  mkdirSync(profile, { recursive: true, mode: 0o700 })
+  const vault = access(profile, open)
+  try { await serve(vault.call) }
+  finally { vault.close() }
+}
+
+main().catch(() => { process.exitCode = 1 })

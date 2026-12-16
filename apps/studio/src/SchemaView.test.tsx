@@ -15,6 +15,7 @@ it('reads historical definitions verbatim without model recovery or editing capa
   ] }
   render(<SchemaView definition={definition} recordScope="records" />)
   expect(screen.queryByRole('button', { name: 'Edit file' })).not.toBeInTheDocument()
+  expect(screen.queryAllByTitle(/click to edit/)).toHaveLength(0)
   fireEvent.click(screen.getByRole('button', { name: 'Collapse record' }))
   expect(screen.queryByRole('listitem', { name: 'file' })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Expand record' }))

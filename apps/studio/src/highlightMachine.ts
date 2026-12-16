@@ -1,3 +1,5 @@
+import { useLayoutEffect } from 'react'
+import { useMachine } from '@xstate/react'
 import { setup } from 'xstate'
 
 /**
@@ -15,3 +17,10 @@ export const highlightMachine = setup({
     off: { on: { toggle: 'everything' } },
   },
 })
+
+export function useHighlights(selected: unknown) {
+  const [highlight, send] = useMachine(highlightMachine)
+  // Isolate the selection before the browser paints it among all the other marks.
+  useLayoutEffect(() => { send({ type: selected ? 'select' : 'deselect' }) }, [selected, send])
+  return { marksShown: highlight.matches('everything'), toggle: () => send({ type: 'toggle' }) }
+}

@@ -426,11 +426,12 @@ the support judgment is `unavailable` if there are Evidence links and
   item. Selections without `batches_version` or pinned to `1` keep the earlier single-call behavior, prompts,
   unmasked document-window planning (except on wholly masked canonical sources, which preflight canonical metadata),
   batch eligibility, and pointer semantics (and non-`source_spans` readers under `batches_version: 2` keep their own
-  record readers while inheriting v2's independent metadata preflight). If the
-  metadata request exceeds the fields model's context under
-  `document_overflow: "batches"`, Article splits top-level document fields into independent batches over the same
-  source. An oversized source or single field uses whole passage windows (refusing indivisible oversized passages
-  before capture). Arrays keep their item schema and source order.
+  record readers while inheriting v2's independent metadata preflight). Under `document_overflow: "batches"`, Article
+  partitions oversized metadata and record requests separately between top-level fields. Record groups read the same
+  source, reconcile their own readings and contribute to a single root. Their values still require evidence. A failed
+  group leaves an incomplete result and preserves successful groups. An oversized source or single field uses whole
+  passage windows (refusing indivisible oversized passages before capture). Arrays keep their item schema and source
+  order.
   Quoted record dates returned as ISO days retain the exact supported spelling and offsets when the selected
   passage or cell has matching dates (storing the primary match in `location.spans` and any repeated equivalent
   spellings in `location.alternatives`). See [Normalized dates and numbers](docs/extraction-experiments.md#normalized-dates-and-numbers-in-article).

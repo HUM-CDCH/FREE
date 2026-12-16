@@ -32,6 +32,8 @@ def publish(target: Path) -> Iterator[Path]:
 
 def load_dotenv(path: Path | None = None) -> None:
     """Load key-value pairs from a .env file into os.environ if not already set."""
+    if path is None and os.environ.get("FREE_DESKTOP") == "1":
+        return  # Local jobs never inherit web deployment credentials or routes.
     if path is None:
         cur = Path.cwd()
         for candidate_dir in (cur, Path(__file__).resolve().parent.parent.parent):
