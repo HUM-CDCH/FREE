@@ -151,13 +151,26 @@ export const sourceRange = (value: unknown): value is SourceRange => {
   return typeof range === 'object' && range !== null && typeof range.segment === 'string'
     && Number.isInteger(range.start) && Number.isInteger(range.end) && range.start >= 0 && range.end > range.start
 }
-/** Planned records retain their scope's canonical order and disjoint ownership for source display.
- *  Other scopes keep their start alone. */
-export function plannedRecords(units: readonly { ordinal: number; scope: unknown }[]) {
-  const scopes = units.map(unit => Array.isArray(unit.scope) && unit.scope.length > 0 && unit.scope.every(sourceRange) ? unit.scope as SourceRange[] : null)
+const scopeRanges = (scope: unknown): readonly unknown[] | null => {
+  if (Array.isArray(scope)) return scope
+  if (typeof scope === 'object' && scope !== null && Array.isArray((scope as { ranges?: unknown }).ranges))
+    return (scope as { ranges: unknown[] }).ranges
+  return null
+}
+/** Planned records retain their scope's canonical order and primary ranges for source display.
+ *  Native sibling rows (`row >= 1`) use dictionary scopes (`{ ranges, row }`) that may share primary `ranges`
+ *  with row 0 (`ranges`). Other scopes keep their start alone. Optional `recordId` and `entryOrdinal` let Studio
+ *  join displayed scopes to saved record identities and keep discovery entry positions separate from output rows. */
+export function plannedRecords(
+  units: readonly { ordinal: number; scope: unknown; recordId?: string; entryOrdinal?: number }[],
+) {
+  const raw = units.map(unit => scopeRanges(unit.scope))
+  const scopes = raw.map(list => list && list.length > 0 && list.every(sourceRange) ? list as SourceRange[] : null)
   return units.map((unit, index) => {
-    const segment = Array.isArray(unit.scope) ? (unit.scope[0] as { segment?: unknown } | undefined)?.segment : undefined
+    const segment = raw[index] ? (raw[index]![0] as { segment?: unknown } | undefined)?.segment : undefined
     return { ordinal: unit.ordinal, segment: typeof segment === 'string' ? segment : null, page: segmentPage(segment),
-      ...(scopes[index] ? { ranges: scopes[index]!.map(range => ({ ...range })) } : {}) }
+      ...(scopes[index] ? { ranges: scopes[index]!.map(range => ({ ...range })) } : {}),
+      ...(typeof unit.recordId === 'string' ? { recordId: unit.recordId } : {}),
+      ...(typeof unit.entryOrdinal === 'number' ? { entryOrdinal: unit.entryOrdinal } : {}) }
   })
 }

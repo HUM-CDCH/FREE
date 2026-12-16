@@ -25,8 +25,9 @@ out of scope. Return null for those questions and when the evidence is incomplet
 
 
 class PremiseWindows(ArchiveWindows):
-    def __init__(self, evidence, schema, archive, fields):
-        super().__init__(evidence, schema, archive)
+    def __init__(self, evidence, schema, archive, fields, *, value_only_prompt=False, allow_long_literal=False):
+        super().__init__(evidence, schema, archive, value_only_prompt=value_only_prompt,
+                         allow_long_literal=allow_long_literal)
         self.derived = fields
         self.schema = schema
         self.premises = {}
@@ -38,7 +39,12 @@ class PremiseWindows(ArchiveWindows):
             self.system += "\nOrdinary fields: read these values from this window and return null when absent.\n"
             self.system += "\n".join(notes(self.nodes, include_undescribed=True))
         if archive:
-            self.system += "\n" + archive_instruction(self.spec, archive)
+            self.system += "\n" + archive_instruction(
+                self.spec,
+                archive,
+                cells=value_only_prompt and any(p.table for p in evidence.passages),
+                value_only_prompt=value_only_prompt,
+            )
         for node in fields.values():
             self.spec["properties"][node.name] = {"type": "object", "additionalProperties": False,
                 "required": ["state", "sources"], "properties": {"state": {"type": "string", "enum": ["selected", "none", "uncertain"]},

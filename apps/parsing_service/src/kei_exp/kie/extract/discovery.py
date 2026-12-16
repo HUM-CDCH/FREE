@@ -44,13 +44,13 @@ import json
 import re
 import threading
 import unicodedata
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from itertools import accumulate, groupby, pairwise
 
-from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
+from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS, repeated_section_headers
 from kei_exp.kie.extract.locate import normalise
 from kei_exp.kie.extract.stages import Issue
 from kei_exp.kie.extract.windows import Unit, windows_of
@@ -91,6 +91,21 @@ DISCOVERY = (
     "layout kind (heading or table row); a kind is a hint, never text of the line. CONTEXT lines are shown for "
     "orientation "
     "only: never report a place in them. Return only the JSON object, on one line, without indentation.")
+DISCOVERY_V13 = (
+    "You find where records begin in a source document. A record is: {description}\n"
+    "The WINDOW lists source lines, each after a label such as [L1]. Report, in source order, every place in the "
+    "WINDOW where a record begins — or where a record resumes with its own printed label after record-free text — "
+    "(\"record\") and where text that belongs to no record begins (\"other\": front matter, a heading between records, "
+    "an index or a bibliography). Do not report an uninterrupted continuation line without a reprinted record label as "
+    "a new \"record\" place. A record may begin in the middle of a line and one line may hold several records. Give "
+    "each place as a list: its line label; \"record\" or \"other\"; the record's printed number or label when it has "
+    "one, else null; and, only when the place begins after the start of its line, a fourth item: the exact characters "
+    "where it begins, copied from that line (a few words). Answer \"begins_inside_record\": true when the first "
+    "WINDOW line continues a record begun before the WINDOW, false when it does not, null when you cannot tell; and "
+    "\"ends_inside_record\": true when the last record in WINDOW continues after it, false when not, null when you "
+    "cannot tell. A WINDOW line's label may name its layout kind (heading or table row); a kind is a hint, never text "
+    "of the line. CONTEXT lines are shown for orientation only: never report a place in them. Return only the JSON "
+    "object, on one line, without indentation.")
 
 
 # Defaults 9: qualifiers are explicitly identified; their ledger disposition remains record-free.
@@ -129,6 +144,54 @@ class Window:
         return tuple(unit for each, unit in self.omitted if each == kind)
 
 
+def _masked_by_segment(
+    masked_ranges: Sequence[tuple[str, int, int, int, int]],
+) -> dict[str, list[tuple[int, int]]]:
+    """Merge half-open masked intervals per segment in ascending offset order."""
+    grouped: dict[str, list[tuple[int, int]]] = {}
+    for seg, _, _, start, end in masked_ranges:
+        if end > start:
+            grouped.setdefault(seg, []).append((start, end))
+    merged: dict[str, list[tuple[int, int]]] = {}
+    for seg, spans in grouped.items():
+        spans.sort()
+        out: list[tuple[int, int]] = []
+        for start, end in spans:
+            if out and start <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], end))
+            else:
+                out.append((start, end))
+        merged[seg] = out
+    return merged
+
+
+def _has_mask_between(masked: Sequence[tuple[int, int]], prev_end: int, next_start: int) -> bool:
+    """Whether any masked interval lies in or overlaps the open gap (prev_end, next_start)."""
+    return any(m_start < next_start and m_end > prev_end for m_start, m_end in masked)
+
+
+def split_unmasked(segment: str, text: str, start: int, end: int,
+                   masked: Sequence[tuple[int, int]]) -> list[Unit]:
+    """Split [start, end) around masked intervals and trim each unmasked piece."""
+    if not masked:
+        return trimmed(segment, text, start, end)
+    pieces: list[Unit] = []
+    pos = start
+    for m_start, m_end in masked:
+        if m_end <= pos:
+            continue
+        if m_start >= end:
+            break
+        if m_start > pos:
+            pieces.extend(trimmed(segment, text, pos, min(m_start, end)))
+        pos = max(pos, m_end)
+        if pos >= end:
+            break
+    if pos < end:
+        pieces.extend(trimmed(segment, text, pos, end))
+    return pieces
+
+
 def trimmed(segment: str, text: str, start: int, end: int) -> list[Unit]:
     """[start, end) of the segment's text without leading and trailing White_Space, or nothing when it is blank."""
     while start < end and text[start] in WHITE_SPACE:
@@ -138,13 +201,19 @@ def trimmed(segment: str, text: str, start: int, end: int) -> list[Unit]:
     return [Unit(segment, start, end)] if end > start else []
 
 
-def units_of(passages: Sequence[Passage]) -> list[Unit]:
-    """Every nonblank source line of the passages in reading order."""
+def units_of(passages: Sequence[Passage], *,
+             masked_ranges: Sequence[tuple[str, int, int, int, int]] = ()) -> list[Unit]:
+    """Every nonblank source line of the passages in reading order, optionally split at masked intervals."""
+    by_seg = _masked_by_segment(masked_ranges) if masked_ranges else {}
     found: list[Unit] = []
     for passage in passages:
+        masked = by_seg.get(passage.id, ())
         position = 0
         for line in passage.text.split("\n"):
-            found += trimmed(passage.id, passage.text, position, position + len(line))
+            if masked:
+                found += split_unmasked(passage.id, passage.text, position, position + len(line), masked)
+            else:
+                found += trimmed(passage.id, passage.text, position, position + len(line))
             position += len(line) + 1
     return found
 
@@ -305,7 +374,8 @@ def occurrences(haystack: str, needle: str) -> list[tuple[int, int]]:
     return found
 
 
-def _nearby(window: Window, texts: dict[str, str], index: int, text: str) -> tuple[int, int, str] | None:
+def _nearby(window: Window, texts: dict[str, str], index: int, text: str, *,
+            masked_by_seg: dict[str, list[tuple[int, int]]] | None = None) -> tuple[int, int, str] | None:
     """Where a copied record start found nowhere in its named line lies, when the window's primary text holds exactly
     one such place: in a neighbouring line (its label off by one), or running from the named line onto the next line
     of the same segment. The primary index, the start offset in that line and the text its printed label is sought in.
@@ -314,15 +384,18 @@ def _nearby(window: Window, texts: dict[str, str], index: int, text: str) -> tup
     lines = [texts[unit.segment][unit.start:unit.end] for unit in units]
     hits = {(other, start): lines[other][start:] for other in (index - 1, index + 1) if 0 <= other < len(lines)
             for start, _ in occurrences(lines[other], text)}
-    if index + 1 < len(lines) and units[index].segment == units[index + 1].segment and \
-            not texts[units[index].segment][units[index].end:units[index + 1].start].strip(WHITE_SPACE):
+    if (index + 1 < len(lines) and units[index].segment == units[index + 1].segment
+            and not texts[units[index].segment][units[index].end:units[index + 1].start].strip(WHITE_SPACE)
+            and not _has_mask_between((masked_by_seg or {}).get(units[index].segment, ()),
+                                      units[index].end, units[index + 1].start)):
         joined, seam = f"{lines[index]} {lines[index + 1]}", len(lines[index])
         hits |= {(index, start): joined[start:] for start, end in occurrences(joined, text) if start < seam < end}
     return (*next(iter(hits)), next(iter(hits.values()))) if len(hits) == 1 else None
 
 
 def _observe(answer: dict, window: Window, texts: dict[str, str], labels: list[str],
-             issues: list[Issue], *, nearby: bool = False, shared_context: bool = False) -> _Seen | None:
+             issues: list[Issue], *, nearby: bool = False, shared_context: bool = False,
+             masked_by_seg: dict[str, list[tuple[int, int]]] | None = None) -> _Seen | None:
     """The window's places located in its own lines, or None when the reply is not the requested shape. With
     `nearby` (defaults 8), a start found nowhere in its named line is placed where `_nearby` finds it once."""
     places, begins, ends = (answer.get(key) for key in ("places", "begins_inside_record", "ends_inside_record"))
@@ -339,7 +412,9 @@ def _observe(answer: dict, window: Window, texts: dict[str, str], labels: list[s
         unit = window.primary[index]
         line = texts[unit.segment][unit.start:unit.end]
         starts = [0] if not isinstance(text, str) or not text.strip() else [a for a, _ in occurrences(line, text)]
-        if nearby and kind == "record" and not starts and (moved := _nearby(window, texts, index, text)) is not None:
+        if nearby and kind == "record" and not starts and (
+            moved := _nearby(window, texts, index, text, masked_by_seg=masked_by_seg)
+        ) is not None:
             issues.append(Issue("boundary_relocated", f"a record start {text!r} named {line_label} was found once "
                                 f"nearby, in {window.primary[moved[0]].segment} at {window.primary[moved[0]].start + moved[1]}"))
             index, start, rest = moved
@@ -385,7 +460,9 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
              ask: Callable[..., dict | None], *, overlap: int, splits: int, by: str = "budget", workers: int = 1,
              progress: Callable[[list[dict], list[dict]], None] | None = None, frontier: bool = False,
              unanswered: tuple[type[BaseException], ...] = (),
-             nearby: bool = False, shared_context: bool = False, unique_labels: bool = False) -> dict | None:
+             nearby: bool = False, shared_context: bool = False, unique_labels: bool = False,
+             exclude_repeated_headers: bool = False, continuation_prompt: bool = False,
+             repeated_headers: frozenset[str] | None = None, respect_masks: bool = False) -> dict | None:
     """The discovery body: entries, ledger, windows, issues and calls (as `Call`s), or None when not even one code
     point fits a discovery request. `fits_budget(system, user, schema)` counts a request against the stage's budget;
     `ask(record, system, user, schema, calls, issues)` makes one counted call. Windows never cross a `groups_of(by)`
@@ -401,14 +478,20 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
     retries are attempted."""
     texts = {passage.id: passage.text for passage in evidence.passages}
     kinds = kinds_of(evidence.passages)
-    system = DISCOVERY.format(description=description)
+    system = (DISCOVERY_V13 if continuation_prompt else DISCOVERY).format(description=description)
     if shared_context:
         system += SHARED_CONTEXT
 
     def fits(window: Window) -> bool:
         user, labels = _render(window, texts, kinds)
         return fits_budget(system, user, _reply(labels, shared_context=shared_context))
-    units, windows, at = units_of([each for each in evidence.passages if each.label not in FURNITURE]), [], 0
+    repeated = (repeated_headers if repeated_headers is not None
+                else (repeated_section_headers(evidence.canonical_passages or evidence.passages) if exclude_repeated_headers else frozenset()))
+    furniture = {each.id for each in evidence.passages if each.label in FURNITURE} | repeated
+    masked = evidence.masked_ranges if respect_masks else ()
+    masked_by_seg = _masked_by_segment(masked) if masked else None
+    units = units_of([each for each in evidence.passages if each.id not in furniture], masked_ranges=masked)
+    windows, at = [], 0
     for group in groups_of(units, evidence.passages, by):
         planned = plan(group, texts, fits, overlap=overlap, lead=units[max(0, at - overlap):at],
                        trail=units[at + len(group):at + len(group) + overlap])
@@ -435,7 +518,7 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
         issues: list[Issue] = []
         answer = ask(None, system, user, _reply(labels, shared_context=shared_context), calls, issues)
         observed = _observe(answer, window, texts, labels, issues, nearby=nearby,
-                            shared_context=shared_context) if answer is not None else None
+                            shared_context=shared_context, masked_by_seg=masked_by_seg) if answer is not None else None
         if observed is not None:
             with lock:
                 done.append(observed)
@@ -513,16 +596,43 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
     else:
         readings, complete = [item for each in read(windows, 0) for item in each], True
     seen = [observed for observed, _, _ in readings if observed is not None]
-    return {**_assemble(seen, evidence, texts, prefix=not complete, unique_labels=unique_labels), "windows": [_window_json(each) for each in seen],
+    assembled = _assemble(seen, evidence, texts, prefix=not complete, unique_labels=unique_labels,
+                          furniture=furniture, masked_ranges=masked)
+    return {**assembled, "windows": [_window_json(each) for each in seen],
             "issues": [*(Issue("reading_order", detail) for detail in evidence.order_issues),
                        *(issue for _, _, issues in readings for issue in issues)],
             "calls": [call for _, calls, _ in readings for call in calls]} | ({"complete": complete} if frontier else {})
 
 
+def duplicate_label_issues(entries: Sequence[dict]) -> list[Issue]:
+    """Non-mutating diagnostics when non-adjacent final source-ordered entries share a normalised printed label."""
+    seen_labels: dict[str, tuple[str, int]] = {}
+    issues: list[Issue] = []
+    for idx, entry in enumerate(entries):
+        key = _label_key(entry.get("label"))
+        if key is None:
+            continue
+        if key in seen_labels:
+            first_id, last_idx = seen_labels[key]
+            if idx > last_idx + 1:
+                issues.append(Issue(
+                    "possible_duplicate_record_label",
+                    f"non-adjacent record {entry['id']} repeats printed label {entry['label']!r} from {first_id}",
+                    idx,
+                ))
+            seen_labels[key] = (first_id, idx)
+        else:
+            seen_labels[key] = (entry["id"], idx)
+    return issues
+
+
 def children(body: dict, evidence: Evidence, description: str, fits_budget: Callable[[str, str, dict], bool],
              ask: Callable[..., dict | None], *,
              progress: Callable[[list[dict], list[dict]], None] | None = None, cuts: Sequence[int] | None = None,
-             unanswered: tuple[type[BaseException], ...] = ()) -> dict:
+             unanswered: tuple[type[BaseException], ...] = (),
+             exclude_repeated_headers: bool = False,
+             repeated_headers: frozenset[str] | None = None,
+             canonical_withheld_order: bool = False) -> dict:
     """Defaults 8: the completed discovery body with the records printed inside its records (a numbered find in a
     grave's list) carved out of them, read top to bottom: (1) which entry owns each of the entries' lines; (2) counted
     windows over those lines, shown under their record's heading; (3) one call per window lists the entities inside
@@ -596,10 +706,13 @@ def children(body: dict, evidence: Evidence, description: str, fits_budget: Call
         windows += batch
 
     # (3) Ask each window; keep each listed child that is whole lines of one record after its first line.
+    repeated = (repeated_headers if repeated_headers is not None
+                else (repeated_section_headers(evidence.canonical_passages or evidence.passages) if exclude_repeated_headers else frozenset()))
+    break_index = _ledger_rows(body["ledger"], evidence, repeated, canonical_withheld_order=canonical_withheld_order)
     break_ranges: dict[int, tuple[tuple[str, int, int], ...]] = {}
     for number, entry in enumerate(entries):
         entry_units = [Unit(each["segment"], each["start"], each["end"]) for each in entry["ranges"]]
-        breaks = fragment_breaks(entry["id"], entry_units, body["ledger"], evidence)
+        breaks = _breaks_in(entry["id"], entry_units, break_index)
         if breaks:
             break_ranges[number] = tuple(
                 (entry_units[idx].segment, entry_units[idx].start, entry_units[idx].end) for idx in sorted(breaks)
@@ -715,7 +828,10 @@ def _spans(ranges: Sequence[dict]) -> list[dict]:
     return [dict(each) for each in ranges if each["end"] > each["start"]]
 
 
-def table_notes(body: dict, evidence: Evidence, complete: bool = True) -> dict:
+def table_notes(body: dict, evidence: Evidence, complete: bool = True, *,
+                exclude_repeated_headers: bool = False,
+                repeated_headers: frozenset[str] | None = None,
+                canonical_order: bool = False) -> dict:
     """Share following record-free table qualifications with its entries, without making them record text.
 
     Headers precede entries, while units, abbreviations and reference-marker definitions often follow them.
@@ -730,22 +846,28 @@ def table_notes(body: dict, evidence: Evidence, complete: bool = True) -> dict:
     by_segment = {}
     for row in body['ledger']:
         by_segment.setdefault(row['segment'], []).append(row)
+    repeated = (repeated_headers if repeated_headers is not None
+                else (repeated_section_headers(evidence.canonical_passages or evidence.passages) if exclude_repeated_headers else frozenset()))
     edge = None if complete else max((index for index, passage in enumerate(evidence.passages)
-                                      if passage.id in by_segment and passage.label not in FURNITURE), default=-1)
+                                      if passage.id in by_segment and passage.label not in FURNITURE
+                                      and passage.id not in repeated), default=-1)
     unsettled = set()
 
     def reference(row):
         return {k: row[k] for k in ('segment', 'start', 'end')}
 
     notes = {}
-    for index, passage in enumerate(evidence.passages):
+    passages = evidence.passages
+    total_passages = len(passages)
+    for index, passage in enumerate(passages):
         if passage.label != 'Table':
             continue
         following = [reference(row) for row in by_segment.get(passage.id, []) if row.get('shared_context')]
         if edge is not None and index >= edge:
             unsettled.add(passage.id)
-        for position, after in enumerate(evidence.passages[index + 1:], index + 1):
-            if after.label in FURNITURE:
+        for position in range(index + 1, total_passages):
+            after = passages[position]
+            if after.label in FURNITURE or after.id in repeated:
                 continue
             if after.label in HEADINGS or after.label == 'Table':
                 break
@@ -761,6 +883,7 @@ def table_notes(body: dict, evidence: Evidence, complete: bool = True) -> dict:
             if not rows or passage.id in unsettled:
                 break
         notes[passage.id] = following
+    order = {passage.id: idx for idx, passage in enumerate(passages)} if canonical_order else None
     entries = []
     for entry in body['entries']:
         segments = {r['segment'] for r in entry['ranges']}
@@ -771,7 +894,14 @@ def table_notes(body: dict, evidence: Evidence, complete: bool = True) -> dict:
         # a note inside the table may already precede the entry, one range per line of the merged ledger row
         held = [c for c in entry['context'] if not any(
             c['segment'] == r['segment'] and r['start'] <= c['start'] and c['end'] <= r['end'] for r in extra)]
-        entries.append({**entry, 'context': [*held, *extra]} if extra else entry)
+        combined = [*held, *extra] if extra else entry['context']
+        if canonical_order and 'parent' not in entry and len(combined) > 1 and order is not None:
+            combined = ranges_json(canonical_context_units(
+                [Unit(c['segment'], c['start'], c['end']) for c in combined], order
+            ))
+            entries.append({**entry, 'context': combined})
+        else:
+            entries.append({**entry, 'context': combined} if extra else entry)
     return {**body, 'entries': entries}
 
 
@@ -818,7 +948,8 @@ def _window_json(seen: _Seen) -> dict:
 
 
 def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, prefix: bool = False,
-              unique_labels: bool = False) -> dict:
+              unique_labels: bool = False, furniture: frozenset[str] = frozenset(),
+              masked_ranges: Sequence[tuple[str, int, int, int, int]] = ()) -> dict:
     """Regions from the windows' places and their explicit continuation observations; then entries and the ledger.
 
     A `prefix` is the windows read so far from the start of the source: a later window only adds entries after them,
@@ -899,12 +1030,13 @@ def _assemble(seen: list[_Seen], evidence: Evidence, texts: dict[str, str], *, p
         previous = each
         cuts.append(settled())
     if prefix:
-        body = _ledger(regions, units, entries, evidence, texts )
+        body = _ledger(regions, units, entries, evidence, texts, furniture=furniture, masked_ranges=masked_ranges)
         return {**body, "entries": entries[:settled()], "cuts": cuts}
     if previous is not None and previous.ok:
         close({False: "validated", True: "unresolved" if _unread_after(units[-1], evidence) else "source_end",
                None: "unresolved"}[previous.ends])
-    return {**_ledger(regions, units, entries, evidence, texts ), "cuts": cuts}
+    return {**_ledger(regions, units, entries, evidence, texts, furniture=furniture, masked_ranges=masked_ranges),
+            "cuts": cuts}
 
 
 def _same_label(one: str | None, other: str | None) -> bool:
@@ -919,32 +1051,163 @@ def _label_key(label: str | None) -> str | None:
     return normalise(label.strip()).text if _names(label) else None
 
 
-def fragment_breaks(entry_id: str, units: Sequence[Unit], ledger: Sequence[dict],
-                    evidence: Evidence) -> frozenset[int]:
-    """Indices `i >= 1` in `units` where non-furniture source owned elsewhere lies between `units[i - 1]`
-    and `units[i]`, separating non-contiguous fragments joined onto one record."""
-    if len(units) < 2:
-        return frozenset()
-    all_passages = (*evidence.passages, *evidence.withheld)
-    order = {passage.id: number for number, passage in enumerate(all_passages)}
-    furniture = {passage.id for passage in all_passages if passage.label in FURNITURE}
-    other_starts = sorted(
-        (order[row["segment"]], row["start"])
-        for row in ledger
-        if row.get("entry") != entry_id and row["end"] > row["start"]
-        and row["segment"] in order and row["segment"] not in furniture
-    )
-    if not other_starts:
+def _ledger_rows(ledger: Sequence[dict], evidence: Evidence,
+                 repeated_headers: frozenset[str] = frozenset(), *,
+                 canonical_withheld_order: bool = False
+                 ) -> tuple[dict[str, int], list[tuple[int, int]], list[str | None], list[str]]:
+    if canonical_withheld_order:
+        # Canonical order across admitted passages, withheld passages, and any historically masked intervals
+        # (including passages wholly masked out of `evidence.passages`).
+        positions: dict[str, tuple[int, int]] = {}
+        for passage in (*evidence.passages, *evidence.withheld):
+            positions.setdefault(passage.id, (passage.page, passage.index))
+        for seg, page, idx, _, _ in evidence.masked_ranges:
+            positions.setdefault(seg, (page, idx))
+        ordered_ids = [seg for seg, _ in sorted(positions.items(), key=lambda item: item[1])]
+        order = {seg: number for number, seg in enumerate(ordered_ids)}
+        # Exclude only admitted furniture; nonblank withheld passages and explicit historical masks always isolate
+        # fragments regardless of label.
+        furniture = {passage.id for passage in evidence.passages if passage.label in FURNITURE} | repeated_headers
+        raw_rows = [
+            (order[row["segment"]], row["start"], row.get("entry"), row.get("disposition", "other"))
+            for row in ledger
+            if row["end"] > row["start"] and row["segment"] in order and row["segment"] not in furniture
+        ]
+        for seg, _, _, start, end in evidence.masked_ranges:
+            if end > start and seg in order:
+                raw_rows.append((order[seg], start, None, "masked"))
+        rows = sorted(raw_rows, key=lambda item: (item[0], item[1]))
+    else:
+        all_passages = (*evidence.passages, *evidence.withheld)
+        order = {passage.id: number for number, passage in enumerate(all_passages)}
+        furniture = {passage.id for passage in all_passages if passage.label in FURNITURE} | repeated_headers
+        rows = sorted(
+            ((order[row["segment"]], row["start"], row.get("entry"), row.get("disposition", "other"))
+             for row in ledger
+             if row["end"] > row["start"] and row["segment"] in order and row["segment"] not in furniture),
+            key=lambda item: (item[0], item[1]),
+        )
+    return (order, [(seg_idx, start) for seg_idx, start, _, _ in rows],
+            [owner for _, _, owner, _ in rows], [disp for _, _, _, disp in rows])
+
+
+def _breaks_in(entry_id: str, units: Sequence[Unit],
+               index_data: tuple[dict[str, int], list[tuple[int, int]], list[str | None], list[str]]) -> frozenset[int]:
+    order, keys, owners, _ = index_data
+    if len(units) < 2 or not keys:
         return frozenset()
     breaks: set[int] = set()
     for index in range(1, len(units)):
         prev, curr = units[index - 1], units[index]
         prev_pos = (order[prev.segment], prev.end)
         curr_pos = (order[curr.segment], curr.start)
-        at = bisect_right(other_starts, (prev_pos[0], prev_pos[1] - 1))
-        if at < len(other_starts) and other_starts[at] < curr_pos:
+        if curr_pos < prev_pos:
+            breaks.add(index)
+            continue
+        lo = bisect_right(keys, (prev_pos[0], prev_pos[1] - 1))
+        hi = bisect_left(keys, curr_pos)
+        if any(owners[pos] != entry_id for pos in range(lo, hi)):
             breaks.add(index)
     return frozenset(breaks)
+
+
+def canonical_context_units(units: Sequence[Unit], order: dict[str, int]) -> list[Unit]:
+    """Deduplicate and order admitted context units in canonical source order."""
+    seen: set[Unit] = set()
+    unique = [u for u in units if u.segment in order and u not in seen and not seen.add(u)]
+    unique.sort(key=lambda u: (order[u.segment], u.start, u.end))
+    return unique
+
+
+def gap_breaks_in(units: Sequence[Unit],
+                  index_data: tuple[dict[str, int], list[tuple[int, int]], list[str | None], list[str]],
+                  texts: dict[str, str]) -> frozenset[int]:
+    """Indices `i >= 1` in `units` separated by reverse order, overlap, intervening nonblank text, or any intervening
+    non-furniture ledger/withheld/masked range."""
+    order, keys, _, _ = index_data
+    if len(units) < 2:
+        return frozenset()
+    breaks: set[int] = set()
+    for index in range(1, len(units)):
+        prev, curr = units[index - 1], units[index]
+        if prev.segment not in order or curr.segment not in order:
+            breaks.add(index)
+            continue
+        prev_end = (order[prev.segment], prev.end)
+        curr_start = (order[curr.segment], curr.start)
+        if curr_start < prev_end:
+            breaks.add(index)
+            continue
+        if prev.segment == curr.segment and texts.get(prev.segment, "")[prev.end:curr.start].strip():
+            breaks.add(index)
+            continue
+        if keys:
+            lo = bisect_right(keys, (prev_end[0], prev_end[1] - 1))
+            hi = bisect_left(keys, curr_start)
+            if lo < hi:
+                breaks.add(index)
+    return frozenset(breaks)
+
+
+def _context_breaks_in(units: Sequence[Unit],
+                       index_data: tuple[dict[str, int], list[tuple[int, int]], list[str | None], list[str]],
+                       texts: dict[str, str] | None = None) -> frozenset[int]:
+    """Indices `i >= 1` in canonical admitted context separated by gaps, overlap, reverse order, or intervening ranges."""
+    return gap_breaks_in(units, index_data, texts or {})
+
+
+def all_context_breaks(entries: Sequence[dict], ledger: Sequence[dict], evidence: Evidence,
+                       *, exclude_repeated_headers: bool = False,
+                       repeated_headers: frozenset[str] | None = None,
+                       canonical_withheld_order: bool = False) -> dict[str, frozenset[int]]:
+    """Canonical fragment breaks on canonicalized non-parent admitted context ranges."""
+    repeated = (repeated_headers if repeated_headers is not None
+                else (repeated_section_headers(evidence.canonical_passages or evidence.passages) if exclude_repeated_headers else frozenset()))
+    break_index = _ledger_rows(ledger, evidence, repeated, canonical_withheld_order=canonical_withheld_order)
+    order = break_index[0]
+    texts = {passage.id: passage.text for passage in evidence.passages}
+    out: dict[str, frozenset[int]] = {}
+    for entry in entries:
+        if entry.get("parent") is not None or len(entry.get("context", ())) < 2:
+            continue
+        ctx_units = canonical_context_units(
+            [Unit(each["segment"], each["start"], each["end"]) for each in entry["context"]],
+            order,
+        )
+        breaks = _context_breaks_in(ctx_units, break_index, texts)
+        if breaks:
+            out[entry["id"]] = breaks
+    return out
+
+
+def all_fragment_breaks(entries: Sequence[dict], ledger: Sequence[dict], evidence: Evidence,
+                        *, exclude_repeated_headers: bool = False,
+                        repeated_headers: frozenset[str] | None = None,
+                        canonical_withheld_order: bool = False) -> dict[str, frozenset[int]]:
+    repeated = (repeated_headers if repeated_headers is not None
+                else (repeated_section_headers(evidence.canonical_passages or evidence.passages) if exclude_repeated_headers else frozenset()))
+    break_index = _ledger_rows(ledger, evidence, repeated, canonical_withheld_order=canonical_withheld_order)
+    out: dict[str, frozenset[int]] = {}
+    for entry in entries:
+        entry_units = [Unit(each["segment"], each["start"], each["end"]) for each in entry["ranges"]]
+        breaks = _breaks_in(entry["id"], entry_units, break_index)
+        if breaks:
+            out[entry["id"]] = breaks
+    return out
+
+
+def fragment_breaks(entry_id: str, units: Sequence[Unit], ledger: Sequence[dict],
+                    evidence: Evidence, *, exclude_repeated_headers: bool = False,
+                    repeated_headers: frozenset[str] | None = None,
+                    canonical_withheld_order: bool = False) -> frozenset[int]:
+    """Indices `i >= 1` in `units` where non-furniture source owned elsewhere lies between `units[i - 1]`
+    and `units[i]`, separating non-contiguous fragments joined onto one record."""
+    if len(units) < 2:
+        return frozenset()
+    repeated = (repeated_headers if repeated_headers is not None
+                else (repeated_section_headers(evidence.canonical_passages or evidence.passages) if exclude_repeated_headers else frozenset()))
+    return _breaks_in(entry_id, units, _ledger_rows(ledger, evidence, repeated,
+                                                    canonical_withheld_order=canonical_withheld_order))
 
 
 def _names(label: str | None) -> bool:
@@ -962,16 +1225,25 @@ def _unread_after(last: Unit, evidence: Evidence) -> bool:
 
 
 def _ledger(regions: list[list], units: list[Unit], entries: list[dict], evidence: Evidence,
-            texts: dict[str, str]) -> dict:
+            texts: dict[str, str], *, furniture: frozenset[str] = frozenset(),
+            masked_ranges: Sequence[tuple[str, int, int, int, int]] = ()) -> dict:
+    by_seg = _masked_by_segment(masked_ranges) if masked_ranges else {}
     ledger: list[dict] = []
     others: list[dict] = []
     begun: set[int] = set()  # an entry continued after other text owns several regions; its context is its first's
     ends = [region[2] for region in regions[1:]] + [(len(units), 0)] * bool(regions)
     for (kind, entry, (first, offset)), (last, stop) in zip(regions, ends, strict=True):
         owned = [piece for index in range(first, min(last, len(units) - 1) + 1)
-                 for piece in trimmed(units[index].segment, texts[units[index].segment],
-                                      offset if index == first else units[index].start,
-                                      stop if index == last else units[index].end)]
+                 for piece in (
+                     split_unmasked(units[index].segment, texts[units[index].segment],
+                                    offset if index == first else units[index].start,
+                                    stop if index == last else units[index].end,
+                                    by_seg.get(units[index].segment, ()))
+                     if by_seg
+                     else trimmed(units[index].segment, texts[units[index].segment],
+                                  offset if index == first else units[index].start,
+                                  stop if index == last else units[index].end)
+                 )]
         if entry is not None:
             if entry not in begun:
                 begun.add(entry)
@@ -986,12 +1258,15 @@ def _ledger(regions: list[list], units: list[Unit], entries: list[dict], evidenc
                    "entry": entries[entry]["id"] if entry is not None else None}
             if kind == "context":
                 row["shared_context"] = True
-            if ledger and {**ledger[-1], "start": 0, "end": 0} == {**row, "start": 0, "end": 0}:
+            if (ledger and {**ledger[-1], "start": 0, "end": 0} == {**row, "start": 0, "end": 0}
+                    and not _has_mask_between(by_seg.get(piece.segment, ()), ledger[-1]["end"], piece.start)):
                 ledger[-1]["end"] = piece.end  # the same region's next line of one segment: only White_Space between
             else:
                 ledger.append(row)
+    excluded = furniture | {each.id for each in evidence.passages if each.label in FURNITURE}
     ledger += [{**row, "disposition": "other", "entry": None}
-               for row in ranges_json(units_of([each for each in evidence.passages if each.label in FURNITURE]))]
+               for row in ranges_json(units_of([each for each in evidence.passages if each.id in excluded],
+                                               masked_ranges=masked_ranges))]
     ledger += [{"segment": unit.segment, "start": unit.start, "end": unit.end, "disposition": "withheld", "entry": None}
                for unit in units_of(evidence.withheld)]
     return {"entries": entries, "ledger": ledger}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { activeMethod, canonicalExtractionSettings, sourceBatchReading } from 'extraction/extraction-method'
+import { canonicalExtractionSettings } from 'extraction/extraction-method'
 import type { DurableRead } from 'extraction/durable-types'
 import type { ExtractionAttempt, ExtractionModelListing } from '../shared/extraction.contract'
 import type { ModelConfig } from '../shared/modelConfig.contract'
@@ -7,6 +7,7 @@ import { readExtractionModels } from './api'
 import { durableRequest, durableRoot } from './durableExtractionApi'
 import { beginDurableInputEdit } from './durableInputEditing'
 import { AdvancedTab } from './providerConfig/AdvancedTab'
+import { resolvedExtractionMethod } from './providerConfig/advancedSettings'
 import { ListingPicker } from './providerConfig/ChoicePickers'
 import { useProviderConfigDraft } from './providerConfig/useProviderConfigDraft'
 import Button from './ui/Button'
@@ -65,20 +66,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,onSaved,
     if(!editor.draft)return
     setBusy(true);setError(null)
     try {
-      const method=activeMethod(editor.draft.extractionModels,editor.draft.extractionSettings,attempt.strategy)
-      // Saving an existing selection keeps its admitted source-reading and grounding checks.
-      if ('unified' in method.settings && 'unified' in used.settings) {
-        if (used.settings.unified.entry_version) method.settings.unified.entry_version = used.settings.unified.entry_version
-        else delete method.settings.unified.entry_version
-      }
-      if ('article' in method.settings && 'article' in used.settings) {
-        const previous = used.settings.article
-        if (!previous.document_overflow) delete method.settings.article.document_overflow
-        if (sourceBatchReading(previous) && method.settings.article.reading) {
-          if (previous.reading) method.settings.article.reading = previous.reading
-          else delete method.settings.article.reading
-        }
-      }
+      const method=resolvedExtractionMethod(editor.draft.extractionModels,editor.draft.extractionSettings,attempt.strategy,used.settings)
       await durableRequest(`${durableRoot(attempt.extractionId)}/selection`,{expectedVersion:baseline.controlVersion,schemaRevisionId:schemaId,method})
       onSaved()
     } catch(error){setError(error instanceof Error?error.message:'Unable to save pending inputs.')}
@@ -98,7 +86,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,onSaved,
             unserved="Not serving" onChange={(key:string)=>editor.setExtractionModel(role,key)}/>
         </label>)}
         <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
-          extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'}/>
+          extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
       </>}
       {editor.settingsIssues.map(issue=><p key={issue.path} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{issue.message}</p>)}
       {stale&&<p role="status" className="text-secondary">The Extraction changed after this draft started.{' '}

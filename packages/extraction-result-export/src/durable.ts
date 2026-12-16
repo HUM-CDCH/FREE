@@ -17,6 +17,7 @@ export interface DurableExportValue {
   readonly modelValue: unknown;
   readonly processing: "saved" | "absent" | "unprocessed" | "failed";
   readonly grounding: "grounded" | "ungrounded" | "provisional";
+  readonly lineage?: readonly string[];
   readonly links?: readonly { readonly evidenceAnchorId: string; readonly resultPath?: readonly (string | number)[] }[];
   readonly disagreement?: DurableValue["disagreement"];
   readonly approvedCells?: readonly (readonly (string | number)[])[];
@@ -80,11 +81,16 @@ export interface FieldRegistry {
 
 const fieldKey = (node: SchemaNode): string => JSON.stringify([node.name, typeShape(node)]);
 
+export function isRetiredNativePlaceholder(value: { readonly lineage?: readonly string[] }): boolean {
+  return Array.isArray(value.lineage) && value.lineage.includes("native-empty-reconciled");
+}
+
 export function createFieldRegistry(values: readonly DurableExportValue[] = [], declared: readonly SchemaNode[] = []): FieldRegistry {
+  const activeValues = values.filter((value) => !isRetiredNativePlaceholder(value));
   const byShape = new Map<string, SchemaNode>();
   const byName = new Map<string, SchemaNode[]>();
   const nodes: SchemaNode[] = [];
-  const reservedNames = new Set(values.map(value => value.node.name));
+  const reservedNames = new Set(activeValues.map(value => value.node.name));
   const reviews = new Map<string, { review: string; alternatives: string }>();
   const registry: FieldRegistry = {
     column(node) {
@@ -116,13 +122,13 @@ export function createFieldRegistry(values: readonly DurableExportValue[] = [], 
     },
   };
   // Declarations only order matching saved fields. An adopted schema must never rename or retype older values.
-  const producing = new Map(values.map(value => [fieldKey(value.node), value.node]));
+  const producing = new Map(activeValues.map(value => [fieldKey(value.node), value.node]));
   for (const node of declared) {
     const own = producing.get(fieldKey(node));
     if (own) registry.column(own);
   }
-  for (const value of values) registry.column(value.node);
-  const disputed = new Set(values.filter(value => value.disagreement).map(value => registry.column(value.node).name));
+  for (const value of activeValues) registry.column(value.node);
+  const disputed = new Set(activeValues.filter(value => value.disagreement).map(value => registry.column(value.node).name));
   const names = nodes.map(node => node.name);
   for (const node of nodes) if (disputed.has(node.name)) {
     const review = unusedColumn(`${node.name} (review)`, names); names.push(review);
@@ -173,6 +179,7 @@ export function durableRecords(values: readonly DurableExportValue[], registry: 
   const shared: Record<string, unknown> = Object.create(null);
   const records = new Map<string, { ordinal: number | null; fields: Record<string, unknown> }>();
   for (const value of values) {
+    if (isRetiredNativePlaceholder(value)) continue;
     const node = registry.column(value.node);
     const column = node.name;
     const review = registry.review(node);
@@ -243,8 +250,9 @@ export function unusedColumn(base: string, columns: readonly string[]): string {
 }
 
 export function buildDurableDisagreementsTable(values: readonly DurableExportValue[], registry: FieldRegistry = createFieldRegistry(values)): Table {
-  const ordinals = new Map(durableRecords(values,registry).map(record=>[record.recordId,record.ordinal]));
-  return {columns:["Record","Field","Part","Value","Read in","Evidence","Review"], rows:values.flatMap(value=> {
+  const activeValues = values.filter((value) => !isRetiredNativePlaceholder(value));
+  const ordinals = new Map(durableRecords(activeValues,registry).map(record=>[record.recordId,record.ordinal]));
+  return {columns:["Record","Field","Part","Value","Read in","Evidence","Review"], rows:activeValues.flatMap(value=> {
     const ordinal=value.node.valueSource?null:ordinals.get(value.recordId)??null;
     return value.disagreement?.flatMap(entry=>entry.alternatives.map(alternative=>({
       Record:ordinal===null?DOCUMENT_RECORD:ordinal+1, Field:registry.column(value.node).name,
@@ -274,12 +282,13 @@ const valueAtPath = (root: unknown, relative: readonly (string | number)[]): unk
 /** The compact Evidence sheet: one row per saved field with its extracted value, decision, reviewed value, Evidence
  *  status and anchors, plus rows for any individually approved or edited table cells so a workbook preserves them. */
 export function buildDurableEvidenceTable(values: readonly DurableExportValue[], registry: FieldRegistry = createFieldRegistry(values)): Table {
-  const ordinals = new Map(durableRecords(values, registry).map((record) => [record.recordId, record.ordinal]));
+  const activeValues = values.filter((value) => !isRetiredNativePlaceholder(value));
+  const ordinals = new Map(durableRecords(activeValues, registry).map((record) => [record.recordId, record.ordinal]));
   return {
     columns: ["Record", "Field", "Extracted value", "Decision", "Reviewed value", "Evidence",
       "Evidence anchors", "Schema revision", "Note",
       "Extracted evidence anchors", "Correction evidence occurrences"],
-    rows: values.flatMap((value) => {
+    rows: activeValues.flatMap((value) => {
       const ordinal = value.node.valueSource ? null : ordinals.get(value.recordId) ?? null;
       const record = ordinal === null ? DOCUMENT_RECORD : ordinal + 1;
       const field = registry.column(value.node).name;

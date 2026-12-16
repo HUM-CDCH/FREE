@@ -319,6 +319,25 @@ class SourceTools:
             text = "" if p.id in self.furniture else p.text
         return {"segment": p.id, "text": text.rstrip()[-90:] if step < 0 else text.lstrip()[:90]}
 
+    def validate_range(self, first, last=None, *, explicit=None):
+        """Validate reading order, furniture, readability, and page continuity for a passage range (callers enforce table rules)."""
+        low, high = self.positions[first], self.positions[first if last is None else last]
+        if high < low or any(i in self.breaks for i in range(low + 1, high + 1)):
+            raise ValueError("range crosses missing or uncertain reading order")
+        if explicit is None and low != high and (first in self.furniture or last in self.furniture):
+            raise ValueError("select running furniture separately")
+        passages = self.passages[low:high + 1]
+        if any(p.status != "ok" for p in passages):
+            raise ValueError("range crosses unreadable text")
+        if explicit is None:
+            excluded = {p.id for p in passages if low != high and p.id in self.furniture}
+        else:
+            excluded = {p.id for p in passages if p.id not in explicit}
+        selected = [(p, 0, p.text) for p in passages if p.id not in excluded]
+        if explicit is None and any(b[0].page - a[0].page > 1 for a, b in pairwise(selected)):
+            raise ValueError("implicit selection skips a whole intervening page")
+        return passages, excluded, selected
+
     def extract(self, first, last=None, prefix=None, suffix=None, cell=None, start=None, end=None, segments=None,
                 join=None, text=None):
         glue = separator(None if join == "script" else join)
@@ -342,20 +361,7 @@ class SourceTools:
                 end = expected_end
             elif end is not None:
                 start = index(end) - len(text)
-        if high < low or any(i in self.breaks for i in range(low + 1, high + 1)):
-            raise ValueError("range crosses missing or uncertain reading order")
-        if explicit is None and low != high and (first in self.furniture or last in self.furniture):
-            raise ValueError("select running furniture separately")
-        passages = self.passages[low:high + 1]
-        if any(p.status != "ok" for p in passages):
-            raise ValueError("range crosses unreadable text")
-        if explicit is None:
-            excluded = {p.id for p in passages if low != high and p.id in self.furniture}
-        else:
-            excluded = {p.id for p in passages if p.id not in explicit}
-        selected = [(p, 0, p.text) for p in passages if p.id not in excluded]
-        if explicit is None and any(b[0].page - a[0].page > 1 for a, b in pairwise(selected)):
-            raise ValueError("implicit selection skips a whole intervening page")
+        passages, excluded, selected = self.validate_range(first, last, explicit=explicit)
         if cell is not None:
             p = passages[0]
             if low != high or not p.table:

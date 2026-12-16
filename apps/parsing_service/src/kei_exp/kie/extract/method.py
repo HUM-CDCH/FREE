@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 GroundingChoice = Literal["semantic", "quoted", "spans", "off"]
 
@@ -20,11 +20,21 @@ class ArticleOptions(BaseModel):
     grounding_overflow: Literal["windows"] | None = None
     reading: Literal["source_batch", "source_spans"] | None = None
     document_overflow: Literal["batches"] | None = None
+    batches_version: Literal[1, 2] | None = None
+
+    @field_validator("batches_version", mode="before")
+    @classmethod
+    def strict_batches_version(cls, value):
+        # Enforce strict JSON integer representation: reject bools, strings, floats, and null.
+        if value is None or isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("batches_version must be integer 1 or 2")
+        return value
 
     @model_serializer(mode="wrap")
     def serialized(self, handler):
         result = handler(self)
-        for key in ("evidence_policy", "rendering", "grouping", "grounding_overflow", "reading", "document_overflow"):
+        for key in ("evidence_policy", "rendering", "grouping", "grounding_overflow", "reading",
+                    "document_overflow", "batches_version"):
             if result.get(key) is None:
                 result.pop(key, None)
         return result
@@ -43,7 +53,8 @@ class ArticleOptions(BaseModel):
 
 
 # Article uses the same explicit defaults in Studio and the Parsing Service.
-REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_spans", document_overflow="batches")
+REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_spans",
+                           document_overflow="batches", batches_version=2)
 
 
 class LimitedCounter:

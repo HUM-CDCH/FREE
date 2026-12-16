@@ -3005,4 +3005,1819 @@ def test_cell_precision_is_kept_when_repeated_occurrences_populate_alternatives(
                                           "end": table.text.rindex("Bronze") + len("Bronze"), "cell": "r1_c1"}]]
 
 
+def test_repeated_top_margin_section_header_is_excluded_after_page_one_and_cross_page_continuation_reopens():
+    from kei_exp.kie.extract.contexts import repeated_section_headers
 
+    banner = "RIVERTON ARCHIVES / SERIES"
+    p1_banner = Passage(id="p1_s0", page=1, index=0, text=banner, label="SectionHeader",
+                        bbox_pt=(48.0, 36.0, 260.0, 48.0), page_height_pt=842.0, extent="block")
+    p1_body = Passage(id="p1_s1", page=1, index=1, text="1. Adorf. Material: Bronze.", label="Text",
+                      bbox_pt=(48.0, 90.0, 240.0, 102.0), page_height_pt=842.0, extent="block")
+    p2_banner = Passage(id="p2_s0", page=2, index=0, text=banner, label="SectionHeader",
+                        bbox_pt=(48.0, 36.0, 260.0, 48.0), page_height_pt=842.0, extent="block")
+    p2_body = Passage(id="p2_s1", page=2, index=1, text="Continuation of 1. Further note.", label="Text",
+                      bbox_pt=(48.0, 90.0, 260.0, 102.0), page_height_pt=842.0, extent="block")
+    p3_banner = Passage(id="p3_s0", page=3, index=0, text=banner, label="SectionHeader",
+                        bbox_pt=(48.0, 36.0, 260.0, 48.0), page_height_pt=842.0, extent="block")
+    p3_non_margin = Passage(id="p3_s1", page=3, index=1, text=banner, label="SectionHeader",
+                            bbox_pt=(48.0, 140.0, 260.0, 152.0), page_height_pt=842.0, extent="block")
+    p3_next = Passage(id="p3_s2", page=3, index=2, text="2. Bdorf. Material: Eisen.", label="Text",
+                      bbox_pt=(48.0, 160.0, 240.0, 172.0), page_height_pt=842.0, extent="block")
+    source = replace(evidence(""), passages=(p1_banner, p1_body, p2_banner, p2_body, p3_banner, p3_non_margin, p3_next),
+                     page_count=3)
+
+    assert repeated_section_headers(source.passages) == frozenset({"p2_s0", "p3_s0"})
+
+    seen_users = []
+
+    def ask(record, system, user, reply_schema, calls, issues):
+        seen_users.append(user)
+        assert "resumes with its own printed label after record-free text" in system
+        assert "Do not report an uninterrupted continuation line without a reprinted record label" in system
+        # p2_s0 and p3_s0 (repeated top-margin SectionHeaders) are excluded from the discovery window.
+        assert "[L3" in user and "p2_s0" not in user
+        win = section(user, "WINDOW").splitlines()
+        assert [line for line in win if banner in line] == [f"[L1 heading] {banner}", f"[L4 heading] {banner}"]
+        return {
+            "places": [["L1", "other", None], ["L2", "record", "1."], ["L3", "record", "1."],
+                       ["L4", "other", None], ["L5", "record", "2."]],
+            "begins_inside_record": False,
+            "ends_inside_record": False,
+        }
+
+    result = discovery.discover(
+        source, "One entry.", lambda *_: True, ask, overlap=3, splits=0,
+        exclude_repeated_headers=True, continuation_prompt=True,
+    )
+    assert len(seen_users) == 1
+    assert labelled(source, result) == [
+        ("1.", ["1. Adorf. Material: Bronze.", "Continuation of 1. Further note."]),
+        ("2.", ["2. Bdorf. Material: Eisen."]),
+    ]
+    other_segments = {row["segment"] for row in result["ledger"] if row["disposition"] == "other"}
+    assert {"p1_s0", "p2_s0", "p3_s0", "p3_s1"} <= other_segments
+    assert_accounted(source, {"discovery": result})
+
+    # Entry versions <= 12 preserve the original DISCOVERY prompt and do not exclude repeated headers.
+    def ask_v12(record, system, user, reply_schema, calls, issues):
+        assert "resumes with its own printed label" not in system
+        assert "p2_s0" in user or banner in user
+        lines = section(user, "WINDOW").splitlines()
+        assert len([line for line in lines if banner in line]) == 4
+        return {
+            "places": [["L1", "other", None], ["L2", "record", "1."], ["L3", "other", None],
+                       ["L4", "record", "1."], ["L5", "other", None], ["L6", "other", None], ["L7", "record", "2."]],
+            "begins_inside_record": False,
+            "ends_inside_record": False,
+        }
+
+    legacy = discovery.discover(source, "One entry.", lambda *_: True, ask_v12, overlap=3, splits=0)
+    assert len(legacy["entries"]) == 2
+    assert_accounted(source, {"discovery": legacy})
+
+
+def test_repeated_section_headers_preserves_alternating_or_nonconsecutive_top_margin_record_ids():
+    from kei_exp.kie.extract.contexts import repeated_section_headers
+
+    p1_h = Passage(id="p1_s0", page=1, index=0, text="1. Object", label="SectionHeader",
+                   bbox_pt=(48.0, 36.0, 180.0, 48.0), page_height_pt=842.0, extent="block")
+    p1_b = Passage(id="p1_s1", page=1, index=1, text="One.", label="Text",
+                   bbox_pt=(48.0, 90.0, 180.0, 102.0), page_height_pt=842.0, extent="block")
+    p2_h = Passage(id="p2_s0", page=2, index=0, text="2. Object", label="SectionHeader",
+                   bbox_pt=(48.0, 36.0, 180.0, 48.0), page_height_pt=842.0, extent="block")
+    p2_b = Passage(id="p2_s1", page=2, index=1, text="Two.", label="Text",
+                   bbox_pt=(48.0, 90.0, 180.0, 102.0), page_height_pt=842.0, extent="block")
+    p3_h = Passage(id="p3_s0", page=3, index=0, text="1. Object", label="SectionHeader",
+                   bbox_pt=(48.0, 36.0, 180.0, 48.0), page_height_pt=842.0, extent="block")
+    p3_b = Passage(id="p3_s1", page=3, index=1, text="Material: Bronze.", label="Text",
+                   bbox_pt=(48.0, 90.0, 180.0, 102.0), page_height_pt=842.0, extent="block")
+    source = replace(evidence(""), passages=(p1_h, p1_b, p2_h, p2_b, p3_h, p3_b), page_count=3)
+    assert repeated_section_headers(source.passages) == frozenset()
+
+    # R2-13 & R3-10: Competing single-box or multi-box Title in the same margin slot prevents uncorroborated suppression.
+    t1 = Passage(id="p1_s0", page=1, index=0, text="1. Object", label="SectionHeader",
+                 bbox_pt=(48.0, 36.0, 180.0, 48.0), page_height_pt=842.0, extent="block")
+    t2 = Passage(id="p2_s0", page=2, index=0, text="1. Object", label="SectionHeader",
+                 bbox_pt=(48.0, 36.0, 180.0, 48.0), page_height_pt=842.0, extent="block")
+    t3 = Passage(id="p3_s0", page=3, index=0, text="2. Object", label="Title",
+                 bbox_pt=(48.0, 36.0, 180.0, 48.0), page_height_pt=842.0, extent="block")
+    assert repeated_section_headers((t1, t2, t3)) == frozenset()
+    t3_multi = replace(t3, boxes_pt=((48.0, 36.0, 180.0, 48.0), (48.0, 52.0, 180.0, 64.0)))
+    assert repeated_section_headers((t1, t2, t3_multi)) == frozenset()
+
+
+def test_table_notes_prefix_frontier_ignores_excluded_future_repeated_headers():
+    banner = "SERIES HEADER"
+    p1_b = Passage(id="p1_s0", page=1, index=0, text=banner, label="SectionHeader",
+                   bbox_pt=(48.0, 36.0, 200.0, 48.0), page_height_pt=842.0, extent="block")
+    p1_t = Passage(id="p1_s1", page=1, index=1, text="1. Adorf\t10", label="Table",
+                   bbox_pt=(48.0, 100.0, 300.0, 130.0), page_height_pt=842.0, extent="block")
+    p2_b = Passage(id="p2_s0", page=2, index=0, text=banner, label="SectionHeader",
+                   bbox_pt=(48.0, 36.0, 200.0, 48.0), page_height_pt=842.0, extent="block")
+    p2_n = Passage(id="p2_s1", page=2, index=1, text="Units in cm.", label="Text",
+                   bbox_pt=(48.0, 100.0, 200.0, 112.0), page_height_pt=842.0, extent="block")
+    p3_b = Passage(id="p3_s0", page=3, index=0, text=banner, label="SectionHeader",
+                   bbox_pt=(48.0, 36.0, 200.0, 48.0), page_height_pt=842.0, extent="block")
+    source = replace(evidence(""), passages=(p1_b, p1_t, p2_b, p2_n, p3_b), page_count=3)
+    # Prefix body: only page 1's table was read, while excluded banners on pages 2 and 3 already sit in the ledger
+    # (p3_s0 sits AFTER unread p2_s1, so failing to exclude repeated headers from `edge` would prematurely settle p1_s1).
+    prefix_body = {
+        "entries": [{"id": "p1_s1@0", "label": "1.", "ranges": [{"segment": "p1_s1", "start": 0, "end": 11}],
+                     "context": [], "end": "validated"}],
+        "ledger": [
+            {"segment": "p1_s0", "start": 0, "end": len(banner), "disposition": "other", "entry": None},
+            {"segment": "p1_s1", "start": 0, "end": 11, "disposition": "entry", "entry": "p1_s1@0"},
+            {"segment": "p2_s0", "start": 0, "end": len(banner), "disposition": "other", "entry": None},
+            {"segment": "p3_s0", "start": 0, "end": len(banner), "disposition": "other", "entry": None},
+        ],
+        "complete": False,
+    }
+    settled = discovery.table_notes(prefix_body, source, complete=False, exclude_repeated_headers=True)
+    # p1_s1 is at the real read frontier (index 1); future excluded p3_s0 must not settle p1_s1 before p2_s1 is read.
+    assert settled["entries"] == []
+
+
+@pytest.mark.parametrize(("entry_version", "use_identity"), [(12, False), (13, False), (13, True)])
+def test_v13_fragment_isolation_across_withheld_passages_end_to_end(entry_version, use_identity):
+    p1 = Passage(id="p1_s0", page=1, index=0, text="1. Adorf. Material: dark", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p2_w = Passage(id="p2_s0", page=2, index=0, text="Withheld nonblank OCR text", label="Text",
+                   bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p3 = Passage(id="p3_s0", page=3, index=0, text="bronze", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    source = replace(evidence(""), passages=(p1, p3), withheld=(p2_w,), page_count=3)
+    schema = {
+        "recordDescription": "One numbered find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string", **({"recordIdentity": True} if use_identity else {})},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    entry_prompts = []
+
+    def ask_model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            entry_prompts.append(user)
+            return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+        raise AssertionError(system)
+
+    result, _ = extract(source, ask_model, schema=schema, entry_version=entry_version)
+    mat_links = [link for link in result["evidence"] if link["path"] == ["records", 0, "material"]]
+    if entry_version == 13:
+        assert any("[...]" in prompt for prompt in entry_prompts)
+        assert mat_links == []
+        assert any(p["path"] == ["records", 0, "material"] and p["reason"] == "quote_not_in_source"
+                   for p in result["proposed"])
+    else:
+        assert all("[...]" not in prompt for prompt in entry_prompts)
+        assert len(mat_links) == 1
+
+
+@pytest.mark.parametrize("use_identity", [False, True])
+def test_v13_child_context_isolates_parent_fragments_even_with_agreeing_verifier(use_identity):
+    p1 = Passage(id="p1_s0", page=1, index=0, text="1. Adorf. Material: dark", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p2_w = Passage(id="p2_s0", page=2, index=0, text="Withheld nonblank OCR text", label="Text",
+                   bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p3 = Passage(id="p3_s0", page=3, index=0, text="bronze\n7. child.", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    source = replace(evidence(""), passages=(p1, p3), withheld=(p2_w,), page_count=3)
+    schema = {
+        "recordDescription": "One numbered grave or find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string", **({"recordIdentity": True} if use_identity else {})},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    child_prompts = []
+
+    def ask_model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": [["L3", "L3", "7."]]}
+        if system.startswith("You extract structured data from one record"):
+            if "is printed inside another record" in system:
+                child_prompts.append(user)
+                return {"label": candidate("7.", "7."), "material": candidate("dark bronze", "dark bronze")}
+            return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+        if system.startswith("Read the source independently"):
+            return {k: "dark bronze" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    result, _ = extract(source, ask_model, schema=schema, entry_version=13)
+    assert len(result["records"]) == 2
+    assert child_prompts and all("[...]" in prompt for prompt in child_prompts)
+    child_mat_links = [link for link in result["evidence"] if link["path"] == ["records", 1, "material"]]
+    assert child_mat_links == []
+    assert any(p["path"] == ["records", 1, "material"] and p["reason"] == "quote_not_in_source"
+               for p in result["proposed"])
+
+
+def test_v13_remap_breaks_handles_partial_child_context_subset_and_non_parent_context_recovery():
+    from kei_exp.kie.extract.windows import Unit
+
+    # Partial child context subset: dropping an intermediate unit preserves the break between fragments 0 and 1.
+    u0, u1, u2 = Unit("p1_s0", 0, 10), Unit("p1_s1", 0, 10), Unit("p3_s0", 0, 10)
+    assert unified._remap_breaks([u0, u1, u2], frozenset({2}), [u0, u2]) == frozenset({1})
+    assert unified._remap_breaks([u0, u1, u2], frozenset({2}), [u0, u1]) == frozenset()
+
+    # Non-parent admitted headings separated by a withheld page never bridge in _record_evidence under v13.
+    p1 = Passage(id="p1_s0", page=1, index=0, text="Section Material: dark", label="SectionHeader",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p2_w = Passage(id="p2_s0", page=2, index=0, text="Withheld nonblank OCR text", label="Text",
+                   bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p3 = Passage(id="p3_s0", page=3, index=0, text="bronze\n1. Adorf.", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    source = replace(evidence(""), passages=(p1, p3), withheld=(p2_w,), page_count=3)
+
+    def ask_model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "other", None], ["L3", "record", "1."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+        if system.startswith("Read the source independently"):
+            return {k: "dark bronze" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    schema = {
+        "recordDescription": "One numbered find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string"},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    result, _ = extract(source, ask_model, schema=schema, entry_version=13)
+    assert [link for link in result["evidence"] if link["path"] == ["records", 0, "material"]] == []
+    assert any(p["path"] == ["records", 0, "material"] and p["reason"] == "quote_not_in_source"
+               for p in result["proposed"])
+
+
+def test_v13_real_children_carving_and_post_children_duplicate_diagnostic():
+    source = evidence("1. Grave A.\n7. Child knife.\n2. Grave B.\n1. Grave C.")
+    model = Model(
+        source,
+        discovery=lambda user: {
+            "places": [["L1", "record", "1."], ["L3", "record", "2."], ["L4", "record", "1."]],
+            "begins_inside_record": False, "ends_inside_record": False,
+        },
+        children=lambda user: {"children": [["L2", "L2", "7."]]},
+    )
+    result, _ = extract(source, model, entry_version=13)
+    assert [entry["label"] for entry in result["discovery"]["entries"]] == ["1.", "7.", "2.", "1."]
+    dup_issues = [issue for issue in result["issues"] if issue["code"] == "possible_duplicate_record_label"]
+    assert len(dup_issues) == 1 and dup_issues[0]["record"] == 3
+    assert_accounted(source, result)
+
+
+def test_non_adjacent_identical_labels_stay_distinct_without_record_identity_and_emit_diagnostic():
+    source = evidence("1. Adorf. Material: Bronze.\n2. Bdorf. Material: Eisen.\n1. Cdorf. Material: Gold.")
+    result, _ = extract(source, entry_version=13)
+    entries = result["discovery"]["entries"]
+    assert [entry["label"] for entry in entries] == ["1.", "2.", "1."]
+    assert len(result["records"]) == 3
+    assert [record["material"] for record in result["records"]] == ["Bronze", "Eisen", "Gold"]
+    dup_issues = [issue for issue in result["issues"] if issue["code"] == "possible_duplicate_record_label"]
+    assert len(dup_issues) == 1 and dup_issues[0]["record"] == 2
+    assert_accounted(source, result)
+
+    # Versions <= 12 (and omitted entry_version) preserve legacy behavior without emitting the new diagnostic.
+    for legacy_settings in ({}, {"entry_version": 12}):
+        legacy, _ = extract(source, **legacy_settings)
+        assert not [issue for issue in legacy["issues"] if issue["code"] == "possible_duplicate_record_label"]
+        assert_accounted(source, legacy)
+
+
+@pytest.mark.parametrize("entry_version", [None, 10, 11, 12, 13])
+def test_r3_01_historical_child_context_replay_preserved_and_v13_isolated(entry_version):
+    source = evidence("1. Material: dark\n7. Knife.\nbronze")
+    schema = {
+        "recordDescription": "One grave or find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string", "recordIdentity": True},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    child_prompts = []
+    verify_calls = []
+
+    def ask_model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": [["L2", "L2", "7."]]}
+        if system.startswith("You extract structured data from one record"):
+            if "is printed inside another record" in system:
+                child_prompts.append(user)
+                return {"label": candidate("7.", "7."), "material": candidate("dark bronze", "dark bronze")}
+            return {"label": candidate("1.", "1."), "material": candidate("dark", "dark")}
+        if system.startswith("Read the source independently"):
+            verify_calls.append(user)
+            return {k: "dark bronze" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    kwargs = {"entry_version": entry_version} if entry_version is not None else {}
+    result, _ = extract(source, ask_model, schema=schema, **kwargs)
+    child_links = [link for link in result["evidence"] if link["path"] == ["records", 1, "material"]]
+    if entry_version == 13:
+        assert child_prompts and "[...]" in child_prompts[0]
+        assert verify_calls == []
+        assert child_links == []
+    else:
+        assert child_prompts and "[...]" not in child_prompts[0]
+        assert len(verify_calls) == 1
+        assert len(child_links) == 1 and child_links[0]["linked_by"] == "verification"
+
+
+@pytest.mark.parametrize("use_identity", [False, True])
+def test_r3_02_partial_child_context_window_omission_isolates_fragments_in_v13(use_identity):
+    source = evidence("1. Material: dark\n" + "ignored " * 500 + "\nbronze\n7. Knife.")
+    schema = {
+        "recordDescription": "One grave or find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string", **({"recordIdentity": True} if use_identity else {})},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    child_prompts = []
+
+    def ask_model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": [["L4", "L4", "7."]]}
+        if system.startswith("You extract structured data from one record"):
+            if "is printed inside another record" in system:
+                child_prompts.append(user)
+                return {"label": candidate("7.", "7."), "material": candidate("dark bronze", "dark bronze")}
+            return {"label": candidate("1.", "1."), "material": None}
+        if system.startswith("Read the source independently"):
+            return {k: "dark bronze" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    # Fields context 4,650 (reserve 4,096 -> 554 entry input tokens) fits L1 ("1. Material: dark") and L3 ("bronze")
+    # beside the child, but omits the 500-word L2; reasoning 16,384 keeps discovery & children in one window.
+    c_fields = WordCounter()
+    c_fields.context_tokens = 4_650
+    c_reason = WordCounter()
+    c_reason.context_tokens = 16_384
+    result = unified.extract(
+        None, source, request(schema, entry_version=13), as_router(CountingChat(ask_model)),
+        counter={"fields": c_fields, "reasoning": c_reason},
+    )
+    assert child_prompts and "[...]" in child_prompts[0]
+    assert "ignored" not in child_prompts[0]
+    assert [link for link in result["evidence"] if link["path"] == ["records", 1, "material"]] == []
+
+
+def test_r3_03_non_parent_table_notes_context_never_produces_backwards_evidence_in_v13():
+    tbl = Passage(id="p1_s0", page=1, index=0, text="bronze\n7. Knife.\ndark\n1. Adorf", label="Table",
+                  bbox_pt=(0.0, 0.0, 200.0, 80.0), extent="block")
+    source = replace(evidence(""), passages=(tbl,), page_count=1)
+    schema = {
+        "recordDescription": "One numbered find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string"},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    entry_prompts = []
+
+    def ask_model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {
+                "places": [["L1", "context", None], ["L2", "record", "7."], ["L3", "other", None], ["L4", "record", "1."]],
+                "begins_inside_record": False, "ends_inside_record": False,
+            }
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            if "1. Adorf" in section(user, "RECORD"):
+                entry_prompts.append(user)
+                return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+            return {"label": candidate("7.", "7."), "material": None}
+        if system.startswith("Read the source independently"):
+            return {k: "dark bronze" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    result, _ = extract(source, ask_model, schema=schema, entry_version=13)
+    # R4-07: Non-parent context is canonicalized in source order with [...] across the intervening record.
+    assert entry_prompts and "bronze\n\n[...]\n\ndark" in entry_prompts[0]
+    assert "dark\nbronze" not in entry_prompts[0]
+    adorf_ctx = result["discovery"]["entries"][1]["context"]
+    assert [(c["start"], c["end"]) for c in adorf_ctx] == [(0, 6), (17, 21)]
+    assert [link for link in result["evidence"] if link["path"] == ["records", 1, "material"]] == []
+
+
+def test_r3_06_r3_08_r3_10_masked_history_withheld_furniture_shared_verify_and_arbitration():
+    from kei_exp.kie.extract.durable import CapturePlanner
+    from kei_exp.kie.extract.retained import record_identity
+    from tests.test_durable_extraction import MemoryLease
+
+    # R3-06: Historical source masking preserves fragment boundaries across completed historical records.
+    raw = evidence("1. dark\n7. Knife.\nbronze")
+    schema = {
+        "recordDescription": "One grave or find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string"},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+    lease = MemoryLease(schema)
+    rec_id = record_identity(lease.state["source"]["sourceRevisionId"], scope)
+    lease.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": scope, "primary": scope}}},
+            "values": [{"id": "v1", "recordId": rec_id, "grounding": "grounded"}],
+        },
+    }
+    filtered = CapturePlanner(lease).filter_evidence(raw)
+    assert filtered.masked_ranges == (("p1_s0", 1, 0, 8, 17),)
+    masked_prompts = []
+
+    def ask_masked(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            masked_prompts.append(user)
+            return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+        raise AssertionError(system)
+
+    masked_res, _ = extract(filtered, ask_masked, schema=schema, entry_version=13)
+    assert masked_prompts and "[...]" in masked_prompts[0]
+    assert [link for link in masked_res["evidence"] if link["path"] == ["records", 0, "material"]] == []
+
+    # R3-10: Nonblank withheld PageHeader/PageFooter with status="error" still isolates v13 fragments.
+    p1 = Passage(id="p1_s0", page=1, index=0, text="1. dark", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p2_hdr_err = Passage(id="p2_s0", page=2, index=0, text="FAILED HEADER OCR", label="PageHeader",
+                         bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block", status="error")
+    p3 = Passage(id="p3_s0", page=3, index=0, text="bronze", label="Text",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    wf_source = replace(evidence(""), passages=(p1, p3), withheld=(p2_hdr_err,), page_count=3)
+    wf_prompts = []
+
+    def ask_wf(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            wf_prompts.append(user)
+            return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+        raise AssertionError(system)
+
+    wf_res, _ = extract(wf_source, ask_wf, schema=schema, entry_version=13)
+    assert wf_prompts and "[...]" in wf_prompts[0]
+    assert [link for link in wf_res["evidence"] if link["path"] == ["records", 0, "material"]] == []
+
+    # R3-08: Shared verification renders [...] between fragments and end-to-end arbitration clips snippets at GAP.
+    p0 = Passage(id="p1_s0", page=1, index=0, text="Heading: Iron Age", label="SectionHeader",
+                 bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p1_r1 = Passage(id="p1_s1", page=1, index=1, text="1. A dark " + ("pad " * 40) + "end", label="Text",
+                    bbox_pt=(0.0, 20.0, 100.0, 32.0), extent="block")
+    p2_w = Passage(id="p2_s0", page=2, index=0, text="Withheld gap", label="Text",
+                   bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block", status="error")
+    p3_r1 = Passage(id="p3_s0", page=3, index=0, text="bronze " + ("pad " * 40) + "tail", label="Text",
+                    bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    p3_r2 = Passage(id="p3_s1", page=3, index=1, text="2. B iron", label="Text",
+                    bbox_pt=(0.0, 20.0, 100.0, 32.0), extent="block")
+    shared_src = replace(evidence(""), passages=(p0, p1_r1, p3_r1, p3_r2), withheld=(p2_w,), page_count=3)
+    shared_prompts = []
+    arb_prompts = []
+
+    def ask_shared(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "other", None], ["L2", "record", "1."], ["L4", "record", "2."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            rec = section(user, "RECORD")
+            if "1. A dark" in rec:
+                return {"label": candidate("1.", "1."), "material": candidate("Iron Age", "Iron Age")}
+            if "bronze" in rec:
+                return {"label": candidate("1.", "1."), "material": candidate("bronze", "bronze")}
+            return {"label": candidate("2.", "2."), "material": candidate("Iron Age", "Iron Age")}
+        if system.startswith("Read the source independently for each marked record"):
+            shared_prompts.append(user)
+            return {k: "Iron Age" for k in reply_schema["properties"]}
+        if system.startswith("Several candidate values"):
+            arb_prompts.append(user)
+            return {"choice": "C1"}
+        raise AssertionError(system)
+
+    # Size fields context so R1 splits into 2 fragment windows ("1. A dark..." and "bronze..."), triggering both
+    # _shared() on "Iron Age" AND real end-to-end _settle() arbitration between "Iron Age" (context) and "bronze" (p3_s0).
+    c_fields_arb = WordCounter()
+    c_fields_arb.context_tokens = 4_160
+    c_reason_arb = WordCounter()
+    c_reason_arb.context_tokens = 16_384
+    # Second source with short fragments on both sides of the withheld gap so an unclipped snippet would leak across GAP.
+    p1_short = Passage(id="p1_s1", page=1, index=1, text="1. A dark", label="Text",
+                       bbox_pt=(0.0, 20.0, 100.0, 32.0), extent="block")
+    p3_short = Passage(id="p3_s0", page=3, index=0, text="bronze", label="Text",
+                       bbox_pt=(0.0, 0.0, 100.0, 12.0), extent="block")
+    short_shared_src = replace(evidence(""), passages=(p0, p1_short, p3_short, p3_r2), withheld=(p2_w,), page_count=3)
+
+    def ask_short_arb(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "other", None], ["L2", "record", "1."], ["L4", "record", "2."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            rec = section(user, "RECORD")
+            if "1. A dark" in rec and "bronze" in rec:
+                # Fail whole-entry call once so _read splits along the fragment break into two windows!
+                return None
+            if "1. A dark" in rec:
+                return {"label": candidate("1.", "1."), "material": candidate("dark", "dark")}
+            if "bronze" in rec:
+                return {"label": candidate("1.", "1."), "material": candidate("bronze", "bronze")}
+            return {"label": candidate("2.", "2."), "material": candidate("Iron Age", "Iron Age")}
+        if system.startswith("Read the source independently for each marked record"):
+            shared_prompts.append(user)
+            return {k: "Iron Age" for k in reply_schema["properties"]}
+        if system.startswith("Several candidate values"):
+            arb_prompts.append(user)
+            return {"choice": "C1"}
+        raise AssertionError(system)
+
+    # First run exercises _shared() [...] across withheld gap with R1 and R2 sharing p0.
+    unified.extract(
+        None, shared_src, request(schema, entry_version=13), as_router(CountingChat(ask_shared)),
+        counter={"fields": c_reason_arb, "reasoning": c_reason_arb},
+    )
+    assert shared_prompts and "[...]" in shared_prompts[0]
+    # Second run genuinely reaches _settle() arbitration with short fragments separated by withheld gap;
+    # removing settle_breaks in unified.py causes "bronze" to bleed into the "dark" snippet (and vice versa).
+    arb_prompts.clear()
+    arb_res = unified.extract(
+        None, short_shared_src, request(schema, entry_version=13), as_router(CountingChat(ask_short_arb)),
+        counter={"fields": c_reason_arb, "reasoning": c_reason_arb},
+    )
+    assert len(arb_prompts) == 1
+    assert len(arb_res["competitors"]) == 1 and arb_res["competitors"][0]["outcome"] == "arbitrated"
+    c1_line = next(line for line in arb_prompts[0].splitlines() if line.startswith("C1:"))
+    c2_line = next(line for line in arb_prompts[0].splitlines() if line.startswith("C2:"))
+    assert ("dark" in c1_line and "bronze" not in c1_line) and ("bronze" in c2_line and "dark" not in c2_line)
+
+
+def test_r4_01_inline_and_interline_masked_history_isolation_in_v13():
+    from kei_exp.kie.extract.durable import CapturePlanner
+    from kei_exp.kie.extract.retained import record_identity
+    from tests.test_durable_extraction import MemoryLease
+
+    schema = {
+        "recordDescription": "One grave or find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string"},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+
+    # R4-01a: Single canonical line with inline historical mask [8, 17).
+    raw_inline = evidence("1. dark 7. Knife. bronze")
+    inline_scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+    lease_inline = MemoryLease(schema)
+    inline_rid = record_identity(lease_inline.state["source"]["sourceRevisionId"], inline_scope)
+    lease_inline.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": inline_scope, "primary": inline_scope}}},
+            "values": [{"id": "v1", "recordId": inline_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_inline = CapturePlanner(lease_inline).filter_evidence(raw_inline)
+    v13_disc_prompts = []
+    v13_prompts = []
+
+    def ask_inline(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            v13_disc_prompts.append(user)
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            v13_prompts.append(user)
+            return {"label": candidate("1.", "1."), "material": candidate("dark bronze", "dark bronze")}
+        raise AssertionError(system)
+
+    res_v13, _ = extract(filtered_inline, ask_inline, schema=schema, entry_version=13)
+    # Directly verify discovery units_of() split the masked line into separate [L1] and [L2] lines.
+    assert v13_disc_prompts and "[L1] 1. dark\n[L2] bronze" in v13_disc_prompts[0]
+    assert v13_prompts and "1. dark\n\n[...]\n\nbronze" in v13_prompts[0]
+    assert [link for link in res_v13["evidence"] if link["path"] == ["records", 0, "material"]] == []
+    assert any(p["path"] == ["records", 0, "material"] and p["reason"] == "quote_not_in_source"
+               for p in res_v13["proposed"])
+
+    # Historical pin (v12) keeps baseline unsplit behavior.
+    v12_prompts = []
+    res_v12, _ = extract(
+        filtered_inline,
+        lambda s, u, sp: (v12_prompts.append(u) if s.startswith("You extract structured data") else None) or ask_inline(s, u, sp),
+        schema=schema,
+        entry_version=12,
+    )
+    assert v12_prompts and "[...]" not in v12_prompts[0]
+    assert len([link for link in res_v12["evidence"] if link["path"] == ["records", 0, "material"]]) == 1
+
+    # R4-01b: Table notes separated by an entirely masked line do not coalesce in ledger, do not grant cross-mask
+    # literal Evidence, and render [...] in both entry prompt and shared verification.
+    tbl = Passage(id="p1_s0", page=1, index=0, text="bronze\n7. Knife.\ndark\n1. Adorf\n2. Bdorf", label="Table",
+                  bbox_pt=(0.0, 0.0, 200.0, 100.0), extent="block")
+    raw_tbl = replace(evidence(""), passages=(tbl,), page_count=1)
+    tbl_scope = [{"segment": "p1_s0", "start": 7, "end": 16}]
+    lease_tbl = MemoryLease(schema)
+    tbl_rid = record_identity(lease_tbl.state["source"]["sourceRevisionId"], tbl_scope)
+    lease_tbl.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": tbl_scope, "primary": tbl_scope}}},
+            "values": [{"id": "v1", "recordId": tbl_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_tbl = CapturePlanner(lease_tbl).filter_evidence(raw_tbl)
+    tbl_entry_prompts = []
+    tbl_shared_prompts = []
+
+    def ask_tbl(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {
+                "places": [["L1", "context", None], ["L3", "record", "1."], ["L4", "record", "2."]],
+                "begins_inside_record": False, "ends_inside_record": False,
+            }
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            tbl_entry_prompts.append(user)
+            rec = section(user, "RECORD")
+            if "1. Adorf" in rec:
+                return {"label": candidate("1.", "1."), "material": candidate("bronze dark", "bronze dark")}
+            return {"label": candidate("2.", "2."), "material": candidate("bronze", "bronze")}
+        if system.startswith("Read the source independently for each marked record"):
+            tbl_shared_prompts.append(user)
+            return {k: "bronze" for k in reply_schema["properties"]}
+        if system.startswith("Read the source independently"):
+            return {k: "bronze dark" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    res_tbl, _ = extract(filtered_tbl, ask_tbl, schema=schema, entry_version=13)
+    # Ledger must keep [0, 6) and [17, 21) separate rather than coalescing [0, 21) across the masked [7, 16).
+    ctx_rows = [row for row in res_tbl["discovery"]["ledger"] if row.get("shared_context")]
+    assert [(row["start"], row["end"]) for row in ctx_rows] == [(0, 6), (17, 21)]
+    assert tbl_entry_prompts and "bronze\n\n[...]\n\ndark" in tbl_entry_prompts[0]
+    assert [link for link in res_tbl["evidence"] if link["path"] == ["records", 0, "material"]] == []
+    # Shared verification over the two records under the masked-split context also renders [...] across the mask.
+    assert tbl_shared_prompts and "bronze\n\n[...]\n\ndark" in tbl_shared_prompts[0]
+
+    # R4-01c (mutation killer for _Run._record_evidence): individual inherited verification (1 record under heading
+    # spanning a masked line inside one segment) splits the reconstructed heading across the mask into separate
+    # #### CONTEXT blocks rather than bridging it in one block.
+    solo_raw = evidence("bronze\n7. Knife.\ndark\n1. Adorf")
+    solo_scope = [{"segment": "p1_s0", "start": 7, "end": 16}]
+    lease_solo = MemoryLease(schema)
+    solo_rid = record_identity(lease_solo.state["source"]["sourceRevisionId"], solo_scope)
+    lease_solo.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": solo_scope, "primary": solo_scope}}},
+            "values": [{"id": "v1", "recordId": solo_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_solo = CapturePlanner(lease_solo).filter_evidence(solo_raw)
+    indiv_verify_prompts = []
+
+    def ask_solo(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "other", None], ["L3", "record", "1."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            return {"label": candidate("1.", "1."), "material": candidate("bronze", "bronze")}
+        if system.startswith("Read the source independently"):
+            indiv_verify_prompts.append(user)
+            return {k: "bronze" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    extract(filtered_solo, ask_solo, schema=schema, entry_version=13)
+    assert len(indiv_verify_prompts) == 1
+    assert "#### CONTEXT 1/2" in indiv_verify_prompts[0] and "#### CONTEXT 2/2" in indiv_verify_prompts[0]
+    assert "bronze" in indiv_verify_prompts[0].split("#### CONTEXT 2/2")[0]
+    assert "dark" in indiv_verify_prompts[0].split("#### CONTEXT 2/2")[1]
+
+
+def test_r5_01_r5_02_r5_12_cross_mask_table_continuation_nearby_and_banner_classification():
+    from kei_exp.kie.extract.durable import CapturePlanner
+    from kei_exp.kie.extract.retained import record_identity
+    from kei_exp.pagefile import PageTable, TableCell
+    from tests.test_durable_extraction import MemoryLease
+
+    # R5-01: Cross-page canonical table continuation must NOT bridge an inline mask inside page 1's row.
+    p1_text = "88\tdark\t7. Knife.\ttail"
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_tbl = PageTable(
+        producer="docling", rows=1, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+        ),
+    )
+    p2_text = "\tbronze\t\t"
+    p2_tbl = PageTable(
+        producer="docling", rows=1, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="", start=0, end=0, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="bronze", start=1, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="", start=8, end=8, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="", start=9, end=9, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p1_tbl)
+    p2 = Passage(id="p2_s0", page=2, index=0, text=p2_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p2_tbl)
+    tbl_schema = {
+        "recordDescription": "Table record with items.",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "desc", "name": "description", "type": "string"},
+            ],
+        }],
+    }
+    raw_tbl = replace(evidence(""), passages=(p1, p2), page_count=2)
+    mask_scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+    lease_tbl = MemoryLease(tbl_schema)
+    mask_rid = record_identity(lease_tbl.state["source"]["sourceRevisionId"], mask_scope)
+    lease_tbl.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": mask_scope, "primary": mask_scope}}},
+            "values": [{"id": "v1", "recordId": mask_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_tbl = CapturePlanner(lease_tbl).filter_evidence(raw_tbl)
+
+    def ask_tbl_cont(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            return {"items": [{"_item_text": "88", "code": candidate("88", "88"),
+                               "description": candidate("dark bronze", "dark bronze")}]}
+        raise AssertionError(system)
+
+    res_v13_tbl, _ = extract(filtered_tbl, ask_tbl_cont, schema=tbl_schema, entry_version=13)
+    assert [link for link in res_v13_tbl["evidence"] if link["path"][-1] == "description"] == []
+    # Mutation killer: verify the entry prompt also omits CROSS_PAGE_TABLE_ROW_V12 when masked, and includes it unmasked.
+    v13_masked_prompts = []
+    extract(filtered_tbl, lambda s, u, sp: (v13_masked_prompts.append(s), ask_tbl_cont(s, u, sp))[1],
+            schema=tbl_schema, entry_version=13)
+    assert any(s.startswith("You extract structured data from one record") and unified.CROSS_PAGE_TABLE_ROW_V12 not in s
+               for s in v13_masked_prompts)
+    v13_unmasked_prompts = []
+    res_v13_unmasked, _ = extract(raw_tbl, lambda s, u, sp: (v13_unmasked_prompts.append(s), ask_tbl_cont(s, u, sp))[1],
+                                  schema=tbl_schema, entry_version=13)
+    assert any(s.startswith("You extract structured data from one record") and unified.CROSS_PAGE_TABLE_ROW_V12 in s
+               for s in v13_unmasked_prompts)
+    assert len([link for link in res_v13_unmasked["evidence"] if link["path"][-1] == "description"]) == 1
+    # Historical v12 preserves its baseline behavior.
+    res_v12_tbl, _ = extract(filtered_tbl, ask_tbl_cont, schema=tbl_schema, entry_version=12)
+    assert len([link for link in res_v12_tbl["evidence"] if link["path"][-1] == "description"]) == 1
+
+    # R6-01a: Inherited table recovery across mask [8,17) must propagate effective entry_version=13 so `tail`
+    # cannot be recovered from row 0 across the historical mask via quote "88"; unmasked positive control succeeds.
+    rec_p = Passage(id="p1_s1", page=1, index=1, text="1. Adorf", label="Text",
+                    bbox_pt=(0.0, 50.0, 200.0, 70.0), extent="block")
+    inh_raw = replace(evidence(""), passages=(p1, rec_p), page_count=1)
+    inh_schema = {
+        "recordDescription": "Find record",
+        "schemaNodes": [{"id": "mat", "name": "material", "type": "string"}],
+    }
+    lease_inh = MemoryLease(inh_schema)
+    inh_mask_rid = record_identity(lease_inh.state["source"]["sourceRevisionId"], mask_scope)
+    lease_inh.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": mask_scope, "primary": mask_scope}}},
+            "values": [{"id": "v1", "recordId": inh_mask_rid, "grounding": "grounded"}],
+        },
+    }
+    inh_filtered = CapturePlanner(lease_inh).filter_evidence(inh_raw)
+
+    def ask_inh(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "other", "88"], ["L3", "record", "1."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            return {"material": candidate("tail", "88")}
+        if "independent" in system.lower() or "value" in reply_schema.get("properties", {}) or "R1" in reply_schema.get("properties", {}):
+            return {k: "tail" for k in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    def ask_inh_unmasked(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "other", "88"], ["L2", "record", "1."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        return ask_inh(system, user, reply_schema)
+
+    res_inh_masked, _ = extract(inh_filtered, ask_inh, schema=inh_schema, entry_version=13)
+    assert [link for link in res_inh_masked["evidence"] if link["path"][-1] == "material"] == []
+    res_inh_unmasked, _ = extract(inh_raw, ask_inh_unmasked, schema=inh_schema, entry_version=13)
+    assert any(link["path"][-1] == "material" and link["verbatim"] for link in res_inh_unmasked["evidence"])
+
+    # R6-01b: Split identifying cell (`88 dark 7. Knife. tail`, mask [8,17)) MUST isolate `_item_text="88"` to its
+    # fragment so `description="tail"` across the gap gets NO lexical Evidence, while `"dark"` on the same side and
+    # the unmasked positive control both succeed.
+    split_text = "88 dark 7. Knife. tail"
+    split_tbl = PageTable(
+        producer="docling", rows=1, columns=1,
+        cells=(TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1,
+                         text=split_text, start=0, end=len(split_text), role="data", bbox_pt=cbox),),
+    )
+    split_p = Passage(id="p1_s0", page=1, index=0, text=split_text, label="Table",
+                      bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=split_tbl)
+    split_raw = replace(evidence(""), passages=(split_p,), page_count=1)
+    lease_split = MemoryLease(tbl_schema)
+    split_mask_rid = record_identity(lease_split.state["source"]["sourceRevisionId"], mask_scope)
+    lease_split.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": mask_scope, "primary": mask_scope}}},
+            "values": [{"id": "v1", "recordId": split_mask_rid, "grounding": "grounded"}],
+        },
+    }
+    split_filtered = CapturePlanner(lease_split).filter_evidence(split_raw)
+
+    def ask_split(desc_val):
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            if system.startswith("You extract structured data from one record"):
+                return {"items": [{"_item_text": "88", "code": candidate("88", "88"),
+                                   "description": candidate(desc_val, desc_val)}]}
+            raise AssertionError(system)
+        return _ask
+
+    res_split_tail, _ = extract(split_filtered, ask_split("tail"), schema=tbl_schema, entry_version=13)
+    assert [link for link in res_split_tail["evidence"] if link["path"][-1] == "description"] == []
+    res_split_same, _ = extract(split_filtered, ask_split("dark"), schema=tbl_schema, entry_version=13)
+    assert len([link for link in res_split_same["evidence"] if link["path"][-1] == "description"]) == 1
+    res_split_unmasked, _ = extract(split_raw, ask_split("tail"), schema=tbl_schema, entry_version=13)
+    assert len([link for link in res_split_unmasked["evidence"] if link["path"][-1] == "description"]) == 1
+
+    # R5-02: Discovery _nearby() rejects fabricated identifier across a masked interval, while preserving ordinary
+    # adjacent-line relocation without a mask.
+    raw_nearby = evidence("1. dark 7. Knife. bronze\n2. Object\ndark bronze")
+    id_schema = {
+        "recordDescription": "One numbered find.",
+        "schemaNodes": [
+            {"id": "l", "name": "label", "type": "string", "recordIdentity": True},
+            {"id": "m", "name": "material", "type": "string"},
+        ],
+    }
+    lease_nb = MemoryLease(id_schema)
+    nb_scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+    nb_rid = record_identity(lease_nb.state["source"]["sourceRevisionId"], nb_scope)
+    lease_nb.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": nb_scope, "primary": nb_scope}}},
+            "values": [{"id": "v1", "recordId": nb_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_nb = CapturePlanner(lease_nb).filter_evidence(raw_nearby)
+
+    def ask_nearby(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {
+                "places": [
+                    ["L1", "record", "dark bronze", "dark bronze"],
+                    ["L3", "record", "2."],
+                    ["L4", "record", "dark bronze"],
+                ],
+                "begins_inside_record": False, "ends_inside_record": False,
+            }
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            return {"label": None, "material": None}
+        raise AssertionError(system)
+
+    res_nb, _ = extract(filtered_nb, ask_nearby, schema=id_schema, entry_version=13)
+    # L1's cross-mask fabricated "dark bronze" must be unplaced (NOT relocated/merged with L4's genuine "dark bronze").
+    assert any(issue["code"] == "boundary_unplaced" for issue in res_nb["issues"])
+    genuine = [entry for entry in res_nb["discovery"]["entries"] if entry["label"] == "dark bronze"]
+    assert len(genuine) == 1 and all(r["start"] >= 35 for r in genuine[0]["ranges"])
+
+    # Ordinary adjacent-line _nearby() without a mask still relocates cleanly in v13.
+    plain_nb = evidence("dark\nbronze\n2. Object")
+    res_plain_nb, _ = extract(
+        plain_nb,
+        lambda s, u, sp: (
+            {"places": [["L1", "record", "dark bronze", "dark bronze"], ["L3", "record", "2."]],
+             "begins_inside_record": False, "ends_inside_record": False}
+            if s.startswith("You find where records begin")
+            else ({"children": []} if s.startswith("You list the records printed inside") else {"label": None, "material": None})
+        ),
+        schema=id_schema, entry_version=13,
+    )
+    assert any(issue["code"] == "boundary_relocated" for issue in res_plain_nb["issues"])
+
+    # R5-12: Repeated banner classification uses original canonical passages before historical masking so masking
+    # a competing page-3 Title does not suddenly suppress page-2 SectionHeader.
+    h1 = Passage(id="p1_s0", page=1, index=0, text="Catalogue Section", label="SectionHeader",
+                 bbox_pt=(40.0, 20.0, 300.0, 36.0), extent="block", page_height_pt=800.0)
+    b1 = Passage(id="p1_s1", page=1, index=1, text="1. Alpha", label="Text",
+                 bbox_pt=(40.0, 100.0, 300.0, 120.0), extent="block", page_height_pt=800.0)
+    h2 = Passage(id="p2_s0", page=2, index=0, text="Catalogue Section", label="SectionHeader",
+                 bbox_pt=(40.0, 20.0, 300.0, 36.0), extent="block", page_height_pt=800.0)
+    b2 = Passage(id="p2_s1", page=2, index=1, text="2. Beta", label="Text",
+                 bbox_pt=(40.0, 100.0, 300.0, 120.0), extent="block", page_height_pt=800.0)
+    t3 = Passage(id="p3_s0", page=3, index=0, text="Different Chapter Title", label="Title",
+                 bbox_pt=(40.0, 20.0, 300.0, 36.0), extent="block", page_height_pt=800.0)
+    raw_banner = replace(evidence(""), passages=(h1, b1, h2, b2, t3), page_count=3)
+    lease_ban = MemoryLease(id_schema)
+    ban_scope = [{"segment": "p3_s0", "start": 0, "end": len(t3.text)}]
+    ban_rid = record_identity(lease_ban.state["source"]["sourceRevisionId"], ban_scope)
+    lease_ban.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": ban_scope, "primary": ban_scope}}},
+            "values": [{"id": "v1", "recordId": ban_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_banner = CapturePlanner(lease_ban).filter_evidence(raw_banner)
+    assert all(p.id != "p3_s0" for p in filtered_banner.passages)
+    disc_seen_banner = []
+
+    def ask_banner(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            disc_seen_banner.append(user)
+            return {"places": [["L2", "record", "1."], ["L4", "record", "2."]],
+                    "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        return {"label": None, "material": None}
+
+    extract(filtered_banner, ask_banner, schema=id_schema, entry_version=13)
+    # Page-2 "Catalogue Section" must STILL appear in discovery (not suppressed after masking competing Title).
+    assert disc_seen_banner and disc_seen_banner[0].count("Catalogue Section") == 2
+
+    # Mutation killer: invoke standalone discovery.discover() WITHOUT precomputed repeated_headers so its own
+    # canonical_passages fallback is directly exercised.
+    standalone_seen = []
+    from kei_exp.kie.extract import discovery as disc_mod
+    disc_mod.discover(
+        filtered_banner, "One numbered find.", lambda *_: True,
+        lambda _rec, _sys, user, _sch, _calls, _issues: (
+            standalone_seen.append(user),
+            {"places": [["L2", "record", "1."], ["L4", "record", "2."]],
+             "begins_inside_record": False, "ends_inside_record": False},
+        )[1],
+        overlap=0, splits=1, exclude_repeated_headers=True, respect_masks=True,
+    )
+    assert standalone_seen and standalone_seen[0].count("Catalogue Section") == 2
+
+    # R6-02: Historically masked repeated margin banner MUST still isolate fragments (never become a transparent gap),
+    # while an unmasked repeated running banner stays transparent so `dark bronze` continues across it.
+    b_h1 = Passage(id="p1_s0", page=1, index=0, text="Catalogue Section", label="SectionHeader",
+                   bbox_pt=(40.0, 20.0, 300.0, 36.0), extent="block", page_height_pt=800.0)
+    b_p1 = Passage(id="p1_s1", page=1, index=1, text="1. dark", label="Text",
+                   bbox_pt=(40.0, 100.0, 300.0, 120.0), extent="block", page_height_pt=800.0)
+    b_h2 = Passage(id="p2_s0", page=2, index=0, text="Catalogue Section", label="SectionHeader",
+                   bbox_pt=(40.0, 20.0, 300.0, 36.0), extent="block", page_height_pt=800.0)
+    b_p2 = Passage(id="p2_s1", page=2, index=1, text="bronze", label="Text",
+                   bbox_pt=(40.0, 100.0, 300.0, 120.0), extent="block", page_height_pt=800.0)
+    raw_masked_banner = replace(evidence(""), passages=(b_h1, b_p1, b_h2, b_p2), page_count=2)
+    lease_mban = MemoryLease(inh_schema)
+    mban_scope = [{"segment": "p2_s0", "start": 0, "end": len(b_h2.text)}]
+    mban_rid = record_identity(lease_mban.state["source"]["sourceRevisionId"], mban_scope)
+    lease_mban.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": mban_scope, "primary": mban_scope}}},
+            "values": [{"id": "v1", "recordId": mban_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_mban = CapturePlanner(lease_mban).filter_evidence(raw_masked_banner)
+
+    def ask_mban(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            if "1. dark" in user:
+                return {"places": [["L2", "record", "1."]], "begins_inside_record": False, "ends_inside_record": True}
+            return {"places": [], "begins_inside_record": True, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            return {"material": candidate("dark bronze", "dark bronze")}
+        raise AssertionError(system)
+
+    res_mban_masked, _ = extract(filtered_mban, ask_mban, schema=inh_schema, entry_version=13)
+    assert [link for link in res_mban_masked["evidence"] if link["path"][-1] == "material"] == []
+    res_mban_unmasked, _ = extract(raw_masked_banner, ask_mban, schema=inh_schema, entry_version=13)
+    assert len([link for link in res_mban_unmasked["evidence"] if link["path"][-1] == "material"]) == 1
+
+    # R6-07: Catalog metadata reads from a canonical unmasked document context (text, tables, ordering, source tools,
+    # and artifact candidate raw text) even when records are wholly or partially masked.
+    doc_cat_schema = {
+        "recordDescription": "Find record",
+        "schemaNodes": [
+            {"id": "m", "name": "material", "type": "string"},
+            {"id": "dt", "name": "doc_title", "type": "verbatim-string", "valueSource": "document"},
+        ],
+    }
+    # (a) Fully masked Catalog source -> no KeyError, canonical text & artifact candidate raw text preserved.
+    p_full_1 = Passage(id="p1_s0", page=1, index=0, text="1. Alpha", label="Text",
+                       bbox_pt=(0.0, 0.0, 200.0, 20.0), extent="block")
+    p_full_2 = Passage(id="p2_s0", page=2, index=0, text="Canonical Report", label="Text",
+                       bbox_pt=(0.0, 0.0, 200.0, 20.0), extent="block")
+    raw_full_mask = replace(evidence(""), passages=(p_full_1, p_full_2), page_count=2)
+    lease_fm = MemoryLease(doc_cat_schema)
+    fm_scope = [
+        {"segment": "p1_s0", "start": 0, "end": len(p_full_1.text)},
+        {"segment": "p2_s0", "start": 0, "end": len(p_full_2.text)},
+    ]
+    fm_rid = record_identity(lease_fm.state["source"]["sourceRevisionId"], fm_scope)
+    lease_fm.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": fm_scope, "primary": fm_scope}}},
+            "values": [{"id": "v1", "recordId": fm_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_fm = CapturePlanner(lease_fm).filter_evidence(raw_full_mask)
+    assert filtered_fm.passages == () and len(filtered_fm.canonical_passages) == 2
+    res_fm, _ = extract(
+        filtered_fm,
+        lambda s, u, sp: {"doc_title": candidate("Canonical Report", "Canonical Report")},
+        schema=doc_cat_schema, entry_version=13,
+    )
+    assert res_fm["document_values"]["doc_title"] == "Canonical Report"
+    assert res_fm["document"]["candidates"] and res_fm["document"]["candidates"][0]["raw"] == "Canonical Report"
+
+    # (b) Partially masked "Riverton " from "Riverton 1. dark": document prompt sees unmasked "Riverton 1. dark",
+    #     while record extraction sees only filtered "1. dark".
+    raw_part_mask = evidence("Riverton 1. dark")
+    lease_pm = MemoryLease(doc_cat_schema)
+    pm_scope = [{"segment": "p1_s0", "start": 0, "end": 9}]
+    pm_rid = record_identity(lease_pm.state["source"]["sourceRevisionId"], pm_scope)
+    lease_pm.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "coverage": {"completedScopes": {"k": {"scope": pm_scope, "primary": pm_scope}}},
+            "values": [{"id": "v1", "recordId": pm_rid, "grounding": "grounded"}],
+        },
+    }
+    filtered_pm = CapturePlanner(lease_pm).filter_evidence(raw_part_mask)
+    pm_doc_prompts, pm_rec_prompts = [], []
+
+    def ask_pm(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if system.startswith("You extract structured data from one record"):
+            pm_rec_prompts.append(user)
+            return {"material": candidate("dark", "dark")}
+        pm_doc_prompts.append(user)
+        return {"doc_title": candidate("Riverton", "Riverton")}
+
+    res_pm, _ = extract(filtered_pm, ask_pm, schema=doc_cat_schema, entry_version=13)
+    assert pm_doc_prompts and "Riverton 1. dark" in pm_doc_prompts[0]
+    assert pm_rec_prompts and "Riverton" not in pm_rec_prompts[0]
+    assert res_pm["records"][0]["doc_title"] == "Riverton"
+    assert res_pm["document"]["candidates"] and res_pm["document"]["candidates"][0]["raw"] == "Riverton"
+
+    # (c) v11 verbatim document selection (SourceTools) on fully masked Catalog source uses canonical passages.
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.models import Router
+
+    class InstructChat(CountingChat, OpenAIChat):
+        def __init__(self, fn):
+            CountingChat.__init__(self, fn)
+
+    v11_doc_chat = InstructChat(lambda s, u, sp: {"doc_title": {"quote": "@2"}})
+    res_v11_fm = run.dispatch(
+        None, filtered_fm,
+        request(schema=doc_cat_schema, entry_version=11),
+        Router(v11_doc_chat, InstructChat(lambda *_: {})),
+        counter=WordCounter(),
+    )
+    assert res_v11_fm["document_values"]["doc_title"] == "Canonical Report"
+
+
+def test_r7_03_nested_multicell_spanning_anchors_and_table_guards_isolate_fragments():
+    from kei_exp.kie.blocks import Span
+    from kei_exp.kie.extract.durable import CapturePlanner
+    from kei_exp.kie.extract.locate import BlockText
+    from kei_exp.kie.extract.retained import record_identity
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.pagefile import PageTable, TableCell
+    from tests.test_durable_extraction import MemoryLease
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_text = "88\tdark\t7. Knife.\ttail"
+    p1_tbl = PageTable(
+        producer="docling", rows=1, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p1_tbl)
+    mask_scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+
+    def mask_source(raw, schema_dict):
+        lease = MemoryLease(schema_dict)
+        rid = record_identity(lease.state["source"]["sourceRevisionId"], mask_scope)
+        lease.historical = {
+            "manifest": {"coverage": {"reprocessValueIds": []}},
+            "snapshot": {
+                "coverage": {"completedScopes": {"k": {"scope": mask_scope, "primary": mask_scope}}},
+                "values": [{"id": "v1", "recordId": rid, "grounding": "grounded"}],
+            },
+        }
+        return CapturePlanner(lease).filter_evidence(raw)
+
+    # 1) Nested object array containing `description` with anchor "88": cross-mask "tail" rejected; same-fragment "dark" accepted.
+    nested_schema = {
+        "recordDescription": "Nested table record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "parts", "name": "parts", "type": "array", "children": [
+                    {"id": "desc", "name": "description", "type": "string"},
+                ]},
+            ],
+        }],
+    }
+    raw_p1 = replace(evidence(""), passages=(p1,), page_count=1)
+    filt_nested = mask_source(raw_p1, nested_schema)
+
+    def ask_nested(desc_val):
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            return {"items": [{
+                "_item_text": "88", "code": candidate("88", "88"),
+                "parts": [{"_item_text": "88", "description": candidate(desc_val, desc_val)}],
+            }]}
+        return _ask
+
+    res_nested_cross, _ = extract(filt_nested, ask_nested("tail"), schema=nested_schema, entry_version=13)
+    assert [link for link in res_nested_cross["evidence"] if link["path"][-1] == "description"] == []
+    res_nested_same, _ = extract(filt_nested, ask_nested("dark"), schema=nested_schema, entry_version=13)
+    assert len([link for link in res_nested_same["evidence"] if link["path"][-1] == "description"]) == 1
+
+    # 2) Multi-cell identifying text ("88 dark") + boolean supporting quote ("tail" rejected; "dark" accepted).
+    bool_schema = {
+        "recordDescription": "Table bool record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "flag", "name": "present", "type": "boolean"},
+            ],
+        }],
+    }
+    filt_bool = mask_source(raw_p1, bool_schema)
+
+    def ask_bool(item_text, quote_val):
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            return {"items": [{"_item_text": item_text, "code": candidate("88", "88"),
+                               "present": candidate(True, quote_val)}]}
+        return _ask
+
+    res_mc_cross, _ = extract(filt_bool, ask_bool("88 dark", "tail"), schema=bool_schema, entry_version=13)
+    assert [link for link in res_mc_cross["evidence"] if link["path"][-1] == "present"] == []
+    res_mc_same, _ = extract(filt_bool, ask_bool("88 dark", "dark"), schema=bool_schema, entry_version=13)
+    assert len([link for link in res_mc_same["evidence"] if link["path"][-1] == "present"]) == 1
+
+    # 3) Spanning identifying cell (rowspan=2) + boolean supporting quote ("tail" rejected; "dark" accepted).
+    span_tbl = PageTable(
+        producer="docling", rows=2, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=2, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+        ),
+    )
+    span_p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                      bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=span_tbl)
+    filt_span = mask_source(replace(evidence(""), passages=(span_p1,), page_count=1), bool_schema)
+    res_sp_cross, _ = extract(filt_span, ask_bool("88", "tail"), schema=bool_schema, entry_version=13)
+    assert [link for link in res_sp_cross["evidence"] if link["path"][-1] == "present"] == []
+    res_sp_same, _ = extract(filt_span, ask_bool("88", "dark"), schema=bool_schema, entry_version=13)
+    assert len([link for link in res_sp_same["evidence"] if link["path"][-1] == "present"]) == 1
+
+    # 4) Mutation killers: exercise `_item_support` and `_continuation_context` fragment checks directly and independently.
+    p2_text = "\tbronze\t\t"
+    p2_tbl = PageTable(
+        producer="docling", rows=1, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="", start=0, end=0, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="bronze", start=1, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="", start=8, end=8, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="", start=9, end=9, role="data", bbox_pt=cbox),
+        ),
+    )
+    p2 = Passage(id="p2_s0", page=2, index=0, text=p2_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p2_tbl)
+    view_gap = BlockText.of([
+        ("p1_s0", p1_text, Span(segment_id="p1_s0", start=0, end=7)),
+        ("p1_s0", p1_text, Span(segment_id="p1_s0", start=18, end=22)),
+        ("p2_s0", p2_text, Span(segment_id="p2_s0", start=0, end=len(p2_text))),
+    ], breaks=frozenset({1}))
+    checker_v13 = unified._Checker(
+        view_gap, (0, len(view_gap.text)), 0, Schema.model_validate(bool_schema).record_nodes,
+        {"p1_s0": p1_tbl, "p2_s0": p2_tbl}, entry_version=13,
+        passages=(p1, p2), texts={"p1_s0": p1_text, "p2_s0": p2_text},
+    )
+    # _item_support directly rejects cross-GAP cell both with and without explicit anchor_spans (R9-14).
+    assert checker_v13._item_support([Span(segment_id="p1_s0", start=18, end=22)], "p1_s0", p1_tbl.cells[0]) is False
+    assert checker_v13._item_support(
+        [Span(segment_id="p1_s0", start=18, end=22)], "p1_s0", p1_tbl.cells[0],
+        anchor_spans=[Span(segment_id="p1_s0", start=0, end=2)],
+    ) is False
+    assert checker_v13._item_support([Span(segment_id="p1_s0", start=3, end=7)], "p1_s0", p1_tbl.cells[0]) is True
+    # _continuation_context rejects p2 continuation separated by GAP from p1_tbl.cells[0] (and accepts unmasked).
+    assert checker_v13._continuation_context("p1_s0", p1_tbl.cells[0]) is None
+    view_clean = BlockText.of([
+        ("p1_s0", p1_text, Span(segment_id="p1_s0", start=0, end=len(p1_text))),
+        ("p2_s0", p2_text, Span(segment_id="p2_s0", start=0, end=len(p2_text))),
+    ])
+    checker_clean = unified._Checker(
+        view_clean, (0, len(view_clean.text)), 0, Schema.model_validate(bool_schema).record_nodes,
+        {"p1_s0": p1_tbl, "p2_s0": p2_tbl}, entry_version=13,
+        passages=(p1, p2), texts={"p1_s0": p1_text, "p2_s0": p2_text},
+    )
+    assert checker_clean._continuation_context("p1_s0", p1_tbl.cells[0]) is not None
+
+
+def test_r8_03_nested_list_item_anchors_enforce_fragment_isolation():
+    """R8-03: Under v13, nested object-array items resolve their own `_item_text` anchor independently
+    of the outer merge identity and enforce ALL applicable enclosing and local fragment anchors."""
+    from dataclasses import replace
+    from kei_exp.kie.extract.durable import CapturePlanner, digest
+    from kei_exp.kie.extract.retained import record_identity
+    from kei_exp.kie.passages import Passage
+    from tests.test_durable_extraction import MemoryLease
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_text = "88\tdark\t7. Knife.\ttail"
+    p1_tbl = PageTable(
+        producer="docling", rows=1, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 20.0), extent="block", table=p1_tbl)
+    nested_schema = {
+        "recordDescription": "Nested table record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "parts", "name": "parts", "type": "array",
+                 "children": [{"id": "desc", "name": "description", "type": "verbatim-string"}]},
+            ],
+        }],
+    }
+    lease = MemoryLease(nested_schema)
+    lease.state["effective"]["options"] = {"strategy": "catalog", "unified": {"defaults": 12, "entry_version": 13}}
+    mask_scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+    rid = record_identity(lease.state["source"]["sourceRevisionId"], mask_scope)
+    lease.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "id": "hist-r803",
+            "coverage": {"completedScopes": {digest(mask_scope): {"scope": mask_scope, "primary": mask_scope}}},
+            "values": [{"id": f"{rid}:x", "recordId": rid, "fieldId": "x", "grounding": "grounded", "processing": "saved"}],
+        },
+    }
+    filt = CapturePlanner(lease).filter_evidence(replace(evidence(""), passages=(p1,), page_count=1))
+
+    def run_case(outer_text, inner_text, desc_val):
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            return {"items": [{
+                "_item_text": outer_text,
+                "code": None if outer_text is None else candidate(outer_text, outer_text),
+                "parts": [{"_item_text": inner_text, "description": candidate(desc_val, desc_val)}],
+            }]}
+        res, _ = extract(filt, _ask, schema=nested_schema, entry_version=13)
+        return [link for link in res["evidence"] if link["path"][-1] == "description"]
+
+    # 1) Null outer anchor + inner anchor "88" (frag 0): rejects cross-mask "tail" (frag 1), accepts same-frag "dark".
+    assert run_case(None, "88", "tail") == []
+    assert len(run_case(None, "88", "dark")) == 1
+
+    # 2) Contradictory outer anchor "88" (frag 0) + inner anchor "tail" (frag 1): rejects BOTH "dark" and "tail"!
+    assert run_case("88", "tail", "dark") == []
+    assert run_case("88", "tail", "tail") == []
+
+    # 3) Positive control: outer "88" (frag 0) + inner "dark" (frag 0) -> accepts same-fragment "dark".
+    assert len(run_case("88", "dark", "dark")) == 1
+
+
+def test_r8_14_continuation_prev_cell_fragment_guard_isolated():
+    """R8-14: Isolates `prev_cells` fragment filtering in `_continuation_context`: when a mask GAP separates an earlier
+    cell on p1's last row (frag 0) from `item_cell` (frag 1) and p2's continuation row (frag 1), `_continuation_context`
+    MUST NOT build a cross-mask 2-cell pair joining frag 0 (`prefix`) with frag 1 (`suffix`)."""
+    from kei_exp.kie.extract.locate import BlockText, Span
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.passages import Passage
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_text = "prefix\tMASKED\t88"
+    p1_tbl = PageTable(
+        producer="docling", rows=1, columns=3,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="prefix", start=0, end=6, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="MASKED", start=7, end=13, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="88", start=14, end=16, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p1_tbl)
+    p2_text = "suffix\t\t"
+    p2_tbl = PageTable(
+        producer="docling", rows=1, columns=3,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="suffix", start=0, end=6, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="", start=7, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="", start=8, end=8, role="data", bbox_pt=cbox),
+        ),
+    )
+    p2 = Passage(id="p2_s0", page=2, index=0, text=p2_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p2_tbl)
+    schema = Schema.model_validate({
+        "recordDescription": "Table",
+        "schemaNodes": [{"id": "items", "name": "items", "type": "array",
+                         "children": [{"id": "code", "name": "code", "type": "string"}]}],
+    })
+    # Fragment 0: p1 col 0 ("prefix"); GAP at index 1 (mask); Fragment 1: p1 col 2 ("88" = item_cell) + p2 col 0 ("suffix").
+    view_gap = BlockText.of([
+        ("p1_s0", p1_text, Span(segment_id="p1_s0", start=0, end=6)),
+        ("p1_s0", p1_text, Span(segment_id="p1_s0", start=14, end=16)),
+        ("p2_s0", p2_text, Span(segment_id="p2_s0", start=0, end=len(p2_text))),
+    ], breaks=frozenset({1}))
+    checker_v13 = unified._Checker(
+        view_gap, (0, len(view_gap.text)), 0, schema.record_nodes,
+        {"p1_s0": p1_tbl, "p2_s0": p2_tbl}, entry_version=13,
+        passages=(p1, p2), texts={"p1_s0": p1_text, "p2_s0": p2_text},
+    )
+    ctx_v13 = checker_v13._continuation_context("p1_s0", p1_tbl.cells[2])
+    assert ctx_v13 is not None
+    # p2 col 0 IS in item_cell's fragment 1, so cont_cells is non-empty,
+    # BUT pairs MUST be empty because p1 col 0 ("prefix") is in fragment 0 before the GAP!
+    assert len(ctx_v13[2]) == 1
+    assert ctx_v13[3] == []
+    # Positive control without GAP: pair (prefix, suffix) IS constructed.
+    view_clean = BlockText.of([
+        ("p1_s0", p1_text, Span(segment_id="p1_s0", start=0, end=len(p1_text))),
+        ("p2_s0", p2_text, Span(segment_id="p2_s0", start=0, end=len(p2_text))),
+    ])
+    checker_clean = unified._Checker(
+        view_clean, (0, len(view_clean.text)), 0, schema.record_nodes,
+        {"p1_s0": p1_tbl, "p2_s0": p2_tbl}, entry_version=13,
+        passages=(p1, p2), texts={"p1_s0": p1_text, "p2_s0": p2_text},
+    )
+    ctx_clean = checker_clean._continuation_context("p1_s0", p1_tbl.cells[2])
+    assert ctx_clean is not None and len(ctx_clean[3]) == 1
+
+
+def test_r9_02_repeated_identifying_text_within_fragment_enforces_fragment_isolation():
+    """R9-02: When identifying text (`88`) occurs multiple times inside one fragment (`88\tx 88`),
+    exact occurrence is ambiguous yet fragment membership (`{0}`) is unambiguous and MUST block cross-mask Evidence."""
+    from dataclasses import replace
+    from kei_exp.kie.extract.durable import CapturePlanner, digest
+    from kei_exp.kie.extract.retained import record_identity
+    from kei_exp.kie.passages import Passage
+    from tests.test_durable_extraction import MemoryLease
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_text = "88\tx 88\t7. Knife.\ttail"
+    p1_tbl = PageTable(
+        producer="docling", rows=1, columns=4,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="x 88", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c3", row=0, column=3, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 20.0), extent="block", table=p1_tbl)
+    nested_schema = {
+        "recordDescription": "Nested table record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "parts", "name": "parts", "type": "array",
+                 "children": [{"id": "desc", "name": "description", "type": "verbatim-string"}]},
+            ],
+        }],
+    }
+    lease = MemoryLease(nested_schema)
+    lease.state["effective"]["options"] = {"strategy": "catalog", "unified": {"defaults": 12, "entry_version": 13}}
+    mask_scope = [{"segment": "p1_s0", "start": 8, "end": 17}]
+    rid = record_identity(lease.state["source"]["sourceRevisionId"], mask_scope)
+    lease.historical = {
+        "manifest": {"coverage": {"reprocessValueIds": []}},
+        "snapshot": {
+            "id": "hist-r902",
+            "coverage": {"completedScopes": {digest(mask_scope): {"scope": mask_scope, "primary": mask_scope}}},
+            "values": [{"id": f"{rid}:x", "recordId": rid, "fieldId": "x", "grounding": "grounded", "processing": "saved"}],
+        },
+    }
+    filt = CapturePlanner(lease).filter_evidence(replace(evidence(""), passages=(p1,), page_count=1))
+
+    def run_case(outer_text, inner_text, desc_val):
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            return {"items": [{
+                "_item_text": outer_text,
+                "code": None if outer_text is None else candidate(outer_text, outer_text),
+                "parts": [{"_item_text": inner_text, "description": candidate(desc_val, desc_val)}],
+            }]}
+        res, _ = extract(filt, _ask, schema=nested_schema, entry_version=13)
+        return [link for link in res["evidence"] if link["path"][-1] == "description"]
+
+    assert run_case(None, "88", "tail") == []
+    assert run_case("88", "88", "tail") == []
+    assert run_case("88", None, "tail") == []
+    assert run_case("88", "tail", "tail") == []
+    assert run_case(None, "x 88", "tail") == []
+    assert len(run_case(None, "88", "x 88")) == 1
+
+
+def test_r9_03_nested_list_item_direct_fields_enforce_table_row_under_v13():
+    """R9-03: Under v13, direct scalar fields of a nested list item whose anchor resolves to a single table row
+    MUST NOT borrow Evidence from a sibling row, while v12 preserves legacy record-wide nested lookup."""
+    from dataclasses import replace
+    from kei_exp.kie.passages import Passage
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_text = "88\tdark\t7. Knife.\ntail\tother\t9."
+    p1_tbl = PageTable(
+        producer="docling", rows=2, columns=3,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c0", row=1, column=0, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c1", row=1, column=1, rowspan=1, colspan=1, text="other", start=23, end=28, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c2", row=1, column=2, rowspan=1, colspan=1, text="9.", start=29, end=31, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p1_tbl)
+    nested_schema = {
+        "recordDescription": "Nested table record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "parts", "name": "parts", "type": "array",
+                 "children": [{"id": "desc", "name": "description", "type": "verbatim-string"}]},
+            ],
+        }],
+    }
+    raw_doc = replace(evidence(""), passages=(p1,), page_count=1)
+
+    def run_case(outer_text, inner_text, desc_val, *, entry_version=13):
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            return {"items": [{
+                "_item_text": outer_text,
+                "code": None if outer_text is None else candidate(outer_text, outer_text),
+                "parts": [{"_item_text": inner_text, "description": candidate(desc_val, desc_val)}],
+            }]}
+        res, _ = extract(raw_doc, _ask, schema=nested_schema, entry_version=entry_version)
+        return [link for link in res["evidence"] if link["path"][-1] == "description"]
+
+    # v13: row 0 anchor rejects sibling row 1 ("tail") for BOTH null outer and explicit outer, accepts same-row "dark".
+    assert run_case(None, "88", "tail", entry_version=13) == []
+    assert run_case("88", "88", "tail", entry_version=13) == []
+    assert len(run_case(None, "88", "dark", entry_version=13)) == 1
+    assert len(run_case("88", "88", "dark", entry_version=13)) == 1
+    # Legacy v12 retains record-wide nested lookup unchanged.
+    assert len(run_case("88", "88", "tail", entry_version=12)) == 1
+
+
+def test_r10_01_nested_table_row_isolation_covers_repeated_multicell_and_direct_key():
+    """R10-01: Under v13, nested list items enforce same-row table isolation for repeated identifiers within one
+    cell/row, multi-cell identifiers within one row, missing `_item_text` with a unique direct col-0 key, and
+    nested row anchors distinct from the enclosing item's row."""
+    from dataclasses import replace
+    from kei_exp.kie.passages import Passage
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    # Variation A: repeated identifier "88" inside single cell r0_c0 = "88 88".
+    p_rep_text = "88 88\tx\t7. Knife.\ntail\tother\t9."
+    p_rep_tbl = PageTable(
+        producer="docling", rows=2, columns=3,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88 88", start=0, end=5, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="x", start=6, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c0", row=1, column=0, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c1", row=1, column=1, rowspan=1, colspan=1, text="other", start=23, end=28, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c2", row=1, column=2, rowspan=1, colspan=1, text="9.", start=29, end=31, role="data", bbox_pt=cbox),
+        ),
+    )
+    p_rep = Passage(id="p1_s0", page=1, index=0, text=p_rep_text, label="Table",
+                    bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p_rep_tbl)
+    # Variation B: original two-row table for multi-cell anchor ("88 dark") and missing-_item_text direct key ("88").
+    p_std_text = "88\tdark\t7. Knife.\ntail\tother\t9."
+    p_std_tbl = PageTable(
+        producer="docling", rows=2, columns=3,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c0", row=1, column=0, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c1", row=1, column=1, rowspan=1, colspan=1, text="other", start=23, end=28, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c2", row=1, column=2, rowspan=1, colspan=1, text="9.", start=29, end=31, role="data", bbox_pt=cbox),
+        ),
+    )
+    p_std = Passage(id="p1_s0", page=1, index=0, text=p_std_text, label="Table",
+                    bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p_std_tbl)
+
+    nested_schema = {
+        "recordDescription": "Nested table record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "parts", "name": "parts", "type": "array",
+                 "children": [
+                     {"id": "pk", "name": "key", "type": "string"},
+                     {"id": "desc", "name": "description", "type": "verbatim-string"},
+                 ]},
+            ],
+        }],
+    }
+
+    def run_nested(passage, outer_text, inner_text, desc_val, *, inner_key=None, entry_version=13):
+        raw_doc = replace(evidence(""), passages=(passage,), page_count=1)
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            part = {"_item_text": inner_text, "description": candidate(desc_val, desc_val)}
+            if inner_key is not None:
+                part["key"] = candidate(inner_key, inner_key)
+            return {"items": [{
+                "_item_text": outer_text,
+                "code": None if outer_text is None else candidate(outer_text, outer_text),
+                "parts": [part],
+            }]}
+        res, _ = extract(raw_doc, _ask, schema=nested_schema, entry_version=entry_version)
+        return [link for link in res["evidence"] if link["path"][-1] == "description"]
+
+    # 1) Repeated identifier inside r0_c0 ("88 88"): rejects row-1 "tail", accepts row-0 "x".
+    assert run_nested(p_rep, None, "88", "tail") == []
+    assert run_nested(p_rep, "88", "88", "tail") == []
+    assert run_nested(p_rep, None, "88 88", "tail") == []
+    assert len(run_nested(p_rep, None, "88", "x")) == 1
+    # 2) Multi-cell identifier spanning row 0 ("88 dark"): rejects row-1 "tail", accepts row-0 "7. Knife.".
+    assert run_nested(p_std, None, "88 dark", "tail") == []
+    assert len(run_nested(p_std, None, "88 dark", "7. Knife.")) == 1
+    # 3) Missing _item_text with unique direct col-0 key "88": rejects row-1 "other", accepts row-0 "dark",
+    #    EVEN when the enclosing outer item is anchored to conflicting row 1 ("tail")!
+    assert run_nested(p_std, None, None, "other", inner_key="88") == []
+    assert len(run_nested(p_std, None, None, "dark", inner_key="88")) == 1
+    assert run_nested(p_std, "tail", None, "other", inner_key="88") == []
+    assert len(run_nested(p_std, "tail", None, "dark", inner_key="88")) == 1
+    # Control: without its own direct key, a single-leaf nested item inherits its enclosing row ("88" -> row 0) and rejects row-1 "tail".
+    assert run_nested(p_std, "88", None, "tail") == []
+
+
+def test_r11_02_multi_cell_anchor_rejects_cross_page_continuation_while_exact_anchor_allows_it():
+    """R11-02: Under v13, cross-page table continuation is restricted strictly to exact single-cell anchors
+    on EVERY path (including `_item_support` ordinary quote lookup and `_continuation_context` pair lookup)."""
+    from dataclasses import replace
+    from kei_exp.kie.passages import Passage
+
+    cbox = (0.0, 0.0, 40.0, 12.0)
+    p1_text = "88\tdark\t7. Knife.\ntail\tother\t9."
+    p1_tbl = PageTable(
+        producer="docling", rows=2, columns=3,
+        cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="88", start=0, end=2, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="dark", start=3, end=7, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="7. Knife.", start=8, end=17, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c0", row=1, column=0, rowspan=1, colspan=1, text="tail", start=18, end=22, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c1", row=1, column=1, rowspan=1, colspan=1, text="other", start=23, end=28, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r1_c2", row=1, column=2, rowspan=1, colspan=1, text="9.", start=29, end=31, role="data", bbox_pt=cbox),
+        ),
+    )
+    p1 = Passage(id="p1_s0", page=1, index=0, text=p1_text, label="Table",
+                 bbox_pt=(0.0, 0.0, 200.0, 40.0), extent="block", table=p1_tbl)
+
+    nested_schema = {
+        "recordDescription": "Nested cross-page table record",
+        "schemaNodes": [{
+            "id": "items", "name": "items", "type": "array",
+            "children": [
+                {"id": "code", "name": "code", "type": "string"},
+                {"id": "parts", "name": "parts", "type": "array",
+                 "children": [{"id": "desc", "name": "description", "type": "verbatim-string"}]},
+            ],
+        }],
+    }
+
+    def run_two_page(p2_passage, inner_text, desc_val, *, outer_text=None):
+        raw_doc = replace(evidence(""), passages=(p1, p2_passage), page_count=2)
+        def _ask(system, user, reply_schema):
+            if system.startswith("You find where records begin"):
+                return {"places": [["L1", "record", "88"]], "begins_inside_record": False, "ends_inside_record": False}
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            return {"items": [{
+                "_item_text": outer_text, "code": None,
+                "parts": [{"_item_text": inner_text, "description": candidate(desc_val, desc_val)}],
+            }]}
+        res, _ = extract(raw_doc, _ask, schema=nested_schema, entry_version=13)
+        return [link for link in res["evidence"] if link["path"][-1] == "description"]
+
+    # Case 1 (R11-02): Page 2 starts with populated key "999" and blank col 1; multi-cell anchor "other 9." MUST NOT
+    # borrow "secret" from page 2 via `_item_support`!
+    p2_pop = Passage(
+        id="p2_s0", page=2, index=0, text="999\t\tsecret", label="Table",
+        bbox_pt=(0.0, 0.0, 200.0, 20.0), extent="block",
+        table=PageTable(producer="docling", rows=1, columns=3, cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="999", start=0, end=3, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="", start=4, end=4, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="secret", start=5, end=11, role="data", bbox_pt=cbox),
+        )),
+    )
+    assert run_two_page(p2_pop, "other 9.", "secret") == []
+
+    # Case 2 (Section 6 mutation killer + positive control): Page 2 has blank col 0 continuation "\taddon\tsecret".
+    # Multi-cell anchor "tail other" rejects joined "other addon" (kills removing `exact_single_cell`), while exact
+    # single-cell anchor "tail" accepts "other addon"!
+    p2_cont = Passage(
+        id="p2_s0", page=2, index=0, text="\taddon\tsecret", label="Table",
+        bbox_pt=(0.0, 0.0, 200.0, 20.0), extent="block",
+        table=PageTable(producer="docling", rows=1, columns=3, cells=(
+            TableCell(cell_id="r0_c0", row=0, column=0, rowspan=1, colspan=1, text="", start=0, end=0, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c1", row=0, column=1, rowspan=1, colspan=1, text="addon", start=1, end=6, role="data", bbox_pt=cbox),
+            TableCell(cell_id="r0_c2", row=0, column=2, rowspan=1, colspan=1, text="secret", start=7, end=13, role="data", bbox_pt=cbox),
+        )),
+    )
+    assert run_two_page(p2_cont, "tail other", "other addon") == []
+    assert len(run_two_page(p2_cont, "tail", "other addon")) == 1
+
+    # Case 3 (R12-01): Nested fallback with NO `_item_text` and a single leaf MUST inherit an enclosing multi-cell
+    # row descriptor ("tail other"), rejecting both same-page sibling ("dark") and cross-page ("secret") Evidence!
+    assert run_two_page(p2_pop, None, "secret", outer_text="tail other") == []
+    assert run_two_page(p2_pop, None, "dark", outer_text="tail other") == []
+    assert len(run_two_page(p2_pop, None, "other", outer_text="tail other")) == 1
+
+
+def test_r10_03_catalog_document_conflicts_restore_historical_leaf_and_stay_incomplete():
+    """R10-03: Catalog serializes document conflicts under `document.conflicts`; both live publication and
+    `publish_final()` normalize that shape, restoring historical conflicted leaves, preserving updated siblings,
+    and keeping the conflicted document field provisional and incomplete."""
+    from copy import deepcopy
+    from kei_exp.kie.extract import durable as durable_mod
+    from kei_exp.kie.extract.models import Router
+    from kei_exp.kie.extract.retained import publish_final, publish_values, record_identity
+    from tests.helpers.durable_double import DurableLeaseDouble
+
+    cat_doc_schema = {
+        "recordDescription": "Entry",
+        "schemaNodes": [
+            {"id": "s", "name": "site", "type": "string"},
+            {"id": "dt", "name": "title", "type": "object", "valueSource": "document", "children": [
+                {"id": "dc", "name": "caption", "type": "string"},
+                {"id": "ds", "name": "subtitle", "type": "string"},
+            ]},
+        ],
+    }
+    src = evidence("1. Hill\nTitle: Erster. Vol 2.", "Text " * 700, "Title: Zweiter. Vol 2.")
+    lease = DurableLeaseDouble(cat_doc_schema, strategy="catalog", entry_version=13)
+    sr = lease.state["source"]["sourceRevisionId"]
+    doc_rid = record_identity(sr, "document-fields")
+    # Gen 1 historical provisional document object with caption="Annual Report", subtitle=None.
+    snap1 = publish_values(
+        lease, {"title": {"caption": "Annual Report", "subtitle": None}},
+        "document-fields", complete=False, field_ids={"dt"},
+    )
+    # Gen 2 adopts Gen 1; Catalog reads conflicting caption across windows ("Erster" vs "Zweiter") and subtitle="Vol 2".
+    lease.state["selection"]["id"] = "sel-2"
+    lease.state["generation"] = 2
+    lease.attempt = "att-2"
+    lease.historical = {"manifest": {"coverage": {"snapshotId": snap1["id"], "reprocessValueIds": []}}, "snapshot": deepcopy(snap1)}
+    planner = durable_mod.CapturePlanner(lease)
+
+    def _ask(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            if "1. Hill" in user:
+                return {"places": [["L1", "record", "1."]], "begins_inside_record": False, "ends_inside_record": False}
+            return {"places": [], "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": []}
+        if "title" in reply_schema.get("properties", {}):
+            if "Erster" in user:
+                return {"title": {"caption": candidate("Erster", "Erster"), "subtitle": candidate("Vol 2", "Vol 2")}}
+            if "Zweiter" in user:
+                return {"title": {"caption": candidate("Zweiter", "Zweiter"), "subtitle": candidate("Vol 2", "Vol 2")}}
+            return {"title": {"caption": None, "subtitle": None}}
+        return {"site": candidate("Hill", "Hill")}
+
+    chat = Router(CountingChat(_ask), CountingChat(_ask), planner)
+    req = run.ExtractRequest(
+        schema=cat_doc_schema,
+        options={"strategy": "catalog", "unified": {"defaults": 12, "entry_version": 13, "input_tokens": 520, "output_tokens": 64}},
+    )
+    # Drive durable extraction through NeedsCall until completion.
+    from dataclasses import asdict
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.durable import NeedsCall
+    from kei_exp.kie.extract.unified import extract as unified_extract
+    for _ in range(30):
+        planner = durable_mod.CapturePlanner(lease)
+        chat = Router(CountingChat(_ask), CountingChat(_ask), planner)
+        try:
+            res = unified_extract(None, src, req, chat, counter=WordCounter())
+            break
+        except NeedsCall:
+            for unit in lease.units.values():
+                if unit["id"] not in planner.pending:
+                    continue
+                body = unit["input"]["request"]["body"]
+                out = _ask(body["system"], body["user"], body["schema"])
+                call = Call(body["stage"], body["record"], 10, 10, 0.0, "stop", True, None,
+                            10, 8192, body["max_tokens"])
+                lease.call("commit_output", unit["id"], unit["input"]["digest"],
+                           {"parsed": out, "calls": [asdict(call)]})
+    else:
+        raise AssertionError("Catalog extraction did not converge")
+
+    assert res["document"]["conflicts"]
+    # Live publication restored caption="Annual Report", kept subtitle="Vol 2", and left title provisional & incomplete!
+    live_title = next(v for v in lease.latest_snapshot["values"] if v["fieldId"] == "dt")
+    assert live_title["modelValue"] == {"caption": "Annual Report", "subtitle": "Vol 2"}
+    assert live_title["grounding"] == "provisional"
+    assert not lease.latest_snapshot["coverage"]["completedDocumentFields"].get(live_title["id"])
+
+    lease.state["recordScopes"] = dict(planner.scopes)
+    publish_final(lease, res)
+    final_title = next(v for v in lease.latest_snapshot["values"] if v["fieldId"] == "dt")
+    assert final_title["recordId"] == doc_rid
+    assert final_title["modelValue"] == {"caption": "Annual Report", "subtitle": "Vol 2"}
+    assert final_title["grounding"] == "provisional"
+    assert not lease.latest_snapshot["coverage"]["completedDocumentFields"].get(final_title["id"])

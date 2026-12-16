@@ -239,6 +239,69 @@
         "reading": "unknown"
       },
       "accepted": false
+    },
+    {
+      "id": "batches-version-one",
+      "input": {
+        "batches_version": 1
+      },
+      "accepted": true,
+      "canonical": {
+        "context": "full",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding": "semantic",
+        "batches_version": 1
+      }
+    },
+    {
+      "id": "batches-version-two",
+      "input": {
+        "batches_version": 2
+      },
+      "accepted": true,
+      "canonical": {
+        "context": "full",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding": "semantic",
+        "batches_version": 2
+      }
+    },
+    {
+      "id": "unknown-batches-version",
+      "input": {
+        "batches_version": 3
+      },
+      "accepted": false
+    },
+    {
+      "id": "null-batches-version",
+      "input": {
+        "batches_version": null
+      },
+      "accepted": false
+    },
+    {
+      "id": "bool-true-batches-version",
+      "input": {
+        "batches_version": true
+      },
+      "accepted": false
+    },
+    {
+      "id": "bool-false-batches-version",
+      "input": {
+        "batches_version": false
+      },
+      "accepted": false
+    },
+    {
+      "id": "string-batches-version",
+      "input": {
+        "batches_version": "2"
+      },
+      "accepted": false
     }
   ],
   "inventory": {

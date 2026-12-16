@@ -282,3 +282,112 @@ def test_shared_single_role_requires_distinct_candidates_and_a_source_for_the_ti
     assert {(link.path[-1], link.page) for link in links} == {("title", 1), ("venue", 2)}
     assert {(i.code, i.path[-1]) for i in issues} == {("ambiguous_scalar", "chair"), ("ambiguous_scalar", "office")}
     assert all("p2_s0[" in i.detail for i in issues)
+
+
+def test_exact_single_block_and_cell_substrings_over_anchor_limit_are_accepted():
+    from kei_exp.kie.extract.source_batch import ANCHOR_LIMIT
+    from tests.test_extraction_rendering import table_passage
+
+    long_title = "Long verbatim archival title " + ("word " * 25)
+    assert len(long_title) > ANCHOR_LIMIT
+    doc = evidence(passages([f"Title: {long_title} trailing", "Second block"]))
+    tools = SourceTools(doc)
+    # Legacy pointer policy (default allow_long_literal=False) keeps enforcing ANCHOR_LIMIT on replay.
+    with pytest.raises(ValueError, match="short boundary anchors"):
+        select_pointer(f"@1|{long_title}", tools, (), raw=True)
+    with pytest.raises(ValueError):
+        select_pointer(f"@1..2|{long_title}", tools, (), raw=True)
+
+    # Article v2 policy (allow_long_literal=True) accepts unique exact single-block/cell substrings > ANCHOR_LIMIT.
+    selected = select_pointer(f"@1|{long_title}", tools, (), raw=True, allow_long_literal=True)
+    assert selected["value"] == long_title
+    assert select_pointer(f"@1..2|{long_title}", tools, (), raw=True, allow_long_literal=True)["value"] == long_title
+    piped_text = "Archival | section | entry " + ("detail " * 20)
+    assert len(piped_text) > ANCHOR_LIMIT
+    tools_piped = SourceTools(evidence(passages([f"Prefix {piped_text} suffix", "Second block"])))
+    assert select_pointer(
+        f"@1..2|{piped_text}", tools_piped, (), raw=True, allow_long_literal=True
+    )["value"] == piped_text
+
+    # Valid multi-block boundary anchors MUST take precedence over single-block literal recovery in both raw modes.
+    tools_bounds = SourceTools(evidence(passages(["BEGIN a", "BEGIN|END", "z END"])))
+    for raw in (True, False):
+        for allow_long in (False, True):
+            got = select_pointer("@1..3|BEGIN|END", tools_bounds, (), raw=raw, allow_long_literal=allow_long)
+            assert got["raw"] == ["BEGIN a", "BEGIN|END", "z END"]
+
+    # Ambiguous multi-block boundary anchors MUST propagate and never fall back to an inner literal,
+    # even when the opposite endpoint anchor is absent or occurrences overlap.
+    for blocks, pointer in (
+        (["BEGIN a BEGIN", "BEGIN|END", "z END"], "@1..3|BEGIN|END"),
+        (["BEGIN a", "BEGIN|END", "END z END"], "@1..3|BEGIN|END"),
+        (["BEGIN BEGIN", "BEGIN|END", "absent"], "@1..3|BEGIN|END"),
+        (["absent", "BEGIN|END", "END END"], "@1..3|BEGIN|END"),
+        (["AAA", "AA|END", "absent"], "@1..3|AA|END"),
+    ):
+        tools_ambig = SourceTools(evidence(passages(blocks)))
+        for raw in (True, False):
+            with pytest.raises(ValueError, match="absent or ambiguous"):
+                select_pointer(pointer, tools_ambig, (), raw=raw, allow_long_literal=True)
+
+    # End-to-end dispatch: ambiguous multi-block anchor supplies no value and no Evidence.
+    from kei_exp.kie.extract import run
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.models import Router
+
+    class _Instruct(CountingChat, OpenAIChat):
+        pass
+
+    for blocks in (["BEGIN a BEGIN", "BEGIN|END", "z END"], ["BEGIN BEGIN", "BEGIN|END", "absent"]):
+        ambig_doc = evidence(passages(blocks))
+        ambig_schema = {"recordDescription": "Doc", "schemaNodes": [{"id": "t", "name": "title", "type": "verbatim-string"}]}
+        ambig_res = run.dispatch(
+            None, ambig_doc, run.ExtractRequest(schema=ambig_schema, options={"strategy": "article"}),
+            Router(_Instruct(lambda *_: {"title": "@1..3|BEGIN|END"}), _Instruct(lambda *_: {})),
+            counter={"fields": WordCounter(), "reasoning": WordCounter()},
+        )
+        assert ambig_res["records"] == [{"title": None}]
+        assert ambig_res["evidence"] == []
+
+    # Range-integrity failures (withheld gap, uncertain reading order, unreadable passage, table in range) must propagate.
+    p1 = passages(["Alpha"])[0]
+    p2_withheld = passages(["Withheld"], page=2)[0]
+    p3 = passages(["Beta"], page=3)[0]
+    gap_doc = replace(evidence([p1, p3]), withheld=(p2_withheld,), page_count=3)
+    with pytest.raises(ValueError, match="missing or uncertain reading order|skips a whole intervening page"):
+        select_pointer("@1..2|Alpha", SourceTools(gap_doc), (), raw=True, allow_long_literal=True)
+    order_doc = replace(evidence(passages(["Alpha", "Beta"])), order_issues=("uncertain reading order",))
+    with pytest.raises(ValueError, match="missing or uncertain reading order"):
+        select_pointer("@1..2|Alpha", SourceTools(order_doc), (), raw=True, allow_long_literal=True)
+    unreadable_doc = evidence([p1, replace(passages(["Beta"])[0], id="p1_s1", index=1, status="unreadable")])
+    with pytest.raises(ValueError, match="unreadable"):
+        select_pointer("@1..2|Alpha", SourceTools(unreadable_doc), (), raw=True, allow_long_literal=True)
+    table_range_doc = evidence([p1, replace(table_passage(), id="p1_s1", index=1)])
+    with pytest.raises(ValueError, match="canonical cell|table"):
+        select_pointer("@1..2|Alpha", SourceTools(table_range_doc), (), raw=True, allow_long_literal=True)
+
+    table = table_passage()
+    long_cell = "Detailed cell text " + ("token " * 20)
+    assert len(long_cell) > ANCHOR_LIMIT
+    old_cell = table.table.cells[0]
+    new_text = table.text.replace(old_cell.text, long_cell, 1)
+    delta = len(long_cell) - len(old_cell.text)
+    new_cells = [old_cell.model_copy(update={"text": long_cell, "end": old_cell.start + len(long_cell)})]
+    for c in table.table.cells[1:]:
+        new_cells.append(c.model_copy(update={"start": c.start + delta, "end": c.end + delta}))
+    table2 = replace(table, text=new_text, table=table.table.model_copy(update={"cells": new_cells}))
+    tools_tbl = SourceTools(evidence([table2]))
+    with pytest.raises(ValueError, match="short boundary anchors"):
+        select_pointer(f"@1/{old_cell.cell_id}|{long_cell}", tools_tbl, (), raw=True)
+    selected_cell = select_pointer(
+        f"@1/{old_cell.cell_id}|{long_cell}", tools_tbl, (), raw=True, allow_long_literal=True
+    )
+    assert selected_cell["value"] == long_cell and selected_cell["cell"].cell_id == old_cell.cell_id
+
+    # Boundary anchors (prefix|suffix) and multi-block spans still enforce ANCHOR_LIMIT.
+    with pytest.raises(ValueError, match="short boundary anchors"):
+        select_pointer(f"@1|{long_title}|trailing", tools, (), raw=True, allow_long_literal=True)
+    with pytest.raises(ValueError, match="short boundary anchors"):
+        select_pointer(f"@1..2|{long_title}|Second", tools, (), raw=True, allow_long_literal=True)
+    with pytest.raises(ValueError, match="short boundary anchors"):
+        select_pointer(f"@1|{'absent ' * 20}", tools, (), raw=True, allow_long_literal=True)

@@ -1,6 +1,6 @@
 import { schemaPathNames, type SchemaNode } from "extraction/schema";
 import { originPages } from "extraction/value-disagreement";
-import { createFieldRegistry, decisionWords, durableRecords, exportedValue, type DurableExportValue, type FieldRegistry } from "./durable.js";
+import { createFieldRegistry, decisionWords, durableRecords, exportedValue, isRetiredNativePlaceholder, type DurableExportValue, type FieldRegistry } from "./durable.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -72,7 +72,8 @@ export function durableJsonResults(values: readonly DurableExportValue[], regist
   const shared = nodes.filter((node) => node.valueSource);
   const byRecord = new Map<string, Map<string, unknown>>();
   const documentFields = new Map<string, unknown>();
-  for (const value of values) {
+  const activeValues = values.filter((value) => !isRetiredNativePlaceholder(value));
+  for (const value of activeValues) {
     const column = registry.column(value.node).name;
     const exported = exportedValue(value);
     const shaped = structuredValue(value.node, exported);
@@ -82,11 +83,11 @@ export function durableJsonResults(values: readonly DurableExportValue[], regist
     byRecord.set(value.recordId, fields);
   }
   // The records' order is the spreadsheet's: the order the run found them.
-  const order = durableRecords(values, registry).map((record) => record.recordId).filter((id) => byRecord.has(id));
+  const order = durableRecords(activeValues, registry).map((record) => record.recordId).filter((id) => byRecord.has(id));
   const records = order.map((id) => Object.fromEntries(own.map((node) => [node.name, byRecord.get(id)!.get(node.name) ?? null])));
   const recordIndex = new Map(order.map((id, index) => [id, index]));
   const fieldOrder = new Map(nodes.map((node, index) => [node.name, index]));
-  const disagreements: JsonDisagreement[] = values
+  const disagreements: JsonDisagreement[] = activeValues
     .flatMap((value) => {
       if (!value.disagreement?.length) return [];
       const field = registry.column(value.node).name;
