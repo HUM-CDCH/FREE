@@ -24,6 +24,8 @@ const {
   default: Connections,
   CodexAuthSection,
   NewConnection,
+  RoleAssignmentsSection,
+  SavedConnectionsSection,
   canSubmitConnection,
   cancelCodexLoginFlow,
   codexCatalogMessage,
@@ -638,6 +640,190 @@ test('SetupWizard: defaults, download queue planning, retry filtering, and Step 
     }),
   )
   assert.match(step2Ready, />Done</)
+})
+
+test('SetupWizard R3: multi-step Easy setup covers Step 1 (Codex, OpenAI, OpenAI-compatible, saved connections), Step 2 Back/Surya 2, and downloading auto-step', () => {
+  // Shared sections render nothing when there are no saved connections.
+  assert.equal(renderWithSession(React.createElement(RoleAssignmentsSection)), '')
+  assert.equal(renderWithSession(React.createElement(SavedConnectionsSection)), '')
+
+  // Default Step 1 ('account') when not downloading.
+  const defaultStep1 = renderWithSession(
+    React.createElement(SetupWizard, {
+      onClose: () => {},
+      initialProvider: 'codex-cli',
+      initialCatalog: { phase: 'done', result: { status: 'unauthenticated', models: [] } },
+      initialAuth: { state: 'unauthenticated' },
+    }),
+  )
+  assert.match(defaultStep1, /aria-label="Easy setup"/)
+  assert.match(defaultStep1, /<h2[^>]*>Easy setup<\/h2>/)
+  assert.match(defaultStep1, /Step 1 of 2 · Account &amp; AI model/)
+  assert.match(defaultStep1, /aria-current="step"[^>]*><span[^>]*>1\. Account &amp; AI model/)
+  assert.match(defaultStep1, /<select[^>]*name="provider"/)
+  assert.match(defaultStep1, /<option[^>]*value="codex-cli"[^>]*>Codex CLI<\/option>/)
+  assert.match(defaultStep1, /<option[^>]*value="openai"[^>]*>OpenAI<\/option>/)
+  assert.match(defaultStep1, /<option[^>]*value="openai-compatible"[^>]*>OpenAI compatible<\/option>/)
+  assert.match(defaultStep1, /<button[^>]*type="button"[^>]*>Sign in with Codex<\/button>/)
+  assert.match(defaultStep1, /<button[^>]*type="submit"[^>]*disabled=""[^>]*>Save connection<\/button>/)
+  assert.match(defaultStep1, /Save a connection above, or choose Skip for now to configure models later\./)
+  assert.match(defaultStep1, /<button[^>]*type="button"[^>]*>Skip for now<\/button>/)
+  assert.match(defaultStep1, /<button[^>]*type="button"[^>]*disabled=""[^>]*>Continue<\/button>/)
+  assert.doesNotMatch(defaultStep1, /Layout Detection — Heron-101/)
+
+  // Step 1 with OpenAI API key provider.
+  const step1OpenAI = renderWithSession(
+    React.createElement(SetupWizard, {
+      onClose: () => {},
+      initialProvider: 'openai',
+    }),
+  )
+  assert.match(step1OpenAI, /https:\/\/api\.openai\.com\/v1\/chat\/completions/)
+  assert.match(step1OpenAI, /<input[^>]*name="model"/)
+  assert.match(step1OpenAI, /<input[^>]*required=""[^>]*name="key"/)
+  assert.match(step1OpenAI, /Remember in system keychain/)
+  assert.doesNotMatch(step1OpenAI, /<button[^>]*type="submit"[^>]*disabled=""[^>]*>Save connection<\/button>/)
+
+  // Step 1 with OpenAI-compatible provider.
+  const step1Compat = renderWithSession(
+    React.createElement(SetupWizard, {
+      onClose: () => {},
+      initialProvider: 'openai-compatible',
+    }),
+  )
+  assert.match(step1Compat, /Base URL/)
+  assert.match(step1Compat, /<input[^>]*type="url"[^>]*name="url"/)
+  assert.match(step1Compat, /API key \(optional\)/)
+  assert.match(step1Compat, /Remember in system keychain/)
+
+  // Step 1 with Codex authenticated + ready catalog inside wizard.
+  const readyCatalog: CodexCatalogResult = {
+    status: 'ready',
+    models: [{ id: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', isDefault: true }],
+  }
+  const step1CodexReady = renderWithSession(
+    React.createElement(SetupWizard, {
+      onClose: () => {},
+      initialProvider: 'codex-cli',
+      initialCatalog: { phase: 'done', result: readyCatalog },
+      initialModel: 'gpt-5.2-codex',
+    }),
+  )
+  assert.match(step1CodexReady, /Signed in to Codex \(ChatGPT\/OpenAI\)/)
+  assert.match(step1CodexReady, /GPT-5\.2 Codex \(gpt-5\.2-codex\)/)
+  assert.doesNotMatch(step1CodexReady, /<button[^>]*type="submit"[^>]*disabled=""[^>]*>Save connection<\/button>/)
+
+  // Reopening wizard when connections already exist shows shared role & saved connections sections and enables Continue.
+  const existingWorkspace = makeWorkspace({
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', wizardNeeded: false },
+    connections: [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        provider: 'codex-cli',
+        model: 'gpt-5.2-codex',
+        baseUrl: 'codex://local',
+        credential: 'none',
+        contextTokens: 128000,
+        maxTokens: 8192,
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        provider: 'openai',
+        model: 'gpt-5',
+        baseUrl: 'https://api.openai.com/v1',
+        credential: 'remembered',
+        contextTokens: 128000,
+        maxTokens: 8192,
+      },
+      {
+        id: '33333333-3333-4333-8333-333333333333',
+        provider: 'openai-compatible',
+        model: 'local-llm',
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        credential: 'session',
+        contextTokens: 32768,
+        maxTokens: 8192,
+      },
+    ],
+    sessionMissing: ['33333333-3333-4333-8333-333333333333'],
+    roles: {
+      chat: undefined,
+      schema: undefined,
+      extract: {
+        id: '11111111-1111-4111-8111-111111111111',
+        provider: 'codex-cli',
+        model: 'gpt-5.2-codex',
+        baseUrl: 'codex://local',
+        credential: 'none',
+        contextTokens: 128000,
+        maxTokens: 8192,
+      },
+    },
+  })
+  const reopenedStep1 = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {} }),
+    existingWorkspace,
+  )
+  assert.match(reopenedStep1, /Add another connection/)
+  assert.match(reopenedStep1, /Models for new work/)
+  assert.match(reopenedStep1, /Saved connections/)
+  assert.match(reopenedStep1, /1 · Codex CLI · gpt-5\.2-codex/)
+  assert.match(reopenedStep1, /2 · OpenAI · gpt-5/)
+  assert.match(reopenedStep1, /3 · OpenAI compatible · local-llm/)
+  assert.match(reopenedStep1, /Use for all/)
+  assert.match(reopenedStep1, /Test connection/)
+  assert.match(reopenedStep1, /Forget/)
+  assert.match(reopenedStep1, /Restore session/)
+  assert.doesNotMatch(reopenedStep1, /Save a connection above, or choose Skip for now to configure models later\./)
+  assert.doesNotMatch(reopenedStep1, /<button[^>]*type="button"[^>]*disabled=""[^>]*>Continue<\/button>/)
+  assert.match(reopenedStep1, /<button[^>]*type="button"[^>]*>Continue<\/button>/)
+
+  // Step 2 ('select') shows step heading, Back button, PDF models, Surya 2, CUDA, Skip for now, Download selected.
+  const step2Select = renderWithSession(
+    React.createElement(SetupWizard, {
+      onClose: () => {},
+      initialStep: 'select',
+    }),
+    makeWorkspace({
+      modelInventory: makeInventory({ cuda: { installed: false } }),
+      cuda: { repo: 'free/cuda-runtime', revision: 'a'.repeat(40), size: 100_000_000, expanded: 250_000_000, installed: false },
+    }),
+  )
+  assert.match(step2Select, /Step 2 of 2 · PDF parsing models/)
+  assert.match(step2Select, /aria-current="step"[^>]*><span[^>]*>2\. PDF parsing models/)
+  assert.match(step2Select, /<button[^>]*type="button"[^>]*>Back<\/button>/)
+  assert.match(step2Select, /Layout Detection — Heron-101/)
+  assert.match(step2Select, /OCR — Surya 2/)
+  assert.match(step2Select, /OCR — Granite Docling v2 2B/)
+  assert.match(step2Select, /NVIDIA GPU Acceleration \(CUDA\)/)
+  assert.match(step2Select, /<button[^>]*type="button"[^>]*>Skip for now<\/button>/)
+  assert.match(step2Select, /<button[^>]*type="button"[^>]*>Download selected<\/button>/)
+
+  const step2Busy = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'select' }),
+    makeWorkspace(),
+    'Saving preferences…',
+  )
+  assert.match(step2Busy, /<button[^>]*disabled=""[^>]*>Back</)
+
+  // Default step automatically opens to 'progress' when a download is active.
+  const autoProgress = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {} }),
+    makeWorkspace({
+      preparation: {
+        kind: 'surya',
+        state: 'downloading',
+        bytes: 50,
+        total: 100,
+        overallBytes: 50,
+        overallTotal: 100,
+        queue: [{ kind: 'surya', state: 'downloading', bytes: 50, total: 100 }],
+      },
+    }),
+  )
+  assert.match(autoProgress, /Step 2 of 2 · PDF parsing models/)
+  assert.match(autoProgress, /Overall progress/)
+  assert.match(autoProgress, />Cancel</)
 })
 
 test('Models: renders all cards, statuses, active OCR selector, confirmation, verify, remove, and wizard launch', () => {

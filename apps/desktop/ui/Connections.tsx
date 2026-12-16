@@ -383,7 +383,7 @@ export function NewConnection({
   submitLabel = 'Save connection',
   onSaved,
 }: NewConnectionProps = {}) {
-  const { work } = useSession()
+  const { busy, work } = useSession()
   const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
   const [ring, setRing] = useState('checking'), [attempt, retry] = useState(0)
   const [codexState, setCodexState] = useState<CodexCatalogState>(initialCatalog)
@@ -715,82 +715,98 @@ export function NewConnection({
         </div>}
       </div>}
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="submit" variant="positive" disabled={!submitEnabled}>{submitLabel}</Button>
+      <Button type="submit" variant="positive" disabled={!submitEnabled || !!busy}>{submitLabel}</Button>
       <p>Saving sets this model for new extractions.</p>
     </div>
   </form>
 }
 
-export default function Connections() {
-  const { data: { connections, roles: assigned, sessionMissing }, work } = useSession()
-  const [removing, setRemoving] = useState('')
+export function RoleAssignmentsSection() {
+  const { data: { connections, roles: assigned }, busy, work } = useSession()
+  if (!connections.length) return null
   const assign = (changes: Partial<Record<Role, string | null>>) =>
     work('Updating models…', () => call('assign', changes))
+  return (
+    <section className="space-y-2 border-t border-line pt-3">
+      <h3 className="text-content font-bold text-ink">Models for new work</h3>
+      <div className="grid gap-2.5 sm:grid-cols-3">
+        {(Object.keys(roles) as Role[]).map(role => <ConnectionField key={role} label={roles[role]}>
+          <select className={FIELD_CLASS} aria-label={roles[role]} value={assigned[role]?.id ?? ''}
+            disabled={!!busy}
+            onChange={event => assign({ [role]: event.target.value || null })}>
+            <option value="">None</option>
+            {connections.map((t, i) => t.credential !== 'forgotten' &&
+              <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
+          </select>
+        </ConnectionField>)}
+      </div>
+      <p>Existing runs keep their original settings.</p>
+    </section>
+  )
+}
+
+export function SavedConnectionsSection() {
+  const { data: { connections, sessionMissing }, busy, work } = useSession()
+  const [removing, setRemoving] = useState('')
+  if (!connections.length) return null
+  const assign = (changes: Partial<Record<Role, string | null>>) =>
+    work('Updating models…', () => call('assign', changes))
+  return (
+    <section className="space-y-2 border-t border-line pt-3">
+      <h3 className="text-content font-bold text-ink">Saved connections</h3>
+      <p>Testing sends “Title: Atlante” and a JSON schema with a random code. FREE saves and reads back the result in memory. PDFs stay on this device.</p>
+      {connections.map((target, i) => {
+        const { id, model, baseUrl, provider, credential } = target
+        const missing = credential === 'session' && sessionMissing.includes(id)
+        const identity = JSON.stringify([id, provider, model, baseUrl])
+        return <section key={identity} className="space-y-2 rounded-xl border border-line bg-surface p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-bold text-ink">{i + 1} · {providers[provider]} · {model}</h4>
+            <Pill tone={missing || credential === 'forgotten' ? 'stale' : 'neutral'}>
+              {missing ? 'Session key missing' : credentials[credential]}
+            </Pill>
+          </div>
+          <p className="font-mono">{baseUrl}{provider === 'codex-cli' ? ' · ChatGPT account' : '/chat/completions'}</p>
+          {missing && removing !== identity && <form className="flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={event => {
+            event.preventDefault()
+            const apiKey = new FormData(event.currentTarget).get('sessionKey')
+            event.currentTarget.reset()
+            void work('Restoring session…', async () => {
+              await call('reauthorize', { target, apiKey })
+              return 'The key is available for this session.'
+            })
+          }}>
+            <ConnectionField label={'Session key for ' + model}>
+              <input {...keyProps} name="sessionKey" data-1p-ignore required disabled={!!busy} />
+            </ConnectionField>
+            <Button type="submit" disabled={!!busy}>Restore session</Button>
+          </form>}
+          <div className="flex flex-wrap items-center gap-2">
+            {removing === identity ? <>
+              <p>{credential === 'none' ? 'Remove this connection?' : 'Remove this connection and its key?'}</p>
+              <Button type="button" disabled={!!busy} onClick={() => setRemoving('')}>Cancel</Button>
+              <Button type="button" variant="danger" disabled={!!busy} onClick={() => work('Removing connection…', () => call('forget', { id }))}>Confirm removal</Button>
+            </> : <>
+              {credential !== 'forgotten' && <>
+                <Button type="button" disabled={!!busy} onClick={() => assign({ chat: id, schema: id, extract: id })}>Use for all</Button>
+                <Button type="button" disabled={missing || !!busy} onClick={() => work('Testing connection…', async () => {
+                  await call('probe', { id })
+                  return 'Connection tested successfully with ' + model + '.'
+                })}>Test connection</Button>
+              </>}
+              <Button type="button" variant="outline-danger" className="ml-auto" disabled={!!busy} onClick={() => setRemoving(identity)}>Forget</Button>
+            </>}
+          </div>
+        </section>
+      })}
+    </section>
+  )
+}
+
+export default function Connections() {
   return <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
     <NewConnection />
-    {!!connections.length && <>
-      <section className="space-y-2 border-t border-line pt-3">
-        <h3 className="text-content font-bold text-ink">Models for new work</h3>
-        <div className="grid gap-2.5 sm:grid-cols-3">
-          {(Object.keys(roles) as Role[]).map(role => <ConnectionField key={role} label={roles[role]}>
-            <select className={FIELD_CLASS} aria-label={roles[role]} value={assigned[role]?.id ?? ''}
-              onChange={event => assign({ [role]: event.target.value || null })}>
-              <option value="">None</option>
-              {connections.map((t, i) => t.credential !== 'forgotten' &&
-                <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
-            </select>
-          </ConnectionField>)}
-        </div>
-        <p>Existing runs keep their original settings.</p>
-      </section>
-      <section className="space-y-2 border-t border-line pt-3">
-        <h3 className="text-content font-bold text-ink">Saved connections</h3>
-        <p>Testing sends “Title: Atlante” and a JSON schema with a random code. FREE saves and reads back the result in memory. PDFs stay on this device.</p>
-        {connections.map((target, i) => {
-          const { id, model, baseUrl, provider, credential } = target
-          const missing = credential === 'session' && sessionMissing.includes(id)
-          const identity = JSON.stringify([id, provider, model, baseUrl])
-          return <section key={identity} className="space-y-2 rounded-xl border border-line bg-surface p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h4 className="font-bold text-ink">{i + 1} · {providers[provider]} · {model}</h4>
-              <Pill tone={missing || credential === 'forgotten' ? 'stale' : 'neutral'}>
-                {missing ? 'Session key missing' : credentials[credential]}
-              </Pill>
-            </div>
-            <p className="font-mono">{baseUrl}{provider === 'codex-cli' ? ' · ChatGPT account' : '/chat/completions'}</p>
-            {missing && removing !== identity && <form className="flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={event => {
-              event.preventDefault()
-              const apiKey = new FormData(event.currentTarget).get('sessionKey')
-              event.currentTarget.reset()
-              void work('Restoring session…', async () => {
-                await call('reauthorize', { target, apiKey })
-                return 'The key is available for this session.'
-              })
-            }}>
-              <ConnectionField label={'Session key for ' + model}>
-                <input {...keyProps} name="sessionKey" data-1p-ignore required />
-              </ConnectionField>
-              <Button type="submit">Restore session</Button>
-            </form>}
-            <div className="flex flex-wrap items-center gap-2">
-              {removing === identity ? <>
-                <p>{credential === 'none' ? 'Remove this connection?' : 'Remove this connection and its key?'}</p>
-                <Button type="button" onClick={() => setRemoving('')}>Cancel</Button>
-                <Button type="button" variant="danger" onClick={() => work('Removing connection…', () => call('forget', { id }))}>Confirm removal</Button>
-              </> : <>
-                {credential !== 'forgotten' && <>
-                  <Button type="button" onClick={() => assign({ chat: id, schema: id, extract: id })}>Use for all</Button>
-                  <Button type="button" disabled={missing} onClick={() => work('Testing connection…', async () => {
-                    await call('probe', { id })
-                    return 'Connection tested successfully with ' + model + '.'
-                  })}>Test connection</Button>
-                </>}
-                <Button type="button" variant="outline-danger" className="ml-auto" onClick={() => setRemoving(identity)}>Forget</Button>
-              </>}
-            </div>
-          </section>
-        })}
-      </section>
-    </>}
+    <RoleAssignmentsSection />
+    <SavedConnectionsSection />
   </div>
 }

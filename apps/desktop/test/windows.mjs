@@ -169,8 +169,10 @@ async function boot(offline = false, recovery = false) {
   })
   await button(recovery ? 'Restore from backup' : 'Local archive').waitFor()
   if (!recovery) {
-    const wizard = page.getByRole('dialog', { name: 'Easy setup: PDF parsing models', exact: true })
+    const wizard = page.getByRole('dialog', { name: 'Easy setup', exact: true })
     if (await wizard.isVisible().catch(() => false)) {
+      await wizard.getByRole('button', { name: 'Skip for now', exact: true }).click()
+      await wizard.getByRole('heading', { name: 'Step 2 of 2 · PDF parsing models', exact: true }).waitFor()
       await wizard.getByRole('button', { name: 'Skip for now', exact: true }).click()
       await wizard.waitFor({ state: 'hidden' })
     }

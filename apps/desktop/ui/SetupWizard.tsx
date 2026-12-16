@@ -1,12 +1,20 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button, ModalDialog, Panel, Pill } from '../../studio/src/ui'
+import type { Spec } from '../src/connections.ts'
 import { OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
+import {
+  NewConnection,
+  RoleAssignmentsSection,
+  SavedConnectionsSection,
+  type CodexAuthStatus,
+  type CodexCatalogState,
+} from './Connections.tsx'
 import { call } from './native.ts'
 import { useSession } from './session.ts'
 
-export type WizardStep = 'select' | 'progress'
+export type WizardStep = 'account' | 'select' | 'progress'
 export type WizardSelection = Record<ComponentKind, boolean>
 export type DownloadItem = { kind: ComponentKind; revision: string }
 
@@ -192,6 +200,10 @@ type SetupWizardProps = {
   initialSelected?: Partial<WizardSelection>
   initialOcrModel?: OcrModel
   initialStarting?: boolean
+  initialProvider?: Spec['provider']
+  initialCatalog?: CodexCatalogState
+  initialModel?: string
+  initialAuth?: CodexAuthStatus
 }
 
 export default function SetupWizard({
@@ -200,14 +212,26 @@ export default function SetupWizard({
   initialSelected,
   initialOcrModel,
   initialStarting = false,
+  initialProvider,
+  initialCatalog,
+  initialModel,
+  initialAuth,
 }: SetupWizardProps) {
   const { data, busy, error, notice, work } = useSession()
-  const { preparation, cuda, preferences } = data
+  const { preparation, cuda, preferences, connections } = data
   const inventory = data.modelInventory.length ? data.modelInventory : fallbackInventory(cuda)
 
   const [step, setStep] = useState<WizardStep>(
-    initialStep ?? (preparation?.state === 'downloading' ? 'progress' : 'select'),
+    initialStep ?? (preparation?.state === 'downloading' ? 'progress' : 'account'),
   )
+  const stepHeadingRef = useRef<HTMLHeadingElement>(null)
+  const prevStepRef = useRef<WizardStep>(step)
+  useEffect(() => {
+    if (prevStepRef.current !== step) {
+      prevStepRef.current = step
+      stepHeadingRef.current?.focus()
+    }
+  }, [step])
   const [selected, setSelected] = useState<WizardSelection>(() => ({
     ...initialWizardSelection(inventory, preferences.ocrModel),
     ...initialSelected,
@@ -255,6 +279,15 @@ export default function SetupWizard({
     if (ok) onClose()
   }
 
+  function dismissWizard() {
+    if (dismissDisabled) return
+    if (!preferences.setupWizard.completed && !preferences.setupWizard.skipped) {
+      void skipWizard()
+      return
+    }
+    onClose()
+  }
+
   async function startDownload() {
     if (!itemsToDownload.length) {
       const ok = await work('Saving preferences…', async () => {
@@ -299,18 +332,20 @@ export default function SetupWizard({
     if (!ok) setPendingRefreshFrom(undefined)
   }
 
+  const isAccountStep = step === 'account'
+
   return (
     <ModalDialog
-      ariaLabel="Easy setup: PDF parsing models"
-      onDismiss={onClose}
+      ariaLabel="Easy setup"
+      onDismiss={dismissWizard}
       dismissDisabled={dismissDisabled}
-      className="m-auto w-[min(94vw,40rem)] overflow-hidden rounded-card border border-line bg-surface text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
+      className="m-auto w-[min(94vw,44rem)] overflow-hidden rounded-card border border-line bg-surface text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
     >
       <Panel
         className="max-h-[90dvh]"
         header={<>
-          <h2 className="text-content font-semibold">Easy setup: PDF parsing models</h2>
-          <Button disabled={dismissDisabled} onClick={onClose}>Close</Button>
+          <h2 className="text-content font-semibold">Easy setup</h2>
+          <Button type="button" disabled={dismissDisabled} onClick={dismissWizard}>Close</Button>
         </>}
         footer={(busy || error || notice) && (
           <p className={`text-secondary ${error ? 'text-danger' : 'text-ink-muted'}`} role={error ? 'alert' : 'status'}>
@@ -318,171 +353,239 @@ export default function SetupWizard({
           </p>
         )}
       >
-        {step === 'select' ? (
-          <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
-            <p>
-              Choose which local PDF parsing models to download. You can also manage, verify, or remove models later in PDF models.
-            </p>
-            <div className="space-y-2.5">
-              {WIZARD_ORDER.map(kind => {
-                const inv = inventory.find(entry => entry.kind === kind)
-                if (!inv) return null
-                const meta = CARD_META[kind]
-                const statusLabel = inv.installed
-                  ? 'Installed'
-                  : inv.partialBytes > 0
-                    ? `Partial (${formatBytes(inv.partialBytes)})`
-                    : 'Not installed'
-                const statusTone = inv.installed ? 'success' : inv.partialBytes > 0 ? 'stale' : 'neutral'
-                return (
-                  <label
-                    key={kind}
-                    className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-3 hover:border-line-strong"
-                  >
-                    <input
-                      type="checkbox"
-                      className="mt-1 accent-accent"
-                      checked={selected[kind]}
-                      disabled={!!busy}
-                      onChange={event => setSelected(prev => ({ ...prev, [kind]: event.target.checked }))}
-                    />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-secondary font-bold text-ink">{meta.title}</span>
-                        <Pill tone="accent">{meta.role}</Pill>
-                        <Pill>{formatBytes(inv.size)}</Pill>
-                        <Pill tone={statusTone}>{statusLabel}</Pill>
-                      </div>
-                      <p>{meta.description}</p>
-                      {inv.expanded && (
-                        <p>Requires {formatBytes(inv.size)} to download and {formatBytes(inv.expanded)} installed.</p>
-                      )}
-                    </div>
-                  </label>
-                )
-              })}
-            </div>
+        <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
+          <nav aria-label="Setup steps" className="border-b border-line pb-3">
+            <ol className="flex flex-wrap items-center gap-2 text-compact">
+              <li aria-current={isAccountStep ? 'step' : undefined}>
+                <Pill tone={isAccountStep ? 'accent' : 'success'}>
+                  1. Account &amp; AI model
+                </Pill>
+              </li>
+              <li aria-hidden="true" className="text-ink-muted">→</li>
+              <li aria-current={!isAccountStep ? 'step' : undefined}>
+                <Pill tone={!isAccountStep ? 'accent' : 'neutral'}>
+                  2. PDF parsing models
+                </Pill>
+              </li>
+            </ol>
+            <h3 ref={stepHeadingRef} tabIndex={-1} className="mt-2 text-secondary font-bold text-ink focus:outline-none">
+              {isAccountStep ? 'Step 1 of 2 · Account & AI model' : 'Step 2 of 2 · PDF parsing models'}
+            </h3>
+          </nav>
 
-            {showOcrPicker && (
-              <div className="rounded-xl border border-line bg-surface-muted p-3">
-                <label className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-ink">Default OCR engine</span>
-                  <select
-                    aria-label="Default OCR engine"
-                    className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
-                    value={ocrChoice}
-                    disabled={!!busy}
-                    onChange={event => setOcrChoice(event.target.value as OcrModel)}
-                  >
-                    {OCR_MODELS.map(id => (
-                      <option key={id} value={id}>{OCR_MODEL_LABELS[id]}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            )}
-
-            <div className="space-y-1 rounded-xl border border-line bg-surface p-3">
-              <p className="font-semibold text-ink">
-                Total download size for missing selected items: {formatBytes(missingBytes)}
-              </p>
+          {step === 'account' ? (
+            <div className="space-y-4">
               <p>
-                Downloads come from Hugging Face only when you confirm and are verified locally with SHA-256. Your PDFs stay on this device.
+                Sign in with Codex (ChatGPT/OpenAI), use an OpenAI API key, or connect an OpenAI-compatible endpoint.
+                You can add and keep multiple connections, or skip for now and configure models later in Configure models.
               </p>
-            </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
-                Skip for now
-              </Button>
-              <Button type="button" variant="positive" disabled={!!busy} onClick={() => void startDownload()}>
-                Download selected
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
-            <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-secondary font-bold text-ink">Overall progress</span>
-                <span>{formatBytes(overallBytes)} of {formatBytes(overallTotal)}</span>
-              </div>
-              <progress
-                className="w-full accent-green"
-                aria-label="Overall download progress"
-                value={overallBytes}
-                max={overallTotal || 1}
+              <NewConnection
+                initialProvider={initialProvider}
+                initialCatalog={initialCatalog}
+                initialModel={initialModel}
+                initialAuth={initialAuth}
+                title={connections.length > 0 ? 'Add another connection' : 'Connect an AI model'}
               />
-              {installingCuda && (
-                <p role="status" className="font-bold text-ink">
-                  Verifying and installing CUDA. This can take several minutes.
+
+              {connections.length > 0 && (
+                <>
+                  <RoleAssignmentsSection />
+                  <SavedConnectionsSection />
+                </>
+              )}
+
+              {connections.length === 0 && (
+                <p className="text-ink-muted">
+                  Save a connection above, or choose Skip for now to configure models later.
                 </p>
               )}
-            </div>
 
-            <div className="space-y-2">
-              {queue.map(item => {
-                const row = queueRowStatus(item)
-                return (
-                  <div
-                    key={item.kind}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface p-3"
-                  >
-                    <span className="font-semibold text-ink">{CARD_META[item.kind].title}</span>
-                    <Pill tone={row.tone}>{row.label}</Pill>
-                  </div>
-                )
-              })}
-            </div>
-
-            {starting && (
-              <p role="status" className="font-bold text-ink">Starting download…</p>
-            )}
-            {!starting && preparation?.state === 'failed' && (
-              <p role="alert" className="text-danger">
-                Download failed. Check your connection and disk space, then retry remaining items or skip for now.
-              </p>
-            )}
-            {!starting && preparation?.state === 'cancelled' && (
-              <p role="status">Download cancelled. You can resume remaining items or skip for now.</p>
-            )}
-            {!starting && preparation?.state === 'ready' && (
-              <p role="status" className="font-bold text-ink">
-                All selected components downloaded and verified.
-              </p>
-            )}
-
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {starting ? (
-                <Button type="button" variant="outline-danger" disabled>
-                  Cancel
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
+                <Button type="button" disabled={!!busy} onClick={() => setStep('select')}>
+                  Skip for now
                 </Button>
-              ) : downloading ? (
                 <Button
                   type="button"
-                  variant="outline-danger"
-                  disabled={!!busy}
-                  onClick={() => void work('Cancelling…', () => call('cancelDownload', {}))}
+                  variant="positive"
+                  disabled={!!busy || connections.length === 0}
+                  onClick={() => setStep('select')}
                 >
-                  Cancel
+                  Continue
                 </Button>
-              ) : preparation?.state === 'ready' ? (
-                <Button type="button" variant="positive" disabled={!!busy} onClick={() => void finishWizard()}>
-                  Done
+              </div>
+            </div>
+          ) : step === 'select' ? (
+            <div className="space-y-4">
+              <p>
+                Choose which local PDF parsing models to download. You can also manage, verify, or remove models later in PDF models.
+              </p>
+              <div className="space-y-2.5">
+                {WIZARD_ORDER.map(kind => {
+                  const inv = inventory.find(entry => entry.kind === kind)
+                  if (!inv) return null
+                  const meta = CARD_META[kind]
+                  const statusLabel = inv.installed
+                    ? 'Installed'
+                    : inv.partialBytes > 0
+                      ? `Partial (${formatBytes(inv.partialBytes)})`
+                      : 'Not installed'
+                  const statusTone = inv.installed ? 'success' : inv.partialBytes > 0 ? 'stale' : 'neutral'
+                  return (
+                    <label
+                      key={kind}
+                      className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-3 hover:border-line-strong"
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-1 accent-accent"
+                        checked={selected[kind]}
+                        disabled={!!busy}
+                        onChange={event => setSelected(prev => ({ ...prev, [kind]: event.target.checked }))}
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-secondary font-bold text-ink">{meta.title}</span>
+                          <Pill tone="accent">{meta.role}</Pill>
+                          <Pill>{formatBytes(inv.size)}</Pill>
+                          <Pill tone={statusTone}>{statusLabel}</Pill>
+                        </div>
+                        <p>{meta.description}</p>
+                        {inv.expanded && (
+                          <p>Requires {formatBytes(inv.size)} to download and {formatBytes(inv.expanded)} installed.</p>
+                        )}
+                      </div>
+                    </label>
+                  )
+                })}
+              </div>
+
+              {showOcrPicker && (
+                <div className="rounded-xl border border-line bg-surface-muted p-3">
+                  <label className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-ink">Default OCR engine</span>
+                    <select
+                      aria-label="Default OCR engine"
+                      className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
+                      value={ocrChoice}
+                      disabled={!!busy}
+                      onChange={event => setOcrChoice(event.target.value as OcrModel)}
+                    >
+                      {OCR_MODELS.map(id => (
+                        <option key={id} value={id}>{OCR_MODEL_LABELS[id]}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
+
+              <div className="space-y-1 rounded-xl border border-line bg-surface p-3">
+                <p className="font-semibold text-ink">
+                  Total download size for missing selected items: {formatBytes(missingBytes)}
+                </p>
+                <p>
+                  Downloads come from Hugging Face only when you confirm and are verified locally with SHA-256. Your PDFs stay on this device.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Button type="button" disabled={!!busy} onClick={() => setStep('account')}>
+                  Back
                 </Button>
-              ) : (
-                <>
+                <div className="flex flex-wrap items-center gap-2">
                   <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
                     Skip for now
                   </Button>
-                  <Button type="button" variant="positive" disabled={!!busy} onClick={() => void retryRemaining()}>
-                    Retry remaining
+                  <Button type="button" variant="positive" disabled={!!busy} onClick={() => void startDownload()}>
+                    Download selected
                   </Button>
-                </>
-              )}
+                </div>
+              </div>
             </div>
-          </div>
-        )}
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-secondary font-bold text-ink">Overall progress</span>
+                  <span>{formatBytes(overallBytes)} of {formatBytes(overallTotal)}</span>
+                </div>
+                <progress
+                  className="w-full accent-green"
+                  aria-label="Overall download progress"
+                  value={overallBytes}
+                  max={overallTotal || 1}
+                />
+                {installingCuda && (
+                  <p role="status" className="font-bold text-ink">
+                    Verifying and installing CUDA. This can take several minutes.
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {queue.map(item => {
+                  const row = queueRowStatus(item)
+                  return (
+                    <div
+                      key={item.kind}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface p-3"
+                    >
+                      <span className="font-semibold text-ink">{CARD_META[item.kind].title}</span>
+                      <Pill tone={row.tone}>{row.label}</Pill>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {starting && (
+                <p role="status" className="font-bold text-ink">Starting download…</p>
+              )}
+              {!starting && preparation?.state === 'failed' && (
+                <p role="alert" className="text-danger">
+                  Download failed. Check your connection and disk space, then retry remaining items or skip for now.
+                </p>
+              )}
+              {!starting && preparation?.state === 'cancelled' && (
+                <p role="status">Download cancelled. You can resume remaining items or skip for now.</p>
+              )}
+              {!starting && preparation?.state === 'ready' && (
+                <p role="status" className="font-bold text-ink">
+                  All selected components downloaded and verified.
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {starting ? (
+                  <Button type="button" variant="outline-danger" disabled>
+                    Cancel
+                  </Button>
+                ) : downloading ? (
+                  <Button
+                    type="button"
+                    variant="outline-danger"
+                    disabled={!!busy}
+                    onClick={() => void work('Cancelling…', () => call('cancelDownload', {}))}
+                  >
+                    Cancel
+                  </Button>
+                ) : preparation?.state === 'ready' ? (
+                  <Button type="button" variant="positive" disabled={!!busy} onClick={() => void finishWizard()}>
+                    Done
+                  </Button>
+                ) : (
+                  <>
+                    <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
+                      Skip for now
+                    </Button>
+                    <Button type="button" variant="positive" disabled={!!busy} onClick={() => void retryRemaining()}>
+                      Retry remaining
+                    </Button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       </Panel>
     </ModalDialog>
   )
