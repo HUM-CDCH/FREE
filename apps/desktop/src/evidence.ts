@@ -3,11 +3,11 @@ import { join } from 'node:path'
 import { isDeepStrictEqual as same } from 'node:util'
 import { durableValueSchema, sourceRange, type DurableValue, type SourceRange } from 'extraction/durable-contract'
 import { isRecord, parseSavedSchemaDefinition, schemaNodesToZod, strategyOf, schemaPathNames } from 'extraction/schema'
-import { fingerprint, type Job, type Packet } from './queue.ts'
-import type { Source } from './library.ts'
-
+import { segmentPage } from 'extraction/parsed-document'
 import { cellNode } from 'extraction/table-cell-review'
-import { scalar, printed } from './citations.ts'
+import { fingerprint, type Job, type Packet } from './queue.ts'
+import type { Library, Source } from './library.ts'
+import { scalar, printed, evidence, type DisplayValue } from './citations.ts'
 
 type Link = DurableValue['evidence'][number]['producer']
 type Span = SourceRange & { cell?: string }
@@ -20,18 +20,22 @@ type Cell = { cell_id: string; start: number; end: number; row: number; rowspan:
 type Block = { status: string; text: string; bbox_pt: number[]; boxes_pt?: number[][]; extent: string; table?: { cells: Cell[] } }
 type Page = { generation: string; page: number; size_pt: number[]; segments: Block[] }
 
-function sourceIndex({ runDir: directory, generation }: Source) {
-  const pages = new Map<number, Page>()
+function sourceIndex({ runDir: directory, generation, readPage }: Source & { readPage?: (page: number) => string }) {
+  const pages = new Map<number, Page | null>()
   const glyphs = new Map<string, string[]>()
 
   function anchor(id: string, cellId?: string | null, boxes: number[][] = []) {
     const match = /^p([1-9]\d*)_s(0|[1-9]\d*)$/.exec(id)
     requireValid(match)
     const page = Number(match[1])
-    if (!pages.has(page)) pages.set(page, JSON.parse(readFileSync(join(directory, 'result', 'pages', page + '.json'), 'utf8')))
-    const saved = pages.get(page)!
-    requireValid(saved.generation === generation && saved.page === page)
-    const { segments, size_pt: [width, height] } = saved
+    if (!pages.has(page)) {
+      if (readPage) pages.set(page, null) // Do not retry a damaged page for each quote in a review.
+      const raw = readPage ? readPage(page) : readFileSync(join(directory, 'result', 'pages', page + '.json'), 'utf8')
+      const saved: Page = JSON.parse(raw)
+      requireValid(saved.generation === generation && saved.page === page)
+      pages.set(page, saved)
+    }
+    const { segments, size_pt: [width, height] } = pages.get(page)!
     const block = segments[Number(match[2])]
     requireValid(block?.status === 'ok' && block.text.trim())
     const cell = cellId ? block.table?.cells.find(c => c.cell_id === cellId) : undefined
@@ -58,19 +62,19 @@ function sourceIndex({ runDir: directory, generation }: Source) {
   }
 
   function verify(link: Link, value: NonNullable<ReturnType<typeof scalar>>, scope?: Span[]) {
-    const { page, bbox, precision, cell, table } = anchor(link.segment, link.cell, link.value_boxes_pt)
+    const { page, bbox, precision, cell, table, chars } = anchor(link.segment, link.cell, link.value_boxes_pt)
     requireValid(link.page === page && same(link.bbox_pt, bbox) && link.precision === precision)
     const inside = (s: Span) => !scope || link.linked_by === 'verification' || scope.some(r => r.segment === s.segment && r.start <= s.start && s.end <= r.end)
     const location = 'spans' in link ? link : link.location
-    if (link.context) {
-      ranges(link.context)
-      requireValid(link.context.every(inside))
+    const context = link.context ?? ('spans' in link ? link.item : undefined)
+    if (context) {
+      ranges(context)
+      requireValid(context.every(inside))
     }
     if ('spans' in link) {
       requireValid(link.verbatim === (link.support === 'literal') && link.spans[0].segment === link.segment)
       if (link.item) {
-        ranges(link.item)
-        requireValid(link.item.every(inside) && (!link.context || same(link.item, link.context)))
+        requireValid(!link.context || same(link.item, link.context))
         // A list item can use a sibling column on the same row, never a different row.
         if (cell && table) for (const ref of link.item) if (ref.segment === link.segment)
           for (const c of table.cells) if (c.rowspan === 1 && c.start < ref.end && ref.start < c.end)
@@ -79,7 +83,7 @@ function sourceIndex({ runDir: directory, generation }: Source) {
     }
     if (!location) {
       requireValid(!scope && !link.value_boxes_pt && !link.alternative_boxes_pt)
-      return
+      return chars
     }
     const occurrences = [location.spans, ...location.alternatives ?? []]
     for (const [index, spans] of occurrences.entries()) {
@@ -102,8 +106,36 @@ function sourceIndex({ runDir: directory, generation }: Source) {
       anchor(group.segment, group.cell, group.boxes_pt)
       for (const span of occurrence) if (span.segment === group.segment) slice(span, group.cell)
     }
+    return chars
   }
-  return { ranges, verify, anchor }
+  return { ranges, verify, anchor, failed: (page: number) => pages.get(page) === null }
+}
+
+// Optional display context only. A single saved printing must fit its own short, single-line range.
+export function reviewExcerpts(values: DisplayValue[], source: () => ReturnType<Library['reviewSource']>) {
+  let index: ReturnType<typeof sourceIndex> | undefined
+  for (const value of values) {
+    if (value.grounding !== 'grounded' || value.disagreement || value.evidence.length !== 1) continue
+    const { producer: link } = value.evidence[0]
+    if (index?.failed(link.page) || link.precision !== 'segment' || link.alternative_boxes_pt || link.context?.length !== 1) continue
+    const location = 'spans' in link ? link : link.location
+    if (location?.spans.length !== 1 || location.alternatives?.length) continue
+    const { raw, spans: [span] } = location, [range] = link.context
+    if (!raw.trim() || segmentPage(link.segment) !== link.page || range.segment !== link.segment ||
+        span.segment !== range.segment || range.start > span.start || span.end > range.end ||
+        range.end - range.start > 180 || range.start === span.start && range.end === span.end) continue
+    const [hit] = evidence(value, link.path)
+    if (!hit.area || hit.kind !== 'exact') continue
+    try {
+      index ??= sourceIndex(source())
+      const chars = index.verify(link, scalar(value, link.path)!)
+      const before = chars.slice(range.start, span.start).join('')
+      const after = chars.slice(span.end, range.end).join('')
+      const text = before + raw + after
+      if ((before + after).trim() && !/[\r\n\u0085\u2028\u2029]/.test(text) &&
+          text.indexOf(raw) === text.lastIndexOf(raw)) value.excerpt = { before, after }
+    } catch { if (!index) return } // A missing source affects all rows, a bad page only its own.
+  }
 }
 
 export function validator(source: Source) {

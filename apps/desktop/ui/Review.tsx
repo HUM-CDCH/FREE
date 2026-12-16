@@ -148,8 +148,15 @@ export default function Review({ job, mark }: { job: JobSummary; mark: (m?: Mark
   const available = !history && (part ? part.cell && !wholeDecision : !parts?.decisions)
   const detail = active && <>
     {!part && parts?.items.size ? <small>Scegli una voce per verificarne la fonte.</small> :
-      citations.map((c, n) => c.page ? <button className="link" key={n} title={c.text} onClick={() => mark({ ...c, boxes: c.boxes?.slice() })}>
-      {source[c.kind]} · p. {c.page}</button> : <small key={n}>{source[c.kind]}</small>)}
+      citations.map((c, n) => c.page ? <div key={n}>
+        <button className="link" title={c.text} onClick={() => mark({ ...c, boxes: c.boxes?.slice() })}>
+          {source[c.kind]} · p. {c.page}</button>
+        {c.area && <div><small>Nel PDF è evidenziata solo l’area.</small></div>}
+        {c.excerpt && <div dir="auto" role="group" aria-label="Estratto della citazione"
+          style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+          {c.excerpt.before}<mark>{c.text}</mark>{c.excerpt.after}
+        </div>}
+      </div> : <small key={n}>{source[c.kind]}</small>)}
     {available && <fieldset disabled={locked}>
       <Actions key={page.revision} value={active} part={part} decide={decide}/>
     </fieldset>}

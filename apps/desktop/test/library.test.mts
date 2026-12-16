@@ -145,3 +145,24 @@ test('parse failure followed by GC keeps unowned file at root', async (t) => {
   lib.reconcile()
   assert.ok(readdirSync(root).includes('keep.pdf'))
 })
+
+test('review opens only the cited pages and verifies them against the pinned source', async (t) => {
+  const { lib, file } = fixture(t)
+  const source = await lib.importPDF(lib.create('Table').id, file)
+  const inputs = {
+    projectId: source.projectId,
+    sourceRevisionId: source.id,
+    generation: source.generation,
+    sourceSha256: source.sha256,
+    sourceDigest: source.digest,
+  }
+  const result = join(source.runDir, 'result')
+  for (const field of Object.keys(inputs)) assert.throws(() => lib.reviewSource({ ...inputs, [field]: randomUUID() }))
+  appendFileSync(join(result, 'pages', '1.json'), ' ')
+  const saved = lib.reviewSource(inputs)
+  assert.equal(JSON.parse(saved.readPage(2)).page, 2)
+  assert.throws(() => saved.readPage(1))
+  assert.throws(() => saved.readPage(13))
+  appendFileSync(join(result, 'result.json'), ' ')
+  assert.throws(() => lib.reviewSource(inputs))
+})

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { reading } from './reading.mts'
-import { validator } from '../src/evidence.ts'
+import { reviewExcerpts, validator } from '../src/evidence.ts'
 import { evidence } from '../src/citations.ts'
 const fixture = (mode = 'catalog') => {
   const { inputs, directory, answers, snapshot } = reading(mode)
@@ -118,3 +118,50 @@ for (const [name, mutate] of Object.entries({
     assert.throws(() => example.check(example.job, example.packet))
   })
 }
+
+test('a shared OCR box keeps each literal next to its own saved row in Unicode code points', () => {
+  const { source, value } = fixture()
+  const page = JSON.parse(readFileSync(join(source.runDir, 'result/pages/2.json'), 'utf8'))
+  page.segments[0].text = '🟢03\t1891\n🟢04\t1891'
+  const span = (start, end) => ({ segment: 'p2_s0', start, end })
+  const values = [0, 9].map((start) => {
+    const row = structuredClone(value)
+    const link = row.evidence[0].producer
+    delete link.value_boxes_pt
+    link.context = [span(start, start + 8)]
+    link.spans = [span(start + 4, start + 8)]
+    return row
+  })
+  let reads = 0
+  const open = () => ({
+    ...source,
+    readPage(n) {
+      reads++
+      assert.equal(n, 2)
+      return JSON.stringify(page)
+    },
+  })
+  const ambiguous = structuredClone(values)
+  ambiguous[0].evidence[0].producer.context[0].end = 17
+  ambiguous[1].evidence[0].producer.alternatives = [values[0].evidence[0].producer.spans]
+  const failed = structuredClone(values)
+  reviewExcerpts(failed, () => ({
+    ...source,
+    readPage() {
+      reads++
+      throw Error('damaged page')
+    },
+  }))
+  assert.equal(reads, 1)
+  assert.deepEqual(failed, values)
+  reviewExcerpts([...values, ...ambiguous, value], open)
+  assert.equal(reads, 2)
+  for (const [i, row] of values.entries()) {
+    const [where] = evidence(row, row.path)
+    assert.equal(where.kind, 'exact')
+    assert.equal(where.area, true)
+    assert.deepEqual(where.boxes, [value.evidence[0].producer.bbox_pt])
+    assert.deepEqual(where.excerpt, { before: '🟢0' + (i + 3) + '\t', after: '' })
+  }
+  for (const row of [...ambiguous, value]) assert.equal(row.excerpt, undefined)
+})

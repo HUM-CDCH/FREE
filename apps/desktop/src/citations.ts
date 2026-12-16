@@ -3,7 +3,9 @@ import { isRecord, type SchemaNode } from 'extraction/schema'
 import { segmentPage } from 'extraction/parsed-document'
 import { cellNode } from 'extraction/table-cell-review'
 
-type Citation = { kind: 'exact' | 'indirect' | 'none'; page?: number; boxes?: number[][]; text?: string }
+type Excerpt = { before: string; after: string }
+export type DisplayValue = DurableValue & { excerpt?: Excerpt }
+type Citation = { area?: boolean; excerpt?: Excerpt; kind: 'exact' | 'indirect' | 'none'; page?: number; boxes?: number[][]; text?: string }
 
 // Match the native reader's _date_printings. Never infer the month from a numeric short date.
 function datePrintings(iso: string) {
@@ -42,7 +44,7 @@ export function printed({ value, calendar }: NonNullable<ReturnType<typeof scala
   return /^[+-]?(?:\d+[.,]?\d*|[.,]\d+)(?:e[+-]?\d+)?$/.test(number) && Number(number.replace(',', '.')) === value
 }
 
-export function evidence(value: DurableValue, path: ResultPath): Citation[] {
+export function evidence(value: DisplayValue, path: ResultPath): Citation[] {
   const results: Citation[] = []
   const at = scalar(value, path)
   if (at !== undefined) for (const { producer: link } of value.evidence) {
@@ -51,13 +53,17 @@ export function evidence(value: DurableValue, path: ResultPath): Citation[] {
     const kind = link.verbatim && (!('support' in link) || link.support === 'literal') &&
       location && printed(at, location.raw) && at.policy !== 'derived' ? 'exact' : 'indirect'
     const fallback = link.bbox_pt ? [link.bbox_pt] : []
-    results.push({ kind, page: link.page, boxes: link.value_boxes_pt ?? fallback, text: location?.raw })
+    const area = !link.value_boxes_pt && fallback.length > 0
+    results.push({ kind, page: link.page, boxes: link.value_boxes_pt ?? fallback, text: location?.raw,
+      ...(area && { area: true }), ...(area && kind === 'exact' && value.excerpt && { excerpt: value.excerpt }) })
     const groups = link.alternative_boxes_pt ?? []
     for (const group of groups)
       results.push({ kind, page: segmentPage(group.segment) ?? undefined, boxes: group.boxes_pt })
     location?.alternatives?.forEach(([first], i) => {
-      if (!groups.some(g => g.occurrence === i + 1 || g.occurrence == null && g.segment === first.segment))
-        results.push({ kind, page: segmentPage(first.segment) ?? undefined, boxes: first.segment === link.segment && (first.cell ?? null) === (link.cell ?? null) ? fallback : [] })
+      if (!groups.some(g => g.occurrence === i + 1 || g.occurrence == null && g.segment === first.segment)) {
+        const boxes = first.segment === link.segment && (first.cell ?? null) === (link.cell ?? null) ? fallback : []
+        results.push({ kind, page: segmentPage(first.segment) ?? undefined, boxes, ...(boxes.length && { area: true }) })
+      }
     })
   }
   return results.length ? results : [{ kind: 'none' }]

@@ -50,8 +50,11 @@ a new revision. Run **Prova schema** on one PDF. Check the sample and choose
 Catalog sample can contain zero entries.
 
 Select a value or a cell to inspect the supporting passage. Only a literal
-match on the selected path is shown as an exact citation. For conflicting
-readings choose a value for every disputed part before approving, or correct
+match on the selected path is shown as an exact citation. A highlighted
+area may cover more than the quoted text. In that case the review can
+show the exact match in a short, unambiguous excerpt of the saved text.
+It verifies the original page and keeps the reader's PDF coordinates.
+For conflicting readings choose a value for every disputed part before approving, or correct
 or reject the whole field. A table can be reviewed cell by cell. Undo cell
 decisions before deciding on the entire field. In a field containing both a
 table and other data, use a whole-field decision to finish the review.

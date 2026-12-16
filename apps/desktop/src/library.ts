@@ -4,7 +4,7 @@ import {
   readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { basename, join, resolve, win32 } from 'node:path'
-import type { Queue } from './queue.ts'
+import type { Inputs, Queue } from './queue.ts'
 
 export type Project = { id: string; name: string }
 export type Source = {
@@ -84,10 +84,9 @@ function pdfHash(path: string, copy?: string) {
   }
 }
 
-export function verify(source: Pick<Source, 'runDir' | 'generation' | 'digest' | 'sha256' | 'pdf' | 'info'>, publishing = false) {
-  const { runDir, generation, digest, sha256, pdf } = source
+function resultFiles(runDir: string, publishing = false) {
   const result = join(runDir, 'result'), pages = join(result, 'pages')
-  if (pdfHash(pdf) !== sha256 || ![runDir, result, pages].every(path => lstatSync(path).isDirectory()))
+  if (![runDir, result, pages].every(path => lstatSync(path).isDirectory()))
     throw Error('Source changed')
   function read(path: string) {
     if (!lstatSync(path).isFile()) throw Error('Invalid result file')
@@ -96,6 +95,19 @@ export function verify(source: Pick<Source, 'runDir' | 'generation' | 'digest' |
   }
   const raw = read(join(result, 'result.json'))
   const manifest = JSON.parse(raw.toString())
+  function readPage(n: number) {
+    if (!Number.isSafeInteger(n) || !manifest.pages[n]?.sha256) throw Error('Invalid page')
+    const bytes = read(join(pages, n + '.json'))
+    if (sha(bytes) !== manifest.pages[n].sha256) throw Error('Invalid page')
+    return bytes.toString()
+  }
+  return { result, pages, manifest, hash: sha(raw), readPage }
+}
+
+export function verify(source: Pick<Source, 'runDir' | 'generation' | 'digest' | 'sha256' | 'pdf' | 'info'>, publishing = false) {
+  const { runDir, generation, digest, sha256, pdf } = source
+  if (pdfHash(pdf) !== sha256) throw Error('Source changed')
+  const { result, pages, manifest, hash, readPage } = resultFiles(runDir, publishing)
   const keys = Object.keys(manifest.pages).sort()
   if (!generation || manifest.result_version !== 5 ||
       manifest.generation !== generation || manifest.recipe.source_sha256 !== sha256 || manifest.digest !== digest ||
@@ -104,11 +116,9 @@ export function verify(source: Pick<Source, 'runDir' | 'generation' | 'digest' |
   const hashes: Record<string, string> = {}
   const incomplete: number[] = []
   for (let n = 1; n <= keys.length; n++) {
-    const bytes = read(join(pages, n + '.json'))
-    const page = JSON.parse(bytes.toString())
-    const entry = manifest.pages[n]
-    hashes[n] = sha(bytes)
-    if (entry?.sha256 !== hashes[n] || typeof page.complete !== 'boolean' || entry.complete !== page.complete ||
+    const page = JSON.parse(readPage(n)), entry = manifest.pages[n]
+    hashes[n] = entry.sha256
+    if (typeof page.complete !== 'boolean' || entry.complete !== page.complete ||
         page.page !== n || page.generation !== generation) throw Error('Invalid page')
     if (!page.complete) incomplete.push(n)
   }
@@ -118,7 +128,7 @@ export function verify(source: Pick<Source, 'runDir' | 'generation' | 'digest' |
   // Match pagefile.result_digest: Python sorts decimal keys as strings, including "10" before "2".
   if (sha(JSON.stringify({ pages: hashes }, ['pages', ...keys])) !== digest) throw Error('Invalid digest')
   if (publishing) for (const dir of [pages, result, runDir]) flush(dir, true)
-  return sha(raw)
+  return hash
 }
 
 export class Library {
@@ -193,6 +203,16 @@ export class Library {
       pdf: join(this.root, 'pdfs', row.sha256 + '.pdf') } as Source
     if (check && verify(source) !== manifest) throw Error('Manifest changed')
     return source
+  }
+  // Reviews need only the cited canonical pages. Bind each read to the original verified manifest.
+  reviewSource(inputs: Inputs) {
+    const row = this.q.db.prepare(sourceQuery + ' WHERE s.id=? AND d.projectId=?').get(inputs.sourceRevisionId, inputs.projectId)
+    const source = this.sourceRow(row)
+    if (source.generation !== inputs.generation || source.digest !== inputs.sourceDigest || source.sha256 !== inputs.sourceSha256)
+      throw Error('Source changed')
+    const { hash, readPage } = resultFiles(source.runDir)
+    if (hash !== row!.manifest) throw Error('Manifest changed')
+    return { ...source, readPage }
   }
   source(id: string): Source {
     return this.sourceRow(this.q.db.prepare(sourceQuery + ' WHERE s.id=?').get(id), true)

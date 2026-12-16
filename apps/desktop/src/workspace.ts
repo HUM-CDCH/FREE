@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { isRecord } from 'extraction/schema'
 import { approveSample, parseDraft } from './definition.ts'
+import { reviewExcerpts } from './evidence.ts'
 import { Advice } from './advice.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
@@ -82,6 +83,11 @@ export class Workspace {
     }
   }
 
+  private display(id: string, page: Page) {
+    reviewExcerpts(page.values, () => this.library.reviewSource(this.q.get(id).inputs))
+    return page
+  }
+
   private consent(candidate: unknown) {
     const current = this.connections.current('extract')
     if (!current || !isDeepStrictEqual(current, candidate)) throw Error('connection_changed')
@@ -115,7 +121,7 @@ export class Workspace {
       case 'pdf': return this.library.source(byId.parse(params).id).pdf
       case 'review': {
         const p = pair.partial({ version: true, revision: true }).parse(params)
-        return this.reviews.read(p.id, p.version, p.revision)
+        return this.display(p.id, this.reviews.read(p.id, p.version, p.revision))
       }
     }
     if (this.closing) throw Error('draining')
@@ -190,11 +196,11 @@ export class Workspace {
       }
       case 'decide': {
         const p = pair.extend({ valueId: z.string().min(1), decision: z.unknown() }).parse(params)
-        return reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision)
+        return this.display(p.id, reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision))
       }
       case 'finalize': {
         const p = pair.parse(params)
-        return reviews.finalize(p.id, p.version, p.revision)
+        return this.display(p.id, reviews.finalize(p.id, p.version, p.revision))
       }
       case 'export': {
         const { id, version, revision, format } = pair.extend({ format: z.enum(['csv', 'json', 'xlsx']) }).parse(params)
