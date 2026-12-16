@@ -75,5 +75,5 @@ export default function Pdf({ id, page, boxes }: Props) {
     }
   }, [boxes, goToPage, loadState, page, pdfViewer])
 
-  return <DocumentPane reader={reader} />
+  return <DocumentPane className="max-[860px]:mr-[46px]" reader={reader} />
 }

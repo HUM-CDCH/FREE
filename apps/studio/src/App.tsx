@@ -52,10 +52,6 @@ import { browserStudioPath } from './studioUrl.js'
 import { extractionSchemaInitialName } from '../shared/schemaRevision.contract'
 import { CHOOSE_RECORD_SCOPE } from '../shared/recordScopeWords'
 
-const COLLAPSED_WIDTH = 46
-const RAIL_MIN = 264
-const RAIL_MAX = 560
-
 // The parsing service's Markdown index of the current document, built on upload.
 type DocIndex =
   | { status: 'parsing' }
@@ -335,8 +331,6 @@ export function DocumentWorkspace({
   const nextExtractionStrategy: ExtractionStrategy | null =
     schemaSnap.recordScope === null ? null : strategyOf(schemaSnap.recordScope)
   const [railOpen, setRailOpen] = useState(true)
-  const [railWidth, setRailWidth] = useState<number | null>(null)
-  const railElement = useRef<HTMLElement>(null)
   const startingCompare = initialCompare ?? (routedCompare ? toCompareOpenRequest(routedCompare) : null)
   const [railView, setRailView] = useState<RailView>(() => startingCompare ? 'compare' : routedValue ? 'results' : 'chat')
   const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(() => startingCompare)
@@ -378,13 +372,6 @@ export function DocumentWorkspace({
   const admittingRef = useRef(false)
   const admissionOrigin=useRef<string|undefined>(undefined)
   const [docIndex, setDocIndex] = useState<DocIndex>({ status: 'parsing' })
-  const resizeControllerRef = useRef<AbortController | null>(null)
-
-  useEffect(() => () => {
-    if (!resizeControllerRef.current) return
-    resizeControllerRef.current.abort()
-    document.body.style.cursor = ''
-  }, [])
 
   // Reset before children render so the previous document never flashes while
   // the effects below tear down its viewer and start the next reads.
@@ -521,43 +508,10 @@ export function DocumentWorkspace({
     }
   }
 
-  function startResize(event: React.MouseEvent) {
-    event.preventDefault()
-    resizeControllerRef.current?.abort()
-    const controller = new AbortController()
-    resizeControllerRef.current = controller
-    const startX = event.clientX
-    const startWidth = railElement.current?.getBoundingClientRect().width ?? RAIL_MIN
-    let width = startWidth
-    const onMove = (moveEvent: MouseEvent) => {
-      const dx = moveEvent.clientX - startX
-      width = Math.min(RAIL_MAX, Math.max(RAIL_MIN, startWidth - dx))
-      railElement.current?.style.setProperty('--rail-width', `${width}px`)
-    }
-    const onUp = () => {
-      controller.abort()
-      if (resizeControllerRef.current === controller)
-        resizeControllerRef.current = null
-      document.body.style.cursor = ''
-      setRailWidth(width)
-    }
-    document.body.style.cursor = 'col-resize'
-    window.addEventListener('mousemove', onMove, { signal: controller.signal })
-    window.addEventListener('mouseup', onUp, { signal: controller.signal })
-  }
-
   const schemaReady = schemaSnap.view === 'editing'
-  //
-  // const schemaStale =
-  //   templateState.status === 'ready' &&
-  //   templateState.inputsKey !== annotationInputsKey(annotationItems, annotationsMode)
-
-  const effectiveRailOpen = railOpen
   const railOnResultsRef = useRef(false)
   // The document pane shows the PDF or the parsed Markdown.
   const [documentView, setDocumentView] = useState<'pdf' | 'markdown'>('pdf')
-  const openRailWidth = railWidth === null ? 'clamp(368px, 28vw, 560px)' : `${railWidth}px`
-  const effectiveRailWidth = effectiveRailOpen ? openRailWidth : `${COLLAPSED_WIDTH}px`
 
   // The account's saved method: a run re-reads it at the click and submits that, and admission refuses it if an Apply
   // changed it since.
@@ -769,7 +723,7 @@ export function DocumentWorkspace({
   const selectPdfEvidence = useEvidenceOverlays({
     containerRef, viewer: pdfViewer, parsedDocument: inspectionDocument, markdown: inspectionSource?.markdown ?? documentMarkdown,
     extractionId: inspectedAttempt?.extractionId ?? null, selection, onSelect: selectMark,
-    active: effectiveRailOpen && railView === 'results', marksShown, overviewRef: evidenceOverviewRef,
+    active: railOpen && railView === 'results', marksShown, overviewRef: evidenceOverviewRef,
   })
   const selectEvidenceAnchor = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink & { targetSpans?: readonly { segment: string; start: number; end: number }[] }) => {
     const container = markdownContainerRef.current
@@ -1172,145 +1126,120 @@ export function DocumentWorkspace({
                   : !extraction.canRun
                     ? 'The latest Extraction can still continue: pause, resume or stop it in the chat.'
                     : null
-  // The latest Extraction, while it can still continue, takes the run button's place: Pause while it runs, Resume or
   const railColumn = (
-    <>
-    {effectiveRailOpen && (
-      // The handle straddles the rail's border and takes no width of its own, so no strip of the canvas shows between
-      // the document and the rail.
-      <div
-        className="z-5 -ml-0.5 -mr-0.75 w-1.25 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-accent-soft max-[860px]:hidden"
-        title="Drag to resize"
-        onMouseDown={startResize}
-      />
-    )}
-    {/* max-[860px] is `width < 860px`, AppFrame's narrowViewport: the rail overlays exactly while the nav does. */}
-    <aside
-      ref={railElement}
-      style={{ width: 'var(--rail-width)', '--rail-width': effectiveRailWidth } as React.CSSProperties}
-      className={`flex min-h-0 shrink-0 flex-col border-l border-line/60 bg-chat max-[860px]:absolute max-[860px]:inset-y-0 max-[860px]:right-0 max-[860px]:z-30 ${
-        // No `100%`: portaled into AppFrame's chat column, whose width is 0 while the rail overlays, it made the rail 0 wide.
-        effectiveRailOpen
-          ? 'max-[860px]:!w-[min(90vw,32rem)] max-[860px]:shadow-xl'
-          : ''
-      }`}
-      aria-label="Chat, template and results"
-    >
-      <RightRail
-        open={effectiveRailOpen}
-        onToggle={() => setRailOpen((open) => !open)}
-        view={railView}
-        onViewChange={setRailView}
-        schema={schema}
-        onGenerateInstructions={handleGenerate}
-        onClearDraft={resetSchema}
-        chatScope={chatScope}
-        extraction={extraction}
-        inspection={{
-          attempt: inspectedAttempt,
-          cut: inspectionCut,
-          readOnly: inspectionReadOnly,
-          parsedDocument:inspectionDocument,
-          reader: inspectedId ? inspectedReader : latestReader,
-        }}
-        latestReader={latestReader}
-        onOpenLatest={newerExtraction ? () => onOpenExtraction(newerExtraction.extractionId) : null}
-        onValueHistory={sourceDocumentId ? (extractionId, valueId, name) => {
-          setValueScope({ sourceDocumentId, extractionId, valueId, name })
-          setRailView('history')
-        } : undefined}
-        documentHistory={sourceDocumentId ? (visible) => valueScope?.sourceDocumentId === sourceDocumentId
-          ? <ValueHistory key={`${valueScope.extractionId}:${valueScope.valueId}`} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
-            extractionId={valueScope.extractionId} valueId={valueScope.valueId} name={valueScope.name} visible={visible} refreshKey={historyRefreshKey}
-            shownExtractionId={inspectedAttempt?.extractionId ?? null} onOpen={openFromHistory}
-            onCompare={(extractionId) => {
-              setCompareRequest({
-                mode: 'runs',
-                baselineExtractionId: extractionId,
-                targetExtractionId: inspectedAttempt?.extractionId ?? extractionId,
-                focusFieldId: undefined,
-              })
-              setRailView('compare')
-            }}
-            onBack={() => {
-              setValueScope(null)
-              // Its control leaves with it: focus stays in the History panel.
-              requestAnimationFrame(() => document.getElementById('rail-panel-history')?.focus())
-            }} />
-          : <DocumentHistory key={sourceDocumentId} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
-          visible={visible} refreshKey={historyRefreshKey}
-          shown={inspectedAttempt ? { extractionId: inspectedAttempt.extractionId, cut: inspectionCut } : null}
-          currentSchemaRevision={currentSchemaRevision} onOpen={openFromHistory}
-          onCompare={(target) => {
+    <RightRail
+      open={railOpen}
+      onToggle={() => setRailOpen((open) => !open)}
+      view={railView}
+      onViewChange={setRailView}
+      schema={schema}
+      onGenerateInstructions={handleGenerate}
+      onClearDraft={resetSchema}
+      chatScope={chatScope}
+      extraction={extraction}
+      inspection={{
+        attempt: inspectedAttempt,
+        cut: inspectionCut,
+        readOnly: inspectionReadOnly,
+        parsedDocument:inspectionDocument,
+        reader: inspectedId ? inspectedReader : latestReader,
+      }}
+      latestReader={latestReader}
+      onOpenLatest={newerExtraction ? () => onOpenExtraction(newerExtraction.extractionId) : null}
+      onValueHistory={sourceDocumentId ? (extractionId, valueId, name) => {
+        setValueScope({ sourceDocumentId, extractionId, valueId, name })
+        setRailView('history')
+      } : undefined}
+      documentHistory={sourceDocumentId ? (visible) => valueScope?.sourceDocumentId === sourceDocumentId
+        ? <ValueHistory key={`${valueScope.extractionId}:${valueScope.valueId}`} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
+          extractionId={valueScope.extractionId} valueId={valueScope.valueId} name={valueScope.name} visible={visible} refreshKey={historyRefreshKey}
+          shownExtractionId={inspectedAttempt?.extractionId ?? null} onOpen={openFromHistory}
+          onCompare={(extractionId) => {
             setCompareRequest({
               mode: 'runs',
-              baselineExtractionId: target.extractionId,
-              baselineCut: target.cut,
-              targetExtractionId: inspectedAttempt?.extractionId ?? target.extractionId,
-              targetCut: inspectionCut ?? undefined,
+              baselineExtractionId: extractionId,
+              targetExtractionId: inspectedAttempt?.extractionId ?? extractionId,
+              focusFieldId: undefined,
             })
             setRailView('compare')
-          }} /> : undefined}
-        projectContextId={projectContextId}
-        sourceDocumentId={sourceDocumentId ?? null}
-        extractionSchemaId={schemaSnap.extractionSchemaId}
-        onOpenExtraction={openFromHistory}
-        compareRequest={compareRequest}
-        onCompareRequest={setCompareRequest}
-        onCompareRouteChange={handleCompareRouteChange}
-        onCompareEvidence={handleCompareEvidence}
-        onReviewField={handleReviewField}
-        previousExtractionId={
-          rerunOrigin &&
-          latestAttempt &&
-          rerunOrigin.previousId !== latestAttempt.extractionId &&
-          (rerunOrigin.targetId === null || rerunOrigin.targetId === latestAttempt.extractionId)
-            ? rerunOrigin.previousId
-            : null
-        }
-        currentSchemaRevision={currentSchemaRevision}
-        runUnavailableReason={runUnavailableReason}
-        sourceDocumentName={filename}
-        projectName={projectName}
-        sourceRepresentationId={sourceRepresentationId}
-        onPinnedDocument={onPinnedDocument}
-        onReviewProgress={setDurableReviewProgress}
-        onReviewFinalized={onReviewFinalized}
-        schemaName={schemaName}
-        recordScope={{ value: schemaSnap.recordScope, onChange: (scope) => schema.setRecordScope(scope), disabled: isActive(latestAttempt) || savingForRun || schemaSnap.editingBlockedReason !== null }}
-        // Run, and Pause, Resume, Retry or Stop of the latest run, are the chat's steps alone.
-        run={fromSchemaBuilder ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable }}
-        control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
-        project={project && sourceDocumentId ? {
-          guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,
-            roundId: project.roundId,
-            busy: projectBusy || approvingSchema, error: projectError, uploading: project.uploading },
-          start: (kind, ids) => void startProjectBatch(kind, ids),
-          approve: () => setApprovingSchema(true),
-          stopBatch: () => void stopProjectBatch(),
-          open: (target) => onNavigate?.({ kind: 'document', projectContextId, sourceDocumentId: target.sourceDocumentId,
-            extractionId: target.extractionId, fromBatchExtractionId: target.batchExtractionId ?? undefined }),
-          openProject: () => onNavigate?.({ kind: 'project', projectContextId, tab: 'sources' }),
-          id: projectContextId,
-          addDocuments: project.addDocuments,
-        } : null}
-        resultsMenuItems={reviewedOnAnotherSource && latestReviewedExtraction
-          ? [{ label: 'Open latest reviewed', onSelect: () => onOpenExtraction(latestReviewedExtraction.extractionId, latestReviewedExtraction.finalizedReview
-                ? { snapshotVersion: latestReviewedExtraction.finalizedReview.snapshotVersion, feedbackVersion: latestReviewedExtraction.finalizedReview.feedbackVersion }
-                : undefined) }]
-          : undefined}
-        onRenameSchema={async (name) => {
-          // The live controller, not this render's snapshot: an import or Start blank renames right after initialising.
-          const extractionSchemaId = schema.snapshot().extractionSchemaId
-          if (!projectContextId || !extractionSchemaId)
-            return 'No durable template is open.'
-          return renameSchema(extractionSchemaId, name)
-        }}
-        onSelectEvidence={selectEvidenceAnchor}
-        selection={selection}
-      />
-    </aside>
-    </>
+          }}
+          onBack={() => {
+            setValueScope(null)
+            // Its control leaves with it: focus stays in the History panel.
+            requestAnimationFrame(() => document.getElementById('rail-panel-history')?.focus())
+          }} />
+        : <DocumentHistory key={sourceDocumentId} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
+        visible={visible} refreshKey={historyRefreshKey}
+        shown={inspectedAttempt ? { extractionId: inspectedAttempt.extractionId, cut: inspectionCut } : null}
+        currentSchemaRevision={currentSchemaRevision} onOpen={openFromHistory}
+        onCompare={(target) => {
+          setCompareRequest({
+            mode: 'runs',
+            baselineExtractionId: target.extractionId,
+            baselineCut: target.cut,
+            targetExtractionId: inspectedAttempt?.extractionId ?? target.extractionId,
+            targetCut: inspectionCut ?? undefined,
+          })
+          setRailView('compare')
+        }} /> : undefined}
+      projectContextId={projectContextId}
+      sourceDocumentId={sourceDocumentId ?? null}
+      extractionSchemaId={schemaSnap.extractionSchemaId}
+      onOpenExtraction={openFromHistory}
+      compareRequest={compareRequest}
+      onCompareRequest={setCompareRequest}
+      onCompareRouteChange={handleCompareRouteChange}
+      onCompareEvidence={handleCompareEvidence}
+      onReviewField={handleReviewField}
+      previousExtractionId={
+        rerunOrigin &&
+        latestAttempt &&
+        rerunOrigin.previousId !== latestAttempt.extractionId &&
+        (rerunOrigin.targetId === null || rerunOrigin.targetId === latestAttempt.extractionId)
+          ? rerunOrigin.previousId
+          : null
+      }
+      currentSchemaRevision={currentSchemaRevision}
+      runUnavailableReason={runUnavailableReason}
+      sourceDocumentName={filename}
+      projectName={projectName}
+      sourceRepresentationId={sourceRepresentationId}
+      onPinnedDocument={onPinnedDocument}
+      onReviewProgress={setDurableReviewProgress}
+      onReviewFinalized={onReviewFinalized}
+      schemaName={schemaName}
+      recordScope={{ value: schemaSnap.recordScope, onChange: (scope) => schema.setRecordScope(scope), disabled: isActive(latestAttempt) || savingForRun || schemaSnap.editingBlockedReason !== null }}
+      // Run, and Pause, Resume, Retry or Stop of the latest run, are the chat's steps alone.
+      run={fromSchemaBuilder ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable }}
+      control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
+      project={project && sourceDocumentId ? {
+        guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,
+          roundId: project.roundId,
+          busy: projectBusy || approvingSchema, error: projectError, uploading: project.uploading },
+        start: (kind, ids) => void startProjectBatch(kind, ids),
+        approve: () => setApprovingSchema(true),
+        stopBatch: () => void stopProjectBatch(),
+        open: (target) => onNavigate?.({ kind: 'document', projectContextId, sourceDocumentId: target.sourceDocumentId,
+          extractionId: target.extractionId, fromBatchExtractionId: target.batchExtractionId ?? undefined }),
+        openProject: () => onNavigate?.({ kind: 'project', projectContextId, tab: 'sources' }),
+        id: projectContextId,
+        addDocuments: project.addDocuments,
+      } : null}
+      resultsMenuItems={reviewedOnAnotherSource && latestReviewedExtraction
+        ? [{ label: 'Open latest reviewed', onSelect: () => onOpenExtraction(latestReviewedExtraction.extractionId, latestReviewedExtraction.finalizedReview
+              ? { snapshotVersion: latestReviewedExtraction.finalizedReview.snapshotVersion, feedbackVersion: latestReviewedExtraction.finalizedReview.feedbackVersion }
+              : undefined) }]
+        : undefined}
+      onRenameSchema={async (name) => {
+        // The live controller, not this render's snapshot: an import or Start blank renames right after initialising.
+        const extractionSchemaId = schema.snapshot().extractionSchemaId
+        if (!projectContextId || !extractionSchemaId)
+          return 'No durable template is open.'
+        return renameSchema(extractionSchemaId, name)
+      }}
+      onSelectEvidence={selectEvidenceAnchor}
+      selection={selection}
+    />
   )
   const approveRevisionId =
     schemaSnap.extractableSchemaRevisionId ??
@@ -1354,7 +1283,7 @@ export function DocumentWorkspace({
           {docIndex.status === 'error' && (
             <span className="shrink-0 text-compact font-medium text-danger" title={docIndex.message}>Indexing failed</span>
           )}
-          {!effectiveRailOpen && schemaSnap.input !== null && (
+          {!railOpen && schemaSnap.input !== null && (
             <button
               type="button"
               onClick={() => {
@@ -1386,7 +1315,7 @@ export function DocumentWorkspace({
       )}
       <div className="min-h-0 flex-1 overflow-hidden">
         <div className="relative flex h-full min-h-0 overflow-hidden">
-          {/* Reserve COLLAPSED_WIDTH for the schema rail when it becomes an overlay. */}
+          {/* Reserve space for the schema rail when it becomes an overlay. */}
           <DocumentPane
             reader={reader}
             marksShown={marksShown}
@@ -1405,7 +1334,7 @@ export function DocumentWorkspace({
             overlay={<div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />}
             markdown={documentView === 'markdown' && (<>
               <div ref={markdownContainerRef} className={`markdown-view scrollbar-subtle absolute inset-0 z-10 overflow-auto bg-canvas py-4 sm:py-8 ${marksShown ? '' : 'evidence-marks-off'}`}>
-                <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={effectiveRailOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={effectiveRailOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
+                <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={railOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={railOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
               </div>
               {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
               <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />

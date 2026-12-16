@@ -2,14 +2,12 @@ import type { MenuItem } from './ResultsMenu'
 import { isDeveloperUiEnabled } from './developerUi'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { SelectionChannel } from './selectionChannel'
-import PanelToggleIcon from './PanelToggleIcon'
-import { ApprovedGlyph, PauseGlyph, PlayGlyph, RegenerateTemplateGlyph, RejectedGlyph, RerunExtractionGlyph, SpinnerGlyph, StopGlyph } from './ui/icons'
+import { RailLayout, RailPanel, WorkflowCard, type RailView } from './RailLayout'
+import { PlayGlyph, RegenerateTemplateGlyph, RerunExtractionGlyph, StopGlyph } from './ui/icons'
 import { Button } from './ui'
 import SchemaPanel, { type SchemaPanelProps } from './SchemaPanel'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { SchemaEditorController } from './currentSchemaRevision'
-import { nodesToTemplate } from 'extraction/schema'
-import { countTemplateFields } from '../shared/template'
 import type { PinnedExtractionSource, DurableReviewProgress } from './durableExtractionApi'
 import { DurableResults } from './DurableResults'
 import { createCellDrafts } from './cellDrafts'
@@ -27,11 +25,9 @@ import type { ExtractionController } from './useExtraction'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import EvidenceTab from './EvidenceTab'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
-import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 import ExtractionCompareView, { type CompareEvidenceContext, type CompareOpenRequest } from './ExtractionCompareView'
 import type { DocumentCompareRoute } from './projectNavigation'
-/** The rail's views. The chat is its home and the only way the work goes on; the others open from it and lead back. */
-export type RailView = 'chat' | 'evidence' | 'schema' | 'results' | 'history' | 'compare'
+export type { RailView } from './RailLayout'
 
 export type ExtractionInspection = {
   attempt: ExtractionAttempt | null
@@ -105,41 +101,14 @@ type RightRailProps = {
   previousExtractionId?: string | null
 }
 
-const VIEW_TITLES: Record<Exclude<RailView, 'chat'>, string> = {
-  evidence: 'Evidence', schema: 'Template', results: 'Results', history: 'History', compare: 'Compare',
-}
-
 /** An Extraction still at work: its line shows it running, with no Run beside it. */
 const ACTIVE_STATUSES: ReadonlySet<ExtractionAttempt['executionStatus']> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
-
-const iconButtonClass ='grid size-7 shrink-0 cursor-pointer place-items-center rounded-[3px] text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink'
-
-function HistoryIcon() {
-  return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9M2.5 2.5v2.6h2.6M8 5v3l2 1.5" />
-    </svg>
-  )
-}
 
 /** The card's own action: generating the template, or running this document's extraction. Its name is told apart from
  *  the chat step's options, which say the same things. One done once already (`again`) is an icon in the card's corner,
  *  its words the tooltip; a first one is a button with its words. */
 type WorkflowAction = { label: string; icon?: ReactNode; again?: boolean; name: string; tone: 'positive' | 'secondary' | 'danger'; disabled: boolean; reason: string | null; run: () => void }
 const actionVariant = { positive: 'positive', secondary: 'secondary', danger: 'outline-danger' } as const
-
-/** Where the document's workflow stands: its headline and tone, the card's tint and badge following the tone. */
-type CardTone = 'done' | 'busy' | 'failed' | 'halted' | 'todo'
-const STATUS_HEADLINES: Record<ExtractionAttempt['executionStatus'], readonly [string, CardTone]> = {
-  QUEUED: ['Extraction queued', 'busy'], RUNNING: ['Extraction running', 'busy'], PAUSING: ['Pausing extraction…', 'busy'],
-  PAUSED: ['Extraction paused', 'halted'], STOPPING: ['Stopping extraction…', 'busy'], STOPPED: ['Extraction stopped', 'halted'],
-  FAILED: ['Extraction failed', 'failed'], COMPLETED: ['Extraction completed', 'done'],
-}
-const CARD_TINT: Record<CardTone, string> = { done: 'bg-green-soft', failed: 'bg-danger-soft', busy: 'bg-surface', halted: 'bg-surface', todo: 'bg-surface' }
-const BADGE: Record<CardTone, string> = {
-  done: 'bg-green', failed: 'bg-danger', busy: 'border border-line-strong bg-surface', halted: 'border border-line-strong bg-surface text-ink-muted',
-  todo: 'border border-line-strong bg-surface text-compact font-bold text-ink-muted',
-}
 
 function RightRail({
   open,
@@ -194,17 +163,6 @@ function RightRail({
     else if(anchor.kind==='text')onSelectEvidence({...anchor,producer_observations:anchor.producer_observations.filter(occurrence=>occurrenceIds.includes(occurrence.occurrence_id))},link)
     else onSelectEvidence({...anchor,producer_observations:anchor.producer_observations.filter(occurrence=>occurrenceIds.includes(occurrence.occurrence_id))},link)
   },[open,parsedDocument,onSelectEvidence])
-  // Collapsing or expanding takes away the button that was showing, so the one now shown takes the focus; a mount
-  // moves none.
-  const expandButton = useRef<HTMLButtonElement>(null)
-  const collapseButton = useRef<HTMLButtonElement>(null)
-  const wasOpen = useRef(open)
-  useEffect(() => {
-    if (wasOpen.current === open) return
-    wasOpen.current = open
-    const button = open ? collapseButton : expandButton
-    button.current?.focus()
-  }, [open])
   const showDeveloperUi = isDeveloperUiEnabled()
   // An uncertain admission is reconnected by admission; once settled, the latest reader reads again.
   const latestReading = useDurableReading(latestReader)
@@ -220,9 +178,6 @@ function RightRail({
     : null
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const schemaReady = schemaSnap.view === 'editing'
-  const schemaFieldCount = schemaReady
-    ? countTemplateFields(nodesToTemplate(schemaSnap.draft!.schemaNodes))
-    : 0
   const shown = inspection.attempt ?? extraction.attempt
   // The chat corrects the result Results shows, at the snapshot it shows, unless it is shown read-only (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
@@ -357,13 +312,6 @@ function RightRail({
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
   // Text typed for a cell outlives Results, which is mounted anew for each review cut (its key below).
   const [cellDrafts] = useState(createCellDrafts)
-  const scopeWord = recordScope?.value ? RECORD_SCOPE_WORDS[recordScope.value].short.toLowerCase() : null
-  const schemaDetail = schemaSnap.view === 'generating' ? 'Generating…'
-    : schemaReady ? [`${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`, scopeWord].filter(Boolean).join(' · ')
-      : 'Not created yet'
-  // The schema is the project's; results are one document's, named so the chat never reads as that document's own.
-  // The status leads: the line truncates, and a long file name must not push it out of view.
-  const resultsDetail = `${shown ? shown.executionStatus.toLowerCase() : 'not run yet'} · ${sourceDocumentName}`
   // Each workflow line's own action, reachable whatever step the chat is on: (re)generating the template, or (re)running
   // this document's extraction. What blocks one is said on it.
   const readOnly = inspection.readOnly
@@ -391,129 +339,61 @@ function RightRail({
   })()
   const actions = [generateAction, runAction].filter((action): action is WorkflowAction => action !== null)
 
-  // The shown Extraction's state leads; before one, the template's.
-  const [headline, tone]: readonly [string, CardTone] = schemaSnap.generating ? ['Generating template…', 'busy']
-    : shown ? STATUS_HEADLINES[shown.executionStatus]
-      : schemaReady ? ['Ready to extract', 'todo'] : ['No template yet', 'todo']
-  const templateWord = schemaSnap.generating ? 'generating…' : !schemaReady ? 'not created yet'
-    : shown ? RECORD_SCOPE_WORDS[shown.strategy === 'ARTICLE' ? 'document' : 'records'].short.toLowerCase() : scopeWord ?? `${schemaFieldCount} field${schemaFieldCount === 1 ? '' : 's'}`
   const resultCount = shown && shown.extractionId === latestAttempt?.extractionId ? latestPage?.total : undefined
 
   return (
-    <>
-    {!open && (
-      <div className="flex h-full flex-col items-center">
-        <button
-          ref={expandButton}
-          className="flex cursor-pointer items-center justify-center py-3 text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
-          type="button"
-          title="Expand panel"
-          onClick={handleToggle}
-        >
-          <PanelToggleIcon side="right" />
-        </button>
-        <span className="mt-0.5 text-overline font-bold uppercase tracking-[0.14em] text-ink-muted [writing-mode:vertical-rl]">
-          {activeView === 'chat' ? 'Project chat' : `Project chat · ${VIEW_TITLES[activeView]}`}
-        </span>
-      </div>
-    )}
-    {/* Collapsed, the rail keeps everything below mounted, so a collapse never destroys work in it. `hidden` beats
-        `flex` only through the preflight's `[hidden] { display: none !important }`. */}
-    <div hidden={!open} className="flex h-full min-h-0 flex-col">
-      {/* As tall as the document's tab strip, so their bottom lines meet; the title starts at the cards' left edge. */}
-      <div className="flex min-h-[52px] shrink-0 items-center gap-1 bg-navigation py-1.5 pl-3.5 pr-2">
-        {activeView === 'chat' ? (
-          <div className="min-w-0 flex-1">
-            <h2 className="m-0 truncate text-overline font-bold uppercase tracking-[0.12em] text-ink-muted">Project chat</h2>
-            {projectName && <span className="sr-only">{projectName}</span>}
-          </div>
-        ) : (
-          <>
-            {(() => {
-              const backTarget: Exclude<RailView, 'compare'> = activeView === 'compare' ? compareReturnView : 'chat'
-              const backText = backTarget === 'chat' ? 'Chat' : VIEW_TITLES[backTarget]
-              const accessibleBack = `Back to ${backTarget === 'chat' ? 'chat' : VIEW_TITLES[backTarget]}`
-              return (
-                <button
-                  type="button"
-                  aria-label={accessibleBack}
-                  title={accessibleBack}
-                  onClick={() => (activeView === 'compare' ? closeCompare(backTarget) : handleViewChange('chat'))}
-                  className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-1 text-compact font-semibold text-ink-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
-                >
-                  <span aria-hidden="true">←</span> {backText}
-                </button>
-              )
-            })()}
-            <h2 className="m-0 min-w-0 flex-1 truncate text-[13px] font-bold text-ink has-[~div:not(:empty):not([hidden])]:sr-only">{VIEW_TITLES[activeView]}</h2>
-            <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={activeView !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />
-            <div ref={setCompareHeaderSlot} role="group" aria-label="Compare controls" hidden={activeView !== 'compare'} className="flex min-w-0 flex-1 items-center justify-end gap-1.5" />
-          </>
-        )}
-        {activeView === 'chat' && <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />}
-        {activeView === 'chat' && showDeveloperUi && (
-          <button type="button" className={`${iconButtonClass} w-auto px-1.5 text-overline font-bold uppercase`} title="Evidence" aria-label="Evidence"
-            onClick={() => handleViewChange('evidence')}>Ev{parsedDocument ? ` ${parsedDocument.evidence_index.anchors.length}` : ''}</button>
-        )}
-        {activeView === 'chat' && historyAvailable && (
-          <button type="button" className={iconButtonClass} title="History" aria-label="History" onClick={() => handleViewChange('history')}>
-            <HistoryIcon />
-          </button>
-        )}
-        <button
-          ref={collapseButton}
-          className={iconButtonClass}
-          type="button"
-          title="Collapse panel"
-          onClick={handleToggle}
-        >
-          <PanelToggleIcon side="right" />
-        </button>
-      </div>
+    <RailLayout
+      open={open}
+      onToggle={handleToggle}
+      projectName={projectName}
+      view={activeView}
+      backTarget={activeView === 'compare' ? compareReturnView : 'chat'}
+      onBack={() => activeView === 'compare' ? closeCompare() : handleViewChange('chat')}
+      onHistory={historyAvailable ? () => handleViewChange('history') : undefined}
+      headerActions={(iconButtonClass) => activeView === 'chat' ? (
+        <>
+          <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />
+          {showDeveloperUi && (
+            <button type="button" className={`${iconButtonClass} w-auto px-1.5 text-overline font-bold uppercase`} title="Evidence" aria-label="Evidence"
+              onClick={() => handleViewChange('evidence')}>Ev{parsedDocument ? ` ${parsedDocument.evidence_index.anchors.length}` : ''}</button>
+          )}
+        </>
+      ) : (
+        <>
+          <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={activeView !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />
+          <div ref={setCompareHeaderSlot} role="group" aria-label="Compare controls" hidden={activeView !== 'compare'} className="flex min-w-0 flex-1 items-center justify-end gap-1.5" />
+        </>
+      )}
+    >
       {activeView === 'chat' && (
-        <nav aria-label="Template and results" className={`mx-3.5 mt-3.5 shrink-0 rounded-card border border-line px-3 pt-3.5 pb-2.5 ${CARD_TINT[tone]}`}>
-          <div className="flex items-start gap-3">
-            <span aria-hidden="true" className={`mt-0.5 grid size-7 shrink-0 place-items-center rounded-full ${BADGE[tone]}`}>
-              {tone === 'done' ? <ApprovedGlyph className="text-white" /> : tone === 'failed' ? <RejectedGlyph className="text-white" />
-                : tone === 'busy' ? <SpinnerGlyph /> : tone === 'halted' ? (shown?.executionStatus === 'PAUSED' ? <PauseGlyph /> : <StopGlyph />)
-                  : schemaReady ? 2 : 1}
-            </span>
-            <div className="min-w-0 flex-1">
-              <h3 className="font-bold text-ink">{headline}</h3>
-              <p className="mt-0.5 text-secondary text-ink-muted">
-                Template: {templateWord}
-                {resultCount != null && shown && <> · <span className="whitespace-nowrap">Results: {resultCount} {shown.strategy === 'ARTICLE' ? (resultCount === 1 ? 'field' : 'fields') : (resultCount === 1 ? 'value' : 'values')}</span></>}
-              </p>
-            </div>
-            {/* Doing either step again. The tooltip shows at once on hover and on keyboard focus, unlike a title, and
-                says what blocks the action; it opens leftwards so the rail's edge never clips it. */}
-            {actions.some((action) => action.again) && (
-              <div role="group" aria-label="Do again" className="flex shrink-0 gap-1.5">
-                {actions.filter((action) => action.again).map((action) => (
-                  <span key={action.name} className="group relative">
-                    <button type="button" aria-label={action.name} aria-description={action.reason ?? undefined} disabled={action.disabled} onClick={action.run}
-                      className="grid size-9 cursor-pointer place-items-center rounded-control border border-line-strong bg-surface text-ink shadow-control outline-none transition-colors hover:bg-surface-muted focus-visible:border-accent disabled:cursor-default disabled:opacity-60 [&>svg]:size-5">
-                      {action.icon}
-                    </button>
-                    <span aria-hidden="true" className="pointer-events-none absolute top-full right-0 z-20 mt-1.5 hidden w-max max-w-56 rounded-control bg-ink px-2 py-1 text-compact font-semibold text-white shadow-control group-hover:block group-has-focus-visible:block">
-                      {action.label}
-                      {action.reason && <span className="block font-normal opacity-80">Not now: {action.reason}</span>}
-                    </span>
+        <WorkflowCard
+          template={schemaReady ? { nodes: schemaSnap.draft!.schemaNodes, scope: recordScope?.value } : undefined}
+          generating={schemaSnap.generating}
+          shown={shown}
+          sourceDocumentName={sourceDocumentName}
+          resultCount={resultCount}
+          onView={handleViewChange}
+          repeat={actions.some((action) => action.again) && (
+            <div role="group" aria-label="Do again" className="flex shrink-0 gap-1.5">
+              {actions.filter((action) => action.again).map((action) => (
+                <span key={action.name} className="group relative">
+                  <button type="button" aria-label={action.name} aria-description={action.reason ?? undefined} disabled={action.disabled} onClick={action.run}
+                    className="grid size-9 cursor-pointer place-items-center rounded-control border border-line-strong bg-surface text-ink shadow-control outline-none transition-colors hover:bg-surface-muted focus-visible:border-accent disabled:cursor-default disabled:opacity-60 [&>svg]:size-5">
+                    {action.icon}
+                  </button>
+                  <span aria-hidden="true" className="pointer-events-none absolute top-full right-0 z-20 mt-1.5 hidden w-max max-w-56 rounded-control bg-ink px-2 py-1 text-compact font-semibold text-white shadow-control group-hover:block group-has-focus-visible:block">
+                    {action.label}
+                    {action.reason && <span className="block font-normal opacity-80">Not now: {action.reason}</span>}
                   </span>
-                ))}
-              </div>
-            )}
-          </div>
-          {/* A button that does not fit takes the next row whole: no label breaks inside its button. */}
-          <div className="mt-3.5 flex flex-wrap gap-2 [&>button]:min-h-9 [&>button]:flex-auto [&>button]:whitespace-nowrap [&_svg]:size-5">
-            <Button aria-label={`Open template: ${schemaDetail}`} onClick={() => handleViewChange('schema')}>View template</Button>
-            {actions.filter((action) => !action.again).map((action) => (
-              <Button key={action.name} variant={actionVariant[action.tone]} aria-label={action.name} title={action.reason ? `${action.name}: ${action.reason}` : action.name}
-                disabled={action.disabled} onClick={action.run}>{action.icon}{action.label}</Button>
-            ))}
-            <Button variant={shown ? 'primary' : 'secondary'} aria-label={`Open results: ${resultsDetail}`} onClick={() => handleViewChange('results')}>Open results</Button>
-          </div>
-        </nav>
+                </span>
+              ))}
+            </div>
+          )}
+          actions={actions.filter((action) => !action.again).map((action) => (
+            <Button key={action.name} variant={actionVariant[action.tone]} aria-label={action.name} title={action.reason ? `${action.name}: ${action.reason}` : action.name}
+              disabled={action.disabled} onClick={action.run}>{action.icon}{action.label}</Button>
+          ))}
+        />
       )}
 
       {/* Status belongs to the latest run, including an unanswered re-run while prior results remain visible. Mounted only
@@ -564,11 +444,11 @@ function RightRail({
 
       {/* Every view's body stays mounted so chat drafts and schema edit state survive leaving a view and a collapse. */}
       {showDeveloperUi && (
-        <div id="rail-panel-evidence" role="region" aria-label="Evidence" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'evidence'}>
+        <RailPanel view="evidence" active={activeView}>
           <EvidenceTab document={parsedDocument} onSelectAnchor={onSelectEvidence} />
-        </div>
+        </RailPanel>
       )}
-      <div id="rail-panel-schema" role="region" aria-label="Template" tabIndex={-1} className="template-pane min-h-0 flex-1" hidden={activeView !== 'schema'}>
+      <RailPanel view="schema" active={activeView}>
         <SchemaPanel
           schema={schema}
           onGenerateInstructions={onGenerateInstructions}
@@ -585,8 +465,8 @@ function RightRail({
             openCompare({ mode: 'template', fromRevisionId, toRevisionId })
           }
         />
-      </div>
-      <div id="rail-panel-results" role="region" aria-label="Results" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'results'}>
+      </RailPanel>
+      <RailPanel view="results" active={activeView}>
         {shown ? <DurableResults
           key={`${shown.extractionId}:${inspection.cut ? `${inspection.cut.snapshotVersion}:${inspection.cut.feedbackVersion}` : 'live'}`}
           attempt={shown}
@@ -627,13 +507,13 @@ function RightRail({
           </p>
           {!inspection.readOnly && schemaReady && <p className="mt-1.5 mb-0 max-w-full text-compact font-semibold text-ink [overflow-wrap:anywhere]">{runUnavailableReason ?? 'The chat offers Run extraction as its next step.'}</p>}
         </div>}
-      </div>
-      {historyAvailable && <div id="rail-panel-history" role="region" aria-label="History" tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto" hidden={activeView !== 'history'}>
+      </RailPanel>
+      {historyAvailable && <RailPanel view="history" active={activeView}>
         {documentHistory && <div className="p-3 pb-0">{documentHistory(open && activeView === 'history')}</div>}
         <div ref={setHistorySlot} />
-      </div>}
+      </RailPanel>}
       {compareMounted && (
-        <div id="rail-panel-compare" role="region" aria-label="Compare" tabIndex={-1} className="min-h-0 flex-1" hidden={activeView !== 'compare'}>
+        <RailPanel view="compare" active={activeView}>
           <ExtractionCompareView
             projectContextId={projectContextId ?? chatScope?.projectContextId ?? project?.id ?? ''}
             sourceDocumentId={sourceDocumentId ?? chatScope?.sourceDocumentId ?? null}
@@ -667,7 +547,7 @@ function RightRail({
             }}
             onClose={() => closeCompare()}
           />
-        </div>
+        </RailPanel>
       )}
       <RailChat
         actionsSlot={chatActionsSlot}
@@ -707,8 +587,7 @@ function RightRail({
         <RegenerateDialog instructions={chat.instructions} nodes={schemaSnap.draft!.schemaNodes} generating={schemaSnap.generating}
           onCancel={() => setRegenerating(null)} onRegenerate={onGenerateInstructions} />
       )}
-    </div>
-    </>
+    </RailLayout>
   )
 }
 
