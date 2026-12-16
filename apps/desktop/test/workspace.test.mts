@@ -14,8 +14,9 @@ import { render } from '../src/export.ts'
 import { Workspace } from '../src/workspace.ts'
 import { Preparation } from '../src/preparation.ts'
 import { models } from '../src/models.ts'
+import type { CodexAuthController } from '../src/transport.ts'
 const key = 'private-secret-0101'
-function start(t, action?, preparation?, options?: { weights?; codexModels? }) {
+function start(t, action?, preparation?, options?: { weights?; codexModels?; codexAuth?: CodexAuthController }) {
   const { q, lib, root, file } = fixture(t, action)
   const probes = [],
     starts = [],
@@ -58,6 +59,7 @@ function start(t, action?, preparation?, options?: { weights?; codexModels? }) {
     undefined,
     preparation,
     options?.codexModels,
+    options?.codexAuth,
   )
   const call = (m, p = {}) => app.call(m, p)
   return { call, q, lib, file, root, c, engine, probes, starts, reviews, weightCalls }
@@ -515,3 +517,60 @@ test(
     assert.deepEqual(await verifying, { kind: 'cuda', valid: false })
   },
 )
+
+test('codexAuthStatus, codexLoginStart, codexLoginCancel, codexLogout RPCs validate params and dispose on drain', async (t) => {
+  const fallback = start(t)
+  assert.deepEqual(await fallback.call('codexAuthStatus'), { state: 'not_installed' })
+  await assert.rejects(fallback.call('codexLoginStart'), /provider_unavailable/)
+  assert.deepEqual(await fallback.call('codexLoginCancel'), { cancelled: true })
+  assert.deepEqual(await fallback.call('codexLogout'), { state: 'unauthenticated' })
+
+  let disposed = false
+  let state: 'unauthenticated' | 'pending' | 'authenticated' = 'unauthenticated'
+  const codexAuth: CodexAuthController = {
+    async status() {
+      return state === 'pending'
+        ? { state: 'pending', loginId: 'l1', authUrl: 'https://auth.openai.com/oauth/authorize?state=fake' }
+        : { state }
+    },
+    async startLogin() {
+      state = 'pending'
+      return { loginId: 'l1', authUrl: 'https://auth.openai.com/oauth/authorize?state=fake' }
+    },
+    async cancelLogin() {
+      state = 'unauthenticated'
+      return { cancelled: true }
+    },
+    async logout() {
+      state = 'unauthenticated'
+      return { state: 'unauthenticated' }
+    },
+    async dispose() {
+      disposed = true
+      state = 'unauthenticated'
+    },
+  }
+
+  const { call } = start(t, undefined, undefined, { codexAuth })
+  for (const method of ['codexAuthStatus', 'codexLoginStart', 'codexLoginCancel', 'codexLogout']) {
+    await assert.rejects(call(method, { extra: 1 }))
+  }
+
+  assert.deepEqual(await call('codexAuthStatus'), { state: 'unauthenticated' })
+  assert.deepEqual(await call('codexLoginStart'), {
+    loginId: 'l1',
+    authUrl: 'https://auth.openai.com/oauth/authorize?state=fake',
+  })
+  assert.equal((await call('codexAuthStatus')).state, 'pending')
+  assert.deepEqual(await call('codexLoginCancel'), { cancelled: true })
+  assert.deepEqual(await call('codexAuthStatus'), { state: 'unauthenticated' })
+
+  await call('codexLoginStart')
+  state = 'authenticated'
+  assert.deepEqual(await call('codexAuthStatus'), { state: 'authenticated' })
+  assert.deepEqual(await call('codexLogout'), { state: 'unauthenticated' })
+
+  await call('prepareExit')
+  await call('drain')
+  assert.equal(disposed, true)
+})

@@ -144,6 +144,10 @@ fn operations() {
         "downloadWeights",
         "cancelDownload",
         "codexModels",
+        "codexAuthStatus",
+        "codexLoginStart",
+        "codexLoginCancel",
+        "codexLogout",
         "verifyWeights",
         "deleteWeights",
         "setPreferences",
@@ -227,6 +231,7 @@ fn private_operations() {
         "state\0",
         "launch",
         "shell",
+        "openCodexLoginUrl",
     ] {
         assert!(!forwarded(name), "{name}");
     }
@@ -511,4 +516,60 @@ fn unix_inherited_lock_blocks_second_archive_while_child_ignores_eof() {
     assert!(Archive::open(dir.path().to_path_buf()).is_err());
     bridge.shutdown();
     assert!(Archive::open(dir.path().to_path_buf()).is_ok());
+}
+
+#[test]
+fn validate_codex_login_url_allows_only_official_https_auth_endpoints() {
+    for valid in [
+        "https://auth.openai.com/oauth/authorize",
+        "https://auth.openai.com/oauth/authorize/",
+        "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&state=fake-state",
+        "https://auth.openai.com/codex/device",
+        "https://auth.openai.com/codex/device?user_code=ABCD-EFGH",
+        "https://AUTH.OPENAI.COM/oauth/authorize?state=upper",
+    ] {
+        let parsed = validate_codex_login_url(valid).expect(valid);
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("auth.openai.com"));
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "https://auth.openai.com/oauth/authorize?a=1 b=2",
+        "https://auth.openai.com/oauth/authorize\n",
+        "https://auth.openai.com/oauth/authorize\t",
+        "https://auth.openai.com/oauth/authorize\0",
+        "https://auth.openai.com\\oauth\\authorize",
+        "http://auth.openai.com/oauth/authorize",
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "https://example.test/oauth/authorize",
+        "https://openai.com/oauth/authorize",
+        "https://chatgpt.com/oauth/authorize",
+        "https://auth.openai.com.evil.com/oauth/authorize",
+        "https://evil.auth.openai.com/oauth/authorize",
+        "https://auth.openai.com./oauth/authorize",
+        "https://127.0.0.1/oauth/authorize",
+        "https://[::1]/oauth/authorize",
+        "https://auth.openai.com:443/oauth/authorize",
+        "https://auth.openai.com:8443/oauth/authorize",
+        "https://user@auth.openai.com/oauth/authorize",
+        "https://user:pass@auth.openai.com/oauth/authorize",
+        "https://auth.openai.com/oauth/authorize#fragment",
+        "https://auth.openai.com/oauth/authorize#",
+        "https://auth.openai.com/",
+        "https://auth.openai.com/login",
+        "https://auth.openai.com/oauth/token",
+        "https://auth.openai.com/oauth/authorize/extra",
+        "https://auth.openai.com/codex/device/extra",
+        "https://auth.openai.com/oauth/../codex/device",
+    ] {
+        assert_eq!(
+            validate_codex_login_url(invalid),
+            Err(INVALID),
+            "expected rejection for {invalid:?}"
+        );
+    }
 }

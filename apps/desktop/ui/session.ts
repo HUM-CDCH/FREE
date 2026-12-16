@@ -21,6 +21,7 @@ const errors: Record<string, string> = {
   invalid_connection: 'Check the base URL, model ID and API key.',
   credential_missing: 'The API key is missing. Configure this model again.',
   credential_rejected: 'Access denied. Check the API key or sign in to Codex again.',
+  codex_login_failed: 'Could not complete Codex sign-in. Try signing in again.',
   keyring_unavailable: 'Unlock the system keychain or use a key for this session.',
   model_not_found: 'This provider does not offer the selected model.',
   connection_changed: 'The connection changed. Check the model and destination.',

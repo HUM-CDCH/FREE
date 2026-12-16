@@ -180,6 +180,10 @@ fn forwarded(method: &str) -> bool {
             | "downloadWeights"
             | "cancelDownload"
             | "codexModels"
+            | "codexAuthStatus"
+            | "codexLoginStart"
+            | "codexLoginCancel"
+            | "codexLogout"
             | "verifyWeights"
             | "deleteWeights"
             | "setPreferences"
@@ -287,6 +291,11 @@ async fn api(
         "checkUpdate" if empty => update::offer(&app).await,
         "installUpdate" if fields.len() == 1 => {
             window::upgrade(&app, params["version"].as_str().ok_or(INVALID)?).await?;
+            Ok(Value::Null)
+        }
+        "openCodexLoginUrl" if fields.len() == 1 => {
+            let url = params["url"].as_str().ok_or(INVALID)?;
+            open_codex_login_url(url).await?;
             Ok(Value::Null)
         }
         "archive" if empty => bridge.call("archive", params).await,
@@ -454,6 +463,106 @@ fn service_command(profile: &Path, codex_home: &Path, root: &Path) -> Command {
         command.env("FREE_CODEX_DEV_FALLBACK", "1");
     }
     command
+}
+
+fn validate_codex_login_url(raw: &str) -> Result<tauri::Url, &'static str> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return Err(INVALID);
+    }
+    let url = tauri::Url::parse(raw).map_err(|_| INVALID)?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || url.host_str() != Some("auth.openai.com")
+        || !matches!(
+            url.path(),
+            "/oauth/authorize" | "/oauth/authorize/" | "/codex/device"
+        )
+    {
+        return Err(INVALID);
+    }
+    let rest = raw.get("https://".len()..).ok_or(INVALID)?;
+    let (authority, rest_after_auth) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !authority.eq_ignore_ascii_case("auth.openai.com") {
+        return Err(INVALID);
+    }
+    let raw_path = rest_after_auth.split('?').next().unwrap_or("");
+    if raw_path != url.path() {
+        return Err(INVALID);
+    }
+    Ok(url)
+}
+
+#[cfg(windows)]
+fn open_browser_url(target: &str) -> Result<(), String> {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let verb = wide("open");
+    let url = wide(target);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) > 32 {
+        Ok(())
+    } else {
+        Err("open_failed".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_browser_url(target: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    Command::new("open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "open_failed".to_owned())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_browser_url(target: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    Command::new("xdg-open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "open_failed".to_owned())
+}
+
+async fn open_codex_login_url(raw: &str) -> Result<(), String> {
+    let url = validate_codex_login_url(raw).map_err(str::to_owned)?;
+    let target = url.as_str().to_owned();
+    tokio::task::spawn_blocking(move || open_browser_url(&target))
+        .await
+        .map_err(|_| "open_failed".to_owned())?
 }
 
 fn local(url: &tauri::Url) -> bool {

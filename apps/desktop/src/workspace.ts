@@ -13,7 +13,7 @@ import { OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import type { CodexCatalogResult } from './transport.ts'
+import type { CodexAuthController, CodexCatalogResult } from './transport.ts'
 
 const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
 const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
@@ -68,6 +68,7 @@ export class Workspace {
     private readonly shutdown?: AbortSignal,
     private readonly preparation?: Preparation,
     private readonly codexModels?: (signal: AbortSignal) => Promise<CodexCatalogResult>,
+    private readonly codexAuth?: CodexAuthController,
   ) {
     this.advice = new Advice(q, connections)
     q.write(() => q.db.exec(preferencesDdl))
@@ -167,7 +168,7 @@ export class Workspace {
         empty.parse(params)
         this.closing = true
         this.preparation?.cancel()
-        return this.drain ??= Promise.allSettled([this.engine.drain(), this.preparation?.finish(), ...this.pending]).then(results => {
+        return this.drain ??= Promise.allSettled([this.engine.drain(), this.preparation?.finish(), this.codexAuth?.dispose(), ...this.pending]).then(results => {
           if (results.some(r => r.status === 'rejected')) throw Error('save_failed')
           return null
         })
@@ -213,6 +214,19 @@ export class Workspace {
         const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
         return this.codexModels ? this.codexModels(signal) : { status: 'not_installed', models: [] }
       }
+      case 'codexAuthStatus':
+        empty.parse(params)
+        return this.codexAuth ? this.codexAuth.status() : { state: 'not_installed' }
+      case 'codexLoginStart':
+        empty.parse(params)
+        if (!this.codexAuth) throw Error('provider_unavailable')
+        return this.codexAuth.startLogin()
+      case 'codexLoginCancel':
+        empty.parse(params)
+        return this.codexAuth ? this.codexAuth.cancelLogin() : { cancelled: true }
+      case 'codexLogout':
+        empty.parse(params)
+        return this.codexAuth ? this.codexAuth.logout() : { state: 'unauthenticated' }
       case 'downloadWeights':
         if (!this.preparation) throw Error('invalid_request')
         if (Object.hasOwn(params, 'items')) return this.preparation.startBatch(params)

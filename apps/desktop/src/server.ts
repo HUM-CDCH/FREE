@@ -12,7 +12,7 @@ import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete, listCodexModels, resolveCodexExecutable } from './transport.ts'
+import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable } from './transport.ts'
 import { probe } from './probe.ts'
 import { start } from './worker.ts'
 import { access } from './vault.ts'
@@ -117,7 +117,8 @@ function open(db: DatabaseSync, profile: string) {
       return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]), resolveCodexExecutable())
     }, child, validator(document))
   })
-  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready), shutdown.signal, preparation, signal => listCodexModels(signal, resolveCodexExecutable()))
+  const codexAuth = createCodexAuthController(() => resolveCodexExecutable(), shutdown.signal)
+  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready), shutdown.signal, preparation, signal => listCodexModels(signal, resolveCodexExecutable()), codexAuth)
   return app.call.bind(app)
 }
 
@@ -125,7 +126,7 @@ const errors = new Set([
   'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
   'archive_busy', 'restart_required', 'recovery_required',
   'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
-  'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'model_not_found', 'incompatible_schema',
+  'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'codex_login_failed', 'model_not_found', 'incompatible_schema',
   'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',

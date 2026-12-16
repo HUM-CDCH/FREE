@@ -27,7 +27,7 @@ import { models, type OcrModel } from '../src/models.ts'
 import { Preparation } from '../src/preparation.ts'
 import { Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
-import { listCodexModels } from '../src/transport.ts'
+import { createCodexAuthController, listCodexModels, type CodexAuthController } from '../src/transport.ts'
 import { access } from '../src/vault.ts'
 import { Workspace, type WorkspaceState } from '../src/workspace.ts'
 
@@ -93,6 +93,7 @@ function openWorkspace(
   options: {
     preparation?: Preparation
     codexExecutable?: string[]
+    codexAuth?: CodexAuthController
     weights?: (ocr: boolean, ocrModel?: OcrModel) => Promise<{ ready: true }>
     parseLog?: Array<{ ocr: boolean; ocrModel?: OcrModel }>
   } = {},
@@ -125,6 +126,7 @@ function openWorkspace(
       undefined,
       options.preparation,
       options.codexExecutable ? (signal) => listCodexModels(signal, options.codexExecutable) : undefined,
+      options.codexAuth,
     )
     return app.call.bind(app)
   })
@@ -600,4 +602,77 @@ test('R3: Surya 2 Python sidecar subprocess verifies weights, detects absence/ta
   assert.equal(unknownRes.stderr.includes('Traceback'), false)
   assert.equal(unknownRes.stderr.includes(modelsRoot), false)
   await assert.rejects(boot.call('weights', { ocr: true, ocrModel: 'bogus_ocr_model' }), (err) => err instanceof z.ZodError)
+})
+
+test('R2 Part A: Guided Codex login/status/cancel/logout and drain cleanup through Workspace', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-acc-codex-auth-'))
+  const profileDir = join(dir, 'profile')
+  const stateFile = join(dir, 'auth-state.txt')
+  const cancelMarker = join(dir, 'hung-cancel.txt')
+  mkdirSync(profileDir)
+  let boot: ReturnType<typeof openWorkspace> | undefined
+  let authCtrl: CodexAuthController | undefined
+  t.after(async () => {
+    await authCtrl?.dispose()
+    boot?.vault.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+  })
+
+  const statefulExe = [process.execPath, transportFixture, 'auth-state:' + stateFile]
+  authCtrl = createCodexAuthController(() => statefulExe)
+  boot = openWorkspace(profileDir, {
+    codexExecutable: statefulExe,
+    codexAuth: authCtrl,
+  })
+
+  // 1. Starts unauthenticated for both status and model catalog
+  assert.deepEqual(await boot.call('codexAuthStatus'), { state: 'unauthenticated' })
+  assert.deepEqual(await boot.call('codexModels'), { status: 'unauthenticated', models: [] })
+
+  // 2. Start login -> pending with allowlisted authUrl -> completes to authenticated without PII
+  const started = await boot.call<{ loginId: string; authUrl: string }>('codexLoginStart')
+  assert.equal(started.loginId, 'login-stateful')
+  assert.match(started.authUrl, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/)
+  assert.deepEqual(await boot.call('codexAuthStatus'), {
+    state: 'pending',
+    loginId: started.loginId,
+    authUrl: started.authUrl,
+  })
+
+  for (let i = 0; i < 50; i++) {
+    const st = await boot.call<{ state: string }>('codexAuthStatus')
+    if (st.state === 'authenticated') break
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  const authed = await boot.call<{ state: string }>('codexAuthStatus')
+  assert.deepEqual(authed, { state: 'authenticated' })
+  assert.equal(JSON.stringify(authed).includes('fake@example.test'), false)
+
+  // 3. After authentication, codexModels becomes ready
+  const modelsAfterLogin = await boot.call<{ status: string; models: unknown[] }>('codexModels')
+  assert.equal(modelsAfterLogin.status, 'ready')
+
+  // 4. Logout clears session back to unauthenticated
+  assert.deepEqual(await boot.call('codexLogout'), { state: 'unauthenticated' })
+  assert.deepEqual(await boot.call('codexAuthStatus'), { state: 'unauthenticated' })
+  assert.deepEqual(await boot.call('codexModels'), { status: 'unauthenticated', models: [] })
+
+  boot.vault.close()
+  await authCtrl.dispose()
+
+  // 5. Pending login with hung cancel is killed cleanly by codexLoginCancel and drain
+  const hungExe = [process.execPath, transportFixture, 'login-pending-hung-cancel:' + cancelMarker]
+  authCtrl = createCodexAuthController(() => hungExe)
+  boot = openWorkspace(profileDir, {
+    codexExecutable: hungExe,
+    codexAuth: authCtrl,
+  })
+  await boot.call('codexLoginStart')
+  assert.deepEqual(await boot.call('codexLoginCancel'), { cancelled: true })
+  assert.equal(existsSync(cancelMarker), true)
+  assert.deepEqual(await boot.call('codexAuthStatus'), { state: 'unauthenticated' })
+
+  await boot.call('codexLoginStart')
+  assert.equal(await boot.call('prepareExit'), false)
+  assert.equal((await boot.call('drain')) ?? null, null)
 })

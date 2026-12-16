@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants as fsConstants, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -380,6 +380,558 @@ export type CodexCatalogStatus = 'ready' | 'not_installed' | 'unauthenticated' |
 export type CodexCatalogResult = {
   status: CodexCatalogStatus
   models: CodexModelInfo[]
+}
+
+export type CodexAuthErrorCode =
+  | 'codex_login_failed'
+  | 'keyring_unavailable'
+  | 'provider_unavailable'
+  | 'credential_rejected'
+  | 'cancelled'
+
+export type CodexAuthStatus = {
+  state: 'not_installed' | 'unauthenticated' | 'pending' | 'authenticated' | 'error'
+  loginId?: string
+  authUrl?: string
+  errorCode?: CodexAuthErrorCode
+}
+
+export type CodexLoginStartResult = {
+  loginId: string
+  authUrl: string
+}
+
+export type CodexAuthController = {
+  status(): Promise<CodexAuthStatus>
+  startLogin(): Promise<CodexLoginStartResult>
+  cancelLogin(): Promise<{ cancelled: true }>
+  logout(): Promise<{ state: 'unauthenticated' }>
+  dispose(): Promise<void>
+}
+
+export function isAllowedCodexLoginUrl(raw: string): boolean {
+  if (typeof raw !== 'string' || !raw || /[\s\x00-\x1f\x7f\\#]/.test(raw)) return false
+  const url = URL.parse(raw)
+  if (!url) return false
+  if (
+    url.protocol !== 'https:' ||
+    url.hostname !== 'auth.openai.com' ||
+    url.port !== '' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.hash !== ''
+  ) {
+    return false
+  }
+  const rest = raw.slice('https://'.length)
+  const boundary = rest.search(/[/?]/)
+  const authority = boundary === -1 ? rest : rest.slice(0, boundary)
+  if (authority.toLowerCase() !== 'auth.openai.com') return false
+  const rawPath = (boundary === -1 ? '' : rest.slice(boundary)).split('?', 1)[0] ?? ''
+  if (rawPath !== url.pathname) return false
+  return url.pathname === '/oauth/authorize' || url.pathname === '/oauth/authorize/' || url.pathname === '/codex/device'
+}
+
+function validateCodexConfig(c: any): CodexAuthErrorCode | null {
+  if (
+    !c ||
+    (c.model_provider ?? 'openai') !== 'openai' ||
+    c.openai_base_url ||
+    c.model_providers?.openai ||
+    (c.chatgpt_base_url && !/^https:\/\/chatgpt\.com\/backend-api\/?$/.test(c.chatgpt_base_url))
+  ) {
+    return 'provider_unavailable'
+  }
+  if (c.cli_auth_credentials_store !== 'keyring') return 'keyring_unavailable'
+  return null
+}
+
+function mapCodexAuthError(issue: unknown, fallback: CodexAuthErrorCode): CodexAuthErrorCode {
+  const obj = issue && typeof issue === 'object' ? (issue as Record<string, any>) : undefined
+  const info = obj?.codexErrorInfo ?? obj?.data?.codexErrorInfo
+  const msg = typeof obj?.message === 'string' ? obj.message : typeof issue === 'string' ? issue : ''
+  if (info === 'unauthorized') return 'credential_rejected'
+  if (info === 'keyringUnavailable' || /keyring|keychain|secret.?service|credential.?store/i.test(msg)) {
+    return 'keyring_unavailable'
+  }
+  if (info === 'cancelled' || /\bcancel(?:led|ed)?\b/i.test(msg)) return 'cancelled'
+  return fallback
+}
+
+const AUTH_HANDSHAKE_TIMEOUT_MS = 15_000
+const AUTH_LOGIN_TIMEOUT_MS = 5 * 60_000
+const AUTH_CANCEL_GRACE_MS = 500
+
+export function createCodexAuthController(
+  resolveExec: () => CodexExecutable | null = () => resolveCodexExecutable(),
+  shutdown?: AbortSignal,
+  options?: { loginTimeoutMs?: number },
+): CodexAuthController {
+  type ActiveLogin = {
+    loginId: string
+    child: ChildProcess
+    send: (method: string, id?: number, params?: unknown) => void
+    kill: () => void
+    closed: Promise<void>
+    cleanup: () => Promise<void>
+    markCancelled: () => void
+    nextId: () => number
+  }
+
+  const loginTimeoutMs = options?.loginTimeoutMs ?? AUTH_LOGIN_TIMEOUT_MS
+  let disposed = false
+  let inMemoryStatus: CodexAuthStatus | null = null
+  let activeLogin: ActiveLogin | null = null
+  const retiringCleanups = new Set<Promise<void>>()
+  let startupAbort: AbortController | null = null
+  let opQueue: Promise<unknown> = Promise.resolve()
+
+  const enqueueOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = opQueue.then(fn, fn)
+    opQueue = run.then(() => {}, () => {})
+    return run
+  }
+
+  const trackCleanup = (promise: Promise<void>) => {
+    retiringCleanups.add(promise)
+    void promise.finally(() => {
+      retiringCleanups.delete(promise)
+    })
+    return promise
+  }
+
+  const cancelActiveLogin = async (sendRpc: boolean) => {
+    const current = activeLogin
+    if (current) {
+      activeLogin = null
+      current.markCancelled()
+      if (sendRpc) {
+        try {
+          current.send('account/login/cancel', current.nextId(), { loginId: current.loginId })
+          await Promise.race([
+            current.closed,
+            new Promise<void>(resolve => setTimeout(resolve, AUTH_CANCEL_GRACE_MS)),
+          ])
+        } catch {
+          // Proceed to unconditional SIGKILL below.
+        }
+      }
+      current.kill()
+      await current.cleanup()
+    }
+    if (retiringCleanups.size > 0) {
+      await Promise.allSettled([...retiringCleanups])
+    }
+  }
+
+  const dispose = async () => {
+    disposed = true
+    startupAbort?.abort()
+    await enqueueOp(async () => {
+      await cancelActiveLogin(false)
+      inMemoryStatus = null
+    })
+  }
+
+  if (shutdown) {
+    if (shutdown.aborted) {
+      disposed = true
+    } else {
+      shutdown.addEventListener('abort', () => { void dispose() }, { once: true })
+    }
+  }
+
+  const spawnSession = async () => {
+    const launch = buildCodexLaunch(resolveExec())
+    if (!launch) return { kind: 'not_installed' as const }
+    const env = buildCodexEnv(launch.envOverrides)
+    if (!env) return { kind: 'env_error' as const }
+    const cwd = await mkdtemp(join(tmpdir(), 'free-codex-auth-'))
+    const child = spawn(launch.bin, launch.args, {
+      cwd,
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+    let spawnError: NodeJS.ErrnoException | undefined
+    const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
+    child.once('error', error => {
+      spawnError = error as NodeJS.ErrnoException
+      lines.close()
+    })
+    child.stdin.on('error', kill)
+    const send = (method: string, id?: number, params?: unknown) =>
+      child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
+    const cleanup = async () => {
+      lines.close()
+      child.stdin.destroy()
+      kill()
+      await closed
+      await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
+    }
+    return {
+      kind: 'ok' as const,
+      cwd,
+      child,
+      lines,
+      closed,
+      kill,
+      send,
+      cleanup,
+      getSpawnError: () => spawnError,
+    }
+  }
+
+  const status = async (): Promise<CodexAuthStatus> => {
+    if (disposed || shutdown?.aborted) return { state: 'unauthenticated' }
+    if (inMemoryStatus) return { ...inMemoryStatus }
+    return enqueueOp(async () => {
+      if (disposed || shutdown?.aborted) return { state: 'unauthenticated' }
+      if (inMemoryStatus) return { ...inMemoryStatus }
+      const session = await spawnSession()
+      if (session.kind === 'not_installed') return { state: 'not_installed' }
+      if (session.kind === 'env_error') return { state: 'error', errorCode: 'provider_unavailable' }
+      const { cwd, lines, kill, send, cleanup, getSpawnError } = session
+      const timeout = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS)
+      const combined = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout
+      const onAbort = () => {
+        kill()
+        lines.close()
+      }
+      combined.addEventListener('abort', onAbort, { once: true })
+      let waiting = 1
+      try {
+        send('initialize', 1, {
+          clientInfo: { name: 'free-desktop', version: '1' },
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        })
+        for await (const line of lines) {
+          if (combined.aborted) break
+          let msg: Record<string, any>
+          try { msg = object(line) }
+          catch { return { state: 'error', errorCode: 'provider_unavailable' } }
+          const { id, method, result, error } = msg
+          if (error) {
+            const info = error.codexErrorInfo ?? error.data?.codexErrorInfo
+            if (id === 3 && info === 'unauthorized') return { state: 'unauthenticated' }
+            return { state: 'error', errorCode: mapCodexAuthError(error, 'provider_unavailable') }
+          }
+          if (id == null) {
+            if (typeof method !== 'string') return { state: 'error', errorCode: 'provider_unavailable' }
+            continue
+          }
+          if (method != null || id !== waiting++) return { state: 'error', errorCode: 'provider_unavailable' }
+          if (id === 1) {
+            send('initialized')
+            send('config/read', 2, { cwd, includeLayers: false })
+          } else if (id === 2) {
+            const cfgErr = validateCodexConfig(result?.config)
+            if (cfgErr) return { state: 'error', errorCode: cfgErr }
+            send('account/read', 3, { refreshToken: false })
+          } else if (id === 3) {
+            return result?.account?.type === 'chatgpt' ? { state: 'authenticated' } : { state: 'unauthenticated' }
+          } else {
+            return { state: 'error', errorCode: 'provider_unavailable' }
+          }
+        }
+        if (getSpawnError()?.code === 'ENOENT') return { state: 'not_installed' }
+        return { state: 'error', errorCode: 'provider_unavailable' }
+      } catch {
+        if (getSpawnError()?.code === 'ENOENT') return { state: 'not_installed' }
+        return { state: 'error', errorCode: 'provider_unavailable' }
+      } finally {
+        combined.removeEventListener('abort', onAbort)
+        await cleanup()
+      }
+    })
+  }
+
+  const startLogin = async (): Promise<CodexLoginStartResult> => {
+    if (disposed || shutdown?.aborted) reject('cancelled')
+    startupAbort?.abort()
+    return enqueueOp(async () => {
+      if (disposed || shutdown?.aborted) reject('cancelled')
+      await cancelActiveLogin(true)
+      inMemoryStatus = null
+
+      const session = await spawnSession()
+      if (session.kind !== 'ok') reject('provider_unavailable')
+      const { cwd, child, lines, closed, kill, send, cleanup, getSpawnError } = session
+
+      const localAbort = new AbortController()
+      startupAbort = localAbort
+      const timeout = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS)
+      const combined = shutdown
+        ? AbortSignal.any([localAbort.signal, shutdown, timeout])
+        : AbortSignal.any([localAbort.signal, timeout])
+      const onStartupAbort = () => {
+        kill()
+        lines.close()
+      }
+      combined.addEventListener('abort', onStartupAbort, { once: true })
+
+      const iter = lines[Symbol.asyncIterator]()
+      let waiting = 1
+      let loginResult: CodexLoginStartResult | null = null
+      let startupClean = false
+
+      try {
+        send('initialize', 1, {
+          clientInfo: { name: 'free-desktop', version: '1' },
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        })
+        while (true) {
+          const step = await iter.next()
+          if (step.done || combined.aborted) break
+          let msg: Record<string, any>
+          try { msg = object(step.value) }
+          catch { reject('codex_login_failed') }
+          const { id, method, result, error } = msg
+          if (error) {
+            if (id === 2) reject(mapCodexAuthError(error, 'provider_unavailable'))
+            reject(mapCodexAuthError(error, 'codex_login_failed'))
+          }
+          if (id == null) {
+            if (typeof method !== 'string') reject('codex_login_failed')
+            continue
+          }
+          if (method != null || id !== waiting++) reject('codex_login_failed')
+          if (id === 1) {
+            send('initialized')
+            send('config/read', 2, { cwd, includeLayers: false })
+          } else if (id === 2) {
+            const cfgErr = validateCodexConfig(result?.config)
+            if (cfgErr) reject(cfgErr)
+            send('account/login/start', 3, { type: 'chatgpt' })
+          } else if (id === 3) {
+            if (
+              !result ||
+              (result.type !== undefined && result.type !== 'chatgpt') ||
+              typeof result.loginId !== 'string' ||
+              !result.loginId ||
+              typeof result.authUrl !== 'string' ||
+              !isAllowedCodexLoginUrl(result.authUrl)
+            ) {
+              reject('codex_login_failed')
+            }
+            loginResult = { loginId: result.loginId, authUrl: result.authUrl }
+            startupClean = true
+            break
+          } else {
+            reject('codex_login_failed')
+          }
+        }
+        if (!startupClean || !loginResult) {
+          if (localAbort.signal.aborted || shutdown?.aborted || disposed) reject('cancelled')
+          if (getSpawnError()?.code === 'ENOENT') reject('provider_unavailable')
+          reject('codex_login_failed')
+        }
+      } catch (err) {
+        combined.removeEventListener('abort', onStartupAbort)
+        if (startupAbort === localAbort) startupAbort = null
+        await cleanup()
+        if (localAbort.signal.aborted || shutdown?.aborted || disposed) reject('cancelled')
+        if (err instanceof Failure) throw err
+        reject('codex_login_failed')
+      }
+
+      combined.removeEventListener('abort', onStartupAbort)
+      if (startupAbort === localAbort) startupAbort = null
+
+      const { loginId, authUrl } = loginResult!
+      let cancelledByUs = false
+      let nextRpcId = waiting
+      let cleanupPromise: Promise<void> | null = null
+      let loginTimer: ReturnType<typeof setTimeout> | undefined
+
+      const finalizeCleanup = (): Promise<void> => {
+        if (loginTimer !== undefined) {
+          clearTimeout(loginTimer)
+          loginTimer = undefined
+        }
+        return (cleanupPromise ??= cleanup())
+      }
+
+      const sessionHandle: ActiveLogin = {
+        loginId,
+        child,
+        send,
+        kill,
+        closed,
+        cleanup: finalizeCleanup,
+        markCancelled: () => {
+          cancelledByUs = true
+          if (loginTimer !== undefined) {
+            clearTimeout(loginTimer)
+            loginTimer = undefined
+          }
+        },
+        nextId: () => nextRpcId++,
+      }
+      activeLogin = sessionHandle
+      inMemoryStatus = { state: 'pending', loginId, authUrl }
+
+      loginTimer = setTimeout(() => {
+        if (activeLogin !== sessionHandle) return
+        if (!cancelledByUs && !disposed && inMemoryStatus?.state === 'pending') {
+          inMemoryStatus = { state: 'error', errorCode: 'codex_login_failed' }
+        }
+        cancelledByUs = true
+        const timeoutCleanup = trackCleanup(
+          (async () => {
+            try {
+              send('account/login/cancel', sessionHandle.nextId(), { loginId })
+              await Promise.race([
+                closed,
+                new Promise<void>(resolve => setTimeout(resolve, AUTH_CANCEL_GRACE_MS)),
+              ])
+            } catch {
+              // Proceed to unconditional SIGKILL via finalizeCleanup.
+            }
+            await finalizeCleanup()
+          })().finally(() => {
+            if (activeLogin === sessionHandle) activeLogin = null
+          }),
+        )
+        void timeoutCleanup
+      }, loginTimeoutMs)
+      loginTimer.unref()
+
+      void (async () => {
+        try {
+          while (true) {
+            const step = await iter.next()
+            if (step.done) break
+            let msg: Record<string, any>
+            try { msg = object(step.value) }
+            catch {
+              if (!cancelledByUs && !disposed) {
+                inMemoryStatus = { state: 'error', errorCode: 'codex_login_failed' }
+              }
+              break
+            }
+            const { id, method, params: p, error } = msg
+            if (error && id == null) {
+              if (!cancelledByUs && !disposed) {
+                inMemoryStatus = { state: 'error', errorCode: mapCodexAuthError(error, 'codex_login_failed') }
+              }
+              break
+            }
+            if (method === 'account/login/completed') {
+              if (p?.loginId != null && p.loginId !== loginId) continue
+              if (!cancelledByUs && !disposed) {
+                if (p?.success === true) {
+                  inMemoryStatus = { state: 'authenticated' }
+                } else {
+                  inMemoryStatus = {
+                    state: 'error',
+                    errorCode: mapCodexAuthError({ message: p?.error }, 'codex_login_failed'),
+                  }
+                }
+              }
+              break
+            }
+          }
+        } catch {
+          if (!cancelledByUs && !disposed && inMemoryStatus?.state === 'pending') {
+            inMemoryStatus = { state: 'error', errorCode: 'codex_login_failed' }
+          }
+        } finally {
+          const cleanupTask = trackCleanup(finalizeCleanup())
+          try {
+            await cleanupTask
+          } finally {
+            if (activeLogin === sessionHandle) activeLogin = null
+          }
+        }
+      })()
+
+      return loginResult!
+    })
+  }
+
+  const cancelLogin = async (): Promise<{ cancelled: true }> => {
+    startupAbort?.abort()
+    return enqueueOp(async () => {
+      await cancelActiveLogin(true)
+      if (inMemoryStatus?.state === 'pending' || inMemoryStatus?.state === 'error') inMemoryStatus = null
+      return { cancelled: true }
+    })
+  }
+
+  const logout = async (): Promise<{ state: 'unauthenticated' }> => {
+    if (disposed || shutdown?.aborted) reject('cancelled')
+    startupAbort?.abort()
+    return enqueueOp(async () => {
+      if (disposed || shutdown?.aborted) reject('cancelled')
+      await cancelActiveLogin(true)
+      inMemoryStatus = null
+
+      const session = await spawnSession()
+      if (session.kind !== 'ok') reject('provider_unavailable')
+      const { cwd, lines, kill, send, cleanup } = session
+      const timeout = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS)
+      const combined = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout
+      const onAbort = () => {
+        kill()
+        lines.close()
+      }
+      combined.addEventListener('abort', onAbort, { once: true })
+      let waiting = 1
+      try {
+        send('initialize', 1, {
+          clientInfo: { name: 'free-desktop', version: '1' },
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        })
+        for await (const line of lines) {
+          if (combined.aborted) break
+          let msg: Record<string, any>
+          try { msg = object(line) }
+          catch { reject('provider_unavailable') }
+          const { id, method, result, error } = msg
+          if (error) {
+            const info = error.codexErrorInfo ?? error.data?.codexErrorInfo
+            if (id === 4 && info === 'unauthorized') {
+              inMemoryStatus = null
+              return { state: 'unauthenticated' }
+            }
+            if (id === 2) reject(mapCodexAuthError(error, 'provider_unavailable'))
+            reject(mapCodexAuthError(error, 'provider_unavailable'))
+          }
+          if (id == null) {
+            if (typeof method !== 'string') reject('provider_unavailable')
+            continue
+          }
+          if (method != null || id !== waiting++) reject('provider_unavailable')
+          if (id === 1) {
+            send('initialized')
+            send('config/read', 2, { cwd, includeLayers: false })
+          } else if (id === 2) {
+            const cfgErr = validateCodexConfig(result?.config)
+            if (cfgErr) reject(cfgErr)
+            send('account/logout', 3, {})
+          } else if (id === 3) {
+            send('account/read', 4, { refreshToken: false })
+          } else if (id === 4) {
+            if (result?.account?.type === 'chatgpt') reject('codex_login_failed')
+            inMemoryStatus = null
+            return { state: 'unauthenticated' }
+          } else {
+            reject('provider_unavailable')
+          }
+        }
+        if (shutdown?.aborted || disposed) reject('cancelled')
+        reject('provider_unavailable')
+      } finally {
+        combined.removeEventListener('abort', onAbort)
+        await cleanup()
+      }
+    })
+  }
+
+  return { status, startLogin, cancelLogin, logout, dispose }
 }
 
 export async function listCodexModels(signal?: AbortSignal, executable?: CodexExecutable | null): Promise<CodexCatalogResult> {

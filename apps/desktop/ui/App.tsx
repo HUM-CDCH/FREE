@@ -509,7 +509,7 @@ export default function App() {
       data={data} projectId={projectId} sourceId={documentId} onProject={choose} onConfigure={connect}
       session={!data.connections.length ? <div className="min-w-0 flex-1">
         {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
-          onClick={connect} title="Use a signed-in Codex CLI session. No API key required.">Configure Codex</button>}
+          onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
         {settings}
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}

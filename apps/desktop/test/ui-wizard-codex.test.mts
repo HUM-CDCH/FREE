@@ -21,12 +21,20 @@ registerHooks({
 
 const { explain, Session } = await import('../ui/session.ts')
 const {
+  default: Connections,
+  CodexAuthSection,
   NewConnection,
   canSubmitConnection,
+  cancelCodexLoginFlow,
   codexCatalogMessage,
+  deriveInitialCodexAuth,
+  fetchCodexAuthStatus,
   fetchCodexModels,
+  logoutCodexFlow,
+  pollCodexAuthStatus,
   resolveCodexSelection,
   saveAndAssignConnection,
+  startCodexLoginFlow,
 } = await import('../ui/Connections.tsx')
 const {
   default: SetupWizard,
@@ -137,7 +145,7 @@ test('Connections: Codex dropdown renders select without input, handles states, 
   const stateChecks: Array<[Parameters<typeof codexCatalogMessage>[0], RegExp]> = [
     [{ phase: 'loading' }, /role="status"[^>]*>Checking available Codex models/],
     [{ phase: 'done', result: { status: 'not_installed', models: [] } }, /role="alert"[^>]*>Codex CLI was not found/],
-    [{ phase: 'done', result: { status: 'unauthenticated', models: [] } }, /role="alert"[^>]*>Codex CLI is not signed in\. Run codex login/],
+    [{ phase: 'done', result: { status: 'unauthenticated', models: [] } }, /role="alert"[^>]*>Not signed in to Codex/],
     [{ phase: 'done', result: { status: 'error', models: [] } }, /role="alert"[^>]*>Could not load Codex models/],
     [{ phase: 'done', result: { status: 'ready', models: [] } }, /role="status"[^>]*>No compatible Codex models/],
     [{ phase: 'error' }, /role="alert"[^>]*>Could not read available Codex models/],
@@ -151,6 +159,7 @@ test('Connections: Codex dropdown renders select without input, handles states, 
       }),
     )
     assert.match(html, pattern)
+    assert.doesNotMatch(html, /codex login/i)
     assert.match(html, /<button[^>]*type="submit"[^>]*disabled=""/)
     assert.doesNotMatch(html, /<input[^>]*name="model"/)
   }
@@ -215,6 +224,241 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
   const failed = await fetchCodexModels(async () => { throw Error('ipc_down') }, 'm1')
   assert.deepEqual(failed, { state: { phase: 'error' }, model: '' })
   assert.equal(canSubmitConnection('codex-cli', failed.state, ''), false)
+})
+
+test('Connections: guided Codex auth states, copy/browser fallback, controllers, and API key coexistence', async () => {
+  // Unauthenticated state renders Sign in with Codex and never shows manual CLI instructions.
+  const unauthHtml = renderWithSession(
+    React.createElement(NewConnection, {
+      initialProvider: 'codex-cli',
+      initialCatalog: { phase: 'done', result: { status: 'unauthenticated', models: [] } },
+      initialAuth: { state: 'unauthenticated' },
+    }),
+  )
+  assert.match(unauthHtml, /Not signed in to Codex \(ChatGPT\/OpenAI\)/)
+  assert.match(unauthHtml, /<button[^>]*type="button"[^>]*>Sign in with Codex<\/button>/)
+  assert.doesNotMatch(unauthHtml, /run codex login/i)
+
+  // Pending state renders live status, Open browser, Copy link, selectable readonly URL, and Cancel.
+  const fakeAuthUrl = 'https://auth.openai.com/oauth/authorize?client_id=test-client&state=fake-state'
+  const pendingHtml = renderWithSession(
+    React.createElement(NewConnection, {
+      initialProvider: 'codex-cli',
+      initialCatalog: { phase: 'done', result: { status: 'unauthenticated', models: [] } },
+      initialAuth: { state: 'pending', loginId: 'login-1', authUrl: fakeAuthUrl },
+    }),
+  )
+  assert.match(pendingHtml, /role="status"[^>]*>Waiting for browser sign-in/)
+  assert.match(pendingHtml, /type="url"[^>]*readonly=""[^>]*value="https:\/\/auth\.openai\.com\/oauth\/authorize\?client_id=test-client&amp;state=fake-state"/i)
+  assert.match(pendingHtml, /<button[^>]*type="button"[^>]*>Copy link<\/button>/)
+  assert.match(pendingHtml, /<button[^>]*type="button"[^>]*>Open browser<\/button>/)
+  assert.match(pendingHtml, /<button[^>]*type="button"[^>]*>Cancel<\/button>/)
+
+  const pendingLaunchFailedHtml = renderWithSession(
+    React.createElement(CodexAuthSection, {
+      auth: { state: 'pending', loginId: 'login-1', authUrl: fakeAuthUrl },
+      browserLaunchFailed: true,
+      copiedState: 'copied',
+      onStartLogin: () => {},
+      onOpenBrowser: () => {},
+      onCopyUrl: () => {},
+      onCancelLogin: () => {},
+      onLogout: () => {},
+    }),
+  )
+  assert.match(pendingLaunchFailedHtml, /role="alert"[^>]*>Could not open your browser automatically/)
+  assert.match(pendingLaunchFailedHtml, /role="status"[^>]*>Copied</)
+
+  // Authenticated state renders signed-in status, Sign out, Use another account, and active model dropdown.
+  const readyCatalog: CodexCatalogResult = {
+    status: 'ready',
+    models: [
+      { id: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', isDefault: true },
+      { id: 'gpt-5-mini', label: 'gpt-5-mini', isDefault: false },
+    ],
+  }
+  const authHtml = renderWithSession(
+    React.createElement(NewConnection, {
+      initialProvider: 'codex-cli',
+      initialCatalog: { phase: 'done', result: readyCatalog },
+      initialModel: 'gpt-5.2-codex',
+    }),
+  )
+  assert.match(authHtml, /Signed in to Codex \(ChatGPT\/OpenAI\)/)
+  assert.match(authHtml, /<button[^>]*type="button"[^>]*>Sign out<\/button>/)
+  assert.match(authHtml, /<button[^>]*type="button"[^>]*>Use another account<\/button>/)
+  assert.match(authHtml, /<select[^>]*name="model"/)
+  assert.doesNotMatch(authHtml, /<button[^>]*type="submit"[^>]*disabled=""/)
+
+  // Error state renders safe error explanation and retry button.
+  assert.equal(explain('codex_login_failed'), 'Could not complete Codex sign-in. Try signing in again.')
+  const errorHtml = renderWithSession(
+    React.createElement(NewConnection, {
+      initialProvider: 'codex-cli',
+      initialCatalog: { phase: 'done', result: { status: 'unauthenticated', models: [] } },
+      initialAuth: { state: 'error', errorCode: 'codex_login_failed' },
+    }),
+  )
+  assert.match(errorHtml, /Could not complete Codex sign-in\. Try signing in again\./)
+  assert.match(errorHtml, /<button[^>]*type="button"[^>]*>Try again<\/button>/)
+
+  // deriveInitialCodexAuth falls back cleanly when initialAuth is omitted.
+  assert.deepEqual(deriveInitialCodexAuth({ phase: 'done', result: readyCatalog }), { state: 'authenticated' })
+  assert.deepEqual(deriveInitialCodexAuth({ phase: 'done', result: { status: 'unauthenticated', models: [] } }), { state: 'unauthenticated' })
+  assert.deepEqual(deriveInitialCodexAuth({ phase: 'done', result: { status: 'not_installed', models: [] } }), { state: 'not_installed' })
+  assert.deepEqual(deriveInitialCodexAuth({ phase: 'error' }), { state: 'error', errorCode: 'provider_unavailable' })
+
+  // Controller helpers: startCodexLoginFlow, browser launch fallback, pollCodexAuthStatus -> auto codexModels, cancel, logout.
+  const flowCalls: Array<{ method: string; params: unknown }> = []
+  let pollStep = 0
+  let signedIn = false
+  const flowInvoke = async <T>(method: string, params: object = {}) => {
+    flowCalls.push({ method, params })
+    if (method === 'codexLoginStart') {
+      return { loginId: 'login-42', authUrl: fakeAuthUrl } as T
+    }
+    if (method === 'openCodexLoginUrl') return null as T
+    if (method === 'codexAuthStatus') {
+      pollStep += 1
+      if (pollStep === 1) return { state: 'pending', loginId: 'login-42', authUrl: fakeAuthUrl } as T
+      signedIn = true
+      return { state: 'authenticated' } as T
+    }
+    if (method === 'codexModels') {
+      return (signedIn ? readyCatalog : { status: 'unauthenticated', models: [] }) as T
+    }
+    if (method === 'codexLoginCancel') return { cancelled: true } as T
+    if (method === 'codexLogout') {
+      signedIn = false
+      return { state: 'unauthenticated' } as T
+    }
+    return null as T
+  }
+
+  const started = await startCodexLoginFlow(flowInvoke)
+  assert.deepEqual(started, {
+    status: { state: 'pending', loginId: 'login-42', authUrl: fakeAuthUrl },
+    browserOpened: true,
+  })
+  assert.deepEqual(flowCalls.slice(0, 2), [
+    { method: 'codexLoginStart', params: {} },
+    { method: 'openCodexLoginUrl', params: { url: fakeAuthUrl } },
+  ])
+
+  const pollPending = await pollCodexAuthStatus(flowInvoke, '')
+  assert.deepEqual(pollPending, { auth: { state: 'pending', loginId: 'login-42', authUrl: fakeAuthUrl } })
+
+  const pollReady = await pollCodexAuthStatus(flowInvoke, '')
+  assert.deepEqual(pollReady, {
+    auth: { state: 'authenticated' },
+    catalog: { phase: 'done', result: readyCatalog },
+    model: 'gpt-5.2-codex',
+  })
+
+  const loggedOut = await logoutCodexFlow(flowInvoke, 'gpt-5.2-codex')
+  assert.deepEqual(loggedOut, {
+    auth: { state: 'unauthenticated' },
+    catalog: { phase: 'done', result: { status: 'unauthenticated', models: [] } },
+    model: '',
+  })
+
+  const cancelled = await cancelCodexLoginFlow(flowInvoke)
+  assert.deepEqual(cancelled, { state: 'unauthenticated' })
+
+  // Browser launch failure keeps pending state and surfaces fallback flag.
+  const startedNoBrowser = await startCodexLoginFlow(async <T>(method: string) => {
+    if (method === 'codexLoginStart') return { loginId: 'login-99', authUrl: fakeAuthUrl } as T
+    if (method === 'openCodexLoginUrl') throw Error('browser_launch_failed')
+    return null as T
+  })
+  assert.deepEqual(startedNoBrowser, {
+    status: { state: 'pending', loginId: 'login-99', authUrl: fakeAuthUrl },
+    browserOpened: false,
+  })
+
+  // Stale-generation guard cancels login immediately without opening browser when invalidated mid-flight.
+  const staleCalls: string[] = []
+  let stale = false
+  const staleResult = await startCodexLoginFlow(async <T>(method: string) => {
+    staleCalls.push(method)
+    if (method === 'codexLoginStart') {
+      stale = true
+      return { loginId: 'login-stale', authUrl: fakeAuthUrl } as T
+    }
+    if (method === 'codexLoginCancel') return { cancelled: true } as T
+    return null as T
+  }, () => stale)
+  assert.deepEqual(staleResult, {
+    status: { state: 'unauthenticated' },
+    browserOpened: false,
+  })
+  assert.deepEqual(staleCalls, ['codexLoginStart', 'codexLoginCancel'])
+
+  // Start failure maps safely without exposing raw upstream error strings.
+  const startFailed = await startCodexLoginFlow(async () => { throw Error('raw secret internal trace') })
+  assert.deepEqual(startFailed, {
+    status: { state: 'error', errorCode: 'codex_login_failed' },
+    browserOpened: false,
+  })
+  const authStatusFailed = await fetchCodexAuthStatus(async () => { throw Error('keyring_unavailable') })
+  assert.deepEqual(authStatusFailed, { state: 'error', errorCode: 'keyring_unavailable' })
+
+  // Coexistence of codex-cli, openai, and openai-compatible in Connections.
+  const mixedState = makeWorkspace({
+    connections: [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        provider: 'codex-cli',
+        model: 'gpt-5.2-codex',
+        baseUrl: 'codex://local',
+        credential: 'none',
+        contextTokens: 128000,
+        maxTokens: 8192,
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        provider: 'openai',
+        model: 'gpt-5',
+        baseUrl: 'https://api.openai.com/v1',
+        credential: 'remembered',
+        contextTokens: 128000,
+        maxTokens: 8192,
+      },
+      {
+        id: '33333333-3333-4333-8333-333333333333',
+        provider: 'openai-compatible',
+        model: 'local-llm',
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        credential: 'session',
+        contextTokens: 32768,
+        maxTokens: 8192,
+      },
+    ],
+    sessionMissing: ['33333333-3333-4333-8333-333333333333'],
+    roles: {
+      chat: undefined,
+      schema: undefined,
+      extract: {
+        id: '11111111-1111-4111-8111-111111111111',
+        provider: 'codex-cli',
+        model: 'gpt-5.2-codex',
+        baseUrl: 'codex://local',
+        credential: 'none',
+        contextTokens: 128000,
+        maxTokens: 8192,
+      },
+    },
+  })
+  const mixedHtml = renderWithSession(React.createElement(Connections), mixedState)
+  assert.match(mixedHtml, /1 · Codex CLI · gpt-5\.2-codex/)
+  assert.match(mixedHtml, /2 · OpenAI · gpt-5/)
+  assert.match(mixedHtml, /3 · OpenAI compatible · local-llm/)
+  assert.match(mixedHtml, /codex:\/\/local · ChatGPT account/)
+  assert.match(mixedHtml, /https:\/\/api\.openai\.com\/v1\/chat\/completions/)
+  assert.match(mixedHtml, /http:\/\/127\.0\.0\.1:8080\/v1\/chat\/completions/)
+  assert.match(mixedHtml, /System keychain/)
+  assert.match(mixedHtml, /Session key missing/)
+  assert.match(mixedHtml, /Restore session/)
 })
 
 test('SetupWizard: defaults, download queue planning, retry filtering, and Step 1 / Step 2 rendering', () => {

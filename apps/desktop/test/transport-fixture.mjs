@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const mode = process.argv[2]
 const emit = (message) => process.stdout.write(JSON.stringify(message) + '\n')
@@ -43,11 +43,144 @@ for await (const line of createInterface({ input: process.stdin })) {
     })
   else if (method === 'account/read') {
     seenAccount = true
-    if (mode === 'logged-out' || mode === 'unauth') reply({ account: null })
+    if (mode?.startsWith('auth-state:')) {
+      const stateFile = mode.slice('auth-state:'.length)
+      const authed = existsSync(stateFile) && readFileSync(stateFile, 'utf8').trim() === 'authenticated'
+      reply(
+        authed
+          ? {
+              account: {
+                type: 'chatgpt',
+                email: 'fake@example.test',
+                planType: 'plus',
+                workspaceName: 'FakeWorkspace',
+              },
+              requiresOpenaiAuth: false,
+            }
+          : { account: null, requiresOpenaiAuth: true },
+      )
+    } else if (mode === 'logged-out' || mode === 'unauth' || mode === 'logout-ok' || mode?.startsWith('login-')) reply({ account: null })
     else if (mode === 'non-chatgpt') reply({ account: { type: 'apiKey' } })
     else if (mode === 'unauth-error') emit({ id, error: { code: -32000, message: 'unauthorized', codexErrorInfo: 'unauthorized' } })
     else if (mode === 'account-error') emit({ id, error: { code: -32000, message: 'account read failed' } })
-    else reply({ account: { type: 'chatgpt' } })
+    else if (mode === 'account-keyring-error') emit({ id, error: { code: -32000, message: 'OS keyring locked' } })
+    else reply({ account: { type: 'chatgpt', email: 'fake@example.test', workspaceName: 'FakeWorkspace' } })
+  } else if (method === 'account/login/start') {
+    if (p?.type !== 'chatgpt') process.exit(12)
+    if (mode?.startsWith('auth-state:')) {
+      const stateFile = mode.slice('auth-state:'.length)
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-stateful',
+        authUrl: 'https://auth.openai.com/oauth/authorize?client_id=fake&state=stateful',
+      })
+      setTimeout(() => {
+        writeFileSync(stateFile, 'authenticated')
+        emit({ method: 'account/login/completed', params: { loginId: 'login-stateful', success: true, error: null } })
+      }, 40)
+    } else if (mode === 'login-success') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-123',
+        authUrl: 'https://auth.openai.com/oauth/authorize?client_id=test&state=fake-state',
+      })
+      setTimeout(() => {
+        emit({ method: 'account/login/completed', params: { loginId: 'login-123', success: true, error: null } })
+      }, 40)
+    } else if (mode === 'login-device') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-device-1',
+        authUrl: 'https://auth.openai.com/codex/device?user_code=FAKE-CODE',
+      })
+      setTimeout(() => {
+        emit({ method: 'account/login/completed', params: { loginId: 'login-device-1', success: true, error: null } })
+      }, 40)
+    } else if (mode === 'login-untrusted-url') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-bad',
+        authUrl: 'https://evil.example.test/oauth/authorize?token=nope',
+      })
+    } else if (mode === 'login-start-error') {
+      emit({ id, error: { code: -32000, message: 'secret upstream failure detail' } })
+    } else if (mode === 'login-start-unauth') {
+      emit({ id, error: { code: -32000, message: 'unauthorized', codexErrorInfo: 'unauthorized' } })
+    } else if (mode === 'login-complete-error') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-err',
+        authUrl: 'https://auth.openai.com/oauth/authorize?state=fake-err',
+      })
+      setTimeout(() => {
+        emit({ method: 'account/login/completed', params: { loginId: 'login-err', success: false, error: 'raw upstream secret message' } })
+      }, 40)
+    } else if (mode === 'login-complete-keyring') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-kr',
+        authUrl: 'https://auth.openai.com/oauth/authorize?state=fake-kr',
+      })
+      setTimeout(() => {
+        emit({ method: 'account/login/completed', params: { loginId: 'login-kr', success: false, error: 'system keychain is unavailable' } })
+      }, 40)
+    } else if (mode === 'login-pending') {
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-pending-1',
+        authUrl: 'https://auth.openai.com/oauth/authorize?state=fake-pending',
+      })
+    } else if (mode === 'login-pending-hung-cancel' || mode?.startsWith('login-pending-hung-cancel:')) {
+      if (mode.startsWith('login-pending-hung-cancel:')) {
+        const rest = mode.slice('login-pending-hung-cancel:'.length)
+        const pidIdx = rest.indexOf('|')
+        const pidFile = pidIdx === -1 ? '' : rest.slice(pidIdx + 1)
+        if (pidFile) writeFileSync(pidFile, String(process.pid))
+      }
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-hung-1',
+        authUrl: 'https://auth.openai.com/oauth/authorize?state=fake-hung',
+      })
+    } else if (mode?.startsWith('login-complete-linger:')) {
+      const pidFile = mode.slice('login-complete-linger:'.length)
+      if (pidFile) writeFileSync(pidFile, String(process.pid))
+      reply({
+        type: 'chatgpt',
+        loginId: 'login-linger-1',
+        authUrl: 'https://auth.openai.com/oauth/authorize?state=fake-linger',
+      })
+      setTimeout(() => {
+        emit({ method: 'account/login/completed', params: { loginId: 'login-linger-1', success: true, error: null } })
+      }, 20)
+    } else {
+      emit({ id, error: { code: -32000, message: 'unexpected login mode' } })
+    }
+  } else if (method === 'account/login/cancel') {
+    if (mode === 'login-pending') {
+      reply({ status: 'canceled' })
+      emit({ method: 'account/login/completed', params: { loginId: p?.loginId ?? 'login-pending-1', success: false, error: 'cancelled' } })
+      process.exit(0)
+    } else if (mode === 'login-pending-hung-cancel' || mode?.startsWith('login-pending-hung-cancel:')) {
+      if (mode.startsWith('login-pending-hung-cancel:')) {
+        const rest = mode.slice('login-pending-hung-cancel:'.length)
+        const pidIdx = rest.indexOf('|')
+        const cancelFile = pidIdx === -1 ? rest : rest.slice(0, pidIdx)
+        writeFileSync(cancelFile, 'cancel-called')
+      }
+      // Intentionally hang without replying or exiting to verify unconditional SIGKILL cleanup.
+    } else {
+      reply({ status: 'notFound' })
+    }
+  } else if (method === 'account/logout') {
+    if (mode?.startsWith('auth-state:')) {
+      writeFileSync(mode.slice('auth-state:'.length), 'unauthenticated')
+      reply({})
+    } else if (mode === 'logout-fail') {
+      emit({ id, error: { code: -32000, message: 'upstream logout detail' } })
+    } else {
+      reply({})
+    }
   } else if (method === 'model/list') {
     if (!seenInitialize || !seenInitialized || !seenAccount) process.exit(7)
     if (p?.includeHidden !== false || p?.limit !== 100) process.exit(6)

@@ -1,7 +1,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
 import { probe } from '../src/probe.ts'
-import { complete, listCodexModels, resolveCodexExecutable } from '../src/transport.ts'
+import { complete, createCodexAuthController, isAllowedCodexLoginUrl, listCodexModels, resolveCodexExecutable } from '../src/transport.ts'
 const key = randomUUID()
 const request = {
   stage: 'record',
@@ -519,4 +519,211 @@ test('resolveCodexExecutable validates codex-package.json, containment, versions
     models: [],
   })
   assert.equal(readFileSync(marker, 'utf8'), isolatedHome)
+})
+
+test('isAllowedCodexLoginUrl allows only official HTTPS auth.openai.com OAuth/device endpoints', () => {
+  for (const valid of [
+    'https://auth.openai.com/oauth/authorize',
+    'https://auth.openai.com/oauth/authorize/',
+    'https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&state=fake-state',
+    'https://auth.openai.com/codex/device',
+    'https://auth.openai.com/codex/device?user_code=FAKE-CODE',
+  ]) {
+    assert.equal(isAllowedCodexLoginUrl(valid), true, valid)
+  }
+
+  for (const invalid of [
+    '',
+    ' ',
+    'https://auth.openai.com/oauth/authorize?a=1 b=2',
+    'https://auth.openai.com/oauth/authorize\n',
+    'https://auth.openai.com\\oauth\\authorize',
+    'http://auth.openai.com/oauth/authorize',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,hi',
+    'https://example.test/oauth/authorize',
+    'https://auth.openai.com.evil.com/oauth/authorize',
+    'https://evil.auth.openai.com/oauth/authorize',
+    'https://auth.openai.com./oauth/authorize',
+    'https://127.0.0.1/oauth/authorize',
+    'https://[::1]/oauth/authorize',
+    'https://auth.openai.com:443/oauth/authorize',
+    'https://auth.openai.com:8443/oauth/authorize',
+    'https://user@auth.openai.com/oauth/authorize',
+    'https://auth.openai.com/oauth/authorize#frag',
+    'https://auth.openai.com/oauth/authorize#',
+    'https://auth.openai.com/',
+    'https://auth.openai.com/oauth/../codex/device',
+  ]) {
+    assert.equal(isAllowedCodexLoginUrl(invalid), false, invalid)
+  }
+})
+
+test('createCodexAuthController covers status, login, untrusted URL rejection, cancel, logout, and dispose', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-auth-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+
+  // 1. not_installed & ENOENT
+  const missingCtrl = createCodexAuthController(() => null)
+  assert.deepEqual(await missingCtrl.status(), { state: 'not_installed' })
+  await assert.rejects(missingCtrl.startLogin(), (err: Error) => err.message === 'provider_unavailable')
+  assert.deepEqual(await missingCtrl.cancelLogin(), { cancelled: true })
+  await missingCtrl.dispose()
+
+  const enoentCtrl = createCodexAuthController(() => ['nonexistent-codex-' + randomUUID()])
+  assert.deepEqual(await enoentCtrl.status(), { state: 'not_installed' })
+  await enoentCtrl.dispose()
+
+  // 2. config/read keyring/host checks & account/read error mapping without leaking PII
+  assert.deepEqual(await createCodexAuthController(() => fixtureExe('wrong-store')).status(), {
+    state: 'error',
+    errorCode: 'keyring_unavailable',
+  })
+  assert.deepEqual(await createCodexAuthController(() => fixtureExe('wrong-host')).status(), {
+    state: 'error',
+    errorCode: 'provider_unavailable',
+  })
+  assert.deepEqual(await createCodexAuthController(() => fixtureExe('account-keyring-error')).status(), {
+    state: 'error',
+    errorCode: 'keyring_unavailable',
+  })
+  assert.deepEqual(await createCodexAuthController(() => fixtureExe('unauth')).status(), {
+    state: 'unauthenticated',
+  })
+  const authedStatus = await createCodexAuthController(() => fixtureExe('ok')).status()
+  assert.deepEqual(authedStatus, { state: 'authenticated' })
+  assert.equal(JSON.stringify(authedStatus).includes('fake@example.test'), false)
+  assert.equal(JSON.stringify(authedStatus).includes('FakeWorkspace'), false)
+
+  // 3. Untrusted authUrl & upstream error sanitization
+  const untrustedCtrl = createCodexAuthController(() => fixtureExe('login-untrusted-url'))
+  await assert.rejects(untrustedCtrl.startLogin(), (err: Error) => err.message === 'codex_login_failed' && !err.message.includes('evil.example.test'))
+  await untrustedCtrl.dispose()
+
+  const startErrCtrl = createCodexAuthController(() => fixtureExe('login-start-error'))
+  await assert.rejects(startErrCtrl.startLogin(), (err: Error) => err.message === 'codex_login_failed' && !err.message.includes('secret upstream'))
+  await startErrCtrl.dispose()
+
+  const startUnauthCtrl = createCodexAuthController(() => fixtureExe('login-start-unauth'))
+  await assert.rejects(startUnauthCtrl.startLogin(), (err: Error) => err.message === 'credential_rejected')
+  await startUnauthCtrl.dispose()
+
+  const wrongStoreLogin = createCodexAuthController(() => fixtureExe('wrong-store'))
+  await assert.rejects(wrongStoreLogin.startLogin(), (err: Error) => err.message === 'keyring_unavailable')
+  await wrongStoreLogin.dispose()
+
+  // 4. Device URL login & completion error mapping
+  const deviceCtrl = createCodexAuthController(() => fixtureExe('login-device'))
+  const deviceStarted = await deviceCtrl.startLogin()
+  assert.equal(deviceStarted.loginId, 'login-device-1')
+  assert.equal(deviceStarted.authUrl, 'https://auth.openai.com/codex/device?user_code=FAKE-CODE')
+  for (let i = 0; i < 40; i++) {
+    const st = await deviceCtrl.status()
+    if (st.state === 'authenticated') break
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.deepEqual(await deviceCtrl.status(), { state: 'authenticated' })
+  await deviceCtrl.dispose()
+
+  const completeErrCtrl = createCodexAuthController(() => fixtureExe('login-complete-error'))
+  await completeErrCtrl.startLogin()
+  for (let i = 0; i < 40; i++) {
+    const st = await completeErrCtrl.status()
+    if (st.state === 'error') break
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  const errStatus = await completeErrCtrl.status()
+  assert.deepEqual(errStatus, { state: 'error', errorCode: 'codex_login_failed' })
+  assert.equal(JSON.stringify(errStatus).includes('raw upstream'), false)
+  await completeErrCtrl.dispose()
+
+  const completeKeyringCtrl = createCodexAuthController(() => fixtureExe('login-complete-keyring'))
+  await completeKeyringCtrl.startLogin()
+  for (let i = 0; i < 40; i++) {
+    const st = await completeKeyringCtrl.status()
+    if (st.state === 'error') break
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.deepEqual(await completeKeyringCtrl.status(), { state: 'error', errorCode: 'keyring_unavailable' })
+  await completeKeyringCtrl.dispose()
+
+  // 5. Responsive cancel & hung-cancel (SIGKILL after grace wait)
+  const pendingCtrl = createCodexAuthController(() => fixtureExe('login-pending'))
+  const p1 = await pendingCtrl.startLogin()
+  assert.deepEqual(await pendingCtrl.status(), { state: 'pending', loginId: p1.loginId, authUrl: p1.authUrl })
+  assert.deepEqual(await pendingCtrl.cancelLogin(), { cancelled: true })
+  assert.deepEqual(await pendingCtrl.status(), { state: 'unauthenticated' })
+  await pendingCtrl.dispose()
+
+  const cancelMarker = join(dir, 'cancel-marker.txt')
+  const hungCtrl = createCodexAuthController(() => fixtureExe('login-pending-hung-cancel:' + cancelMarker))
+  await hungCtrl.startLogin()
+  assert.deepEqual(await hungCtrl.cancelLogin(), { cancelled: true })
+  assert.equal(readFileSync(cancelMarker, 'utf8'), 'cancel-called')
+  assert.deepEqual(await hungCtrl.status(), { state: 'unauthenticated' })
+  await hungCtrl.dispose()
+
+  // 6. Serialized startLogin replaces prior pending login & shutdown aborts active login
+  let currentMode = 'login-pending'
+  const shutdown = new AbortController()
+  const serialCtrl = createCodexAuthController(() => fixtureExe(currentMode), shutdown.signal)
+  const first = await serialCtrl.startLogin()
+  assert.equal(first.loginId, 'login-pending-1')
+  currentMode = 'login-success'
+  const second = await serialCtrl.startLogin()
+  assert.equal(second.loginId, 'login-123')
+  for (let i = 0; i < 40; i++) {
+    if ((await serialCtrl.status()).state === 'authenticated') break
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.deepEqual(await serialCtrl.status(), { state: 'authenticated' })
+
+  // 7. Logout success & failure cases
+  currentMode = 'logout-ok'
+  assert.deepEqual(await serialCtrl.logout(), { state: 'unauthenticated' })
+  assert.deepEqual(await serialCtrl.status(), { state: 'unauthenticated' })
+  currentMode = 'logout-fail'
+  await assert.rejects(serialCtrl.logout(), (err: Error) => err.message === 'provider_unavailable')
+  currentMode = 'logout-still-authed'
+  await assert.rejects(serialCtrl.logout(), (err: Error) => err.message === 'codex_login_failed')
+
+  shutdown.abort()
+  await assert.rejects(serialCtrl.startLogin(), (err: Error) => err.message === 'cancelled')
+})
+
+test('createCodexAuthController awaits child termination on concurrent completion cleanup and timeout grace window', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-auth-cleanup-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+
+  // 1. Concurrent reader completion + dispose/cancel waits for child exit before resolving.
+  const lingerPidFile = join(dir, 'linger.pid')
+  const lingerCtrl = createCodexAuthController(() => fixtureExe('login-complete-linger:' + lingerPidFile))
+  await lingerCtrl.startLogin()
+  for (let i = 0; i < 40; i++) {
+    if ((await lingerCtrl.status()).state === 'authenticated') break
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await lingerCtrl.dispose()
+  const lingerPid = Number(readFileSync(lingerPidFile, 'utf8').trim())
+  assert.throws(() => process.kill(lingerPid, 0))
+
+  // 2. Timeout firing keeps activeLogin/retiringCleanup tracked during the 500ms grace window so dispose/cancel kills & awaits exit.
+  const cancelMarker = join(dir, 'timeout-cancel.txt')
+  const timeoutPidFile = join(dir, 'timeout.pid')
+  const timeoutCtrl = createCodexAuthController(
+    () => fixtureExe(`login-pending-hung-cancel:${cancelMarker}|${timeoutPidFile}`),
+    undefined,
+    { loginTimeoutMs: 60 },
+  )
+  await timeoutCtrl.startLogin()
+  for (let i = 0; i < 60; i++) {
+    if (existsSync(cancelMarker)) break
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.equal(readFileSync(cancelMarker, 'utf8'), 'cancel-called')
+  // Immediately dispose while the 500ms timeout grace window is active; dispose must kill & reap child before returning.
+  await timeoutCtrl.dispose()
+  const timeoutPid = Number(readFileSync(timeoutPidFile, 'utf8').trim())
+  assert.throws(() => process.kill(timeoutPid, 0))
 })
