@@ -115,6 +115,7 @@ admission refusals over the same cases.
 explicitly tests a running native service: schema instructions must enter the
 token count and actual collator; oversized inputs and changed identities must fail.
 
-The Studio end-to-end case `native unified retains real provider requests and
-saved output` (`apps/studio/e2e/durable-service.spec.ts`) runs against real
-servers when `FREE_REAL_EXTRACT_URL` and `FREE_REAL_GLIFORMER_URL` are set.
+The Studio end-to-end cases `native unified (historical v9) retains real provider
+requests and saved output` and `native unified (v13) retains real provider
+requests and saved output` (`apps/studio/e2e/durable-service.spec.ts`) run against
+real servers when `FREE_REAL_EXTRACT_URL` and `FREE_REAL_GLIFORMER_URL` are set.

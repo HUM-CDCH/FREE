@@ -227,3 +227,51 @@ it('places a multi-page child start on its first canonical fragment', () => {
     .toEqual([['Child starts', true], ['Child ends', false]])
   expect(recordPieces(document, bytes, blocks).find(piece => piece.tag.includes('Record 2'))?.box.y0).toBe(80)
 })
+
+it('renders closed source blocks and shared sibling labels across multi-range v13 native dictionary scopes', () => {
+  const { document, bytes } = source([
+    { segment: 'p1_s0', kind: 'paragraph', text: '1. Twin finds', at: [40, 40, 280, 60] },
+    { segment: 'p1_s1', kind: 'paragraph', text: 'continued detail', at: [40, 70, 280, 90] },
+    { segment: 'p1_s2', kind: 'paragraph', text: '2. Second entry', at: [40, 110, 280, 130] },
+  ])
+  const records = plannedRecords([
+    { ordinal: 0, scope: { ranges: [line('p1_s0', 0, 13), line('p1_s1', 0, 16)], row: 0 } },
+    { ordinal: 1, scope: { ranges: [line('p1_s0', 0, 13), line('p1_s1', 0, 16)], row: 1 } },
+    { ordinal: 2, scope: { ranges: [line('p1_s2', 0, 15)], row: 0 } },
+  ])
+  const blocks = recordBlocks({ records })
+  expect(blocks).toHaveLength(3)
+  expect(blocks.every(block => block.state === 'closed')).toBe(true)
+  expect(blocks[0]!.ranges).toEqual([line('p1_s0', 0, 13), line('p1_s1', 0, 16)])
+  const spans = recordSpans(document, bytes, blocks)
+  expect(spans.map(span => [new TextDecoder().decode(bytes.subarray(span.from, span.to)), span.labels]))
+    .toEqual([
+      ['1. Twin finds', ['Record 1', 'Record 2']],
+      ['continued detail', ['Record 1', 'Record 2']],
+      ['2. Second entry', ['Record 3']],
+    ])
+  const pieces = recordPieces(document, bytes, blocks)
+  expect(pieces.map(piece => [piece.labels, piece.box.y0, piece.box.y1])).toEqual([
+    [['Record 1', 'Record 2'], 40, 90],
+    [['Record 3'], 110, 130],
+  ])
+})
+
+it('partitions overlapping exact retained and split source ranges without hiding contained record labels (R7-12)', () => {
+  const { document, bytes } = source([
+    { segment: 'p1_s0', kind: 'paragraph', text: 'Hill Lake', at: [40, 40, 280, 60] },
+  ])
+  const records = plannedRecords([
+    { ordinal: 0, scope: [line('p1_s0', 0, 9)], recordId: 'rec-a' },
+    { ordinal: 1, scope: [line('p1_s0', 0, 4)], recordId: 'rec-b' },
+    { ordinal: 2, scope: [line('p1_s0', 5, 9)], recordId: 'rec-c' },
+  ])
+  const blocks = recordBlocks({ records })
+  const spans = recordSpans(document, bytes, blocks)
+  const text = (span: { from: number; to: number }) => new TextDecoder().decode(bytes.subarray(span.from, span.to))
+  expect(spans.map(span => [text(span), span.labels, span.exact, span.first])).toEqual([
+    ['Hill', ['Record 1', 'Record 2'], true, true],
+    [' ', ['Record 1'], true, false],
+    ['Lake', ['Record 1', 'Record 3'], true, true],
+  ])
+})

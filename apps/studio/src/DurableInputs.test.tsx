@@ -17,13 +17,16 @@ const boundedArticle = { context: 'bounded', context_tokens: 8192, overlap_passa
 
 it.each([
   {strategy:'ARTICLE',settings:{article: REFERENCE_ARTICLE}},
-  {strategy:'ARTICLE',settings:{article:{...REFERENCE_ARTICLE,reading:'source_batch'}}},
+  {strategy:'ARTICLE',settings:{article:{...REFERENCE_ARTICLE,batches_version:1}}},
+  {strategy:'ARTICLE',settings:{article:{context:'full',context_tokens:12288,overlap_passages:0,
+    grounding:'semantic',grounding_overflow:'windows',reading:'source_batch',document_overflow:'batches'}}},
   {strategy:'ARTICLE',settings:{article:{context:'full',context_tokens:12288,overlap_passages:0,
     grounding:'semantic',grounding_overflow:'windows'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:10}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:11}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:12}}},
+  {strategy:'CATALOG',settings:{unified:{defaults: 12,entry_version:13}}},
   {strategy:'ARTICLE',settings:{article:boundedArticle}},
   {strategy:'ARTICLE',settings:{article:{...boundedArticle,grounding:'spans'}}},
   {strategy:'CATALOG',settings:{unified:{defaults: 12,input_tokens:8192,output_tokens:1024,overlap:0,headings:false}}},
@@ -49,18 +52,44 @@ it.each([
 
 it('an Article input editor always previews the explicit settings Save sends',async()=>{
   vi.mocked(readExtractionModels).mockResolvedValue({defaults:{fields:'instruct',reasoning:'instruct'},models:[]} as never)
-  const state={controlVersion:3,selection:{id:'selection',schemaRevisionId:'schema',method:{models:null,settings:{article: REFERENCE_ARTICLE}},resolved:{}},pendingSelection:null} as unknown as DurableRead
-  render(<DurableInputs attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} state={state} acknowledged={3} currentSchema='schema' onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
-  await screen.findByRole('button',{name:'Save pending inputs'})
-  const view=screen.getByRole('combobox',{name:'One-record setting'})
-  const show=(title:string)=>fireEvent.change(view,{target:{value:(within(view).getAllByRole('option') as HTMLOptionElement[]).find(option=>option.textContent===title||option.textContent?.startsWith(`${title}: `))!.value}})
-  show('Technical details')
-  expect(screen.getByRole('heading',{name:'strategy'})).toBeInTheDocument()  // the only request option
-  expect(within(screen.getByRole('combobox',{name:'Request option'})).getByRole('option',{name:'article.context'})).toBeInTheDocument()
-  show('Source context')
-  fireEvent.click(screen.getByRole('radio',{name:'Bounded source units'}))
-  show('Technical details')
-  expect(within(screen.getByRole('combobox',{name:'Request option'})).getByRole('option',{name:'article.context'})).toBeInTheDocument()
+  const selectByLabel=(picker:HTMLElement,label:string)=>{
+    const option=within(picker).getByRole('option',{name:label}) as HTMLOptionElement
+    fireEvent.change(picker,{target:{value:option.value}})
+  }
+  for (const [batchesVersion, expectedText] of [[1, '1'], [2, '2']] as const) {
+    const state={controlVersion:3,selection:{id:'selection',schemaRevisionId:'schema',method:{models:null,settings:{article:{...REFERENCE_ARTICLE,batches_version:batchesVersion}}},resolved:{}},pendingSelection:null} as unknown as DurableRead
+    const rendered=render(<DurableInputs attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} state={state} acknowledged={3} currentSchema='schema' onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
+    await screen.findByRole('button',{name:'Save pending inputs'})
+    const view=screen.getByRole('combobox',{name:'One-record setting'})
+    const show=(title:string)=>fireEvent.change(view,{target:{value:(within(view).getAllByRole('option') as HTMLOptionElement[]).find(option=>option.textContent===title||option.textContent?.startsWith(`${title}: `))!.value}})
+    show('Technical details')
+    expect(screen.getByRole('heading',{name:'strategy'})).toBeVisible()
+    const requestPicker=screen.getByRole('combobox',{name:'Request option'})
+    expect(within(requestPicker).getByRole('option',{name:'article.context'})).toBeInTheDocument()
+    selectByLabel(requestPicker,'article.batches_version')
+    const bvHeading=screen.getByRole('heading',{name:'article.batches_version'})
+    expect(bvHeading).toBeVisible()
+    expect(within(bvHeading.parentElement!).getByText(expectedText,{selector:'pre'})).toBeVisible()
+    show('Source context')
+    fireEvent.click(screen.getByRole('radio',{name:'Bounded source units'}))
+    show('Technical details')
+    const updatedPicker=screen.getByRole('combobox',{name:'Request option'})
+    expect(within(updatedPicker).getByRole('option',{name:'article.context'})).toBeInTheDocument()
+    expect(within(updatedPicker).queryByRole('option',{name:'article.batches_version'})).toBeNull()
+    rendered.unmount()
+  }
+
+  // Catalog Technical details preserves historical entry_version pins and shows entry_version: 13 for v13 selections.
+  for (const entryVersion of [11, 13] as const) {
+    const catState={controlVersion:4,selection:{id:'selection',schemaRevisionId:'schema',method:{models:null,settings:{unified:{defaults:12,entry_version:entryVersion}}},resolved:{}},pendingSelection:null} as unknown as DurableRead
+    const rendered=render(<DurableInputs attempt={{extractionId:'extraction',strategy:'CATALOG'} as ExtractionAttempt} state={catState} acknowledged={4} currentSchema='schema' onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
+    await screen.findByRole('button',{name:'Save pending inputs'})
+    const catView=screen.getByRole('combobox',{name:'Many-records setting'})
+    selectByLabel(catView,'Effective settings')
+    fireEvent.click(screen.getByText('Technical details'))
+    expect(screen.getByText(new RegExp(`"entry_version": ${entryVersion}`))).toBeVisible()
+    rendered.unmount()
+  }
 })
 
 const article=boundedArticle
@@ -137,6 +166,36 @@ it('keeps the draft and shows the server’s message when Save conflicts',async(
   expect(await screen.findByRole('alert')).toHaveTextContent('The Extraction changed. Reload to review the saved state.')
   expect(ceiling()).toHaveValue('9000')
   expect(onSaved).not.toHaveBeenCalled()
+})
+
+it('clears batches_version when switching an Article selection from full source_spans to bounded and derives v2 when switching back',async()=>{
+  vi.mocked(readExtractionModels).mockResolvedValue({defaults:{fields:'instruct',reasoning:'instruct'},models:[]} as never)
+  const fullState={controlVersion:3,selection:{id:'selection',schemaRevisionId:'schema',method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},pendingSelection:null} as unknown as DurableRead
+  vi.mocked(durableRequest).mockResolvedValue(fullState)
+  const first=render(<DurableInputs attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} state={fullState} acknowledged={3} currentSchema='schema' onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
+  await screen.findByRole('button',{name:'Save pending inputs'})
+  const view=screen.getByRole('combobox',{name:'One-record setting'})
+  fireEvent.change(view,{target:{value:(within(view).getAllByRole('option') as HTMLOptionElement[]).find(option=>option.textContent?.startsWith('Source context'))!.value}})
+  fireEvent.click(screen.getByRole('radio',{name:'Bounded source units'}))
+  fireEvent.click(screen.getByRole('button',{name:'Save pending inputs'}))
+  await waitFor(()=>expect(durableRequest).toHaveBeenCalledOnce())
+  const boundedCall=vi.mocked(durableRequest).mock.calls[0]?.[1] as {method:{settings:{article:Record<string,unknown>}}}
+  expect(boundedCall.method.settings.article.context).toBe('bounded')
+  expect(boundedCall.method.settings.article.batches_version).toBeUndefined()
+  first.unmount()
+  vi.mocked(durableRequest).mockClear()
+  const boundedState={controlVersion:4,selection:{id:'selection',schemaRevisionId:'schema',method:{models:null,settings:{article:boundedArticle}},resolved:{}},pendingSelection:null} as unknown as DurableRead
+  render(<DurableInputs attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} state={boundedState} acknowledged={4} currentSchema='schema' onSaved={vi.fn()} onEdited={async()=>{}} onCancel={vi.fn()}/>)
+  await screen.findByRole('button',{name:'Save pending inputs'})
+  const view2=screen.getByRole('combobox',{name:'One-record setting'})
+  fireEvent.change(view2,{target:{value:(within(view2).getAllByRole('option') as HTMLOptionElement[]).find(option=>option.textContent?.startsWith('Source context'))!.value}})
+  fireEvent.click(screen.getByRole('radio',{name:'Full source'}))
+  fireEvent.click(screen.getByRole('button',{name:'Save pending inputs'}))
+  await waitFor(()=>expect(durableRequest).toHaveBeenCalledOnce())
+  const restoredCall=vi.mocked(durableRequest).mock.calls[0]?.[1] as {method:{settings:{article:Record<string,unknown>}}}
+  expect(restoredCall.method.settings.article.context).toBe('full')
+  expect(restoredCall.method.settings.article.reading).toBe('source_spans')
+  expect(restoredCall.method.settings.article.batches_version).toBe(2)
 })
 
 it('closes without saving on Cancel, keeping whatever was edited out of the Extraction',async()=>{

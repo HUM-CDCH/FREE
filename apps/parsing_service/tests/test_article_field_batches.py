@@ -155,7 +155,7 @@ def test_saved_settings_without_field_overflow_remain_pinned():
 def test_small_schema_keeps_the_same_prompt_and_cost():
     current, fields, checks = read(tree(2, 2), ordinary)
     prior, original, original_checks = read(
-        tree(2, 2), ordinary, settings={"reading": "source_spans", "grounding_overflow": "windows"}
+        tree(2, 2), ordinary, settings={"reading": "source_spans", "grounding_overflow": "windows", "batches_version": 2}
     )
     assert len(fields) == 1 and fields == original and checks == original_checks
     for name in ["records", "calls", "evidence", "issues", "contexts", "tokens", "grounding", "completion"]:

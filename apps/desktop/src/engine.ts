@@ -26,6 +26,18 @@ function options(strategy: 'ARTICLE' | 'CATALOG') {
   return { strategy: strategy.toLowerCase(), ...activeSettings({}, strategy) }
 }
 
+/** Accept current Desktop admissions and historical Desktop pins (Catalog v12, Article without batches_version). */
+export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unknown): boolean {
+  const current = options(strategy)
+  if (isDeepStrictEqual(candidate, current)) return true
+  if (strategy === 'CATALOG') {
+    const unified = (current as { unified: Record<string, unknown> }).unified
+    return isDeepStrictEqual(candidate, { ...current, unified: { ...unified, entry_version: 12 } })
+  }
+  const { batches_version: _, ...legacyArticle } = (current as { article: Record<string, unknown> }).article
+  return isDeepStrictEqual(candidate, { ...current, article: legacyArticle })
+}
+
 export class Engine {
   private readonly q: Queue
   private readonly library: Library
@@ -109,7 +121,7 @@ export class Engine {
       if (source.generation !== inputs.generation || source.sha256 !== inputs.sourceSha256 ||
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(schema.definition, inputs.schema) ||
-          !isDeepStrictEqual(inputs.options, options(strategyOf(parseSavedSchemaDefinition(schema.definition).recordScope!)))) return
+          !supportedOptions(strategyOf(parseSavedSchemaDefinition(schema.definition).recordScope!), inputs.options)) return
       error = 'provider_unavailable'
       const probe = new AbortController()
       this.active = { id: job.id, control: intent => worker ? worker.control(intent) : probe.abort() }

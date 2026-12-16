@@ -20,7 +20,8 @@ export const recordBlockTag = (labels: readonly string[]) => labels.length > 3 ?
  *  way wherever a closed record's text begins; one left with no text of its own is not shown. */
 export function recordBlocks(state: Pick<DurableState, 'records' | 'discovery'>): RecordBlock[] {
   const closed = (state.records ?? []).flatMap((record): RecordBlock[] => record.segment === null ? [] : [{
-    key: `record:${record.ordinal}`, state: 'closed', label: `Record ${record.ordinal + 1}`, segment: record.segment, ranges: record.ranges ?? [] }])
+    key: record.recordId ? `record:${record.recordId}` : `record:${record.ordinal}`,
+    state: 'closed', label: `Record ${record.ordinal + 1}`, segment: record.segment, ranges: record.ranges ?? [] }])
   const settled = new Map<string, SourceRange[]>(), startsOnly = new Set<string>()
   for (const block of closed) {
     if (!block.ranges.length) startsOnly.add(block.segment)
@@ -89,15 +90,38 @@ export function recordSpans(document: ParsedDocument, markdown: Uint8Array, bloc
     const start = source.unit(range.start), from = source.byte + bytes(source.text.slice(0, start))
     return [{ from, to: from + bytes(source.text.slice(start, source.unit(range.end))), state, labels: [label], exact: true, first: index === 0 }]
   }))
-  // Closed before a preview where two begin together; what an earlier span holds is not drawn again.
-  spans.sort((a, b) => a.from - b.from || Number(a.state === 'preview') - Number(b.state === 'preview'))
-  const drawn: RecordSpan[] = []
-  for (const span of spans) {
-    const last = drawn.at(-1), from = Math.max(span.from, last?.to ?? 0)
-    if (span.to > from) drawn.push({ ...span, from })
-    else if (last && !last.exact && !span.exact && last.state === span.state) { last.labels.push(...span.labels); last.first ||= span.first }
+  // Partition overlapping spans at ownership boundaries so contained records keep their labels,
+  // while closed records always take precedence over overlapping previews.
+  const partition = (group: RecordSpan[], state: RecordBlock['state'], excluded: readonly RecordSpan[] = []): RecordSpan[] => {
+    if (!group.length) return []
+    const pts = [...new Set([
+      ...group.flatMap(span => [span.from, span.to]),
+      ...excluded.flatMap(span => [span.from, span.to]),
+    ])].sort((a, b) => a - b)
+    const out: RecordSpan[] = []
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      const from = pts[i]!, to = pts[i + 1]!
+      if (to <= from) continue
+      if (excluded.some(span => span.from <= from && to <= span.to)) continue
+      const covering = group.filter(span => span.from <= from && to <= span.to)
+      if (!covering.length) continue
+      const labels: string[] = []
+      for (const span of covering) for (const label of span.labels) if (!labels.includes(label)) labels.push(label)
+      const exact = covering.some(span => span.exact)
+      const first = covering.some(span => span.first && span.from === from)
+      const prev = out.at(-1)
+      if (prev && prev.to === from && prev.state === state && prev.exact === exact
+          && !first && prev.labels.length === labels.length && prev.labels.every((l, idx) => l === labels[idx])) {
+        prev.to = to
+      } else {
+        out.push({ from, to, state, labels, exact, first })
+      }
+    }
+    return out
   }
-  return drawn
+  const closedDrawn = partition(spans.filter(span => span.state === 'closed'), 'closed')
+  const previewDrawn = partition(spans.filter(span => span.state === 'preview'), 'preview', closedDrawn)
+  return [...closedDrawn, ...previewDrawn].sort((a, b) => a.from - b.from)
 }
 
 type Box = { x0: number; y0: number; x1: number; y1: number }

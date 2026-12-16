@@ -2,7 +2,8 @@ import { passesFilter, rowText, supportNote } from './reviewVocabulary'
 import { expect, it } from 'vitest'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import type { DurablePage, EvidenceLink } from 'extraction/durable-types'
-import { decidedCells, durableRailModel, durableRailRow, valueEvidenceLink, markValueId, ownsMark, partKey, reviewPriority, valueParts, type RetainedValue } from './durableRailModel'
+import { decidedCells, durableRailModel, durableRailRow, statusLine, valueEvidenceLink, markValueId, ownsMark, partKey, reviewPriority, valueParts, type RetainedValue } from './durableRailModel'
+import type { DurableState } from './durableExtractionApi'
 import { assessmentNotes, checkReason, hasPriority, oneByOneQueue, rowReason } from './reviewQueue'
 import { partState } from './partReview'
 
@@ -487,4 +488,125 @@ it('never lends an edited list item another item\'s passage: equal items, insert
   const model=[{nr:'1',notes:['A','A']},{nr:'2',notes:['B']}]
   expect(passages(model,[{nr:'1',notes:['A']},{nr:'2',notes:['B']}],rows)).toEqual([['1',null],['A',null],['2','p:1.nr'],['B','p:1.notes.0']])
   expect(passages(model,[{nr:'1',notes:['A','A']},{nr:'2',notes:['B']}],rows)).toEqual([['1','p:0.nr'],['A','p:0.notes.0'],['A','p:0.notes.1'],['2','p:1.nr'],['B','p:1.notes.0']])
+})
+
+it('joins adopted records by canonical recordId, never misattributes retained pages, and keeps denominator accurate (R6-10)',()=> {
+  const retained=value({id:'v1',recordId:'rec-page-1',path:['records',0,'site'],node:{id:'site',name:'site',type:'string'},modelValue:'North'})
+  const reread=value({id:'v2',recordId:'rec-page-2',path:['records',1,'site'],node:{id:'site',name:'site',type:'string'},modelValue:'South'})
+  // Even if an incomplete plan lists ONLY the reprocessed page-2 record at ordinal 0, recordId joining never
+  // assigns page 2 to retained Record 1, assigns page 2 to Record 2, and reports 2 of 2 (never 2 of 1).
+  const incompleteRecords=[{ordinal:0,page:2,recordId:'rec-page-2'}]
+  const partialModel=durableRailModel({values:[retained,reread]} as DurablePage,null,{
+    records:incompleteRecords,reading:new Set(),fields:['site'],startPage:null,
+  })
+  expect(partialModel.records.map(r=>[r.label,r.page,r.state])).toEqual([['Record 1',null,'finished'],['Record 2',2,'finished']])
+  const incompleteStatus=statusLine({status:'PAUSED',recordsFinal:true,records:incompleteRecords} as unknown as DurableState,partialModel,false,false)
+  expect(incompleteStatus.rest).toBe('· 2 of 2 records read')
+  // With reconciled planned records (including retained historical page 1 + reprocessed page 2):
+  const reconciledRecords=[{ordinal:0,page:1,recordId:'rec-page-1'},{ordinal:1,page:2,recordId:'rec-page-2'}]
+  const reconciledModel=durableRailModel({values:[retained,reread]} as DurablePage,null,{
+    records:reconciledRecords,reading:new Set(),fields:['site'],startPage:null,
+  })
+  expect(reconciledModel.records.map(r=>[r.label,r.page,r.state])).toEqual([['Record 1',1,'finished'],['Record 2',2,'finished']])
+  const runningStatus=statusLine({status:'RUNNING',recordsFinal:true,records:reconciledRecords} as unknown as DurableState,reconciledModel,false,false)
+  expect(runningStatus.rest).toBe('· 2 of 2')
+  // Live multi-row native / adoption: entryOrdinal separates discovery entry reading index from visible snapshot ordinal.
+  const liveModel=durableRailModel({values:[retained]} as DurablePage,null,{
+    records:[{ordinal:0,page:1,recordId:'rec-page-1'},{ordinal:1,page:2,recordId:'rec-page-2',entryOrdinal:0}],
+    reading:new Set([0]),fields:['site'],startPage:null,
+    preview:[{capture:'c0',record:0,values:{site:'Sou'},open:[['site']]}],
+  })
+  expect(liveModel.records.map(r=>[r.label,r.page,r.state])).toEqual([['Record 1',1,'finished'],['Record 2',2,'reading']])
+  expect(liveModel.records[1]!.rows[0]!.value).toBe('Sou')
+})
+
+it('assigns ordinary live adoption previews and reading state using active discovery entryOrdinal (R7-11)',()=> {
+  const retained=value({id:'v1',recordId:'rec-page-1',path:['records',0,'site'],node:{id:'site',name:'site',type:'string'},modelValue:'P1 KEEP'})
+  const records=[
+    {ordinal:0,page:1,recordId:'rec-page-1'},
+    {ordinal:1,page:2,recordId:'rec-page-2',entryOrdinal:0},
+    {ordinal:2,page:3,recordId:'rec-page-3',entryOrdinal:1},
+  ]
+  const readingEntry1=durableRailModel({values:[retained]} as DurablePage,null,{
+    records,reading:new Set([1]),fields:['site'],startPage:null,
+    preview:[{capture:'c1',record:1,values:{site:'P3 SOUTH'},open:[['site']]}],
+  })
+  expect(readingEntry1.records.map(r=>[r.label,r.page,r.state])).toEqual([
+    ['Record 1',1,'finished'],['Record 2',2,'queued'],['Record 3',3,'reading'],
+  ])
+  expect(readingEntry1.records[2]!.rows[0]!.value).toBe('P3 SOUTH')
+  const readingEntry0=durableRailModel({values:[retained]} as DurablePage,null,{
+    records,reading:new Set([0]),fields:['site'],startPage:null,
+    preview:[{capture:'c0',record:0,values:{site:'P2 MID'},open:[['site']]}],
+  })
+  expect(readingEntry0.records.map(r=>[r.label,r.page,r.state])).toEqual([
+    ['Record 1',1,'finished'],['Record 2',2,'reading'],['Record 3',3,'queued'],
+  ])
+  expect(readingEntry0.records[1]!.rows[0]!.value).toBe('P2 MID')
+})
+
+it('shows active reprocessing state, live preview alongside retained values, and accurate progress (R8-07)',()=> {
+  const page1=value({id:'v1',recordId:'rec-page-1',path:['records',0,'title'],node:{id:'title',name:'title',type:'string'},modelValue:'Page 1'})
+  const page2=value({id:'v2',recordId:'rec-page-2',path:['records',1,'title'],node:{id:'title',name:'title',type:'string'},modelValue:'Page 2'})
+  const records=[
+    {ordinal:0,page:1,recordId:'rec-page-1'},
+    {ordinal:1,page:2,recordId:'rec-page-2',entryOrdinal:0},
+  ]
+  const model=durableRailModel({values:[page1,page2]} as DurablePage,null,{
+    records,reading:new Set([0]),fields:['title'],startPage:null,
+    preview:[{capture:'c0',record:0,values:{title:'P2 MID'},open:[['title']]}],
+  })
+  // Inactive retained Record 1 stays finished; actively reprocessed Record 2 enters reading with live preview alongside its retained value!
+  expect(model.records.map(r=>[r.label,r.page,r.state])).toEqual([
+    ['Record 1',1,'finished'],
+    ['Record 2',2,'reading'],
+  ])
+  expect(model.records[0]!.rows.map(r=>[r.kind,r.value])).toEqual([['to-check','Page 1']])
+  expect(model.records[1]!.rows.map(r=>[r.kind,r.value])).toEqual([['to-check','Page 2'],['reading','P2 MID']])
+  // R9-08 & R10-08: Live 'reading' previews and filled-in missing values must match passesFilter(row, 'notrev')
+  // exactly across saved, absent, unprocessed, and filled-in states while preserving counts.required.
+  const allRows=[...model.document,...model.records.flatMap(r=>r.rows)]
+  expect(model.counts.notReviewable).toBe(0)
+  expect(model.counts.notReviewable).toBe(allRows.filter(r=>passesFilter(r,'notrev')).length)
+  // Retained decidable values on an actively reading record stay in oneByOneQueue while live 'reading' previews do not.
+  expect(oneByOneQueue(model,false).map(item=>item.key)).toEqual(['v1','v2'])
+  // Progress reports 1 of 2 (NOT 2 of 2) while Record 2 is actively reading.
+  const status=statusLine({status:'RUNNING',recordsFinal:true,records} as unknown as DurableState,model,false,false)
+  expect(status.rest).toBe('· 1 of 2')
+})
+
+it('keeps counts.notReviewable identical to passesFilter(notrev) across saved, absent, unprocessed, and filled-in states with live previews (R10-08)',()=> {
+  const filledCorrection={id:'c-fill',revision:1,decision:{action:'EDITED',value:'Manual',evidence:[],included:false}} as unknown as RetainedValue['correction']
+  const cases:[string,RetainedValue,number,number][]=[
+    ['saved',value({id:'v-s',recordId:'rec-1',path:['records',0,'title'],node:{id:'t',name:'title',type:'string'},modelValue:'Saved',processing:'saved'}),0,1],
+    ['absent',value({id:'v-a',recordId:'rec-1',path:['records',0,'title'],node:{id:'t',name:'title',type:'string'},modelValue:null,processing:'absent'}),1,0],
+    ['unprocessed',value({id:'v-u',recordId:'rec-1',path:['records',0,'title'],node:{id:'t',name:'title',type:'string'},modelValue:null,processing:'unprocessed'}),1,0],
+    ['filled-in',value({id:'v-f',recordId:'rec-1',path:['records',0,'title'],node:{id:'t',name:'title',type:'string'},modelValue:null,processing:'absent',correction:filledCorrection}),0,0],
+  ]
+  for(const [,retainedVal,expectedNotRev,expectedRequired] of cases) {
+    const model=durableRailModel({values:[retainedVal]} as DurablePage,null,{
+      records:[{ordinal:0,page:1,recordId:'rec-1',entryOrdinal:0}],
+      reading:new Set([0]),fields:['title'],startPage:null,
+      preview:[{capture:'c0',record:0,values:{title:'Live'},open:[['title']]}],
+    })
+    const rows=[...model.document,...model.records.flatMap(r=>r.rows)]
+    expect(model.counts.notReviewable).toBe(expectedNotRev)
+    expect(model.counts.notReviewable).toBe(rows.filter(r=>passesFilter(r,'notrev')).length)
+    expect(model.counts.required).toBe(expectedRequired)
+  }
+})
+
+it('omits retired native-empty-reconciled placeholders from finished rail records and counts (R12-04)',()=> {
+  const values=[
+    value({id:'v0',recordId:'r0',fieldId:'s',path:['records',0,'site'],node:{id:'s',name:'site',type:'string'},modelValue:'Lake-A',processing:'saved'}),
+    value({id:'v1',recordId:'r1',fieldId:'s',path:['records',1,'site'],node:{id:'s',name:'site',type:'string'},modelValue:'Lake-B',processing:'saved'}),
+    value({id:'v2',recordId:'r2',fieldId:'s',path:['records',2,'site'],node:{id:'s',name:'site',type:'string'},modelValue:null,processing:'absent',lineage:['native-empty-reconciled']}),
+  ]
+  const model=durableRailModel({values} as DurablePage,null,{
+    records:[{ordinal:0,page:1,recordId:'r0'},{ordinal:1,page:1,recordId:'r1'}],
+    reading:new Set(),fields:['site'],startPage:null,
+  })
+  expect(model.records.map(r=>r.key)).toEqual(['r0','r1'])
+  expect(model.counts.notReviewable).toBe(0)
+  expect(model.counts.required).toBe(2)
 })

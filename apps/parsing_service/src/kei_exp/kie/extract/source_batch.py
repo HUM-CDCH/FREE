@@ -32,11 +32,22 @@ Check the document's initial information for requested metadata before returning
 only if the ENTIRE segment is the requested value. Keep numbers and normalized values in their proper types.
 In free-text fields escape a literal starting with @ by doubling its first @. Return enum labels unchanged. A section's content excludes its heading and ends
 before the next heading. Use source selections wherever they faithfully reproduce lengthy text."""
+READ_V2 = READ.replace(
+    "only if the ENTIRE segment is the requested value.",
+    "only if the ENTIRE segment is the requested value; if a segment opens with a printed label or heading before the value,\n"
+    "select only the value with @N|exact text.",
+    1,
+)
 BODY_PROMPT = "\n".join((DOCUMENT, GUARDRAIL, READ))
+BODY_PROMPT_V2 = "\n".join((DOCUMENT, GUARDRAIL, READ_V2))
 
 ARCHIVE = """For the verbatim fields listed below, return ONLY a source address or null. Use @N for a whole
 block (including its original spacing), @N..M for a continuous range, or add short exact boundary anchors
 with @N|exact words or @N..M|first words|last words. The runtime copies the selected OCR characters. Do not copy a passage into an anchor."""
+ARCHIVE_V2 = """For the verbatim fields listed below, return ONLY a source address or null. Use @N only when the entire
+block (including its original spacing) is the requested value, @N..M for a continuous range, or add short exact
+boundary anchors with @N|exact words or @N..M|first words|last words. Never include a printed label or field-name
+prefix (such as "Label: ") in @N; select only the value with @N|exact words. The runtime copies the selected OCR characters. Do not copy a passage into an anchor."""
 ANCHOR_LIMIT = 96
 
 
@@ -60,7 +71,7 @@ def shape(path):
     return tuple(0 if type(step) is int else step for step in path)
 
 
-def archive_instruction(spec, fields, *, cells=False):
+def archive_instruction(spec, fields, *, cells=False, value_only_prompt=False):
     for path in fields:
         leaf = spec
         for step in path:
@@ -69,7 +80,7 @@ def archive_instruction(spec, fields, *, cells=False):
         leaf["pattern"] = rf"^@[1-9][0-9]*(\.\.@?[1-9][0-9]*{extra})?(\|([^\n]|\n)+)?$"
     names = ", ".join(".".join("[]" if type(k) is int else k for k in path) for path in fields)
     table = " For a listed table cell use @N/r2_c1 with optional boundaries inside that cell." if cells else ""
-    return ARCHIVE + table + "\nVerbatim fields: " + names
+    return (ARCHIVE_V2 if value_only_prompt else ARCHIVE) + table + "\nVerbatim fields: " + names
 
 LIST = """Decide whether ALL labelled rows in this batch belong to one homogeneous source list for the specified
 document and schema. Read each row in full. Return its array field ONLY if the entire printed entry is the
@@ -209,7 +220,7 @@ def pointer_end(first, last, bounds):
     return None
 
 
-def select_pointer(value, tools, row_ids, *, raw=False, offered=None):
+def select_pointer(value, tools, row_ids, *, raw=False, offered=None, allow_long_literal=False):
     address, separator, bounds = value.partition("|")
     block, slash, cell_id = address.partition("/") if raw else (address, "", "")
     match = POINTER.fullmatch(block)
@@ -232,28 +243,64 @@ def select_pointer(value, tools, row_ids, *, raw=False, offered=None):
         cell = next((c for c in p.table.cells if c.cell_id == cell_id), None)
         if cell is None:
             raise ValueError("unknown source cell")
+
+    def finalize(selected):
+        if cell:
+            selected["cell"] = cell
+        if raw:
+            selected["value"] = "\n".join(selected["raw"])
+        return selected
+
     options = {}
+    exact_single = False
     if separator:
         # A literal substring can itself contain addresses and pipes.
         if first == last and bounds in (cell.text if cell else p.text):
             options = {"text": bounds}
+            exact_single = allow_long_literal
         elif bounds != address:
             end = None if slash else pointer_end(first, last, bounds)
-            if end is None:
-                prefix, ends, suffix = bounds.partition("|")
-                options = {"prefix": prefix, "suffix": suffix} if ends else {"text": bounds}
-            else:
+            if end is not None:
                 check_range(end)
                 last = end
-        if raw and any(len(anchor) > ANCHOR_LIMIT for anchor in options.values()):
+            else:
+                prefix, ends, suffix = bounds.partition("|")
+                options = {"prefix": prefix, "suffix": suffix} if ends else {"text": bounds}
+                # Under Article v2, validate multi-block range integrity first and never recover from an ambiguous
+                # or invalid boundary interpretation. Only when the explicit range is intact (non-table) and endpoint
+                # anchors do not both exist (boundary interpretation absent), allow narrowing to a unique
+                # single-passage literal occurrence.
+                if allow_long_literal and first != last and not slash:
+                    range_passages, _, range_selected = tools.validate_range(p.id, tools.passages[last - 1].id)
+                    if any(q.table or q.label == "Table" for q in range_passages):
+                        raise ValueError("select a canonical cell or the exact text or offsets of a non-cell table fragment")
+                    first_text, last_text = range_selected[0][2], range_selected[-1][2]
+                    prefix_ambiguous = (
+                        bool(ends) and bool(prefix)
+                        and (pos := first_text.find(prefix)) >= 0
+                        and first_text.find(prefix, pos + 1) >= 0
+                    )
+                    suffix_ambiguous = (
+                        bool(ends) and bool(suffix)
+                        and (pos := last_text.find(suffix)) >= 0
+                        and last_text.find(suffix, pos + 1) >= 0
+                    )
+                    has_boundary_anchors = (
+                        bool(ends) and bool(prefix) and bool(suffix)
+                        and prefix in first_text and suffix in last_text
+                    )
+                    if not has_boundary_anchors and not prefix_ambiguous and not suffix_ambiguous:
+                        hits = [q for q, _, _ in range_selected if bounds in q.text]
+                        if len(hits) == 1:
+                            p = hits[0]
+                            first = last = tools.positions[p.id] + 1
+                            options = {"text": bounds}
+                            exact_single = True
+        if raw and not exact_single and any(len(anchor) > ANCHOR_LIMIT for anchor in options.values()):
             raise ValueError("use short boundary anchors for a verbatim field")
     selected = tools.extract(p.id, tools.passages[last - 1].id, cell=cell_id or None,
                              join="tight" if raw else "script", **options)
-    if cell:
-        selected["cell"] = cell
-    if raw:
-        selected["value"] = "\n".join(selected["raw"])
-    return selected
+    return finalize(selected)
 
 
 def render_block(i, p, *, cells=False):
@@ -265,12 +312,14 @@ def render_block(i, p, *, cells=False):
 
 class ArchiveWindows:
     """Read verbatim leaves by global address even when the full root is refused or exceeds its budget."""
-    def __init__(self, evidence, schema, fields):
+    def __init__(self, evidence, schema, fields, *, value_only_prompt=False, allow_long_literal=False):
         self.tools = SourceTools(evidence)
         self.nodes = schema.record_nodes
         self.fields = fields
+        self.allow_long_literal = allow_long_literal
         system, _, self.spec = record_request("", schema)
-        self.system = system + "\n" + archive_instruction(self.spec, fields, cells=any(p.table for p in evidence.passages))
+        self.system = system + "\n" + archive_instruction(
+            self.spec, fields, cells=any(p.table for p in evidence.passages), value_only_prompt=value_only_prompt)
         self.selections = {}
 
     def request(self, passages):
@@ -286,7 +335,8 @@ class ArchiveWindows:
             if value is None:
                 return None
             try:
-                selected = select_pointer(value, self.tools, (), raw=True, offered=offered)
+                selected = select_pointer(value, self.tools, (), raw=True, offered=offered,
+                                          allow_long_literal=self.allow_long_literal)
                 selections[dest] = source_link(dest, selected, self.tools, raw=True)
                 return selected["value"]
             except (KeyError, ValueError) as error:
@@ -333,7 +383,7 @@ def expand_selections(value, spec, select, has_rows, path=(), *, archive=()):
     return value[1:] if value.startswith("@@") else select(value, path)
 
 
-def source_preview(nodes, load_evidence, *, archive=()):
+def source_preview(nodes, load_evidence, *, archive=(), allow_long_literal=False):
     """Expand closed selections on the same admitted passages as the final reader for Studio's existing text preview."""
     from functools import cache
 
@@ -347,7 +397,7 @@ def source_preview(nodes, load_evidence, *, archive=()):
     @cache
     def printed(pointer, raw):
         try:
-            return select_pointer(pointer, *source(), raw=raw)["value"]
+            return select_pointer(pointer, *source(), raw=raw, allow_long_literal=allow_long_literal)["value"]
         except Exception:
             # Preview is display-only, including when its pinned source is unavailable.
             return None
@@ -373,12 +423,13 @@ def source_preview(nodes, load_evidence, *, archive=()):
     return project
 
 
-def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None, archive=()):
+def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None, archive=(), allow_long_literal=False):
     selections = {}
     def select(pointer, path):
         if not isinstance(pointer, str):
             raise ValueError("expected a source address")
-        selections[path] = selected = select_pointer(pointer, tools, row_ids, raw=shape(path) in archive)
+        selections[path] = selected = select_pointer(
+            pointer, tools, row_ids, raw=shape(path) in archive, allow_long_literal=allow_long_literal)
         return selected["value"]
     expanded = expand_selections(answer, json_schema(nodes), select, bool(row_ids), archive=archive)
     original = answer if captured is None else captured
@@ -392,7 +443,8 @@ def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None, a
     return root, [source_link(path, sel, tools, raw=shape(path) in archive) for path, sel in selections.items()]
 
 
-def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter, calls, links, issues, *, archive=()):
+def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter, calls, links, issues, *,
+                       archive=(), allow_long_literal=False):
     fields = [n for n in nodes if n.type in TEXT_TYPES and n.allowed_values is None
               and n.evidence_policy != "derived" and (root.get(n.name) is None
               or isinstance(root[n.name], str) and len(root[n.name]) <= 512)]
@@ -453,7 +505,8 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
             continue
         path = ("records", 0, name)
         try:
-            candidates = [select_pointer(pointer, tools, row_ids, raw=(name,) in archive) for _, _, _, pointer in choices]
+            candidates = [select_pointer(pointer, tools, row_ids, raw=(name,) in archive,
+                                         allow_long_literal=allow_long_literal) for _, _, _, pointer in choices]
             replacements = [source_link((name,), selected, tools, raw=(name,) in archive) for selected in candidates]
             values = [selected["value"] for selected in candidates]
             if name in known and not all(value in known[name] for value in values):
@@ -465,7 +518,7 @@ def check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counter,
                 if (not isinstance(group.get("basis"), str) or not group["explanation"].strip()
                         or len({j for _, j, _, _ in choices}) != len(group["subjects"]) or len(set(values)) < 2):
                     continue
-                basis = select_pointer(group["basis"], tools, row_ids)["spans"]
+                basis = select_pointer(group["basis"], tools, row_ids, allow_long_literal=allow_long_literal)["spans"]
                 spans = sorted((s["segment"], s["start"], s["end"]) for selected in candidates for s in selected["spans"])
                 if (any(basis == c["spans"] for c in candidates)
                         or any(a[0] == b[0] and a[2] > b[1] for a, b in zip(spans, spans[1:]))):
@@ -614,7 +667,8 @@ def read_items(rows, shape, field, tools, joins, cuts, numbered, *, raw=False):
     return items, links, sources
 
 
-def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_audit=None):
+def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_audit=None,
+                      value_only_prompt=False, allow_long_literal=False):
     """Plan independent bulk reads alongside the document root; keep determinate selections on their source revision."""
     calls = []
     def refused(reason=None):
@@ -636,9 +690,11 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
 
     body = "\n".join(render(i, p) for i, p in enumerate(evidence.passages, 1) if i not in row_ids)
     request_schema = json_schema(nodes)
-    instruction = "\n".join((BODY_PROMPT, f"Record: {schema.record_description}", *notes(nodes)))
+    body_prompt = BODY_PROMPT_V2 if value_only_prompt else BODY_PROMPT
+    instruction = "\n".join((body_prompt, f"Record: {schema.record_description}", *notes(nodes)))
     if archive:
-        instruction += "\n" + archive_instruction(request_schema, archive, cells=any(p.table for p in evidence.passages))
+        instruction += "\n" + archive_instruction(
+            request_schema, archive, cells=any(p.table for p in evidence.passages), value_only_prompt=value_only_prompt)
     if generated:
         derived.with_premises(request_schema, generated)
         instruction += "\n" + derived.GENERATE
@@ -709,10 +765,12 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
             # Show the verifier the actual printed item labels, preserving the original row indices.
             visible = derived.without_derived(body_answer, generated, keep_positions=True)
             item_fields = expand_selections(visible, json_schema(nodes),
-                lambda pointer, path: select_pointer(pointer, tools, row_ids, raw=shape(path) in archive)["value"], False)
+                lambda pointer, path: select_pointer(pointer, tools, row_ids, raw=shape(path) in archive,
+                                                     allow_long_literal=allow_long_literal)["value"], False)
             answer, generated_links, origins = derived.checked_values(
                 body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues, item_fields, audit=premise_audit)
-        root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins, archive=archive)
+        root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins,
+                                  archive=archive, allow_long_literal=allow_long_literal)
         links.extend(generated_links)
         segments = {}
         if rows:
@@ -726,7 +784,8 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
             root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered,
                                                          raw=path in archive)
             links.extend(item_links)
-        check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links, issues, archive=archive)
+        check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links, issues,
+                           archive=archive, allow_long_literal=allow_long_literal)
         return root, links, segments, calls, issues
     except (ValueError, KeyError, TypeError, IndexError) as error:
         return refused(str(error))

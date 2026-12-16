@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   canonicalUnified, extractionMethod, keiMethodOptions, REFERENCE_ARTICLE, UNIFIED_CATALOG_DEFAULTS,
-  type ArticleSettings,
+  type ActiveSettings, type ArticleSettings,
 } from 'extraction/extraction-method'
 import { settingsHeadline, UNIFIED_LABELS, unifiedLines } from '../methodSummary'
 import type { ModelConfig } from '../../shared/modelConfig.contract'
@@ -9,7 +9,7 @@ import { ExplainButton, GuideProvider, HowThisWorksButton } from './AdvancedGuid
 import { SECTION_TOPIC, type GuideTopicId } from './advancedGuide.data'
 import {
   ARTICLE_CHOICES, ARTICLE_SECTIONS, CONTROL_HINTS, CONTROL_LABELS,
-  changedSections, effectiveSummary, unavailableReason,
+  changedSections, effectiveSummary, resolvedExtractionMethod, unavailableReason,
   type AdvancedStrategy, type ArticleKey, type NumberPath,
 } from './advancedSettings'
 import type { ProviderConfigDraft } from './useProviderConfigDraft'
@@ -29,6 +29,8 @@ type Props = {
   onIssueFocused: () => void
   /** A pending input editor changes only the current Extraction's strategy. */
   extractionStrategy?: AdvancedStrategy
+  /** When editing an existing Extraction's pending inputs, preserves its admitted pins in Technical details. */
+  previousSettings?: ActiveSettings
 }
 
 /** The starting point last used, and the Article draft (with its number text) that Undo restores. `shown` is the
@@ -60,7 +62,7 @@ function requestEntries(value: unknown, path = ''): [string, unknown][] {
 
 /** Saved method settings for future Extractions, per strategy, in the page's one draft. Choosing which strategy's
  *  settings to edit never changes any Extraction's strategy. */
-export function AdvancedTab({ draft, saved, editor, focusIssue, onIssueFocused, extractionStrategy }: Props) {
+export function AdvancedTab({ draft, saved, editor, focusIssue, onIssueFocused, extractionStrategy, previousSettings }: Props) {
   const [strategy, setStrategy] = useState<AdvancedStrategy>(extractionStrategy ?? 'article')
   const root = useRef<HTMLElement>(null)
   const guideTrigger = useRef<HTMLButtonElement>(null)
@@ -148,15 +150,15 @@ export function AdvancedTab({ draft, saved, editor, focusIssue, onIssueFocused, 
           </div>
         </div>
         {strategy === 'article'
-          ? <ArticleSettingsView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} />
-          : <UnifiedCatalogView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} />}
+          ? <ArticleSettingsView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} previousSettings={previousSettings} />
+          : <UnifiedCatalogView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} previousSettings={previousSettings} />}
       </section>
     </GuideProvider>
   )
 }
 
-function ArticleSettingsView({ draft, saved, editor, focusIssue }:
-  Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue'>) {
+function ArticleSettingsView({ draft, saved, editor, focusIssue, previousSettings }:
+  Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue' | 'previousSettings'>) {
   const explicit = draft.extractionSettings.article
   const custom = explicit !== undefined
   const article = explicit ?? REFERENCE_ARTICLE
@@ -190,7 +192,15 @@ function ArticleSettingsView({ draft, saved, editor, focusIssue }:
     </section>,
   })))
   const options = editor.settingsIssues.some((item) => item.path.startsWith('article.')) ? null :  // what admission, or Save of pending inputs, sends
-    keiMethodOptions(extractionMethod('ARTICLE', draft.extractionModels, { article }))
+    (() => {
+      const preview = resolvedExtractionMethod(
+        draft.extractionModels,
+        { article: draft.extractionSettings.article },
+        'ARTICLE',
+        previousSettings,
+      )
+      return keiMethodOptions(extractionMethod('ARTICLE', preview.models, preview.settings))
+    })()
   const entries = options ? requestEntries(options) : []
   return <>
     <SettingsViews label="One-record setting" titles={[...pages.map((page) => page.title), 'Effective settings', 'Technical details']}
@@ -281,7 +291,7 @@ function NumberField({ path, label, hint, unit, value, edit, disabled, inactive 
 }
 
 /** The unified Catalog's five controls: one group for every new single and batch Catalog Extraction. */
-function UnifiedCatalogView({ draft, saved, editor, focusIssue }: Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue'>) {
+function UnifiedCatalogView({ draft, saved, editor, focusIssue, previousSettings }: Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue' | 'previousSettings'>) {
   const catalog = draft.extractionSettings.catalog
   const unified = catalog?.unified
   const custom = unified !== undefined
@@ -341,8 +351,16 @@ function UnifiedCatalogView({ draft, saved, editor, focusIssue }: Pick<Props, 'd
             <summary className="cursor-pointer font-semibold text-ink">Technical details</summary>
             {editor.settingsIssues.some((issue) => issue.path.startsWith('catalog.'))
               ? <p>Fix the issues above to preview the request.</p>
-              : <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-all font-mono">{JSON.stringify(keiMethodOptions(
-                  extractionMethod('CATALOG', draft.extractionModels, { unified: method })), null, 2)}</pre>}
+              : (() => {
+                const preview = resolvedExtractionMethod(
+                  draft.extractionModels,
+                  { catalog: draft.extractionSettings.catalog },
+                  'CATALOG',
+                  previousSettings,
+                )
+                return <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-all font-mono">{JSON.stringify(
+                  keiMethodOptions(extractionMethod('CATALOG', preview.models, preview.settings)), null, 2)}</pre>
+              })()}
           </details>
         </section>
       </SettingsViews>

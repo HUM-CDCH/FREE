@@ -5,7 +5,7 @@ import { appendFileSync } from 'node:fs'
 import { definition, fixture } from './archive.mts'
 
 import { setTimeout as delay } from 'node:timers/promises'
-import { Engine } from '../src/engine.ts'
+import { Engine, supportedOptions } from '../src/engine.ts'
 const target = {
   id: randomUUID(),
   provider: 'codex-cli',
@@ -107,6 +107,7 @@ test('unapproved sample only, fixed source and schema', async (t) => {
       grounding_overflow: 'windows',
       reading: 'source_spans',
       document_overflow: 'batches',
+      batches_version: 2,
     },
   })
   assert.ok(inputs.selectionId)
@@ -265,4 +266,76 @@ test('failed save rejects drain even after worker released; retry exit allowed',
   await assert.rejects(engine.drain())
   assert.equal(q.get(a.id).state, 'paused')
   await engine.drain()
+})
+test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins and rejects tampered options', async (t) => {
+  const articleLegacy = {
+    strategy: 'article',
+    article: {
+      context: 'full',
+      context_tokens: 12288,
+      overlap_passages: 0,
+      grounding: 'semantic',
+      grounding_overflow: 'windows',
+      reading: 'source_spans',
+      document_overflow: 'batches',
+    },
+  }
+  const articleV2 = {
+    strategy: 'article',
+    article: { ...articleLegacy.article, batches_version: 2 },
+  }
+  const catalogV12 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 12 } }
+  const catalogV13 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } }
+
+  assert.equal(supportedOptions('ARTICLE', articleV2), true)
+  assert.equal(supportedOptions('ARTICLE', articleLegacy), true)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, batches_version: 1 } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, batches_version: 3 } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, reading: 'source_batch' } }), false)
+  assert.equal(supportedOptions('ARTICLE', catalogV13), false)
+
+  assert.equal(supportedOptions('CATALOG', catalogV13), true)
+  assert.equal(supportedOptions('CATALOG', catalogV12), true)
+  assert.equal(supportedOptions('CATALOG', { strategy: 'catalog', unified: { defaults: 12, entry_version: 11 } }), false)
+  assert.equal(supportedOptions('CATALOG', { strategy: 'catalog', unified: { defaults: 12, entry_version: 14 } }), false)
+  assert.equal(supportedOptions('CATALOG', { strategy: 'catalog', unified: { defaults: 12 } }), false)
+  assert.equal(supportedOptions('CATALOG', articleV2), false)
+
+  const { q, lib, db, req, a, engine, starts } = await setup(t)
+  lib.approve(req.schemaId)
+  const [legacyJob] = engine.admit({ ...req, sourceIds: [a.id], mode: 'single' })
+  await engine.idle()
+  assert.equal(q.get(legacyJob.id).state, 'complete')
+
+  // Simulate resuming a historical Desktop archive pinned before PR #511 (without batches_version).
+  const currentJob = q.get(legacyJob.id)
+  const pausedInputs = { ...currentJob.inputs, options: articleLegacy }
+  db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
+    JSON.stringify(pausedInputs),
+    legacyJob.id,
+    currentJob.inputs.selectionId,
+  )
+  db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(legacyJob.id)
+  engine.resume(legacyJob.id, false)
+  await engine.idle()
+  assert.equal(q.get(legacyJob.id).state, 'complete')
+  assert.equal(starts.length, 2)
+
+  // Tampered/incompatible options must still be rejected before starting a worker.
+  const resumedJob = q.get(legacyJob.id)
+  const tamperedInputs = {
+    ...resumedJob.inputs,
+    options: { strategy: 'article', article: { ...articleLegacy.article, batches_version: 3 } },
+  }
+  db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
+    JSON.stringify(tamperedInputs),
+    legacyJob.id,
+    resumedJob.inputs.selectionId,
+  )
+  db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(legacyJob.id)
+  engine.resume(legacyJob.id, false)
+  await engine.idle()
+  assert.equal(q.get(legacyJob.id).state, 'failed')
+  assert.equal(db.prepare('select error from job where id=?').get(legacyJob.id).error, 'source_changed')
+  assert.equal(starts.length, 2)
 })

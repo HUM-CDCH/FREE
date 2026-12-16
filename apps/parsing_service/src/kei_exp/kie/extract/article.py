@@ -1,10 +1,12 @@
 """Article: the document-scope extraction, one document-level object that may contain arrays.
 
 `extract` is the Article implementation: the document's one root read in each of its value contexts (the complete
-source by default, bounded parts with `options.article.context` or when the whole source does not fit one call),
-assembled by `contexts.assemble_document` and resolved by `resolution.resolve`. Article checks evidence in the
-relevant source contexts and publishes an artifact through `assembly.py`. Bounded contexts fit the document-value
-request. Model calls go through `calls.complete`. Value prompts live in `stages.py` and grounding in `grounding.py`.
+source by default, bounded parts with `options.article.context`, when the whole source does not fit one call, or under
+`batches_version=2` on `source_spans` when a non-derived document with >= 3 nonblank pages and > 6,144 source tokens
+has no bulk `@rows` list and preflights into >= 2 feasible bounded windows), assembled by `contexts.assemble_document`
+and resolved by `resolution.resolve`. Article checks evidence in the relevant source contexts and publishes an artifact
+through `assembly.py`. Bounded record contexts fit the record-value request; document metadata is budgeted independently on `batches_version=2` and wholly masked sources (including after schema replacement removes record fields), while legacy unmasked runs keep their original document contexts. Model calls go through `calls.complete`. Value
+prompts live in `stages.py` and grounding in `grounding.py`.
 """
 from __future__ import annotations
 
@@ -38,6 +40,11 @@ from kei_exp.kie.passages import Evidence, Passage, text_of
 
 # The one document identity's label, shown where a record's identity would be (grounding); no identity attribute.
 DOCUMENT_LABEL = "the whole document"
+# Multi-page `source_spans` documents larger than one bounded window's input half risk single-call recall collapse.
+# Keep MULTIPAGE_RECALL_TOKENS == BOUNDED_RECALL_WINDOW_TOKENS // 2 so any triggered document splits into >= 2 windows.
+MULTIPAGE_RECALL_MAX_PAGES = 2
+BOUNDED_RECALL_WINDOW_TOKENS = 12288
+MULTIPAGE_RECALL_TOKENS = BOUNDED_RECALL_WINDOW_TOKENS // 2
 
 
 class RootUnanswered(ValueError):
@@ -143,6 +150,8 @@ def _record_batches(evidence, schema, windows, counter, method, contexts=None):
     from kei_exp.kie.extract.premise_windows import PremiseWindows
     from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields
 
+    v2_spans = method.batches_version == 2 and method.reading == "source_spans"
+
     def view(group):
         if group is schema or windows is None:
             return windows
@@ -150,9 +159,11 @@ def _record_batches(evidence, schema, windows, counter, method, contexts=None):
         if isinstance(windows, PremiseWindows):
             derived = {(n.name,): n for n in group.record_nodes if (n.name,) in windows.derived}
             if derived:
-                return PremiseWindows(evidence, group, archive, derived)
+                return PremiseWindows(evidence, group, archive, derived,
+                                      value_only_prompt=v2_spans, allow_long_literal=v2_spans)
         if archive:
-            return ArchiveWindows(evidence, group, archive)
+            return ArchiveWindows(evidence, group, archive,
+                                  value_only_prompt=v2_spans, allow_long_literal=v2_spans)
 
     def fits(passages, group, bounded=True):
         count = counter.request_tokens(*_record_projection(passages, group, view(group), method))
@@ -172,6 +183,92 @@ def _record_batches(evidence, schema, windows, counter, method, contexts=None):
         return all(fits(passages, group, not full) for passages in targets)
 
     return [(g, view(g)) for g, _ in field_batches(schema, schema.record_nodes, all_fit)]
+
+
+def _recall_partition(evidence: Evidence, schema: Schema, method: ArticleOptions, counter: dict, windows,
+                      context_cap: int, partition_limit: int) -> tuple[list[Context], bool] | None:
+    """Preflight bounded recall contexts for `batches_version=2` before committing `article-contexts`.
+
+    Returns `(contexts, structural_boundaries)` only when partitioning yields >= 2 contexts that each satisfy
+    durable reply-reserve feasibility (`0 < max(REPLY_TOKENS, c) <= max(REPLY_TOKENS, context_cap - c)` and
+    `c + max(REPLY_TOKENS, c) <= context_cap`). Falls back from section-boundary splitting to plain passage
+    boundaries if a structural group is indivisible, and returns `None` when no feasible multi-window partition
+    exists (retaining the feasible full-source batch read).
+    """
+    fields_counter = counter["fields"]
+    window_counter = LimitedCounter(fields_counter, partition_limit)
+
+    def feasible(groups: list[Context]) -> bool:
+        if len(groups) < 2:
+            return False
+        for group in groups:
+            counted = fields_counter.request_tokens(*_record_projection(group.passages, schema, windows, method))
+            minimum = max(REPLY_TOKENS, counted)
+            reserve = max(REPLY_TOKENS, context_cap - counted)
+            if not (0 < minimum <= reserve and counted + minimum <= context_cap and counted + minimum <= partition_limit):
+                return False
+        return True
+
+    for structural_boundaries in (True, False):
+        groups = source_contexts(evidence.passages, schema, method, window_counter, windows,
+                                 structural_boundaries=structural_boundaries)
+        if feasible(groups):
+            return groups, structural_boundaries
+    return None
+
+
+def _plan_document_contexts(
+    evidence: Evidence,
+    outstanding_schema: Schema,
+    method: ArticleOptions,
+    base_contexts: Sequence[Context],
+    doc_counter: TokenCounter,
+) -> tuple[list[Context], list[Call], Issue | None]:
+    """Preflight `document_request` on `outstanding_schema` against `doc_counter` when `document_overflow` is absent.
+
+    Keeps `base_contexts` unchanged when every context already fits beside `DOCUMENT_REPLY_TOKENS`; otherwise
+    partitions whole passages against `doc_counter` and refuses indivisible oversized passages before capture.
+    """
+    served = doc_counter.context_tokens
+
+    def doc_count(passages_seq: Sequence[Passage]) -> int:
+        group_source = (
+            structured_source(passages_seq) if method.rendering == "structured" else text_of(passages_seq)
+        )
+        return doc_counter.request_tokens(*document_request(group_source, outstanding_schema))
+
+    if base_contexts and all(doc_count(ctx.passages) + DOCUMENT_REPLY_TOKENS <= served for ctx in base_contexts):
+        return list(base_contexts), [], None
+
+    full_count = doc_count(evidence.passages)
+    fallback_issue = Issue(
+        "context_fallback",
+        f"the whole document's metadata request counts {full_count} tokens, more "
+        f"than its {served}-token context leaves beside a {DOCUMENT_REPLY_TOKENS}-token reply; it is read "
+        f"in bounded parts of {served} tokens",
+    )
+    all_doc_contexts = partition(
+        evidence.passages,
+        lambda group: doc_count(group) + DOCUMENT_REPLY_TOKENS <= served,
+        overlap=method.overlap_passages,
+        structural=method.grouping == "structural",
+    ) or [Context(())]
+    admitted: list[Context] = []
+    refused_calls: list[Call] = []
+    for ctx in all_doc_contexts:
+        c_tokens = doc_count(ctx.passages)
+        if c_tokens + DOCUMENT_REPLY_TOKENS <= served:
+            admitted.append(ctx)
+        else:
+            segments = ", ".join(p.id for p in ctx.primary)
+            err = (
+                f"Document fields at [{segments}]: {c_tokens} input + {DOCUMENT_REPLY_TOKENS} output tokens "
+                f"exceed the served context {served}; complete source was not sent"
+            )
+            refused_calls.append(
+                Call("document", None, None, None, 0, None, False, err, c_tokens, served, DOCUMENT_REPLY_TOKENS)
+            )
+    return admitted, refused_calls, fallback_issue
 
 
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter: dict | None = None,
@@ -195,9 +292,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     for role in ("fields", "reasoning"):
         if type(counter[role].context_tokens) is not int or counter[role].context_tokens <= 0:
             raise BudgetUnavailable(f"Article requires the {role} endpoint's context size")
-    from kei_exp.kie.extract.retained import saved_record
+    from kei_exp.kie.extract.retained import document_inputs, saved_record
     from kei_exp.kie.extract.value_mark import place_links
 
+    outstanding_doc_schema, carried_doc_fields = document_inputs(chat, schema)
     first = None
     latest = None
     primary = []
@@ -217,68 +315,189 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     batch_root = None
     batch_links, batch_calls, batch_issues = [], [], []
     batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
-    from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields
+    from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields, list_shapes, repeated_rows
+    from kei_exp.kie.extract.source_tools import SourceTools
     generated = derived_fields(schema.record_nodes) if supports_source_batch(method) else {}
     archive = archive_fields(schema.record_nodes) if batch and method.reading == "source_spans" else {}
-    if batch and schema.document_nodes and method.document_overflow is None:
-        # Document-sourced fields still read literal text and may need the bounded context plan.
+    v2_batches = method.batches_version == 2
+    v2_spans = v2_batches and method.reading == "source_spans"
+    all_source_masked = bool(not evidence.passages and evidence.canonical_passages)
+    use_canonical_doc = bool(evidence.canonical_passages) and (v2_batches or all_source_masked)
+    doc_evidence = replace(evidence, passages=evidence.canonical_passages) if use_canonical_doc else evidence
+    all_records_masked = bool(schema.record_nodes and all_source_masked)
+    if all_source_masked:
+        batch = False
+    if batch and not v2_batches and schema.document_nodes and method.document_overflow is None:
+        # Historical (v1/omitted) batch eligibility sizes the complete document schema, preserving baseline replay.
         fields = counter["fields"]
         size = fields.request_tokens(*document_request(text_of(evidence.passages), schema))
         batch = size + DOCUMENT_REPLY_TOKENS <= fields.context_tokens
     full_premises = {} if generated and method.reading == "source_spans" else None
-    if batch:
+    scalar_derived = {path: node for path, node in generated.items() if len(path) == 1 and node.type not in ("object", "array")}
+    nonblank_pages = len({p.page for p in evidence.passages if p.text.strip()})
+    has_bulk_list = (
+        batch and not generated and bool(list_shapes(schema.record_nodes))
+        and bool(evidence.passages) and not evidence.order_issues
+        and not any(p.text.strip() for p in evidence.withheld)
+        and bool(repeated_rows(evidence, SourceTools(evidence)))
+    )
+    windows = None
+    recall_bounded = False
+    recall_contexts: list[Context] | None = None
+    bounded_recall_structural = False
+    recall_counted = 0
+    recall_partition_limit = None
+    recall_context_cap = None
+    if (v2_spans and batch and not generated and not has_bulk_list
+            and method.context == "full" and nonblank_pages > MULTIPAGE_RECALL_MAX_PAGES
+            and not getattr(counter["fields"], "upper_bound", False)):
+        probe = (ArchiveWindows(evidence, schema, archive, value_only_prompt=True, allow_long_literal=True)
+                 if archive else None)
+        probe_projection = probe.request(evidence.passages) if probe else record_request(text_of(evidence.passages), schema)
+        empty_projection = probe.request(()) if probe else record_request("", schema)
+        counted_full = counter["fields"].request_tokens(*probe_projection)
+        empty_tokens = counter["fields"].request_tokens(*empty_projection)
+        served = counter["fields"].context_tokens
+        context_cap = min(served, counter["reasoning"].context_tokens)
+        partition_limit = min(context_cap, BOUNDED_RECALL_WINDOW_TOKENS)
+        input_capacity = min(partition_limit // 2, partition_limit - REPLY_TOKENS)
+        if (counted_full + REPLY_TOKENS <= served
+                and partition_limit >= 2 * REPLY_TOKENS
+                and 2 * empty_tokens <= input_capacity
+                and counted_full - empty_tokens > MULTIPAGE_RECALL_TOKENS):
+            planned = _recall_partition(evidence, schema, method, counter, probe, context_cap, partition_limit)
+            if planned is not None:
+                recall_contexts, bounded_recall_structural = planned
+                recall_bounded = True
+                recall_counted = counted_full
+                recall_partition_limit = partition_limit
+                recall_context_cap = context_cap
+                windows = probe
+    if batch and not recall_bounded:
         from kei_exp.kie.extract.source_batch import read_source_batch
-        batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(evidence, schema, chat, counter, archive=archive, premise_audit=full_premises)
+        batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(
+            evidence, schema, chat, counter, archive=archive, premise_audit=full_premises,
+            value_only_prompt=v2_spans, allow_long_literal=v2_spans)
         if batch_root is not None:
             # Literal array items in the body retain their full reading context. Bulk items have narrower sources.
             batch_segments = _item_segments(batch_root, contexts, {}) | batch_segments
             if durable:
                 retain(batch_root, [], batch_segments, batch_links, _primary_ranges(evidence.passages))
 
-    windows = None
     premise_windows = None
-    scalar_derived = {path: node for path, node in generated.items() if len(path) == 1 and node.type not in ("object", "array")}
     if (batch and method.reading == "source_spans" and scalar_derived and batch_root is None and not batch_calls
             and not batch_issues and evidence.passages and not evidence.order_issues
             and not any(p.text.strip() for p in evidence.withheld)
             and all(p.status == "ok" for p in evidence.passages if p.text.strip())
             and not getattr(getattr(chat, "runtime", None), "historical_source_masked", False)):
         from kei_exp.kie.extract.premise_windows import PremiseWindows
-        windows = premise_windows = PremiseWindows(evidence, schema, archive, scalar_derived)
-    elif archive and batch_root is None:
-        windows = ArchiveWindows(evidence, schema, archive)
+        windows = premise_windows = PremiseWindows(
+            evidence, schema, archive, scalar_derived, value_only_prompt=v2_spans, allow_long_literal=v2_spans)
+    elif archive and batch_root is None and windows is None:
+        windows = ArchiveWindows(evidence, schema, archive, value_only_prompt=v2_spans, allow_long_literal=v2_spans)
     fallback = None
     batches = [(schema, windows)]
-    if batch_root is None and method.context == "full":
-        counted = counter["fields"].request_tokens(*_record_projection(evidence.passages, schema, windows, method))
-        served = counter["fields"].context_tokens
-        if counted + REPLY_TOKENS > served:
-            batches = _record_batches(evidence, schema, windows, counter["fields"], method)
-            if len(batches) > 1:
-                counted = max(counter["fields"].request_tokens(*_record_projection(evidence.passages, group, view, method))
-                              for group, view in batches)
-        if counted + REPLY_TOKENS > served:
-            # A document too long for one root call is read in bounded parts of the served context instead of failing.
-            method = method.model_copy(update={"context": "bounded", "grouping": None,
-                                               "context_tokens": min(served, counter["reasoning"].context_tokens)})
-            fallback = Issue("context_fallback", f"the whole document's root request counts {counted} tokens, more "
-                             f"than its {served}-token context leaves beside a {REPLY_TOKENS}-token reply; it is read "
-                             f"in bounded parts of {method.context_tokens} tokens")
-    if method.context == "bounded":
+    doc_fallback = None
+    document_counter = counter["fields"]
+    document_method = method
+    refused_doc_calls: list[Call] = []
+    doc_only_partitioned = False
+    doc_preflight_done = False
+    auto_bounded = False
+    admitted_doc_contexts: list[Context] = []
+    if recall_bounded and recall_contexts is not None and recall_context_cap is not None:
+        method = method.model_copy(update={"context": "bounded", "grouping": None,
+                                           "context_tokens": recall_context_cap})
+        fallback = Issue("context_fallback", f"the {nonblank_pages}-page document's root request counts {recall_counted} "
+                         f"tokens, above the single-call recall threshold of {MULTIPAGE_RECALL_TOKENS} source tokens; it is "
+                         f"read in bounded parts of up to {recall_partition_limit} tokens")
         counter = {role: LimitedCounter(each, method.context_tokens) for role, each in counter.items()}
-        batches = _record_batches(evidence, schema, windows, counter["fields"], method)
-        contexts = source_contexts(evidence.passages, schema, method, counter["fields"], windows, batches)
-        batches = _record_batches(evidence, schema, windows, counter["fields"], method, contexts)
+        contexts = recall_contexts
+    else:
+        if batch_root is None and method.context == "full":
+            if (schema.record_nodes and not all_records_masked) or (not v2_batches and not all_source_masked):
+                counted = counter["fields"].request_tokens(*_record_projection(evidence.passages, schema, windows, method))
+                served = counter["fields"].context_tokens
+                if counted + REPLY_TOKENS > served:
+                    batches = _record_batches(evidence, schema, windows, counter["fields"], method)
+                    if len(batches) > 1:
+                        counted = max(counter["fields"].request_tokens(*_record_projection(evidence.passages, group, view, method))
+                                      for group, view in batches)
+                if counted + REPLY_TOKENS > served:
+                    # A document too long for one root call is read in bounded parts of the served context instead of failing.
+                    auto_bounded = True
+                    method = method.model_copy(update={"context": "bounded", "grouping": None,
+                                                       "context_tokens": min(served, counter["reasoning"].context_tokens)})
+                    fallback = Issue("context_fallback", f"the whole document's root request counts {counted} tokens, more "
+                                     f"than its {served}-token context leaves beside a {REPLY_TOKENS}-token reply; it is read "
+                                     f"in bounded parts of {method.context_tokens} tokens")
+            elif not schema.record_nodes and method.document_overflow is None and outstanding_doc_schema.document_nodes:
+                # Metadata-only v2 without batching: preflight the outstanding document request and reserve,
+                # partitioning whole passages on genuine overflow while refusing indivisible passages before capture.
+                admitted_doc_contexts, refused_doc_calls, doc_fallback = _plan_document_contexts(
+                    doc_evidence, outstanding_doc_schema, method, [Context(doc_evidence.passages)], counter["fields"],
+                )
+                doc_preflight_done = True
+                if doc_fallback is not None:
+                    served = counter["fields"].context_tokens
+                    method = method.model_copy(update={"context": "bounded", "grouping": None,
+                                                       "context_tokens": served})
+                    counter = {role: LimitedCounter(each, served) for role, each in counter.items()}
+                    contexts = admitted_doc_contexts or [Context(())]
+                    doc_only_partitioned = True
+        if method.context == "bounded" and not doc_only_partitioned:
+            counter = {role: LimitedCounter(each, method.context_tokens) for role, each in counter.items()}
+            if v2_batches and not schema.record_nodes:
+                if method.document_overflow is None and outstanding_doc_schema.document_nodes:
+                    admitted_doc_contexts, refused_doc_calls, doc_fallback = _plan_document_contexts(
+                        doc_evidence, outstanding_doc_schema, method, [Context(doc_evidence.passages)], counter["fields"],
+                    )
+                    contexts = admitted_doc_contexts or [Context(())]
+                else:
+                    admitted_doc_contexts = [Context(doc_evidence.passages)]
+                    contexts = admitted_doc_contexts
+                doc_preflight_done = True
+                doc_only_partitioned = True
+            elif not all_source_masked:
+                batches = _record_batches(evidence, schema, windows, counter["fields"], method)
+                contexts = source_contexts(evidence.passages, schema, method, counter["fields"], windows, batches)
+                batches = _record_batches(evidence, schema, windows, counter["fields"], method, contexts)
     from kei_exp.kie.extract.retained import plan_records
     plan_records(chat, "article-contexts", [context.dumped() for context in contexts])
-    document, document_conflicts, calls, issues = document_values(evidence, contexts, schema, chat,
-        counter=counter["fields"], method=method)
+    # Recall partitioning and automatic full-context v2 record fallback target record extraction; keep fitting
+    # document metadata on the complete canonical source under the fields endpoint's original budget (while explicit
+    # `context=bounded` keeps its explicit ceiling). For v2 Articles and wholly masked canonical sources (regardless
+    # of batching pin or whether schema replacement removed record fields), independently preflight outstanding
+    # canonical document metadata so overflow never reaches capture.
+    preserve_doc_budget = recall_bounded or (v2_batches and auto_bounded)
+    doc_counter_effective = document_counter if preserve_doc_budget else counter["fields"]
+    doc_method_effective = document_method if preserve_doc_budget else method
+    if doc_preflight_done:
+        doc_contexts = admitted_doc_contexts
+    elif (v2_batches or all_source_masked) and method.document_overflow is None and outstanding_doc_schema.document_nodes:
+        doc_contexts, refused_doc_calls, doc_fallback = _plan_document_contexts(
+            doc_evidence, outstanding_doc_schema, doc_method_effective, [Context(doc_evidence.passages)], doc_counter_effective,
+        )
+    elif (v2_batches or all_source_masked) and outstanding_doc_schema.document_nodes:
+        doc_contexts = [Context(doc_evidence.passages)]
+    else:
+        doc_contexts = [Context(doc_evidence.passages)] if (recall_bounded or use_canonical_doc) else contexts
+    completed_doc_fields: set[str] = set()
+    document, document_conflicts, calls, issues = document_values(
+        doc_evidence, doc_contexts, schema, chat,
+        counter=doc_counter_effective,
+        method=doc_method_effective,
+        preflight_refused=refused_doc_calls,
+        completed_fields=completed_doc_fields,
+    )
     if fallback is not None:
         issues.append(fallback)
     if len(batches) > 1:
         issues.append(Issue("record_fields_partitioned", f"Read record fields in {len(batches)} schema batches.", 0))
+    if doc_fallback is not None:
+        issues.append(doc_fallback)
     issues += batch_issues
-    if generated and batch_root is None and (not premise_windows or generated.keys() != scalar_derived.keys()):
+    if generated and not all_records_masked and batch_root is None and (not premise_windows or generated.keys() != scalar_derived.keys()):
         issues.append(Issue("derived_unavailable", "the literal fallback could not verify all derived fields", 0))
 
     early_excluded = {**archive, **scalar_derived} if premise_windows else archive
@@ -314,7 +533,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         return early.links if first is not None and early_scalars(root) == first[0] else []
 
     readings = []
-    if batch_root is not None:
+    if all_source_masked:
+        extracted = Records([_document_identity(evidence.canonical_passages)], [([], {})],
+                            [], [], [], [[Context(())]], [{}])
+    elif batch_root is not None:
         extracted = Records([_document_identity(evidence.passages)], [(list(evidence.passages), batch_root)],
             [], [], [], [contexts], [value_origins([batch_root], batch_root)], item_segments=batch_segments)
     else:
@@ -325,7 +547,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 try:
                     part = document_root(evidence.passages, group, chat, counters=counter,
                         method=method, contexts=contexts, start_page=options.start_page, without_generated=generated,
-                        windows=view, on_context=retained_context if progress else None)
+                        windows=view, structural_boundaries=bounded_recall_structural,
+                        on_context=retained_context if progress else None)
                     readings.append((view, part))
                 except NeedsCall:
                     waiting = True
@@ -356,6 +579,12 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
                              f"{extracted.calls[-1].error}")
+    if not schema.record_nodes and schema.document_nodes:
+        doc_calls = [call for call in calls if call.stage == "document"]
+        has_populated_carried = any(_has_populated_scalar(value) for value in carried_doc_fields.values())
+        if doc_calls and not any(call.ok for call in doc_calls) and not has_populated_carried:
+            raise RootUnanswered(f"article_root_unanswered: none of the {len(doc_calls)} document metadata "
+                                 f"call(s) answered; the last call failed: {doc_calls[-1].error}")
     if (batch_root is None and not generated and extracted.calls
             and all(c.ok or c.recovered for c in extracted.calls)):
         # Every literal context answered, replacing the whole rejected source-batch read.
@@ -447,9 +676,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     if method.grounding_overflow is not None:
         result["grounding_overflow_version"] = OVERFLOW_VERSION
     result["conflicts"] = {"document": document_conflicts, "records": extracted.conflicts}
+    coverage_stages = ("record",) if (schema.record_nodes and not all_records_masked) else ("document",)
     result["completion"] = {
         "processing": all(call.ok or call.recovered for call in calls),
-        "source_coverage": "attempted" if all(call.ok or call.recovered for call in calls if call.stage == "record")
+        "source_coverage": "attempted" if all(call.ok or call.recovered for call in calls if call.stage in coverage_stages)
         and not any(issue["code"] == "source_unread" for issue in result["issues"]) else "partial",
         "grounding": "disabled" if method.grounding == "off" else (
             "complete" if not result["ungrounded"] and not disagreeing else "partial"),
@@ -462,7 +692,22 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             "partial" if disagreeing else "not_applicable" if not eligible else "complete" if eligible <= {link.path for link in links} else "partial")
     # Successful calls and linked returned fields cannot establish that every array item was found.
     result["complete"] = False
+    if durable and schema.document_nodes and 0 < len(completed_doc_fields) < len(schema.document_nodes):
+        result["completedDocumentFieldIds"] = sorted(completed_doc_fields)
+    if durable and all_source_masked and schema.record_nodes:
+        result["recordsMasked"] = True
     return result
+
+
+def _has_populated_scalar(value) -> bool:
+    """Whether a carried document value contains at least one non-null scalar leaf (preserving 0 and False)."""
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        return any(_has_populated_scalar(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_has_populated_scalar(item) for item in value)
+    return True
 
 
 def _answered(attempts: Sequence[Call]) -> bool:
@@ -494,7 +739,8 @@ def _document_identity(passages):
 def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counters: dict,
                   method: ArticleOptions = REFERENCE,
                   contexts: list[Context] | None = None, start_page: int | None = None,
-                  on_context: Callable[..., None] | None = None, without_generated=None, windows=None) -> Records:
+                  on_context: Callable[..., None] | None = None, without_generated=None, windows=None,
+                  structural_boundaries: bool = False) -> Records:
     """The document's one root, from each of its value contexts, assembled; grounding belongs to the shared path.
 
     The document has one root. Each value context reads every record field in the supplied group
@@ -541,7 +787,9 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
         failures = [call for call in attempts if not call.ok and not call.recovered]
         if failures and not _answered(attempts) and all(
                 call.stage == "record" and call.finish == "length" and call.error == TRUNCATED_REPLY for call in failures):
-            children = halves(group, method.overlap_passages, method.grouping == "structural")
+            children = halves(group, method.overlap_passages,
+                              method.grouping == "structural" or structural_boundaries,
+                              carry_heading=method.grouping == "structural")
             if children:
                 total += 1
                 answered = [read((*key, side), children[side]) for side in context_order(children, start_page)]
@@ -577,9 +825,12 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                                         if len(candidates) != 1
                                         else (candidates[0], [], [], []))
     if len(groups) > 1 and any(_answered(entry[2]) for entry in done):
+        resolve_kwargs = {"item_sources": item_sources}
+        if method.batches_version == 2 and method.reading == "source_spans":
+            resolve_kwargs["repeated_entries_prompt"] = True
         root, contested, repeats, joined, resolved, settled = resolve(
             candidates, groups, root, contested, repeats, joined, schema, chat, counters["reasoning"],
-            item_sources=item_sources)
+            **resolve_kwargs)
         calls += resolved
         issues += settled
     root = conform(root, schema.record_nodes)
@@ -602,10 +853,9 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                    _item_segments(root, groups, item_sources))
 
 
-
-
 def source_contexts(passages: Sequence[Passage], schema: Schema, method: ArticleOptions,
-                    counter: TokenCounter, windows=None, batches=None) -> list[Context]:
+                    counter: TokenCounter, windows=None, batches=None, *,
+                    structural_boundaries: bool = False) -> list[Context]:
     def fits_batch(group, batch, view):
         counted = counter.request_tokens(*_record_projection(group, batch, view, method))
         return counted + max(REPLY_TOKENS, counted) <= counter.context_tokens
@@ -618,4 +868,5 @@ def source_contexts(passages: Sequence[Passage], schema: Schema, method: Article
     def fits(group):
         return all(fits_batch(group, s, w) for s, w in readers)
     return partition(passages, fits, overlap=method.overlap_passages,
-                     structural=method.grouping == "structural") or [Context(())]
+                     structural=(method.grouping == "structural" or structural_boundaries),
+                     carry_heading=(method.grouping == "structural")) or [Context(())]

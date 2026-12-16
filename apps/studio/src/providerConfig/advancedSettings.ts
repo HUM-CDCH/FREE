@@ -1,7 +1,10 @@
 import {
-  ARTICLE_KEYS, articleSettingsIssues, sourceBatchReading, METHOD_MESSAGES, REFERENCE_ARTICLE, type ArticleSettings,
-  type CatalogSettings, UNIFIED_PREFERENCE_KEYS,
+  activeMethod, ARTICLE_KEYS, articleSettingsIssues, sourceBatchReading, METHOD_MESSAGES, REFERENCE_ARTICLE,
+  type ActiveSettings, type ArticleSettings, type CatalogSettings, type ExtractionMethodIntent, UNIFIED_PREFERENCE_KEYS,
 } from 'extraction/extraction-method'
+import type { ModelConfig } from '../../shared/modelConfig.contract'
+
+type ExtractionStrategy = Parameters<typeof activeMethod>[2]
 
 /** The Advanced tab's labels, one-line hints, summaries and availability. Local data and pure functions: the method
  *  rules themselves are the contract's (`articleSettingsIssues`); nothing here partitions tokens or checks evidence. */
@@ -30,7 +33,7 @@ export const CONTROL_LABELS: Readonly<Record<ArticleKey, string>> = {
 }
 
 export const CONTROL_HINTS: Readonly<Record<ArticleKey, string>> = {
-  context: 'Full source reads the whole document at once; bounded source units split it into parts that fit a ceiling.',
+  context: 'Full source reads whole (or recalls long multi-page sources in windows); bounded units split to fit a ceiling.',
   context_tokens: 'Tokens per request, including instructions and the output reserve; each served model can lower it.',
   grouping: 'How bounded units are formed: by token budget, or following headings, captions and tables.',
   overlap_passages: 'Whole earlier passages repeated as context. They never own records; not pages or sentences.',
@@ -68,6 +71,39 @@ export function orderedArticle(article: Readonly<Partial<Record<keyof ArticleSet
     article[key] === undefined || article[key] === null ? [] : [[key, article[key]]])) as ArticleSettings
   const reading = sourceBatchReading(settings)
   return reading ? { ...settings, reading } : settings
+}
+
+/** Resolves the exact pinned method for new admissions (when `previous` is omitted) or for saving pending inputs
+ *  on an existing durable Extraction: preserves admitted `entry_version`, `document_overflow`, `reading`, and
+ *  `batches_version` pins while the applicable Article reader regime (`context` and `source_spans` eligibility) is
+ *  unchanged, deriving or clearing `reading` and `batches_version` when an edit changes that regime. */
+export function resolvedExtractionMethod(
+  models: ModelConfig['extractionModels'],
+  settings: ModelConfig['extractionSettings'],
+  strategy: ExtractionStrategy,
+  previous?: ActiveSettings,
+): ExtractionMethodIntent {
+  const method = activeMethod(models, settings, strategy)
+  if (!previous) return method
+  if ('unified' in method.settings && 'unified' in previous) {
+    if (previous.unified.entry_version) method.settings.unified.entry_version = previous.unified.entry_version
+    else delete method.settings.unified.entry_version
+  }
+  if ('article' in method.settings && 'article' in previous) {
+    const prior = previous.article
+    const next = method.settings.article
+    if (!prior.document_overflow) delete next.document_overflow
+    const sameRegime = prior.context === next.context && Boolean(sourceBatchReading(prior)) === Boolean(sourceBatchReading(next))
+    if (sameRegime) {
+      if (prior.reading) next.reading = prior.reading
+      else delete next.reading
+      if (prior.batches_version) next.batches_version = prior.batches_version
+      else delete next.batches_version
+    } else if (next.reading !== 'source_spans') {
+      delete next.batches_version
+    }
+  }
+  return method
 }
 
 /** Why choosing `value` would break a rule at this very control, or null. A parent choice that breaks a child stays

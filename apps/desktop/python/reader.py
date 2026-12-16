@@ -50,6 +50,10 @@ class Publication:
     def call(self, operation, *args):
         if operation == "historical_coverage":
             return {}
+        if operation == "read_latest_snapshot":
+            return {"values": list(self.values.values()), "coverage": self.coverage}
+        if operation == "stage_review_tokens":
+            return None
         if operation == "publish_plan":
             units = args[-1]["units"]
             if units and self.coverage["recordScope"] == "records":
@@ -132,8 +136,9 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         raise ValueError("record_scope_mismatch")
     article, catalog = request.options.article, request.options.unified
     if ((article and (not supports_source_batch(article) or article.reading != "source_spans"
-                      or article.document_overflow != "batches"))
-            or (catalog and catalog.entry_version != 12)):
+                      or article.document_overflow != "batches"
+                      or article.batches_version not in (None, 2)))
+            or (catalog and catalog.entry_version not in (12, 13))):
         raise ValueError("unsupported_reader")
     loaded = load_result(directory / "result", source_sha256=inputs["sourceSha256"])
     manifest = loaded.manifest

@@ -11,7 +11,7 @@ import type { StatusLine } from './ResultsHeader'
 import { reasonNames } from './reviewQueue'
 import { valueEvidenceLink, type ReviewEvidenceLink } from '../shared/compareValueHelpers'
 export { valueEvidenceLink, type ReviewEvidenceLink }
-import { evidenceCheck, type AssessmentReason, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
+import { evidenceCheck, isNotReviewable, type AssessmentReason, type RailModel, type RailRecord, type RailRow, type ReviewAction, type ReviewPriority } from './reviewVocabulary'
 
 export type RetainedValue = DurablePage['values'][number]
 /** The saved value and reviewed fields needed to draw the rail, independent of the store's revision metadata. */
@@ -21,7 +21,7 @@ type ReviewValue = DurableValue & Omit<DurableExportValue, 'links'> & { links: r
  *  with a model call still unanswered, the record fields a record being read shows as placeholders, and the page the
  *  run started from (records are read nearest it first). */
 export type RunProgress = {
-  records: readonly { ordinal: number; page: number | null }[] | null
+  records: readonly { ordinal: number; page: number | null; recordId?: string; entryOrdinal?: number }[] | null
   reading: ReadonlySet<number>
   fields: readonly string[]
   startPage: number | null
@@ -246,9 +246,11 @@ const placeholder = (ordinal: number, name: string, streamed: readonly FieldPrev
 export function durableRailModel(page: DurablePage | { values: readonly ReviewValue[] }, document: ParsedDocument | null, progress: RunProgress | null = null,
   fieldOrder: readonly string[] = []): RailModel {
   const planned = new Map(progress?.records?.map(record => [record.ordinal, record]) ?? [])
+  const plannedById = new Map(progress?.records?.flatMap(record => record.recordId ? [[record.recordId, record] as const] : []) ?? [])
   const groups = new Map<string, RailRecord>()
   const documentRows: RailRow[] = []
   for (const value of page.values) {
+    if (Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')) continue
     const row = durableRailRow(value, document)
     if ((row.kind === 'to-check' || row.kind === 'approved') && !row.disagreement) {
       const parts = valueParts(value).filter((part) => part.value != null && part.value !== '')
@@ -268,10 +270,14 @@ export function durableRailModel(page: DurablePage | { values: readonly ReviewVa
     if (value.node.valueSource) { documentRows.push(row); continue }
     let record = groups.get(value.recordId)
     if (!record) {
-      // A value's path names the record's ordinal among those discovery found; a carried record keeps its own.
+      // Join saved records to displayed scopes by canonical recordId first, falling back to ordinal only when
+      // the planned entry carries no conflicting recordId (legacy plans without recordId).
       const ordinal = typeof value.path[1] === 'number' ? value.path[1] : planned.size + groups.size
+      const byId = plannedById.get(value.recordId)
+      const byOrdinal = planned.get(ordinal)
+      const matchedPlan = byId ?? (byOrdinal && byOrdinal.recordId === undefined ? byOrdinal : undefined)
       record = {key: value.recordId, retained: true, index: ordinal, label: `Record ${ordinal + 1}`,
-        page: planned.get(ordinal)?.page ?? row.page, state: 'finished', rows: [], toCheck: 0}
+        page: matchedPlan?.page ?? row.page, state: 'finished', rows: [], toCheck: 0}
       groups.set(value.recordId, record)
     }
     record.rows.push(row)
@@ -283,22 +289,56 @@ export function durableRailModel(page: DurablePage | { values: readonly ReviewVa
   const bySchema = (a: RailRow, b: RailRow) => rank(a) - rank(b)
   documentRows.sort(bySchema)
   for (const record of groups.values()) record.rows.sort(bySchema)
+  // An explicit `entryOrdinal` on a planned record claims that active discovery call index so inactive retained
+  // records at the same visible ordinal never falsely mirror another entry's live reading state or preview.
+  const claimedEntryOrdinals = new Set(
+    (progress?.records ?? []).flatMap(record => record.entryOrdinal !== undefined ? [record.entryOrdinal] : []),
+  )
+  const activeCallOrdinal = (record: NonNullable<RunProgress['records']>[number] | undefined): number | undefined => {
+    if (!record) return undefined
+    if (record.entryOrdinal !== undefined) return record.entryOrdinal
+    return claimedEntryOrdinals.has(record.ordinal) ? undefined : record.ordinal
+  }
+  if (progress) {
+    for (const [recordId, record] of groups.entries()) {
+      const byId = plannedById.get(recordId)
+      const byOrdinal = planned.get(record.index)
+      const matchedPlan = byId ?? (byOrdinal && byOrdinal.recordId === undefined ? byOrdinal : undefined)
+      const callOrdinal = activeCallOrdinal(matchedPlan)
+      if (callOrdinal === undefined || !progress.reading.has(callOrdinal)) continue
+      record.state = 'reading'
+      const streamed = progress.preview?.filter(each => each.record === callOrdinal) ?? []
+      const existingNames = new Set(record.rows.map(row => row.name))
+      for (const name of progress.fields) {
+        if (!existingNames.has(name) || streamed.some(each => Object.hasOwn(each.values, name))) {
+          record.rows.push(placeholder(record.index, name, streamed))
+        }
+      }
+      record.rows.sort(bySchema)
+    }
+  }
   const read = new Set([...groups.values()].map(record => record.index))
-  const waiting = [...planned.values()].filter(record => !read.has(record.ordinal)).map((record): RailRecord => {
-    const reading = progress!.reading.has(record.ordinal)
-    const streamed = progress!.preview?.filter(each => each.record === record.ordinal)
-    return {key: `planned:${record.ordinal}`, index: record.ordinal, label: `Record ${record.ordinal + 1}`, page: record.page,
+  const waiting = (progress?.records ?? []).filter(record =>
+    record.recordId !== undefined ? !groups.has(record.recordId) : !read.has(record.ordinal)
+  ).map((record): RailRecord => {
+    const callOrdinal = activeCallOrdinal(record)
+    const reading = callOrdinal !== undefined && progress!.reading.has(callOrdinal)
+    const streamed = callOrdinal !== undefined ? progress!.preview?.filter(each => each.record === callOrdinal) : undefined
+    return {key: record.recordId ? `planned:${record.recordId}` : `planned:${record.ordinal}`, index: record.ordinal,
+      label: `Record ${record.ordinal + 1}`, page: record.page,
       state: reading ? 'reading' : 'queued', toCheck: 0, rows: reading ? progress!.fields.map(name => placeholder(record.ordinal, name, streamed)) : []}
   })
   const start = progress?.startPage ?? null
   const distance = (record: RailRecord) => start === null || record.page === null ? 0 : Math.abs(record.page - start)
   const records = [...groups.values(), ...waiting].sort((a, b) => distance(a) - distance(b) || a.index - b.index)
   const rows = [...documentRows, ...[...groups.values()].flatMap(record => record.rows)]
-  const count = (kind: RailRow['kind']) => rows.filter(row => row.kind === kind).length
+  const retainedRows = rows.filter(row => row.retained !== undefined)
+  const count = (kind: RailRow['kind']) => retainedRows.filter(row => row.kind === kind).length
   return {document: documentRows, records, counts: {
     toCheck: count('to-check'), approved: count('approved'), edited: count('edited'), rejected: count('rejected'),
-    required: rows.filter(row => row.retained?.reviewable).length,
-    doubtful: rows.reduce((count, row) => count + (row.parts?.length ? row.parts.filter(part => part.doubt).length : Number(Boolean(row.doubt))), 0), notReviewable: rows.filter(row => !row.retained?.reviewable).length,
+    required: retainedRows.filter(row => row.retained!.reviewable).length,
+    doubtful: retainedRows.reduce((count, row) => count + (row.parts?.length ? row.parts.filter(part => part.doubt).length : Number(Boolean(row.doubt))), 0),
+    notReviewable: retainedRows.filter(row => isNotReviewable(row.kind)).length,
   }}
 }
 
@@ -313,7 +353,8 @@ export function reviewState(page: Pick<DurablePage,'finalization'> & {review?: D
 
 export function statusLine(state:DurableState,model:RailModel,article:boolean,finalized:boolean):StatusLine {
   // Until discovery ends the records listed are those found so far (a pipelined run reads them meanwhile): no total.
-  const planned=state.recordsFinal?state.records?.length??null:null,read=model.records.filter(record=>record.state==='finished').length
+  // Include retained historical records present in `model.records` so the denominator never falls below `read`.
+  const planned=state.recordsFinal&&state.records?Math.max(state.records.length,model.records.length):null,read=model.records.filter(record=>record.state==='finished').length
   const found=state.discovery?.found.length??0
   const kept=model.records.length+model.document.length>0
   switch(state.status) {

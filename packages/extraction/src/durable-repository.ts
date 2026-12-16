@@ -95,9 +95,13 @@ async function cutDecisions(client: PoolClient, id: string, snapshotVersion: num
         ...(cutEditedCells?{editedCells:cutEditedCells}:{})}})
 }
 
+function isRetiredNativePlaceholder(value: { lineage?: unknown }): boolean {
+  return Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')
+}
+
 async function valueInSnapshot(client: PoolClient, id: string, version: number, valueId: string) {
   const {rows} = await client.query('SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=$1 AND version=$2', [id,version])
-  return rows[0] ? durableValueSchema.array().parse(rows[0].values).find(value => value.id === valueId) : undefined
+  return rows[0] ? durableValueSchema.array().parse(rows[0].values).find(value => value.id === valueId && !isRetiredNativePlaceholder(value)) : undefined
 }
 
 /** A value the model found nothing for (`absent`) is filled in by an edit, or set back by an undo (`PENDING`); it has
@@ -253,13 +257,17 @@ async function assessPage<T extends DurableValue>(client: PoolClient,snapshotId:
 }
 
 export function createDurableRepository(owner: string, source: Pool = sharedPool) {
-  const owned = <T>(id: string, work: (client: PoolClient, head: DurableHead) => Promise<T>, lock = false) =>
-    runtimeTransaction(source, async client => work(client, await ownedHead(client,owner,id,lock)))
+  const owned = <T>(
+    id: string,
+    work: (client: PoolClient, head: DurableHead) => Promise<T>,
+    lock = false,
+    isolation: 'READ COMMITTED' | 'REPEATABLE READ' = 'READ COMMITTED',
+  ) => runtimeTransaction(source, async client => work(client, await ownedHead(client,owner,id,lock)), isolation)
   return {
     read(id: string) { return owned(id, async (client,head) => {
       const selection = (await client.query('SELECT * FROM extraction_runtime.selection WHERE id=$1', [head.selectionId])).rows[0]
       const pendingSelection = head.pendingSelectionId ? (await client.query('SELECT * FROM extraction_runtime.selection WHERE id=$1', [head.pendingSelectionId])).rows[0] : null
-      const attempt=head.attemptId?(await client.query('SELECT id,failure,"workflowId" FROM extraction_runtime.attempt WHERE id=$1',[head.attemptId])).rows[0] as {id:string;failure:{code:string}|null;workflowId:string}|undefined:undefined
+      const attempt=head.attemptId?(await client.query('SELECT id,failure,"workflowId",outcome,"selectionId" FROM extraction_runtime.attempt WHERE id=$1',[head.attemptId])).rows[0] as {id:string;failure:{code:string}|null;workflowId:string;outcome:string|null;selectionId:string}|undefined:undefined
       const failure=attempt?.failure??null
       const counts = (await client.query(`SELECT count(*) FILTER (WHERE "inFlight")::int AS "inFlight",
         count(*) FILTER (WHERE o.id IS NOT NULL)::int AS saved,
@@ -267,10 +275,20 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         LEFT JOIN extraction_runtime.checkpoint o ON o.id=c.id WHERE c."extractionId"=$1`, [id])).rows[0]
       // The Catalog records the current selection reads, once discovery has found them, and those with a model call
       // still unanswered: the rail lists each as queued, reading or read while the run goes on. Pipelined, the unified
-      // Catalog lists the records of the windows its attempt has read so far, each final, before
-      // discovery ends: `recordsFinal` says whether the list is whole. Each keeps the source text it owns (`ranges`),
-      // which the source shows as its closed block.
-      type Listed = {units:{ordinal:number;scope:unknown}[]}
+      // Catalog lists the settled discovery entries of the windows its attempt has read so far before discovery ends
+      // (`recordsFinal` says whether the list is whole; native GLiFormer entries may emit zero or multiple output
+      // rows whose sibling rows share primary `ranges`). Each displayed unit is joined by canonical `recordId` and
+      // reconciled with visible snapshot ordinals — including completed historical-only adoptions without a current
+      // plan and completed historical native plans whose zero-row discovery units emitted no rows — while keeping
+      // reopened split children visible (1-row-per-entry splits hold stable ordinals across live and final cuts;
+      // variable-cardinality native entries keep non-colliding provisional live ordinals before compacting into
+      // contiguous sibling groups on finalization) and keeping active discovery positions separate from output ordinals.
+      type Listed = {units:{ordinal:number;scope:unknown;entryOrdinal?:number}[]}
+      type PlannedUnit = {ordinal:number;scope:unknown;recordId:string;entryOrdinal?:number}
+      type CompletedScopeEntry = {scope?:unknown;scopes?:unknown[];primary?:unknown}
+      type SnapRecord = {recordId:string;selectionId?:string;path?:unknown;lineage?:unknown;node?:{valueSource?:unknown}}
+      const status = durableStatus(head)
+      const completed = status === 'COMPLETED' || (attempt?.outcome === 'COMPLETED' && attempt.selectionId === head.selectionId)
       const plan = (await client.query(`SELECT manifest FROM extraction_runtime.plan WHERE "extractionId"=$1
         AND stage='unified-records' AND manifest->>'selectionId'=$2
         ORDER BY generation DESC LIMIT 1`, [id, head.selectionId])).rows[0]?.manifest as Listed | undefined
@@ -282,7 +300,168 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         WHERE c."extractionId"=$1 AND c."selectionId"=$2 AND o.id IS NULL AND jsonb_typeof(i.request->'body'->'record')='number'`,
         [id, head.selectionId])).rows.map(row => row.record as number)
       const listed = plan ?? partial
-      const records = listed ? plannedRecords(listed.units) : null
+      let records: ReturnType<typeof plannedRecords> | null = null
+      if (listed || (head.strategy === 'CATALOG' && head.snapshotVersion > 0)) {
+        const recordIdOf = (scope: unknown) => hash(['record', head.sourceRevisionId, scope])
+        const snap = head.snapshotVersion > 0
+          ? (await client.query<{values:SnapRecord[];coverage:{completedScopes?:Record<string,CompletedScopeEntry>}|null}>(
+              `SELECT values, coverage FROM extraction_runtime.snapshot WHERE "extractionId"=$1 AND version=$2`,
+              [id, head.snapshotVersion],
+            )).rows[0]
+          : undefined
+        const snapshotOrdinalByRecordId = new Map<string, number>()
+        const currentSelectionRecordIds = new Set<string>()
+        for (const row of snap?.values ?? []) {
+          if (!row.node?.valueSource) {
+            if (Array.isArray(row.lineage) && row.lineage.includes('native-empty-reconciled')) continue
+            if (row.selectionId === head.selectionId) currentSelectionRecordIds.add(row.recordId)
+            if (Array.isArray(row.path) && typeof row.path[1] === 'number' && !snapshotOrdinalByRecordId.has(row.recordId))
+              snapshotOrdinalByRecordId.set(row.recordId, row.path[1])
+          }
+        }
+        const scopeByRecordId = new Map<string, unknown>()
+        const completedEntries = Object.values(snap?.coverage?.completedScopes ?? {})
+        for (const entry of completedEntries) {
+          const members = Array.isArray(entry.scopes) ? entry.scopes : entry.scope !== undefined ? [entry.scope] : []
+          for (const memberScope of members) {
+            const rid = recordIdOf(memberScope)
+            if (!scopeByRecordId.has(rid)) scopeByRecordId.set(rid, memberScope)
+          }
+        }
+        for (const unit of plan?.units ?? []) {
+          const rid = recordIdOf(unit.scope)
+          if (!scopeByRecordId.has(rid)) scopeByRecordId.set(rid, unit.scope)
+        }
+        if ([...snapshotOrdinalByRecordId.keys()].some(rid => !scopeByRecordId.has(rid))) {
+          const earlier = (await client.query<{manifest:Listed}>(
+            `SELECT manifest FROM extraction_runtime.plan WHERE "extractionId"=$1 AND stage='unified-records' ORDER BY generation DESC`,
+            [id],
+          )).rows
+          for (const row of earlier) {
+            for (const unit of row.manifest?.units ?? []) {
+              const rid = recordIdOf(unit.scope)
+              if (!scopeByRecordId.has(rid)) scopeByRecordId.set(rid, unit.scope)
+            }
+          }
+        }
+        const byRecordId = new Map<string, PlannedUnit>()
+        const usedOrdinals = new Set<number>()
+        for (const [rid, histOrdinal] of snapshotOrdinalByRecordId) {
+          const histScope = scopeByRecordId.get(rid)
+          if (histScope !== undefined) {
+            byRecordId.set(rid, { ordinal: histOrdinal, scope: histScope, recordId: rid })
+            usedOrdinals.add(histOrdinal)
+          }
+        }
+        const allocateOrdinal = (preferred: number) => {
+          if (!usedOrdinals.has(preferred)) { usedOrdinals.add(preferred); return preferred }
+          let next = 0
+          while (usedOrdinals.has(next)) next += 1
+          usedOrdinals.add(next)
+          return next
+        }
+        if (plan) {
+          let historicalNativeCompleted = false
+          if (completed) {
+            const effectiveConfig = (await client.query<{ configuration?: {
+              models?: { fields?: { adapter?: string } }
+              options?: { unified?: { entry_version?: number } }
+            } }>('SELECT configuration FROM extraction_runtime.effective WHERE id=$1', [head.selectionId])).rows[0]?.configuration
+            const selMethod = selection?.method as { models?: { fields?: string } } | undefined
+            const selResolved = selection?.resolved as { options?: { models?: { fields?: string }; unified?: { entry_version?: number } } } | undefined
+            const isNative = effectiveConfig?.models?.fields?.adapter === 'gliformer'
+              || (!effectiveConfig && (selMethod?.models?.fields === 'gliformer' || selResolved?.options?.models?.fields === 'gliformer'))
+            const entryVersion = effectiveConfig?.options?.unified?.entry_version ?? selResolved?.options?.unified?.entry_version ?? 9
+            historicalNativeCompleted = isNative && entryVersion < 13
+          }
+          // A completed historical native plan lists discovery units immutably for replay; entries that returned
+          // zero rows are absent from the completed snapshot and must not appear as phantom queued records.
+          if (!historicalNativeCompleted) {
+            for (const unit of plan.units) {
+              const rid = recordIdOf(unit.scope)
+              const existing = byRecordId.get(rid)
+              const visibleOrdinal = existing?.ordinal ?? snapshotOrdinalByRecordId.get(rid) ?? allocateOrdinal(unit.ordinal)
+              usedOrdinals.add(visibleOrdinal)
+              // Preserve the active discovery entry ordinal for ordinary live adoption (both explicit v13
+              // `unit.entryOrdinal` and historical immutable plans whose `unit.ordinal` differs from `visibleOrdinal`).
+              const rawEntryOrd = typeof unit.entryOrdinal === 'number'
+                ? unit.entryOrdinal
+                : (visibleOrdinal !== unit.ordinal ? unit.ordinal : undefined)
+              byRecordId.set(rid, {
+                ordinal: visibleOrdinal, scope: unit.scope, recordId: rid,
+                ...(rawEntryOrd !== undefined && rawEntryOrd !== visibleOrdinal ? { entryOrdinal: rawEntryOrd } : {}),
+              })
+            }
+          }
+        } else if (partial) {
+          const readingSet = new Set(reading)
+          type RangeLike = { segment: string; start: number; end: number }
+          const asRanges = (scope: unknown): RangeLike[] => {
+            const list = Array.isArray(scope) ? scope
+              : typeof scope === 'object' && scope !== null && Array.isArray((scope as { ranges?: unknown }).ranges)
+                ? (scope as { ranges: unknown[] }).ranges : []
+            return list.filter((item): item is RangeLike =>
+              typeof item === 'object' && item !== null && typeof (item as RangeLike).segment === 'string'
+              && typeof (item as RangeLike).start === 'number' && typeof (item as RangeLike).end === 'number')
+          }
+          // Only entries whose OWN primary was completed in the CURRENT selection can suppress a partial discovery
+          // unit, and only when the union of current-generation completed primaries fully covers every proposed range.
+          const completedPrimaryRanges = completedEntries.flatMap(entry => {
+            const primary = asRanges(entry.primary)
+            if (!primary.length) return []
+            const primaryKey = stableJson(primary)
+            const members = Array.isArray(entry.scopes) ? entry.scopes : entry.scope !== undefined ? [entry.scope] : []
+            const ownedByCurrent = members.some(m =>
+              currentSelectionRecordIds.has(recordIdOf(m)) && stableJson(asRanges(m)) === primaryKey,
+            )
+            return ownedByCurrent ? primary : []
+          })
+          const coveredByCurrentCompleted = (scope: unknown) => {
+            const ranges = asRanges(scope)
+            if (!ranges.length) return false
+            return ranges.every(r => {
+              const covering = completedPrimaryRanges
+                .filter(c => c.segment === r.segment && c.end > r.start && c.start < r.end)
+                .sort((a, b) => a.start - b.start)
+              let cursor = r.start
+              for (const c of covering) {
+                if (c.start > cursor) return false
+                cursor = Math.max(cursor, c.end)
+                if (cursor >= r.end) return true
+              }
+              return cursor >= r.end
+            })
+          }
+          // Allocate stable ordinals across all partial units before filtering so an active later entry never
+          // steals an earlier queued or completed sibling's ordinal.
+          const partialOrdinals = new Map<number, number>()
+          for (const unit of partial.units) {
+            const rid = recordIdOf(unit.scope)
+            const existing = byRecordId.get(rid)
+            const visibleOrdinal = existing?.ordinal ?? snapshotOrdinalByRecordId.get(rid) ?? allocateOrdinal(unit.ordinal)
+            usedOrdinals.add(visibleOrdinal)
+            partialOrdinals.set(unit.ordinal, visibleOrdinal)
+          }
+          for (const unit of partial.units) {
+            const entryOrd = unit.ordinal
+            const rid = recordIdOf(unit.scope)
+            const existing = byRecordId.get(rid)
+            if (existing) {
+              if (existing.ordinal !== entryOrd)
+                byRecordId.set(rid, { ...existing, entryOrdinal: entryOrd })
+              continue
+            }
+            if (!readingSet.has(entryOrd) && coveredByCurrentCompleted(unit.scope)) continue
+            const visibleOrdinal = partialOrdinals.get(entryOrd)!
+            byRecordId.set(rid, {
+              ordinal: visibleOrdinal, scope: unit.scope, recordId: rid,
+              ...(visibleOrdinal !== entryOrd ? { entryOrdinal: entryOrd } : {}),
+            })
+          }
+        }
+        const reconciledUnits = [...byRecordId.values()].sort((a, b) => a.ordinal - b.ordinal)
+        if (listed || reconciledUnits.length > 0) records = plannedRecords(reconciledUnits)
+      }
       const feedbackVersion = (await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1', [head.projectId])).rows[0]?.version as number ?? 0
       const latestFinalizationRow = (await client.query(
         `SELECT id, "feedbackVersion" FROM extraction_runtime.finalization
@@ -293,11 +472,11 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const latestFinalization = latestFinalizationRow
         ? { id: latestFinalizationRow.id, feedbackVersion: latestFinalizationRow.feedbackVersion }
         : null
-      return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status:durableStatus(head), controlVersion:head.controlVersion,
+      return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status, controlVersion:head.controlVersion,
         pendingResume:head.pendingResume, selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
-        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,latestFinalization,counts,failure,records,recordsFinal:plan!==undefined,reading,
+        sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,latestFinalization,counts,failure,records,recordsFinal:plan!==undefined||(!listed&&records!==null&&completed),reading,
         attempt:attempt?{id:attempt.id,workflowId:attempt.workflowId}:null }
-    }) },
+    }, false, 'REPEATABLE READ') },
     command(id: string, raw: unknown) {
       const command = durableCommandSchema.parse(raw)
       return owned(id, async (client,head) => {
@@ -368,7 +547,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         if (!['PAUSED','FAILED','COMPLETED'].includes(head.acknowledgement) || head.intent === 'STOP' || head.pendingSelectionId !== input.selectionId || input.selectionId === head.selectionId)
           throw new DurableConflict('Apply changes at the saved idle boundary.')
         const historical = (await client.query('SELECT * FROM extraction_runtime.snapshot WHERE "extractionId"=$1 AND version=$2', [id,head.snapshotVersion])).rows[0]
-        const values = historical ? durableValueSchema.array().parse(historical.values) : []
+        const values = historical ? durableValueSchema.array().parse(historical.values).filter(value => !isRetiredNativePlaceholder(value)) : []
         if (input.reprocessValueIds.some(v => !values.some(saved => saved.id === v))) throw new DurableInvalid('The reprocessing selection contains an unknown saved value.')
         await client.query(`UPDATE extraction_runtime.head SET "selectionId"=$2,"pendingSelectionId"=NULL,generation=generation+1,
           "pendingResume"=false,acknowledgement='PAUSED',intent='PAUSE',"controlVersion"="controlVersion"+1 WHERE id=$1`, [id,input.selectionId])
@@ -398,7 +577,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           throw new DurableInvalid('Choose a published assessment of this result snapshot.')
         const corrections = await cutCorrections(client,id,snapshotVersion,feedbackVersion)
         const correctionsByValue = new Map(corrections.map(correction=>[correction.valueId,correction]))
-        const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values) : []
+        const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value)) : []
         const offset = input.offset ?? 0, limit = Math.min(input.limit ?? 100,500)
         if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) throw new DurableInvalid('Invalid result page.')
         const finalization = (await client.query(`SELECT id,"snapshotVersion","feedbackVersion","createdAt" FROM extraction_runtime.finalization
@@ -618,7 +797,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const feedback=(await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1',[head.projectId])).rows[0]
       if(!snapshot || !Number.isInteger(input.feedbackVersion) || input.feedbackVersion<0 || input.feedbackVersion>feedback.version) throw new DurableInvalid('Choose a committed review snapshot.')
       const decisions=await cutDecisions(client,id,input.snapshotVersion,input.feedbackVersion)
-      const reviewable=durableValueSchema.array().parse(snapshot.values).filter(v=>v.processing==='saved')
+      const reviewable=durableValueSchema.array().parse(snapshot.values).filter(v=>v.processing==='saved' && !isRetiredNativePlaceholder(v))
       if(reviewable.some(v=>!decisions.some(c=>c.valueId===v.id && c.decision.action!=='PENDING' && reviewFits(c,v))))
         throw new DurableInvalid('Review each saved value in this snapshot before finalizing.')
       const decisionDigest=hash(decisions)
@@ -750,7 +929,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
 
         const entries = heads.map((head) => {
           const snapshot = snapshotsByExtraction.get(head.id)
-          const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values) : []
+          const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value)) : []
           const correctionsByValue = correctionsByExtraction.get(head.id)
           const projected = allValues.map((value) => {
             const links = value.evidence.map(({ anchorId, producer }) =>
