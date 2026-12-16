@@ -16,6 +16,7 @@ import Review, { type Mark } from './Review.tsx'
 import { Session, useSession, destination, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { ChatStep } from '../../studio/src/ChatStep'
+import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
 import { PlayGlyph, RerunExtractionGlyph } from '../../studio/src/ui/icons'
 import Shell from './Shell.tsx'
@@ -172,6 +173,8 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   const { jobs, schemas, sources, preparation } = data
   const [panel, setPanel] = useState<'chat' | 'schema' | 'results' | 'history'>('chat')
   const view = jobId ? 'results' : panel
+  const [railOpen, setRailOpen] = useState(true)
+  const [selection] = useState(createSelectionChannel)
   const [schemaId, setSchema] = useState('')
   const [ocr, setOcr] = useState(false)
   const [dialog, open] = useState<BoardDialog>()
@@ -288,9 +291,10 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
       templates={template}
       runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
-      {pdfId && <Pdf key={pdfId} id={pdfId} mark={mark}/>}
+      {pdfId && <Pdf key={pdfId} id={pdfId} mark={mark} selection={selection} railOpen={railOpen}/>}
       {column && createPortal(
         <Inspector
+          open={railOpen} onToggle={() => setRailOpen(current => !current)}
           projectName={data.projects.find(p => p.id === projectId)!.name}
           view={view} onView={show} schema={schema} job={job}
           chat={<div className="flex h-full min-h-0 flex-col">{advice}</div>}
@@ -313,7 +317,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
                 {jobSchema && !jobSchema.approved && job.state === 'complete' && approve(jobSchema.id)}
               </div>
             </section>
-            <div className="flex min-h-0 flex-1 flex-col"><Review key={job.id} job={job} mark={reveal}/></div>
+            <div className="flex min-h-0 flex-1 flex-col"><Review key={job.id} job={job} mark={reveal} selection={selection}/></div>
           </div> : <p className="p-4 text-secondary text-ink-muted">No results yet.</p>}
           history={runs(jobs.filter(j => j.documentId === source?.documentId))}
           actions={<>

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RailLayout, RailPanel, WorkflowCard } from '../../studio/src/RailLayout'
 import { jobStatus } from './session.ts'
@@ -7,8 +7,10 @@ import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 type View = 'chat' | 'schema' | 'results' | 'history'
 
 export default function Inspector({
-  projectName, view, onView, schema, job, chat, template, results, history, actions, repeat,
+  open, onToggle, projectName, view, onView, schema, job, chat, template, results, history, actions, repeat,
 }: {
+  open: boolean
+  onToggle: () => void
   projectName: string
   view: View
   onView: (view: View) => void
@@ -21,13 +23,12 @@ export default function Inspector({
   actions: ReactNode
   repeat?: ReactNode
 }) {
-  const [open, setOpen] = useState(true)
   const definition = schema?.definition as SavedSchemaDefinition | undefined
 
   return (
     <RailLayout
       open={open}
-      onToggle={() => setOpen(current => !current)}
+      onToggle={onToggle}
       projectName={projectName}
       view={view}
       onBack={() => onView('chat')}
