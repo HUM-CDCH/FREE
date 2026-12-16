@@ -582,7 +582,9 @@ async function main() {
   assert((await confirmDialog.innerText()).includes(model))
   const accept = confirmDialog.locator('input[type="checkbox"][required]')
   const sendBtn = confirmDialog.getByRole('button', { name: 'Confirm send', exact: true })
-  if (await accept.count()) {
+  const unknownBefore = query('SELECT count(*) n FROM call WHERE job=? AND answered=0', catalog)[0].n
+  assert.equal(await accept.count(), unknownBefore > 0 ? 1 : 0)
+  if (unknownBefore > 0) {
     assert(await sendBtn.isDisabled())
     assert.equal(latest().state, 'interrupted')
     await accept.check()
@@ -603,7 +605,9 @@ async function main() {
   const resumeDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
   await resumeDialog.waitFor()
   const pending = resumeDialog.locator('input[type="checkbox"][required]')
-  if (await pending.count()) await pending.check()
+  const unknownAfter = query('SELECT count(*) n FROM call WHERE job=? AND answered=0', catalog)[0].n
+  assert.equal(await pending.count(), unknownAfter > 0 ? 1 : 0)
+  if (unknownAfter > 0) await pending.check()
   await resumeDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
   await right().getByText('1891', { exact: true }).first().waitFor({ timeout: 140000 })
   log('T1 Catalog', latest())

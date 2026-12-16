@@ -255,10 +255,7 @@ async fn api(
         }
     }
     match method.as_str() {
-        "exit" if empty => {
-            window::exit(&app);
-            Ok(Value::Null)
-        }
+        "exit" if empty => Ok(Value::Bool(window::exit(&app).await)),
         "report" if empty => {
             let text = bridge.call("report", params).await?;
             Ok(Value::String(format!(
@@ -432,6 +429,9 @@ fn main() {
             }) {
                 command.env("FREE_CUDA", spec);
             }
+            #[cfg(unix)]
+            let bridge = Bridge::spawn_locked(command, &archive._lock)?;
+            #[cfg(not(unix))]
             let bridge = Bridge::spawn(command)?;
             app.manage(archive);
             app.manage(bridge);
@@ -471,7 +471,7 @@ fn main() {
     app.run(|app, event| match event {
         RunEvent::ExitRequested { api, .. } if !window::exiting(app) => {
             api.prevent_exit();
-            window::exit(app);
+            window::request_exit(app);
         }
         RunEvent::Exit => app.state::<Bridge>().shutdown(),
         #[cfg(target_os = "macos")]

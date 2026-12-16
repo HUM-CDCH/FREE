@@ -302,3 +302,43 @@ def test_pause_after_a_group_reuses_its_answer_on_retry(oversized):
     snapshot = final_snapshot(lease)
     assert len({v["recordId"] for v in snapshot["values"]}) == 1
     assert sum(v["grounding"] == "grounded" for v in snapshot["values"]) == (1 if oversized else 2)
+
+
+def test_legacy_selection_without_document_overflow_keeps_original_bounded_reserve():
+    # A single indivisible passage exceeding half of the bounded context (counted ~4520 > remaining ~4280 >= 4096)
+    # preserves the original minimum_reply_tokens=max(REPLY_TOKENS, counted) under legacy selections (no
+    # document_overflow), while document_overflow="batches" clamps minimum_reply_tokens to remaining.
+    schema = tree(1, 2)
+    doc = evidence(passages(["Atlante " + "word " * 4400]))
+
+    class SpyRuntime:
+        def __init__(self):
+            self.seen = []
+
+        def plan_records(self, *args, **kwargs):
+            pass
+
+        def saved_record(self, *args, **kwargs):
+            pass
+
+        def complete(self, chat, **kwargs):
+            self.seen.append(kwargs)
+            raise Boundary()
+
+    def capture(settings):
+        from kei_exp.kie.extract.article import document_root
+        request = run.ExtractRequest(schema=schema, options={"strategy": "article", "article": settings})
+        counter = WordCounter()
+        counter.context_tokens = 8800
+        spy = SpyRuntime()
+        router = Router(CountingChat(ordinary), CountingChat(support), runtime=spy)
+        with pytest.raises(Boundary):
+            document_root(doc.passages, request.schema_, router, counters=dict.fromkeys(("fields", "reasoning"), counter),
+                          method=request.options.article)
+        return spy.seen[0]
+
+    legacy = capture({"context": "bounded", "context_tokens": 8800, "grounding": "off"})
+    batched = capture({"context": "bounded", "context_tokens": 8800, "grounding": "off", "document_overflow": "batches"})
+    assert legacy["minimum_reply_tokens"] > legacy["max_tokens"]
+    assert batched["minimum_reply_tokens"] == batched["max_tokens"]
+    assert batched["max_tokens"] >= 4096

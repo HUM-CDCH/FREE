@@ -127,20 +127,67 @@ impl Service {
 pub struct Bridge(Arc<Service>);
 
 impl Bridge {
-    pub fn spawn(mut command: Command) -> Result<Self, String> {
+    pub fn spawn(command: Command) -> Result<Self, String> {
+        #[cfg(unix)]
+        return Self::spawn_inner(command, None);
+        #[cfg(not(unix))]
+        Self::spawn_inner(command)
+    }
+
+    #[cfg(unix)]
+    pub fn spawn_locked(command: Command, lock: &std::fs::File) -> Result<Self, String> {
+        Self::spawn_inner(command, Some(lock))
+    }
+
+    fn spawn_inner(
+        mut command: Command,
+        #[cfg(unix)] lock: Option<&std::fs::File>,
+    ) -> Result<Self, String> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let _inherited = {
+            use std::os::unix::{io::AsRawFd, process::CommandExt};
+            command.process_group(0);
+            let inherited = match lock {
+                Some(file) => Some(file.try_clone().map_err(|_| OFFLINE)?),
+                None => None,
+            };
+            let lock_fd = inherited.as_ref().map(|file| file.as_raw_fd());
+            #[cfg(target_os = "linux")]
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                command.pre_exec(move || {
+                    if let Some(fd) = lock_fd {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            inherited
+        };
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| OFFLINE)?;
+        #[cfg(unix)]
+        drop(_inherited);
         #[cfg(windows)]
         let tree = supervise(&child).map_err(|_| {
             let _ = child.kill();
@@ -201,22 +248,45 @@ impl Bridge {
         Ok(bridge)
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Reply {
+    fn enqueue(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<Reply>), String> {
         let (send, receive) = oneshot::channel();
-        {
-            let mut active = self.0.session.lock().unwrap();
-            let session = active.as_mut().ok_or(OFFLINE)?;
-            let id = session.next;
-            let mut frame = json!({ "id": id, "method": method });
-            frame["params"] = params;
-            session
-                .outgoing
-                .try_send(frame)
-                .map_err(|_| "service_busy")?;
-            session.pending.insert(id, send);
-            session.next += 1;
-        }
+        let mut active = self.0.session.lock().unwrap();
+        let session = active.as_mut().ok_or(OFFLINE)?;
+        let id = session.next;
+        let mut frame = json!({ "id": id, "method": method });
+        frame["params"] = params;
+        session
+            .outgoing
+            .try_send(frame)
+            .map_err(|_| "service_busy")?;
+        session.pending.insert(id, send);
+        session.next += 1;
+        Ok((id, receive))
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Reply {
+        let (_, receive) = self.enqueue(method, params)?;
         receive.await.map_err(|_| OFFLINE)?
+    }
+
+    pub async fn call_timeout(&self, method: &str, params: Value, limit: Duration) -> Reply {
+        let (id, receive) = self.enqueue(method, params)?;
+        match tokio::time::timeout(limit, receive).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(OFFLINE.into()),
+            Err(_) => {
+                if let Ok(mut active) = self.0.session.lock()
+                    && let Some(session) = active.as_mut()
+                {
+                    session.pending.remove(&id);
+                }
+                Err(OFFLINE.into())
+            }
+        }
     }
 
     pub fn shutdown(&self) {

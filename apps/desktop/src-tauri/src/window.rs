@@ -2,6 +2,7 @@ use crate::bridge::Bridge;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::time::Duration;
 use tauri::{
     AppHandle, Manager, Wry, async_runtime,
     menu::{Menu, MenuItem},
@@ -14,6 +15,7 @@ const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
 const EXITING: u8 = 2;
 const TRAY_NAME: &str = "FREE";
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct WindowState {
     label: Option<MenuItem<Wry>>,
@@ -21,6 +23,7 @@ struct WindowState {
     visibility: std::sync::atomic::AtomicUsize,
     active: AtomicBool,
     phase: AtomicU8,
+    force_prompt: AtomicBool,
     updates: Arc<Semaphore>,
 }
 
@@ -36,7 +39,7 @@ fn tray(app: &AppHandle, icon: &tauri::image::Image<'_>) -> tauri::Result<MenuIt
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "free-open" => show(app),
-            "free-exit" => exit(app),
+            "free-exit" => request_exit(app),
             _ => {}
         })
         .show_menu_on_left_click(false)
@@ -64,6 +67,7 @@ pub fn install(app: &AppHandle) {
         visibility: Default::default(),
         active: AtomicBool::new(false),
         phase: AtomicU8::new(OPEN),
+        force_prompt: AtomicBool::new(false),
         updates: Arc::new(Semaphore::new(1)),
     });
 }
@@ -167,8 +171,18 @@ pub fn status(app: &AppHandle, active: bool) {
 }
 
 pub async fn drain(bridge: &Bridge, confirm: impl FnOnce() -> bool) -> Result<bool, String> {
-    // Only a service already absent on entry may offer an explicit exit without saving.
-    let active = bridge.call("prepareExit", serde_json::json!({})).await?;
+    drain_with_timeout(bridge, confirm, CONTROL_TIMEOUT).await
+}
+
+pub(crate) async fn drain_with_timeout(
+    bridge: &Bridge,
+    confirm: impl FnOnce() -> bool,
+    limit: Duration,
+) -> Result<bool, String> {
+    // Only a service already absent or unresponsive on entry may offer an explicit exit without saving.
+    let active = bridge
+        .call_timeout("prepareExit", serde_json::json!({}), limit)
+        .await?;
     let result = match active {
         Value::Bool(true) if !confirm() => Ok(false),
         Value::Bool(_) => match bridge.call("drain", serde_json::json!({})).await {
@@ -177,12 +191,15 @@ pub async fn drain(bridge: &Bridge, confirm: impl FnOnce() -> bool) -> Result<bo
         },
         _ => Err("invalid_status".into()),
     };
-    cancel_exit(bridge).await?;
+    cancel_exit(bridge, limit).await?;
     result
 }
 
-async fn cancel_exit(bridge: &Bridge) -> Result<(), String> {
-    match bridge.call("cancelExit", serde_json::json!({})).await {
+async fn cancel_exit(bridge: &Bridge, limit: Duration) -> Result<(), String> {
+    match bridge
+        .call_timeout("cancelExit", serde_json::json!({}), limit)
+        .await
+    {
         Ok(Value::Null | Value::Bool(true)) => Ok(()),
         _ => Err("save_failed".into()),
     }
@@ -212,7 +229,9 @@ async fn apply(
         .map_err(|_| "update_busy")?;
     let result = match drain(bridge, confirm).await {
         Ok(true) if install().is_ok() => Ok(()),
-        Ok(true) => cancel_exit(bridge).await.and(Err("update_failed".into())),
+        Ok(true) => cancel_exit(bridge, CONTROL_TIMEOUT)
+            .await
+            .and(Err("update_failed".into())),
         Ok(false) => Err("cancelled".into()),
         Err(code) if code == "service_unavailable" => Err(code),
         Err(_) => Err("save_failed".into()),
@@ -252,57 +271,115 @@ pub async fn upgrade(app: &AppHandle, expected: &str) -> Result<(), String> {
     }).await.map_err(|_| "update_failed")?
 }
 
+pub(crate) fn phase_open(phase: u8) -> bool {
+    phase == OPEN
+}
+
+pub fn busy(app: &AppHandle) -> bool {
+    !phase_open(app.state::<WindowState>().phase.load(SeqCst))
+}
+
 pub fn exiting(app: &AppHandle) -> bool {
     app.state::<WindowState>().phase.load(SeqCst) == EXITING
 }
 
-pub fn exit(app: &AppHandle) {
-    if app
-        .state::<WindowState>()
-        .phase
-        .compare_exchange(OPEN, DRAINING, SeqCst, SeqCst)
-        .is_err()
-    {
-        return;
+pub fn request_exit(app: &AppHandle) {
+    let app = app.clone();
+    async_runtime::spawn(async move {
+        let _ = exit(&app).await;
+    });
+}
+
+async fn finish_exit(
+    phase: &AtomicU8,
+    force_prompt: &AtomicBool,
+    bridge: &Bridge,
+    limit: Duration,
+    confirm_save: impl FnOnce() -> bool,
+    confirm_force: impl FnOnce() -> bool,
+    on_save_error: impl FnOnce(),
+) -> bool {
+    match phase.compare_exchange(OPEN, DRAINING, SeqCst, SeqCst) {
+        Ok(_) => {
+            let result = drain_with_timeout(bridge, confirm_save, limit).await;
+            let quit = match result {
+                Ok(saved) => saved,
+                Err(error) if error == "service_unavailable" => confirm_force(),
+                Err(_) => {
+                    on_save_error();
+                    false
+                }
+            };
+            if quit {
+                phase.store(EXITING, SeqCst);
+                bridge.shutdown();
+            } else {
+                let _ = phase.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst);
+            }
+            quit
+        }
+        Err(EXITING) => true,
+        Err(_) => {
+            if force_prompt
+                .compare_exchange(false, true, SeqCst, SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            let quit = confirm_force();
+            force_prompt.store(false, SeqCst);
+            if quit {
+                phase.store(EXITING, SeqCst);
+                bridge.shutdown();
+            }
+            quit
+        }
     }
+}
+
+pub async fn exit(app: &AppHandle) -> bool {
     let app = app.clone();
     // Dialogs and process shutdown may block. Leave both the UI and async workers free.
     async_runtime::spawn_blocking(move || {
-        let phase = &app.state::<WindowState>().phase;
+        let state = app.state::<WindowState>();
         let bridge = app.state::<Bridge>();
-        let result = async_runtime::block_on(drain(&bridge, || {
-            confirm(
-                &app,
-                "Quit FREE?",
-                "Work is in progress. FREE will save your progress and pause active jobs before quitting.",
-                "Save and quit",
-            )
-        }));
-        let quit = match result {
-            Ok(saved) => saved,
-            Err(error) if error == "service_unavailable" => confirm(
-                &app,
-                "Quit FREE?",
-                "The local service is not responding. You may lose unsaved progress.",
-                "Quit anyway",
-            ),
-            Err(_) => {
+        let quit = async_runtime::block_on(finish_exit(
+            &state.phase,
+            &state.force_prompt,
+            &bridge,
+            CONTROL_TIMEOUT,
+            || {
+                confirm(
+                    &app,
+                    "Quit FREE?",
+                    "Work is in progress. FREE will save your progress and pause active jobs before quitting.",
+                    "Save and quit",
+                )
+            },
+            || {
+                confirm(
+                    &app,
+                    "Quit FREE?",
+                    "The local service is not responding. You may lose unsaved progress.",
+                    "Quit anyway",
+                )
+            },
+            || {
                 show(&app);
-                app.dialog().message("FREE could not save your progress and will stay open. Check available disk space and try again.")
+                app.dialog()
+                    .message("FREE could not save your progress and will stay open. Check available disk space and try again.")
                     .title("Quit cancelled")
                     .kind(MessageDialogKind::Error)
                     .blocking_show();
-                false
-            }
-        };
+            },
+        ));
         if quit {
-            bridge.shutdown();
-            phase.store(EXITING, SeqCst);
             app.exit(0);
-        } else {
-            phase.store(OPEN, SeqCst);
         }
-    });
+        quit
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -256,3 +256,118 @@ fn disk_full_stays_open() {
         json!(["prepareExit", "drain", "cancelExit"]),
     )
 }
+
+#[test]
+fn mute_writer_times_out_to_quit_anyway() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    let mut cmd = Command::new("node");
+    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("mute");
+    let b = Bridge::spawn(cmd).unwrap();
+    let phase = AtomicU8::new(super::OPEN);
+    let force_prompt = AtomicBool::new(false);
+    let mut forced = false;
+    let quit = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(super::finish_exit(
+            &phase,
+            &force_prompt,
+            &b,
+            Duration::from_millis(200),
+            || panic!("mute prepareExit should not ask to save"),
+            || {
+                forced = true;
+                true
+            },
+            || panic!("mute prepareExit should offer force quit"),
+        ));
+    assert!(forced);
+    assert!(quit);
+    assert_eq!(phase.load(SeqCst), super::EXITING);
+}
+
+#[test]
+fn cancelled_exit_returns_false_and_reopens_phase() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    let mut cmd = Command::new("node");
+    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("active");
+    let b = Bridge::spawn(cmd).unwrap();
+    let phase = AtomicU8::new(super::OPEN);
+    let force_prompt = AtomicBool::new(false);
+    let quit = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(super::finish_exit(
+            &phase,
+            &force_prompt,
+            &b,
+            Duration::from_secs(2),
+            || false,
+            || panic!("cancel should not force quit"),
+            || panic!("cancel should not report save error"),
+        ));
+    assert!(!quit);
+    assert_eq!(phase.load(SeqCst), super::OPEN);
+}
+
+#[test]
+fn repeated_quit_during_draining_offers_force_quit() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    let mut cmd = Command::new("node");
+    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("mute");
+    let b = Bridge::spawn(cmd).unwrap();
+    let phase = AtomicU8::new(super::DRAINING);
+    let force_prompt = AtomicBool::new(false);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    // Cancelling the force prompt leaves DRAINING intact.
+    let kept = rt.block_on(super::finish_exit(
+        &phase,
+        &force_prompt,
+        &b,
+        Duration::from_millis(100),
+        || panic!("already draining"),
+        || false,
+        || panic!("already draining"),
+    ));
+    assert!(!kept);
+    assert_eq!(phase.load(SeqCst), super::DRAINING);
+    assert!(!force_prompt.load(SeqCst));
+
+    // Confirming the force prompt shuts down and moves to EXITING.
+    let forced = rt.block_on(super::finish_exit(
+        &phase,
+        &force_prompt,
+        &b,
+        Duration::from_millis(100),
+        || panic!("already draining"),
+        || true,
+        || panic!("already draining"),
+    ));
+    assert!(forced);
+    assert_eq!(phase.load(SeqCst), super::EXITING);
+    assert!(!force_prompt.load(SeqCst));
+}
+
+#[test]
+fn phase_guard_refuses_archive_manage_while_draining() {
+    assert_eq!(
+        crate::panel::ensure_open(super::phase_open(super::OPEN)),
+        Ok(())
+    );
+    assert_eq!(
+        crate::panel::ensure_open(super::phase_open(super::DRAINING)),
+        Err("archive_busy".into())
+    );
+    assert_eq!(
+        crate::panel::ensure_open(super::phase_open(super::EXITING)),
+        Err("archive_busy".into())
+    );
+}

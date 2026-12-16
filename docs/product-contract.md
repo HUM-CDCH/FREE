@@ -116,9 +116,9 @@ FREE's normative product and safety contract is:
    address cannot supply a value. For a quoted date returned as a full ISO day, this reader locates every
    valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
    spellings in `location.alternatives`) and preserves its raw text and offsets.
-   Unsupported dates remain ungrounded. New admissions split oversized document-metadata and record schemas
-   separately at top-level field boundaries (`document_overflow: "batches"`) and pin `batches_version: 2` on
-   `source_spans`. All record groups read the same source and contribute to one root, keeping their evidence,
+   Unsupported dates remain ungrounded. Selections with `document_overflow: "batches"` split oversized
+   document-metadata and record schemas separately at top-level field boundaries; new admissions pin
+   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2`. All record groups read the same source and contribute to one root, keeping their evidence,
    reconciliation and verification rules. When an eligible non-derived `source_spans` Article has at least
    three nonblank pages, no bulk `@rows` list, an exact token counter (not an upper-bound framing budget), both role
    contexts at least 8,192 tokens (`2 * REPLY_TOKENS`), prompt/schema overhead at most half of the window's usable

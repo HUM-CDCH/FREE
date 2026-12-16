@@ -363,3 +363,18 @@ fn cuda_descriptor() {
     ));
     assert_eq!(verify::verified(&key, spec, &extra), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_inherited_lock_blocks_second_archive_while_child_ignores_eof() {
+    let dir = tempdir().unwrap();
+    let archive = Archive::open(dir.path().to_path_buf()).unwrap();
+    let mut cmd = Command::new("node");
+    cmd.arg("-e").arg("setInterval(() => {}, 1000)");
+    let bridge = Bridge::spawn_locked(cmd, &archive._lock).unwrap();
+    // Simulate parent lock release on abrupt shell crash while the child is still alive ignoring EOF.
+    drop(archive);
+    assert!(Archive::open(dir.path().to_path_buf()).is_err());
+    bridge.shutdown();
+    assert!(Archive::open(dir.path().to_path_buf()).is_ok());
+}

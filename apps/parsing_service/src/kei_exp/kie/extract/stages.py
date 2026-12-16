@@ -109,7 +109,8 @@ def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter:
 def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, counter: TokenCounter,
                    record: int | None = None, structured: bool = False,
                    bounded_document: bool = False, page: int | None = None,
-                   read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None, request=None
+                   read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None, request=None,
+                   allow_partial_reply: bool = False
                    ) -> tuple[dict, list[Call], list[Issue]]:
     """The document's own root (Article) from one structured-output call over one of its value contexts. The root
     restates every item its context gives, so its reply may use the served context its counted input leaves, and a
@@ -124,13 +125,18 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
         request = record_request(source, schema)
     system, user, reply_schema = request
     counted = counter.request_tokens(system, user, reply_schema)
-    remaining = (counter.context_tokens or 0) - counted
-    if remaining < REPLY_TOKENS:
-        # Refuse before durable capture, so the sibling groups can still be saved.
-        return _value_reply(None, [refused_call("record", record, counted, counter.context_tokens, REPLY_TOKENS)], nodes)
-    minimum_reply_tokens = min(remaining, max(REPLY_TOKENS, counted)) if bounded_document else REPLY_TOKENS
+    if allow_partial_reply:
+        remaining = (counter.context_tokens or 0) - counted
+        if remaining < REPLY_TOKENS:
+            # Refuse before durable capture, so the sibling groups can still be saved.
+            return _value_reply(None, [refused_call("record", record, counted, counter.context_tokens, REPLY_TOKENS)], nodes)
+        minimum_reply_tokens = min(remaining, max(REPLY_TOKENS, counted)) if bounded_document else REPLY_TOKENS
+        max_tokens = remaining
+    else:
+        minimum_reply_tokens = max(REPLY_TOKENS, counted) if bounded_document else REPLY_TOKENS
+        max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)
     answer, attempts = complete(chat, stage="record", record=record, system=system, user=user,
-                                schema=reply_schema, counter=counter, max_tokens=remaining,
+                                schema=reply_schema, counter=counter, max_tokens=max_tokens,
                                 minimum_reply_tokens=minimum_reply_tokens, page=page, require_object=True)
     return _value_reply(answer, attempts, nodes, read_fields=read_fields)
 

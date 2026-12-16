@@ -10,7 +10,16 @@ use std::{
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+pub(crate) fn ensure_open(open: bool) -> Result<(), String> {
+    if open {
+        Ok(())
+    } else {
+        Err("archive_busy".into())
+    }
+}
+
 pub async fn manage(app: &AppHandle, bridge: &Bridge, method: &str) -> Result<Value, String> {
+    ensure_open(!crate::window::busy(app))?;
     let confirm = |action: &str, message: String| {
         app.dialog()
             .message(message)

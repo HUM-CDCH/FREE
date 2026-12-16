@@ -6,6 +6,7 @@ for await(const s of createInterface({input:process.stdin})){
  if(method!=='history')log.push(method)
  let result=null, error
  if(method==='prepareExit'){
+    if(which==='mute')continue
     if(which==='offline')error='service_unavailable'
     else if(which==='broken')result='unknown'
     else result=which!=='idle'

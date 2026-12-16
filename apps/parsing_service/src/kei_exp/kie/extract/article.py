@@ -782,7 +782,9 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                 return (without_derived(expanded, without_generated) if without_generated else expanded), issues
         fields, attempts, problems = extract_record(group.passages, schema, chat, record=0,
             counter=counters["fields"], structured=structured,
-            bounded_document=method.context == "bounded", page=page, read_fields=reader, request=windows.request(group.passages) if windows else None)
+            bounded_document=method.context == "bounded", page=page, read_fields=reader,
+            request=windows.request(group.passages) if windows else None,
+            allow_partial_reply=bool(method.document_overflow))
         calls_by_key[key] = attempts
         failures = [call for call in attempts if not call.ok and not call.recovered]
         if failures and not _answered(attempts) and all(
