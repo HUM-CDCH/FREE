@@ -17,7 +17,7 @@ import type { JobSummary } from '../src/workspace.ts'
 import type { Decision, Page } from '../src/reviews.ts'
 import { evidence } from '../src/citations.ts'
 import { call } from './native.ts'
-import { useSession } from './session.ts'
+import { jobControls, useSession } from './session.ts'
 
 export type Hit = ReturnType<typeof evidence>[number] & {
   key: string
@@ -290,13 +290,13 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
         onSelect={() => pick(row.key)}>{detail}</ReviewRow>
     )
   }
-  const running = job.state === 'running' || job.state === 'queued'
+  const { running, terminal } = jobControls(job)
   const status: StatusLine = {
     mark: history ? 'saved' : job.state === 'complete' ? 'completed' : running ? 'spinner' : job.state === 'failed' ? 'failed' : 'incomplete',
     word: 'Results ' + page.version, rest: 'Decisions ' + page.revision,
     onLatest: history ? () => open({}) : undefined,
   }
-  const finalize = !blocked && !page.finalized && !page.remaining && ['complete', 'stopped'].includes(job.state)
+  const finalize = !blocked && !page.finalized && !page.remaining && terminal
   const focused = focus && item && [...model.document, ...model.records.flatMap(record => record.rows)].find(row => row.key === active?.id)
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={keyboard}>

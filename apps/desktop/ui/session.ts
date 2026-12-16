@@ -62,6 +62,19 @@ export function jobStatus({ state, intent }: JobSummary) {
   return states[state]
 }
 
+export function jobControls(job: Pick<JobSummary, 'state' | 'intent'>) {
+  const status = jobStatus(job as JobSummary)
+  const terminal = job.state === 'complete' || job.state === 'stopped'
+  return {
+    status,
+    running: job.state === 'running' || job.state === 'queued',
+    terminal,
+    canPause: status === 'RUNNING' || status === 'QUEUED',
+    canResume: status === 'PAUSED' || status === 'FAILED' || status === 'INTERRUPTED',
+    canStop: !terminal && job.intent !== 'STOP',
+  }
+}
+
 export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
   const target = data.roles[role]
   if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target

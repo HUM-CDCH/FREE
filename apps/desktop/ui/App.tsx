@@ -13,7 +13,7 @@ import Connections from './Connections.tsx'
 import Archive, { type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, destination, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
+import { Session, useSession, destination, jobControls, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { ChatStep } from '../../studio/src/ChatStep'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
@@ -78,8 +78,7 @@ export function workflowActionsState({
   const hasTrial = (id: string, sourceRevisionId?: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
     (sourceRevisionId === undefined || j.inputs.sourceRevisionId === sourceRevisionId) &&
     j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0)
-  const canRun = !!schema?.approved && !jobs.some(j => j.inputs.sourceRevisionId === sourceId &&
-    (j.state === 'running' || j.state === 'queued'))
+  const canRun = !!schema?.approved && !jobs.some(j => j.inputs.sourceRevisionId === sourceId && jobControls(j).running)
   // Ignore trial samples after approval so primary Run extraction is offered before the compact Re-run icon.
   const rerun = canRun && jobs.some(j => j.inputs.sourceRevisionId === sourceId &&
     j.inputs.schemaRevisionId === schema?.id && j.inputs.mode !== 'sample' && j.state === 'complete')
@@ -246,7 +245,8 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   const approve = (id: string) => workflow.hasTrial(id) ?
     <Button size="sm" onClick={() => work('Approving…', () => call('approveSchema', { id }))}>Approve template</Button> :
     <small>Try this draft on a PDF before approving it.</small>
-  const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !['complete','stopped'].includes(j.state))
+  const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !jobControls(j).terminal)
+  const controls = job ? jobControls(job) : undefined
   const blocked = !source || !definition?.recordScope || unavailable(source.id)
   const admitDisabled = !!busy || !target || blocked
   function reprocess(id: string, useOcr: boolean) {
@@ -299,20 +299,20 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
           view={view} onView={show} schema={schema} job={job}
           chat={<div className="flex h-full min-h-0 flex-col">{advice}</div>}
           template={template}
-          results={job ? <div className="flex h-full min-h-0 flex-col">
+          results={job && controls ? <div className="flex h-full min-h-0 flex-col">
             <section aria-label="Extraction" className="max-h-[36%] shrink-0 overflow-y-auto border-b border-line px-3.5 py-2 text-compact text-ink-muted">
               <div className="flex items-center justify-between gap-2">
-                <strong className="capitalize text-ink">{jobStatus(job).toLowerCase()}</strong>
+                <strong className="capitalize text-ink">{controls.status.toLowerCase()}</strong>
                 <span>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</span>
               </div>
               <p className="truncate" title={job.inputs.target.baseUrl}>{job.inputs.target.model} · {job.inputs.target.baseUrl}</p>
               {job.error && <p className="text-danger">{explain(job.error)}</p>}
               <div className="mt-1 flex flex-wrap items-center gap-1 empty:hidden">
-                {['running','queued'].includes(job.state) && job.intent === 'RUN' &&
+                {controls.canPause &&
                   <Button size="sm" onClick={() => work('Pausing…', () => call('control', { id: job.id, intent: 'PAUSE' }))}>Pause</Button>}
-                {(['paused','failed','interrupted'].includes(job.state) || job.state === 'queued' && job.intent === 'PAUSE') &&
+                {controls.canResume &&
                   <Button size="sm" onClick={() => resume(job)}>Resume</Button>}
-                {!['complete','stopped'].includes(job.state) && job.intent !== 'STOP' &&
+                {controls.canStop &&
                   <Button size="sm" variant="outline-danger" onClick={() => open({ kind: 'stop', id: job.id })}>Stop</Button>}
                 {jobSchema && !jobSchema.approved && job.state === 'complete' && approve(jobSchema.id)}
               </div>

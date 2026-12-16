@@ -19,6 +19,7 @@ registerHooks({
 })
 
 const { batchJobForSource, bindDrop, consentState, sameTarget } = await import('../ui/App.tsx')
+const { jobControls } = await import('../ui/session.ts')
 
 const makeTarget = (overrides: Partial<Target> = {}): Target => ({
   id: 'conn-1',
@@ -169,4 +170,36 @@ test('bindDrop ignores drops while a dialog is open and stops receiving after un
   const stopFailed = bindDrop(async () => { throw new Error('no_tauri') }, () => {}, () => false)
   stopFailed()
   await Promise.resolve()
+})
+
+test('jobControls derives status, running, terminal and Pause/Resume/Stop eligibility from one canonical table', () => {
+  assert.deepEqual(jobControls({ state: 'running', intent: 'RUN' }), {
+    status: 'RUNNING', running: true, terminal: false, canPause: true, canResume: false, canStop: true,
+  })
+  assert.deepEqual(jobControls({ state: 'running', intent: 'PAUSE' }), {
+    status: 'PAUSING', running: true, terminal: false, canPause: false, canResume: false, canStop: true,
+  })
+  assert.deepEqual(jobControls({ state: 'running', intent: 'STOP' }), {
+    status: 'STOPPING', running: true, terminal: false, canPause: false, canResume: false, canStop: false,
+  })
+  assert.deepEqual(jobControls({ state: 'queued', intent: 'RUN' }), {
+    status: 'QUEUED', running: true, terminal: false, canPause: true, canResume: false, canStop: true,
+  })
+  assert.deepEqual(jobControls({ state: 'queued', intent: 'PAUSE' }), {
+    status: 'PAUSED', running: true, terminal: false, canPause: false, canResume: true, canStop: true,
+  })
+  assert.deepEqual(jobControls({ state: 'queued', intent: 'STOP' }), {
+    status: 'STOPPED', running: true, terminal: false, canPause: false, canResume: false, canStop: false,
+  })
+  for (const [state, status] of [['paused', 'PAUSED'], ['failed', 'FAILED'], ['interrupted', 'INTERRUPTED']] as const) {
+    assert.deepEqual(jobControls({ state, intent: 'PAUSE' }), {
+      status, running: false, terminal: false, canPause: false, canResume: true, canStop: true,
+    })
+  }
+  assert.deepEqual(jobControls({ state: 'complete', intent: 'RUN' }), {
+    status: 'COMPLETED', running: false, terminal: true, canPause: false, canResume: false, canStop: false,
+  })
+  assert.deepEqual(jobControls({ state: 'stopped', intent: 'STOP' }), {
+    status: 'STOPPED', running: false, terminal: true, canPause: false, canResume: false, canStop: false,
+  })
 })
