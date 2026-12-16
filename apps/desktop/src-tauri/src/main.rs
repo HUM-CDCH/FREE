@@ -434,8 +434,7 @@ fn main() {
             let bridge = Bridge::spawn(command)?;
             app.manage(archive);
             app.manage(bridge);
-            let tray = !cfg!(debug_assertions) || env::var_os("FREE_DESKTOP_NO_TRAY").is_none();
-            window::install(app.handle(), tray)?;
+            window::install(app.handle());
             WebviewWindowBuilder::from_config(app, &config)?
                 .on_navigation(local)
                 .on_new_window(|_, _| NewWindowResponse::Deny)

@@ -13,6 +13,8 @@ public class FreeTestWindow {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder name,int length);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder name,int length);
  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string title);
+ public static bool HasTray(){return FindWindow("Shell_TrayWnd",null)!=IntPtr.Zero;}
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Each f,IntPtr l);
@@ -88,6 +90,11 @@ for($i=0;$i -lt 100;$i++){
   Start-Sleep -Milliseconds 100
 }
 if($window -eq [IntPtr]::Zero){throw 'dialog or window not found'}
+if($Action -eq 'notray'){
+ if([FreeTestWindow]::HasTray()){throw 'Unexpected Windows notification area'}
+ if(![FreeTestWindow]::IsWindowVisible($window) -or [FreeTestWindow]::IsIconic($window)){throw 'Expected FREE open'}
+ $Action='close'
+}
 if(!$dialog){
  if($Action -eq 'close'){[void][FreeTestWindow]::PostMessage($window,16,[IntPtr]::Zero,[IntPtr]::Zero);Start-Sleep -Milliseconds 300}
  Write-Output ("visible="+[FreeTestWindow]::IsWindowVisible($window)+" minimized="+[FreeTestWindow]::IsIconic($window))

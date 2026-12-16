@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
 const EXITING: u8 = 2;
+const TRAY_NAME: &str = "FREE";
 
 struct WindowState {
     label: Option<MenuItem<Wry>>,
@@ -29,9 +30,9 @@ fn tray(app: &AppHandle, icon: &tauri::image::Image<'_>) -> tauri::Result<MenuIt
     let quit = MenuItem::with_id(app, "free-exit", "Esci", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&label, &open, &quit])?;
     // Tauri registers the tray in its resource table, so only the mutable label is needed here.
-    TrayIconBuilder::new()
+    TrayIconBuilder::with_id(TRAY_NAME)
         .icon(icon.clone())
-        .tooltip("FREE")
+        .tooltip(TRAY_NAME)
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "free-open" => show(app),
@@ -53,10 +54,9 @@ fn tray(app: &AppHandle, icon: &tauri::image::Image<'_>) -> tauri::Result<MenuIt
     Ok(label)
 }
 
-pub fn install(app: &AppHandle, allow_tray: bool) -> tauri::Result<()> {
+pub fn install(app: &AppHandle) {
     let label = app
         .default_window_icon()
-        .filter(|_| allow_tray)
         .and_then(|icon| tray(app, icon).ok());
     app.manage(WindowState {
         label,
@@ -66,7 +66,6 @@ pub fn install(app: &AppHandle, allow_tray: bool) -> tauri::Result<()> {
         phase: AtomicU8::new(OPEN),
         updates: Arc::new(Semaphore::new(1)),
     });
-    Ok(())
 }
 
 pub fn show(app: &AppHandle) {
@@ -130,6 +129,13 @@ pub fn close(app: &AppHandle) {
     };
     let state = app.state::<WindowState>();
     let tray = state.label.is_some();
+    // Windows can reject tray registration silently. Refreshing the tooltip checks
+    // NIM_MODIFY even when the icon is in the overflow menu.
+    #[cfg(windows)]
+    let tray = tray
+        && app
+            .tray_by_id(TRAY_NAME)
+            .is_some_and(|icon| icon.set_tooltip(Some(TRAY_NAME)).is_ok());
     #[cfg(target_os = "linux")]
     if tray {
         // The GTK thread must be free to serve the indicator. A newer open or close wins.

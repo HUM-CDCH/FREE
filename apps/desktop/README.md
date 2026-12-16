@@ -125,6 +125,9 @@ Codex. They require a signed-in CLI and cached Docling weights. In PowerShell,
 set `FREE_TEST_MODEL` to an accessible model ID before running them.
 For `advice` also set `FREE_TEST_CHAT_MODEL` and `FREE_TEST_SCHEMA_MODEL`.
 Choose three different Codex model IDs for this test.
+The `notray` test starts FREE on a private Windows desktop without Explorer,
+checks that closing minimizes it and reopens it with a second launch.
+It leaves the active desktop and its taskbar alone.
 
 ```powershell
 Set-Location apps/desktop

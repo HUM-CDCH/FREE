@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, copyFileSync, renameSync, existsS
 import { DatabaseSync } from 'node:sqlite'
 import { createServer } from 'node:http'
 import { resolve, join } from 'node:path'
-import { spawn, execFile } from 'node:child_process'
+import { spawn, execFile, execFileSync } from 'node:child_process'
 import { setTimeout as wait } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import assert from 'node:assert/strict'
@@ -14,6 +14,14 @@ const exe = resolve('src-tauri/target/debug/free-desktop.exe')
 const mode = process.argv[2]
 const model = process.env.FREE_TEST_MODEL
 assert(process.platform === 'win32' && ['m1', 'quit', 'notray', 'advice'].includes(mode))
+if (mode === 'notray' && process.argv[3] !== '--isolated') {
+  execFileSync(
+    resolve('python/.venv/Scripts/python.exe'),
+    ['-IB', join(import.meta.dirname, 'notray.py'), process.execPath, import.meta.filename],
+    { windowsHide: true, stdio: 'inherit' },
+  )
+  process.exit(0)
+}
 if (mode !== 'notray') assert(model, 'Set FREE_TEST_MODEL to run the synthetic PDFs against your signed-in Codex CLI.')
 mkdirSync('.scratch', { recursive: true })
 const root = mkdtempSync(resolve('.scratch', 'windows-'))
@@ -106,7 +114,7 @@ const until = async (check, ms = 120000) => {
   } while (Date.now() < deadline)
   throw Error('Timeout ' + check.toString().slice(0, 120))
 }
-async function boot(tray = true, offline = false, recovery = false) {
+async function boot(offline = false, recovery = false) {
   const tmp = createServer()
   const debug = await port(tmp)
   await new Promise((r) => tmp.close(r))
@@ -125,7 +133,6 @@ async function boot(tray = true, offline = false, recovery = false) {
     env.CODEX_HOME = join(root, 'signed-out')
     mkdirSync(env.CODEX_HOME, { recursive: true })
   }
-  if (!tray) env.FREE_DESKTOP_NO_TRAY = '1'
   child = spawn(exe, [], { env, cwd: root, windowsHide: true, stdio: 'ignore' })
   closed = new Promise((r) => child.once('exit', r))
   log('start', child.pid)
@@ -309,7 +316,7 @@ async function verifyBackup() {
   const future = new DatabaseSync(dbPath)
   future.exec('PRAGMA user_version=101')
   future.close()
-  await boot(true, true, true)
+  await boot(true, true)
   await shot('recovery')
   assert.equal(await button('Nuovo progetto').count(), 0)
   await restore()
@@ -395,7 +402,7 @@ async function suggestion() {
   await clickEvidence()
   await exit()
   renameSync(join(root, 'catalog.pdf'), join(root, 'catalog.pdf.moved'))
-  await boot(true, true)
+  await boot(true)
   await page.evaluate(() => (document.documentElement.style.zoom = '136%'))
   await byText('1891').waitFor()
   await clickEvidence()
@@ -432,7 +439,7 @@ async function suggestion() {
 }
 
 async function main() {
-  await boot(mode !== 'notray')
+  await boot()
   await shot('start')
   if (mode === 'advice') return suggestion()
   if (mode === 'notray') {
@@ -444,7 +451,7 @@ async function main() {
     await page.locator('dialog[open]').waitFor({ state: 'hidden' })
     assert(await configure.evaluate((element) => document.activeElement === element))
     assert.equal(query('SELECT * FROM connection').length, 0)
-    assert.match(await os('close'), /minimized=True/)
+    assert.match(await os('notray'), /visible=True minimized=True/)
     await restoreWindow()
     await click('Archivio')
     await byText('Rapporto locale').click()
@@ -506,7 +513,7 @@ async function main() {
   await browser.close().catch(() => {})
   child = null
   await gone(ids)
-  await boot(true, true)
+  await boot(true)
   await button('Riprendi').waitFor()
   assert.equal(latest().state, 'interrupted')
   log('T3 recovered', latest())
