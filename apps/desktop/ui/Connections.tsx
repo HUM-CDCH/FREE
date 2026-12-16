@@ -3,7 +3,7 @@ import { call } from './native.ts'
 import { useSession } from './session.ts'
 import type { Role, Spec, Target } from '../src/connections.ts'
 
-export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'Compatibile con OpenAI' }
+export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
 const functions = { chat: 'Chat', schema: 'Suggerimento schema', extract: 'Estrazione' }
 const credentials = { none: 'Senza chiave', session: 'Solo sessione', remembered: 'Portachiavi', forgotten: 'Rimozione in sospeso' }
 const columns = { gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 148px), 1fr))' }

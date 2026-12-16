@@ -74,17 +74,38 @@ function AnsweredSteps({ steps }: { steps: AnsweredStep[] }) {
   )
 }
 
-/** The edit chat's conversation: running requests, the messages and answered steps, and a reply on its way. */
+export function ChatMessage({ role, children, verbatim = false }: {
+  role: 'user' | 'assistant'; children: string; verbatim?: boolean
+}) {
+  return <div className={`${chatMessageClass(role)} [overflow-wrap:anywhere]${verbatim ? ' whitespace-pre-wrap' : ''}`}>{children}</div>
+}
+
+export function Messages({ empty, loading, children }: { empty?: string; loading?: boolean; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-2">
+      {empty && <p className="text-secondary leading-relaxed text-ink-faint">{empty}</p>}
+      {children}
+      {loading && (
+        <div className="self-start rounded-[11px_11px_11px_3px] border border-line bg-surface px-3 py-2">
+          <span className="flex gap-1">
+            <span className="animate-pulse text-content text-ink-faint">•</span>
+            <span className="animate-pulse text-content text-ink-faint" style={{ animationDelay: '0.15s' }}>•</span>
+            <span className="animate-pulse text-content text-ink-faint" style={{ animationDelay: '0.3s' }}>•</span>
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** The conversation in the order it was said: messages, answered steps, document turns, and the instructions and
  *  questions kept for generation where they were said. `after` follows it, e.g. a reply still coming. */
 export function ChatTranscript({ chat, empty, before, after }: { chat: SchemaChat; empty: string; before?: ReactNode; after?: ReactNode }) {
+  const showEmpty = chat.messages.length === 0 && chat.recovery.running.length === 0 && !chat.loading && !before && !after
   return (
-    <div className="flex flex-col gap-2">
+    <Messages empty={showEmpty ? empty : undefined} loading={chat.loading}>
       <RunningRequests recovery={chat.recovery} />
       {before}
-      {chat.messages.length === 0 && chat.recovery.running.length === 0 && !chat.loading && !before && !after && (
-        <p className="text-secondary leading-relaxed text-ink-faint">{empty}</p>
-      )}
       {transcriptItems(chat.messages).map((message, index) => message.role === 'instruction' ? (
         <InstructionItem key={message.id} instructions={chat.instructions} id={message.id} messageClass={chatMessageClass} />
       ) : message.role === 'document' ? (
@@ -97,21 +118,12 @@ export function ChatTranscript({ chat, empty, before, after }: { chat: SchemaCha
       ) : message.role === 'steps' ? (
         <AnsweredSteps key={index} steps={message.steps} />
       ) : (
-        <div key={index} className={`${chatMessageClass(message.role)} [overflow-wrap:anywhere]`}>{message.text}</div>
+        <ChatMessage key={index} role={message.role}>{message.text}</ChatMessage>
       ))}
       {after}
       {chat.unsaved && (
         <p role="status" className="text-compact text-ink-muted">Part of this conversation is not saved yet; it is saved with the next message.</p>
       )}
-      {chat.loading && (
-        <div className="self-start rounded-[11px_11px_11px_3px] border border-line bg-surface px-3 py-2">
-          <span className="flex gap-1">
-            <span className="animate-pulse text-content text-ink-faint">•</span>
-            <span className="animate-pulse text-content text-ink-faint" style={{ animationDelay: '0.15s' }}>•</span>
-            <span className="animate-pulse text-content text-ink-faint" style={{ animationDelay: '0.3s' }}>•</span>
-          </span>
-        </div>
-      )}
-    </div>
+    </Messages>
   )
 }

@@ -142,10 +142,11 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
       if (sourceId) select(saved.id)
     })
   }
+  const advice = <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
   const template = <>
         <div className="row"><h2>Schema</h2><button onClick={() => open('new')}>Nuovo schema</button></div>
         <div className="actions">
-          {!sourceId && <button onClick={() => open('chat')}>Chat e suggerimenti</button>}
+          {!sourceId && <button onClick={() => open('chat')}>Project chat</button>}
           {definition && <button onClick={() => open(definition)}>Modifica schema</button>}
         </div>
         {schema && definition ? <>
@@ -192,11 +193,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
         <Inspector
           projectName={data.projects.find(p => p.id === projectId)!.name}
           view={view} onView={show} schema={schema} job={job}
-          chat={
-            <div className="local-controls flex min-h-0 flex-col gap-3 p-3.5">
-              <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
-            </div>
-          }
+          chat={<div className="flex h-full min-h-0 flex-col">{advice}</div>}
           template={<div className="local-controls h-full overflow-y-auto">
           <section className="stack setup">
             {template}
@@ -237,27 +234,24 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
         column,
       )}
     </div>}
-    {dialog && dialog !== 'chat' && dialog !== 'models' && (
-      <ModalDialog ariaLabel="Template" onDismiss={() => open(undefined)} dismissDisabled={!!busy}
+    {dialog && dialog !== 'models' && (
+      <ModalDialog ariaLabel={dialog === 'chat' ? 'Project chat' : 'Template'} onDismiss={() => open(undefined)} dismissDisabled={!!busy}
         className="m-auto h-[min(90dvh,48rem)] w-full max-w-xl rounded-card border border-line bg-surface text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]">
         <div className="flex h-full flex-col">
           <header className="flex items-center justify-between border-b border-line px-4 py-2.5">
-            <h2 className="text-content font-semibold">{dialog === 'new' ? 'Create template' : 'Edit template'}</h2>
-            <Button size="sm" disabled={!!busy} onClick={() => open(undefined)}>Cancel</Button>
+            <h2 className="text-content font-semibold">{dialog === 'chat' ? 'Project chat' : dialog === 'new' ? 'Create template' : 'Edit template'}</h2>
+            <Button size="sm" disabled={!!busy} onClick={() => open(undefined)}>{dialog === 'chat' ? 'Close' : 'Cancel'}</Button>
           </header>
-          <div className="min-h-0 flex-1">
-            <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}
-              select={id => { setSchema(id); if (sourceId) show('schema'); open(undefined) }}/>
+          <div className="flex min-h-0 flex-1 flex-col">
+            {dialog === 'chat' ? advice : <Editor projectId={projectId} initial={dialog === 'new' ? undefined : dialog}
+              select={id => { setSchema(id); if (sourceId) show('schema'); open(undefined) }}/>}
           </div>
           {error && <p className="px-4 pb-2 text-compact text-danger" role="alert">{error}</p>}
         </div>
       </ModalDialog>
     )}
     <div className="local-controls">
-    {dialog === 'models' ? <Dialog title="Modelli PDF" close={() => open(undefined)}><Models/></Dialog> :
-      dialog === 'chat' ? <Dialog title="Chat e suggerimenti" close={() => open(undefined)}>
-      <Advice projectId={projectId} scope={definition?.recordScope ?? 'document'} edit={open}/>
-    </Dialog> : null}
+    {dialog === 'models' && <Dialog title="Modelli PDF" close={() => open(undefined)}><Models/></Dialog>}
     {reprocessing && <Dialog title="Reprocess PDF" close={() => setReprocessing('')}>
       <p>Read the local copy of {sources.find(s => s.id === reprocessing)?.name} again. Previous extractions will keep their original sources.</p>
       <label className="check"><input type="checkbox" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR</label>

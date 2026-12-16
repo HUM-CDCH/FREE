@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react'
+import AutoResizeTextarea, { type AutoResizeTextareaProps } from './ui/AutoResizeTextarea'
+import { SendGlyph, StopGlyph } from './ui/icons'
 
 export type ChatDrawerProps = {
   open: boolean
-  onCollapse: () => void
-  onExpand: () => void
   title: string
   /** Shown above the composer while collapsed, as above the standalone composer, so the two read the same. */
   label?: ReactNode
@@ -19,7 +19,10 @@ export type ChatDrawerProps = {
   children: ReactNode
   /** The conversation is the whole of its host (the rail chat's home): it fills it, always open, with no header. */
   fill?: boolean
-}
+} & ({ open: true; fill: true; onCollapse?: never; onExpand?: never } | {
+  onCollapse: () => void
+  onExpand: () => void
+})
 
 /** The rail's conversation: a composer line at rest; sending opens a drawer of 40% of the rail with the conversation,
  *  a header and a collapse chevron. Collapsing hides, never discards. */
@@ -128,3 +131,36 @@ export function ChatComposer({ standalone = false, label, leading, children }: {
 }
 
 const STICKY_THRESHOLD_PX = 24
+
+/** Enter follows the same path as the send button. Shift+Enter and IME input stay in the field. */
+export function MessageComposer({
+  value, onChange, onSend, onStop, sendLabel = 'Send', stopLabel = 'Stop template edit request', ...input
+}: Omit<AutoResizeTextareaProps, 'onChange'> & {
+  onChange: (value: string) => void
+  onSend?: () => void
+  onStop?: () => void
+  sendLabel?: string
+  stopLabel?: string
+}) {
+  const size = input.density === 'compact' ? 'size-7 rounded-md' : 'h-9 w-10 rounded-control'
+  const button = `grid ${size} shrink-0 cursor-pointer place-items-center text-compact text-white outline-none hover:brightness-108`
+  return (
+    <>
+      <AutoResizeTextarea {...input} value={value}
+        onChange={event => onChange(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+            event.preventDefault()
+            onSend?.()
+          }
+        }} />
+      {onStop ? (
+        <button type="button" className={`${button} bg-danger`}
+          onClick={onStop} title="Stop and edit the message" aria-label={stopLabel}><StopGlyph /></button>
+      ) : (
+        <button type="button" className={`${button} bg-accent disabled:opacity-40`} title={sendLabel}
+          aria-label={sendLabel} disabled={input.disabled || !value.trim() || !onSend} onClick={onSend}><SendGlyph /></button>
+      )}
+    </>
+  )
+}
