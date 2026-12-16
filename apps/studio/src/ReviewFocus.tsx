@@ -1,5 +1,5 @@
 import DisagreementChoice from './DisagreementChoice'
-import type { Ref } from 'react'
+import type { ReactNode, Ref } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import type { ValuePart } from './durableRailModel'
 import type { ReviewMove } from './reviewLearning'
@@ -20,7 +20,7 @@ const Kbd = ({ children }: { children: string }) =>
  * its Evidence, the decision and what comes next.
  */
 export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, blocked, current, part, recordLabel, editing, node,
-  headingRef, onDecide, onChoose, onEdit, onCancelEdit, onUndo, onNext, onPrevious, onGo, onTypedEdit, pick, order, notice, onKeep, canApproveWhole = true, canUndoWhole = true, locked = false, occurrence }: {
+  headingRef, onDecide, onChoose, onEdit, onCancelEdit, onUndo, onNext, onPrevious, onGo, onTypedEdit, pick, order, notice, onKeep, canApproveWhole = true, canUndoWhole = true, locked = false, occurrence, canDecide = true, children }: {
   article: boolean
   queue: readonly QueueItem[]
   /** Remaining unchecked top-level saved values, synchronized with the Results header. */
@@ -32,6 +32,8 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
   notice?: ReviewMove | null
   onKeep?: (reason: string) => void
   current: RailRow
+  canDecide?: boolean
+  children?: ReactNode
   part?: ValuePart
   recordLabel: string
   editing: boolean
@@ -151,9 +153,10 @@ export default function ReviewFocus({ article, queue, valuesLeft, sameSnapshot, 
       ) : (
         current.page !== null && <p className="m-0 flex items-center gap-1 text-compact font-semibold text-ink"><EvidenceGlyph />Page {current.page}</p>
       )}
+      {children}
       <fieldset disabled={locked} className="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0">
         {!ownerDecided && !editing && current.disagreement && onChoose && <DisagreementChoice parts={current.disagreement} onChoose={onChoose}/>}
-        {!ownerDecided && !editing && (
+        {canDecide && !ownerDecided && !editing && (
           <div className="grid grid-cols-2 gap-2">
             {canApproveWhole && !current.disagreement && <Button variant="outline-positive" size="md" className="col-span-2 h-11" onClick={() => onDecide('APPROVED')}>
               <ApprovedGlyph className="text-current" />{pick?.parts.size ? 'Approve value' : 'Approve'} and next {!part?.reviewable && <Kbd>A</Kbd>}

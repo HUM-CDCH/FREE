@@ -48,20 +48,6 @@
   .endpoint, .connection { display: grid; text-align: left; gap: 5px; justify-content: stretch; grid-template-columns: minmax(0,1fr); padding: 12px; background: var(--color-surface-muted); border-radius: 7px }
   .field-summary { padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px }
   .field-summary small { flex: none }
-  .job-info { display: grid; gap: 5px; padding: 14px var(--pad); border-bottom: 1px solid var(--line); max-height: 36%; overflow: auto }
-  .empty { padding: var(--pad) }
-  .review { flex: 1; overflow-wrap: anywhere; padding: 14px var(--pad); overflow: auto }
-  .history { color: var(--muted); font-size: 13px; margin-bottom: 16px }
-  .history form { padding: 10px 0 }
-  .section-title { margin: 18px 0 7px }
-  .value { border: 1px solid var(--line); border-radius: 7px; margin-bottom: 7px }
-  .value.chosen { border-color: #60a193; box-shadow: 0 0 0 1px #60a193 }
-  .reading { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; background: transparent; border: 0; padding: 10px 12px; text-align: left; font-size: 13px; color: var(--muted) }
-  .reading strong { grid-column: 1 / -1; color: var(--ink); font-size: 15px; font-weight: 600; white-space: pre-wrap }
-  .details { display: grid; gap: 8px; padding: 0 12px 12px; grid-template-columns: minmax(0, 1fr) }
-  .details p { font-size: 13px }
-  .details .actions button { padding: 7px 9px; font-size: 13px }
-  .export { display: grid; gap: 9px; padding: 12px var(--pad); border-top: 1px solid var(--line) }
   dialog { margin: auto; background: var(--color-surface); width: min(560px, 90vw); border: 1px solid var(--color-line); border-radius: 14px; box-shadow: 0 22px 60px #10243132; padding: 23px; max-height: 90dvh; color: var(--ink) }
   dialog::backdrop { background: #1c303c52 }
   dialog header { margin-bottom: 19px }

@@ -98,6 +98,10 @@ export type ReviewRowProps = {
   /** Decisions are open here: not saved, not saving, not a read-only attempt. */
   canDecide: boolean
   saved: boolean
+  /** Information about the selected source or part, before the decision. */
+  children?: ReactNode
+  saveLabel?: string
+  undoLabel?: string
   editing: boolean
   node: SchemaNode | null
   onDecide: (action: ReviewAction, value?: unknown) => void
@@ -124,7 +128,7 @@ export type ReviewRowProps = {
 
 /** One value, and when selected its expansion: one tinted surface, no card. */
 export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onPreview, canDecide, saved, editing, node,
-  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, closable = false, proposed = null, occurrence }: ReviewRowProps) {
+  onDecide, onChoose, onEdit, onCancelEdit, onUndo, onTypedEdit, editAside, pick, canApproveWhole = true, canUndoWhole = true, locked = false, closable = false, proposed = null, occurrence, children, saveLabel, undoLabel }: ReviewRowProps) {
   if (row.kind === 'reading' || row.kind === 'checking' || row.kind === 'queued') return <ProgressRow row={row} onPreview={onPreview} />
   const expansionId = `expansion-${row.key}`
   const reviewable = row.retained?.reviewable ?? false
@@ -152,7 +156,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onP
   ) : null
   return (
     <div className={`@container rounded-md ${selected ? 'bg-accent-ghost shadow-[inset_2px_0_0_var(--color-accent)]' : ''}`}>
-      <button ref={rowRef} type="button" disabled={locked && !closable} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
+      <button ref={rowRef} type="button" data-review-value={row.key} disabled={locked && !closable} aria-expanded={selected} aria-controls={expansionId} onClick={onSelect}
         aria-label={`${stateLabel(row)} ${fieldWords(row.name)} ${rowText(row)}${row.chip ? ` ${row.chip.text}` : ''}${!selected && row.kind === 'to-check' && row.reason ? `, ${row.reason}` : ''}${!selected && earlySample ? ', From the rest of the document' : ''}${row.place ? `, ${row.place}` : ''}${pinned ? ', outside the current filter' : ''}${row.changed ? ', changed after you reviewed it' : ''}${proposed ? ', change proposed in the chat' : ''}`}
         className={`${grid} min-h-7.5 cursor-pointer outline-none animate-fadeup`}>
         <span className="flex h-4.5 items-center"><RowGlyph row={row} /><span className="sr-only">{stateLabel(row)}</span></span>
@@ -213,12 +217,13 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onP
           )}
           {row.retained?.attribution && <p className="m-0 text-compact text-ink-muted">{row.retained.attribution}</p>}
           {occurrence && <OccurrenceNav {...occurrence} />}
+          {children}
           {!editing && canDecide && row.kind === 'to-check' && row.disagreement && onChoose && <DisagreementChoice parts={row.disagreement} onChoose={onChoose}/>}
           {editing ? (
             <fieldset disabled={locked} className="m-0 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-0 p-0">
               <div className="inline-flex h-7.5 shrink-0 overflow-hidden rounded-md border border-line bg-surface">
                 <button type="submit" form={editorId} title={node?.type === 'array' || node?.type === 'object' ? undefined : 'Enter'} className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">
-                  <ApprovedGlyph />{fillable ? 'Save value' : 'Save edit'}</button>
+                  <ApprovedGlyph />{saveLabel ?? (fillable ? 'Save value' : 'Save edit')}</button>
                 <button type="button" title="Esc" onClick={onCancelEdit} className="inline-flex cursor-pointer items-center border-l border-line px-2.5 text-compact font-semibold text-ink hover:bg-surface-muted">Cancel</button>
               </div>
               {editAside}
@@ -243,7 +248,7 @@ export default function ReviewRow({ row, selected, pinned, rowRef, onSelect, onP
           ) : decided && canDecide ? (
             <div className="flex items-center gap-2">
               <span className="text-secondary font-semibold text-ink">{stateLabel(row)}</span>
-              {canUndoWhole && <Button variant="ghost" onClick={onUndo}><UndoGlyph />Undo</Button>}
+              {canUndoWhole && <Button variant="ghost" onClick={onUndo}><UndoGlyph />{undoLabel ?? 'Undo'}</Button>}
             </div>
           ) : null}
         </div>

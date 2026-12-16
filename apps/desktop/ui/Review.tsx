@@ -1,235 +1,279 @@
-import { useEffect, useMemo, useState } from 'react'
-import { originPages, partName, reviewedValue } from 'extraction/value-disagreement'
-import { cellNode, tableCellReview } from 'extraction/table-cell-review'
-import { isRecord, schemaNodesToZod, type SchemaNode } from 'extraction/schema'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { tableCellReview } from 'extraction/table-cell-review'
+import { durableRailModel, durableRailRow, valueParts, type ValuePart } from '../../studio/src/durableRailModel'
+import { nextToCheck, oneByOneQueue, previousInQueue } from '../../studio/src/reviewQueue'
+import { keyAction } from '../../studio/src/reviewKeys'
+import DisagreementChoice from '../../studio/src/DisagreementChoice'
+import type { RailRow, ReviewAction, ValueFilter } from '../../studio/src/reviewVocabulary'
+import { createSelectionChannel } from '../../studio/src/selectionChannel'
+import ReviewList from '../../studio/src/ReviewList'
+import ReviewRow from '../../studio/src/ReviewRow'
+import ReviewFocus from '../../studio/src/ReviewFocus'
+import ResultsHeader, { type StatusLine } from '../../studio/src/ResultsHeader'
+import ReviewedValueDisplay, { type PartPick } from '../../studio/src/ui/ReviewedValueDisplay'
+import { Button } from '../../studio/src/ui'
 import type { JobSummary } from '../src/workspace.ts'
 import type { Decision, Page } from '../src/reviews.ts'
 import { evidence } from '../src/citations.ts'
 import { call } from './native.ts'
-import { explain, useSession } from './session.ts'
+import { useSession } from './session.ts'
 
 export type Mark = ReturnType<typeof evidence>[number]
-type Value = Page['values'][number]
-type Part = {
-  path: Value['path']; label: string; original: unknown; cell: boolean; approved: boolean; edit?: unknown
-}
-type Decide = (d: Decision) => void
-const text = (input: unknown) => input == null ? '—' : typeof input === 'object' ? JSON.stringify(input) : String(input)
-const source = { exact: 'Citazione esatta', indirect: 'Supporto indiretto', none: 'Nessuna evidenza' }
-const decisions = { APPROVED: 'Approvato', REJECTED: 'Rifiutato', EDITED: 'Corretto', PENDING: 'Da verificare' }
+type Props = { job: JobSummary; mark: (m?: Mark) => void }
+type Query = { version?: number; revision?: number }
+const field = 'min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2 py-1 text-secondary text-ink'
+const source = { exact: 'Exact citation', indirect: 'Indirect support', none: 'No evidence' }
+const labels = { saveLabel: 'Save correction', undoLabel: 'Undo decision' }
+const none = new Set<string>()
 
-function Editor({ node, initial, cell, save, cancel }: {
-  node: SchemaNode; initial: unknown; cell: boolean; save: (v: unknown) => void; cancel: () => void
-}) {
-  const [error, setError] = useState('')
-  const Field = node.type === 'verbatim-string' || typeof initial === 'string' && /[\r\n]/.test(initial) ? 'textarea' : 'input'
-  return <form className="stack" onSubmit={e => {
-    e.preventDefault()
-    const input = String(new FormData(e.currentTarget).get('edited'))
-    let next: unknown = input
-    if (node.type === 'number' || node.type === 'integer') next = Number(input.replace(',', '.'))
-    if (['array', 'object', 'boolean'].includes(node.type)) {
-      try { next = JSON.parse(input) } catch { setError(explain('invalid_edit')); return }
-    }
-    if (next == null || !input.trim() || !schemaNodesToZod([node]).safeParse({ [node.name]: next }).success) {
-      setError(explain('invalid_edit')); return
-    }
-    if (cell && next === initial) { setError('Per confermare il valore originale scegli «Approva cella».'); return }
-    save(next)
-  }}>
-    <label>Nuovo valore<Field autoFocus name="edited" required defaultValue={initial == null ? '' : text(initial)}/></label>
-    {error && <span role="alert" className="warning">{error}</span>}
-    <div className="actions"><button type="button" onClick={cancel}>Annulla</button><button className="primary">Salva correzione</button></div>
-  </form>
-}
-
-function Alternatives({ value, decide }: { value: Value; decide?: Decide }) {
-  const [selected, choose] = useState<Record<number, number>>({})
-  const entries = value.disagreement!
-  return <>
-    <strong>Letture discordanti</strong>
-    {entries.map((entry, i) => <fieldset key={i}>
-      <legend style={{ overflowWrap: 'anywhere' }}>{partName(value.node, entry.path) || value.node.name}</legend>
-      {entry.alternatives.map((alternative, n) => {
-        const pages = originPages(alternative.segments)
-        const label = <span>{text(alternative.value)}{pages && ' · ' + pages}</span>
-        return decide ? <label className="check" key={n}>
-          <input type="radio" name={'choice-' + i} checked={selected[i] === n}
-            style={{ width: 16, height: 16, flex: 'none' }} onChange={() => choose({ ...selected, [i]: n })}/>
-          {label}
-        </label> : <p key={n}>{label}</p>
-      })}
-    </fieldset>)}
-    {decide && <button disabled={!entries.every((_, i) => selected[i] !== undefined)} onClick={() => decide({
-      action: 'APPROVED', choices: entries.map((entry, i) => ({ path: entry.path, value: entry.alternatives[selected[i]].value })),
-    })}>Approva letture</button>}
-  </>
-}
-
-// Even after a whole-list edit, evidence belongs to the original positions only.
-function partsOf(value: Value) {
-  const table = tableCellReview(value)
-  const cells = new Set(table.paths.map(path => JSON.stringify(path)))
-  const approved = new Set(value.approvedCells?.map(path => JSON.stringify(path)))
-  const edited = new Map(value.editedCells?.map(e => [JSON.stringify(e.path), e.value]))
-  const items = new Map<string, Part>()
-  function visit(at: unknown, path: Value['path']) {
-    if (Array.isArray(at)) at.forEach((v, i) => visit(v, [...path, i]))
-    else if (isRecord(at)) for (const [k, v] of Object.entries(at)) visit(v, [...path, k])
-    else if (at != null && at !== '') {
-      const key = JSON.stringify(path), relative = path.slice(value.path.length)
-      items.set(key, {
-        path, original: at, approved: approved.has(key), edit: edited.get(key),
-        label: relative.map(k => typeof k === 'number' ? 'Riga ' + (k + 1) : k).join(' · '),
-        cell: cells.has(key),
-      })
-    }
+// Build the same rail from the saved evidence, using the local reader's exactness check once per link.
+function project(page: Page) {
+  const values = page.values.map(value => ({
+    ...value,
+    links: value.evidence.map(entry => ({
+      resultPath: entry.producer.path, evidenceAnchorId: entry.anchorId, page: entry.producer.page,
+      verbatim: evidence({ ...value, evidence: [entry] }, entry.producer.path)[0].kind === 'exact',
+    })),
+  }))
+  const byId = new Map(values.map(value => [value.id, value]))
+  const model = durableRailModel({ values }, null)
+  // A local whole-table decision excludes cell decisions. It must not leave the cells in the queue.
+  for (const row of [...model.document, ...model.records.flatMap(record => record.rows)]) {
+    const value = byId.get(row.key)!
+    if (!row.parts?.length) continue
+    if (value.correction || !tableCellReview(value).wholeValue) row.parts = undefined
   }
-  if (value.node.children || value.node.type === 'array') visit(value.modelValue, value.path)
-  return { items, decisions: !!(approved.size + edited.size), whole: table.wholeValue }
+  return { values, byId, model }
 }
 
-function Actions({ value, part, decide }: { value: Value; part?: Part; decide: Decide }) {
-  const [editing, edit] = useState(false)
-  const node = part ? cellNode(value.node, part.path.slice(value.path.length)) : value.node
-  if (!node) return null
-  const path = part ? { path: part.path } : {}
-  if (part ? part.approved || part.edit !== undefined : value.correction)
-    return <button onClick={() => decide({ action: 'PENDING', ...path })}>{part ? 'Annulla decisione cella' : 'Annulla decisione'}</button>
-  if (editing) return <Editor node={node} cell={!!part} initial={part ? part.original : reviewedValue(value)}
-    cancel={() => edit(false)} save={next => decide({ action: 'EDITED', value: next, ...path })}/>
-  return <div className="actions">
-    {value.processing === 'saved' && (part || !value.disagreement) &&
-      <button onClick={() => decide({ action: 'APPROVED', ...path })}>{part ? 'Approva cella' : 'Approva'}</button>}
-    {['saved','absent'].includes(value.processing) && <button onClick={() => edit(true)}>{part ? 'Correggi cella' : 'Correggi'}</button>}
-    {!part && value.processing === 'saved' && <button className="danger" onClick={() => decide({ action: 'REJECTED' })}>Rifiuta</button>}
-  </div>
+function reveal(mark: Props['mark'], hit?: Mark) {
+  mark(hit?.page ? { ...hit, boxes: hit.boxes?.slice() } : undefined)
 }
 
-export default function Review({ job, mark }: { job: JobSummary; mark: (m?: Mark) => void }) {
-  const { work, busy } = useSession()
-  const [page, setPage] = useState<Page>(), [error, setError] = useState('')
-  const [query, open] = useState<{version?:number; revision?:number}>({})
-  const [selected, select] = useState<{ id: string; part?: string }>()
+function Citations({ hits, mark }: { hits: Mark[]; mark: Props['mark'] }) {
+  return hits.map((c, i) => c.page ? <div key={i} className="space-y-1 text-secondary">
+    <button type="button" className="cursor-pointer rounded text-accent underline" title={c.text}
+      onClick={() => reveal(mark, c)}>{source[c.kind]} · p. {c.page}</button>
+    {c.area && <p className="text-compact text-ink-muted">Only the area is highlighted in the PDF.</p>}
+    {c.excerpt && <div dir="auto" role="group" aria-label="Cited excerpt" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {c.excerpt.before}<mark>{c.text}</mark>{c.excerpt.after}
+    </div>}
+  </div> : <p key={i} className="text-compact text-ink-muted">{source[c.kind]}</p>)
+}
+
+export default function Review({ job, mark }: Props) {
+  const [query, open] = useState<Query>({})
+  const [shown, show] = useState<{ query: Query; id: string; version: number; page?: Page }>()
   const [format, setFormat] = useState('csv')
+  const { work, busy } = useSession()
   const { id, version } = job
   const wanted = query.version ?? version
-  const history = query.version !== undefined
   useEffect(() => {
     let current = true
-    setError(''); setPage(undefined)
-    if (wanted) call<Page>('review', { id, ...query }).then(next => {
-      if (current) setPage(next)
-    }, reason => { if (current) setError(explain(reason)) })
+    if (wanted) {
+      const loaded = (page?: Page) => { if (current) show({ query, id, version: wanted, page }) }
+      call<Page>('review', { id, ...query }).then(loaded, () => loaded())
+    }
     return () => { current = false }
   }, [id, wanted, query])
-  const active = page?.values.find(v => v.id === selected?.id) ?? page?.values[0]
-  const parts = useMemo(() => active && partsOf(active), [active])
-  const part = selected?.part ? parts?.items.get(selected.part) : undefined
-  const citations = useMemo(() => active ? evidence(active, part?.path ?? active.path) : [], [active, part])
-  useEffect(() => {
-    const first = citations[0]
-    mark(first?.page ? { ...first, boxes: first.boxes?.slice() } : undefined)
-  }, [citations, selected, mark])
+  const loaded = shown?.query === query && shown?.id === id && shown?.version === wanted
+  const page = loaded ? shown.page : undefined
+  useEffect(() => { if (!page) mark() }, [page, mark])
 
-  if (!version) return <p className="empty">{job.state === 'running' ? 'In attesa del primo risultato…' : 'Nessun risultato salvato.'}</p>
-  if (error) return <div className="empty"><p className="warning" role="alert">{error}</p><button onClick={() => {select(undefined); open({})}}>Torna all’ultima versione</button></div>
-  if (!page) return <p className="empty">Apertura risultati…</p>
+  if (!version) return <p className="p-3 text-secondary">{job.state === 'running' ? 'Waiting for the first results…' : 'No results saved.'}</p>
+  if (!loaded) return <p role="status" className="p-3 text-secondary">Opening results…</p>
+  if (!page) return <div className="space-y-2 p-3">
+    <p className="text-secondary text-danger" role="alert">Could not open this version of the results.</p>
+    <Button onClick={() => open({})}>Open latest</Button>
+  </div>
   const pair = { id, version: page.version, revision: page.revision }
-  const locked = !!busy || pair.version !== version
-  function save(label: string, method: 'decide' | 'finalize', params: object) {
-    work(label, async () => {
-      const next = await call<Page>(method, { ...pair, ...params })
-      setPage(current => current === page ? next : current)
-    })
-  }
-  const decide: Decide = decision => save('Salvataggio decisione…', 'decide', { valueId: active?.id, decision })
-  const wholeDecision = !!active?.correction && !parts?.decisions
-  const available = !history && (part ? part.cell && !wholeDecision : !parts?.decisions)
-  const detail = active && <>
-    {!part && parts?.items.size ? <small>Scegli una voce per verificarne la fonte.</small> :
-      citations.map((c, n) => c.page ? <div key={n}>
-        <button className="link" title={c.text} onClick={() => mark({ ...c, boxes: c.boxes?.slice() })}>
-          {source[c.kind]} · p. {c.page}</button>
-        {c.area && <div><small>Nel PDF è evidenziata solo l’area.</small></div>}
-        {c.excerpt && <div dir="auto" role="group" aria-label="Estratto della citazione"
-          style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-          {c.excerpt.before}<mark>{c.text}</mark>{c.excerpt.after}
-        </div>}
-      </div> : <small key={n}>{source[c.kind]}</small>)}
-    {available && <fieldset disabled={locked}>
-      <Actions key={page.revision} value={active} part={part} decide={decide}/>
-    </fieldset>}
-  </>
-
   return <>
-    <div className="review">
-      <details className="history">
-        <summary>Risultati v{page.version} · Decisioni {page.revision}</summary>
-        <form className="stack" onSubmit={e => {
-          e.preventDefault()
-          const fields = new FormData(e.currentTarget)
-          select(undefined)
-          open({version:Number(fields.get('version')), revision: fields.get('revision') ? Number(fields.get('revision')) : undefined})
-        }}>
-          <div className="pair">
-            <label>Risultati<input name="version" type="number" defaultValue={page.version} min={1} max={version} required/></label>
-            <label>Decisioni<input name="revision" type="number" min={0} placeholder="Ultima"/></label>
-          </div>
-          <button disabled={!!busy}>Apri in sola lettura</button>
-        </form>
-      </details>
-      {history && <button onClick={() => open({})}>Torna all’ultima versione</button>}
-      <div className="row"><strong>{page.values.length === 1 ? '1 valore' : page.values.length + ' valori'}</strong><small>{page.finalized ? 'Revisione completata' : page.remaining + ' da verificare'}</small></div>
-      {!page.values.length && <p>{job.state === 'complete' ? 'Nessuna scheda trovata.' : 'Nessun valore salvato per ora.'}</p>}
-      {page.values.map((v, i) => {
-        const chosen = active === v, action = v.correction?.decision.action
-        const citation = evidence(v,v.path)[0]
-        const model = v.modelValue
-        const summary = action === 'EDITED' || v.correction?.decision.choices ? text(reviewedValue(v)) :
-          Array.isArray(model) ? model.length === 1 ? (v.node.children ? '1 riga' : '1 elemento') :
-            model.length + (v.node.children ? ' righe' : ' elementi') :
-          isRecord(model) ? Object.keys(model).length + ' campi' : text(model)
-        const label = v.node.valueSource || job.inputs.strategy === 'ARTICLE' ? 'Documento' : 'Scheda ' + (Number(v.path[1]) + 1)
-        return <section key={v.id}>
-          {page.values[i - 1]?.recordId !== v.recordId && <h3 className="section-title">{label}</h3>}
-          <div className={'value' + (chosen ? ' chosen' : '')}>
-            <button aria-pressed={chosen && !part} className="reading" onClick={() => select({ id: v.id })}>
-              <span>{v.node.name}</span><small>{action && decisions[action]} {citation.page && 'p. ' + citation.page}</small>
-              <strong>{summary}</strong>
-            </button>
-            {chosen && parts && <div className="details">
-              {action === 'EDITED' && <p>{parts.items.size ? 'Valori originali' : 'Originale · ' + text(v.modelValue)}</p>}
-              {!!v.historicalCorrection && <p>La correzione precedente appartiene a un’altra lettura.</p>}
-              {v.disagreement && <fieldset className="stack" disabled={locked}>
-                <Alternatives key={page.revision} value={v} decide={available && !part && !action ? decide : undefined}/>
-              </fieldset>}
-              {!part && detail}
-              {!history && parts.decisions && !parts.whole && <p>Per decidere sull’intero valore, annulla prima le decisioni sulle celle.</p>}
-              {Array.from(parts.items, ([key, item]) => <div key={key} className={part === item ? 'value chosen' : 'value'}>
-                <button aria-pressed={part === item} className="reading" onClick={() => select({ id: v.id, part: key })}>
-                  <span>{item.label}</span><small>{item.approved ? 'Approvato' : item.edit !== undefined && 'Corretto'}</small>
-                  <strong>{text(item.edit ?? item.original)}</strong>
-                  {item.edit !== undefined && <span>Originale · {text(item.original)}</span>}
-                </button>
-                {part === item && <div className="details">{detail}</div>}
-              </div>)}
-            </div>}
-          </div>
-        </section>
-      })}
+    <Results job={job} mark={mark} page={page} open={open} history={query.version !== undefined}
+      save={(decision) => work(decision ? 'Saving decision…' : 'Finalizing review…', async () => {
+        const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
+        show(current => current === shown ? { ...shown, page: next } : current)
+      })} />
+    <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
+      <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>
+        {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
+      </select>
+      <Button disabled={!!busy} variant="positive" onClick={() => work('Exporting…', async () => {
+        if (await call<boolean>('export', { ...pair, format })) return 'File exported.'
+      })}>Export</Button>
     </div>
-    <div className="export">
-      {!page.finalized && !page.remaining && !history && ['complete','stopped'].includes(job.state) &&
-        <button disabled={locked} onClick={() => save('Chiusura revisione…', 'finalize', {})}>Finalizza revisione</button>}
-      <div className="pair">
-        <select aria-label="Formato" value={format} onChange={e => setFormat(e.target.value)}>
-          {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
-        </select>
-        <button disabled={!!busy} className="primary" onClick={() => work('Esportazione…', async () => {
-          if (await call<boolean>('export', { ...pair, format })) return 'File esportato.'
-        })}>Esporta</button>
+  </>
+}
+
+function Results({ job, page, mark, history, open, save }: Props & {
+  page: Page
+  history: boolean
+  open: (query: Query) => void
+  save: (change?: { valueId: string; decision: Decision }) => Promise<boolean>
+}) {
+  const { busy } = useSession()
+  const [selection] = useState(createSelectionChannel)
+  const [details, setDetails] = useState(false)
+  const [filter, setFilter] = useState<ValueFilter>('all')
+  const [closed, collapse] = useState<Set<string>>(none)
+  const [focus, setFocus] = useState(false)
+  const [editing, edit] = useState(false)
+  const [priority, prioritize] = useState(true)
+  const [selected, select] = useState<{ id: string; part?: string }>()
+  const heading = useRef<HTMLHeadingElement>(null)
+  const { values, byId, model } = useMemo(() => project(page), [page])
+  const queue = useMemo(() => oneByOneQueue(model, priority), [model, priority])
+  const active = byId.get(selected?.id ?? '') ?? values[0]
+  const action = active?.correction?.decision.action
+  const cells = !!(active?.approvedCells?.length || active?.editedCells?.length)
+  const original = action === 'EDITED' || !!active?.correction?.decision.choices
+  const parts = useMemo(() => new Map(active && valueParts(original ? { ...active, correction: null } : active)
+    .map(item => [item.key, item])), [active, original])
+  const part = selected?.part ? parts.get(selected.part) : undefined
+  const hits = useMemo(() => active ? evidence(active, part ? [...part.path] : active.path) : [], [active, part])
+  useEffect(() => { reveal(mark, hits[0]) }, [hits, selected, mark])
+  useEffect(() => { if (focus) heading.current?.focus() }, [focus, selected])
+
+  const blocked = history || !!busy || page.version !== job.version
+  const decideWhole = !blocked && !cells && !part && (active?.processing === 'saved' || active?.processing === 'absent')
+  const decideCell = !blocked && (!action || cells)
+  const article = job.inputs.strategy === 'ARTICLE'
+  const current = part?.key ?? active?.id
+  const item = queue.find(entry => entry.key === current) ?? queue.find(entry => entry.ownerKey === active?.id)
+  function pick(id: string, key?: string) {
+    edit(false)
+    select({ id, part: key })
+  }
+  function go(key: string | null) {
+    const to = queue.find(entry => entry.key === key)
+    if (to) pick(to.ownerKey, to.key !== to.ownerKey ? to.key : undefined)
+    else setFocus(false)
+  }
+  function next() { go(nextToCheck(queue, item?.key ?? null)) }
+  function previous() { if (item) go(previousInQueue(queue, item.key)) }
+  async function decide(decision: Decision) {
+    if (blocked || !active) return
+    if (await save({ valueId: active.id, decision })) {
+      edit(false)
+      if (focus && decision.action !== 'PENDING') go(nextToCheck(queue, item?.key ?? null, decision.path ? none : new Set([active.id])))
+    }
+  }
+  function cellDecision(cell: ValuePart, decision: Decision) {
+    if (decideCell && cell.reviewable) void decide({ ...decision, path: [...cell.path] })
+  }
+  const pickPart: PartPick | undefined = active && parts.size ? {
+    valueId: active.id, parts, selected: part?.key ?? null, onPick: key => pick(active.id, key ?? undefined),
+    review: {
+      single: true, open: decideCell, wholeApproved: action === 'APPROVED', ...labels,
+      onApproval: ([cell], approved) => cellDecision(cell, { action: approved ? 'APPROVED' : 'PENDING' }),
+      edit: { active: editing, start: () => edit(true), cancel: () => edit(false), save: (cell, value) => cellDecision(cell, { action: 'EDITED', value }) },
+    },
+  } : undefined
+
+  function keyboard(event: KeyboardEvent) {
+    if (!focus || event.defaultPrevented || event.nativeEvent.isComposing || blocked) return
+    const cell = part?.reviewable && decideCell ? part : undefined
+    const whole = decideWhole && active.processing === 'saved'
+    const command = keyAction(event.nativeEvent, {
+      readable: true, saving: false, dialog: false, drawer: details, menu: false, oneByOne: focus, editing,
+      canUndo: cell ? !!cell.approved : whole && !!action,
+      approvable: cell ? !cell.approved : whole && !active.disagreement,
+      current: cell ? (cell.approved ? 'decided' : 'open') : whole && !action ? 'open' : 'decided',
+    })
+    if (!command || command === 'save-edit') return
+    event.preventDefault()
+    if (command === 'cancel-edit') edit(false)
+    if (command === 'close-drawer') setDetails(false)
+    if (command === 'leave') setFocus(false)
+    if (command === 'next') next()
+    if (command === 'previous') previous()
+    if (command === 'edit') edit(true)
+    if (command === 'reject' && whole) void decide({ action: 'REJECTED' })
+    if (command === 'approve' || command === 'undo') {
+      const decision = { action: command === 'approve' ? 'APPROVED' : 'PENDING' } as const
+      if (cell) cellDecision(cell, decision)
+      else void decide(decision)
+    }
+  }
+
+  function render(base: RailRow, pinned: boolean) {
+    const value = byId.get(base.key)!
+    const chosen = value === active
+    const row = chosen && part ? durableRailRow(value, null, part) : base
+    const common = {
+      node: value.node, pick: chosen && !original ? pickPart : undefined, locked: !!busy,
+      editing: chosen && editing && !part, canDecide: chosen && decideWhole,
+      canUndoWhole: decideWhole, onUndo: () => void decide({ action: 'PENDING' }),
+      onDecide: (action: ReviewAction, value?: unknown) => void decide(action === 'EDITED' ? { action, value } : { action }),
+      onEdit: () => edit(true), onCancelEdit: () => edit(false), onTypedEdit: (value: unknown) => void decide({ action: 'EDITED', value }),
+    }
+    const detail = chosen && <>
+      {original && pickPart && <>
+        <strong className="text-secondary">Original values</strong>
+        <ReviewedValueDisplay node={value.node} value={value.modelValue} path={value.path} pick={pickPart} />
+      </>}
+      {row.disagreement && !editing && <DisagreementChoice key={`${value.id}:${page.revision}`}
+        parts={row.disagreement} confirm="Approve readings"
+        onChoose={decideWhole && !action ? choices => decide({ action: 'APPROVED', choices }) : undefined} />}
+      {!part && parts.size ? <p className="text-compact text-ink-muted">Pick a part to check its source.</p> : <>
+        {(original || part?.edited) && <p className="text-compact font-semibold">Source of the original reading</p>}
+        <Citations hits={hits} mark={mark} />
+      </>}
+      {part && <Button variant="ghost" className="self-start" onClick={() => pick(value.id)}>Back to whole value</Button>}
+      {!history && cells && !tableCellReview(value).wholeValue &&
+        <p className="text-secondary">Undo the cell decisions before deciding on the whole value.</p>}
+    </>
+    return focus ? (
+      <ReviewFocus {...common} current={row} part={part} article={article} queue={queue} valuesLeft={page.remaining}
+        recordLabel={item?.record?.label ?? 'Document'} sameSnapshot blocked={none}
+        order={{ priority, onToggle: () => prioritize(!priority) }} headingRef={heading}
+        onNext={next} onPrevious={previous} onGo={go}>{detail}</ReviewFocus>
+    ) : (
+      <ReviewRow {...common} {...labels} row={row} pinned={pinned} selected={chosen} saved={history}
+        onSelect={() => pick(row.key)}>{detail}</ReviewRow>
+    )
+  }
+  const running = job.state === 'running' || job.state === 'queued'
+  const status: StatusLine = {
+    mark: history ? 'saved' : job.state === 'complete' ? 'completed' : running ? 'spinner' : job.state === 'failed' ? 'failed' : 'incomplete',
+    word: 'Results ' + page.version, rest: 'Decisions ' + page.revision,
+    onLatest: history ? () => open({}) : undefined,
+  }
+  const finalize = !blocked && !page.finalized && !page.remaining && ['complete', 'stopped'].includes(job.state)
+  const focused = focus && item && [...model.document, ...model.records.flatMap(record => record.rows)].find(row => row.key === active?.id)
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" onKeyDown={keyboard}>
+      <ResultsHeader status={status} counts={model.counts} running={running && !history} reviewSaved={page.finalized}
+        hasParts={queue.some(item => item.ownerKey !== item.key)}
+        readOnlyNote={history ? 'Read-only' : undefined} chips={!focused && !!values.length} filter={filter} onFilter={setFilter}
+        detailsOpen={details} onDetails={() => setDetails(!details)} onShowDetails={() => setDetails(true)}
+        actions={{
+          list: !!focused,
+          oneByOne: !focused && !history && queue.length ? { disabled: busy || (editing ? 'Finish editing first.' : null) } : null,
+          saveReview: finalize && !editing ? 'Finalize review' : null,
+        }}
+        onList={() => setFocus(false)} onSaveReview={() => void save()}
+        onOneByOne={() => { go(item?.key ?? nextToCheck(queue, null) ?? queue[0].key); setFocus(true) }} />
+      <div aria-label="Review values" role="region" className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-2 text-secondary text-ink">
+        {details && <form className="mb-2 flex flex-wrap items-end gap-2 rounded-md border border-line bg-surface p-3" onSubmit={event => {
+          event.preventDefault()
+          const fields = new FormData(event.currentTarget)
+          open({ version: Number(fields.get('version')), revision: fields.get('revision') ? Number(fields.get('revision')) : undefined })
+        }}>
+          <label className="flex min-w-0 flex-1 flex-col gap-1">Results<input className={field} name="version" type="number" defaultValue={page.version} min={1} max={job.version} required /></label>
+          <label className="flex min-w-0 flex-1 flex-col gap-1">Decisions<input className={field} name="revision" type="number" min={0} placeholder="Latest" /></label>
+          <Button type="submit" disabled={!!busy}>Open read-only</Button>
+        </form>}
+        {focused ? render(focused, false) : !values.length && job.state !== 'complete' ?
+          <p>No values saved yet.</p> :
+          <ReviewList article={article} model={model} finding={false} filter={filter}
+            selectedKey={active?.id ?? null} linkedKeys={none} selection={selection} renderRow={render}
+            isOpen={record => !closed.has(record.key!)}
+            onToggle={record => {
+              const next = new Set(closed)
+              if (!next.delete(record.key!)) next.add(record.key!)
+              collapse(next)
+            }} />}
       </div>
     </div>
-  </>
+  )
 }

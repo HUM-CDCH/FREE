@@ -1,7 +1,8 @@
-import type { DurablePage, EvidenceLink } from 'extraction/durable-types'
+import type { EvidenceLink } from 'extraction/durable-types'
+import type { DurableExportValue } from 'extraction-result-export'
 import type { SchemaNode } from 'extraction/schema'
 
-export type ReviewEvidenceLink = EvidenceLink & { readonly occurrenceIds?: readonly string[] }
+export type ReviewEvidenceLink = EvidenceLink & { readonly occurrenceIds?: readonly string[]; readonly page?: number }
 
 /** A field's name as the researcher reads it in Results and on a mark: `site_name` and `siteName` as "site name" (its
  *  element capitalises the first letter). The Template keeps the name as written. */
@@ -39,7 +40,7 @@ export function reviewedValueSummary(node: SchemaNode | null, value: unknown): s
 }
 
 /** The whole value's Evidence: an edit uses only its own correction Evidence. */
-export function valueEvidenceLink(value: DurablePage['values'][number]): ReviewEvidenceLink | null {
+export function valueEvidenceLink(value: Pick<DurableExportValue, 'path' | 'editedCells' | 'correction'> & { links: readonly EvidenceLink[] }): ReviewEvidenceLink | null {
   const decision = value.correction?.decision
   // A passage that printed a cell the researcher edited is not the reviewed value's Evidence.
   const edited = new Set(value.editedCells?.map(edit => JSON.stringify(edit.path)))

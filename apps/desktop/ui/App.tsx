@@ -13,16 +13,12 @@ import Connections, { providers } from './Connections.tsx'
 import Archive, { showModal, type Status } from './Archive.tsx'
 import Pdf from './Pdf.tsx'
 import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, explain, type Work } from './session.ts'
+import { Session, useSession, jobStatus, explain, type Work } from './session.ts'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { Button, ModalDialog } from '../../studio/src/ui'
 import Shell from './Shell.tsx'
 import Project from './Project.tsx'
 import './style.css'
-
-const states = { queued: 'In coda', running: 'In corso', interrupted: 'Interrotta', complete: 'Completata', failed: 'Errore', stopped: 'Fermata', paused: 'In pausa' }
-const stateOf = (job: JobSummary) => job.intent === 'PAUSE' && job.state === 'queued' ? 'In pausa' :
-  job.state === 'running' && job.intent !== 'RUN' ? 'Salvataggio…' : states[job.state]
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const { busy, error, notice } = useSession()
@@ -130,8 +126,8 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
   }
   const approve = (id: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
     j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0) ?
-    <button onClick={() => work('Approvazione…', () => call('approveSchema', { id }))}>Approva schema</button> :
-    <small>Prova questa bozza su un PDF per poterla approvare.</small>
+    <Button size="sm" onClick={() => work('Approving…', () => call('approveSchema', { id }))}>Approve template</Button> :
+    <small>Try this draft on a PDF before approving it.</small>
   const unavailable = (id: string) => jobs.some(j => j.inputs.sourceRevisionId === id && !['complete','stopped'].includes(j.state))
   const blocked = !source || unavailable(source.id)
   function reprocess(id: string, useOcr: boolean) {
@@ -167,7 +163,7 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
             className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-control px-2 py-3 text-left text-compact text-ink hover:bg-surface-muted"
             disabled={!!busy} onClick={() => selectJob(j)}>
             <span className="min-w-0 flex-1 truncate font-semibold" title={j.inputs.sourceName}>{j.inputs.sourceName}</span>
-            <span className="text-ink-muted">{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {entries.length - i} · {j.inputs.mode === 'sample' && 'Trial · '}{stateOf(j)}</span>
+            <span className="text-ink-muted">{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {entries.length - i} · {j.inputs.mode === 'sample' && 'Trial · '}<span className="capitalize">{jobStatus(j).toLowerCase()}</span></span>
           </button>)}
           {!entries.length && <p className="py-4 text-center text-compact text-ink-muted">No extractions yet.</p>}
         </nav>
@@ -212,19 +208,25 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, c
         {sources.length > 1 && schema?.approved && <button disabled={!!busy || !target || sources.some(s => unavailable(s.id))} onClick={() => admit('batch')}>Estrai tutti i PDF ({sources.length})</button>}
           </section>
           </div>}
-          results={job ? <div className="local-controls flex h-full flex-col">
-        <div className="job-info">
-          <div className="row"><h3>{stateOf(job)}</h3><small>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</small></div>
-          <small>{job.inputs.target.model} · {job.inputs.target.baseUrl}</small>
-          {job.error && <p className="warning">{explain(job.error)}</p>}
-          <div className="actions">
-            {['running','queued'].includes(job.state) && job.intent === 'RUN' && <button onClick={() => work('Pausa…', () => call('control', { id: job.id, intent: 'PAUSE' }))}>Pausa</button>}
-            {(['paused','failed','interrupted'].includes(job.state) || job.state === 'queued' && job.intent === 'PAUSE') && <button onClick={() => resume(job)}>Riprendi</button>}
-            {!['complete','stopped'].includes(job.state) && job.intent !== 'STOP' && <button className="danger" onClick={() => setStop(true)}>Stop</button>}
-            {jobSchema && !jobSchema.approved && job.state === 'complete' && approve(jobSchema.id)}
-          </div>
-        </div>
-        <Review key={job.id} job={job} mark={reveal}/>
+          results={job ? <div className="flex h-full min-h-0 flex-col">
+            <section aria-label="Extraction" className="max-h-[36%] shrink-0 overflow-y-auto border-b border-line px-3.5 py-2 text-compact text-ink-muted">
+              <div className="flex items-center justify-between gap-2">
+                <strong className="capitalize text-ink">{jobStatus(job).toLowerCase()}</strong>
+                <span>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</span>
+              </div>
+              <p className="truncate" title={job.inputs.target.baseUrl}>{job.inputs.target.model} · {job.inputs.target.baseUrl}</p>
+              {job.error && <p className="text-danger">{explain(job.error)}</p>}
+              <div className="mt-1 flex flex-wrap items-center gap-1 empty:hidden">
+                {['running','queued'].includes(job.state) && job.intent === 'RUN' &&
+                  <Button size="sm" onClick={() => work('Pausing…', () => call('control', { id: job.id, intent: 'PAUSE' }))}>Pause</Button>}
+                {(['paused','failed','interrupted'].includes(job.state) || job.state === 'queued' && job.intent === 'PAUSE') &&
+                  <Button size="sm" onClick={() => resume(job)}>Resume</Button>}
+                {!['complete','stopped'].includes(job.state) && job.intent !== 'STOP' &&
+                  <Button size="sm" variant="outline-danger" onClick={() => setStop(true)}>Stop</Button>}
+                {jobSchema && !jobSchema.approved && job.state === 'complete' && approve(jobSchema.id)}
+              </div>
+            </section>
+            <div className="flex min-h-0 flex-1 flex-col"><Review key={job.id} job={job} mark={reveal}/></div>
           </div> : <p className="p-4 text-secondary text-ink-muted">No results yet.</p>}
           history={runs(jobs.filter(j => j.documentId === source?.documentId))}
           actions={schema && schema.id !== latest?.inputs.schemaRevisionId && (

@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { WorkspaceState } from '../src/workspace.ts'
+import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 const errors: Record<string, string> = {
   download_busy: 'Un download è già in corso. Controlla «Modelli PDF».',
@@ -38,3 +38,14 @@ export const Session = createContext<{
   data: WorkspaceState; work: Work; busy: string; error: string; notice: string; connect: () => void
 }>(null!)
 export const useSession = () => useContext(Session)
+
+const states = {
+  queued: 'QUEUED', running: 'RUNNING', interrupted: 'INTERRUPTED',
+  paused: 'PAUSED', stopped: 'STOPPED', complete: 'COMPLETED', failed: 'FAILED',
+} as const
+
+export function jobStatus({ state, intent }: JobSummary) {
+  if (state === 'running' && intent !== 'RUN') return intent === 'PAUSE' ? 'PAUSING' : 'STOPPING'
+  if (state === 'queued' && intent !== 'RUN') return intent === 'PAUSE' ? 'PAUSED' : 'STOPPED'
+  return states[state]
+}
