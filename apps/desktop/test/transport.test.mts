@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
 import { probe } from '../src/probe.ts'
 import {
+  classifyHttp4xxError,
   complete,
   createCodexAuthController,
   isAllowedCodexLoginUrl,
@@ -1555,4 +1556,127 @@ test('complete invokes beforeRetry before any 400/422 fallback retry and aborts 
   )
   assert.equal(bodies.length, 1, 'probe MUST NOT retry with obsolete rotated credential')
   resetTransportCapabilityCaches()
+})
+
+test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backticks, $ref, required) from genuine top-level format refusals', async (t) => {
+  const mkErr = (message: string, param = 'response_format') =>
+    JSON.stringify({ error: { param, message } })
+
+  // Schema-keyword refusals MUST return null (never prompt-only fallback or cache).
+  for (const message of [
+    'json_schema does not support required',
+    'json_schema does not support $ref',
+    'json_schema does not support $defs',
+    'json_schema does not support `enum`',
+    "json_schema does not support 'enum'",
+    'json_schema does not support "pattern"',
+    'json_schema does not support `format`',
+    '$ref is not supported in strict schema',
+    '`$defs` is not allowed',
+    'Unsupported format: date-time',
+  ]) {
+    assert.equal(classifyHttp4xxError(mkErr(message)), null, `expected null for: ${message}`)
+  }
+
+  // Genuine top-level structured-output refusals MUST return 'structured_output'.
+  for (const message of [
+    'Unsupported format: json_schema',
+    "Unsupported format: 'json_schema'",
+    'Unsupported format: `json_schema`',
+    'Unsupported format: json_object',
+    'json_schema format is not supported',
+    'This endpoint does not support format json_schema',
+    'Unsupported parameter: response_format json_schema',
+  ]) {
+    assert.equal(classifyHttp4xxError(mkErr(message)), 'structured_output', `expected structured_output for: ${message}`)
+  }
+
+  // End-to-end HTTP complete() confirms "Unsupported format: json_schema" falls back cleanly to prompt-only.
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if (body.response_format) {
+      return new Response(mkErr('Unsupported format: json_schema'), { status: 400 })
+    }
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: text }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  const cfg = {
+    ...config,
+    providerId: 'openai' as const,
+    id: 'unsupported-format-fallback-model',
+    baseUrl: 'https://api.openai.com/v1',
+  }
+  const out = await complete(cfg, request)
+  assert.equal(out.text, text)
+  assert.equal(bodies.length, 2)
+  assert.ok(bodies[0]!.response_format)
+  assert.equal(bodies[1]!.response_format, undefined)
+  resetTransportCapabilityCaches()
+})
+
+test('codex transport invokes pre-dispatch verification before thread/start and turn/start and aborts cleanly when revoked', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-predispatch-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const logFile = join(dir, 'methods.log')
+  const scriptFile = join(dir, 'fake-codex.mjs')
+  writeFileSync(
+    scriptFile,
+    `
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const logPath = process.argv[2]
+const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n')
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line)
+  appendFileSync(logPath, msg.method + '\\n')
+  if (msg.method === 'initialize') send({ id: msg.id, result: {} })
+  else if (msg.method === 'config/read') send({ id: msg.id, result: { config: { model_provider: 'openai', cli_auth_credentials_store: 'keyring', mcp_servers: {} } } })
+  else if (msg.method === 'account/read') send({ id: msg.id, result: { account: { type: 'chatgpt' } } })
+  else if (msg.method === 'thread/start') send({ id: msg.id, result: { model: 'gpt-5', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false }, thread: { id: 'th-1', ephemeral: true, modelProvider: 'openai' } } })
+  else if (msg.method === 'turn/start') {
+    send({ id: msg.id, result: { turn: { id: 'tu-1' } } })
+    send({ method: 'item/completed', params: { threadId: 'th-1', turnId: 'tu-1', item: { type: 'agentMessage', text: '{"title":"Atlante"}' } } })
+    send({ method: 'thread/tokenUsage/updated', params: { threadId: 'th-1', turnId: 'tu-1', tokenUsage: { total: { inputTokens: 100, outputTokens: 20 } } } })
+    send({ method: 'turn/completed', params: { threadId: 'th-1', turnId: 'tu-1', turn: { id: 'tu-1', status: 'completed' } } })
+  }
+}
+`,
+  )
+
+  const codexCfg = { ...cli, id: 'gpt-5' }
+
+  // 1. Revoke right before thread/start (2nd verification call: 1=pre-spawn, 2=pre-thread/start).
+  writeFileSync(logFile, '')
+  let checks = 0
+  await assert.rejects(
+    complete(codexCfg, request, AbortSignal.timeout(9000), [process.execPath, scriptFile, logFile], async () => {
+      checks++
+      if (checks === 2) throw Error('connection_changed')
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  const methodsBeforeThread = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+  assert.ok(methodsBeforeThread.includes('account/read'))
+  assert.equal(methodsBeforeThread.includes('thread/start'), false, 'revoked Codex MUST NOT receive thread/start')
+  assert.equal(methodsBeforeThread.includes('turn/start'), false, 'revoked Codex MUST NOT receive turn/start')
+
+  // 2. Revoke right before turn/start (3rd verification call: 1=pre-spawn, 2=pre-thread/start, 3=pre-turn/start).
+  writeFileSync(logFile, '')
+  checks = 0
+  await assert.rejects(
+    complete(codexCfg, request, AbortSignal.timeout(9000), [process.execPath, scriptFile, logFile], async () => {
+      checks++
+      if (checks === 3) throw Error('connection_changed')
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  const methodsBeforeTurn = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+  assert.ok(methodsBeforeTurn.includes('thread/start'))
+  assert.equal(methodsBeforeTurn.includes('turn/start'), false, 'revoked Codex MUST NOT receive turn/start with document content')
 })

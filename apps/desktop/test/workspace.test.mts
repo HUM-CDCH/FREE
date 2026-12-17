@@ -2077,3 +2077,72 @@ test('Workspace proposeCorrections drops un-saveable whole-table proposals while
   })
   assert.equal(saved.values.find((v: any) => v.id === tableValue.id)?.correction?.decision.action, 'REJECTED')
 })
+
+test('Workspace direct resume rejects with connection_changed when extract assignment changed unless explicitly confirmed', async (t) => {
+  const { q, call, engine, projectId, request, target, schemaId } = await project(t)
+  const targetB = await call('addConnection', {
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:19999/v1',
+    model: 'local-b',
+  })
+
+  const { id } = q.admit('resume-confirm-check', {
+    ...request,
+    projectId,
+    schemaRevisionId: schemaId,
+    sourceRevisionId: request.sourceIds[0],
+    strategy: 'ARTICLE',
+    generation: 'gen',
+    selectionId: 'sel-a',
+    model: target.model,
+  })
+  await call('control', { id, intent: 'PAUSE' })
+  assert.equal(q.get(id).state, 'paused')
+
+  // Reassign extract role from provider A to local B.
+  await call('assign', { extract: targetB.id })
+
+  // 1. Direct resume without replacement target and without confirmedOriginalTarget MUST fail closed!
+  await assert.rejects(
+    call('resume', { id, confirmedUnknown: false }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(q.get(id).state, 'paused')
+
+  // 2. Passing both target and confirmedOriginalTarget is rejected as invalid_request.
+  await assert.rejects(
+    call('resume', { id, confirmedUnknown: false, target: targetB, confirmedOriginalTarget: true }),
+    /invalid_request/,
+  )
+  assert.equal(q.get(id).state, 'paused')
+
+  // 3. Explicit confirmedOriginalTarget: true allows keeping original active target A.
+  await call('resume', { id, confirmedUnknown: false, confirmedOriginalTarget: true })
+  assert.equal(q.get(id).inputs.target.id, target.id)
+  await call('control', { id, intent: 'STOP' })
+  await engine.idle()
+
+  // 4. Forgetting original target A blocks even confirmedOriginalTarget: true!
+  const { id: id2 } = q.admit('resume-forgotten-check', {
+    ...request,
+    projectId,
+    schemaRevisionId: schemaId,
+    sourceRevisionId: request.sourceIds[0],
+    strategy: 'ARTICLE',
+    generation: 'gen',
+    selectionId: 'sel-a2',
+    model: target.model,
+  })
+  await call('control', { id: id2, intent: 'PAUSE' })
+  await call('forget', { id: target.id })
+  await assert.rejects(
+    call('resume', { id: id2, confirmedUnknown: false, confirmedOriginalTarget: true }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(q.get(id2).state, 'paused')
+
+  // 5. Switching to currently assigned replacement target B succeeds cleanly.
+  await call('resume', { id: id2, confirmedUnknown: false, target: targetB })
+  assert.equal(q.get(id2).inputs.target.id, targetB.id)
+  await engine.idle()
+})

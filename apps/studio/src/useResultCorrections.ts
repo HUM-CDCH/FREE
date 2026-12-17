@@ -40,6 +40,10 @@ export type ResultCorrections = {
   discard(): void
   /** Stops a proposal being asked for. */
   stop(): void
+  /** Waits for any in-flight correction save batch to complete, rejecting if any correction failed to save. */
+  flush?(): Promise<void>
+  /** True while a correction save batch is currently committing to persistence. */
+  hasPending?(): boolean
   /** Results shows a result a message can change (ADR 0035). */
   readonly available?: boolean
   /** The exact Extraction and snapshot currently targeted by Results (null when none/read-only). */
@@ -90,6 +94,7 @@ export function useResultCorrections({ target, document: activeDocument, say, on
   const activeTargetKeyRef = useRef(targetKey)
   const requestSeqRef = useRef(0)
   const abortRef = useRef<{ controller: AbortController; operationId: string; seq: number; targetKey: string } | null>(null)
+  const savingBatchRef = useRef<Promise<{ failed: string[]; total: number; saved: number }> | null>(null)
   useEffect(() => () => {
     requestSeqRef.current += 1
     abortRef.current?.controller.abort()
@@ -172,7 +177,7 @@ export function useResultCorrections({ target, document: activeDocument, say, on
   }, [onTemplateChange, say, target])
 
   const save = useCallback(async () => {
-    if (!pending || busy || !target) return
+    if (!pending || busy || savingBatchRef.current || !target) return
     const { proposal } = pending
     if (
       proposal.extractionId !== target.extractionId ||
@@ -184,34 +189,56 @@ export function useResultCorrections({ target, document: activeDocument, say, on
     const originDocument = documentRef.current
     const sayOrigin = (text: string) => (originDocument === undefined ? say(text) : say(text, originDocument))
     setBusy('saving')
-    const failed: string[] = []
-    for (const correction of proposal.corrections) {
-      try {
-        const activeTransport = transportRef.current
-        if (activeTransport) {
-          await activeTransport.saveValue(proposal, correction)
-        } else {
-          await durableRequest(`${durableRoot(proposal.extractionId)}/values/${encodeURIComponent(correction.valueId)}`, {
-            expectedRevision: correction.expectedRevision,
-            snapshotVersion: proposal.snapshotVersion,
-            action: correction.action,
-            ...(correction.action === 'EDITED' ? { value: correction.value } : {}),
-            evidence: [],
-            included: true,
-          })
+    const run = (async () => {
+      const failed: string[] = []
+      for (const correction of proposal.corrections) {
+        try {
+          const activeTransport = transportRef.current
+          if (activeTransport) {
+            await activeTransport.saveValue(proposal, correction)
+          } else {
+            await durableRequest(`${durableRoot(proposal.extractionId)}/values/${encodeURIComponent(correction.valueId)}`, {
+              expectedRevision: correction.expectedRevision,
+              snapshotVersion: proposal.snapshotVersion,
+              action: correction.action,
+              ...(correction.action === 'EDITED' ? { value: correction.value } : {}),
+              evidence: [],
+              included: true,
+            })
+          }
+        } catch (err) {
+          failed.push(`${correction.label}: ${err instanceof Error ? err.message : 'not saved'}`)
         }
-      } catch (err) {
-        failed.push(`${correction.label}: ${err instanceof Error ? err.message : 'not saved'}`)
       }
+      const saved = proposal.corrections.length - failed.length
+      setBusy(null)
+      setPending(null)
+      if (saved > 0) onSaved()
+      sayOrigin(failed.length === 0
+        ? `Saved ${saved === 1 ? 'the change' : `${saved} changes`} to the results.`
+        : `Saved ${saved} of ${proposal.corrections.length} changes. Not saved: ${failed.join(' ')}`)
+      return { failed, total: proposal.corrections.length, saved }
+    })()
+    savingBatchRef.current = run
+    try {
+      await run
+    } finally {
+      if (savingBatchRef.current === run) savingBatchRef.current = null
     }
-    const saved = proposal.corrections.length - failed.length
-    setBusy(null)
-    setPending(null)
-    if (saved > 0) onSaved()
-    sayOrigin(failed.length === 0
-      ? `Saved ${saved === 1 ? 'the change' : `${saved} changes`} to the results.`
-      : `Saved ${saved} of ${proposal.corrections.length} changes. Not saved: ${failed.join(' ')}`)
   }, [busy, onSaved, pending, say, target])
+
+  const flush = useCallback(async () => {
+    const inflight = savingBatchRef.current
+    if (!inflight) return
+    const result = await inflight
+    if (result.failed.length > 0) {
+      throw new Error(
+        `Saved ${result.saved} of ${result.total} result corrections. Not saved: ${result.failed.join(' ')}`,
+      )
+    }
+  }, [])
+
+  const hasPending = useCallback(() => savingBatchRef.current !== null, [])
 
   const discard = useCallback(() => { setPending(null) }, [])
   const dismissRerun = useCallback(() => { setRerun(null) }, [])
@@ -229,5 +256,5 @@ export function useResultCorrections({ target, document: activeDocument, say, on
     running.controller.abort()
   }, [])
 
-  return { pending, busy, propose, save, discard, stop, available: target !== null, target, rerun, dismissRerun }
+  return { pending, busy, propose, save, discard, stop, flush, hasPending, available: target !== null, target, rerun, dismissRerun }
 }

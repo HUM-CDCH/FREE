@@ -750,8 +750,24 @@ export class Workspace {
         return engine.control(p.id, p.intent)
       }
       case 'resume': {
-        const p = byId.extend({ confirmedUnknown: z.boolean(), target: pinnedTarget.optional() }).parse(params)
-        if (p.target) this.consent(p.target)
+        const p = byId.extend({
+          confirmedUnknown: z.boolean(),
+          target: pinnedTarget.optional(),
+          confirmedOriginalTarget: z.boolean().optional(),
+        }).parse(params)
+        if (p.target && p.confirmedOriginalTarget) throw Error('invalid_request')
+        if (p.target) {
+          this.consent(p.target)
+        } else {
+          const job = this.q.get(p.id)
+          const currentExtract = connections.current('extract')
+          if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
+            if (p.confirmedOriginalTarget !== true) throw Error('connection_changed')
+            if (!connections.list().some(t => isDeepStrictEqual(t, job.inputs.target))) {
+              throw Error('connection_changed')
+            }
+          }
+        }
         return engine.resume(p.id, p.confirmedUnknown, p.target)
       }
       case 'decide': {

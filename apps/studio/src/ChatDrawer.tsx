@@ -14,6 +14,8 @@ export type ChatDrawerProps = {
   /** Sticky controls between the conversation and the composer, e.g. the proposal's Apply / Discard bar. */
   bar?: ReactNode
   composer: ReactNode
+  /** Inline validation alert displayed beside the composer (e.g. message exceeds length limit). */
+  composerError?: ReactNode
   /** The conversation's scroll container, for keeping the newest message in view. */
   bodyRef?: RefObject<HTMLDivElement | null>
   children: ReactNode
@@ -26,7 +28,7 @@ export type ChatDrawerProps = {
 
 /** The rail's conversation: a composer line at rest; sending opens a drawer of 40% of the rail with the conversation,
  *  a header and a collapse chevron. Collapsing hides, never discards. */
-export default function ChatDrawer({ open, onCollapse, onExpand, title, label, dot, actions, bar, composer, bodyRef, children, fill = false }: ChatDrawerProps) {
+export default function ChatDrawer({ open, onCollapse, onExpand, title, label, dot, actions, bar, composer, composerError, bodyRef, children, fill = false }: ChatDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null)
   const prevClientHeightRef = useRef<number | null>(null)
 
@@ -82,7 +84,7 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
         <div ref={bodyRef} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-3.5 py-4 [mask-image:linear-gradient(to_bottom,transparent,black_1rem)]">{children}</div>
         {bar}
         {/* A step card can carry the composer itself (its way past the step); the drawer then draws none. */}
-        {composer != null && <ChatComposer>{composer}</ChatComposer>}
+        {composer != null && <ChatComposer error={composerError}>{composer}</ChatComposer>}
       </section>
     )
   return (
@@ -104,7 +106,7 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
           {bar}
         </section>
       )}
-      <ChatComposer label={open ? undefined : label} leading={!open && dot && (
+      <ChatComposer label={open ? undefined : label} error={composerError} leading={!open && dot && (
         <button type="button" aria-label={dot.title} title={dot.title}
           className="mb-1.5 grid size-6 shrink-0 cursor-pointer place-items-center rounded-full outline-none hover:bg-surface" onClick={onExpand}>
           <span aria-hidden="true" className="size-2 rounded-full bg-accent" />
@@ -116,7 +118,7 @@ export default function ChatDrawer({ open, onCollapse, onExpand, title, label, d
 
 /** The composer row beneath a conversation; outside a drawer it carries the drawer's top edge and ground itself.
  *  The box is the same size in and out of the drawer, so the chat keeps its size once a schema exists. */
-export function ChatComposer({ standalone = false, label, leading, children }: { standalone?: boolean; label?: ReactNode; leading?: ReactNode; children: ReactNode }) {
+export function ChatComposer({ standalone = false, label, leading, error, children }: { standalone?: boolean; label?: ReactNode; leading?: ReactNode; error?: ReactNode; children: ReactNode }) {
   return (
     <div className={`flex shrink-0 flex-col gap-1.5 px-3.5 pb-5 pt-3 ${standalone ? 'border-t border-line bg-surface-muted' : ''}`}>
       {label}
@@ -126,6 +128,7 @@ export function ChatComposer({ standalone = false, label, leading, children }: {
           <div className="chat-composer flex min-w-0 flex-1 items-end gap-2 rounded-[18px] border border-accent/50 bg-surface pl-4 pr-2 py-2 shadow-control focus-within:border-accent">{children}</div>
         </div>
       ) : leading}
+      {error}
     </div>
   )
 }
@@ -134,11 +137,12 @@ const STICKY_THRESHOLD_PX = 24
 
 /** Enter follows the same path as the send button. Shift+Enter and IME input stay in the field. */
 export function MessageComposer({
-  value, onChange, onSend, onStop, sendLabel = 'Send', stopLabel = 'Stop template edit request', ...input
+  value, onChange, onSend, onStop, sendDisabled = false, sendLabel = 'Send', stopLabel = 'Stop template edit request', ...input
 }: Omit<AutoResizeTextareaProps, 'onChange'> & {
   onChange: (value: string) => void
   onSend?: () => void
   onStop?: () => void
+  sendDisabled?: boolean
   sendLabel?: string
   stopLabel?: string
 }) {
@@ -151,7 +155,7 @@ export function MessageComposer({
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
             event.preventDefault()
-            onSend?.()
+            if (!sendDisabled && !input.disabled) onSend?.()
           }
         }} />
       {onStop ? (
@@ -159,7 +163,7 @@ export function MessageComposer({
           onClick={onStop} title="Stop and edit the message" aria-label={stopLabel}><StopGlyph /></button>
       ) : (
         <button type="button" className={`${button} bg-accent disabled:opacity-40`} title={sendLabel}
-          aria-label={sendLabel} disabled={input.disabled || !value.trim() || !onSend} onClick={onSend}><SendGlyph /></button>
+          aria-label={sendLabel} disabled={input.disabled || sendDisabled || !value.trim() || !onSend} onClick={onSend}><SendGlyph /></button>
       )}
     </>
   )

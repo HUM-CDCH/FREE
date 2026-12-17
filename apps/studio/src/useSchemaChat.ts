@@ -185,6 +185,8 @@ export type SchemaChat = {
   clearConversation(): Promise<void>
   /** Drains all queued and in-flight persistent project-chat writes; rejects if a retryable write fails. */
   flush?: () => Promise<void>
+  /** True while project-chat appends, deletes, or retryable errors remain pending. */
+  hasPending?: () => boolean
 }
 
 /**
@@ -192,12 +194,14 @@ export type SchemaChat = {
  * instructions conversation before the first schema, the edit chat after it, its proposal review, and the recovery of
  * requests a reload left running.
  */
-export function useSchemaChat({ schema, sourceRepresentationId, scope = null, transport }: {
+export function useSchemaChat({ schema, sourceRepresentationId, scope = null, transport, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: {
   schema: SchemaEditorController
   sourceRepresentationId?: string
   /** Kept with this Project Context, read back when the chat opens again; without it the chat lasts as long as the page. */
   scope?: ChatScope | null
   transport?: SchemaChatTransport
+  /** Maximum characters accepted for a user message before sending (defaults to PROJECT_CHAT_TEXT_LIMIT). */
+  maxMessageLength?: number
 }): SchemaChat {
   const transportRef = useRef(transport)
   useEffect(() => {
@@ -430,9 +434,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     where?: ChatWhere | null,
     correctionTarget?: CorrectionTarget | null,
   ) {
-    if (!text.trim() || loading || pending) return
-    setDrawerOpen(true)
     const userMsg = text.trim()
+    if (!userMsg || loading || pending) return
+    if (!direct && userMsg.length > maxMessageLength) return
+    setDrawerOpen(true)
     const originalDocument = documentRef.current
     const originalSourceRepresentationId = sourceRepresentationRef.current
     const originalSourceDocumentId = originalDocument?.sourceDocumentId ?? null
@@ -654,7 +659,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const fromDraft = message === undefined
     const text = (message ?? instructions.draft).trim()
     const projectContextId = schema.operationScope()?.projectContextId
-    if (!text || asking !== null) return
+    if (!text || asking !== null || text.length > maxMessageLength) return
     if (fromDraft) instructions.setDraft('')
     if (!projectContextId || !sourceRepresentationId) {
       instructions.add(text)
@@ -778,6 +783,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     recovery,
     unsaved: log.unsaved,
     flush: log.flush,
+    hasPending: log.hasPending,
     clearConversation,
     drawerOpen,
     setDrawerOpen,

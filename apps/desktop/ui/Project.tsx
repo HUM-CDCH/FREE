@@ -34,6 +34,12 @@ import {
   type DesktopWorkspaceState,
 } from './session.ts'
 
+export type ProjectNavLocation = {
+  projectId: string
+  documentId: string
+  navGen: number
+}
+
 type Props = {
   data: DesktopWorkspaceState
   projectId: string
@@ -43,8 +49,10 @@ type Props = {
   selectedSchemaId?: string | null
   onSelectSchema?: (extractionSchemaId: string | null) => void
   openDocument: (documentId: string) => void
+  /** Reads the live navigation location so async template creation never overrides newer navigation. */
+  getNavLocation?: () => ProjectNavLocation
   /** Opens a template in a document's Template editor. */
-  onOpenTemplate: (extractionSchemaId: string) => void
+  onOpenTemplate: (extractionSchemaId: string, origin?: ProjectNavLocation) => void
   /** Admits a post-approval batch extraction over the pending project PDFs. */
   onRunBatch: (schemaRevisionId: string, sourceRevisionIds: readonly string[]) => Promise<void>
   onHome: () => void
@@ -138,8 +146,17 @@ export function projectSummaryForTemplate(
         && (job.state === 'complete' || (job.state === 'stopped' && job.version > 0 && Boolean(job.reviewed))),
     )
     if (templateDone) {
-      extractedSourceDocumentCount += 1
-      if (templateDone.reviewed) reviewedSourceDocumentCount += 1
+      // Match chatGuide's review queue: an unreviewed single extraction from a superseded revision of
+      // the template must be re-run rather than counted as a pending trial review (which would suppress
+      // the current revision's pilot picker).
+      const staleUnreviewedSingle =
+        templateDone.inputs.mode === 'single'
+        && !templateDone.reviewed
+        && templateDone.inputs.schemaRevisionId !== currentSchemaRevisionId
+      if (!staleUnreviewedSingle) {
+        extractedSourceDocumentCount += 1
+        if (templateDone.reviewed) reviewedSourceDocumentCount += 1
+      }
     }
   }
   let phase: ProjectSummary['phase'] = baseSummary.phase
@@ -315,9 +332,20 @@ function fallbackSchemaSummaries(
 }
 
 export default function Project({
-  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, openDocument, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
+  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, openDocument, getNavLocation, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
 }: Props) {
   const { work, refresh, connect } = useSession()
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  const isStillOnProjectOverview = (origin: ProjectNavLocation | undefined): boolean => {
+    if (!mountedRef.current) return false
+    if (!origin || !getNavLocation) return true
+    const current = getNavLocation()
+    return !origin.documentId && !current.documentId && current.projectId === origin.projectId && current.navGen === origin.navGen
+  }
   const [tab, setTab] = useState<ProjectResource['tab']>('sources')
   const [uncontrolledSchemaId, setUncontrolledSchemaId] = useState<string | null>(null)
   const effectiveSelectedSchemaId = selectedSchemaId !== undefined ? selectedSchemaId : uncontrolledSchemaId
@@ -439,6 +467,7 @@ export default function Project({
     operationScope: () => ({ projectContextId: projectId, extractionSchemaId: null }),
     snapshot: () => ({ draftVersion: 0, extractionSchemaId: null }),
     async confirmDefinition(definition, workbookName) {
+      const origin = getNavLocation?.()
       const created = await createDesktopExtractionSchema({
         projectId,
         name: desktopImportedSchemaName(workbookName),
@@ -446,10 +475,11 @@ export default function Project({
         summary: 'Imported from Excel codebook',
         definition: { ...definition, recordScope: null },
       })
+      refresh?.()
+      if (!isStillOnProjectOverview(origin)) return
       setFetchedSchemas(null)
       selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
-      refresh?.()
     },
   }
 
@@ -458,6 +488,7 @@ export default function Project({
     const trimmedName = newName.trim()
     const trimmedDescription = newDescription.trim() || 'One extracted record.'
     if (!trimmedName || creatingBusy) return
+    const origin = getNavLocation?.()
     setCreatingBusy(true)
     setCreateError(null)
     try {
@@ -468,18 +499,19 @@ export default function Project({
         summary: 'Created blank template',
         definition: { recordDescription: trimmedDescription, schemaNodes: [], recordScope: null },
       })
+      refresh?.()
+      if (!isStillOnProjectOverview(origin)) return
       setCreatingTemplate(false)
       setNewName('')
       setNewDescription('')
       setFetchedSchemas(null)
       selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
-      refresh?.()
-      if (data.sources.length > 0) onOpenTemplate(created.extractionSchemaId)
+      if (data.sources.length > 0) onOpenTemplate(created.extractionSchemaId, origin)
     } catch (error) {
-      setCreateError(explainDesktopError(error))
+      if (mountedRef.current) setCreateError(explainDesktopError(error))
     } finally {
-      setCreatingBusy(false)
+      if (mountedRef.current) setCreatingBusy(false)
     }
   }
 

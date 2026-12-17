@@ -416,25 +416,64 @@ async function checkStringsNoKeyLeak(
   }
 }
 
-async function checkNoKeyLeak(
-  text: string,
-  apiKey?: string,
-  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
-  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
-) {
-  if (!text) return
-  await checkStringsNoKeyLeak([text], apiKey, containsActiveSecret, containsAnySecretIn)
+function collectNodeUserStrings(node: SchemaNode, out: string[]): void {
+  if (node.name) out.push(node.name)
+  if (node.description) out.push(node.description)
+  if (node.children) {
+    for (const child of node.children) collectNodeUserStrings(child, out)
+  }
 }
 
-async function checkValueNoKeyLeak(
-  value: unknown,
-  apiKey?: string,
-  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
-  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
-): Promise<void> {
-  const strings: string[] = []
-  collectStrings(value, strings)
-  await checkStringsNoKeyLeak(strings, apiKey, containsActiveSecret, containsAnySecretIn)
+function collectSchemaUserStrings(schema: SchemaDefinition | null | undefined, out: string[]): void {
+  if (!schema) return
+  if (schema.recordDescription) out.push(schema.recordDescription)
+  for (const node of schema.schemaNodes) collectNodeUserStrings(node, out)
+}
+
+function collectChatInputStrings(
+  text: string,
+  history: ChatHistory,
+  offer: string | null,
+  schema: SchemaDefinition | null | undefined,
+): string[] {
+  const out: string[] = []
+  if (text) out.push(text)
+  for (const entry of history) {
+    if (entry.text) out.push(entry.text)
+  }
+  if (offer) out.push(offer)
+  collectSchemaUserStrings(schema, out)
+  return out
+}
+
+function collectCorrectionUserStrings(
+  instruction: string,
+  history: ChatHistory,
+  loaded: LoadedExtraction,
+): string[] {
+  const out: string[] = []
+  if (instruction) out.push(instruction)
+  for (const entry of history) {
+    if (entry.text) out.push(entry.text)
+  }
+  for (const value of loaded.values) {
+    collectNodeUserStrings(value.node, out)
+    collectStrings(value.modelValue, out)
+    if (value.editedCells) {
+      for (const cell of value.editedCells) collectStrings(cell.value, out)
+    }
+    if (value.correction?.decision && 'value' in value.correction.decision) {
+      collectStrings(value.correction.decision.value, out)
+    }
+    if (value.historicalCorrection?.decision && 'value' in value.historicalCorrection.decision) {
+      collectStrings(value.historicalCorrection.decision.value, out)
+    }
+    for (const ev of value.evidence) {
+      const raw = ev.producer?.raw ?? ev.producer?.location?.raw
+      if (typeof raw === 'string' && raw) out.push(raw)
+    }
+  }
+  return out
 }
 
 function maxOutputTokens(config: ModelConfig, cap: number): number {
@@ -733,13 +772,14 @@ export class SchemaAssistant {
       const effectiveRecordScope: RecordScope | null =
         requestedScope !== undefined ? requestedScope : baseRecordScope
 
-      await checkValueNoKeyLeak([instruction, baseDefinition], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      const genUserStrings = collectChatInputStrings(instruction, [], null, baseDefinition)
+      await checkStringsNoKeyLeak(genUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', undefined, signal)
-      assertNoInlineKeyLeak([instruction, baseDefinition], initialConfig.apiKey)
+      assertNoInlineKeyLeak(genUserStrings, initialConfig.apiKey)
       const verifySchemaAssigned = () => this.assertTargetAssigned('schema', target.id)
       const resolveSchemaConfig = async () => {
         const { config } = await this.loadVerifiedConfig('schema', target.id, signal)
-        assertNoInlineKeyLeak([instruction, baseDefinition], config.apiKey)
+        assertNoInlineKeyLeak(genUserStrings, config.apiKey)
         return config
       }
 
@@ -821,10 +861,11 @@ export class SchemaAssistant {
           })
         : null
 
-      await checkValueNoKeyLeak([message, history, offer, currentSchema], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      const chatUserStrings = collectChatInputStrings(message, history, offer, currentSchema)
+      await checkStringsNoKeyLeak(chatUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       const { target, config } = await this.loadVerifiedConfig('chat', undefined, signal)
-      assertNoInlineKeyLeak([message, history, offer, currentSchema], config.apiKey)
+      assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
       const verifyChatAssigned = () => this.assertTargetAssigned('chat', target.id)
 
       const { intent, focus } = await this.classify(
@@ -859,7 +900,7 @@ export class SchemaAssistant {
       const answer = await this.answerQuestion(
         async () => {
           const { config: fresh } = await this.loadVerifiedConfig('chat', target.id, signal)
-          assertNoInlineKeyLeak([message, history, offer, currentSchema], fresh.apiKey)
+          assertNoInlineKeyLeak(chatUserStrings, fresh.apiKey)
           return fresh
         },
         source,
@@ -900,7 +941,8 @@ export class SchemaAssistant {
         return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
       }
 
-      await checkValueNoKeyLeak([instruction, history, offer, definition], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      const editUserStrings = collectChatInputStrings(instruction, history, offer, definition)
+      await checkStringsNoKeyLeak(editUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       let sourceLoaded = false
       let source: DocumentMarkdown | null = null
@@ -919,7 +961,7 @@ export class SchemaAssistant {
       if (!input.direct) {
         const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
         expectedSchemaTargetId = this.resolveEffectiveTarget('schema').id
-        assertNoInlineKeyLeak([instruction, history, offer, definition], chatConfig.apiKey)
+        assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
         const verifyChatAssigned = () => this.assertTargetAssigned('chat', chatTarget.id)
 
         const question: SchemaChatQuestion = {
@@ -947,7 +989,7 @@ export class SchemaAssistant {
           const answer = await this.answerQuestion(
             async () => {
               const { config: fresh } = await this.loadVerifiedConfig('chat', chatTarget.id, signal)
-              assertNoInlineKeyLeak([instruction, history, offer, definition], fresh.apiKey)
+              assertNoInlineKeyLeak(editUserStrings, fresh.apiKey)
               return fresh
             },
             await loadSource(),
@@ -971,7 +1013,7 @@ export class SchemaAssistant {
       const editSource = await loadSource()
       const verifiedSchemaId = expectedSchemaTargetId ?? preEditSchemaTarget.id
       const { config: schemaConfig } = await this.loadVerifiedConfig('schema', verifiedSchemaId, signal)
-      assertNoInlineKeyLeak([instruction, history, offer, definition], schemaConfig.apiKey)
+      assertNoInlineKeyLeak(editUserStrings, schemaConfig.apiKey)
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
         : NO_EDIT_SOURCE
@@ -1026,10 +1068,11 @@ export class SchemaAssistant {
         view = parsed.data
       }
 
-      await checkValueNoKeyLeak([instruction, history], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      const initialUserStrings = collectChatInputStrings(instruction, history, null, null)
+      await checkStringsNoKeyLeak(initialUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       const { target, config: initialConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
-      assertNoInlineKeyLeak([instruction, history], initialConfig.apiKey)
+      assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
       checkAborted(signal)
       const loaded = await this.deps.loadExtraction(input.extractionId, input.snapshotVersion)
@@ -1037,11 +1080,13 @@ export class SchemaAssistant {
       const guidance = resultCorrectionPrompt(table, { message: instruction, history, view })
       const sourceText = schemaSourceExcerpts(loaded.markdown).text
 
-      // Screen rendered prompt BEFORE verifying/loading the final Chat connection so no async
-      // keychain scan can ever run between loadVerifiedConfig and sending to the provider.
-      await checkNoKeyLeak(guidance, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      // Screen ONLY user/extracted inputs (never static prompt boilerplate) BEFORE verifying/loading
+      // the final Chat connection so dummy local API keys like "test" never false-positive on prompt
+      // prose and no async keychain scan ever runs between loadVerifiedConfig and sending.
+      const correctionUserStrings = collectCorrectionUserStrings(instruction, history, loaded)
+      await checkStringsNoKeyLeak(correctionUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const { config } = await this.loadVerifiedConfig('chat', target.id, signal)
-      assertNoInlineKeyLeak(guidance, config.apiKey)
+      assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)
       const raw = await this.callJson(
         config,
         'result-correction',

@@ -1340,7 +1340,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     view.unmount()
   })
 
-  it('enforces PROJECT_CHAT_TEXT_LIMIT on SchemaInstructionsDrawer and useSchemaInstructions.send() so instructions are never silently truncated (Round 7 MEDIUM #10)', () => {
+  it('enforces PROJECT_CHAT_TEXT_LIMIT on SchemaInstructionsDrawer without native maxLength truncation so oversized pastes alert instead of silently truncating (Round 7 MEDIUM #10 + Round 8 LOW #13)', () => {
     const added: string[] = []
     function DrawerHarness() {
       const instructions = useSchemaInstructions({ onAdd: (item) => added.push(item.text) })
@@ -1348,10 +1348,11 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     }
     const view = render(<DrawerHarness />)
     const input = screen.getByPlaceholderText(/Add a generation instruction/i) as HTMLInputElement
-    expect(input.maxLength).toBe(PROJECT_CHAT_TEXT_LIMIT)
+    // LOW #13: native HTML maxLength MUST NOT be set, otherwise browsers silently truncate pasted text before React sees it.
+    expect(input.getAttribute('maxlength')).toBeNull()
 
-    // Entering > 20,000 characters shows an alert, disables submit, and refuses Enter without clearing or truncating.
-    const oversized = 'a'.repeat(PROJECT_CHAT_TEXT_LIMIT + 500)
+    // Entering/pasting > 20,000 characters shows an alert, disables submit, and refuses Enter without clearing or truncating.
+    const oversized = 'a'.repeat(PROJECT_CHAT_TEXT_LIMIT + 1000)
     fireEvent.change(input, { target: { value: oversized } })
     expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
     const submitBtn = screen.getByRole('button', { name: '↑' })
@@ -1368,5 +1369,84 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     fireEvent.click(submitBtn)
     expect(added).toEqual([exactLimit])
     view.unmount()
+  })
+
+  it('enforces maxMessageLength on the main chat composer (both pre-schema and post-schema, including Desktop 12,000 limit) without clearing or truncating the draft (Round 8 LOW #14)', async () => {
+    const emptySchema = createSchemaEditorController(testSchemaPersistence(), { initialDraft: null })
+    const sentToChat: string[] = []
+    const chatTransport: import('./useSchemaChat').SchemaChatTransport = {
+      chat: vi.fn(async (_ctx, text) => {
+        sentToChat.push(text)
+        return { kind: 'instruction' as const }
+      }),
+      edit: vi.fn(async (_ctx, text) => {
+        sentToChat.push(text)
+        return { status: 'answered' as const, answer: 'OK' }
+      }),
+      cancelOperation: vi.fn(async () => {}),
+    }
+
+    function PreSchemaLimitHarness() {
+      const chat = useSchemaChat({
+        schema: emptySchema,
+        sourceRepresentationId: 'src-rev-1',
+        transport: chatTransport,
+        maxMessageLength: 12_000,
+      })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          onGenerate={vi.fn()}
+          latest={null}
+          onShowView={vi.fn()}
+          maxMessageLength={12_000}
+        />
+      )
+    }
+
+    const preView = render(<PreSchemaLimitHarness />)
+    const preInput = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(preInput.getAttribute('maxlength')).toBeNull()
+    const oversizedDesktop = 'x'.repeat(12_500)
+    fireEvent.change(preInput, { target: { value: oversizedDesktop } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/12,000 characters/)
+    const preSendBtn = screen.getByRole('button', { name: 'Send message' })
+    expect(preSendBtn).toBeDisabled()
+    fireEvent.keyDown(preInput, { key: 'Enter' })
+    expect(sentToChat).toEqual([])
+    expect(preInput.value).toBe(oversizedDesktop)
+    preView.unmount()
+
+    // Post-schema default limit (PROJECT_CHAT_TEXT_LIMIT = 20,000) also blocks oversized input cleanly.
+    const readySchema = schemaWithFields()
+    function PostSchemaLimitHarness() {
+      const chat = useSchemaChat({
+        schema: readySchema,
+        sourceRepresentationId: 'src-rev-1',
+        transport: chatTransport,
+      })
+      return (
+        <RailChat
+          schema={readySchema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const postView = render(<PostSchemaLimitHarness />)
+    const postInput = screen.getByRole('textbox') as HTMLTextAreaElement
+    const oversizedWeb = 'y'.repeat(PROJECT_CHAT_TEXT_LIMIT + 1000)
+    fireEvent.change(postInput, { target: { value: oversizedWeb } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.keyDown(postInput, { key: 'Enter' })
+    expect(sentToChat).toEqual([])
+    expect(postInput.value).toBe(oversizedWeb)
+    postView.unmount()
   })
 })

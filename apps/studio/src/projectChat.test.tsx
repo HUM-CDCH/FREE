@@ -491,4 +491,87 @@ describe('useSchemaChat kept with its project', () => {
     })
     await expect(result.current.flush()).rejects.toThrow('Keyring locked')
   })
+
+  it('deletes a previously dispatched entry removed after a retryable append failure and clears error state (Round 8 MEDIUM #4)', async () => {
+    const removedOnServer: string[] = []
+    let appendAttempts = 0
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async () => {
+        appendAttempts += 1
+        // Ambiguous failure: server may have committed before the ack was lost.
+        throw new Error('Ack lost after commit')
+      }),
+      remove: vi.fn(async (_projectId, entryId) => {
+        removedOnServer.push(entryId)
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // Append fails retryably -> entry 60 is requeued and unsaved becomes true.
+    act(() => {
+      result.current.keep([{ id: id(60), entry: { kind: 'instruction', text: 'Committed before ack drop' } }])
+    })
+    await waitFor(() => expect(result.current.unsaved).toBe(true))
+    expect(appendAttempts).toBe(1)
+
+    // Researcher removes entry 60 AFTER the failure surfaced -> MUST still issue server delete
+    // (never treating a requeued dispatched entry as unsent) AND clear lastWriteErrorRef/unsaved!
+    act(() => {
+      result.current.remove(id(60))
+    })
+    await waitFor(() => expect(removedOnServer).toEqual([id(60)]))
+    await waitFor(() => expect(result.current.unsaved).toBe(false))
+    await expect(result.current.flush()).resolves.toBeUndefined()
+    expect(appendAttempts).toBe(1)
+  })
+
+  it('retries failed instruction deletions across later appends and blocks flush() until the delete succeeds (Round 8 MEDIUM #5)', async () => {
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    const deleted: string[] = []
+    let failDelete = true
+    let deleteAttempts = 0
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => [{ id: id(70), entry: { kind: 'instruction' as const, text: 'Persisted instruction' } }]),
+      append: vi.fn(async (_projectId, entries) => {
+        persisted.push(...entries)
+      }),
+      remove: vi.fn(async (_projectId, entryId) => {
+        deleteAttempts += 1
+        if (failDelete) throw new Error('IPC delete failed')
+        deleted.push(entryId)
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(result.current.loaded).toHaveLength(1))
+
+    // Deleting persisted entry 70 fails transiently -> unsaved becomes true and flush() rejects.
+    act(() => {
+      result.current.remove(id(70))
+    })
+    await waitFor(() => expect(deleteAttempts).toBe(1))
+    await waitFor(() => expect(result.current.unsaved).toBe(true))
+
+    // A subsequent successful append MUST NOT clear unsaved while delete 70 is still failing!
+    act(() => {
+      result.current.keep([{ id: id(71), entry: { kind: 'message', role: 'user', text: 'Follow-up turn' } }])
+    })
+    await waitFor(() => expect(persisted.map(item => item.id)).toEqual([id(71)]))
+    await waitFor(() => expect(deleteAttempts).toBe(2))
+    expect(result.current.unsaved).toBe(true)
+    await expect(result.current.flush()).rejects.toThrow('IPC delete failed')
+
+    // Once transient delete failure clears, flush() retries and commits delete 70 cleanly.
+    failDelete = false
+    await act(async () => {
+      await result.current.flush()
+    })
+    expect(deleted).toEqual([id(70)])
+    expect(result.current.unsaved).toBe(false)
+  })
 })

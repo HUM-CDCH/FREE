@@ -247,3 +247,75 @@ it('attributes correction save() completion message to the origin document when 
 
   expect(say).toHaveBeenCalledWith('Saved 2 changes to the results.', docA)
 })
+
+it('flush() awaits an in-flight correction save batch and rejects if any value fails to save (Round 8 HIGH #2)', async () => {
+  const firstSave = Promise.withResolvers<void>()
+  const secondSave = Promise.withResolvers<void>()
+  let callIndex = 0
+  const committed: string[] = []
+  const say = vi.fn()
+  const onSaved = vi.fn()
+  const transport: import('./useResultCorrections').ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({ ...PROPOSAL, extractionId: 'ext-A', snapshotVersion: 1 })),
+    saveValue: vi.fn(async (_proposal, correction) => {
+      callIndex += 1
+      if (callIndex === 1) await firstSave.promise
+      else await secondSave.promise
+      committed.push(correction.valueId)
+    }),
+    cancel: vi.fn(async () => {}),
+  }
+
+  const hook = renderHook(() =>
+    useResultCorrections({
+      target: { extractionId: 'ext-A', snapshotVersion: 1 },
+      say,
+      onSaved,
+      transport,
+    }),
+  )
+
+  await act(() => hook.result.current.propose('Fix both fields', []))
+  let saving!: Promise<void>
+  act(() => { saving = hook.result.current.save() })
+  expect(hook.result.current.hasPending?.()).toBe(true)
+
+  // Calling flush() mid-batch MUST wait until ALL corrections finish committing before resolving.
+  let flushed = false
+  const flushPromise = hook.result.current.flush!().then(() => { flushed = true })
+  await act(async () => {
+    firstSave.resolve()
+    await Promise.resolve()
+  })
+  expect(flushed).toBe(false)
+  expect(committed).toEqual(['v/year'])
+
+  await act(async () => {
+    secondSave.resolve()
+    await flushPromise
+    await saving
+  })
+  expect(flushed).toBe(true)
+  expect(committed).toEqual(['v/year', 'v-name'])
+  expect(hook.result.current.hasPending?.()).toBe(false)
+
+  // Partial failure mid-batch: flush() waits for the loop and REJECTS so Quit/Navigation aborts.
+  const partialSecond = Promise.withResolvers<void>()
+  let secondAttempt = 0
+  ;(transport.saveValue as ReturnType<typeof vi.fn>).mockImplementation(async (_proposal, correction) => {
+    secondAttempt += 1
+    if (secondAttempt === 1) return
+    await partialSecond.promise
+    throw new Error(`Rejected ${correction.valueId}`)
+  })
+  await act(() => hook.result.current.propose('Fix again', []))
+  let partialSave!: Promise<void>
+  act(() => { partialSave = hook.result.current.save() })
+  const failingFlush = hook.result.current.flush!()
+  await act(async () => {
+    partialSecond.resolve()
+    await expect(failingFlush).rejects.toThrow(/Saved 1 of 2 result corrections.*Rejected v-name/)
+    await partialSave
+  })
+  expect(hook.result.current.hasPending?.()).toBe(false)
+})

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, StopGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
 import { countSchemaNodes } from '../shared/template'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer, { MessageComposer } from './ChatDrawer'
 import { DeleteDialog } from './ui'
@@ -74,6 +75,8 @@ export type RailChatProps = {
   mode?: 'full' | 'step'
   /** While this document's review waits, the next document waiting after it, and opening it; null when none. */
   onReviewFollowing?: (following: NextReview | null) => void
+  /** Maximum characters accepted by the main chat composer (defaults to PROJECT_CHAT_TEXT_LIMIT = 20,000; Desktop passes 12,000). */
+  maxMessageLength?: number
 }
 
 /** The composer's hint while a result is shown, whose values a message can change too. */
@@ -87,7 +90,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -408,8 +411,16 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     else setDismissed((current) => new Set(current).add(step.key))
   }
   // The step goes with the message, as it was before sending set it aside.
+  const composerValue = preSchema ? instructions.draft : chat.input
+  const composerTooLong = composerValue.trim().length > maxMessageLength
+  const composerError = composerTooLong ? (
+    <p role="alert" className="text-compact leading-snug text-danger [overflow-wrap:anywhere]">
+      Messages can be at most {maxMessageLength.toLocaleString('en-US')} characters. Shorten your message or split it into smaller messages.
+    </p>
+  ) : undefined
   const ask = () => {
-    if (!instructions.draft.trim()) return
+    const trimmed = instructions.draft.trim()
+    if (!trimmed || trimmed.length > maxMessageLength) return
     const offered = offer(step)
     if (sayInCard && step?.key.startsWith('correct:')) setDismissedCorrectionSend(step.key)
     sentHere()
@@ -417,7 +428,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     void chat.ask(undefined, offered)
   }
   const send = () => {
-    if (!chat.input.trim()) return
+    const trimmed = chat.input.trim()
+    if (!trimmed || trimmed.length > maxMessageLength) return
     const offered = offer(step)
     if (sayInCard && step?.key.startsWith('correct:')) setDismissedCorrectionSend(step.key)
     sentHere()
@@ -484,7 +496,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   }, [heard])
   const card = (composer: ReactNode) => step && <StepCardView key={step.key} card={step} scopeDisabled={!!recordScope?.disabled} scopeBlockedReason={snap.editingBlockedReason} sayDisabled={!canSay}
     onChoose={(option) => choose(step, option)} picked={picked} onPick={(ids) => setTicked({ key: step.key, ids })}
-    composer={composer} onSay={() => composerRef.current?.focus()} onFold={mode === 'step' ? () => setUnfolded(null) : undefined} />
+    composer={composer} composerError={composer ? composerError : undefined} onSay={() => composerRef.current?.focus()} onFold={mode === 'step' ? () => setUnfolded(null) : undefined} />
   // Folded, the step keeps its options beside its title, but for those that need documents ticked or something said.
   const foldedStep = folded && step && (
     <SetAsideStepView label={step.title} title={step.title} busy={step.busy}
@@ -533,7 +545,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const composer = (
     <MessageComposer ref={composerRef} maxLines={maxLines} density={sayInCard ? 'compact' : 'default'}
       className={sayInCard ? 'scroll-my-2' : ''} aria-label={composerHint} placeholder={composerHint}
-      value={preSchema ? instructions.draft : chat.input} disabled={!preSchema && (!editable || blocked)}
+      value={composerValue} disabled={!preSchema && (!editable || blocked)}
+      sendDisabled={composerTooLong}
       onChange={preSchema ? instructions.setDraft : chat.setInput}
       onSend={preSchema ? ask : send} sendLabel={preSchema ? 'Send message' : 'Send'}
       onStop={preSchema ? (chat.asking !== null ? chat.stopAsking : undefined) : (chat.loading ? chat.cancel : undefined)}
@@ -563,7 +576,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       {actionsSlot && open && clear && createPortal(clear, actionsSlot)}
       <ChatDrawer open={open} fill={open} onCollapse={() => onShowView('chat')} onExpand={() => onShowView('chat')}
         title="Conversation" label={sentLine || shownCard || generate ? <>{sentLine}{shownCard || generate}</> : undefined} dot={dot} actions={actionsSlot ? undefined : clear || undefined} bodyRef={bodyRef}
-        bar={shownCard || generate || undefined} composer={sayInCard ? null : composer}>
+        bar={shownCard || generate || undefined} composer={sayInCard ? null : composer} composerError={sayInCard ? undefined : composerError}>
         <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} />
       </ChatDrawer>
       {project?.addDocuments && (
@@ -641,10 +654,10 @@ function storedMore(key: string | null): MoreDocuments {
  *  documents lists the project's to tick. The way past it (`dismiss`) is the chat's composer, drawn as the card's last
  *  numbered option: its number focuses it (`onSay`), and sending from it says something else instead and sets the step
  *  aside; Esc, or the header's ×, sets it aside unsaid. */
-function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, sayDisabled = false, onChoose, picked = null, onPick, composer, onSay, onFold }: {
+function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, sayDisabled = false, onChoose, picked = null, onPick, composer, composerError, onSay, onFold }: {
   card: StepCard; scopeDisabled?: boolean; scopeBlockedReason?: string | null; sayDisabled?: boolean; onChoose: (option: StepOption) => void
   picked?: ReadonlySet<string> | null; onPick?: (ids: ReadonlySet<string>) => void
-  composer: ReactNode; onSay: () => void
+  composer: ReactNode; composerError?: ReactNode; onSay: () => void
   /** Under another view: folds the step back to its title line. */
   onFold?: () => void
 }) {
@@ -697,10 +710,13 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         <div className={inline ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
           {options.map((option, index) => option.action === 'dismiss' ? (
             // The way past the step is the chat's composer itself, numbered as the card's last option.
-            <div key={option.action}
-              className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
-              <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
-              {composer}
+            <div key={option.action} className="flex flex-col gap-1">
+              <div
+                className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
+                <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
+                {composer}
+              </div>
+              {composerError}
             </div>
           ) : (
             <StepChoice key={option.action} {...option} inline={inline} index={index} accent={review && option.action === 'review'}

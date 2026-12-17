@@ -216,6 +216,7 @@ export type NavLocationSnapshot = {
   projectId: string
   documentId: string
   navGen: number
+  view?: InspectorView
 }
 
 /**
@@ -238,7 +239,7 @@ export function shouldAutoSelectImportedDocument(
 
 /**
  * Only auto-select a newly admitted extraction and open Results if the researcher stayed on the
- * originating project and document while the admission IPC ran.
+ * originating project, document, and rail view while template save and admission IPC ran.
  */
 export function shouldSelectAdmittedExtraction(
   origin: NavLocationSnapshot,
@@ -250,8 +251,80 @@ export function shouldSelectAdmittedExtraction(
     && origin.documentId
     && current.navGen === origin.navGen
     && current.projectId === origin.projectId
-    && current.documentId === origin.documentId,
+    && current.documentId === origin.documentId
+    && (origin.view === undefined || current.view === origin.view),
   )
+}
+
+/**
+ * Only auto-open a newly created template into a document's Template view if the researcher stayed
+ * on the originating Project overview while template creation IPC ran (never overriding navigation
+ * to another document or project).
+ */
+export function shouldOpenCreatedTemplate(
+  origin: NavLocationSnapshot,
+  current: NavLocationSnapshot,
+  hasSources: boolean,
+): boolean {
+  return Boolean(
+    hasSources
+    && !origin.documentId
+    && !current.documentId
+    && current.navGen === origin.navGen
+    && current.projectId === origin.projectId,
+  )
+}
+
+/** True when a resume IPC rejection indicates the live extraction assignment changed or expired. */
+export function isConnectionChangedError(reason: unknown): boolean {
+  if (typeof reason === 'string') return reason === 'connection_changed'
+  if (reason instanceof Error) return reason.message === 'connection_changed'
+  if (typeof reason === 'object' && reason !== null) {
+    const record = reason as { code?: unknown; message?: unknown }
+    return record.code === 'connection_changed' || record.message === 'connection_changed'
+  }
+  return false
+}
+
+/** Builds the `resume` IPC payload after the researcher confirms inside the Consent dialog. */
+export function buildResumeConsentParams(
+  id: string,
+  unknown: number,
+  resumeTarget: Target | undefined,
+): { id: string; confirmedUnknown: boolean; target?: Target; confirmedOriginalTarget?: true } {
+  return resumeTarget
+    ? { id, confirmedUnknown: !!unknown, target: resumeTarget }
+    : { id, confirmedUnknown: !!unknown, confirmedOriginalTarget: true }
+}
+
+/**
+ * Executes direct resume when cached state permits; if the backend rejects with `'connection_changed'`
+ * (stale renderer cache after provider reassignment), refreshes state and opens the Consent dialog.
+ */
+export async function resumeExtractionFlow(options: {
+  job: Pick<JobSummary, 'id' | 'unknown' | 'inputs'>
+  currentTarget: Target | undefined
+  callResume: (params: { id: string; confirmedUnknown: boolean }) => Promise<unknown>
+  openConsent: () => void
+  refresh?: () => void
+}): Promise<boolean> {
+  const { job, currentTarget, callResume, openConsent, refresh } = options
+  if (needsResumeConsent(job, currentTarget)) {
+    openConsent()
+    return false
+  }
+  try {
+    await callResume({ id: job.id, confirmedUnknown: false })
+  } catch (reason) {
+    if (isConnectionChangedError(reason)) {
+      refresh?.()
+      openConsent()
+      return false
+    }
+    throw reason
+  }
+  refresh?.()
+  return true
 }
 
 /**
@@ -395,7 +468,7 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
     run: () => {
       setResuming(true)
       setResumeError('')
-      void call('resume', { id: send.id, confirmedUnknown: !!unknown, target: resumeTarget })
+      void call('resume', buildResumeConsentParams(send.id, unknown, resumeTarget))
         .then(() => {
           refresh?.()
           close()
@@ -446,6 +519,17 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   const { jobs, schemas, sources, preparation } = data
   const [panel, setPanel] = useState<InspectorView>('chat')
   const view: InspectorView = jobId ? 'results' : panel
+  const currentViewRef = useRef<InspectorView>(view)
+  currentViewRef.current = view
+  const boardNavGenRef = useRef(0)
+  const readBoardLocation = useCallback((): NavLocationSnapshot => {
+    const base = getNavLocation?.() ?? { projectId, documentId, navGen: 0 }
+    return {
+      ...base,
+      navGen: base.navGen + boardNavGenRef.current,
+      view: base.documentId ? currentViewRef.current : undefined,
+    }
+  }, [getNavLocation, projectId, documentId])
   const [railOpen, setRailOpen] = useState(true)
   const [selection] = useState(createSelectionChannel)
   const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(
@@ -514,6 +598,10 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       pendingAdmittedJobId,
       targetJobId,
     })
+    if (next !== currentViewRef.current) {
+      boardNavGenRef.current += 1
+      currentViewRef.current = next
+    }
     setPanel(resolved.panel)
     if (source) select(source.documentId, resolved.jobId)
   }
@@ -564,11 +652,11 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     mode: 'single' | 'sample' | 'batch',
     schemaRevisionId: string,
     sourceRevisionIds: readonly string[],
+    originOverride?: NavLocationSnapshot,
   ): Promise<string | undefined> {
     const target = destination(data, 'extract')
     if (!target) throw Error('connection_missing')
-    const readLocation = getNavLocation ?? (() => ({ projectId, documentId, navGen: 0 }))
-    const origin = readLocation()
+    const origin = originOverride ?? readBoardLocation()
     const request = crypto.randomUUID()
     const ids = await call<string[]>('admit', {
       request,
@@ -579,7 +667,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       target,
     })
     const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
-    const stillHere = shouldSelectAdmittedExtraction(origin, readLocation(), matched)
+    const stillHere = shouldSelectAdmittedExtraction(origin, readBoardLocation(), matched)
     if (source && matched && stillHere) {
       pendingAdmittedJobRef.current = { documentId: source.documentId, jobId: matched }
       ;(commitSelect ?? select)(source.documentId, matched)
@@ -608,26 +696,28 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         })
       })
     }
-    // Resume / Retry: run directly when unknown === 0 and target unchanged; gate ONLY when unknown > 0 or target changed/missing.
-    const currentTarget = destination(data, 'extract')
-    if (needsResumeConsent(targetJob, currentTarget)) {
-      const jobSchema = schemas.find(s => s.id === targetJob.inputs.schemaRevisionId)
-      const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
-      open({
-        kind: 'resume',
-        id: targetJob.id,
-        target: { ...targetJob.inputs.target },
-        unknown: targetJob.unknown,
-        names: [targetJob.inputs.sourceName],
-        description: sent?.recordDescription ?? '',
-        revision: jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined,
-        scope: sent?.recordScope,
-      })
-      return
-    }
-    await call('resume', { id: targetJob.id, confirmedUnknown: false })
-    refresh?.()
-    return true
+    // Resume / Retry: run directly when unknown === 0 and target unchanged; gate when unknown > 0 or target changed/missing
+    // (including backend-enforced `'connection_changed'` when renderer cache is stale).
+    return resumeExtractionFlow({
+      job: targetJob,
+      currentTarget: destination(data, 'extract'),
+      callResume: params => call('resume', params),
+      openConsent: () => {
+        const jobSchema = schemas.find(s => s.id === targetJob.inputs.schemaRevisionId)
+        const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
+        open({
+          kind: 'resume',
+          id: targetJob.id,
+          target: { ...targetJob.inputs.target },
+          unknown: targetJob.unknown,
+          names: [targetJob.inputs.sourceName],
+          description: sent?.recordDescription ?? '',
+          revision: jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined,
+          scope: sent?.recordScope,
+        })
+      },
+      refresh,
+    })
   }
 
   function reprocess(sourceRevisionId: string, useOcr: boolean, selectedOcr: OcrModel = ocrModel) {
@@ -684,7 +774,9 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       selectedSchemaId={selectedSchemaId}
       onSelectSchema={selectSchema}
       openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
-      onOpenTemplate={extractionSchemaId => {
+      getNavLocation={readBoardLocation}
+      onOpenTemplate={(extractionSchemaId, origin) => {
+        if (origin && !shouldOpenCreatedTemplate(origin, readBoardLocation(), sources.length > 0)) return
         selectSchema(extractionSchemaId)
         const targetDoc = sources.find(s => s.documentId === activeDocumentId) ?? sources[0]
         if (targetDoc) {
@@ -733,6 +825,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
             select(docId, nextJobId)
           }}
           onOpenProject={() => select('')}
+          getNavLocation={readBoardLocation}
           registerBeforeExit={registerBeforeExit}
           history={runs(jobs.filter(j => j.documentId === source.documentId))}
         />,
@@ -921,11 +1014,13 @@ export default function App() {
   const project = data.projects.find(p => p.id === projectId)
   const commitSelect = (nextDocumentId = '', nextJobId = '') => {
     navGenRef.current += 1
+    currentLocationRef.current = { projectId: currentLocationRef.current.projectId, documentId: nextDocumentId }
     setDocument(nextDocumentId)
     setJob(nextJobId)
   }
   const select = (nextDocumentId = '', nextJobId = '') => {
-    if (documentId && nextDocumentId !== documentId) {
+    const activeDocumentId = currentLocationRef.current.documentId
+    if (activeDocumentId && nextDocumentId !== activeDocumentId) {
       guardNavigation(() => commitSelect(nextDocumentId, nextJobId))
       return
     }
@@ -933,13 +1028,15 @@ export default function App() {
   }
   const commitChoose = (id: string, nextDocumentId = '') => {
     navGenRef.current += 1
+    currentLocationRef.current = { projectId: id, documentId: nextDocumentId }
     setProject(id)
     setDocument(nextDocumentId)
     setJob('')
     open(undefined); setError(''); setNotice('')
   }
   const choose = (id: string, nextDocumentId = '') => {
-    if (documentId && (id !== projectId || nextDocumentId !== documentId)) {
+    const { projectId: activeProjectId, documentId: activeDocumentId } = currentLocationRef.current
+    if (activeDocumentId && (id !== activeProjectId || nextDocumentId !== activeDocumentId)) {
       guardNavigation(() => commitChoose(id, nextDocumentId))
       return
     }

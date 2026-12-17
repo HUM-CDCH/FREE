@@ -35,6 +35,14 @@ import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 export type SchemaEditorPersistence = {
   /** Omitted coverage inherits the saved revision's declaration; replacements declare their own. */
   edit(definition: SchemaDefinition, sourceCoverage?: SourceCoverage | null, recordScope?: RecordScope | null): void
+  /** Reads any pending wholesale-replacement sourceCoverage queued on the persistence adapter. */
+  pendingSourceCoverage?(): { sourceCoverage: SourceCoverage | null } | null
+  /** Restores an unsaved local draft and its exact prior pending sourceCoverage declaration (without injecting null). */
+  restoreEdit?(
+    definition: SchemaDefinition,
+    pendingCoverage: { sourceCoverage: SourceCoverage | null } | null,
+    recordScope?: RecordScope | null,
+  ): void
   setRecordScope(recordScope: RecordScope): void
   extractionSchemaId(): string | null
   projectContextId(): string
@@ -252,6 +260,15 @@ export function durableSchemaPersistence(options: {
       if (!coordinator) return
       deletedError = null
       if (sourceCoverage !== undefined) replacement = { sourceCoverage }
+      coordinator.edit(definition, recordScope)
+    },
+    pendingSourceCoverage() {
+      return replacement
+    },
+    restoreEdit(definition, pendingCoverage, recordScope) {
+      if (!coordinator) return
+      deletedError = null
+      replacement = pendingCoverage
       coordinator.edit(definition, recordScope)
     },
     setRecordScope(recordScope) {
@@ -669,6 +686,7 @@ export function createSchemaEditorController(
   let preparing = false
   let proposal: symbol | null = null
   let previewRequest = 0
+  let pendingAdoption: { signal?: AbortSignal } | null = null
   function currentScope() {
     const save = persistence.saveState()
     return save ? save.recordScope : pendingRecordScope
@@ -815,9 +833,12 @@ export function createSchemaEditorController(
   const unsubscribeSave =
     persistence.onChange(() => {
       const save = persistence.saveState() ?? null
-      if (save?.status === 'saved' && draft !== null) {
+      if (save?.status === 'saved' && draft !== null && pendingAdoption === null) {
         // The server owns canonicalization. Once the coordinator reports saved,
         // its acknowledgement is the authoritative visible and extractable tree.
+        // While adoptGenerated owns an in-flight replacement, it checks cancellation
+        // before adopting the acknowledged candidate so Stop generating never flickers
+        // or installs a canceled replacement into the editor.
         if (!sameSchemaDefinition(draft, save.acknowledged)) {
           draft = normalizeSchemaDefinition(save.acknowledged)
           draftVersion += 1
@@ -845,6 +866,7 @@ export function createSchemaEditorController(
     coverage: SourceCoverage | null,
     signal?: AbortSignal,
   ): Promise<boolean> {
+    if (signal?.aborted || disposed) return false
     const epoch = replacementVersion
     const draftVersionAtStart = draftVersion
     const fromClearedDraft = draft === null
@@ -855,17 +877,23 @@ export function createSchemaEditorController(
       // existing template preserves its saved record scope.
       const prevSave = persistence.saveState()
       const prevDraft = draft
+      const prevSourceCoverage = sourceCoverage
+      const prevPendingCoverage = persistence.pendingSourceCoverage?.() ?? null
       const nextScope = fromClearedDraft && pendingRecordScope !== null && pendingRecordScope !== prevSave?.recordScope
         ? pendingRecordScope
         : undefined
+      const adoptionToken = { signal }
+      pendingAdoption = adoptionToken
       persistence.edit(definition, coverage, nextScope)
       let revision: AcknowledgedSchemaRevision | null
       try {
         revision = await flushPersistence()
       } catch (error) {
-        // On a non-conflict save failure where no newer local edit superseded the visible draft,
+        if (pendingAdoption === adoptionToken) pendingAdoption = null
+        // On a non-conflict save failure (or cancellation) where no newer local edit superseded the visible draft,
         // discard the hidden failed replacement from the save coordinator so a later blur/navigation/quit
-        // flush never silently retries and commits a canceled import or failed regeneration.
+        // flush never silently retries and commits a canceled import or failed regeneration, while restoring
+        // the prior pending source-coverage declaration instead of clearing it with an explicit null.
         if (
           !(error instanceof SchemaRevisionConflictError) &&
           !disposed &&
@@ -876,10 +904,34 @@ export function createSchemaEditorController(
           if (prevSave.status === 'saved') {
             persistence.reloadCurrent(prevSave.acknowledged)
           } else if (prevDraft !== null) {
-            persistence.edit(prevDraft, null, prevSave.recordScope)
+            if (persistence.restoreEdit) {
+              persistence.restoreEdit(prevDraft, prevPendingCoverage, prevSave.recordScope)
+            } else {
+              persistence.edit(prevDraft, undefined, prevSave.recordScope)
+            }
           }
         }
+        if (signal?.aborted || disposed) return false
         throw error
+      }
+      if (pendingAdoption === adoptionToken) pendingAdoption = null
+      if (signal?.aborted) {
+        // Stop generating fired while the replacement append was in flight: never adopt the canceled
+        // replacement into the editor, and if the server already committed it while no newer local edit
+        // superseded the visible draft, restore the pre-generation draft onto the new head.
+        if (
+          !disposed &&
+          revision &&
+          epoch === replacementVersion &&
+          draftVersion === draftVersionAtStart &&
+          prevDraft !== null &&
+          !sameSchemaDefinition(prevDraft, revision)
+        ) {
+          const restoreCoverage = prevPendingCoverage !== null ? prevPendingCoverage.sourceCoverage : prevSourceCoverage
+          persistence.edit(prevDraft, restoreCoverage, prevSave?.recordScope)
+          void flushPersistence().catch(() => {})
+        }
+        return false
       }
       if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
@@ -1271,7 +1323,8 @@ export function createSchemaEditorController(
         if (abort.signal.aborted || disposed) return
         if (input || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
         const definition = generatedDefinition(generatedSchema, notes, base)
-        if (!(await adoptGenerated(definition, declared, abort.signal))) return
+        const adopted = await adoptGenerated(definition, declared, abort.signal)
+        if (abort.signal.aborted || disposed || !adopted) return
         generating = false
         publish()
       } catch (error) {

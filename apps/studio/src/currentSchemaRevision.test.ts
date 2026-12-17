@@ -1934,4 +1934,107 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     expect(appends).toHaveLength(0)
     controller.dispose()
   })
+
+  it('preserves prior sourceCoverage (omitted, never explicit null) when rolling back a failed Excel import over an unsaved edit (Round 8 MEDIUM #8)', async () => {
+    let failCount = 2
+    const appendedCoverages: Array<{ fieldNames: string[]; sourceCoverage: unknown }> = []
+    const rev1 = { ...revision(1, 'generated_field'), sourceCoverage: EXCERPTED }
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 10_000,
+      initialize: async () => rev1,
+      append: async (_schema, expected, def, coverage) => {
+        if (failCount > 0) {
+          failCount -= 1
+          throw new Error('transient_save_error')
+        }
+        appendedCoverages.push({
+          fieldNames: def.schemaNodes.map(n => n.name),
+          sourceCoverage: coverage,
+        })
+        return { ...revision(expected + 1, 'saved'), ...def }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('generated_field'),
+      initialRevisionNumber: 1,
+      initialSourceCoverage: EXCERPTED,
+    })
+
+    // 1. Ordinary edit to a generated template fails to autosave (leaving prevSave in error status).
+    expect(controller.commit(nodes => [...nodes, node('user_note')], 'Add field').ok).toBe(true)
+    await expect(controller.flush()).rejects.toThrow('transient_save_error')
+    expect(controller.snapshot().save?.status).toBe('error')
+
+    // 2. Excel import fails without conflict -> MUST roll back coordinator to the user's unsaved edit
+    //    WITHOUT injecting an explicit `null` sourceCoverage that would wipe EXCERPTED on retry!
+    await expect(controller.confirmDefinition(definition('imported_field'))).rejects.toThrow('transient_save_error')
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['generated_field', 'user_note'])
+    expect(controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
+
+    // 3. Retrying the original edit commits with `sourceCoverage === undefined` (preserving EXCERPTED on server).
+    await controller.flush()
+    expect(appendedCoverages).toEqual([
+      { fieldNames: ['generated_field', 'user_note'], sourceCoverage: undefined },
+    ])
+    expect(controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
+    controller.dispose()
+  })
+
+  it('prevents Stop generating during persistence commit from adopting a canceled replacement into the editor (Round 8 MEDIUM #9)', async () => {
+    const firstAppendGate = Promise.withResolvers<void>()
+    const appended: Array<{ expected: number; fieldNames: string[]; coverage: unknown }> = []
+    const rev1 = revision(1, 'keep_me')
+    let appendIndex = 0
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async (_schema, expected, def, coverage) => {
+        appendIndex += 1
+        if (appendIndex === 1) await firstAppendGate.promise
+        appended.push({ expected, fieldNames: def.schemaNodes.map(n => n.name), coverage })
+        return { ...revision(expected + 1, 'saved'), ...def }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('keep_me'),
+      initialRevisionNumber: 1,
+      initialSourceCoverage: EXCERPTED,
+    })
+
+    // Start regeneration: model completes quickly, then revision append blocks on slow persistence (e.g. keychain).
+    const generatingPromise = controller.generate(async (_signal, setCoverage) => {
+      setCoverage(null)
+      return { _description: 'Canceled replacement', canceled_field: 'string' }
+    })
+    // Wait until persistence append #1 is in flight while UI is still in `generating` state.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(controller.snapshot().generating).toBe(true)
+
+    // Researcher clicks Stop generating while append #1 is in flight!
+    controller.cancelGeneration()
+    expect(controller.snapshot().generating).toBe(false)
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['keep_me'])
+
+    // Now the in-flight append #1 resolves on the server -> canceled replacement MUST NOT take over editor,
+    // and pre-generation draft MUST be restored onto the head!
+    firstAppendGate.resolve()
+    await generatingPromise
+    await controller.flush()
+
+    expect(controller.snapshot().generating).toBe(false)
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['keep_me'])
+    expect(controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
+    expect(appended.map(item => item.fieldNames)).toEqual([['canceled_field'], ['keep_me']])
+    expect(appended[1]?.coverage).toEqual(EXCERPTED)
+    controller.dispose()
+  })
 })

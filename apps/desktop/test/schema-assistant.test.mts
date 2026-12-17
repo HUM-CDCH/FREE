@@ -1397,3 +1397,192 @@ test('proposeCorrections aborts with connection_changed when Chat is reassigned 
   assert.equal(scanCalls, 2)
   assert.deepEqual(sentTo, [], 'reassigned Chat MUST NOT send correction prompt or document excerpts to previous provider A')
 })
+
+test('proposeCorrections and chat helpers do not false-positive when an unrelated local connection uses dummy API key "test"', async () => {
+  const remoteChat = makeTarget('remote-chat')
+  const dummyLocalKey = 'test' // Substring of "latest" in resultCorrectionPrompt static boilerplate!
+  const sentPrompts: string[] = []
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Registry\nYear: 1850' }),
+    loadExtraction: () => ({
+      extractionId: EXTRACTION_ID,
+      snapshotVersion: 1,
+      markdown: '# Registry\nYear: 1850',
+      values: [
+        {
+          id: 'v-year',
+          path: ['records', 0, 'year'],
+          node: { id: 'n-year', name: 'year', type: 'number', description: 'Calendar year' },
+          processing: 'saved',
+          modelValue: 1850,
+          evidence: [{ producer: { raw: 'Year: 1850' } }],
+          editedCells: [],
+          reviewRevision: 0,
+          correction: null,
+          historicalCorrection: null,
+        },
+      ],
+    }),
+    resolveTarget: () => remoteChat,
+    loadConnection: async (target) => makeConfig(target, 'sk-real-remote-key-123'),
+    containsAnySecretIn: async (texts) => texts.some((t) => t.includes(dummyLocalKey)),
+    complete: async (_cfg, req) => {
+      sentPrompts.push(req.user)
+      return {
+        text: JSON.stringify({
+          items: [
+            {
+              about: 'Fix year',
+              value: 'v1',
+              field: 'year',
+              scope: 'value',
+              remove: false,
+              desired: 1851,
+              from: 'message',
+              quote: null,
+              template: null,
+            },
+          ],
+          reply: 'Updated year to 1851.',
+        }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }
+    },
+  })
+
+  // Rendered prompt DOES contain "latest chat message" (which contains "test"), yet proposeCorrections MUST succeed!
+  const proposal = await assistant.proposeCorrections({
+    projectId: PROJECT_ID,
+    extractionId: EXTRACTION_ID,
+    instruction: 'Fix the year to 1851',
+    operationId: randomUUID(),
+  })
+  assert.equal(proposal.corrections.length, 1)
+  assert.equal(proposal.corrections[0]!.action, 'EDITED')
+  assert.equal(proposal.corrections[0]!.value, 1851)
+  assert.ok(sentPrompts[0]!.includes("latest chat message"))
+
+  // Meanwhile, a real secret inside an extracted field note or edited value IS still blocked with secret_in_message.
+  const leakedAssistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Registry' }),
+    loadExtraction: () => ({
+      extractionId: EXTRACTION_ID,
+      snapshotVersion: 1,
+      markdown: '# Registry',
+      values: [
+        {
+          id: 'v-year',
+          path: ['records', 0, 'year'],
+          node: { id: 'n-year', name: 'year', type: 'number', description: 'Key sk-real-remote-key-123' },
+          processing: 'saved',
+          modelValue: 1850,
+          evidence: [],
+          editedCells: [],
+          reviewRevision: 0,
+          correction: null,
+          historicalCorrection: null,
+        },
+      ],
+    }),
+    resolveTarget: () => remoteChat,
+    loadConnection: async (target) => makeConfig(target, 'sk-real-remote-key-123'),
+    containsAnySecretIn: async (texts) => texts.some((t) => t.includes('sk-real-remote-key-123')),
+    complete: async () => { throw Error('should_not_send') },
+  })
+  await assert.rejects(
+    leakedAssistant.proposeCorrections({
+      projectId: PROJECT_ID,
+      extractionId: EXTRACTION_ID,
+      instruction: 'Check year',
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+})
+
+test('generateSchema via Codex transport aborts before turn/start if Schema role is reassigned during Codex startup', async (t) => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { complete } = await import('../src/transport.ts')
+
+  const dir = mkdtempSync(join(tmpdir(), 'free-assistant-codex-revoke-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const logFile = join(dir, 'codex.log')
+  const scriptFile = join(dir, 'fake-codex.mjs')
+  writeFileSync(logFile, '')
+  writeFileSync(
+    scriptFile,
+    `
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const logPath = process.argv[2]
+const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n')
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line)
+  appendFileSync(logPath, msg.method + '\\n')
+  if (msg.method === 'initialize') send({ id: msg.id, result: {} })
+  else if (msg.method === 'config/read') send({ id: msg.id, result: { config: { model_provider: 'openai', cli_auth_credentials_store: 'keyring', mcp_servers: {} } } })
+  else if (msg.method === 'account/read') send({ id: msg.id, result: { account: { type: 'chatgpt' } } })
+  else if (msg.method === 'thread/start') send({ id: msg.id, result: { model: 'gpt-5', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false }, thread: { id: 'th-1', ephemeral: true, modelProvider: 'openai' } } })
+  else if (msg.method === 'turn/start') send({ id: msg.id, result: { turn: { id: 'tu-1' } } })
+}
+`,
+  )
+
+  const codexTarget: Target = {
+    id: randomUUID(),
+    provider: 'codex-cli',
+    model: 'gpt-5',
+    baseUrl: 'codex://local',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  const localTarget: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'local-llama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  let currentSchemaTarget: Target = codexTarget
+  let loads = 0
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Confidential Archive' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: () => currentSchemaTarget,
+    loadConnection: async (target) => {
+      loads++
+      // 1=initial load, 2=suggestWindow load, 3=pre-spawn verify, 4=pre-thread/start verify -> reassign during startup!
+      if (loads === 4) {
+        currentSchemaTarget = localTarget
+      }
+      return {
+        providerId: target.provider,
+        id: target.model,
+        baseUrl: target.baseUrl,
+        contextTokens: target.contextTokens,
+        maxTokens: target.maxTokens,
+      }
+    },
+    complete: (cfg, req, sig, beforeRetry) =>
+      complete(cfg, req, sig, [process.execPath, scriptFile, logFile], beforeRetry),
+  })
+
+  await assert.rejects(
+    assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [SOURCE_A],
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  const logged = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+  assert.equal(logged.includes('turn/start'), false, 'reassigned Codex MUST NOT receive document contents via turn/start')
+})

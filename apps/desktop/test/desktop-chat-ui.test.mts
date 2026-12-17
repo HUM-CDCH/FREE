@@ -61,7 +61,9 @@ const {
   pinSelectedTemplateId,
   resolveDisplayedSourceRevisionId,
   selectHistoricalJob,
+  shouldSelectAdmittedExtraction,
 } = await import('../ui/App.tsx')
+const { guidedWorkflow } = await import('../../studio/src/projectContexts/guidedWorkflow.ts')
 const { createArchiveControl } = await import('../ui/Archive.tsx')
 const { nextStep } = await import('../../studio/src/chatGuide')
 const { countSchemaNodes } = await import('../../studio/shared/template')
@@ -2822,4 +2824,205 @@ test('Round 7 HIGH #2 & MEDIUM #3: flushInspectorBeforeExit drains chat writes a
     ;(dom.window as unknown as { close?: () => void }).close?.()
     Object.assign(globalThis, savedGlobals)
   }
+})
+
+test('Round 8 HIGH #2, MEDIUM #6, MEDIUM #10, and LOW #15: exit flush waits for corrections and re-checks template edits, admission captures nav before prepareUse, and stale single extractions do not suppress pilot picker', async () => {
+  // HIGH #2 + MEDIUM #6: flushInspectorBeforeExit waits for corrections.flush() AND loops to catch template edits made during chat/corrections flush.
+  const flushOrder: string[] = []
+  let schemaStatus: 'saved' | 'dirty' = 'saved'
+  let injectedDirtyOnce = false
+  let schemaFlushes = 0
+  const evolvingSchema = {
+    snapshot: () => ({
+      view: 'editing' as const,
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+      input: null,
+      useBlockedReason: null,
+      save: { status: schemaStatus },
+    }) as never,
+    prepareUse: async () => {
+      schemaFlushes += 1
+      flushOrder.push(`schema-flush-${schemaFlushes}`)
+      schemaStatus = 'saved'
+      return {} as never
+    },
+    flush: async () => {
+      schemaFlushes += 1
+      flushOrder.push(`schema-flush-${schemaFlushes}`)
+      schemaStatus = 'saved'
+      return null
+    },
+  }
+  await flushInspectorBeforeExit(
+    evolvingSchema,
+    {
+      flush: async () => {
+        flushOrder.push('chat-flush')
+        // Simulate researcher editing a template field while chat is waiting on keychain during pass 1.
+        if (!injectedDirtyOnce) {
+          injectedDirtyOnce = true
+          schemaStatus = 'dirty'
+        }
+      },
+      hasPending: () => false,
+    },
+    {
+      flush: async () => { flushOrder.push('corrections-flush') },
+      hasPending: () => false,
+    },
+  )
+  assert.equal(schemaFlushes, 1)
+  assert.equal(schemaStatus, 'saved')
+  assert.deepEqual(flushOrder, [
+    'corrections-flush',
+    'chat-flush',
+    'schema-flush-1',
+    'corrections-flush',
+    'chat-flush',
+  ])
+
+  // HIGH #2: If an in-flight correction save batch fails, flushInspectorBeforeExit rejects so Quit/Navigation aborts.
+  await assert.rejects(
+    () => flushInspectorBeforeExit(
+      evolvingSchema,
+      { flush: async () => {} },
+      { flush: async () => { throw new Error('Saved 2 of 10 result corrections. Not saved: value-3') } },
+    ),
+    /Saved 2 of 10 result corrections/,
+  )
+
+  // MEDIUM #10: Capturing navigation origin BEFORE prepareUse() prevents switching to History/Template during autosave from being overwritten by Results.
+  let nav = { projectId: PROJECT_ID, documentId: DOC_ID, navGen: 1, view: 'chat' as 'chat' | 'history' | 'schema' | 'results' }
+  const startNav = { ...nav }
+  // User switches to History while prepareUse() is awaiting template autosave.
+  nav = { ...nav, navGen: 2, view: 'history' }
+  assert.equal(shouldSelectAdmittedExtraction(startNav, nav, 'job-new'), false)
+
+  // LOW #15: Unreviewed single extraction from earlier revision 1 MUST NOT count in projectSummaryForTemplate on revision 2
+  // (preventing "Review 1 trial result" from suppressing the normal pilot picker in chatGuide!).
+  const SCHEMA_1 = '44444444-4444-4444-8444-444444444499'
+  const REV_1 = '55555555-5555-4555-8555-555555555591'
+  const REV_2 = '55555555-5555-4555-8555-555555555592'
+  const TARGET = {
+    id: 'conn-1',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const baseSummary: DesktopWorkspaceState['projects'][number]['summary'] = {
+    sourceDocumentCount: 2,
+    extractedSourceDocumentCount: 1,
+    reviewedSourceDocumentCount: 0,
+    staleSourceDocumentCount: 0,
+    extractionCount: 1,
+    pendingExtractionSourceDocumentCount: 2,
+    currentSchemaRevisionId: REV_2,
+    schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
+    runningBatch: null,
+    phase: 'pilot',
+  }
+  const selectedRev2 = {
+    id: SCHEMA_1,
+    projectContextId: PROJECT_ID,
+    name: 'Letters',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_2,
+    latestRevisionNumber: 2,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Edited field',
+    latestCreatedAt: '2026-12-02T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 1,
+  }
+  const sources: DesktopWorkspaceState['sources'] = [
+    { id: 'src-1', documentId: 'doc-1', name: 'a.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+    { id: 'src-2', documentId: 'doc-2', name: 'b.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+  ]
+  const schemas: DesktopWorkspaceState['schemas'] = [
+    { id: REV_1, extractionSchemaId: SCHEMA_1, revisionNumber: 1, approved: false, definition: {} },
+    { id: REV_2, extractionSchemaId: SCHEMA_1, revisionNumber: 2, approved: false, definition: {} },
+  ]
+  const olderSingleJob: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-single-rev1',
+    documentId: 'doc-1',
+    state: 'complete',
+    intent: 'RUN',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: 'src-1',
+      sourceName: 'a.pdf',
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      mode: 'single',
+      target: TARGET,
+    },
+  }
+  const projectedStale = projectSummaryForTemplate(baseSummary, { sources, schemas, jobs: [olderSingleJob] }, selectedRev2)
+  assert.equal(projectedStale.phase, 'pilot')
+  assert.equal(projectedStale.extractedSourceDocumentCount, 0)
+  assert.equal(projectedStale.reviewedSourceDocumentCount, 0)
+
+  const workflowStale = guidedWorkflow(projectedStale, false)
+  assert.equal(workflowStale.next?.action, 'pilot')
+  const guide = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources,
+    jobs: [olderSingleJob],
+    schemas,
+    extractionSchemas: [selectedRev2],
+    selectedSchemaId: SCHEMA_1,
+    currentDocumentId: 'doc-1',
+  })
+  const stepStale = nextStep({
+    view: 'editing',
+    generationError: null,
+    readOnly: false,
+    canGenerate: true,
+    asking: false,
+    instructionCount: 0,
+    sourceDocumentName: 'a.pdf',
+    proposal: null,
+    recordScope: 'records',
+    revision: { id: REV_2, number: 2, fieldCount: 1 },
+    run: { available: true, unavailableReason: null, restartUnavailableReason: null },
+    control: null,
+    latest: null,
+    resultsShown: false,
+    dismissed: new Set(),
+    project: {
+      summary: projectedStale,
+      sourcesInFlight: false,
+      documents: sources.map(s => ({ id: s.documentId, name: s.name })),
+      pilotDocuments: sources.map(s => ({ id: s.documentId, name: s.name })),
+      currentDocumentId: 'doc-1',
+      latest: guide.latest,
+      batches: guide.batches,
+      busy: false,
+      error: null,
+    },
+  })
+  assert.equal(stepStale?.title, 'Try template on a few documents')
+  assert.ok(stepStale?.picker, 'pilot picker MUST remain available instead of being suppressed by older single extraction')
+
+  // Contrast: an unreviewed single extraction on the CURRENT revision (rev 2) IS counted and offered for review!
+  const currentSingleJob: DesktopWorkspaceState['jobs'][number] = {
+    ...olderSingleJob,
+    id: 'job-single-rev2',
+    inputs: { ...olderSingleJob.inputs, schemaRevisionId: REV_2 },
+  }
+  const projectedCurrent = projectSummaryForTemplate(baseSummary, { sources, schemas, jobs: [currentSingleJob] }, selectedRev2)
+  assert.equal(projectedCurrent.extractedSourceDocumentCount, 1)
+  assert.equal(projectedCurrent.reviewedSourceDocumentCount, 0)
+  assert.equal(guidedWorkflow(projectedCurrent, false).next?.action, 'review')
 })

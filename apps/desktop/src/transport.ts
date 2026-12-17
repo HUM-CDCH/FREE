@@ -72,19 +72,22 @@ const CONTEXT_LENGTH_RE =
 const SCHEMA_KEYWORD_ALT =
   '(?:enum|const|type|required|properties|items|prefixItems|additionalProperties|patternProperties|unevaluatedProperties|unevaluatedItems|nullable|default|format|pattern|title|description|minimum|maximum|exclusiveMinimum|exclusiveMaximum|multipleOf|minLength|maxLength|minItems|maxItems|minProperties|maxProperties|uniqueItems|oneOf|anyOf|allOf|not|if|then|else|dependentRequired|dependentSchemas|\\$defs|definitions|\\$ref|\\$schema|\\$id|readOnly|writeOnly|examples|contentEncoding|contentMediaType)'
 const UNAMBIGUOUS_SCHEMA_KEYWORD_ALT =
-  '(?:enum|const|properties|items|prefixItems|additionalProperties|patternProperties|unevaluatedProperties|unevaluatedItems|nullable|default|pattern|title|description|minimum|maximum|exclusiveMinimum|exclusiveMaximum|multipleOf|minLength|maxLength|minItems|maxItems|minProperties|maxProperties|uniqueItems|oneOf|anyOf|allOf|dependentRequired|dependentSchemas|\\$defs|definitions|\\$ref|\\$schema|\\$id|readOnly|writeOnly|contentEncoding|contentMediaType|required\\s+array)'
+  '(?:enum|const|required|properties|items|prefixItems|additionalProperties|patternProperties|unevaluatedProperties|unevaluatedItems|nullable|default|pattern|title|description|minimum|maximum|exclusiveMinimum|exclusiveMaximum|multipleOf|minLength|maxLength|minItems|maxItems|minProperties|maxProperties|uniqueItems|oneOf|anyOf|allOf|dependentRequired|dependentSchemas|\\$defs|definitions|\\$ref|\\$schema|\\$id|readOnly|writeOnly|contentEncoding|contentMediaType|required\\s+array)'
+const SCHEMA_TOKEN_START = '(?<![A-Za-z0-9_$-])'
+const SCHEMA_TOKEN_END = '(?![A-Za-z0-9_$-])'
+const SCHEMA_QUOTE = '[\'"`]'
 const SCHEMA_REFUSAL_AFTER_RE =
   '(?:is\\s+|are\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|disallowed|forbidden|must\\s+be)'
 const SCHEMA_REFUSAL_BEFORE_RE =
   '(?:does\\s+not\\s+support|doesn\'t\\s+support|not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+use|disallows?|rejects?|invalid|unknown|unrecognized)'
 const SCHEMA_VALIDATION_ERROR_RE = new RegExp(
-  `(?:invalid_json_schema|invalid\\s+(?:json\\s+)?schema|\\bin\\s+context\\s*=\\s*\\(|(?:unsupported|unknown|unrecognized|disallowed|forbidden|invalid)\\s+(?:schema\\s+)?keyword|keyword\\s+['"]?${SCHEMA_KEYWORD_ALT}['"]?\\s+${SCHEMA_REFUSAL_AFTER_RE}|['"]${SCHEMA_KEYWORD_ALT}['"]\\s+${SCHEMA_REFUSAL_AFTER_RE}|\\b${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}\\b\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*(?:(?:the\\s+)?(?:schema\\s+)?keyword\\s+['"]?${SCHEMA_KEYWORD_ALT}['"]?|['"]${SCHEMA_KEYWORD_ALT}['"]|(?:the\\s+)?(?:schema\\s+)?\\b${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}\\b|(?:the\\s+)?(?:schema\\s+)?\\bformat\\b(?!\\s+['"]?(?:json_schema|json_object)\\b))|additionalProperties|required\\s+array|grammar\\s+compil|schema\\s+(?:validation|is\\s+invalid|too\\s+(?:complex|large|deep)|error|rejected|contains\\s+unsupported)|nesting\\s+depth|property\\s+count|must\\s+have\\s+['"]?(?:type|properties|required|additionalProperties)['"]?)`,
+  `(?:invalid_json_schema|invalid\\s+(?:json\\s+)?schema|\\bin\\s+context\\s*=\\s*\\(|(?:unsupported|unknown|unrecognized|disallowed|forbidden|invalid)\\s+(?:schema\\s+)?keyword|keyword\\s+${SCHEMA_QUOTE}?${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_QUOTE}?\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_QUOTE}${SCHEMA_KEYWORD_ALT}${SCHEMA_QUOTE}\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*(?:(?:the\\s+)?(?:schema\\s+)?keyword\\s+${SCHEMA_QUOTE}?${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_QUOTE}?|${SCHEMA_QUOTE}${SCHEMA_KEYWORD_ALT}${SCHEMA_QUOTE}|(?:the\\s+)?(?:schema\\s+)?${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}|(?:the\\s+)?(?:schema\\s+)?${SCHEMA_TOKEN_START}format${SCHEMA_TOKEN_END}(?!\\s*[:=\\-]?\\s*${SCHEMA_QUOTE}?(?:json_schema|json_object|structured\\s+outputs?|response_format|text)\\b))|additionalProperties|required\\s+array|grammar\\s+compil|schema\\s+(?:validation|is\\s+invalid|too\\s+(?:complex|large|deep)|error|rejected|contains\\s+unsupported)|nesting\\s+depth|property\\s+count|must\\s+have\\s+${SCHEMA_QUOTE}?(?:type|properties|required|additionalProperties)${SCHEMA_QUOTE}?)`,
   'i',
 )
 const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
   /^(?:body\.)?(?:response_format(?:\.(?:type|json_schema))?|guided_json|grammar)$/i
 const NESTED_SCHEMA_PATH_RE =
-  /\bresponse_format\.json_schema\.schema\b|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)\b|\b(?:properties|items|prefixItems|\$defs|definitions)\./i
+  /\bresponse_format\.json_schema\.schema\b|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
 const EXTRA_KWARGS_NAME_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b/i
 const EXTRA_KWARGS_PARAM_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b(?!["']?\s*:)/i
 const EXTRA_KWARGS_REFUSAL_RE =
@@ -99,7 +102,7 @@ function stripEchoedRequestPayload(text: string): string {
   return text.replace(/\{[\s\S]*?"messages"\s*:[\s\S]*\}/i, '')
 }
 
-function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwargs' | 'structured_output' | null {
+export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwargs' | 'structured_output' | null {
   let parsed: unknown
   try { parsed = JSON.parse(errBody) } catch { parsed = undefined }
 
@@ -646,8 +649,20 @@ async function codex(
   cwd: string,
   executable?: CodexExecutableInput,
   signal?: AbortSignal,
+  beforeDispatch?: BeforeRetry,
 ): Promise<Reply> {
   if (signal?.aborted) reject('cancelled', true)
+  const verifyPreDispatch = async () => {
+    if (!beforeDispatch) return
+    try {
+      await beforeDispatch()
+    } catch (error) {
+      if (error instanceof Failure) throw error
+      if (error instanceof Error && error.message) throw new Failure(error.message, true)
+      throw new Failure('connection_changed', true)
+    }
+    signal?.throwIfAborted()
+  }
   let acquired: Awaited<ReturnType<typeof acquireCodexLaunch>>
   try {
     acquired = await acquireCodexLaunch(executable, signal)
@@ -660,6 +675,12 @@ async function codex(
   if (signal?.aborted) {
     lease?.release()
     reject('cancelled', true)
+  }
+  try {
+    await verifyPreDispatch()
+  } catch (error) {
+    lease?.release()
+    throw error
   }
   const env = buildCodexEnv(launch.envOverrides)
   if (!env) {
@@ -720,6 +741,7 @@ async function codex(
           send('account/read', 3, { refreshToken: false })
         } else if (id === 3) {
           if (result?.account?.type !== 'chatgpt') reject('credential_rejected', true)
+          await verifyPreDispatch()
           send('thread/start', 4, {
             model, modelProvider: 'openai', allowProviderModelFallback: false, cwd, ephemeral: true, config: { ...restrictions, mcp_servers },
             approvalPolicy: 'never', sandbox: 'read-only', environments: [], selectedCapabilityRoots: [], dynamicTools: [],
@@ -734,6 +756,7 @@ async function codex(
           if (!result.thread.id || !result.thread.ephemeral || result.instructionSources?.length ||
               result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) reject()
           thread = result.thread.id
+          await verifyPreDispatch()
           submitted = true
           send('turn/start', 5, {
             threadId: thread,
@@ -1627,7 +1650,7 @@ export async function complete(
     let reply: HttpReply
     if (config.providerId === 'codex-cli') {
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
-      try { reply = await codex(config.id, body, cwd, executable, signal) }
+      try { reply = await codex(config.id, body, cwd, executable, signal, beforeRetry) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
     } else reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
     signal?.throwIfAborted()

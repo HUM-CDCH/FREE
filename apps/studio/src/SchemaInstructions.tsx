@@ -92,7 +92,6 @@ export function SchemaInstructionsDrawer({
         <input
           className="min-w-0 flex-1 bg-transparent font-sans text-xs text-ink outline-none placeholder:text-ink-faint"
           placeholder={'Add a generation instruction (e.g. "Focus on names, dates, and locations")…'}
-          maxLength={PROJECT_CHAT_TEXT_LIMIT}
           value={instructions.draft}
           onChange={(event) => instructions.setDraft(event.target.value)}
           onKeyDown={(event) => {

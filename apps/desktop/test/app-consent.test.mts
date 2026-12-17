@@ -24,14 +24,18 @@ const {
   batchJobForSource,
   bindDrop,
   bindTrayQuitFlush,
+  buildResumeConsentParams,
   consentState,
+  isConnectionChangedError,
   navigateWithFlush,
   needsResumeConsent,
   pinSelectedTemplateId,
   quitWithFlush,
   resolveViewSelection,
+  resumeExtractionFlow,
   sameTarget,
   shouldAutoSelectImportedDocument,
+  shouldOpenCreatedTemplate,
   shouldSelectAdmittedExtraction,
 } = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
@@ -534,4 +538,87 @@ test('Round 6 MEDIUM #10: shouldAutoSelectImportedDocument refuses to override n
   assert.equal(shouldSelectAdmittedExtraction(origin, { projectId: 'proj-B', documentId: 'doc-9', navGen: 4 }, 'job-new'), false)
   assert.equal(shouldSelectAdmittedExtraction(origin, { projectId: 'proj-A', documentId: 'doc-1', navGen: 5 }, 'job-new'), false)
   assert.equal(shouldSelectAdmittedExtraction(origin, origin, undefined), false)
+})
+
+test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on connection_changed, admission checks rail view, and blank template creation respects later navigation', async () => {
+  // HIGH #3: isConnectionChangedError detects both string and Error rejections.
+  assert.equal(isConnectionChangedError('connection_changed'), true)
+  assert.equal(isConnectionChangedError(new Error('connection_changed')), true)
+  assert.equal(isConnectionChangedError({ code: 'connection_changed' }), true)
+  assert.equal(isConnectionChangedError(new Error('network_timeout')), false)
+
+  // HIGH #3: Consent payload sends confirmedOriginalTarget: true ONLY when keeping original target, never alongside target.
+  const targetA = makeTarget({ id: 'conn-A', model: 'gpt-4o-A' })
+  const targetB = makeTarget({ id: 'conn-B', model: 'gpt-4o-B' })
+  assert.deepEqual(buildResumeConsentParams('job-1', 0, undefined), {
+    id: 'job-1',
+    confirmedUnknown: false,
+    confirmedOriginalTarget: true,
+  })
+  assert.deepEqual(buildResumeConsentParams('job-1', 2, targetB), {
+    id: 'job-1',
+    confirmedUnknown: true,
+    target: targetB,
+  })
+
+  // HIGH #3: Direct resume with stale renderer cache (cached current === A, server already reassigned to B -> rejects 'connection_changed')
+  // MUST refresh workspace state and open the Consent dialog instead of bypassing confirmation or throwing.
+  const job = {
+    id: 'job-paused',
+    unknown: 0,
+    inputs: {
+      projectId: 'proj-1',
+      sourceRevisionId: 'src-1',
+      sourceName: 'letter.pdf',
+      schemaRevisionId: 'rev-1',
+      strategy: 'ARTICLE' as const,
+      mode: 'single' as const,
+      target: targetA,
+    },
+  }
+  let consentOpened = 0
+  let refreshed = 0
+  const staleResumed = await resumeExtractionFlow({
+    job,
+    currentTarget: targetA,
+    callResume: async () => { throw 'connection_changed' },
+    openConsent: () => { consentOpened += 1 },
+    refresh: () => { refreshed += 1 },
+  })
+  assert.equal(staleResumed, false)
+  assert.equal(consentOpened, 1)
+  assert.equal(refreshed, 1)
+
+  // Direct resume succeeds cleanly when server confirms target matches.
+  const directResumed = await resumeExtractionFlow({
+    job,
+    currentTarget: targetA,
+    callResume: async params => {
+      assert.deepEqual(params, { id: 'job-paused', confirmedUnknown: false })
+    },
+    openConsent: () => { consentOpened += 1 },
+    refresh: () => { refreshed += 1 },
+  })
+  assert.equal(directResumed, true)
+  assert.equal(consentOpened, 1)
+  assert.equal(refreshed, 2)
+
+  // MEDIUM #10: Switching rail view (chat -> history or schema) on the SAME document during prepareUse()/admit blocks Results takeover.
+  const chatOrigin = { projectId: 'proj-A', documentId: 'doc-1', navGen: 7, view: 'chat' as const }
+  assert.equal(shouldSelectAdmittedExtraction(chatOrigin, { ...chatOrigin }, 'job-new'), true)
+  assert.equal(shouldSelectAdmittedExtraction(chatOrigin, { ...chatOrigin, view: 'history' }, 'job-new'), false)
+  assert.equal(shouldSelectAdmittedExtraction(chatOrigin, { ...chatOrigin, view: 'schema' }, 'job-new'), false)
+  assert.equal(shouldSelectAdmittedExtraction(chatOrigin, { ...chatOrigin, navGen: 8 }, 'job-new'), false)
+
+  // MEDIUM #11: Blank template creation ONLY opens the template if the researcher stayed on the originating Project overview.
+  const overviewOrigin = { projectId: 'proj-A', documentId: '', navGen: 2 }
+  assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 2 }, true), true)
+  // Opened another document while creation ran -> MUST NOT hijack navigation!
+  assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: 'doc-2', navGen: 3 }, true), false)
+  // Switched to another project -> MUST NOT hijack navigation!
+  assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-B', documentId: '', navGen: 3 }, true), false)
+  // Navigated away and back (navGen advanced) -> MUST NOT override newer navigation!
+  assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 4 }, true), false)
+  // No PDFs in project -> stays on project overview.
+  assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 2 }, false), false)
 })

@@ -21,7 +21,7 @@ import ApproveSchemaDialog from '../../studio/src/projectContexts/ApproveSchemaD
 import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { Button } from '../../studio/src/ui'
 import { PlayGlyph, RegenerateTemplateGlyph, RerunExtractionGlyph, StopGlyph } from '../../studio/src/ui/icons'
-import { useResultCorrections } from '../../studio/src/useResultCorrections'
+import { useResultCorrections, type ResultCorrections } from '../../studio/src/useResultCorrections'
 import { useSchemaChat, type SchemaChat } from '../../studio/src/useSchemaChat'
 import type { Page } from '../src/reviews.ts'
 import type { JobSummary } from '../src/workspace.ts'
@@ -267,16 +267,47 @@ export async function flushDirtySchemaBeforeQuit(
   }
 }
 
+/** Maximum message length accepted by Desktop's schemaChat / editSchema / proposeCorrections IPC contracts. */
+export const DESKTOP_CHAT_MESSAGE_LIMIT = 12_000
+
+export type InspectorNavLocation = {
+  projectId: string
+  documentId: string
+  navGen: number
+  view?: InspectorView
+}
+
+function schemaNeedsFlush(snap: SchemaEditorSnapshot): boolean {
+  if (snap.input != null) return true
+  const status = snap.save?.status
+  return status === 'dirty' || status === 'saving' || status === 'conflict' || status === 'error'
+}
+
 /**
- * Flushes both unsaved template edits and any queued/in-flight persistent project-chat writes
- * before quitting, restoring/switching archives, installing updates, or navigating away.
+ * Flushes unsaved template edits, in-flight result-correction save batches, and queued/in-flight
+ * persistent project-chat writes before quitting, restoring/switching archives, installing updates,
+ * or navigating away. Loops until all three state machines settle clean together so edits made while
+ * chat or corrections are flushing cannot slip past exit or navigation.
  */
 export async function flushInspectorBeforeExit(
   schema: Pick<SchemaEditorController, 'snapshot' | 'prepareUse' | 'flush'>,
-  chat?: Pick<SchemaChat, 'flush'> | null,
+  chat?: Pick<SchemaChat, 'flush' | 'hasPending'> | null,
+  corrections?: Pick<ResultCorrections, 'flush' | 'hasPending'> | null,
 ): Promise<void> {
-  await flushDirtySchemaBeforeQuit(schema)
-  await chat?.flush?.()
+  const MAX_PASSES = 5
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
+    await flushDirtySchemaBeforeQuit(schema)
+    await corrections?.flush?.()
+    await chat?.flush?.()
+    if (
+      !schemaNeedsFlush(schema.snapshot())
+      && !corrections?.hasPending?.()
+      && !chat?.hasPending?.()
+    ) {
+      return
+    }
+  }
+  throw new Error('Changes are still being edited or saved. Finish your edits before leaving.')
 }
 
 /** Returns why the active template cannot be generated/regenerated right now (enforces ADR 0038 scope choice). */
@@ -682,10 +713,16 @@ export type InspectorProps = {
   latestJob?: DesktopJobSummary
   selection: SelectionChannel
   mark: (m?: Mark) => void
-  onAdmit: (mode: 'single' | 'sample' | 'batch', schemaRevisionId: string, sourceIds: readonly string[]) => Promise<string | undefined>
+  onAdmit: (
+    mode: 'single' | 'sample' | 'batch',
+    schemaRevisionId: string,
+    sourceIds: readonly string[],
+    origin?: InspectorNavLocation,
+  ) => Promise<string | undefined>
   onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<boolean | void>
   onOpenDocument: (documentId: string, jobId?: string) => void
   onOpenProject: () => void
+  getNavLocation?: () => InspectorNavLocation
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
   history: ReactNode
 }
@@ -709,6 +746,7 @@ export default function Inspector({
   onControl,
   onOpenDocument,
   onOpenProject,
+  getNavLocation,
   registerBeforeExit,
   history,
 }: InspectorProps) {
@@ -727,6 +765,8 @@ export default function Inspector({
   }, [selectedSchemaId, activeExtractionSchemaId, onSelectSchema])
 
   const inspectorMountedRef = useRef(true)
+  const viewRef = useRef(view)
+  viewRef.current = view
   useEffect(() => {
     inspectorMountedRef.current = true
     return () => { inspectorMountedRef.current = false }
@@ -801,13 +841,8 @@ export default function Inspector({
     sourceRepresentationId: effectiveSourceRevisionId,
     scope: chatScope,
     transport: chatTransport,
+    maxMessageLength: DESKTOP_CHAT_MESSAGE_LIMIT,
   })
-  const chatFlush = chat.flush
-  useEffect(() => {
-    if (!registerBeforeExit) return
-    registerBeforeExit(() => flushInspectorBeforeExit(schema, { flush: chatFlush }))
-    return () => registerBeforeExit(null)
-  }, [registerBeforeExit, schema, chatFlush])
 
   const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
   const [activePage, setActivePage] = useState<Page | undefined>()
@@ -841,6 +876,19 @@ export default function Inspector({
     onTemplateChange: onCorrectionTemplateChange,
     transport: correctionsTransport,
   })
+  const chatFlush = chat.flush
+  const chatHasPending = chat.hasPending
+  const correctionsFlush = corrections.flush
+  const correctionsHasPending = corrections.hasPending
+  useEffect(() => {
+    if (!registerBeforeExit) return
+    registerBeforeExit(() => flushInspectorBeforeExit(
+      schema,
+      { flush: chatFlush, hasPending: chatHasPending },
+      { flush: correctionsFlush, hasPending: correctionsHasPending },
+    ))
+    return () => registerBeforeExit(null)
+  }, [registerBeforeExit, schema, chatFlush, chatHasPending, correctionsFlush, correctionsHasPending])
 
   const pendingCorrections = corrections.pending
   const proposed = useMemo(
@@ -966,6 +1014,8 @@ export default function Inspector({
       setActionError('Pause, resume, or stop the open extraction for this document first.')
       return
     }
+    const startNav = getNavLocation?.()
+    const startView = viewRef.current
     savingForRunRef.current = true
     setSavingForRun(true)
     setActionError(null)
@@ -974,8 +1024,8 @@ export default function Inspector({
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many in the template header before running.')
       }
-      const admittedJobId = await onAdmit('single', prepared.schemaRevisionId, [source.id])
-      if (admittedJobId && inspectorMountedRef.current) {
+      const admittedJobId = await onAdmit('single', prepared.schemaRevisionId, [source.id], startNav)
+      if (admittedJobId && inspectorMountedRef.current && (getNavLocation || viewRef.current === startView)) {
         handleViewChange('results', admittedJobId)
       }
     } catch (reason) {
@@ -992,6 +1042,7 @@ export default function Inspector({
       setProjectError('Configure an extraction model first.')
       return
     }
+    const startNav = getNavLocation?.()
     setProjectBusy(true)
     setProjectError(null)
     try {
@@ -1005,7 +1056,7 @@ export default function Inspector({
         .map(docId => data.sources.find(s => s.documentId === docId)?.id)
         .filter((id): id is string => Boolean(id))
       if (!sourceRevisionIds.length) throw new Error('Select at least one document.')
-      await onAdmit(kind === 'pilot' ? 'sample' : 'batch', prepared.schemaRevisionId, sourceRevisionIds)
+      await onAdmit(kind === 'pilot' ? 'sample' : 'batch', prepared.schemaRevisionId, sourceRevisionIds, startNav)
       refresh?.()
     } catch (reason) {
       setProjectError(explainDesktopError(reason))
@@ -1470,6 +1521,7 @@ export default function Inspector({
           templateShown={open && view === 'schema'}
           onShowView={handleViewChange}
           mode={view === 'chat' ? 'full' : 'step'}
+          maxMessageLength={DESKTOP_CHAT_MESSAGE_LIMIT}
         />
 
         {regenerating === schemaSnap.replacementVersion && schemaTarget && schemaReady && schemaSnap.recordScope !== null && (
