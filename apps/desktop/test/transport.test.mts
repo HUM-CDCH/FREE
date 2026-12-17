@@ -1108,3 +1108,101 @@ test('probe 422 rejecting chat_template_kwargs while echoing response_format ret
   assert.equal(JSON.stringify(bodies[0]!.messages).includes(secondCheck), false)
   resetTransportCapabilityCaches()
 })
+
+test('422 context-length and unrelated errors echoing chat_template_kwargs and response_format fail immediately without prompt-only fallback or cache poisoning', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let mode: 'context-openai' | 'context-pydantic' | 'unrelated-pydantic' | 'ok' = 'context-openai'
+
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if (mode === 'context-openai') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "This model's maximum context length is 32768 tokens. However, your messages resulted in 41000 tokens.",
+            type: 'invalid_request_error',
+            code: 'context_length_exceeded',
+          },
+          request: body,
+        }),
+        { status: 422 },
+      )
+    }
+    if (mode === 'context-pydantic') {
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'value_error',
+              loc: ['body', 'messages'],
+              msg: 'Prompt exceeds maximum context length (41000 > 32768 tokens)',
+              input: body,
+            },
+          ],
+        }),
+        { status: 422 },
+      )
+    }
+    if (mode === 'unrelated-pydantic') {
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'greater_than',
+              loc: ['body', 'temperature'],
+              msg: 'Input should be greater than 0',
+              input: body,
+            },
+          ],
+        }),
+        { status: 422 },
+      )
+    }
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: text }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+
+  const cfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'echo-context-length-model',
+    baseUrl: 'http://127.0.0.1:18082/v1',
+  }
+
+  // 1. OpenAI-style 422 context-length error echoing full request with chat_template_kwargs + response_format
+  await assert.rejects(complete(cfg, request), (err: Error) => err.message === 'context_exceeded')
+  assert.equal(bodies.length, 1, 'context-length error MUST fail immediately on attempt 1 without retrying')
+  assert.ok('chat_template_kwargs' in bodies[0]!)
+  assert.ok(bodies[0]!.response_format)
+
+  // 2. Pydantic-style 422 context-length error echoing full request inside `input`
+  bodies.length = 0
+  mode = 'context-pydantic'
+  await assert.rejects(complete(cfg, request), (err: Error) => err.message === 'context_exceeded')
+  assert.equal(bodies.length, 1)
+  assert.ok('chat_template_kwargs' in bodies[0]!)
+  assert.ok(bodies[0]!.response_format)
+
+  // 3. Unrelated Pydantic 422 echoing `input` with both keys MUST NOT drop extra kwargs or structured output
+  bodies.length = 0
+  mode = 'unrelated-pydantic'
+  await assert.rejects(complete(cfg, request), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(bodies.length, 1)
+  assert.ok('chat_template_kwargs' in bodies[0]!)
+  assert.ok(bodies[0]!.response_format)
+
+  // 4. Subsequent normal call MUST still send BOTH chat_template_kwargs and response_format (caches untouched!)
+  bodies.length = 0
+  mode = 'ok'
+  const out = await complete(cfg, request)
+  assert.equal(out.text, text)
+  assert.equal(bodies.length, 1)
+  assert.deepEqual(bodies[0]!.chat_template_kwargs, { enable_thinking: false })
+  assert.ok(bodies[0]!.response_format)
+  resetTransportCapabilityCaches()
+})

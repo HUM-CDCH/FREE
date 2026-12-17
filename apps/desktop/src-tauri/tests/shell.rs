@@ -255,6 +255,7 @@ fn private_operations() {
         "approveSchema",
         "saveDefinition",
         "approveDefinition",
+        "quit_flush_ack",
     ] {
         assert!(!forwarded(name), "{name}");
     }

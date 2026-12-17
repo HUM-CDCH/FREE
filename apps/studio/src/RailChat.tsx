@@ -59,6 +59,8 @@ export type RailChatProps = {
   latest: GuideInput['latest']
   /** A read-only inspection: the chat offers no step. */
   readOnly?: boolean
+  /** Optional host capability flags controlling workflow copy (default to Studio Web capabilities). */
+  capabilities?: GuideInput['capabilities']
   /** Results is the rail's open view. */
   resultsShown?: boolean
   /** The Template view is the rail's open view. */
@@ -84,7 +86,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -170,6 +172,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     dismissed,
     project: project ? { ...project.guide, moreDocuments: more.value, canUpload: !!project.addDocuments } : null,
     blocker,
+    capabilities,
   }
   // Results offers to mark the review and go on to the next document: which one, as the review step has it.
   const following = project ? reviewFollowing(guide) : null
@@ -184,7 +187,12 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const where: ChatWhere = { view: resultsShown ? 'results' : templateShown ? 'template' : 'chat', results: !!corrections?.available }
   // Changes a message proposed to the results wait for the researcher first, as the latest message's answer (ADR 0035).
   const proposed = corrections?.pending ?? null
-  const correcting = proposed && correctionStep(proposed.request, proposed.proposal.corrections.length, corrections?.busy === 'saving')
+  const correcting = proposed && correctionStep(
+    proposed.request,
+    proposed.proposal.corrections.length,
+    corrections?.busy === 'saving',
+    capabilities?.correctionsGuideFutureRuns ?? true,
+  )
   // What the values could not meet but the template holds is offered as a new run, after the changes (ADR 0042).
   const offeredRun = corrections?.rerun && !readOnly ? rerunOfferStep(guide, corrections.rerun.request, corrections.rerun.reason) : null
   // A message that asked to extract is answered by its own step until the researcher chooses; else the next step.
@@ -431,7 +439,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // The whole conversation cleared, once confirmed: not while a reply, edit, or proposal is on its way (ADR 0029).
   const [confirmingClear, setConfirmingClear] = useState(false)
   const clearRef = useRef<HTMLButtonElement>(null)
-  const clearBusy = chat.asking !== null || chat.loading || !!pending || !!corrections?.busy || !!corrections?.pending
+  const clearBusy = chat.asking !== null || chat.loading || !!pending || corrections?.busy === 'proposing' || corrections?.busy === 'saving'
   const clear = !readOnly && (chat.messages.length > 0 || instructions.items.length > 0) && (
     <button ref={clearRef} type="button" disabled={clearBusy} onClick={() => setConfirmingClear(true)}
       title={clearBusy ? 'Clear the conversation once the reply or proposal is settled' : 'Clear the conversation'}

@@ -83,19 +83,43 @@ export type ProjectChatLog = {
   clear(): Promise<void>
 }
 
+export type ProjectChatLogOptions = {
+  /** Called when an append is permanently rejected (e.g. `secret_in_message`) and dropped without requeuing. */
+  onRejected?: (entries: readonly { id: string; entry: ProjectChatEntry }[], error: unknown) => void
+}
+
+/** True when a project-chat write was permanently rejected (such as containing a configured API key) and must never be retried. */
+export function isNonRetryableProjectChatError(err: unknown): boolean {
+  if (typeof err === 'string') return err === 'secret_in_message'
+  if (typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'secret_in_message') {
+    return true
+  }
+  if (err instanceof Error) {
+    return err.message === 'secret_in_message' || /remove the api key/i.test(err.message)
+  }
+  return false
+}
+
 /**
  * A Project Context's stored chat: read once, then appended to in the order things are said. Writes go one after
- * another, so the stored order is the order kept here; one that fails stays queued and goes again with the next, its
- * IDs making a repeat harmless.
+ * another, so the stored order is the order kept here; one that fails transiently stays queued and goes again with
+ * the next, its IDs making a repeat harmless, while permanently rejected writes (e.g. `secret_in_message`) are
+ * dropped immediately and reported via `onRejected`.
  */
-export function useProjectChatLog(projectContextId: string | null, transport?: ProjectChatTransport): ProjectChatLog {
+export function useProjectChatLog(
+  projectContextId: string | null,
+  transport?: ProjectChatTransport,
+  options?: ProjectChatLogOptions,
+): ProjectChatLog {
   const [loaded, setLoaded] = useState<ProjectChatLog['loaded']>(null)
   const [unsaved, setUnsaved] = useState(false)
   const queue = useRef<{ id: string; entry: ProjectChatEntry }[]>([])
   const writing = useRef<Promise<void>>(Promise.resolve())
   const transportRef = useRef(transport)
+  const onRejectedRef = useRef(options?.onRejected)
   useEffect(() => {
     transportRef.current = transport
+    onRejectedRef.current = options?.onRejected
   })
 
   useEffect(() => {
@@ -125,7 +149,24 @@ export function useProjectChatLog(projectContextId: string | null, transport?: P
           } else {
             await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
           }
-        } catch {
+        } catch (error) {
+          if (isNonRetryableProjectChatError(error)) {
+            const rejectedId = typeof error === 'object' && error !== null && 'rejectedId' in error
+              ? (error as { rejectedId?: unknown }).rejectedId
+              : undefined
+            const rejectedIndex = typeof rejectedId === 'string'
+              ? batch.findIndex((item) => item.id === rejectedId)
+              : -1
+            if (rejectedIndex >= 0) {
+              const rejected = batch[rejectedIndex]!
+              const remaining = batch.slice(rejectedIndex + 1)
+              if (remaining.length > 0) queue.current.unshift(...remaining)
+              onRejectedRef.current?.([rejected], error)
+            } else {
+              onRejectedRef.current?.(batch, error)
+            }
+            continue
+          }
           queue.current.unshift(...batch)
           setUnsaved(true)
           return

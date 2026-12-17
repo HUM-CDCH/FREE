@@ -423,5 +423,26 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
     }
   }, [controller, scope.allowSchemaSwitch, scope.initialRevision])
 
+  useEffect(() => {
+    if (!scope.extractionSchemaId || scope.initialRevision !== null) return
+    const abort = new AbortController()
+    const targetId = scope.extractionSchemaId
+    const invokeFn = scope.invoke ?? call
+    void listDesktopExtractionSchemas(scope.projectId, invokeFn)
+      .then(async schemas => {
+        if (abort.signal.aborted) return
+        const summary = schemas.find(item => item.id === targetId)
+        if (!summary?.latestRevisionId) return
+        const revision = await getDesktopSchemaRevision(summary.latestRevisionId, invokeFn)
+        if (abort.signal.aborted) return
+        controller.reconcileServerState(
+          { ...revision, name: summary.name },
+          { allowSchemaSwitch: true },
+        )
+      })
+      .catch(() => {})
+    return () => abort.abort()
+  }, [controller, scope.projectId, scope.extractionSchemaId, scope.initialRevision, scope.invoke])
+
   return controller
 }

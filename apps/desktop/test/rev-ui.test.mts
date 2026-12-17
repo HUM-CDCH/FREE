@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
+import { createRoot } from 'react-dom/client'
+import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Page } from '../src/reviews.ts'
 
@@ -16,10 +18,10 @@ registerHooks({
   },
 })
 
-const { hasOpenJob } = await import('../ui/session.ts')
+const { hasOpenJob, Session } = await import('../ui/session.ts')
 const { workflowActionsState } = await import('../ui/App.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
-const { activeEdit, isHistoricalCut, keepLoadedPage, reduceEditor, revealProposalDisplayState, visibleProposedChange } = await import('../ui/Review.tsx')
+const { default: Review, activeEdit, isHistoricalCut, keepLoadedPage, reduceEditor, revealProposalDisplayState, visibleProposedChange } = await import('../ui/Review.tsx')
 
 const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
   id: 'job-1',
@@ -308,4 +310,174 @@ test('MEDIUM #14: revealProposalDisplayState exits focus mode, clears filters, a
     closed,
   })
   assert.equal(historical.shouldReveal, false)
+})
+
+test('Round 3 HIGH #4 + MEDIUM #16 + LOW #19: Review enforces bounded flex scroll layout with pinned Export, reports displayedSnapshot, and defers proposal scroll until visible', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const pageV1: Page = {
+    version: 1,
+    revision: 0,
+    remaining: 1,
+    finalized: false,
+    values: [{
+      id: 'val-1',
+      recordId: 'rec-1',
+      recordLabel: 'Record 1',
+      path: ['title'],
+      node: { id: 'f-title', name: 'title', type: 'string' },
+      value: 'Old Title',
+      status: 'PENDING',
+      evidence: [],
+      correction: null,
+    }] as unknown as Page['values'],
+  }
+
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd === 'api' && args.method === 'review') return pageV1
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const selection = createSelectionChannel()
+  const snapshots: Array<{ jobId: string; version: number; failed: boolean } | null> = []
+  const scrollCalls: unknown[] = []
+  const job = makeJob({ id: 'job-1', version: 1 })
+  const proposed = {
+    key: 42,
+    extractionId: 'job-1',
+    changes: new Map([['val-1', {
+      valueId: 'val-1',
+      label: 'Record 1 · title',
+      action: 'EDITED' as const,
+      current: 'Old Title',
+      value: 'New Title',
+      expectedRevision: 0,
+      reason: 'fix typo',
+    }]]),
+  }
+  const sessionValue = {
+    data: {
+      projects: [], projectSources: [], projectId: 'proj-1', jobs: [job], active: false,
+      connections: [], sessionMissing: [], preparation: null, cuda: null, codexRuntime: null,
+      modelInventory: [], preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya' as const, ocrModelChosen: true, wizardNeeded: false },
+      roles: {}, sources: [], schemas: [], extractionSchemas: [],
+    },
+    busy: '',
+    error: '',
+    notice: '',
+    work: async () => true,
+    connect: () => {},
+  }
+
+  const renderReview = (visible: boolean, nextProposed: typeof proposed | null) =>
+    React.createElement(
+      Session.Provider,
+      { value: sessionValue },
+      React.createElement(Review, {
+        job,
+        mark: () => {},
+        selection,
+        proposed: nextProposed,
+        visible,
+        onDisplayedSnapshot: snap => snapshots.push(snap),
+      }),
+    )
+
+  try {
+    // 1. Mount Review hidden (e.g. while researcher is on Chat tab) and deliver a live proposal.
+    await React.act(async () => {
+      root.render(renderReview(false, null))
+      await Promise.resolve()
+    })
+    await React.act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    })
+
+    // HIGH #4: Root uses bounded flex column layout; inner review list is flex-1 overflow-y-auto; Export bar is shrink-0.
+    const rootPanel = container.querySelector('[data-results-panel]') as HTMLElement | null
+    assert.ok(rootPanel)
+    assert.match(rootPanel.className, /\bflex\b/)
+    assert.match(rootPanel.className, /\bh-full\b/)
+    assert.match(rootPanel.className, /\bmin-h-0\b/)
+    assert.match(rootPanel.className, /\bflex-col\b/)
+    const scrollRegion = container.querySelector('[aria-label="Review values"]') as HTMLElement | null
+    assert.ok(scrollRegion)
+    assert.match(scrollRegion.className, /\bmin-h-0\b/)
+    assert.match(scrollRegion.className, /\bflex-1\b/)
+    assert.match(scrollRegion.className, /\boverflow-y-auto\b/)
+    const exportBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Export')
+    assert.ok(exportBtn)
+    assert.match(exportBtn.parentElement?.className ?? '', /\bshrink-0\b/)
+
+    // MEDIUM #16: onDisplayedSnapshot reports exact displayed version & refresh status.
+    assert.deepEqual(snapshots.at(-1), { jobId: 'job-1', version: 1, failed: false })
+
+    // Wire bounding rects & scrollTo spy on the scroll region and value row.
+    scrollRegion.scrollTo = ((opts: unknown) => { scrollCalls.push(opts) }) as typeof scrollRegion.scrollTo
+    scrollRegion.getBoundingClientRect = () => ({ top: 0, bottom: 200, left: 0, right: 300, width: 300, height: 200, x: 0, y: 0, toJSON: () => ({}) })
+    const valueRow = container.querySelector('[data-result-key="val-1"]') as HTMLElement | null
+    assert.ok(valueRow)
+    valueRow.getBoundingClientRect = () => ({ top: 500, bottom: 540, left: 0, right: 300, width: 300, height: 40, x: 0, y: 500, toJSON: () => ({}) })
+
+    // 2. LOW #19: Proposal arrives while Results is hidden (visible=false) -> MUST NOT prematurely consume scroll.
+    await React.act(async () => {
+      root.render(renderReview(false, proposed))
+    })
+    assert.equal(scrollCalls.length, 0)
+
+    // 3. When Results becomes visible (visible=true), proposal scrolls into view once.
+    await React.act(async () => {
+      root.render(renderReview(true, proposed))
+    })
+    assert.equal(scrollCalls.length, 1)
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      getComputedStyle: savedGlobals.getComputedStyle,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
 })

@@ -40,6 +40,7 @@ type CellSpec =
   | { rich: string[]; phonetic?: string }
   | { formula: string; result?: string | number; type?: string }
   | { num: number; style: number }
+  | { date: string }
   | { error: string }
   | null
 
@@ -112,6 +113,9 @@ function buildXlsx(options: {
             }
             if ('num' in v) {
               return `<c r="${ref}" s="${v.style}"><v>${v.num}</v></c>`
+            }
+            if ('date' in v) {
+              return `<c r="${ref}" t="d"><v>${escapeXml(v.date)}</v></c>`
             }
             if ('error' in v) {
               return `<c r="${ref}" t="e"><v>${escapeXml(v.error)}</v></c>`
@@ -432,6 +436,42 @@ test('converts Excel 1900 date serials accurately before and after the Lotus 1-2
       '1900-02-28T00:00:00.000Z',
       '1900-03-01T00:00:00.000Z',
       '2026-09-30T00:00:00.000Z',
+    ],
+  )
+})
+
+test('parses timezone-naive OOXML t="d" ISO date headers strictly as UTC independent of local timezone', async () => {
+  const xlsx = buildXlsx({
+    sheets: [
+      {
+        name: 'IsoDates',
+        rows: [
+          {
+            r: 1,
+            cells: [
+              { c: 1, v: { date: '2026-01-01T00:00:00' } },
+              { c: 2, v: { date: '2026-01-01T00:00:00.500' } },
+              { c: 3, v: { date: '2026-01-01 00:00:00' } },
+              { c: 4, v: { date: '2026-01-01' } },
+              { c: 5, v: { date: '2026-01-01T02:00:00+02:00' } },
+              { c: 6, v: { date: '2026-01-01T00:00:00Z' } },
+            ],
+          },
+        ],
+      },
+    ],
+  })
+
+  const preview = await previewWorkbook(xlsx, 'IsoDates', 1)
+  assert.deepEqual(
+    preview.columns.map((c) => c.name),
+    [
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.500Z',
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
     ],
   )
 })

@@ -409,6 +409,35 @@ export function resolveHttpDropdownModel(
   return discovered.some(m => m.id === currentModel) ? currentModel : discovered[0]!.id
 }
 
+/**
+ * Reconciles an HTTP model discovery completion against concurrent manual model edits:
+ * never overwrites a model ID the user typed while discovery was in-flight, and never
+ * restores a stale captured model ID when discovery returns empty or fails.
+ */
+export function applyHttpDiscoveryResult(options: {
+  state: HttpModelsState
+  discoveredModel: string
+  currentModel: string
+  userEditedDuringFetch: boolean
+}): {
+  nextModel: string | null
+  manualMode: boolean
+} {
+  const { state, discoveredModel, currentModel, userEditedDuringFetch } = options
+  const hasModels = state.phase === 'done' && state.models.length > 0
+  if (userEditedDuringFetch) {
+    const matchesDiscovered = hasModels && state.models.some(m => m.id === currentModel)
+    return { nextModel: null, manualMode: !matchesDiscovered }
+  }
+  if (!hasModels) {
+    return { nextModel: null, manualMode: true }
+  }
+  return {
+    nextModel: discoveredModel || state.models[0]!.id,
+    manualMode: false,
+  }
+}
+
 export async function fetchHttpModels(
   invoke: Invoke,
   params: { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string },
@@ -1059,6 +1088,7 @@ export function NewConnection({
   const authGenerationRef = useRef(0)
   const catalogGenerationRef = useRef(0)
   const httpModelsGenRef = useRef(0)
+  const httpModelEditGenRef = useRef(0)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   const baseUrlInput = useRef<HTMLInputElement>(null)
@@ -1344,6 +1374,7 @@ export function NewConnection({
   async function loadHttpModels() {
     if (provider === 'codex-cli') return
     const generation = ++httpModelsGenRef.current
+    const editGenAtStart = httpModelEditGenRef.current
     const baseUrl = provider === 'openai-compatible' ? baseUrlInput.current?.value.trim() : undefined
     const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
     if (!apiKey && password.current?.value) clear()
@@ -1355,8 +1386,14 @@ export function NewConnection({
     )
     if (!mountedRef.current || httpModelsGenRef.current !== generation) return
     setHttpModels(state)
-    setManualModelMode(state.phase !== 'done' || state.models.length === 0)
-    if (model) setHttpModel(model)
+    const outcome = applyHttpDiscoveryResult({
+      state,
+      discoveredModel: model,
+      currentModel: httpModelRef.current,
+      userEditedDuringFetch: httpModelEditGenRef.current !== editGenAtStart,
+    })
+    setManualModelMode(outcome.manualMode)
+    if (outcome.nextModel !== null) setHttpModel(outcome.nextModel)
   }
   const codexSelectPlaceholder = !codexRuntimeReady
     ? (!codexRuntime?.supported
@@ -1470,7 +1507,10 @@ export function NewConnection({
                     name="model"
                     aria-label="Model"
                     value={selectedHttpDropdownModel}
-                    onChange={event => setHttpModel(event.target.value)}
+                    onChange={event => {
+                      httpModelEditGenRef.current += 1
+                      setHttpModel(event.target.value)
+                    }}
                     required
                   >
                     {httpDiscovered.map(m => (
@@ -1484,7 +1524,10 @@ export function NewConnection({
                     name="model"
                     placeholder="Model ID"
                     value={httpModel}
-                    onChange={event => setHttpModel(event.target.value)}
+                    onChange={event => {
+                      httpModelEditGenRef.current += 1
+                      setHttpModel(event.target.value)
+                    }}
                     required
                     spellCheck={false}
                     maxLength={256}

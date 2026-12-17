@@ -66,10 +66,109 @@ const CAPABILITY_CACHE_MAX = 256
 const noExtraKwargsCache = new Set<string>()
 const promptOnlyCache = new Set<string>()
 
-const UNKNOWN_EXTRA_KWARGS_RE =
-  /(?:truncate|chat_template_kwargs|enable_thinking|extra_forbidden|unrecognized|unknown\s+(?:field|parameter|property|argument)|not\s+permitted)/i
-const UNSUPPORTED_STRUCTURED_OUTPUT_RE =
-  /(?:response_format|json_schema|json_object|structured\s+output|grammar|guided_json)/i
+const CONTEXT_LENGTH_RE =
+  /(?:context[_ ]length(?:_exceeded)?|maximum\s+context|max(?:imum)?\s+(?:context|input|prompt|sequence)\s+(?:length|size|tokens?)|too\s+many\s+(?:input\s+|prompt\s+)?tokens|exceeds?\s+(?:the\s+)?(?:model'?s\s+)?(?:max(?:imum)?\s+)?(?:context|token)|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|token\s+limit\s+exceeded)/i
+const EXTRA_KWARGS_NAME_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b/i
+const EXTRA_KWARGS_PARAM_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b(?!["']?\s*:)/i
+const EXTRA_KWARGS_REFUSAL_RE =
+  /(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted|additional\s+properties|unrecognized|unknown\s+(?:field|parameter|property|argument|key|option)|unsupported\s+(?:field|parameter|property|argument|key|option|value)|not\s+(?:permitted|allowed|supported|recognized)|unexpected\s+(?:field|parameter|keyword|argument)|invalid\s+(?:field|parameter|property|argument))/i
+const STRUCTURED_OUTPUT_NAME_RE =
+  /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b/i
+const STRUCTURED_OUTPUT_PARAM_RE =
+  /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
+const STRUCTURED_OUTPUT_REFUSAL_RE =
+  /(?:unsupported|not\s+supported|does\s+not\s+support|doesn't\s+support|cannot\s+use|not\s+(?:allowed|permitted|available|implemented|enabled)|unrecognized|unknown\s+(?:field|parameter|property|argument|type|format)|invalid\s+(?:field|parameter|property|argument|value|type|response_format)|must\s+be|only\s+supports?|extra_forbidden)/i
+
+function stripEchoedRequestPayload(text: string): string {
+  // Remove embedded JSON chat-completion request blobs echoed inside error messages.
+  return text.replace(/\{[\s\S]*?"messages"\s*:[\s\S]*\}/i, '')
+}
+
+function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwargs' | 'structured_output' | null {
+  let parsed: unknown
+  try { parsed = JSON.parse(errBody) } catch { parsed = undefined }
+
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>
+
+    // FastAPI / Pydantic validation error list: inspect loc/type/msg only and ignore echoed `input`.
+    if (Array.isArray(obj.detail)) {
+      const items = obj.detail
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+        .map(item => ({
+          type: typeof item.type === 'string' ? item.type : '',
+          msg: typeof item.msg === 'string' ? item.msg : '',
+          loc: Array.isArray(item.loc) ? item.loc.map(String).join('.') : '',
+        }))
+      if (items.some(i => CONTEXT_LENGTH_RE.test(`${i.type} ${i.msg}`))) {
+        return 'context_exceeded'
+      }
+      if (items.some(i =>
+        (EXTRA_KWARGS_NAME_RE.test(i.loc) || EXTRA_KWARGS_PARAM_RE.test(stripEchoedRequestPayload(i.msg))) &&
+        EXTRA_KWARGS_REFUSAL_RE.test(`${i.type} ${i.msg}`),
+      )) {
+        return 'extra_kwargs'
+      }
+      if (items.some(i =>
+        STRUCTURED_OUTPUT_NAME_RE.test(i.loc) ||
+        (STRUCTURED_OUTPUT_PARAM_RE.test(stripEchoedRequestPayload(i.msg)) && STRUCTURED_OUTPUT_REFUSAL_RE.test(`${i.type} ${i.msg}`)),
+      )) {
+        return 'structured_output'
+      }
+      return null
+    }
+
+    // Standard JSON error payloads (OpenAI, vLLM, llama.cpp, Ollama, LiteLLM): inspect error metadata only,
+    // never echoed `request` / `input` / `body` / `payload` fields.
+    const parts: string[] = []
+    let param = ''
+    if (typeof obj.error === 'string') {
+      parts.push(obj.error)
+    } else if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
+      const err = obj.error as Record<string, unknown>
+      for (const field of ['message', 'type', 'code'] as const) {
+        if (typeof err[field] === 'string') parts.push(err[field])
+      }
+      if (typeof err.param === 'string') {
+        param = err.param
+        parts.push(err.param)
+      }
+    }
+    if (typeof obj.message === 'string') parts.push(obj.message)
+    if (typeof obj.detail === 'string') parts.push(obj.detail)
+    if (typeof obj.code === 'string') parts.push(obj.code)
+
+    const rawText = parts.join(' ')
+    if (!rawText) return null
+    if (CONTEXT_LENGTH_RE.test(rawText)) return 'context_exceeded'
+    const sanitized = stripEchoedRequestPayload(rawText)
+    if (
+      (param && EXTRA_KWARGS_NAME_RE.test(param)) ||
+      (EXTRA_KWARGS_PARAM_RE.test(sanitized) && EXTRA_KWARGS_REFUSAL_RE.test(sanitized))
+    ) {
+      return 'extra_kwargs'
+    }
+    if (
+      (param && STRUCTURED_OUTPUT_NAME_RE.test(param)) ||
+      (STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) && STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized))
+    ) {
+      return 'structured_output'
+    }
+    return null
+  }
+
+  // Plain-text 400/422 error body.
+  const bounded = errBody.slice(0, 8192)
+  if (CONTEXT_LENGTH_RE.test(bounded)) return 'context_exceeded'
+  const sanitized = stripEchoedRequestPayload(bounded)
+  if (EXTRA_KWARGS_PARAM_RE.test(sanitized) && EXTRA_KWARGS_REFUSAL_RE.test(sanitized)) {
+    return 'extra_kwargs'
+  }
+  if (STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) && STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)) {
+    return 'structured_output'
+  }
+  return null
+}
 
 const HTTP_MODELS_TIMEOUT_MS = 15_000
 const HTTP_MODELS_MAX_BYTES = 1024 * 1024
@@ -242,14 +341,16 @@ async function http(
       if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
 
       if (response.status === 400 || response.status === 422) {
+        const kind = classifyHttp4xxError(errBody)
+        if (kind === 'context_exceeded') reject('context_exceeded', true)
         // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
         // echoing the request's `response_format` never drops structured output or leaks hidden probes.
-        if (sendExtraKwargs && UNKNOWN_EXTRA_KWARGS_RE.test(errBody)) {
+        if (kind === 'extra_kwargs' && sendExtraKwargs) {
           cacheCapability(noExtraKwargsCache, extraKey)
           sendExtraKwargs = false
           continue
         }
-        if (useStructuredFormat && UNSUPPORTED_STRUCTURED_OUTPUT_RE.test(errBody)) {
+        if (kind === 'structured_output' && useStructuredFormat) {
           cacheCapability(promptOnlyCache, promptKey)
           useStructuredFormat = false
           continue
@@ -666,6 +767,7 @@ export type CodexAuthController = {
   cancelLogin(): Promise<{ cancelled: true }>
   logout(): Promise<{ state: 'unauthenticated' }>
   hasActiveLogin(): boolean
+  containsAuthUrl?(text: string): boolean
   dispose(): Promise<void>
 }
 
@@ -756,6 +858,7 @@ export function createCodexAuthController(
   const loginTimeoutMs = options?.loginTimeoutMs ?? AUTH_LOGIN_TIMEOUT_MS
   let disposed = false
   let inMemoryStatus: CodexAuthStatus | null = null
+  const issuedAuthUrls = new Set<string>()
   let activeLogin: ActiveLogin | null = null
   let cancelPendingCount = 0
   const retiringCleanups = new Set<Promise<void>>()
@@ -806,6 +909,7 @@ export function createCodexAuthController(
     await enqueueOp(async () => {
       await cancelActiveLogin(false)
       inMemoryStatus = null
+      issuedAuthUrls.clear()
     })
   }
 
@@ -1092,6 +1196,11 @@ export function createCodexAuthController(
         nextId: () => nextRpcId++,
       }
       activeLogin = sessionHandle
+      if (issuedAuthUrls.size >= 32) {
+        const oldest = issuedAuthUrls.values().next().value
+        if (oldest !== undefined) issuedAuthUrls.delete(oldest)
+      }
+      issuedAuthUrls.add(authUrl)
       inMemoryStatus = { state: 'pending', loginId, authUrl }
 
       loginTimer = setTimeout(() => {
@@ -1268,8 +1377,16 @@ export function createCodexAuthController(
   }
 
   const hasActiveLogin = () => !!activeLogin
+  const containsAuthUrl = (text: string) => {
+    if (!text) return false
+    if (inMemoryStatus?.authUrl && text.includes(inMemoryStatus.authUrl)) return true
+    for (const url of issuedAuthUrls) {
+      if (text.includes(url)) return true
+    }
+    return false
+  }
 
-  return { status, startLogin, cancelLogin, logout, hasActiveLogin, dispose }
+  return { status, startLogin, cancelLogin, logout, hasActiveLogin, containsAuthUrl, dispose }
 }
 
 export async function listCodexModels(signal?: AbortSignal, executable?: CodexExecutableInput): Promise<CodexCatalogResult> {

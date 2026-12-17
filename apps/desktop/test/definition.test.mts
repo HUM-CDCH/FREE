@@ -624,3 +624,72 @@ test('directory keeps independent 1-doc batches separate (both distinct batchIds
   assert.deepEqual(dir.projects[0].summary.runningBatch, { completedMemberCount: 0, memberCount: 1 })
   assert.ok(store.getSchemaRevision(rev.id))
 })
+
+test('directory selects active RUN batch and exposes batchId while ignoring newer PAUSING pilot', async (t) => {
+  const { q, db, lib, file, project, rev } = setupTemplate(t)
+  const s1 = await lib.importPDF(project.id, file)
+  const { writeFileSync } = await import('node:fs')
+  const { dirname, join } = await import('node:path')
+  const file2 = join(dirname(file), 'second.pdf')
+  writeFileSync(file2, '%PDF-1.6\nsecond pdf\n%%EOF')
+  const s2 = await lib.importPDF(project.id, file2)
+
+  // Older batch A (2 members: 1 complete, 1 running with intent RUN)
+  const batchA = randomUUID()
+  const a1 = q.admit(randomUUID(), {
+    projectId: project.id,
+    sourceRevisionId: s1.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: s1.generation,
+    strategy: 'CATALOG',
+    model: 'test',
+    mode: 'batch',
+    batchId: batchA,
+  })
+  const a2 = q.admit(randomUUID(), {
+    projectId: project.id,
+    sourceRevisionId: s2.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: s2.generation,
+    strategy: 'CATALOG',
+    model: 'test',
+    mode: 'batch',
+    batchId: batchA,
+  })
+  db.prepare("UPDATE job SET state='complete', intent='RUN' WHERE id=?").run(a1.id)
+  db.prepare("UPDATE job SET state='running', intent='RUN' WHERE id=?").run(a2.id)
+
+  // Newer pilot B (higher rowid, running state but PAUSE intent => PAUSING)
+  const batchB = randomUUID()
+  const b1 = q.admit(randomUUID(), {
+    projectId: project.id,
+    sourceRevisionId: s1.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: s1.generation,
+    strategy: 'CATALOG',
+    model: 'test',
+    mode: 'sample',
+    batchId: batchB,
+  })
+  db.prepare("UPDATE job SET state='running', intent='PAUSE' WHERE id=?").run(b1.id)
+
+  // Progress MUST select active RUN batch A (never PAUSING pilot B) and expose batchA.
+  let dir = directory(db)
+  assert.deepEqual(dir.projects[0].summary.runningBatch, {
+    completedMemberCount: 1,
+    memberCount: 2,
+    batchId: batchA,
+  })
+
+  // If pilot B resumes with intent RUN (newer active job), directory picks pilot B.
+  db.prepare("UPDATE job SET intent='RUN' WHERE id=?").run(b1.id)
+  dir = directory(db)
+  assert.deepEqual(dir.projects[0].summary.runningBatch, {
+    completedMemberCount: 0,
+    memberCount: 1,
+    batchId: batchB,
+  })
+})

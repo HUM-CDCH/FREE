@@ -1305,10 +1305,70 @@ test('post-restart remembered API key cannot leak to separate local Chat provide
   assert.equal(sentCalls.length, 0)
   assert.deepEqual(await call2('listProjectChat', { projectId: proj.id }), [])
 
-  // If keychain is locked on a fresh restart, ordinary local Chat still works without crashing.
+  // If keychain is locked on a fresh restart while an active remembered connection exists,
+  // secret screening MUST fail closed with keyring_unavailable (never persisting or leaking to local Chat!).
   keyringLocked = true
   const conn3 = new Connections(q, 'profile', keyringFactory)
-  assert.equal(await conn3.containsAnySecret('ordinary question'), false)
+  const app3 = new Workspace(
+    q,
+    lib,
+    conn3,
+    new Engine(q, lib, async () => {
+      throw Error('unused')
+    }),
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req) => {
+      sentCalls.push({ model: cfg.id, stage: req.stage })
+      return { text: '{"intent":"question","focus":null}', inputTokens: 10, outputTokens: 10 }
+    },
+  )
+  const call3 = (m: string, p: Record<string, unknown> = {}) => app3.call(m, p)
+  await assert.rejects(() => conn3.containsAnySecret('ordinary question'), /keyring_unavailable/)
+  await assert.rejects(
+    call3('schemaChat', {
+      projectId: proj.id,
+      message: `Pasted ${rememberedSecret}`,
+      activeSourceRevisionId: src.id,
+      operationId: randomUUID(),
+    }),
+    /keyring_unavailable/,
+  )
+  await assert.rejects(
+    call3('appendProjectChat', {
+      projectId: proj.id,
+      entry: { kind: 'message', role: 'user', text: `Persisted ${rememberedSecret}` },
+    }),
+    /keyring_unavailable/,
+  )
+  await assert.rejects(
+    call3('initializeSchemaRevision', {
+      projectId: proj.id,
+      name: 'Locked Keychain Draft',
+      definition: {
+        recordScope: 'records',
+        recordDescription: 'Entries',
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: `Note ${rememberedSecret}` }],
+      },
+    }),
+    /keyring_unavailable/,
+  )
+  assert.equal(sentCalls.length, 0)
+  assert.deepEqual(await call3('listProjectChat', { projectId: proj.id }), [])
+
+  // After unlocking and forgetting the remembered connection, local-only mode works even if keychain locks again.
+  keyringLocked = false
+  await conn3.forget(remoteTemplate.id)
+  keyringLocked = true
+  const conn4 = new Connections(q, 'profile', keyringFactory)
+  assert.equal(await conn4.containsAnySecret('ordinary question'), false)
 })
 
 test('Workspace allows 200-char and 512-char template names and rejects 513-char names', async (t) => {
@@ -1426,4 +1486,254 @@ test('Workspace review decisionRevisions and proposeCorrections expectedRevision
     operationId: randomUUID(),
   })
   assert.equal(propAfterUndo.corrections[0].expectedRevision, 2)
+})
+
+test('Workspace blocks API keys and Codex login URLs in template saves, template-edit prompts, and project chat', async (t) => {
+  const oauthUrl = 'https://auth.openai.com/oauth/authorize?response_type=code&state=live-state-99'
+  const deviceUrl = 'https://auth.openai.com/codex/device?user_code=WXYZ-1234'
+  const sentCalls: string[] = []
+  const codexAuth: CodexAuthController = {
+    async status() {
+      return { state: 'pending', loginId: 'l1', authUrl: oauthUrl }
+    },
+    async startLogin() {
+      return { loginId: 'l1', authUrl: oauthUrl }
+    },
+    async cancelLogin() {
+      return { cancelled: true }
+    },
+    async logout() {
+      return { state: 'unauthenticated' }
+    },
+    hasActiveLogin: () => true,
+    containsAuthUrl: (text) => text.includes(oauthUrl),
+    async dispose() {},
+  }
+  const { call, projectId, extractionSchemaId, schemaId, id: sourceId } = await project(t, {
+    codexAuth,
+    send: async (_cfg, req) => {
+      sentCalls.push(req.stage)
+      return { text: '{"intent":"question","focus":null}', inputTokens: 1, outputTokens: 1 }
+    },
+  })
+
+  // 1. Pasting an active API key into a field note or recordDescription MUST be rejected on template saves and edits.
+  await assert.rejects(
+    call('initializeSchemaRevision', {
+      projectId,
+      name: 'Leaked Field Note',
+      definition: {
+        recordScope: 'records',
+        recordDescription: 'Entries',
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: `Secret: ${key}` }],
+      },
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('appendSchemaRevision', {
+      projectId,
+      extractionSchemaId,
+      baseRevisionId: schemaId,
+      definition: {
+        recordScope: 'records',
+        recordDescription: `Record desc ${key}`,
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+      },
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('renameExtractionSchema', { extractionSchemaId, name: `Bad ${key}` }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'Add year field',
+      currentSchema: {
+        recordScope: 'records',
+        recordDescription: 'Entries',
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: `Field note with ${key}` }],
+      },
+      activeSourceRevisionId: sourceId,
+      operationId: randomUUID(),
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'Explain this template',
+      currentSchema: {
+        recordScope: 'records',
+        recordDescription: `Uses ${key}`,
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+      },
+      activeSourceRevisionId: sourceId,
+      operationId: randomUUID(),
+    }),
+    /secret_in_message/,
+  )
+
+  // 2. Copied Codex OAuth / device login URLs MUST be rejected in project chat, template saves, and assistant calls.
+  for (const url of [oauthUrl, deviceUrl]) {
+    await assert.rejects(
+      call('appendProjectChat', {
+        projectId,
+        entry: { kind: 'message', role: 'user', text: `Sign in here: ${url}` },
+      }),
+      /secret_in_message/,
+    )
+    await assert.rejects(
+      call('initializeSchemaRevision', {
+        projectId,
+        name: 'Auth URL Draft',
+        definition: {
+          recordScope: 'records',
+          recordDescription: 'Entries',
+          schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: url }],
+        },
+      }),
+      /secret_in_message/,
+    )
+    await assert.rejects(
+      call('schemaChat', {
+        projectId,
+        message: `My Codex link is ${url}`,
+        activeSourceRevisionId: sourceId,
+        operationId: randomUUID(),
+      }),
+      /secret_in_message/,
+    )
+    await assert.rejects(
+      call('editSchema', {
+        projectId,
+        instruction: `See ${url}`,
+        currentSchema: definition,
+        activeSourceRevisionId: sourceId,
+        operationId: randomUUID(),
+      }),
+      /secret_in_message/,
+    )
+  }
+
+  assert.equal(sentCalls.length, 0)
+  assert.deepEqual(await call('listProjectChat', { projectId }), [])
+  assert.equal((await call('listSchemaRevisions', { extractionSchemaId })).length, 1)
+})
+
+test('Workspace mid-flight forget() during schemaChat classify prevents sending document contents to revoked provider', async (t) => {
+  const seenStages: string[] = []
+  let forgetDuringClassify: (() => Promise<unknown>) | undefined
+  const { call, projectId, id: sourceId, target } = await project(t, {
+    send: async (_cfg, req) => {
+      seenStages.push(req.stage)
+      if (seenStages.length === 1) {
+        await forgetDuringClassify?.()
+        return { text: '{"intent":"question","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      return { text: '{"answer":"leaked document answer"}', inputTokens: 10, outputTokens: 10 }
+    },
+  })
+  forgetDuringClassify = () => call('forget', { id: target.id })
+
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'What does page 1 say?',
+      activeSourceRevisionId: sourceId,
+      operationId: randomUUID(),
+    }),
+    /connection_missing|connection_changed/,
+  )
+  assert.equal(seenStages.length, 1)
+})
+
+test('Workspace operation deadline timeout rejects with provider_unavailable while cancelOperation still rejects with cancelled', async (t) => {
+  const { q, lib, file } = fixture(t)
+  const c = new Connections(q, 'profile', async () => {
+    throw Error('unused')
+  })
+  const engine = new Engine(q, lib, async () => {
+    throw Error('unused')
+  })
+  const reviews = new Reviews(q)
+  let entered = Promise.withResolvers<void>()
+  const app = new Workspace(
+    q,
+    lib,
+    c,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_cfg, _req, signal) => {
+      entered.resolve()
+      return await new Promise((_resolve, reject) => {
+        if (signal?.aborted) return reject(Error('cancelled'))
+        signal?.addEventListener('abort', () => reject(Error('cancelled')), { once: true })
+      })
+    },
+    undefined,
+    60, // short operation deadline for deterministic timeout test
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Timeout Check' })
+  await call('importPDF', { projectId, path: file, ocr: false })
+  const target = await call('addConnection', {
+    provider: 'openai-compatible',
+    model: 'slow-model',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+  })
+  await call('assign', { chat: target.id, extract: target.id })
+
+  // 1. Deadline timeout -> provider_unavailable (NOT cancelled)
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'Wait forever',
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'provider_unavailable',
+  )
+  assert.equal((await call('state', { projectId })).active, false)
+
+  // 2. Explicit researcher cancelOperation before deadline -> still cancelled
+  const app2 = new Workspace(
+    q,
+    lib,
+    c,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_cfg, _req, signal) => {
+      entered.resolve()
+      return await new Promise((_resolve, reject) => {
+        if (signal?.aborted) return reject(Error('cancelled'))
+        signal?.addEventListener('abort', () => reject(Error('cancelled')), { once: true })
+      })
+    },
+    undefined,
+    5_000,
+  )
+  entered = Promise.withResolvers<void>()
+  const opId = randomUUID()
+  const pending = app2.call('schemaChat', { projectId, message: 'Cancel me', operationId: opId })
+  await entered.promise
+  await app2.call('cancelOperation', { operationId: opId })
+  await assert.rejects(pending, (err: Error) => err.message === 'cancelled')
 })

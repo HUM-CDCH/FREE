@@ -32,6 +32,11 @@ export type ProposedCorrections = {
   extractionId: string
   changes: ReadonlyMap<string, ProposedChange>
 }
+export type DisplayedSnapshot = {
+  jobId: string
+  version: number
+  failed: boolean
+}
 type Props = {
   job: JobSummary
   mark: (m?: Mark) => void
@@ -39,8 +44,10 @@ type Props = {
   headerSlot?: HTMLElement | null
   controls?: ReactNode
   proposed?: ProposedCorrections | null
+  visible?: boolean
   refreshKey?: number
   onPageChange?: (page: Page | undefined) => void
+  onDisplayedSnapshot?: (snapshot: DisplayedSnapshot | null) => void
   onReadOnlyChange?: (readOnly: boolean) => void
   onFinalize?: () => void
 }
@@ -187,7 +194,7 @@ function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }
   </div> : <p key={i} className="text-compact text-ink-muted">{source[c.kind]}</p>)
 }
 
-export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, refreshKey = 0, onPageChange, onReadOnlyChange, onFinalize }: Props) {
+export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, visible = true, refreshKey = 0, onPageChange, onDisplayedSnapshot, onReadOnlyChange, onFinalize }: Props) {
   const [query, open] = useState<Query>({})
   const historicalCut = isHistoricalCut(query)
   const [attempt, retry] = useState(0)
@@ -212,18 +219,23 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
   // The last page stays open while a running extraction publishes the next version: the review under it keeps its state.
   const loaded = shown?.id === id && shown.query === query
   const page = loaded ? shown.page : undefined
+  const refreshFailed = Boolean(loaded && shown?.failed)
   useLayoutEffect(() => { if (!page) mark() }, [page, mark])
   useEffect(() => {
     onPageChange?.(page)
   }, [page, onPageChange])
   useEffect(() => () => { onPageChange?.(undefined) }, [onPageChange])
   useEffect(() => {
+    onDisplayedSnapshot?.(page ? { jobId: id, version: page.version, failed: refreshFailed } : null)
+  }, [id, page, refreshFailed, onDisplayedSnapshot])
+  useEffect(() => () => { onDisplayedSnapshot?.(null) }, [onDisplayedSnapshot])
+  useEffect(() => {
     onReadOnlyChange?.(historicalCut)
   }, [historicalCut, onReadOnlyChange])
   useEffect(() => () => { onReadOnlyChange?.(false) }, [onReadOnlyChange])
 
   if (!version) return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-results-panel className="flex h-full min-h-0 flex-col">
       {controls}
       <div className="space-y-2 p-3 text-secondary">
         <p>{job.state === 'running' || job.state === 'queued' ? 'Waiting for the first results…' : 'No results saved.'}</p>
@@ -232,13 +244,13 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
     </div>
   )
   if (!loaded) return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-results-panel className="flex h-full min-h-0 flex-col">
       {controls}
       <p role="status" className="p-3 text-secondary">Opening results…</p>
     </div>
   )
   if (!page) return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-results-panel className="flex h-full min-h-0 flex-col">
       {controls}
       <div className="space-y-2 p-3">
         <p className="text-secondary text-danger" role="alert">Could not open this version of the results.</p>
@@ -264,29 +276,31 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
       setSaving(false)
     }
   }
-  return <>
-    {shown.failed && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 text-compact text-danger">
-      <span>Could not refresh the latest results.</span>
-      <Button size="sm" disabled={saving} onClick={() => retry(n => n + 1)}>Retry</Button>
-    </div>}
-    {saveError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-danger-soft px-3 py-2 text-compact text-danger">
-      <span className="[overflow-wrap:anywhere]">{saveError}</span>
-      <Button size="sm" onClick={() => setSaveError(null)}>Dismiss</Button>
-    </div>}
-    <Results job={job} mark={mark} selection={selection} page={page} open={open} history={historicalCut}
-      headerSlot={headerSlot} controls={controls} proposed={historicalCut ? null : proposed} saving={saving} save={saveDecision} />
-    <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
-      <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>
-        {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
-      </select>
-      <Button disabled={!!busy || saving} variant="positive" onClick={() => work('Exporting…', async () => {
-        if (await call<boolean>('export', { ...pair, format })) return 'File exported.'
-      })}>Export</Button>
+  return (
+    <div data-results-panel className="flex h-full min-h-0 flex-col">
+      {shown.failed && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 text-compact text-danger">
+        <span>Could not refresh the latest results.</span>
+        <Button size="sm" disabled={saving} onClick={() => retry(n => n + 1)}>Retry</Button>
+      </div>}
+      {saveError && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-danger-soft px-3 py-2 text-compact text-danger">
+        <span className="[overflow-wrap:anywhere]">{saveError}</span>
+        <Button size="sm" onClick={() => setSaveError(null)}>Dismiss</Button>
+      </div>}
+      <Results job={job} mark={mark} selection={selection} page={page} open={open} history={historicalCut}
+        headerSlot={headerSlot} controls={controls} proposed={historicalCut ? null : proposed} visible={visible} saving={saving} save={saveDecision} />
+      <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
+        <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>
+          {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
+        </select>
+        <Button disabled={!!busy || saving} variant="positive" onClick={() => work('Exporting…', async () => {
+          if (await call<boolean>('export', { ...pair, format })) return 'File exported.'
+        })}>Export</Button>
+      </div>
     </div>
-  </>
+  )
 }
 
-function Results({ job, page, mark, selection, headerSlot = null, controls = null, history, open, save, proposed = null, saving = false }: Props & {
+function Results({ job, page, mark, selection, headerSlot = null, controls = null, history, open, save, proposed = null, visible = true, saving = false }: Props & {
   page: Page
   history: boolean
   saving?: boolean
@@ -302,6 +316,7 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
   const [priority, prioritize] = useState(true)
   const [selected, select] = useState<{ id: string; part?: string; occurrence?: number; fromPdf?: boolean }>()
   const [revealedProposal, setRevealedProposal] = useState<number | null>(null)
+  const scrolledProposalRef = useRef<number | null>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const { values, byId, model, all, citations } = useMemo(() => project(page), [page])
@@ -326,7 +341,9 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
   useEffect(() => {
     const container = list.current
     if (
-      revealedProposal === null
+      !visible
+      || revealedProposal === null
+      || scrolledProposalRef.current === revealedProposal
       || !container
       || !proposed
       || history
@@ -335,10 +352,11 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
     ) return
     const first = [...container.querySelectorAll<HTMLElement>('[data-result-key]')]
       .find(element => proposed.changes.has(element.dataset.resultKey!))
-    if (first) scrollWithinPane(container, first)
-    // Once per proposal: later refreshes preserve the researcher's scroll position.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revealedProposal])
+    if (first) {
+      scrolledProposalRef.current = revealedProposal
+      scrollWithinPane(container, first)
+    }
+  }, [visible, revealedProposal, proposed, history, page.version, job.version, job.id])
   const queue = useMemo(() => oneByOneQueue(model, priority), [model, priority])
   const active = byId.get(selected?.id ?? '') ?? values[0]
   const action = active?.correction?.decision.action

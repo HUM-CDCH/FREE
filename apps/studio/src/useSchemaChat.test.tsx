@@ -348,3 +348,158 @@ it('does not route a correction or extract request onto PDF B when switching doc
   })
   expect(hook.result.current.extractRequest).toBeNull()
 })
+
+it('drops a rejected secret instruction from Regenerate drawer and never persists it even after later writes', async () => {
+  const secretKey = 'sk-drawer-secret-key-999'
+  let rejectSecret = true
+  const persisted: Array<{ id: string; entry: unknown }> = []
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(),
+    edit: vi.fn(),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => {
+        for (const item of entries) {
+          if (rejectSecret && JSON.stringify(item.entry).includes(secretKey)) {
+            throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+              code: 'secret_in_message',
+              rejectedId: item.id,
+            })
+          }
+          persisted.push(item)
+        }
+      }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => ({ ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }),
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(() => useSchemaChat({
+    schema,
+    sourceRepresentationId: 'representation-1',
+    scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-1', name: 'a.pdf' },
+    transport,
+  }))
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // Simulate Regenerate instructions drawer adding a secret directly.
+  act(() => {
+    hook.result.current.instructions.setDraft(`Focus using ${secretKey}`)
+  })
+  act(() => {
+    hook.result.current.instructions.send()
+  })
+
+  await waitFor(() => expect(hook.result.current.askError).toContain('Remove the API key'))
+  expect(hook.result.current.instructions.items).toEqual([])
+  expect(hook.result.current.messages.some(m => m.role === 'instruction')).toBe(false)
+  expect(JSON.stringify(persisted)).not.toContain(secretKey)
+
+  // After forgetting the connection (relaxing screening), adding a normal instruction MUST NOT persist the old secret.
+  rejectSecret = false
+  act(() => {
+    hook.result.current.instructions.add('Focus on archival dates')
+  })
+  await waitFor(() => expect(persisted.some(item => JSON.stringify(item.entry).includes('archival dates'))).toBe(true))
+  expect(JSON.stringify(persisted)).not.toContain(secretKey)
+})
+
+it('aborts edit if document switches during awaited autosave and attributes mid-flight answers to the origin document (MEDIUM #12)', async () => {
+  const flushDeferred = Promise.withResolvers<typeof initial>()
+  const answerDeferred = Promise.withResolvers<SchemaEditResponse>()
+  const askDeferred = Promise.withResolvers<{ kind: 'answer'; answer: string }>()
+  const editMock = vi.fn<SchemaChatTransport['edit']>(() => answerDeferred.promise)
+  const chatMock = vi.fn<SchemaChatTransport['chat']>(() => askDeferred.promise)
+  const appended: Array<{ id: string; entry: unknown }> = []
+  const transport: SchemaChatTransport = {
+    chat: chatMock,
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => { appended.push(...entries) }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+
+  let flushCount = 0
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => {
+      flushCount += 1
+      if (flushCount === 1) return flushDeferred.promise
+      return { ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }
+    },
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // 1. Dirty draft starts autosave flush during send() on doc A; switch to doc B before flush completes -> MUST NOT send edit with B's context.
+  act(() => {
+    schema.commit(nodes => [...nodes, { id: 'note', name: 'note', type: 'string' }], 'Add note')
+  })
+  let sendingDuringFlush!: Promise<void>
+  await act(async () => { sendingDuringFlush = hook.result.current.send('Question during flush on A') })
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  await act(async () => {
+    flushDeferred.resolve({
+      ...initial,
+      schemaNodes: [...initial.schemaNodes, { id: 'note', name: 'note', type: 'string' }],
+      schemaRevisionId: 'revision-2',
+      revisionNumber: 2,
+    })
+    await sendingDuringFlush
+  })
+  expect(editMock).not.toHaveBeenCalled()
+  // Notice attributed to doc A, NOT doc B.
+  expect(hook.result.current.messages.some(m => m.role === 'document' && m.sourceDocumentId === 'doc-B')).toBe(false)
+
+  // 2. Ordinary answered reply on doc B after switching back to doc A MUST stay under doc B (no doc-A header before B's answer).
+  let sendingOnB!: Promise<void>
+  await act(async () => { sendingOnB = hook.result.current.send('What is B about?') })
+  await waitFor(() => expect(editMock).toHaveBeenCalledOnce())
+  hook.rerender({ repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' })
+  await act(async () => {
+    answerDeferred.resolve({ status: 'answered', answer: 'B is a ledger.' })
+    await sendingOnB
+  })
+  const bQuestionIdx = hook.result.current.messages.findIndex(m => m.role === 'user' && m.text === 'What is B about?')
+  const bAnswerIdx = hook.result.current.messages.findIndex(m => m.role === 'assistant' && m.text === 'B is a ledger.')
+  expect(bQuestionIdx).toBeGreaterThan(-1)
+  expect(bAnswerIdx).toBe(bQuestionIdx + 1)
+
+  // 3. Pre-schema ask() answer on doc A after switching to doc B MUST stay attributed to doc A (not insert doc-B turn).
+  let askingOnA!: Promise<void>
+  await act(async () => { askingOnA = hook.result.current.ask('Who signed A?') })
+  await waitFor(() => expect(chatMock).toHaveBeenCalledOnce())
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  await act(async () => {
+    askDeferred.resolve({ kind: 'answer', answer: 'Signed by Alice.' })
+    await askingOnA
+  })
+  const lastTwo = hook.result.current.messages.slice(-2)
+  expect(lastTwo[0]).toEqual({ role: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' })
+  expect(lastTwo[1]?.role).toBe('instruction')
+})

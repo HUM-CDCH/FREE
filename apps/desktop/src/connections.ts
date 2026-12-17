@@ -5,6 +5,10 @@ import type { Queue } from './queue.ts'
 
 const role = z.enum(['chat', 'schema', 'extract'])
 const key = z.string().regex(/^[!-~]{1,4096}$/)
+export const CODEX_AUTH_URL_RE = /https?:\/\/auth\.openai\.com\/(?:oauth\/|codex\/device\b)/i
+export function containsAuthUrl(text: string): boolean {
+  return Boolean(text && CODEX_AUTH_URL_RE.test(text))
+}
 const spec = z.strictObject({
   provider: z.enum(['codex-cli', 'openai', 'openai-compatible']),
   model: z.string().regex(/^[\w][\w.:/+\-]{0,255}$/),
@@ -210,9 +214,10 @@ export class Connections {
     return targets.filter(t => t.credential === 'session' && !this.#session.has(t.id)).map(t => t.id)
   }
 
-  /** Read-only in-memory check against active session keys and already-loaded secrets (never queries OS keychain). */
+  /** Read-only in-memory check against active session keys, loaded secrets, and auth URLs (never queries OS keychain). */
   containsActiveSecret(text: string): boolean {
     if (!text) return false
+    if (containsAuthUrl(text)) return true
     for (const { apiKey } of this.#session.values()) {
       if (apiKey && text.includes(apiKey)) return true
     }
@@ -223,9 +228,10 @@ export class Connections {
   }
 
   /**
-   * Checks `text` against all active session keys AND lazily loads/caches remembered keychain secrets
-   * so post-restart remembered keys can never leak into chat or SQLite. Ignores unavailable/missing
-   * keychain entries and never caches keys for forgotten/revoked connections.
+   * Checks `text` against all active session keys, auth URLs, AND lazily loads/caches remembered keychain
+   * secrets so post-restart remembered keys can never leak into chat, templates, or SQLite.
+   * Fails CLOSED with `keyring_unavailable` if an active remembered connection exists and the OS keychain
+   * cannot be read; skips only externally deleted/missing entries (`null`) and concurrently forgotten targets.
    */
   async containsAnySecret(text: string): Promise<boolean> {
     if (!text) return false
@@ -242,16 +248,13 @@ export class Connections {
         try { current = this.active(target) }
         catch { continue }
         if (current.credential !== 'remembered') continue
-        try {
-          const apiKey = await this.keyring(current, e => e.getPassword())
-          if (!apiKey || !key.safeParse(apiKey).success) continue
-          try { this.active(current) }
-          catch { continue }
-          this.#loadedSecrets.set(current.id, apiKey)
-          if (text.includes(apiKey)) return true
-        } catch {
-          // Ignore keyring_unavailable / credential_missing so other providers keep working.
-        }
+        // Intentionally propagate keyring_unavailable so secret screening fails closed.
+        const apiKey = await this.keyring(current, e => e.getPassword())
+        if (!apiKey || !key.safeParse(apiKey).success) continue
+        try { this.active(current) }
+        catch { continue }
+        this.#loadedSecrets.set(current.id, apiKey)
+        if (text.includes(apiKey)) return true
       }
       return this.containsActiveSecret(text)
     })

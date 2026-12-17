@@ -307,16 +307,31 @@ test('schemaChat routes all 7 intents, bounds history, and runs multi-window doc
   const chatTarget = makeTarget('chat-model')
   const extractTarget = makeTarget('extract-model')
 
-  // Verify bounded history keeps latest messages within 12k chars / 20 entries and retains prior document note
-  const longHistory = [
+  // Verify bounded history keeps latest messages within ADR 0028's 24k chars / 200 entries and retains prior document note
+  const shortHistory = [
     { role: 'note' as const, text: 'The researcher turned to the Source Document "register.pdf".' },
     ...Array.from({ length: 25 }, (_, i) => ({ role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant', text: `msg ${i}` })),
+  ]
+  assert.deepEqual(boundChatHistory(shortHistory), shortHistory)
+
+  const longHistory = [
+    { role: 'note' as const, text: 'The researcher turned to the Source Document "register.pdf".' },
+    ...Array.from({ length: 205 }, (_, i) => ({ role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant', text: `msg ${i}` })),
   ]
   const bounded = boundChatHistory(longHistory)
   assert.equal(bounded[0]!.role, 'note')
   assert.match(bounded[0]!.text, /Earlier messages are left out/)
   assert.equal(bounded[1]!.text, 'The researcher turned to the Source Document "register.pdf".')
-  assert.equal(bounded.length, 22) // omission note + doc note + 20 kept messages
+  assert.equal(bounded.length, 202) // omission note + doc note + 200 kept messages
+
+  const charHeavyHistory = Array.from({ length: 15 }, (_, i) => ({
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    text: `${i}:` + 'x'.repeat(2_000),
+  }))
+  const charBounded = boundChatHistory(charHeavyHistory)
+  assert.match(charBounded[0]!.text, /Earlier messages are left out/)
+  // Each entry is 2,002 chars -> 11 entries = 22,022 <= 24,000, 12 entries = 24,024 > 24,000
+  assert.equal(charBounded.length, 12) // omission note + 11 kept messages
 
   // 7 intents check
   const cases = [
@@ -677,7 +692,7 @@ test('ordinary document Q&A and non-edit turns route strictly to chat provider e
     operationId: randomUUID(),
   })
   assert.deepEqual(qaRes, { status: 'answered', answer: 'The register covers 1840–1890.' })
-  assert.deepEqual(loadedTargets, ['local-llama'])
+  assert.deepEqual(loadedTargets, ['local-llama', 'local-llama'])
   assert.deepEqual(seen.map((s) => [s.model, s.stage]), [
     ['local-llama', 'chat'],
     ['local-llama', 'chat'],
@@ -805,7 +820,7 @@ test('editSchema never falls through to schema provider when a classified questi
       }),
       (err: Error) => err.message === 'invalid_model_output',
     )
-    assert.deepEqual(loadedTargets, ['local-chat'])
+    assert.deepEqual(loadedTargets, ['local-chat', 'local-chat'])
     assert.deepEqual(calledModels, ['local-chat', 'local-chat'])
   }
 })
@@ -868,4 +883,219 @@ test('SchemaAssistant rejects active API keys in messages, history, and instruct
     (err: Error) => err.message === 'secret_in_message',
   )
   assert.equal(seenCalls.length, 0)
+})
+
+test('schemaChat throws invalid_model_output when a classified question returns empty or malformed answer instead of falling back to instruction', async () => {
+  for (const badAnswer of ['{"answer":""}', '{"answer":"ok","extra":1}', 'not-json']) {
+    const { assistant, seen } = harness({
+      docs: { [SOURCE_A]: { markdown: '# Register\n\nPrivate text.' } },
+      replies: ['{"intent":"question","focus":null}', badAnswer],
+    })
+    await assert.rejects(
+      assistant.schemaChat({
+        projectId: PROJECT_ID,
+        message: 'What dates are listed?',
+        activeSourceRevisionId: SOURCE_A,
+        operationId: randomUUID(),
+      }),
+      (err: Error) => err.message === 'invalid_model_output',
+    )
+    assert.equal(seen.length, 2)
+  }
+})
+
+test('SchemaAssistant re-validates connection before every model call so mid-flight revocation never sends document contents to a revoked provider', async () => {
+  const chatTarget = makeTarget('chat-provider')
+  const extractTarget = makeTarget('remote-extract')
+  const activeIds = new Set([chatTarget.id, extractTarget.id])
+  let roles: Partial<Record<Role, Target>> = { chat: chatTarget, extract: extractTarget }
+  const calledStages: Array<{ model: string; stage: string }> = []
+
+  const makeAssistant = (onClassify: () => void) =>
+    new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: '# Confidential Source\n\nSensitive archive text.' }),
+      loadExtraction: () => ({
+        extractionId: EXTRACTION_ID,
+        snapshotVersion: 1,
+        values: [],
+        markdown: '# Confidential Source',
+      }),
+      resolveTarget: (role) => roles[role],
+      loadConnection: async (target) => {
+        if (!activeIds.has(target.id)) throw Error('connection_changed')
+        return makeConfig(target)
+      },
+      complete: async (config, req): Promise<Reply> => {
+        calledStages.push({ model: config.id, stage: req.stage })
+        if (req.stage === 'chat' && req.user.includes('(Not needed to classify the message.)')) {
+          onClassify()
+          return { text: '{"intent":"question","focus":null}', inputTokens: 10, outputTokens: 10 }
+        }
+        return { text: '{"answer":"should never run"}', inputTokens: 10, outputTokens: 10 }
+      },
+    })
+
+  // 1. Revoke/forget chat during schemaChat classify -> answer step fails before touching model with document contents.
+  const a1 = makeAssistant(() => {
+    activeIds.delete(chatTarget.id)
+    roles = {}
+  })
+  await assert.rejects(
+    a1.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'Summarize this source',
+      activeSourceRevisionId: SOURCE_A,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_missing' || err.message === 'connection_changed',
+  )
+  assert.deepEqual(calledStages, [{ model: 'chat-provider', stage: 'chat' }])
+
+  // 2. Forget chat during editSchema classify while extract still exists -> rejects with connection_changed (no fallback to extract).
+  calledStages.length = 0
+  activeIds.add(chatTarget.id)
+  roles = { chat: chatTarget, extract: extractTarget }
+  const a2 = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Confidential Source\n\nSensitive archive text.' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: (role) => roles[role],
+    loadConnection: async (target) => {
+      if (!activeIds.has(target.id)) throw Error('connection_changed')
+      return makeConfig(target)
+    },
+    complete: async (config, req): Promise<Reply> => {
+      calledStages.push({ model: config.id, stage: req.stage })
+      if (req.stage === 'chat') {
+        activeIds.delete(chatTarget.id)
+        roles = { extract: extractTarget }
+        return { text: '{"intent":"edit","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      return { text: '{}', inputTokens: 10, outputTokens: 10 }
+    },
+  })
+  await assert.rejects(
+    a2.editSchema({
+      projectId: PROJECT_ID,
+      instruction: 'Add a parish field',
+      currentSchema: { recordDescription: 'Entry.', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+      activeSourceRevisionId: SOURCE_A,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.deepEqual(calledStages, [{ model: 'chat-provider', stage: 'chat' }])
+
+  // 3. Multi-window generateSchema stops immediately if schema target is revoked after window 1.
+  calledStages.length = 0
+  const schemaTarget = makeTarget('schema-provider')
+  const schemaActive = new Set([schemaTarget.id])
+  let schemaRoles: Partial<Record<Role, Target>> = { schema: schemaTarget }
+  const longDoc = Array.from({ length: 24 }, (_, i) => `Section ${i}: ${'z'.repeat(2500)}`).join('\n\n')
+  const a3 = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: longDoc }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: (role) => schemaRoles[role],
+    loadConnection: async (target) => {
+      if (!schemaActive.has(target.id)) throw Error('connection_changed')
+      return makeConfig(target)
+    },
+    complete: async (config, req): Promise<Reply> => {
+      calledStages.push({ model: config.id, stage: req.stage })
+      schemaActive.delete(schemaTarget.id)
+      schemaRoles = {}
+      return {
+        text: JSON.stringify({ template: { _description: 'One.', title: 'string' }, fieldDescriptions: [] }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }
+    },
+  })
+  await assert.rejects(
+    a3.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [SOURCE_A],
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_missing' || err.message === 'connection_changed',
+  )
+  assert.equal(calledStages.length, 1)
+})
+
+test('SchemaAssistant screens template contents (field notes, recordDescription) and Codex auth URLs before any model call, and maps TimeoutError to provider_unavailable', async () => {
+  const secret = 'sk-template-field-note-secret-77'
+  const oauthUrl = 'https://auth.openai.com/oauth/authorize?response_type=code&state=secret'
+  const deviceUrl = 'https://auth.openai.com/codex/device?user_code=ABCD-EFGH'
+  const seenCalls: Request[] = []
+  const target = makeTarget('chat-model')
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Doc' }),
+    loadExtraction: () => ({ extractionId: EXTRACTION_ID, snapshotVersion: 1, values: [], markdown: '# Doc' }),
+    resolveTarget: () => target,
+    loadConnection: async (t) => makeConfig(t, secret),
+    complete: async (_config, req, signal) => {
+      seenCalls.push(req)
+      if (signal) {
+        await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(Error('cancelled')), { once: true })
+        })
+      }
+      return { text: '{}', inputTokens: 1, outputTokens: 1 }
+    },
+  })
+
+  // Secret pasted into template field note or recordDescription rejected before any model call.
+  await assert.rejects(
+    assistant.editSchema({
+      projectId: PROJECT_ID,
+      instruction: 'Add year field',
+      currentSchema: {
+        recordDescription: 'One record.',
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: `Note with ${secret}` }],
+      },
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'What does this template extract?',
+      currentSchema: {
+        recordDescription: `Desc with ${oauthUrl}`,
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+      },
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [SOURCE_A],
+      baseDefinition: {
+        recordDescription: 'Entries',
+        schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: `Key: ${secret}` }],
+      },
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: `Here is my login link ${deviceUrl}`,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(seenCalls.length, 0)
+
+  // TimeoutError AbortSignal maps to provider_unavailable (not cancelled).
+  await assert.rejects(
+    assistant.schemaChat(
+      { projectId: PROJECT_ID, message: 'Slow request', operationId: randomUUID() },
+      AbortSignal.timeout(30),
+    ),
+    (err: Error) => err.message === 'provider_unavailable',
+  )
 })

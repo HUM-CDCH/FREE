@@ -2,8 +2,9 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ProjectContextActivitySummary } from '../../studio/src/projectContexts/transport.ts'
 import { displayName } from './library.ts'
 
-type Summary = Omit<ProjectContextActivitySummary, 'lastActivityAt'>
-type Batch = NonNullable<Summary['runningBatch']>
+type BaseSummary = Omit<ProjectContextActivitySummary, 'lastActivityAt'>
+type Batch = NonNullable<BaseSummary['runningBatch']> & { batchId?: string }
+type Summary = Omit<BaseSummary, 'runningBatch'> & { runningBatch: Batch | null }
 
 export type SchemaStatusSummary = {
   extractionSchemaId: string
@@ -62,6 +63,7 @@ export function directory(db: DatabaseSync) {
   const index = new Map(projects.map(project => [project.id, {
     project,
     batches: new Map<string, { active: boolean; progress: Batch }>(),
+    activeBatchId: undefined as string | undefined,
     heads: [] as SchemaHead[],
     reviewedSchemaIds: new Set<string>(),
     docIds: [] as string[],
@@ -138,12 +140,23 @@ export function directory(db: DatabaseSync) {
     const { summary } = project
     summary.extractionCount++
     const complete = job.state === 'complete'
-    if (job.mode === 'batch' || job.batchId != null) {
-      const id = typeof job.batchId === 'string' && job.batchId ? job.batchId : String(job.id)
-      const batch = batches.get(id) ?? { active: false, progress: { completedMemberCount: 0, memberCount: 0 } }
+    if (job.mode === 'batch' || job.mode === 'sample' || job.batchId != null) {
+      const hasExplicitBatchId = typeof job.batchId === 'string' && job.batchId.length > 0
+      const id = hasExplicitBatchId ? String(job.batchId) : String(job.id)
+      const batch = batches.get(id) ?? {
+        active: false,
+        progress: {
+          completedMemberCount: 0,
+          memberCount: 0,
+          ...(hasExplicitBatchId ? { batchId: id } : {}),
+        },
+      }
       batch.progress.memberCount++
       if (complete) batch.progress.completedMemberCount++
-      if (job.intent === 'RUN' && (job.state === 'running' || job.state === 'queued')) batch.active = true
+      if (job.intent === 'RUN' && (job.state === 'running' || job.state === 'queued')) {
+        batch.active = true
+        entry.activeBatchId ??= id
+      }
       batches.set(id, batch)
     }
 
@@ -181,9 +194,11 @@ export function directory(db: DatabaseSync) {
     return pending
   }
 
-  for (const { project, batches, heads, reviewedSchemaIds, docIds } of index.values()) {
+  for (const { project, batches, activeBatchId, heads, reviewedSchemaIds, docIds } of index.values()) {
     const { summary } = project
-    for (const batch of batches.values()) if (batch.active) summary.runningBatch ??= batch.progress
+    if (activeBatchId) {
+      summary.runningBatch = batches.get(activeBatchId)?.progress ?? null
+    }
 
     const schemaSummaries: SchemaStatusSummary[] = heads.map(head => {
       const reviewed = reviewedSchemaIds.has(head.schemaId) || (!head.approved && head.hasStabilisedSibling)

@@ -266,6 +266,11 @@ fn on_drop(archive: State<'_, Archive>, channel: Channel<Value>) {
 }
 
 #[tauri::command]
+fn quit_flush_ack(app: AppHandle, id: String, ok: Option<bool>) {
+    window::ack_quit_flush(&app, &id, ok.unwrap_or(true));
+}
+
+#[tauri::command]
 async fn pdf(
     archive: State<'_, Archive>,
     bridge: State<'_, Bridge>,
@@ -677,7 +682,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![api, pdf, on_drop])
+        .invoke_handler(tauri::generate_handler![api, pdf, on_drop, quit_flush_ack])
         .setup(move |app| {
             let app_data = app.path().app_data_dir()?;
             let app_local_data = app.path().app_local_data_dir().ok();

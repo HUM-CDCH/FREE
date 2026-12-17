@@ -227,4 +227,54 @@ describe('useSchemaChat kept with its project', () => {
     act(() => result.current.instructions.remove(id(1)))
     await waitFor(() => expect(deleted).toEqual([id(1)]))
   })
+
+  it('drops non-retryable secret_in_message entries permanently without requeuing so later writes succeed', async () => {
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    const onRejected = vi.fn()
+    let secretBlocked = true
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => {
+        for (const item of entries) {
+          if (secretBlocked && item.entry.kind === 'instruction' && item.entry.text.includes('sk-live-secret')) {
+            throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+              code: 'secret_in_message',
+              rejectedId: item.id,
+            })
+          }
+          persisted.push(item)
+        }
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport, { onRejected }))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // Queue a secret instruction followed by a benign instruction.
+    act(() => {
+      result.current.keep([
+        { id: id(10), entry: { kind: 'instruction', text: 'Use sk-live-secret please' } },
+        { id: id(11), entry: { kind: 'instruction', text: 'Keep sender names' } },
+      ])
+    })
+
+    await waitFor(() => expect(onRejected).toHaveBeenCalledOnce())
+    expect(onRejected.mock.calls[0]![0]).toEqual([
+      { id: id(10), entry: { kind: 'instruction', text: 'Use sk-live-secret please' } },
+    ])
+    // Benign entry after the rejected secret flushed cleanly and unsaved stays false.
+    await waitFor(() => expect(persisted).toEqual([
+      { id: id(11), entry: { kind: 'instruction', text: 'Keep sender names' } },
+    ]))
+    expect(result.current.unsaved).toBe(false)
+
+    // Even if the connection is later forgotten (secret check relaxed), the rejected secret was dropped and is never retried.
+    secretBlocked = false
+    act(() => {
+      result.current.keep([{ id: id(12), entry: { kind: 'instruction', text: 'Also dates' } }])
+    })
+    await waitFor(() => expect(persisted).toHaveLength(2))
+    expect(JSON.stringify(persisted)).not.toContain('sk-live-secret')
+  })
 })

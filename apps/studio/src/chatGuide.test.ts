@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { confirmedOption, extractStep, nextStep, offerText, RERUN_LABEL, type GuideInput, type ProjectGuideInput } from './chatGuide'
+import { confirmedOption, correctionStep, extractStep, nextStep, offerText, RERUN_LABEL, type GuideInput, type ProjectGuideInput } from './chatGuide'
 import { exportableResults } from './projectContexts/projectExport'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
 import type { ProjectContextActivitySummary } from './projectContexts/transport'
@@ -681,5 +681,46 @@ describe('template blocker handling in chatGuide', () => {
     const lagging = summary({ phase: 'approve', currentSchemaRevisionId: 'revision-1', currentSchemaRevisionReviewed: true })
     const approveStep = nextStep({ ...base, revision: { id: 'revision-3', number: 3, fieldCount: 6 }, project: project({ summary: lagging }) })
     expect(approveStep?.key).toBe('approve:revision-3')
+  })
+
+  it('keeps Studio Web workflow copy by default and adapts copy for Desktop capability flags (LOW #23)', () => {
+    // Default (Studio Web): preserves few-shot guidance and project-wide export copy verbatim.
+    const webCorrection = correctionStep(1, 2, false)
+    expect(webCorrection.options[0]!.description).toContain('guide later extractions in this project')
+    const webBatch = nextStep({
+      ...base,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 2 }) }),
+    })
+    expect(webBatch?.question).toBe('The template is approved. Extract the 2 documents left, review the results and export them on the project page.')
+
+    // Desktop P1 capabilities disabled: omits few-shot guidance and project-wide grid/export promises.
+    const desktopCorrection = correctionStep(1, 2, false, false)
+    expect(desktopCorrection.options[0]!.description).not.toContain('guide later extractions')
+    expect(desktopCorrection.options[0]!.description).toBe('Saved as your corrections of these values, as editing them in Results does.')
+
+    const desktopCaps = { correctionsGuideFutureRuns: false, projectWideExport: false }
+    const desktopBatch = nextStep({
+      ...base,
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 2 }) }),
+    })
+    expect(desktopBatch?.question).not.toContain('export them on the project page')
+    expect(desktopBatch?.question).toContain('Open the project page to extract the 2 documents left.')
+
+    const desktopReview = nextStep({
+      ...base,
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0, extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 2 }) }),
+    })
+    expect(desktopReview?.question).not.toContain('project page’s grid')
+    expect(desktopReview?.question).toContain('Open each extracted document to review and export its results')
+
+    const desktopDone = nextStep({
+      ...base,
+      latest: latest('COMPLETED'),
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0, extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 4 }) }),
+    })
+    expect(desktopDone?.question).toContain('Export each document from its Results view')
   })
 })

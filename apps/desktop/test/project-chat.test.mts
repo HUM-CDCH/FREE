@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { fixture } from './archive.mts'
 import {
   PROJECT_CHAT_APPEND_LIMIT,
-  PROJECT_CHAT_MAX_ENTRIES,
+  PROJECT_CHAT_READ_LIMIT,
   PROJECT_CHAT_TEXT_LIMIT,
   ProjectChatStore,
 } from '../src/project-chat.ts'
@@ -142,7 +142,7 @@ test('remove and clear mutate only the targeted project entries', (t) => {
   assert.throws(() => chat.clear(randomUUID()), /unknown_project/)
 })
 
-test('enforces 20,000-char text cap, 500-entry project cap, and rejects forbidden keys', (t) => {
+test('enforces 20,000-char text cap, preserves all entries beyond 500 without pruning, and rejects forbidden keys', (t) => {
   const { q, lib } = fixture(t)
   const chat = new ProjectChatStore(q)
   const p = lib.create('Limits')
@@ -167,21 +167,43 @@ test('enforces 20,000-char text cap, 500-entry project cap, and rejects forbidde
     /invalid_request/,
   )
 
-  // Clear and verify 500-entry rolling cap trims oldest entries cleanly.
+  // ADR 0028: appending beyond 500 entries NEVER deletes entry 1 from SQLite, and default list returns up to 1,000.
   chat.clear(p.id)
-  for (let i = 1; i <= PROJECT_CHAT_MAX_ENTRIES + 12; i++) {
+  const total = 512
+  for (let i = 1; i <= total; i++) {
     chat.append(p.id, { kind: 'message', role: 'user', text: `msg-${i}` })
   }
   const kept = chat.list(p.id)
-  assert.equal(kept.length, PROJECT_CHAT_MAX_ENTRIES)
-  assert.equal(kept[0].entry.kind === 'message' && kept[0].entry.text, 'msg-13')
-  assert.equal(kept.at(-1)!.entry.kind === 'message' && kept.at(-1)!.entry.text, `msg-${PROJECT_CHAT_MAX_ENTRIES + 12}`)
+  assert.equal(kept.length, total)
+  assert.equal(kept[0].entry.kind === 'message' && kept[0].entry.text, 'msg-1')
+  assert.equal(kept.at(-1)!.entry.kind === 'message' && kept.at(-1)!.entry.text, `msg-${total}`)
+
+  // Even beyond PROJECT_CHAT_READ_LIMIT (1,000), older rows remain stored in SQLite while list() returns the latest 1,000.
+  for (let i = total + 1; i <= PROJECT_CHAT_READ_LIMIT + 5; i++) {
+    chat.append(p.id, { kind: 'message', role: 'user', text: `msg-${i}` })
+  }
+  const latestWindow = chat.list(p.id)
+  assert.equal(latestWindow.length, PROJECT_CHAT_READ_LIMIT)
+  assert.equal(latestWindow[0].entry.kind === 'message' && latestWindow[0].entry.text, 'msg-6')
+  assert.equal(
+    latestWindow.at(-1)!.entry.kind === 'message' && latestWindow.at(-1)!.entry.text,
+    `msg-${PROJECT_CHAT_READ_LIMIT + 5}`,
+  )
+  const rowCount = Number(
+    (q.db.prepare('SELECT count(*) AS n FROM project_chat WHERE projectId=?').get(p.id) as { n: number }).n,
+  )
+  assert.equal(rowCount, PROJECT_CHAT_READ_LIMIT + 5)
+  const firstRow = q.db
+    .prepare('SELECT entry FROM project_chat WHERE projectId=? ORDER BY ordinal ASC LIMIT 1')
+    .get(p.id) as { entry: string }
+  assert.equal(JSON.parse(firstRow.entry).text, 'msg-1')
 })
 
-test('ProjectChatStore rejects entries containing active secrets with secret_in_message without writing to SQLite', (t) => {
+test('ProjectChatStore rejects active secrets and Codex login URLs with secret_in_message without writing to SQLite', (t) => {
   const { q, lib } = fixture(t)
   const secret = 'sk-never-persist-987654'
   const chat = new ProjectChatStore(q, (text) => text.includes(secret))
+  const standaloneChat = new ProjectChatStore(q)
   const p = lib.create('Secret Guard')
 
   assert.throws(
@@ -204,5 +226,14 @@ test('ProjectChatStore rejects entries containing active secrets with secret_in_
       ]),
     (err: Error) => err.message === 'secret_in_message',
   )
+  for (const authUrl of [
+    'https://auth.openai.com/oauth/authorize?response_type=code&state=secret',
+    'https://auth.openai.com/codex/device?user_code=ABCD-EFGH',
+  ]) {
+    assert.throws(
+      () => standaloneChat.append(p.id, { kind: 'message', role: 'user', text: `Login link: ${authUrl}` }),
+      (err: Error) => err.message === 'secret_in_message',
+    )
+  }
   assert.deepEqual(chat.list(p.id), [])
 })

@@ -69,7 +69,7 @@ import type { SchemaEditResponse } from '../../studio/shared/schemaEdit.contract
 import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrection.contract.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import { preserveNodeIdsFromBase, summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
-import type { ModelConfig, Role, Target } from './connections.ts'
+import { containsAuthUrl, type ModelConfig, type Role, type Target } from './connections.ts'
 import { complete, type Reply, type Request } from './transport.ts'
 
 export type SchemaSourceCoverage = SourceCoverage
@@ -156,8 +156,8 @@ export type ProposeCorrectionsInput = {
 
 const MAX_SUGGESTION_SOURCES = 5
 const MAX_INSTRUCTION_CHARS = 12_000
-const MAX_CHAT_HISTORY_CHARS = 12_000
-const MAX_CHAT_HISTORY_MESSAGES = 20 // 10 user/assistant turns
+const MAX_CHAT_HISTORY_CHARS = 24_000
+const MAX_CHAT_HISTORY_MESSAGES = 200
 const OMITTED_HISTORY_NOTE: ChatHistory[number] = { role: 'note', text: 'Earlier messages are left out.' }
 
 const uuidSchema = z.uuid()
@@ -197,18 +197,30 @@ type SuggestedSchema = {
 const KNOWN_ERROR_CODES = new Set([
   'connection_changed', 'connection_missing', 'credential_missing', 'keyring_unavailable',
   'credential_rejected', 'model_not_found', 'incompatible_schema', 'provider_unavailable',
+  'context_exceeded',
   'invalid_request', 'secret_in_message', 'invalid_source', 'unknown_project', 'cancelled',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted',
   'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
   'merge_input_too_large', 'model_output_truncated', 'invalid_model_output',
 ])
 
+function isTimeoutAbort(signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false
+  const reason = signal.reason
+  return typeof reason === 'object' && reason !== null && (reason as { name?: unknown }).name === 'TimeoutError'
+}
+
 function checkAborted(signal?: AbortSignal) {
-  if (signal?.aborted) throw Error('cancelled')
+  if (!signal?.aborted) return
+  if (isTimeoutAbort(signal)) throw Error('provider_unavailable')
+  throw Error('cancelled')
 }
 
 function mapError(error: unknown, signal?: AbortSignal): never {
-  if (signal?.aborted) throw Error('cancelled')
+  if (signal?.aborted) {
+    if (isTimeoutAbort(signal)) throw Error('provider_unavailable')
+    throw Error('cancelled')
+  }
   if (error instanceof ApiError) {
     if (KNOWN_ERROR_CODES.has(error.code)) throw Error(error.code)
     throw Error('invalid_model_output')
@@ -329,7 +341,9 @@ async function checkNoKeyLeak(
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
 ) {
   if (!text) return
-  if ((apiKey && text.includes(apiKey)) || (await containsActiveSecret?.(text))) throw Error('secret_in_message')
+  if (containsAuthUrl(text) || (apiKey && text.includes(apiKey)) || (await containsActiveSecret?.(text))) {
+    throw Error('secret_in_message')
+  }
 }
 
 async function checkHistoryNoKeyLeak(
@@ -338,9 +352,32 @@ async function checkHistoryNoKeyLeak(
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
 ) {
   for (const entry of history) {
-    if ((apiKey && entry.text.includes(apiKey)) || (await containsActiveSecret?.(entry.text))) {
-      throw Error('secret_in_message')
+    await checkNoKeyLeak(entry.text, apiKey, containsActiveSecret)
+  }
+}
+
+async function checkValueNoKeyLeak(
+  value: unknown,
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+  seen = new Set<object>(),
+): Promise<void> {
+  if (typeof value === 'string') {
+    await checkNoKeyLeak(value, apiKey, containsActiveSecret)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  if (seen.has(value)) return
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      await checkValueNoKeyLeak(item, apiKey, containsActiveSecret, seen)
     }
+    return
+  }
+  for (const [k, v] of Object.entries(value)) {
+    await checkNoKeyLeak(k, apiKey, containsActiveSecret)
+    await checkValueNoKeyLeak(v, apiKey, containsActiveSecret, seen)
   }
 }
 
@@ -362,6 +399,25 @@ export class SchemaAssistant {
       if (target) return target
     }
     throw Error('connection_missing')
+  }
+
+  private async loadVerifiedConfig(
+    role: 'schema' | 'chat',
+    expectedTargetId?: string,
+    signal?: AbortSignal,
+  ): Promise<{ target: Target; config: ModelConfig }> {
+    checkAborted(signal)
+    const target = this.resolveEffectiveTarget(role)
+    if (expectedTargetId && target.id !== expectedTargetId) {
+      throw Error('connection_changed')
+    }
+    const config = await this.deps.loadConnection(target)
+    checkAborted(signal)
+    const current = this.resolveEffectiveTarget(role)
+    if (current.id !== target.id) {
+      throw Error('connection_changed')
+    }
+    return { target, config }
   }
 
   private async callJson(
@@ -389,12 +445,13 @@ export class SchemaAssistant {
   }
 
   private async suggestWindow(
-    config: ModelConfig,
+    resolveConfig: () => Promise<ModelConfig>,
     windowText: string,
     instruction: string,
     recordScope: RecordScope | null,
     signal?: AbortSignal,
   ): Promise<SuggestedSchema> {
+    const config = await resolveConfig()
     const guidance = schemaPrompt(instruction, recordScope)
     const raw = await this.callJson(
       config,
@@ -431,12 +488,13 @@ export class SchemaAssistant {
   }
 
   private async answerQuestion(
-    config: ModelConfig,
+    resolveConfig: () => Promise<ModelConfig>,
     source: DocumentMarkdown | null,
     question: SchemaChatQuestion,
     signal?: AbortSignal,
   ): Promise<string | null> {
     if (!source) {
+      const config = await resolveConfig()
       const raw = await this.callJson(
         config,
         'chat',
@@ -449,6 +507,7 @@ export class SchemaAssistant {
     }
 
     if (source.markdown.length <= EXCERPT_THRESHOLD) {
+      const config = await resolveConfig()
       const raw = await this.callJson(
         config,
         'chat',
@@ -465,6 +524,7 @@ export class SchemaAssistant {
     const partials: string[] = []
     for (let i = 0; i < windows.length; i++) {
       checkAborted(signal)
+      const config = await resolveConfig()
       const prompt = windowAnswerPrompt(question, { index: i + 1, count: windows.length })
       const raw = await this.callJson(
         config,
@@ -477,8 +537,9 @@ export class SchemaAssistant {
       partials.push((await answerOf(raw)) ?? '')
     }
     checkAborted(signal)
+    const combineConfig = await resolveConfig()
     const combinedRaw = await this.callJson(
-      config,
+      combineConfig,
       'chat',
       ANSWER_INSTRUCTIONS,
       `${combineWindowAnswersPrompt(question)}\n\nWindow answers:\n${formatWindowAnswers(partials)}`,
@@ -515,11 +576,6 @@ export class SchemaAssistant {
         }
       }
 
-      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
-      const target = this.resolveEffectiveTarget('schema')
-      const config = await this.deps.loadConnection(target)
-      await checkNoKeyLeak(instruction, config.apiKey, this.deps.containsActiveSecret)
-
       let baseRaw: SavedSchemaDefinition | SchemaDefinition | null = input.baseDefinition ?? null
       if (!baseRaw && input.baseRevisionId && this.deps.loadSchemaRevision) {
         baseRaw = await this.deps.loadSchemaRevision(input.baseRevisionId)
@@ -532,6 +588,18 @@ export class SchemaAssistant {
       const effectiveRecordScope: RecordScope | null =
         requestedScope !== undefined ? requestedScope : baseRecordScope
 
+      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak(baseDefinition, undefined, this.deps.containsActiveSecret)
+      const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', undefined, signal)
+      await checkNoKeyLeak(instruction, initialConfig.apiKey)
+      await checkValueNoKeyLeak(baseDefinition, initialConfig.apiKey)
+      const resolveSchemaConfig = async () => {
+        const { config } = await this.loadVerifiedConfig('schema', target.id, signal)
+        await checkNoKeyLeak(instruction, config.apiKey)
+        await checkValueNoKeyLeak(baseDefinition, config.apiKey)
+        return config
+      }
+
       const perDocument: SuggestedSchema[] = []
       for (const sourceId of uniqueSources) {
         checkAborted(signal)
@@ -543,19 +611,19 @@ export class SchemaAssistant {
         const windowSuggestions: SuggestedSchema[] = []
         for (const windowText of windows) {
           windowSuggestions.push(
-            await this.suggestWindow(config, windowText, instruction, effectiveRecordScope, signal),
+            await this.suggestWindow(resolveSchemaConfig, windowText, instruction, effectiveRecordScope, signal),
           )
         }
         const docSchema = await reduceSchemas(
           windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
-          (text) => this.suggestWindow(config, text, unionInstruction(effectiveRecordScope, false), effectiveRecordScope, signal),
+          (text) => this.suggestWindow(resolveSchemaConfig, text, unionInstruction(effectiveRecordScope, false), effectiveRecordScope, signal),
         )
         perDocument.push(docSchema)
       }
 
       const combined = await reduceSchemas(
         perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
-        (text) => this.suggestWindow(config, text, unionInstruction(effectiveRecordScope, true), effectiveRecordScope, signal),
+        (text) => this.suggestWindow(resolveSchemaConfig, text, unionInstruction(effectiveRecordScope, true), effectiveRecordScope, signal),
       )
 
       let definition: SchemaDefinition
@@ -613,12 +681,13 @@ export class SchemaAssistant {
       await checkNoKeyLeak(message, undefined, this.deps.containsActiveSecret)
       await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
       if (offer) await checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak(currentSchema, undefined, this.deps.containsActiveSecret)
 
-      const target = this.resolveEffectiveTarget('chat')
-      const config = await this.deps.loadConnection(target)
-      await checkNoKeyLeak(message, config.apiKey, this.deps.containsActiveSecret)
-      await checkHistoryNoKeyLeak(history, config.apiKey, this.deps.containsActiveSecret)
-      if (offer) await checkNoKeyLeak(offer, config.apiKey, this.deps.containsActiveSecret)
+      const { target, config } = await this.loadVerifiedConfig('chat', undefined, signal)
+      await checkNoKeyLeak(message, config.apiKey)
+      await checkHistoryNoKeyLeak(history, config.apiKey)
+      if (offer) await checkNoKeyLeak(offer, config.apiKey)
+      await checkValueNoKeyLeak(currentSchema, config.apiKey)
 
       const { intent, focus } = await this.classify(config, { message, history, offer, where }, signal)
       if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
@@ -643,8 +712,14 @@ export class SchemaAssistant {
         offer,
         where,
       }
-      const answer = await this.answerQuestion(config, source, question, signal)
-      return answer === null ? { kind: 'instruction' } : { kind: 'answer', answer }
+      const answer = await this.answerQuestion(
+        async () => (await this.loadVerifiedConfig('chat', target.id, signal)).config,
+        source,
+        question,
+        signal,
+      )
+      if (answer === null) throw Error('invalid_model_output')
+      return { kind: 'answer', answer }
     } catch (error) {
       mapError(error, signal)
     }
@@ -679,6 +754,7 @@ export class SchemaAssistant {
       await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
       await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
       if (offer) await checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak(definition, undefined, this.deps.containsActiveSecret)
 
       let sourceLoaded = false
       let source: DocumentMarkdown | null = null
@@ -693,14 +769,14 @@ export class SchemaAssistant {
         return source
       }
 
-      let chatTarget: Target | undefined
-      let chatConfig: ModelConfig | undefined
+      let expectedSchemaTargetId: string | undefined
       if (!input.direct) {
-        chatTarget = this.resolveEffectiveTarget('chat')
-        chatConfig = await this.deps.loadConnection(chatTarget)
-        await checkNoKeyLeak(instruction, chatConfig.apiKey, this.deps.containsActiveSecret)
-        await checkHistoryNoKeyLeak(history, chatConfig.apiKey, this.deps.containsActiveSecret)
-        if (offer) await checkNoKeyLeak(offer, chatConfig.apiKey, this.deps.containsActiveSecret)
+        const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
+        expectedSchemaTargetId = this.resolveEffectiveTarget('schema').id
+        await checkNoKeyLeak(instruction, chatConfig.apiKey)
+        await checkHistoryNoKeyLeak(history, chatConfig.apiKey)
+        if (offer) await checkNoKeyLeak(offer, chatConfig.apiKey)
+        await checkValueNoKeyLeak(definition, chatConfig.apiKey)
 
         const question: SchemaChatQuestion = {
           message: instruction,
@@ -718,7 +794,12 @@ export class SchemaAssistant {
           return { status: 'requested', action: 'correct', focus: null }
         }
         if (intent === 'question') {
-          const answer = await this.answerQuestion(chatConfig, await loadSource(), question, signal)
+          const answer = await this.answerQuestion(
+            async () => (await this.loadVerifiedConfig('chat', chatTarget.id, signal)).config,
+            await loadSource(),
+            question,
+            signal,
+          )
           if (answer === null) throw Error('invalid_model_output')
           return { status: 'answered', answer }
         }
@@ -727,16 +808,17 @@ export class SchemaAssistant {
         }
       }
 
-      const schemaTarget = this.resolveEffectiveTarget('schema')
-      const schemaConfig =
-        chatTarget && chatConfig && schemaTarget.id === chatTarget.id
-          ? chatConfig
-          : await this.deps.loadConnection(schemaTarget)
-      await checkNoKeyLeak(instruction, schemaConfig.apiKey, this.deps.containsActiveSecret)
-      await checkHistoryNoKeyLeak(history, schemaConfig.apiKey, this.deps.containsActiveSecret)
-      if (offer) await checkNoKeyLeak(offer, schemaConfig.apiKey, this.deps.containsActiveSecret)
-
+      // Always verify and load the currently assigned schema target fresh right before schema-edit.
+      const preEditSchemaTarget = this.resolveEffectiveTarget('schema')
+      if (expectedSchemaTargetId && preEditSchemaTarget.id !== expectedSchemaTargetId) {
+        throw Error('connection_changed')
+      }
       const editSource = await loadSource()
+      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTargetId ?? preEditSchemaTarget.id, signal)
+      await checkNoKeyLeak(instruction, schemaConfig.apiKey)
+      await checkHistoryNoKeyLeak(history, schemaConfig.apiKey)
+      if (offer) await checkNoKeyLeak(offer, schemaConfig.apiKey)
+      await checkValueNoKeyLeak(definition, schemaConfig.apiKey)
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
         : NO_EDIT_SOURCE
@@ -792,10 +874,9 @@ export class SchemaAssistant {
       await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
       await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
 
-      const target = this.resolveEffectiveTarget('chat')
-      const config = await this.deps.loadConnection(target)
-      await checkNoKeyLeak(instruction, config.apiKey, this.deps.containsActiveSecret)
-      await checkHistoryNoKeyLeak(history, config.apiKey, this.deps.containsActiveSecret)
+      const { target, config: initialConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
+      await checkNoKeyLeak(instruction, initialConfig.apiKey)
+      await checkHistoryNoKeyLeak(history, initialConfig.apiKey)
 
       checkAborted(signal)
       const loaded = await this.deps.loadExtraction(input.extractionId, input.snapshotVersion)
@@ -803,6 +884,8 @@ export class SchemaAssistant {
       const guidance = resultCorrectionPrompt(table, { message: instruction, history, view })
       const sourceText = schemaSourceExcerpts(loaded.markdown).text
 
+      const { config } = await this.loadVerifiedConfig('chat', target.id, signal)
+      await checkNoKeyLeak(guidance, config.apiKey, this.deps.containsActiveSecret)
       const raw = await this.callJson(
         config,
         'result-correction',

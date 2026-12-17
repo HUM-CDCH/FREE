@@ -160,6 +160,13 @@ export type GuideInput = {
   project?: ProjectGuideInput | null
   /** Optional template-level blocker (`templateRunBlocker(snap)`): disables runs/pilots and offers inline recovery. */
   blocker?: TemplateRunBlocker | null
+  /** Optional host capability flags (all default to `true` for Studio Web parity). */
+  capabilities?: {
+    /** Whether saved value corrections are fed into subsequent extractions as few-shot examples. */
+    correctionsGuideFutureRuns?: boolean
+    /** Whether the project page offers a project-wide review grid and export. */
+    projectWideExport?: boolean
+  }
 }
 
 const ACTIVE: ReadonlySet<ExtractionExecutionStatus> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
@@ -371,7 +378,7 @@ export function rerunOfferStep(input: GuideInput, request: number, reason: strin
  * value's change shows on the value itself in Results, as a template change shows in the Template view, so the step
  * only counts them.
  */
-export function correctionStep(request: number, count: number, saving: boolean): StepCard {
+export function correctionStep(request: number, count: number, saving: boolean, correctionsGuideFutureRuns = true): StepCard {
   return {
     key: `correct:${request}`,
     title: 'Change results',
@@ -379,7 +386,9 @@ export function correctionStep(request: number, count: number, saving: boolean):
     busy: saving,
     options: [
       { action: 'save-corrections', label: 'Save', tone: 'positive', disabled: saving,
-        description: 'Saved as your corrections of these values, as editing them in Results does; like those, the saved values guide later extractions in this project.' },
+        description: correctionsGuideFutureRuns
+          ? 'Saved as your corrections of these values, as editing them in Results does; like those, the saved values guide later extractions in this project.'
+          : 'Saved as your corrections of these values, as editing them in Results does.' },
       { action: 'discard-corrections', label: 'Discard', tone: 'secondary', disabled: saving },
       notYet,
     ],
@@ -409,10 +418,13 @@ function projectStep(input: GuideInput): StepCard | null {
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
   // A schema saved here moves the phase on before the project's summary is read again.
   const next = workflow.next?.step === 'schema' && schemaReady ? { step: 'pilot' as const, label: 'Try template on a few documents', action: 'pilot' as const } : workflow.next
+  const projectWideExport = input.capabilities?.projectWideExport ?? true
   // Every document extracted and reviewed: what is left is the dataset.
   if (!next) {
     const page = projectPageStep(project, `done:${summary.currentSchemaRevisionId}`,
-      'Every document is extracted and reviewed. Export the results, or add more documents, on the project page.')
+      projectWideExport
+        ? 'Every document is extracted and reviewed. Export the results, or add more documents, on the project page.'
+        : 'Every document is extracted and reviewed. Export each document from its Results view, or add more documents on the project page.')
     // The dataset is the project page's; this document's own run (its results, a run again) stays the chat's, beside it.
     const own = runStep(input)
     return !own ? page : { ...page, notice: own.notice,
@@ -465,16 +477,26 @@ function projectStep(input: GuideInput): StepCard | null {
           : 'Every trial document is reviewed. '}Is this template good for batch extraction?`,
       notice: blocker?.message,
       options: [{ ...approve, label: 'Yes', tone: 'positive',
-        description: 'Approves it for the whole project; the batch is extracted and reviewed on the project page' },
+        description: projectWideExport
+          ? 'Approves it for the whole project; the batch is extracted and reviewed on the project page'
+          : 'Approves it for the whole project; run batch extraction on the remaining documents from the project page' },
       { action: 'more-documents', label: 'No, try it on more documents', tone: 'secondary' }, ...blockerOption(input, blocker), notYet],
     }
   }
   // After the approval the project page carries the work (ADR 0041): extracting the rest, reviewing it in the grid, and
   // exporting. The chat points there.
-  if (next.step === 'batch') return projectPageStep(project, `batch:${revisionId}`, `The template is approved. Extract ${
-    summary.pendingExtractionSourceDocumentCount > 0 ? `the ${plural(summary.pendingExtractionSourceDocumentCount, 'document')} left` : 'the documents'
-  }, review the results and export them on the project page.`)
-  if (next.step === 'review') return projectPageStep(project, `review:${revisionId}`, 'Review the batch results in the project page’s grid, then export them there.')
+  if (next.step === 'batch') return projectPageStep(project, `batch:${revisionId}`,
+    projectWideExport
+      ? `The template is approved. Extract ${
+          summary.pendingExtractionSourceDocumentCount > 0 ? `the ${plural(summary.pendingExtractionSourceDocumentCount, 'document')} left` : 'the documents'
+        }, review the results and export them on the project page.`
+      : `The template is approved. Open the project page to extract ${
+          summary.pendingExtractionSourceDocumentCount > 0 ? `the ${plural(summary.pendingExtractionSourceDocumentCount, 'document')} left` : 'the documents'
+        }.`)
+  if (next.step === 'review') return projectPageStep(project, `review:${revisionId}`,
+    projectWideExport
+      ? 'Review the batch results in the project page’s grid, then export them there.'
+      : 'Open each extracted document to review and export its results, or return to the project page.')
   return null
 }
 

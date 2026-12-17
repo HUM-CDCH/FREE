@@ -8,7 +8,7 @@ import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
-import { httpBaseUrl, pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
+import { containsAuthUrl, httpBaseUrl, pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
@@ -171,9 +171,10 @@ export class Workspace {
     private readonly codexRuntime?: CodexRuntimeManager,
     send?: typeof complete,
     private readonly httpModels: typeof listHttpModels = listHttpModels,
+    private readonly operationTimeoutMs = OPERATION_TIMEOUT_MS,
   ) {
     this.definitions = new DefinitionStore(q)
-    this.chat = new ProjectChatStore(q, (text) => this.connections.containsActiveSecret(text))
+    this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
     this.assistant = new SchemaAssistant({
       documentMarkdown: (sourceRevisionId) => {
         try { return this.library.documentMarkdown(sourceRevisionId) }
@@ -210,7 +211,7 @@ export class Workspace {
       },
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
-      containsActiveSecret: (text) => this.connections.containsAnySecret(text),
+      containsActiveSecret: (text) => this.containsSensitiveAsync(text),
       complete: send,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
@@ -224,19 +225,41 @@ export class Workspace {
   private async runOperation<T>(operationId: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.activeOps.has(operationId)) throw Error('invalid_request')
     const controller = new AbortController()
-    const timeout = AbortSignal.timeout(OPERATION_TIMEOUT_MS)
+    const timeout = AbortSignal.timeout(this.operationTimeoutMs)
     const signals = [controller.signal, timeout, ...(this.shutdown ? [this.shutdown] : [])]
     const signal = AbortSignal.any(signals)
     this.activeOps.set(operationId, controller)
     try {
       return await fn(signal)
+    } catch (error) {
+      if (timeout.aborted && !controller.signal.aborted && !this.shutdown?.aborted) {
+        if (error instanceof Error && (error.message === 'cancelled' || error.name === 'AbortError' || error.name === 'TimeoutError')) {
+          throw Error('provider_unavailable')
+        }
+      }
+      throw error
     } finally {
       this.activeOps.delete(operationId)
     }
   }
 
+  private containsSensitiveSync(text: string): boolean {
+    if (!text) return false
+    return (
+      containsAuthUrl(text) ||
+      Boolean(this.codexAuth?.containsAuthUrl?.(text)) ||
+      this.connections.containsActiveSecret(text)
+    )
+  }
+
+  private async containsSensitiveAsync(text: string): Promise<boolean> {
+    if (!text) return false
+    if (containsAuthUrl(text) || this.codexAuth?.containsAuthUrl?.(text)) return true
+    return this.connections.containsAnySecret(text)
+  }
+
   private async containsSecretInUnknown(value: unknown, seen = new Set<object>()): Promise<boolean> {
-    if (typeof value === 'string') return this.connections.containsAnySecret(value)
+    if (typeof value === 'string') return this.containsSensitiveAsync(value)
     if (!value || typeof value !== 'object') return false
     if (seen.has(value)) return false
     seen.add(value)
@@ -247,7 +270,7 @@ export class Workspace {
       return false
     }
     for (const [k, v] of Object.entries(value)) {
-      if (await this.connections.containsAnySecret(k)) return true
+      if (await this.containsSensitiveAsync(k)) return true
       if (await this.containsSecretInUnknown(v, seen)) return true
     }
     return false
@@ -456,13 +479,32 @@ export class Workspace {
       }
       case 'getSchemaRevision':
         return this.definitions.getSchemaRevision(z.strictObject({ schemaRevisionId: uuid }).parse(params).schemaRevisionId)
-      case 'initializeSchemaRevision':
-        return this.definitions.initializeSchemaRevision(initializeSchemaRevisionParams.parse(params))
-      case 'appendSchemaRevision':
-        return this.definitions.appendSchemaRevision(appendSchemaRevisionParams.parse(params))
+      case 'initializeSchemaRevision': {
+        const p = initializeSchemaRevisionParams.parse(params)
+        return (async () => {
+          if (await this.containsSecretInUnknown([p.name, p.summary, p.definition])) {
+            throw Error('secret_in_message')
+          }
+          return this.definitions.initializeSchemaRevision(p)
+        })()
+      }
+      case 'appendSchemaRevision': {
+        const p = appendSchemaRevisionParams.parse(params)
+        return (async () => {
+          if (await this.containsSecretInUnknown([p.summary, p.definition])) {
+            throw Error('secret_in_message')
+          }
+          return this.definitions.appendSchemaRevision(p)
+        })()
+      }
       case 'renameExtractionSchema': {
         const p = z.strictObject({ extractionSchemaId: uuid, name: schemaNameSchema }).parse(params)
-        return this.definitions.renameExtractionSchema(p.extractionSchemaId, p.name)
+        return (async () => {
+          if (await this.containsSecretInUnknown(p.name)) {
+            throw Error('secret_in_message')
+          }
+          return this.definitions.renameExtractionSchema(p.extractionSchemaId, p.name)
+        })()
       }
       case 'deleteExtractionSchema':
         return this.definitions.deleteExtractionSchema(z.strictObject({ extractionSchemaId: uuid }).parse(params).extractionSchemaId)
@@ -493,12 +535,14 @@ export class Workspace {
         const p = generateSchemaParams.parse(params)
         this.assertProject(p.projectId)
         for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
+        let baseRevDefinition: unknown
         if (p.baseRevisionId) {
           const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
           if (rev.projectId !== p.projectId) throw Error('unknown_schema')
+          baseRevDefinition = rev.definition
         }
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown(p.instructions)) throw Error('secret_in_message')
+          if (await this.containsSecretInUnknown([p.instructions, baseRevDefinition])) throw Error('secret_in_message')
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.generateSchema(p, signal)
         })
@@ -509,7 +553,7 @@ export class Workspace {
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown([p.message, p.history, p.offer])) throw Error('secret_in_message')
+          if (await this.containsSecretInUnknown([p.message, p.history, p.offer, currentSchema])) throw Error('secret_in_message')
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.schemaChat({ ...p, currentSchema }, signal)
         })
@@ -520,7 +564,7 @@ export class Workspace {
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         const currentSchema = parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown([p.instruction, p.history, p.offer])) throw Error('secret_in_message')
+          if (await this.containsSecretInUnknown([p.instruction, p.history, p.offer, currentSchema])) throw Error('secret_in_message')
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.editSchema({ ...p, currentSchema }, signal)
         })

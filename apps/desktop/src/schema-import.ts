@@ -439,6 +439,27 @@ function formatNumericHeader(raw: string, style: CellStyleInfo | undefined, date
   return raw
 }
 
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
+const ISO_NAIVE_DATETIME_RE = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/
+const ISO_OFFSET_DATETIME_RE = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))$/i
+
+function formatIsoDateHeader(raw: string): string {
+  const trimmed = raw.trim()
+  let candidate: string
+  const naive = ISO_NAIVE_DATETIME_RE.exec(trimmed)
+  if (naive) {
+    candidate = `${naive[1]}T${naive[2]}Z`
+  } else if (ISO_DATE_ONLY_RE.test(trimmed)) {
+    candidate = `${trimmed}T00:00:00.000Z`
+  } else {
+    const offset = ISO_OFFSET_DATETIME_RE.exec(trimmed)
+    if (!offset) return raw
+    candidate = `${offset[1]}T${offset[2].toUpperCase()}`
+  }
+  const parsed = new Date(candidate)
+  return Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString()
+}
+
 function readWorksheetHeaders(
   files: Map<string, Uint8Array>,
   sheetPath: string,
@@ -578,8 +599,7 @@ function readWorksheetHeaders(
             }
             case 'd': {
               if (hasValue && valueText !== '') {
-                const parsed = new Date(valueText)
-                text = Number.isNaN(parsed.getTime()) ? valueText : parsed.toISOString()
+                text = formatIsoDateHeader(valueText)
               }
               break
             }

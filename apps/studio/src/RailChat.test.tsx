@@ -959,8 +959,30 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     // While proposing, Clear conversation is disabled (ADR 0029).
     expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
 
-    // Once idle (with a lingering rerun offer), Clear conversation opens and confirming cancels/clears corrections.
-    currentCorrections = { ...currentCorrections, busy: null }
+    // Once idle (even with a pending correction proposal and a lingering rerun offer),
+    // Clear conversation stays enabled so dismissing Change results via a question never traps Clear (MEDIUM #17).
+    currentCorrections = {
+      ...currentCorrections,
+      busy: null,
+      pending: {
+        request: 1,
+        proposal: {
+          extractionId: 'ext-1',
+          snapshotVersion: 1,
+          reply: null,
+          dropped: [],
+          corrections: [{
+            valueId: 'v-1',
+            label: 'Record 1 · sender',
+            action: 'EDITED',
+            current: 'Old',
+            value: 'New',
+            expectedRevision: 0,
+            reason: 'fix typo',
+          }],
+        },
+      },
+    }
     view.rerender(<ClearHarness />)
     const clearBtn = screen.getByRole('button', { name: 'Clear conversation' })
     expect(clearBtn).not.toBeDisabled()

@@ -19,7 +19,18 @@ registerHooks({
   },
 })
 
-const { default: App, batchJobForSource, bindDrop, consentState, needsResumeConsent, resolveViewSelection, sameTarget } = await import('../ui/App.tsx')
+const {
+  default: App,
+  batchJobForSource,
+  bindDrop,
+  bindTrayQuitFlush,
+  consentState,
+  needsResumeConsent,
+  pinSelectedTemplateId,
+  quitWithFlush,
+  resolveViewSelection,
+  sameTarget,
+} = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
 
 const makeTarget = (overrides: Partial<Target> = {}): Target => ({
@@ -391,4 +402,78 @@ test('App transitions cleanly from loading (data: undefined) to loaded Workspace
       Object.defineProperty(globalThis, 'localStorage', savedGlobals.localStorage)
     }
   }
+})
+
+test('Round 3 HIGH #1: pinSelectedTemplateId preserves pending newly created/imported template B before async refresh includes it', () => {
+  const summaries = [
+    {
+      id: 'schema-A',
+      projectContextId: 'proj-1',
+      name: 'Template A',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      latestRevisionId: 'rev-A1',
+      latestRevisionNumber: 1,
+      latestOrigin: 'suggestion' as const,
+      latestSummary: 'Initial',
+      latestCreatedAt: '2026-12-01T00:00:00.000Z',
+      latestStabilisedAt: '2026-12-01T00:01:00.000Z',
+      latestFieldCount: 3,
+      hasStabilisedRevision: true,
+      extractionCount: 1,
+    },
+  ]
+
+  // Newly created or Excel-imported schema-B selected BEFORE workspace refresh returns it: MUST stay pinned to B.
+  assert.equal(pinSelectedTemplateId('schema-B', summaries, 'schema-B'), 'schema-B')
+
+  // Once workspace refresh returns schema-B, pendingCreatedSchemaId clears and B remains selected.
+  const refreshed = [...summaries, { ...summaries[0]!, id: 'schema-B', name: 'Template B', latestRevisionId: 'rev-B1', latestStabilisedAt: null, hasStabilisedRevision: false }]
+  assert.equal(pinSelectedTemplateId('schema-B', refreshed, null), 'schema-B')
+
+  // Only a genuinely deleted non-pending template falls back to A.
+  assert.equal(pinSelectedTemplateId('schema-deleted', summaries, null), 'schema-A')
+})
+
+test('Round 3 MEDIUM #9: bindTrayQuitFlush flushes dirty edits and acknowledges quit_flush_ack (ok true/false), and quitWithFlush aborts exit on flush failure', async () => {
+  const order: string[] = []
+  const errors: unknown[] = []
+  let shouldFail = false
+  let emitTrayQuit!: (id: string) => void | Promise<void>
+  let unlistened = false
+  const unbind = bindTrayQuitFlush(
+    async handler => {
+      emitTrayQuit = handler
+      return () => { unlistened = true }
+    },
+    () => async () => {
+      order.push('flush')
+      if (shouldFail) throw new Error('Template save conflict')
+    },
+    async (id, ok) => { order.push(`ack:${id}:${ok}`) },
+    reason => errors.push(reason),
+  )
+  await Promise.resolve()
+  await emitTrayQuit('tray-req-42')
+  assert.deepEqual(order, ['flush', 'ack:tray-req-42:true'])
+  assert.equal(errors.length, 0)
+
+  // On flush failure/conflict, Tray Quit acks ok=false and surfaces the error so Rust aborts exit and re-shows the window.
+  shouldFail = true
+  await emitTrayQuit('tray-req-43')
+  assert.deepEqual(order, ['flush', 'ack:tray-req-42:true', 'flush', 'ack:tray-req-43:false'])
+  assert.equal(errors.length, 1)
+
+  unbind()
+  assert.equal(unlistened, true)
+
+  // In-app Quit FREE aborts exit when flush fails (conflict or save failure).
+  let exitCalled = false
+  await assert.rejects(
+    () => quitWithFlush(
+      async () => { throw new Error('Resolve the template conflict before quitting so your edits are not lost.') },
+      async () => { exitCalled = true },
+    ),
+    /template conflict/i,
+  )
+  assert.equal(exitCalled, false)
 })

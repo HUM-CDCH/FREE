@@ -101,7 +101,12 @@ export function desktopProjectChatTransport(invoke: DesktopInvoke = call): Proje
     },
     async append(projectId, entries) {
       for (const { id, entry } of entries) {
-        await invoke<unknown>('appendProjectChat', { projectId, id, entry })
+        try {
+          await invoke<unknown>('appendProjectChat', { projectId, id, entry })
+        } catch (reason) {
+          const code = errorCodeOf(reason)
+          throw Object.assign(new Error(explainDesktopError(reason)), { code, rejectedId: id })
+        }
       }
     },
     async remove(projectId, entryId) {

@@ -312,3 +312,44 @@ test('effective role fallback follows schema -> chat -> extract while explicit r
   })
   assert.throws(() => c.effective('bogus' as any), /invalid_connection/)
 })
+
+test('containsAnySecret fails closed with keyring_unavailable when keychain is locked for an active remembered key, and screens Codex auth URLs', async (t) => {
+  const { c, open, lock, unlock } = store(t)
+  await c.add(local)
+  const remembered = await c.add({ ...spec, remember: true })
+
+  // Codex OAuth and device login URLs are always flagged synchronously, even when keychain is locked.
+  for (const url of [
+    'https://auth.openai.com/oauth/authorize?response_type=code&state=abc123',
+    'https://auth.openai.com/codex/device?user_code=ABCD-EFGH',
+    'Paste HTTPS://AUTH.OPENAI.COM/oauth/authorize?state=upper in chat',
+  ]) {
+    assert.equal(c.containsActiveSecret(url), true)
+    assert.equal(await c.containsAnySecret(url), true)
+  }
+
+  // Fresh restart with locked keychain and an active remembered connection MUST fail closed.
+  lock()
+  const restarted = open()
+  await assert.rejects(
+    () => restarted.containsAnySecret('ordinary text'),
+    (e: Error) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    },
+  )
+  await assert.rejects(
+    () => restarted.containsAnySecret(`pasted ${key}`),
+    (e: Error) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    },
+  )
+
+  // Unlock, forget the remembered connection, re-lock: local-only connections do NOT fail when keychain is locked.
+  unlock()
+  await restarted.forget(remembered.id)
+  lock()
+  const localOnly = open()
+  assert.equal(await localOnly.containsAnySecret('ordinary text'), false)
+})

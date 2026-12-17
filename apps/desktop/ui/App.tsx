@@ -15,7 +15,7 @@ import Archive, { type Status } from './Archive.tsx'
 import Connections from './Connections.tsx'
 import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
-import { call, onDrop, type Ticket } from './native.ts'
+import { ackQuitFlush, call, onDrop, onFlushBeforeQuit, type Ticket } from './native.ts'
 import Pdf from './Pdf.tsx'
 import Project, { resolveSelectedProjectTemplate } from './Project.tsx'
 import type { Mark } from './Review.tsx'
@@ -23,6 +23,7 @@ import {
   Session,
   destination,
   explain,
+  explainDesktopError,
   hasOpenJob,
   jobStatus,
   providers,
@@ -145,12 +146,17 @@ export function resolveViewSelection(
 /**
  * Pins the active template ID once a project opens with templates so autosaving an edit
  * on an implicitly opened approved template never silently switches to another template.
+ * Holds a newly created/imported `pendingCreatedSchemaId` until async workspace refresh includes it.
  */
 export function pinSelectedTemplateId(
   currentSelectedSchemaId: string | null,
   extractionSchemas: DesktopWorkspaceState['extractionSchemas'],
+  pendingCreatedSchemaId?: string | null,
 ): string | null {
   const summaries = extractionSchemas ?? []
+  if (currentSelectedSchemaId !== null && pendingCreatedSchemaId === currentSelectedSchemaId) {
+    return currentSelectedSchemaId
+  }
   if (summaries.length === 0) return currentSelectedSchemaId
   if (currentSelectedSchemaId !== null) {
     if (summaries.some(item => item.id === currentSelectedSchemaId)) {
@@ -164,6 +170,7 @@ export function pinSelectedTemplateId(
 /**
  * Flushes any pending debounced template autosave before invoking the native `exit` IPC
  * so edits committed within the debounce window persist to SQLite before the writer drains.
+ * If flushing fails or hits a conflict, aborts exit so the error can be surfaced without data loss.
  */
 export async function quitWithFlush(
   flushBeforeExit: (() => Promise<void>) | null | undefined,
@@ -173,6 +180,41 @@ export async function quitWithFlush(
     await flushBeforeExit()
   }
   await exitCall()
+}
+
+/**
+ * Subscribes to Rust Tray Quit's `free://flush-before-quit` event, flushes any pending
+ * template edits, and acknowledges with `quit_flush_ack({ id, ok })` — returning `ok: false`
+ * on conflict or save failure so Rust aborts tray exit and re-shows the window.
+ */
+export function bindTrayQuitFlush(
+  subscribe: (handler: (id: string) => void | Promise<void>) => Promise<() => void>,
+  getFlush: () => (() => Promise<void>) | null,
+  ack: (id: string, ok: boolean) => Promise<unknown>,
+  onError?: (reason: unknown) => void,
+): () => void {
+  let active = true
+  let unlisten: (() => void) | undefined
+  void subscribe(async id => {
+    if (!active) return
+    let ok = true
+    try {
+      const flush = getFlush()
+      if (flush) await flush()
+    } catch (reason) {
+      ok = false
+      onError?.(reason)
+    } finally {
+      await ack(id, ok).catch(() => {})
+    }
+  }).then(stop => {
+    if (active) unlisten = stop
+    else stop()
+  }).catch(() => {})
+  return () => {
+    active = false
+    unlisten?.()
+  }
 }
 
 export function consentState(
@@ -288,10 +330,23 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
   const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(
     () => pinSelectedTemplateId(null, data.extractionSchemas),
   )
+  const [pendingCreatedSchemaId, setPendingCreatedSchemaId] = useState<string | null>(null)
+  const selectSchema = useCallback((nextId: string | null) => {
+    setSelectedSchemaId(nextId)
+    if (nextId !== null && !(data.extractionSchemas ?? []).some(item => item.id === nextId)) {
+      setPendingCreatedSchemaId(nextId)
+    } else {
+      setPendingCreatedSchemaId(null)
+    }
+  }, [data.extractionSchemas])
   useEffect(() => {
-    const pinned = pinSelectedTemplateId(selectedSchemaId, data.extractionSchemas)
+    if (pendingCreatedSchemaId && (data.extractionSchemas ?? []).some(item => item.id === pendingCreatedSchemaId)) {
+      setPendingCreatedSchemaId(null)
+      return
+    }
+    const pinned = pinSelectedTemplateId(selectedSchemaId, data.extractionSchemas, pendingCreatedSchemaId)
     if (pinned !== selectedSchemaId) setSelectedSchemaId(pinned)
-  }, [selectedSchemaId, data.extractionSchemas])
+  }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas])
   const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
   const [ocr, setOcr] = useState(false)
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
@@ -495,10 +550,10 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
       projectId={projectId}
       activeDocumentId={activeDocumentId}
       selectedSchemaId={selectedSchemaId}
-      onSelectSchema={setSelectedSchemaId}
+      onSelectSchema={selectSchema}
       openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
       onOpenTemplate={extractionSchemaId => {
-        setSelectedSchemaId(extractionSchemaId)
+        selectSchema(extractionSchemaId)
         const targetDoc = sources.find(s => s.documentId === activeDocumentId) ?? sources[0]
         if (targetDoc) {
           setPanel('schema')
@@ -533,7 +588,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
           view={view}
           onView={show}
           selectedSchemaId={selectedSchemaId}
-          onSelectSchema={setSelectedSchemaId}
+          onSelectSchema={selectSchema}
           job={job}
           latestJob={latest}
           selection={selection}
@@ -623,6 +678,29 @@ export default function App() {
     hardwareMounted.current = true
     return () => { hardwareMounted.current = false }
   }, [])
+  useEffect(() => {
+    const unbindTray = bindTrayQuitFlush(
+      onFlushBeforeQuit,
+      () => beforeExitRef.current,
+      ackQuitFlush,
+      reason => setError(explainDesktopError(reason)),
+    )
+    const flushOnBackground = () => {
+      void beforeExitRef.current?.().catch(() => {})
+    }
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flushOnBackground()
+      }
+    }
+    if (typeof window !== 'undefined') window.addEventListener('blur', flushOnBackground)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      unbindTray()
+      if (typeof window !== 'undefined') window.removeEventListener('blur', flushOnBackground)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
   const loadHardware = useCallback(async (refreshProbe: boolean) => {
     const seq = ++hardwareSeq.current
     setHardwareLoading(true)
@@ -707,7 +785,7 @@ export default function App() {
       <Button onClick={connect}>Configure models</Button>
       <Button disabled={!!busy} onClick={openWizard}>Setup wizard</Button>
       <Button disabled={!!busy} onClick={() => open('archive')}>Backup &amp; updates</Button>
-      <Button onClick={() => void quitWithFlush(beforeExitRef.current, () => call('exit')).catch(e => setError(explain(e)))}>Quit FREE</Button>
+      <Button onClick={() => void quitWithFlush(beforeExitRef.current, () => call('exit')).catch(e => setError(explainDesktopError(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
   return <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>

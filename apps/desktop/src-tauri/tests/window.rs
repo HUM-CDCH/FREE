@@ -540,3 +540,41 @@ fn quit_during_preparing_returns_false_without_force_quit() {
     assert!(!quit);
     assert_eq!(phase.load(SeqCst), super::PREPARING);
 }
+
+#[test]
+fn quit_flush_coordinator_resolves_on_ack_times_out_cleanly_and_ignores_stale_ids() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // 1. Matching ack(ok = true) resolves immediately well before timeout.
+    let coord = Arc::new(super::QuitFlushCoordinator::default());
+    let (id1, rx1) = coord.begin();
+    let start = Instant::now();
+    assert!(coord.ack(&id1, true));
+    let outcome1 = rt.block_on(coord.wait_with_timeout(&id1, rx1, Duration::from_secs(2)));
+    assert_eq!(outcome1, super::QuitFlushOutcome::Acked(true));
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert!(!coord.ack(&id1, true), "duplicate ack must return false");
+
+    // 2. Matching ack(ok = false) signals flush failure/abort cleanly.
+    let (id2, rx2) = coord.begin();
+    assert!(coord.ack(&id2, false));
+    let outcome2 = rt.block_on(coord.wait_with_timeout(&id2, rx2, Duration::from_secs(2)));
+    assert_eq!(outcome2, super::QuitFlushOutcome::Acked(false));
+
+    // 3. Stale/mismatched ID does not unblock a newer pending flush, which times out cleanly.
+    let (id3, rx3) = coord.begin();
+    assert!(!coord.ack(&id1, true));
+    assert!(!coord.ack("wrong-id", true));
+    let outcome3 = rt.block_on(coord.wait_with_timeout(&id3, rx3, Duration::from_millis(60)));
+    assert_eq!(outcome3, super::QuitFlushOutcome::TimedOut);
+    assert!(
+        !coord.ack(&id3, true),
+        "timed-out waiter must be cleaned up"
+    );
+}

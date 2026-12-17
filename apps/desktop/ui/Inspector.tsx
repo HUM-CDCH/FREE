@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
-import { duplicateFieldKeys, enumerateFieldPaths, type SavedSchemaDefinition } from 'extraction/schema'
+import { duplicateFieldKeys, enumerateFieldPaths, schemaDefinitionToTemplate, type SavedSchemaDefinition } from 'extraction/schema'
 import type { BatchExtraction, BatchExtractionMember, LatestExtraction } from '../../studio/shared/batchExtraction.contract'
 import type { ExtractionExecutionStatus } from '../../studio/shared/extraction.contract'
 import type { ChatHistory } from '../../studio/shared/schemaChat.contract'
@@ -43,7 +43,7 @@ import {
   projectSummaryForTemplate,
   resolveSelectedProjectTemplate,
 } from './Project.tsx'
-import Review, { type Mark } from './Review.tsx'
+import Review, { type DisplayedSnapshot, type Mark } from './Review.tsx'
 import {
   destination,
   explainDesktopError,
@@ -73,7 +73,36 @@ type WorkflowAction = {
 
 const actionVariant = { positive: 'positive', secondary: 'secondary', danger: 'outline-danger' } as const
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
-const ACTIVE_BATCH_STOPPABLE_STATUSES: ReadonlySet<string> = new Set(['RUNNING', 'QUEUED', 'PAUSING'])
+const FORBIDDEN_FIELD_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype', '_description'])
+
+export type PinnedApprovalTarget = {
+  extractionSchemaId: string | null
+  revisionId: string
+  reapproval: boolean
+  pendingExtractionCount: number
+  sourceJobRevisionId: string | null
+}
+
+export function createPinnedApprovalTarget(options: {
+  extractionSchemaId: string | null
+  revisionId: string | null
+  reapproval: boolean
+  pendingExtractionCount: number
+  sourceJobRevisionId?: string | null
+}): PinnedApprovalTarget | null {
+  const targetRevisionId = options.sourceJobRevisionId ?? options.revisionId
+  if (!targetRevisionId) return null
+  if (options.sourceJobRevisionId && options.revisionId && options.sourceJobRevisionId !== options.revisionId) {
+    return null
+  }
+  return {
+    extractionSchemaId: options.extractionSchemaId,
+    revisionId: targetRevisionId,
+    reapproval: options.reapproval,
+    pendingExtractionCount: options.pendingExtractionCount,
+    sourceJobRevisionId: options.sourceJobRevisionId ?? null,
+  }
+}
 
 export function computeResultsReadOnly(
   shown: Pick<DesktopJobSummary, 'id'> | undefined,
@@ -87,24 +116,37 @@ export function resolveCorrectionTarget(
   shown: Pick<DesktopJobSummary, 'id' | 'version'> | undefined,
   latestJob: Pick<DesktopJobSummary, 'id'> | undefined,
   historicalResultsReadOnly: boolean,
+  displayedSnapshot?: DisplayedSnapshot | null,
 ): { extractionId: string; snapshotVersion: number } | null {
   if (!shown || shown.version <= 0) return null
   if (computeResultsReadOnly(shown, latestJob, historicalResultsReadOnly)) return null
+  if (displayedSnapshot !== undefined) {
+    if (
+      displayedSnapshot === null
+      || displayedSnapshot.failed
+      || displayedSnapshot.jobId !== shown.id
+      || displayedSnapshot.version !== shown.version
+    ) {
+      return null
+    }
+    return { extractionId: shown.id, snapshotVersion: displayedSnapshot.version }
+  }
   return { extractionId: shown.id, snapshotVersion: shown.version }
 }
 
 /**
- * Selects strictly the active batch/pilot jobs (`RUNNING`/`QUEUED`/`PAUSING`) that
- * "Stop batch extraction" should stop: scoped to the active `batchId` when present, or
- * strictly the single leading active job for legacy rows lacking `batchId` — never grouping
- * unrelated jobs by mode/schema or touching earlier paused, interrupted, or failed extractions.
+ * Selects strictly the active batch/pilot jobs matching `directory.ts`'s `runningBatch`
+ * (`intent === 'RUN'` and `state === 'running' | 'queued'`, NEVER `PAUSING` jobs whose
+ * intent is already `'PAUSE'`), scoped strictly to the leading active batch's `batchId`
+ * (or the single leading job for legacy rows lacking `batchId`).
  */
 export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
   const active = jobs.filter(
     j =>
-      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample')
+      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
       && jobControls(j).canStop
-      && ACTIVE_BATCH_STOPPABLE_STATUSES.has(jobStatus(j)),
+      && j.intent === 'RUN'
+      && (j.state === 'running' || j.state === 'queued'),
   )
   if (active.length === 0) return []
   const lead = active[0]!
@@ -172,18 +214,36 @@ export async function runDesktopSchemaGeneration(options: {
   }
 }
 
-/** Flushes a dirty or in-flight template autosave before Quit FREE drains the writer. */
+/**
+ * Flushes a dirty, in-flight, or previously failed template autosave before Quit FREE drains
+ * the writer. Rejects on unresolved conflict or persistent save failure so in-app Quit FREE
+ * aborts and surfaces the error instead of silently losing edits.
+ */
 export async function flushDirtySchemaBeforeQuit(
   schema: Pick<SchemaEditorController, 'snapshot' | 'prepareUse' | 'flush'>,
 ): Promise<void> {
   const snap = schema.snapshot()
   if (snap.view !== 'editing' || snap.draft === null) return
   const status = snap.save?.status
-  if (status !== 'dirty' && status !== 'saving') return
+  if (status === 'conflict') {
+    throw new Error('Resolve the template conflict before quitting so your edits are not lost.')
+  }
+  if (status !== 'dirty' && status !== 'saving' && status !== 'error') return
   if (snap.useBlockedReason === null) {
     await schema.prepareUse()
   } else {
     await schema.flush()
+  }
+  const after = schema.snapshot()
+  const afterStatus = after.save?.status
+  if (afterStatus === 'conflict') {
+    throw new Error('Resolve the template conflict before quitting so your edits are not lost.')
+  }
+  if (afterStatus === 'dirty' || afterStatus === 'saving' || afterStatus === 'error') {
+    const detail = afterStatus === 'error' && after.save && 'error' in after.save && after.save.error
+      ? explainDesktopError(after.save.error)
+      : 'Template changes could not be saved.'
+    throw new Error(`Could not save your template edits before quitting: ${detail}`)
   }
 }
 
@@ -197,10 +257,9 @@ export function computeGenerateAvailability(options: {
   reason: string | null
 } {
   const { schemaSnap, hasSchemaTarget, chatBusy } = options
-  const schemaReady = schemaSnap.view === 'editing'
   const reason = !hasSchemaTarget
     ? 'configure a model first'
-    : !schemaReady && schemaSnap.recordScope === null
+    : schemaSnap.recordScope === null
       ? 'choose one record or many in the chat first'
       : schemaSnap.useBlockedReason ?? (chatBusy ? 'wait for the reply' : null)
   return { disabled: reason !== null, reason }
@@ -210,6 +269,9 @@ export function computeGenerateAvailability(options: {
 export function approvalBlocker(schemaSnap: SchemaEditorSnapshot): string | null {
   const runBlocker = templateRunBlocker(schemaSnap)
   if (runBlocker) return runBlocker.message
+  if (schemaSnap.save?.status === 'dirty' || schemaSnap.save?.status === 'saving') {
+    return 'Wait for template changes to finish saving before approving.'
+  }
   if (!schemaSnap.draft) return 'Create a template first.'
   const fields = enumerateFieldPaths(schemaSnap.draft.schemaNodes)
   if (!fields.some(({ node }) => node.children === undefined)) {
@@ -218,8 +280,21 @@ export function approvalBlocker(schemaSnap: SchemaEditorSnapshot): string | null
   if (fields.some(({ node }) => node.children !== undefined && node.children.length === 0)) {
     return 'Add at least one field to each group before approving the template.'
   }
+  const forbidden = fields.find(({ node }) => !node.id.trim() || FORBIDDEN_FIELD_KEYS.has(node.name))
+  if (forbidden) {
+    return `Rename reserved field "${forbidden.node.name}" before approving the template.`
+  }
   if (duplicateFieldKeys(fields).length > 0) {
     return 'Give each field a different name before approving the template.'
+  }
+  try {
+    schemaDefinitionToTemplate({
+      recordDescription: schemaSnap.draft.recordDescription,
+      schemaNodes: schemaSnap.draft.schemaNodes,
+      recordScope: schemaSnap.recordScope,
+    })
+  } catch {
+    return 'Check the field types, descriptions and names before approving the template.'
   }
   return null
 }
@@ -420,9 +495,7 @@ export function buildDesktopProjectGuide(options: {
           : null,
       }
     })
-    const hasRunning = members.some(m =>
-      m.executionStatus === 'RUNNING' || m.executionStatus === 'PAUSING' || m.executionStatus === 'STOPPING',
-    )
+    const hasRunning = members.some(m => m.executionStatus === 'RUNNING')
     const hasQueued = members.some(m => m.executionStatus === 'QUEUED')
     batches.push({
       batchExtractionId: head.id,
@@ -451,20 +524,30 @@ export function resolveOpenRevision(
   initialRevision: Parameters<typeof useDesktopSchemaRevision>[0]['initialRevision']
 } {
   const summaries = data.extractionSchemas ?? []
-  const summary = resolveSelectedProjectTemplate(summaries, selectedExtractionSchemaId)
-
+  let summary: DesktopExtractionSchemaSummary | null = null
   let row: DesktopSchemaRecord | null = null
-  if (summary?.latestRevisionId) {
-    row = data.schemas.find(s => s.id === summary.latestRevisionId) ?? null
+
+  if (selectedExtractionSchemaId !== null) {
+    summary = summaries.find(s => s.id === selectedExtractionSchemaId) ?? null
+    if (summary?.latestRevisionId) {
+      row = data.schemas.find(s => s.id === summary!.latestRevisionId) ?? null
+    }
+    if (!row) {
+      const matching = data.schemas.filter(s => (s.extractionSchemaId ?? s.id) === selectedExtractionSchemaId)
+      row = matching.at(-1) ?? null
+    }
+    // Never silently fall back to an unrelated template while a newly created/imported template awaits refresh.
+    if (!row) return { summary, row: null, initialRevision: null }
+  } else {
+    summary = resolveSelectedProjectTemplate(summaries, null)
+    if (summary?.latestRevisionId) {
+      row = data.schemas.find(s => s.id === summary!.latestRevisionId) ?? null
+    }
+    if (!row) {
+      row = data.schemas.at(-1) ?? null
+    }
+    if (!row) return { summary, row: null, initialRevision: null }
   }
-  if (!row && selectedExtractionSchemaId) {
-    const matching = data.schemas.filter(s => (s.extractionSchemaId ?? s.id) === selectedExtractionSchemaId)
-    row = matching.at(-1) ?? null
-  }
-  if (!row) {
-    row = data.schemas.at(-1) ?? null
-  }
-  if (!row) return { summary, row: null, initialRevision: null }
 
   const def = row.definition as Partial<SavedSchemaDefinition> | undefined
   const extractionSchemaId = summary?.id ?? row.extractionSchemaId ?? row.id
@@ -614,6 +697,7 @@ export default function Inspector({
 
   const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
   const [activePage, setActivePage] = useState<Page | undefined>()
+  const [displayedSnapshot, setDisplayedSnapshot] = useState<DisplayedSnapshot | null>(null)
   const shownVersion = shown?.version
   const latestJobId = latestJob?.id
   const correctionTarget = useMemo(
@@ -621,8 +705,9 @@ export default function Inspector({
       shownJobId !== undefined && shownVersion !== undefined ? { id: shownJobId, version: shownVersion } : undefined,
       latestJobId !== undefined ? { id: latestJobId } : undefined,
       historicalResultsReadOnly,
+      displayedSnapshot,
     ),
-    [shownJobId, shownVersion, latestJobId, historicalResultsReadOnly],
+    [shownJobId, shownVersion, latestJobId, historicalResultsReadOnly, displayedSnapshot],
   )
   const correctionsTransport = useMemo(() => desktopResultCorrectionsTransport({ projectId }), [projectId])
   const proposeTemplateChangeRef = useRef(chat.proposeTemplateChange)
@@ -694,7 +779,7 @@ export default function Inspector({
   const [chatActionsSlot, setChatActionsSlot] = useState<HTMLDivElement | null>(null)
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
   const [regenerating, setRegenerating] = useState<number | null>(null)
-  const [approvingSchema, setApprovingSchema] = useState(false)
+  const [approvingTarget, setApprovingTarget] = useState<PinnedApprovalTarget | null>(null)
   const [savingForRun, setSavingForRun] = useState(false)
   const savingForRunRef = useRef(false)
   const [controlling, setControlling] = useState(false)
@@ -729,7 +814,7 @@ export default function Inspector({
       return
     }
     const snap = schema.snapshot()
-    if (snap.view !== 'editing' && snap.recordScope === null) {
+    if (snap.recordScope === null) {
       setActionError('Choose whether each document is one record or many in the chat before generating a template.')
       return
     }
@@ -962,17 +1047,25 @@ export default function Inspector({
         batches,
         latest,
         roundId: null,
-        busy: projectBusy || approvingSchema,
+        busy: projectBusy || approvingTarget !== null,
         error: projectError,
       },
       start: (kind, ids) => void startProjectExtractions(kind, ids),
       approve: () => {
-        const blocker = approvalBlocker(schema.snapshot())
+        const snap = schema.snapshot()
+        const blocker = approvalBlocker(snap)
         if (blocker) {
           setActionError(blocker)
           return
         }
-        setApprovingSchema(true)
+        const pinned = createPinnedApprovalTarget({
+          extractionSchemaId: activeExtractionSchemaId,
+          revisionId: snap.extractableSchemaRevisionId ?? schemaRow?.id ?? schemaSummary?.latestRevisionId ?? null,
+          reapproval,
+          pendingExtractionCount: effectiveProjectSummary.pendingExtractionSourceDocumentCount,
+        })
+        if (!pinned) return
+        setApprovingTarget(pinned)
       },
       stopBatch: () => void stopProjectBatch(),
       open: target => onOpenDocument(target.sourceDocumentId, target.extractionId),
@@ -980,7 +1073,7 @@ export default function Inspector({
       id: projectId,
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePage?.finalized, activePage?.revision, projectBusy, approvingSchema, projectError, projectId, onOpenDocument, onOpenProject])
+  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePage?.finalized, activePage?.revision, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval])
 
   const shownControls = shown ? jobControls(shown) : null
   const approveRevisionId = schemaSnap.extractableSchemaRevisionId
@@ -1025,7 +1118,17 @@ export default function Inspector({
           variant="positive"
           disabled={resultsApproval.disabledReason !== null}
           title={resultsApproval.disabledReason ?? undefined}
-          onClick={() => setApprovingSchema(true)}
+          onClick={() => {
+            if (!effectiveProjectSummary) return
+            const pinned = createPinnedApprovalTarget({
+              extractionSchemaId: activeExtractionSchemaId,
+              revisionId: approveRevisionId,
+              reapproval,
+              pendingExtractionCount: effectiveProjectSummary.pendingExtractionSourceDocumentCount,
+              sourceJobRevisionId: shown.inputs.schemaRevisionId,
+            })
+            if (pinned) setApprovingTarget(pinned)
+          }}
         >
           {reapproval ? 'Re-approve template' : 'Approve template'}
         </Button>
@@ -1162,7 +1265,7 @@ export default function Inspector({
             }}
             proposalReview={chat.proposalReview}
             revealed={chat.revealed}
-            onRegenerate={schemaTarget ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+            onRegenerate={schemaTarget && schemaSnap.recordScope !== null ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
             previewWorkbook={previewWorkbook}
           />
         </RailPanel>
@@ -1177,8 +1280,10 @@ export default function Inspector({
               headerSlot={headerSlot}
               controls={resultsControls}
               proposed={readOnly ? null : proposed}
+              visible={open && view === 'results'}
               refreshKey={reviewRefreshKey}
               onPageChange={setActivePage}
+              onDisplayedSnapshot={setDisplayedSnapshot}
               onReadOnlyChange={handleReviewReadOnlyChange}
               onFinalize={() => refresh?.()}
             />
@@ -1209,7 +1314,7 @@ export default function Inspector({
           schema={schema}
           sourceDocumentName={source.name}
           onGenerate={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
-          onRegenerate={schemaTarget && schemaReady && !readOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+          onRegenerate={schemaTarget && schemaReady && schemaSnap.recordScope !== null && !readOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
           recordScope={{
             value: schemaSnap.recordScope,
             onChange: scope => schema.setRecordScope(scope),
@@ -1237,42 +1342,45 @@ export default function Inspector({
           } : null}
           readOnly={readOnly}
           project={projectGuide}
+          capabilities={{ correctionsGuideFutureRuns: false, projectWideExport: false }}
           resultsShown={open && view === 'results'}
           templateShown={open && view === 'schema'}
           onShowView={handleViewChange}
           mode={view === 'chat' ? 'full' : 'step'}
         />
 
-        {regenerating === schemaSnap.replacementVersion && schemaTarget && schemaReady && (
+        {regenerating === schemaSnap.replacementVersion && schemaTarget && schemaReady && schemaSnap.recordScope !== null && (
           <RegenerateDialog
             instructions={chat.instructions}
             nodes={schemaSnap.draft!.schemaNodes}
             generating={schemaSnap.generating}
+            error={chat.askError}
             onCancel={() => setRegenerating(null)}
             onRegenerate={instruction => void handleGenerate(instruction)}
           />
         )}
       </RailLayout>
 
-      {approvingSchema && projectRecord && effectiveProjectSummary && approveRevisionId && (
+      {approvingTarget && projectRecord && (
         <ApproveSchemaDialog
           projectContextId={projectId}
-          schemaRevisionId={approveRevisionId}
-          reapproval={reapproval}
-          pendingExtractionCount={effectiveProjectSummary.pendingExtractionSourceDocumentCount}
+          schemaRevisionId={approvingTarget.revisionId}
+          reapproval={approvingTarget.reapproval}
+          pendingExtractionCount={approvingTarget.pendingExtractionCount}
           onStabilise={async () => {
             try {
-              await stabiliseDesktopSchemaRevision(approveRevisionId)
+              await stabiliseDesktopSchemaRevision(approvingTarget.revisionId)
             } catch (reason) {
               throw new Error(explainDesktopError(reason))
             }
           }}
           onApproved={() => {
-            setApprovingSchema(false)
-            if (activeExtractionSchemaId) onSelectSchema(activeExtractionSchemaId)
+            const approvedSchemaId = approvingTarget.extractionSchemaId
+            setApprovingTarget(null)
+            if (approvedSchemaId) onSelectSchema(approvedSchemaId)
             refresh?.()
           }}
-          onDismiss={() => setApprovingSchema(false)}
+          onDismiss={() => setApprovingTarget(null)}
         />
       )}
     </>

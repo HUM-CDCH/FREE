@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { isRecord } from 'extraction/schema'
 import { z } from 'zod'
 import type { ProjectChatEntry as StudioProjectChatEntry } from '../../studio/shared/projectChat.contract.ts'
+import { containsAuthUrl } from './connections.ts'
 import type { Queue } from './queue.ts'
 
 export const PROJECT_CHAT_TEXT_LIMIT = 20_000
 export const PROJECT_CHAT_APPEND_LIMIT = 20
-export const PROJECT_CHAT_MAX_ENTRIES = 500
 export const PROJECT_CHAT_READ_LIMIT = 1_000
 
 export const tables = `
@@ -156,17 +156,11 @@ export class ProjectChatStore {
       throw Error('unknown_project')
   }
 
-  private trim(projectId: string): void {
-    this.q.db.prepare(`
-      DELETE FROM project_chat
-      WHERE projectId=?
-        AND ordinal NOT IN (
-          SELECT ordinal FROM project_chat WHERE projectId=? ORDER BY ordinal DESC LIMIT ?
-        )
-    `).run(projectId, projectId, PROJECT_CHAT_MAX_ENTRIES)
+  private hasSensitiveText(value: unknown): boolean {
+    return containsSecretInValue(value, (s) => containsAuthUrl(s) || Boolean(this.containsSecret?.(s)))
   }
 
-  list(projectId: string, limit = PROJECT_CHAT_MAX_ENTRIES): StoredProjectChatEntry[] {
+  list(projectId: string, limit = PROJECT_CHAT_READ_LIMIT): StoredProjectChatEntry[] {
     const pid = parseUuid(projectId)
     if (!Number.isInteger(limit) || limit < 1 || limit > PROJECT_CHAT_READ_LIMIT)
       throw Error('invalid_request')
@@ -186,7 +180,7 @@ export class ProjectChatStore {
     const pid = parseUuid(projectId)
     const entryId = id === undefined ? randomUUID() : parseUuid(id)
     const valid = parseEntry(entry)
-    if (this.containsSecret && containsSecretInValue(valid, this.containsSecret)) {
+    if (this.hasSensitiveText(valid)) {
       throw Error('secret_in_message')
     }
     return this.q.write(() => {
@@ -203,7 +197,6 @@ export class ProjectChatStore {
         'INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?) RETURNING ordinal,id,projectId,entry,createdAt'
       ).get(entryId, pid, JSON.stringify(valid), createdAt)
       if (!inserted) throw Error('save_failed')
-      this.trim(pid)
       return rowToStored(inserted)
     })
   }
@@ -215,7 +208,7 @@ export class ProjectChatStore {
     const prepared = items.map(item => {
       const rawId = item.id ?? item.projectChatEntryId
       const valid = parseEntry(item.entry)
-      if (this.containsSecret && containsSecretInValue(valid, this.containsSecret)) {
+      if (this.hasSensitiveText(valid)) {
         throw Error('secret_in_message')
       }
       return {
@@ -243,7 +236,6 @@ export class ProjectChatStore {
         if (!row) throw Error('save_failed')
         created.push(rowToStored(row))
       }
-      this.trim(pid)
       return created
     })
   }

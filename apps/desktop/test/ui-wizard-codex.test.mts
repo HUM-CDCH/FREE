@@ -2,7 +2,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
-import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import { GIB, recommend, type HardwareReport } from '../src/hardware.ts'
@@ -31,6 +30,7 @@ const {
   NewConnection,
   RoleAssignmentsSection,
   SavedConnectionsSection,
+  applyHttpDiscoveryResult,
   canSubmitConnection,
   cancelCodexLoginFlow,
   cancelCodexRuntimeFlow,
@@ -1860,6 +1860,7 @@ test('Round 2 MEDIUM #9: Choose from list syncs httpModel to the displayed dropd
   })
   Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
 
+  const { createRoot } = await import('react-dom/client')
   const container = win.document.getElementById('root')!
   const root = createRoot(container)
   const setInputValue = (el: HTMLInputElement, value: string) => {
@@ -1929,6 +1930,178 @@ test('Round 2 MEDIUM #9: Choose from list syncs httpModel to the displayed dropd
     // 3. Saved connection MUST use displayed dropdown option 'model-a', NEVER stale 'manual-c'.
     assert.equal(submittedSpecs.length, 1)
     assert.equal(submittedSpecs[0]!.model, 'model-a')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})
+
+test('Round 3 LOW #21: in-flight HTTP model discovery never overwrites a model ID the user typed while discovery ran', async () => {
+  // Pure helper checks (populated list, empty list, and failed discovery).
+  assert.deepEqual(
+    applyHttpDiscoveryResult({
+      state: { phase: 'done', models: [{ id: 'model-x' }, { id: 'model-y' }] },
+      discoveredModel: 'model-x',
+      currentModel: 'manual-b',
+      userEditedDuringFetch: true,
+    }),
+    { nextModel: null, manualMode: true },
+  )
+  assert.deepEqual(
+    applyHttpDiscoveryResult({
+      state: { phase: 'done', models: [] },
+      discoveredModel: 'model-a',
+      currentModel: 'manual-b',
+      userEditedDuringFetch: true,
+    }),
+    { nextModel: null, manualMode: true },
+  )
+  assert.deepEqual(
+    applyHttpDiscoveryResult({
+      state: { phase: 'error', message: 'Network error' },
+      discoveredModel: 'model-a',
+      currentModel: 'manual-b',
+      userEditedDuringFetch: false,
+    }),
+    { nextModel: null, manualMode: true },
+  )
+
+  // Real React 19 + JSDOM test of NewConnection during in-flight discovery.
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  let resolveListModels!: (models: { id: string }[]) => void
+  const listModelsPromise = new Promise<{ id: string }[]>(resolve => { resolveListModels = resolve })
+  const submittedSpecs: Array<Record<string, unknown>> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return listModelsPromise
+      if (args.method === 'addConnection') {
+        submittedSpecs.push(args.params ?? {})
+        return { id: 'conn-new', provider: 'openai', model: args.params?.model ?? '' }
+      }
+      if (args.method === 'assign') return null
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label, op) => {
+                await op()
+                return true
+              },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: 'model-a',
+          }),
+        ),
+      )
+    })
+
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === text)
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, 'sk-test-key') })
+
+    // 1. Click "Fetch models" while model-a is in the input.
+    const fetchBtn = findButton('Fetch models')!
+    await React.act(async () => { fetchBtn.click() })
+
+    // 2. While discovery is still in flight, user manually types 'manual-b'.
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(modelInput, 'manual-b') })
+    assert.equal(modelInput.value, 'manual-b')
+
+    // 3. Discovery resolves with ['model-x', 'model-y']: MUST NOT overwrite 'manual-b' or force dropdown over it!
+    await React.act(async () => {
+      resolveListModels([{ id: 'model-x' }, { id: 'model-y' }])
+      await listModelsPromise
+      await Promise.resolve()
+    })
+    const modelInputAfter = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(modelInputAfter)
+    assert.equal(modelInputAfter.value, 'manual-b')
+
+    // 4. Submitting saves 'manual-b'.
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+    assert.equal(submittedSpecs.length, 1)
+    assert.equal(submittedSpecs[0]!.model, 'manual-b')
   } finally {
     await React.act(async () => {
       root.unmount()

@@ -1,15 +1,16 @@
 use crate::bridge::Bridge;
 use serde_json::Value;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{
-    AppHandle, Manager, Wry, async_runtime,
+    AppHandle, Emitter, Manager, Wry, async_runtime,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
@@ -18,6 +19,67 @@ const UPDATING: u8 = 3;
 const PREPARING: u8 = 4;
 const TRAY_NAME: &str = "FREE";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const FLUSH_BEFORE_QUIT_EVENT: &str = "free://flush-before-quit";
+const FLUSH_BEFORE_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QuitFlushOutcome {
+    Acked(bool),
+    TimedOut,
+}
+
+#[derive(Default)]
+pub(crate) struct QuitFlushCoordinator {
+    next_id: AtomicU64,
+    waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+}
+
+impl QuitFlushCoordinator {
+    pub(crate) fn begin(&self) -> (String, oneshot::Receiver<bool>) {
+        let seq = self.next_id.fetch_add(1, SeqCst).wrapping_add(1);
+        let id = format!("quit-flush-{seq}");
+        let (tx, rx) = oneshot::channel();
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), tx);
+        (id, rx)
+    }
+
+    pub(crate) fn ack(&self, id: &str, ok: bool) -> bool {
+        let tx = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        match tx {
+            Some(tx) => tx.send(ok).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn cancel(&self, id: &str) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    pub(crate) async fn wait_with_timeout(
+        &self,
+        id: &str,
+        rx: oneshot::Receiver<bool>,
+        limit: Duration,
+    ) -> QuitFlushOutcome {
+        match tokio::time::timeout(limit, rx).await {
+            Ok(Ok(ok)) => QuitFlushOutcome::Acked(ok),
+            Ok(Err(_)) | Err(_) => {
+                self.cancel(id);
+                QuitFlushOutcome::TimedOut
+            }
+        }
+    }
+}
 
 struct WindowState {
     label: Option<MenuItem<Wry>>,
@@ -26,6 +88,8 @@ struct WindowState {
     active: AtomicBool,
     phase: AtomicU8,
     force_prompt: AtomicBool,
+    flushing: AtomicBool,
+    quit_flush: QuitFlushCoordinator,
     updates: Arc<Semaphore>,
 }
 
@@ -70,6 +134,8 @@ pub fn install(app: &AppHandle) {
         active: AtomicBool::new(false),
         phase: AtomicU8::new(OPEN),
         force_prompt: AtomicBool::new(false),
+        flushing: AtomicBool::new(false),
+        quit_flush: QuitFlushCoordinator::default(),
         updates: Arc::new(Semaphore::new(1)),
     });
 }
@@ -332,10 +398,60 @@ pub fn exiting(app: &AppHandle) -> bool {
     app.state::<WindowState>().phase.load(SeqCst) == EXITING
 }
 
+pub fn ack_quit_flush(app: &AppHandle, id: &str, ok: bool) {
+    app.state::<WindowState>().quit_flush.ack(id, ok);
+}
+
+struct FlagReset<'a>(&'a AtomicBool);
+impl Drop for FlagReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
+async fn flush_before_quit(app: &AppHandle) -> bool {
+    let state = app.state::<WindowState>();
+    if state.phase.load(SeqCst) != OPEN {
+        return true;
+    }
+    if state
+        .flushing
+        .compare_exchange(false, true, SeqCst, SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let _reset = FlagReset(&state.flushing);
+    let Some(window) = app.get_webview_window("main") else {
+        return true;
+    };
+    let (id, rx) = state.quit_flush.begin();
+    if window
+        .emit(FLUSH_BEFORE_QUIT_EVENT, serde_json::json!({ "id": id }))
+        .is_err()
+    {
+        state.quit_flush.cancel(&id);
+        return true;
+    }
+    match state
+        .quit_flush
+        .wait_with_timeout(&id, rx, FLUSH_BEFORE_QUIT_TIMEOUT)
+        .await
+    {
+        QuitFlushOutcome::Acked(false) => {
+            show(app);
+            false
+        }
+        QuitFlushOutcome::Acked(true) | QuitFlushOutcome::TimedOut => true,
+    }
+}
+
 pub fn request_exit(app: &AppHandle) {
     let app = app.clone();
     async_runtime::spawn(async move {
-        let _ = exit(&app).await;
+        if flush_before_quit(&app).await {
+            let _ = exit(&app).await;
+        }
     });
 }
 

@@ -43,6 +43,7 @@ const {
   computeGenerateAvailability,
   computeResultsReadOnly,
   computeRunAvailability,
+  createPinnedApprovalTarget,
   flushDirtySchemaBeforeQuit,
   resolveCorrectionTarget,
   resolveOpenRevision,
@@ -1619,4 +1620,244 @@ test('Round 2 MEDIUM #11, #12, #13: approval blocker, Results approval scoping t
   })
   assert.equal(withScope.disabled, false)
   assert.equal(withScope.reason, null)
+})
+
+test('Round 3 HIGH #1, #2, #3 + MEDIUM #9, #15, #16, #18 + LOW #20: template isolation, pinned approval, active batch alignment, quit retry/abort, blank scope gate, snapshot parity, timeout retention, and reserved field names', async () => {
+  const SCHEMA_A = '11111111-1111-4111-8111-111111111111'
+  const SCHEMA_B = '22222222-2222-4222-8222-222222222222'
+  const REV_A1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+  const REV_A2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'
+  const REV_A3 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3'
+
+  // HIGH #1: resolveOpenRevision NEVER silently falls back to existing template A when explicitly selected newly-created template B is not in workspace state yet.
+  const wsWithOnlyA: DesktopWorkspaceState = {
+    projects: [],
+    projectSources: [],
+    projectId: PROJECT_ID,
+    jobs: [],
+    active: false,
+    connections: [],
+    sessionMissing: [],
+    preparation: null,
+    cuda: null,
+    codexRuntime: null,
+    modelInventory: [],
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
+    roles: { chat: undefined, schema: undefined, extract: undefined },
+    sources: [],
+    schemas: [{
+      id: REV_A1,
+      extractionSchemaId: SCHEMA_A,
+      revisionNumber: 1,
+      approved: true,
+      stabilisedAt: '2026-12-01T00:00:00.000Z',
+      definition: { recordDescription: 'A', recordScope: 'records', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+    }],
+    extractionSchemas: [{
+      id: SCHEMA_A,
+      projectContextId: PROJECT_ID,
+      name: 'Template A',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      latestRevisionId: REV_A1,
+      latestRevisionNumber: 1,
+      latestOrigin: 'suggestion',
+      latestSummary: 'Initial',
+      latestCreatedAt: '2026-12-01T00:00:00.000Z',
+      latestStabilisedAt: '2026-12-01T00:00:00.000Z',
+      latestFieldCount: 1,
+      hasStabilisedRevision: true,
+      extractionCount: 0,
+    }],
+  }
+  const pendingB = resolveOpenRevision(wsWithOnlyA, SCHEMA_B)
+  assert.equal(pendingB.row, null)
+  assert.equal(pendingB.initialRevision, null)
+
+  // HIGH #2: Pinned approval target locks onto v2 even if background autosave creates v3 while dialog is open.
+  const pinnedForV2 = createPinnedApprovalTarget({
+    extractionSchemaId: SCHEMA_A,
+    revisionId: REV_A2,
+    reapproval: true,
+    pendingExtractionCount: 4,
+    sourceJobRevisionId: REV_A2,
+  })
+  assert.equal(pinnedForV2?.revisionId, REV_A2)
+  assert.equal(pinnedForV2?.reapproval, true)
+  // Mismatched shown job revision (v2) vs live revision (v3) refuses to create a target.
+  assert.equal(
+    createPinnedApprovalTarget({
+      extractionSchemaId: SCHEMA_A,
+      revisionId: REV_A3,
+      reapproval: true,
+      pendingExtractionCount: 4,
+      sourceJobRevisionId: REV_A2,
+    }),
+    null,
+  )
+
+  // HIGH #3: Resumed older batch A (running/RUN) + newer PAUSING pilot B (running/PAUSE) MUST stop strictly batch A (matching directory.ts runningBatch).
+  const makeBatchJob = (
+    id: string,
+    documentId: string,
+    mode: 'batch' | 'sample',
+    batchId: string,
+    state: 'running' | 'queued',
+    intent: 'RUN' | 'PAUSE',
+  ): DesktopWorkspaceState['jobs'][number] => ({
+    id,
+    documentId,
+    state,
+    intent,
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: `src-${documentId}`,
+      sourceName: `${documentId}.pdf`,
+      schemaRevisionId: REV_A1,
+      strategy: 'CATALOG',
+      mode,
+      batchId,
+      target: {
+        id: 'conn-1',
+        provider: 'openai',
+        model: 'gpt-4o',
+        baseUrl: 'https://api.openai.com/v1',
+        credential: 'session',
+        contextTokens: 32000,
+        maxTokens: 4096,
+      },
+    },
+  })
+  const newerPausingPilotB = makeBatchJob('job-B1', 'doc-3', 'sample', 'batch-B', 'running', 'PAUSE')
+  const olderResumedBatchA1 = makeBatchJob('job-A1', 'doc-1', 'batch', 'batch-A', 'running', 'RUN')
+  const olderResumedBatchA2 = makeBatchJob('job-A2', 'doc-2', 'batch', 'batch-A', 'queued', 'RUN')
+  const stoppable = stoppableActiveBatchJobs([newerPausingPilotB, olderResumedBatchA1, olderResumedBatchA2])
+  assert.deepEqual(stoppable.map(j => j.id), ['job-A1', 'job-A2'])
+
+  // buildDesktopProjectGuide marks ONLY batch-A as RUNNING (never PAUSING pilot B).
+  const guide = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources: [
+      { id: 'src-doc-1', documentId: 'doc-1', name: 'doc-1.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+      { id: 'src-doc-2', documentId: 'doc-2', name: 'doc-2.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+      { id: 'src-doc-3', documentId: 'doc-3', name: 'doc-3.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+    ],
+    jobs: [newerPausingPilotB, olderResumedBatchA1, olderResumedBatchA2],
+    schemas: wsWithOnlyA.schemas,
+    extractionSchemas: wsWithOnlyA.extractionSchemas,
+    currentDocumentId: 'doc-1',
+  })
+  const runningBatches = guide.batches.filter(b => b.executionStatus === 'RUNNING' || b.executionStatus === 'QUEUED')
+  assert.equal(runningBatches.length, 1)
+  assert.equal(runningBatches[0]!.members.map(m => m.extractionId).sort().join(','), 'job-A1,job-A2')
+
+  // MEDIUM #9: flushDirtySchemaBeforeQuit retries 'error' state and rejects on 'conflict' or persistent failure.
+  let retryCalls = 0
+  let currentStatus: 'error' | 'saved' | 'conflict' = 'error'
+  const retryableSchema = {
+    snapshot: () => ({
+      view: 'editing' as const,
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+      useBlockedReason: null,
+      save: currentStatus === 'error'
+        ? { status: 'error' as const, error: new Error('Disk busy') }
+        : currentStatus === 'conflict'
+          ? { status: 'conflict' as const }
+          : { status: 'saved' as const },
+    }) as never,
+    prepareUse: async () => {
+      retryCalls += 1
+      currentStatus = 'saved'
+      return {} as never
+    },
+    flush: async () => null,
+  }
+  await flushDirtySchemaBeforeQuit(retryableSchema)
+  assert.equal(retryCalls, 1)
+
+  currentStatus = 'conflict'
+  await assert.rejects(() => flushDirtySchemaBeforeQuit(retryableSchema), /template conflict/i)
+
+  const stuckErrorSchema = {
+    snapshot: () => ({
+      view: 'editing' as const,
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+      useBlockedReason: null,
+      save: { status: 'error' as const, error: new Error('Disk full') },
+    }) as never,
+    prepareUse: async () => ({} as never),
+    flush: async () => null,
+  }
+  await assert.rejects(() => flushDirtySchemaBeforeQuit(stuckErrorSchema), /Could not save your template edits before quitting: Disk full/i)
+
+  // MEDIUM #15: Blank template (view === 'editing', 0 fields, recordScope === null) MUST keep Regenerate disabled until scope is chosen.
+  const blankSnap = {
+    view: 'editing' as const,
+    draft: { recordDescription: 'Blank', schemaNodes: [] },
+    draftVersion: 1,
+    replacementVersion: 0,
+    save: null,
+    history: [],
+    extractionSchemaId: SCHEMA_B,
+    schemaName: 'Blank',
+    currentRevisionNumber: 1,
+    extractableSchemaRevisionId: REV_A1,
+    creatingFromRevisionId: null,
+    previewingRevisionId: null,
+    historicalPreview: null,
+    sourceCoverage: null,
+    recordScope: null,
+    input: null,
+    editingBlockedReason: null,
+    useBlockedReason: null,
+    generating: false,
+    generationError: null,
+    cancellationError: null,
+  }
+  const blankGen = computeGenerateAvailability({ schemaSnap: blankSnap, hasSchemaTarget: true, chatBusy: false })
+  assert.equal(blankGen.disabled, true)
+  assert.equal(blankGen.reason, 'choose one record or many in the chat first')
+
+  // MEDIUM #16: resolveCorrectionTarget returns null when displayed page failed to refresh or lags behind live job.version.
+  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, null), null)
+  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, { jobId: 'job-1', version: 1, failed: true }), null)
+  assert.equal(resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, { jobId: 'job-1', version: 1, failed: false }), null)
+  assert.deepEqual(
+    resolveCorrectionTarget({ id: 'job-1', version: 2 }, { id: 'job-1' }, false, { jobId: 'job-1', version: 2, failed: false }),
+    { extractionId: 'job-1', snapshotVersion: 2 },
+  )
+
+  // MEDIUM #18: runCancellableOperation maps 'provider_unavailable' (timeout) to ordinary Error, NEVER AbortError.
+  await assert.rejects(
+    () => runCancellableOperation(async () => undefined as never, 'op-timeout', undefined, async () => {
+      throw 'provider_unavailable'
+    }),
+    (err: unknown) => err instanceof Error && err.name !== 'AbortError' && (err as { code?: string }).code === 'provider_unavailable',
+  )
+  await assert.rejects(
+    () => runCancellableOperation(async () => undefined as never, 'op-cancel', undefined, async () => {
+      throw 'cancelled'
+    }),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError',
+  )
+
+  // LOW #20 + HIGH #2: approvalBlocker rejects reserved field names (_description, __proto__, constructor, prototype) and dirty/saving drafts.
+  for (const reserved of ['_description', '__proto__', 'constructor', 'prototype']) {
+    const blocked = approvalBlocker({
+      ...blankSnap,
+      recordScope: 'records',
+      draft: { recordDescription: 'Imported', schemaNodes: [{ id: 'f-reserved', name: reserved, type: 'string' }] },
+    })
+    assert.match(blocked ?? '', /reserved field/i)
+  }
+  const dirtyBlocked = approvalBlocker({
+    ...blankSnap,
+    recordScope: 'records',
+    draft: { recordDescription: 'Valid', schemaNodes: [{ id: 'f-ok', name: 'title', type: 'string' }] },
+    save: { status: 'dirty', acknowledged: {} as never, draft: { recordDescription: 'Valid', schemaNodes: [{ id: 'f-ok', name: 'title', type: 'string' }] }, recordScope: 'records' },
+  })
+  assert.match(dirtyBlocked ?? '', /finish saving/i)
 })
