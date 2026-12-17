@@ -72,6 +72,29 @@ describe('boundedHistory', () => {
     const history = Array.from({ length: 5 }, (_, index) => message(`m${index}`))
     expect(boundedHistory(history, 1_000, 2)).toEqual([{ role: 'note', text: 'Earlier messages are left out.' }, message('m3'), message('m4')])
   })
+
+  it('restores the last document-turn note even when a workflow step note precedes or starts the kept slice (Round 5 MEDIUM #14)', () => {
+    const docA = message('The researcher turned to the Source Document “a.pdf”.', 'note')
+    const step = message('The researcher chose “Catalog” at the step “Record scope”.', 'note')
+    const m1 = message('x'.repeat(12))
+    const m2 = message('y'.repeat(12))
+
+    // Case 1: step note sits between document turn and cut -> document turn (not step note) is restored.
+    expect(boundedHistory([docA, step, m1, m2], 24)).toEqual([
+      { role: 'note', text: 'Earlier messages are left out.' },
+      docA,
+      m1,
+      m2,
+    ])
+
+    // Case 2: kept slice starts with the step note itself -> document turn is STILL restored ahead of it.
+    expect(boundedHistory([docA, step, m1], step.text.length + m1.text.length)).toEqual([
+      { role: 'note', text: 'Earlier messages are left out.' },
+      docA,
+      step,
+      m1,
+    ])
+  })
 })
 
 describe('useProjectChatLog', () => {
@@ -316,5 +339,51 @@ describe('useSchemaChat kept with its project', () => {
     })
     await waitFor(() => expect(persisted).toHaveLength(1))
     expect(persisted).toEqual([{ id: id(21), entry: { kind: 'instruction', text: 'Fresh instruction' } }])
+  })
+
+  it('restores both an in-flight failed append batch and queued entries when Clear also fails (Round 5 MEDIUM #13)', async () => {
+    const firstAppend = Promise.withResolvers<void>()
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    let appendCalls = 0
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => {
+        appendCalls += 1
+        if (appendCalls === 1) return firstAppend.promise
+        persisted.push(...entries)
+      }),
+      clear: vi.fn(async () => {
+        throw new Error('Offline during clear')
+      }),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // Start append A (in flight) and queue B behind it.
+    act(() => {
+      result.current.keep([{ id: id(30), entry: { kind: 'message', role: 'user', text: 'In-flight entry A' } }])
+    })
+    await waitFor(() => expect(appendCalls).toBe(1))
+    act(() => {
+      result.current.keep([{ id: id(31), entry: { kind: 'message', role: 'user', text: 'Queued entry B' } }])
+    })
+
+    // Trigger Clear while A is in flight; then BOTH A's append and Clear fail.
+    let clearing!: Promise<void>
+    act(() => { clearing = result.current.clear() })
+    await act(async () => {
+      firstAppend.reject(new Error('Network down'))
+      await expect(clearing).rejects.toThrow('Offline during clear')
+    })
+    expect(result.current.unsaved).toBe(true)
+
+    // Once connection recovers, next write flushes A, B, and C in exact order without losing A.
+    act(() => {
+      result.current.keep([{ id: id(32), entry: { kind: 'message', role: 'user', text: 'After recovery C' } }])
+    })
+    await waitFor(() => expect(persisted).toHaveLength(3))
+    expect(persisted.map(item => item.id)).toEqual([id(30), id(31), id(32)])
+    expect(result.current.unsaved).toBe(false)
   })
 })

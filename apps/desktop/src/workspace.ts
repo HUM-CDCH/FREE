@@ -8,7 +8,7 @@ import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
-import { containsAuthUrl, httpBaseUrl, pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
+import { containsAuthUrl, httpBaseUrl, pinnedTarget, sameModelConfig, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
@@ -705,7 +705,10 @@ export class Workspace {
         if (!target) throw Error('connection_missing')
         return connections
           .load(target)
-          .then(cfg => this.probe(cfg, async () => { await connections.load(target) }))
+          .then(cfg => this.probe(cfg, async () => {
+            const fresh = await connections.load(target)
+            if (!sameModelConfig(fresh, cfg)) throw Error('connection_changed')
+          }))
           .then(() => null)
       }
       case 'createProject': return library.create(z.strictObject({ name }).parse(params).name)

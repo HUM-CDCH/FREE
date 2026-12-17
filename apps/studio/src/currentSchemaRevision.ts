@@ -844,16 +844,20 @@ export function createSchemaEditorController(
     signal?: AbortSignal,
   ): Promise<boolean> {
     const epoch = replacementVersion
+    const fromClearedDraft = draft === null
     if ((persistence.extractionSchemaId() ?? null) !== null) {
       // Keep the acknowledged current draft mounted and extractable while the generated candidate joins the revision
       // chain. The save acknowledgement is the only event allowed to replace it.
-      const nextScope = pendingRecordScope !== null && pendingRecordScope !== persistence.saveState()?.recordScope
+      // Only consult pendingRecordScope when generating after Clear template (draft === null); regenerating an
+      // existing template preserves its saved record scope.
+      const nextScope = fromClearedDraft && pendingRecordScope !== null && pendingRecordScope !== persistence.saveState()?.recordScope
         ? pendingRecordScope
         : undefined
       persistence.edit(definition, coverage, nextScope)
       const revision = await flushPersistence()
       if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
+      pendingRecordScope = null
       if (draft === null || !sameSchemaDefinition(draft, revision)) {
         draft = normalizeSchemaDefinition(revision)
         draftVersion += 1
@@ -864,6 +868,7 @@ export function createSchemaEditorController(
     }
     const revision = await persistence.initialize(definition, signal, coverage, pendingRecordScope ?? undefined)
     if (signal?.aborted || disposed || epoch !== replacementVersion) return false
+    pendingRecordScope = null
     replacementVersion += 1
     draft = normalizeSchemaDefinition(revision)
     draftVersion += 1
@@ -1004,10 +1009,13 @@ export function createSchemaEditorController(
         switchedSchema ||
         nextSave?.acknowledged.schemaRevisionId !== previousRevisionId
       if (switchedSchema) {
+        pendingRecordScope = null
         draft = normalizeSchemaDefinition(incoming)
         draftVersion += 1
         historicalPreview = null
         previewingRevisionId = null
+      } else if (draft !== null && nextSave?.recordScope !== null) {
+        pendingRecordScope = null
       }
       if (revisionMoved) {
         replacementVersion += 1
@@ -1350,6 +1358,7 @@ export function createSchemaEditorController(
         publish()
         return
       }
+      pendingRecordScope = null
       if (recordScope === save.recordScope) return
       // The acknowledged revision runs the other scope: it is no longer what a run would use until the save lands.
       historicalPreview = null

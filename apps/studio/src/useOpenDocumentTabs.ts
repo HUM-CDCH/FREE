@@ -50,6 +50,11 @@ export function useOpenDocumentTabs() {
     recents: state.recents.filter(previous => previous !== id),
   })), [update])
 
+  const nextAfterClose = useCallback(
+    (project: string, id: string) => latest.current[project]?.recents.find(previous => previous !== id) ?? null,
+    [],
+  )
+
   // Only a complete directory can retire a tab. A loading web branch cannot.
   const reconcile = useCallback((project: string, sources: readonly DocumentTab[]) => {
     update(project, state => {
@@ -63,7 +68,7 @@ export function useOpenDocumentTabs() {
     })
   }, [update])
 
-  return { tabsFor, activeSourceDocumentIdFor, open, activate, close, reconcile }
+  return { tabsFor, activeSourceDocumentIdFor, open, activate, close, nextAfterClose, reconcile }
 }
 
 export function useDocumentNavigation(
@@ -71,10 +76,12 @@ export function useDocumentNavigation(
   navigate: (next: NavigableRoute) => void,
   openedName: string | undefined,
   sources?: readonly DocumentTab[],
+  beforeNavigate?: (next: NavigableRoute) => Promise<boolean> | boolean,
 ) {
-  const { open, activate, close, reconcile, tabsFor, activeSourceDocumentIdFor } = useOpenDocumentTabs()
+  const { open, activate, close, nextAfterClose, reconcile, tabsFor, activeSourceDocumentIdFor } = useOpenDocumentTabs()
   const project = route.kind === 'document' || route.kind === 'project' ? route.projectContextId : null
   const document = route.kind === 'document' ? route.sourceDocumentId : null
+  const navSeqRef = useRef(0)
 
   useLayoutEffect(() => {
     if (project && sources) reconcile(project, sources)
@@ -85,14 +92,37 @@ export function useDocumentNavigation(
     if (project && document && openedName !== undefined) open(project, document, openedName)
   }, [project, document, openedName, open])
 
+  function runGuarded(next: NavigableRoute, commit: () => void) {
+    if (!beforeNavigate) {
+      commit()
+      return
+    }
+    const seq = ++navSeqRef.current
+    const decision = beforeNavigate(next)
+    if (typeof decision === 'boolean') {
+      if (decision) commit()
+      return
+    }
+    void decision.then(allowed => {
+      if (allowed && navSeqRef.current === seq) commit()
+    }, () => {})
+  }
+
   function show(projectContextId: string, sourceDocumentId: string) {
     if (projectContextId !== project || sourceDocumentId !== document)
       navigate({ kind: 'document', projectContextId, sourceDocumentId })
   }
 
   function openSourceDocument(projectContextId: string, sourceDocumentId: string, name: string) {
-    open(projectContextId, sourceDocumentId, name)
-    show(projectContextId, sourceDocumentId)
+    if (projectContextId === project && sourceDocumentId === document) {
+      open(projectContextId, sourceDocumentId, name)
+      return
+    }
+    const next: NavigableRoute = { kind: 'document', projectContextId, sourceDocumentId }
+    runGuarded(next, () => {
+      open(projectContextId, sourceDocumentId, name)
+      navigate(next)
+    })
   }
 
   const tabs = project ? tabsFor(project) : []
@@ -100,19 +130,42 @@ export function useDocumentNavigation(
     tabs,
     activeSourceDocumentId: activeSourceDocumentIdFor(project),
     onActivate(id: string) {
-      activate(project, id)
-      show(project, id)
+      if (id === document) {
+        activate(project, id)
+        return
+      }
+      const next: NavigableRoute = { kind: 'document', projectContextId: project, sourceDocumentId: id }
+      runGuarded(next, () => {
+        activate(project, id)
+        navigate(next)
+      })
     },
     onClose(id: string) {
-      const next = close(project, id)
-      if (id !== document) return
-      if (next) show(project, next)
-      else navigate({ kind: 'project', projectContextId: project, tab: 'sources' })
+      if (id !== document) {
+        close(project, id)
+        return
+      }
+      const previewNext = nextAfterClose(project, id)
+      const nextRoute: NavigableRoute = previewNext
+        ? { kind: 'document', projectContextId: project, sourceDocumentId: previewNext }
+        : { kind: 'project', projectContextId: project, tab: 'sources' }
+      runGuarded(nextRoute, () => {
+        const next = close(project, id)
+        if (next) show(project, next)
+        else navigate({ kind: 'project', projectContextId: project, tab: 'sources' })
+      })
     },
     onNavigateProject() {
-      navigate({
+      const next: NavigableRoute = {
         kind: 'project', projectContextId: project,
         tab: route.kind === 'document' && route.fromSchemaBuilder ? 'schemas' : 'sources',
+      }
+      if (route.kind !== 'document') {
+        navigate(next)
+        return
+      }
+      runGuarded(next, () => {
+        navigate(next)
       })
     },
   } : null

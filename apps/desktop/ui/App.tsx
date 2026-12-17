@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
 import { ChatStep } from '../../studio/src/ChatStep'
+import type { NavigableRoute } from '../../studio/src/projectNavigation'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
 import ProfileMenu from '../../studio/src/ui/ProfileMenu'
@@ -199,6 +200,63 @@ export async function navigateWithFlush(
 }
 
 /**
+ * Resolves the source revision shown in the PDF viewer and read by the docked Q&A assistant:
+ * when viewing Results on an extraction, uses that extraction's pinned `sourceRevisionId`;
+ * otherwise uses the document's current source revision.
+ */
+export function resolveDisplayedSourceRevisionId(
+  view: InspectorView,
+  source: Pick<DesktopWorkspaceState['sources'][number], 'id'> | undefined,
+  job: Pick<JobSummary, 'inputs'> | undefined,
+): string | undefined {
+  return view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
+}
+
+/**
+ * Guards historical extraction selection through `guardNavigation` whenever switching either the
+ * open document OR the selected template on the same document, so an unsaved/conflicted/open-input
+ * edit on template A cannot be left desynchronized from selected template B.
+ */
+export function selectHistoricalJob(options: {
+  job: Pick<JobSummary, 'id' | 'documentId' | 'inputs'>
+  currentDocumentId: string
+  currentSelectedSchemaId: string | null
+  sources: readonly DesktopWorkspaceState['sources'][number][]
+  schemas: readonly DesktopWorkspaceState['schemas'][number][]
+  guardNavigation: (navigate: () => void) => void
+  commitSelect: (documentId: string, jobId: string) => void
+  onSelectSchema: (extractionSchemaId: string) => void
+}): boolean {
+  const {
+    job,
+    currentDocumentId,
+    currentSelectedSchemaId,
+    sources,
+    schemas,
+    guardNavigation,
+    commitSelect,
+    onSelectSchema,
+  } = options
+  if (!job.documentId) return false
+  const current = sources.find(s => s.documentId === job.documentId)
+  if (!current) return false
+  const revRow = schemas.find(s => s.id === job.inputs.schemaRevisionId)
+  const nextSchemaId = revRow?.extractionSchemaId ?? null
+  const commit = () => {
+    commitSelect(current.documentId, job.id)
+    if (nextSchemaId) onSelectSchema(nextSchemaId)
+  }
+  const switchingDocument = Boolean(currentDocumentId && current.documentId !== currentDocumentId)
+  const switchingSchema = Boolean(currentDocumentId && nextSchemaId && nextSchemaId !== currentSelectedSchemaId)
+  if (switchingDocument || switchingSchema) {
+    guardNavigation(commit)
+  } else {
+    commit()
+  }
+  return true
+}
+
+/**
  * Subscribes to Rust Tray Quit's `free://flush-before-quit` event, flushes any pending
  * template edits, and acknowledges with `quit_flush_ack({ id, ok })` — returning `ok: false`
  * on conflict or save failure so Rust aborts tray exit and re-shows the window.
@@ -327,7 +385,7 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
   </Dialog>
 }
 
-function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome, onOpenWizard, registerBeforeExit, column }: {
+function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, onHome, onOpenWizard, registerBeforeExit, column }: {
   column: HTMLElement | null
   projectId: string
   activeDocumentId: string | null
@@ -335,6 +393,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
   documentId: string
   jobId: string
   select: (documentId?: string, jobId?: string) => void
+  commitSelect?: (documentId?: string, jobId?: string) => void
+  guardNavigation?: (navigate: () => void) => void
   onHome: () => void
   onOpenWizard?: () => void
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
@@ -415,15 +475,19 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
     if (source) select(source.documentId, resolved.jobId)
   }
 
-  const pdfId = view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
+  const pdfId = resolveDisplayedSourceRevisionId(view, source, job)
 
   function selectJob(j: JobSummary) {
-    if (!j.documentId) return
-    const current = sources.find(s => s.documentId === j.documentId)
-    if (!current) return
-    select(current.documentId, j.id)
-    const revRow = schemas.find(s => s.id === j.inputs.schemaRevisionId)
-    if (revRow?.extractionSchemaId) setSelectedSchemaId(revRow.extractionSchemaId)
+    selectHistoricalJob({
+      job: j,
+      currentDocumentId: documentId,
+      currentSelectedSchemaId: selectedSchemaId,
+      sources,
+      schemas,
+      guardNavigation: guardNavigation ?? (fn => fn()),
+      commitSelect: (nextDocId, nextJobId) => (commitSelect ?? select)(nextDocId, nextJobId),
+      onSelectSchema: selectSchema,
+    })
   }
 
   function importFiles(files?: Ticket[]) {
@@ -603,6 +667,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
           projectId={projectId}
           projectName={projectName}
           source={source}
+          activeSourceRevisionId={pdfId ?? source.id}
           view={view}
           onView={show}
           selectedSchemaId={selectedSchemaId}
@@ -788,30 +853,50 @@ export default function App() {
     return () => { alive = false; clearTimeout(timer) }
   }, [projectId, revision, busy])
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
+    beforeInstallUpdate={() => beforeExitRef.current?.() ?? Promise.resolve()}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }} />
   if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
+  const commitSelect = (nextDocumentId = '', nextJobId = '') => {
+    setDocument(nextDocumentId)
+    setJob(nextJobId)
+  }
   const select = (nextDocumentId = '', nextJobId = '') => {
-    const commit = () => { setDocument(nextDocumentId); setJob(nextJobId) }
     if (documentId && nextDocumentId !== documentId) {
-      guardNavigation(commit)
+      guardNavigation(() => commitSelect(nextDocumentId, nextJobId))
       return
     }
-    commit()
+    commitSelect(nextDocumentId, nextJobId)
+  }
+  const commitChoose = (id: string, nextDocumentId = '') => {
+    setProject(id)
+    setDocument(nextDocumentId)
+    setJob('')
+    open(undefined); setError(''); setNotice('')
   }
   const choose = (id: string, nextDocumentId = '') => {
-    const commit = () => {
-      setProject(id)
-      setDocument(nextDocumentId)
-      setJob('')
-      open(undefined); setError(''); setNotice('')
-    }
     if (documentId && (id !== projectId || nextDocumentId !== documentId)) {
-      guardNavigation(commit)
+      guardNavigation(() => commitChoose(id, nextDocumentId))
       return
     }
-    commit()
+    commitChoose(id, nextDocumentId)
+  }
+  const confirmShellNavigation = async (next: NavigableRoute): Promise<boolean> => {
+    const leavingDocument = Boolean(
+      documentId
+      && (next.kind !== 'document'
+        || next.projectContextId !== projectId
+        || next.sourceDocumentId !== documentId),
+    )
+    if (!leavingDocument) return true
+    try {
+      await navigateWithFlush(beforeExitRef.current, () => {})
+      return true
+    } catch (reason) {
+      setError(explainDesktopError(reason))
+      return false
+    }
   }
   const connect = () => { setError(''); setNotice(''); open('connections') }
   const openWizard = () => { setError(''); setNotice(''); setWizardOpen(true) }
@@ -826,14 +911,14 @@ export default function App() {
   )
   return <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
     <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
-      data={data} projectId={projectId} documentId={documentId} onProject={choose} onConfigure={connect}
+      data={data} projectId={projectId} documentId={documentId} onProject={commitChoose} onBeforeNavigate={confirmShellNavigation} onConfigure={connect}
       session={!data.connections.length ? <div className="min-w-0 flex-1">
         {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
           onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
         {settings}
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
-        projectId={project.id} documentId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
+        projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} onHome={() => choose('')}
         onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>

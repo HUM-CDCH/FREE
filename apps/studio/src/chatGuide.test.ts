@@ -756,5 +756,16 @@ describe('template blocker handling in chatGuide', () => {
       run: { available: false, unavailableReason: 'Pause, resume, or stop the open extraction first.', restartUnavailableReason: null },
     })
     expect(ready?.options.find(o => o.action === 'restart')?.disabled).toBe(false)
+
+    // Round 5 MEDIUM #8: When restartUnavailableReason is omitted (e.g. Web caller where run.available is false
+    // solely because the halted extraction can still continue), Run again stays enabled for PAUSED and FAILED runs.
+    for (const status of ['PAUSED', 'FAILED'] as const) {
+      const webStep = nextStep({
+        ...base,
+        latest: { ...latest(status, 'revision-1'), sameTemplate: false },
+        run: { available: false, unavailableReason: 'The latest Extraction can still continue: pause, resume or stop it in the chat.' },
+      })
+      expect(webStep?.options.find(o => o.action === 'restart')?.disabled).toBe(false)
+    }
   })
 })

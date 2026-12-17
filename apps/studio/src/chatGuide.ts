@@ -220,11 +220,9 @@ function controlStep(input: GuideInput): StepCard | null {
   const halted = latest.status === 'PAUSED' || latest.status === 'FAILED'
   const earlierTemplate = halted && !!input.run && input.revision.id !== null
     && latest.schemaRevisionId !== input.revision.id && latest.sameTemplate !== true
-  const restartBlockedReason = (
-    input.run?.restartUnavailableReason !== undefined
-      ? input.run.restartUnavailableReason
-      : (!input.run?.available && input.run?.unavailableReason ? input.run.unavailableReason : null)
-  ) ?? (input.blocker?.message ?? null)
+  // Only block restart on an explicit restartUnavailableReason or template blocker; generic run.available === false
+  // is often caused by the halted extraction itself, which restart stops first.
+  const restartBlockedReason = input.run?.restartUnavailableReason ?? input.blocker?.message ?? null
   const restart: StepOption = {
     action: 'restart',
     label: 'Run again with the current template',
@@ -351,11 +349,16 @@ export function extractStep(input: GuideInput, request: number): StepCard {
         tone: 'positive',
       })
     else {
-      picker = { documents, initial: [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)].slice(0, 3),
-        limit: PILOT_BATCH_SELECTION_LIMIT }
+      picker = {
+        documents,
+        initial: [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)]
+          .filter((id) => documents.some((document) => document.id === id))
+          .slice(0, 3),
+        limit: PILOT_BATCH_SELECTION_LIMIT,
+      }
       options.push({ action: 'pilot', label: 'Documents in this project · {n}', tone: 'positive', picks: true,
         hint: `Until the template is approved, try it on at most ${plural(PILOT_BATCH_SELECTION_LIMIT, 'document')}`,
-        disabled: !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null })
+        disabled: !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0 })
     }
   }
   const blocked = options.every(({ disabled }) => disabled)
@@ -459,7 +462,7 @@ function projectStep(input: GuideInput): StepCard | null {
     if (!schemaReady && blocker === null) return null
     const initial = [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)]
       .filter((id) => documents.some((document) => document.id === id)).slice(0, 3)
-    const pilotDisabled = !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null
+    const pilotDisabled = !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0
     return {
       key: `pilot:${input.revision.id ?? 'blocked'}`,
       title: next.label === REVISED_PILOT ? next.label : 'Try template on a few documents',

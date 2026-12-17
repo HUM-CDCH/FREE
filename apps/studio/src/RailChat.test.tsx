@@ -919,7 +919,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(start).not.toHaveBeenCalled()
   })
 
-  it('disables Clear conversation while a result-correction is active and cancels lingering corrections on confirm (ADR 0029)', async () => {
+  it('disables Clear conversation while a result-correction is active or visible, and re-enables/discards after dismissing via a question (ADR 0029 & Round 5 LOW #19)', async () => {
     const schema = schemaWithFields()
     const stop = vi.fn()
     const discard = vi.fn()
@@ -936,6 +936,7 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       dismissRerun,
     }
     const clearConversation = vi.fn(async () => {})
+    const mockSend = vi.fn(async () => {})
 
     function ClearHarness() {
       const chat = useSchemaChat({ schema })
@@ -944,6 +945,8 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
           schema={schema}
           chat={{
             ...chat,
+            input: 'Why is record 2 missing?',
+            send: mockSend,
             messages: [{ role: 'user', text: 'Fix record 1' }],
             clearConversation,
           }}
@@ -959,8 +962,8 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     // While proposing, Clear conversation is disabled (ADR 0029).
     expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
 
-    // Once idle (even with a pending correction proposal and a lingering rerun offer),
-    // Clear conversation stays enabled so dismissing Change results via a question never traps Clear (MEDIUM #17).
+    // While a result-correction proposal is active/visible (Change results card awaiting Save or Discard),
+    // Clear conversation MUST be disabled per ADR 0029:19.
     currentCorrections = {
       ...currentCorrections,
       busy: null,
@@ -984,6 +987,18 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
       },
     }
     view.rerender(<ClearHarness />)
+    expect(screen.getByRole('region', { name: 'Change results' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Sending an ordinary question from inside Change results dismisses the card, discards the stranded
+    // proposal once settled without confirmation, and re-enables Clear conversation (no trap!).
+    const step = screen.getByRole('region', { name: 'Change results' })
+    await act(async () => {
+      fireEvent.click(within(step).getByRole('button', { name: 'Send' }))
+    })
+    expect(mockSend).toHaveBeenCalledOnce()
+    expect(discard).toHaveBeenCalledOnce()
+
     const clearBtn = screen.getByRole('button', { name: 'Clear conversation' })
     expect(clearBtn).not.toBeDisabled()
     fireEvent.click(clearBtn)
@@ -993,7 +1008,6 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     })
     expect(clearConversation).toHaveBeenCalledOnce()
     expect(stop).toHaveBeenCalled()
-    expect(discard).toHaveBeenCalledOnce()
     expect(dismissRerun).toHaveBeenCalledOnce()
   })
 
@@ -1120,5 +1134,53 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(propose).toHaveBeenCalledExactlyOnceWith('Change record 3 to 1854', [], 'results')
     currentTarget = null
     expect(currentTarget).toBeNull()
+  })
+
+  it('offers only Apply changes (not Apply and extract again) when proposalReruns is false after switching documents (Round 5 HIGH #4)', () => {
+    const schema = schemaWithFields()
+    const apply = vi.fn(() => true)
+    const startRun = vi.fn()
+    const pendingProposal: import('./useSchemaProposalReview').PendingSchemaProposal = {
+      original: [{ id: 'sender', name: 'sender', type: 'string' }],
+      nodes: [{ id: 'sender', name: 'sender', type: 'string' }, { id: 'parish', name: 'parish', type: 'string' }],
+      reviewNodes: [{ id: 'sender', name: 'sender', type: 'string' }, { id: 'parish', name: 'parish', type: 'string' }],
+      changes: [{
+        id: 'parish',
+        kind: 'added',
+        before: null,
+        after: { id: 'parish', name: 'parish', type: 'string' },
+        outcome: 'applied',
+      }],
+      issues: [],
+      workflowId: null,
+      ownership: { validity: () => ({ ok: true }), apply: () => ({ ok: true }), release: () => {} },
+    }
+
+    function ProposalHarness({ reruns }: { reruns: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            proposalReruns: reruns,
+            apply,
+            proposalReview: { ...chat.proposalReview, pending: pendingProposal, canApply: true },
+          }}
+          sourceDocumentName="other.pdf"
+          run={{ start: startRun, available: true, unavailableReason: null }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ProposalHarness reruns={false} />)
+    const card = screen.getByRole('region', { name: 'Proposed template change' })
+    expect(within(card).queryByRole('button', { name: /Apply and extract again/i })).not.toBeInTheDocument()
+    fireEvent.click(within(card).getByRole('button', { name: /Apply changes/i }))
+    expect(apply).toHaveBeenCalledOnce()
+    expect(startRun).not.toHaveBeenCalled()
+    view.unmount()
   })
 })

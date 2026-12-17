@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { AcceleratorSlot } from './accelerator-slot.ts'
 import { CodexRuntimeManager } from './codex-runtime.ts'
-import { Connections, pinnedTarget, type ModelConfig } from './connections.ts'
+import { Connections, pinnedTarget, sameModelConfig, type ModelConfig } from './connections.ts'
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
@@ -193,7 +193,10 @@ function open(db: DatabaseSync, profile: string) {
     if (target.model !== job.inputs.model) throw Error('connection_changed')
     const config = await connections.load(target)
     signal.throwIfAborted()
-    await check(config, signal, async () => { await connections.load(target) })
+    await check(config, signal, async () => {
+      const fresh = await connections.load(target)
+      if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
+    })
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async () => {
@@ -204,7 +207,7 @@ function open(db: DatabaseSync, profile: string) {
       }
       return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
         const fresh = await connections.load(target)
-        if (fresh.providerId !== current.providerId || fresh.baseUrl !== current.baseUrl || fresh.id !== current.id || fresh.apiKey !== current.apiKey) {
+        if (!sameModelConfig(fresh, current)) {
           throw Error('connection_changed')
         }
       })

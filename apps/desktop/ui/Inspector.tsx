@@ -237,6 +237,9 @@ export async function flushDirtySchemaBeforeQuit(
   schema: Pick<SchemaEditorController, 'snapshot' | 'prepareUse' | 'flush'>,
 ): Promise<void> {
   const snap = schema.snapshot()
+  if (snap.input != null) {
+    throw new Error('Save or cancel your unfinished template edit first.')
+  }
   if (snap.view !== 'editing' || snap.draft === null) return
   const status = snap.save?.status
   if (status === 'conflict') {
@@ -249,6 +252,9 @@ export async function flushDirtySchemaBeforeQuit(
     await schema.flush()
   }
   const after = schema.snapshot()
+  if (after.input != null) {
+    throw new Error('Save or cancel your unfinished template edit first.')
+  }
   const afterStatus = after.save?.status
   if (afterStatus === 'conflict') {
     throw new Error('Resolve the template conflict before quitting so your edits are not lost.')
@@ -279,27 +285,30 @@ export function computeGenerateAvailability(options: {
   return { disabled: reason !== null, reason }
 }
 
-/** Returns why the active template draft cannot be approved (mirrors backend executable-schema validation). */
-export function approvalBlocker(schemaSnap: SchemaEditorSnapshot): string | null {
-  const runBlocker = templateRunBlocker(schemaSnap)
-  if (runBlocker) return runBlocker.message
-  if (schemaSnap.save?.status === 'dirty' || schemaSnap.save?.status === 'saving') {
-    return 'Wait for template changes to finish saving before approving.'
-  }
+/** Validates that the active template draft is executable (mirrors backend `executableSchemaDefinition`). */
+export function executableTemplateBlocker(
+  schemaSnap: SchemaEditorSnapshot,
+  action: 'approving' | 'running' = 'running',
+): string | null {
   if (!schemaSnap.draft) return 'Create a template first.'
+  if (schemaSnap.recordScope === null) {
+    return action === 'approving'
+      ? 'Choose one record or many before approving the template.'
+      : 'Choose one record or many in the template header before running.'
+  }
   const fields = enumerateFieldPaths(schemaSnap.draft.schemaNodes)
   if (!fields.some(({ node }) => node.children === undefined)) {
-    return 'Add at least one field before approving the template.'
+    return `Add at least one field before ${action} the template.`
   }
   if (fields.some(({ node }) => node.children !== undefined && node.children.length === 0)) {
-    return 'Add at least one field to each group before approving the template.'
+    return `Add at least one field to each group before ${action} the template.`
   }
   const forbidden = fields.find(({ node }) => !node.id.trim() || FORBIDDEN_FIELD_KEYS.has(node.name))
   if (forbidden) {
-    return `Rename reserved field "${forbidden.node.name}" before approving the template.`
+    return `Rename reserved field "${forbidden.node.name}" before ${action} the template.`
   }
   if (duplicateFieldKeys(fields).length > 0) {
-    return 'Give each field a different name before approving the template.'
+    return `Give each field a different name before ${action} the template.`
   }
   try {
     schemaDefinitionToTemplate({
@@ -308,9 +317,19 @@ export function approvalBlocker(schemaSnap: SchemaEditorSnapshot): string | null
       recordScope: schemaSnap.recordScope,
     })
   } catch {
-    return 'Check the field types, descriptions and names before approving the template.'
+    return `Check the field types, descriptions and names before ${action} the template.`
   }
   return null
+}
+
+/** Returns why the active template draft cannot be approved (mirrors backend executable-schema validation). */
+export function approvalBlocker(schemaSnap: SchemaEditorSnapshot): string | null {
+  const runBlocker = templateRunBlocker(schemaSnap)
+  if (runBlocker) return runBlocker.message
+  if (schemaSnap.save?.status === 'dirty' || schemaSnap.save?.status === 'saving') {
+    return 'Wait for template changes to finish saving before approving.'
+  }
+  return executableTemplateBlocker(schemaSnap, 'approving')
 }
 
 /**
@@ -392,27 +411,49 @@ export function computeRunAvailability(options: {
     && !schemaSnap.generating
     && schemaSnap.creatingFromRevisionId === null
 
-  const baseReason = (blocker: ReturnType<typeof templateRunBlocker>, checkOpenJob: boolean): string | null => !hasExtractTarget
+  const execBlocker = schemaReady ? executableTemplateBlocker(schemaSnap, 'running') : null
+
+  const baseReason = (
+    blocker: ReturnType<typeof templateRunBlocker>,
+    checkOpenJob: boolean,
+    checkExecutable: boolean,
+  ): string | null => !hasExtractTarget
     ? (codexUnavailable
       ? 'Install or repair Codex CLI in Configure models.'
       : 'Configure an extraction model first.')
     : blocker?.message
       ?? (checkOpenJob && openSourceJob ? 'Pause, resume, or stop the open extraction for this document first.' : null)
       ?? (!schemaReady ? 'Create a template first.' : null)
+      ?? (checkExecutable ? execBlocker : null)
       ?? (savingForRun ? 'Saving template…' : null)
 
-  const extractUnavailableReason = baseReason(schemaBlocker, true)
-  const railRunUnavailableReason = baseReason(proposalOnlyBlocker ? null : schemaBlocker, true)
+  const extractUnavailableReason = baseReason(schemaBlocker, true, true)
+  const railRunUnavailableReason = baseReason(proposalOnlyBlocker ? null : schemaBlocker, true, !proposalOnlyBlocker)
   // Restart stops the halted extraction first, so an open job on this document does not block it —
-  // but a missing/unavailable provider, read-only state, or template blocker MUST disable restart.
-  const restartUnavailableReason = readOnly ? 'Read-only view.' : baseReason(schemaBlocker, false)
+  // but a missing/unavailable provider, read-only state, or non-executable/blocked template MUST disable restart.
+  const restartUnavailableReason = readOnly ? 'Read-only view.' : baseReason(schemaBlocker, false, true)
   const canRunFromChat = !readOnly && !latestActive && railRunUnavailableReason === null
   return { extractUnavailableReason, railRunUnavailableReason, restartUnavailableReason, canRunFromChat }
 }
 
 /**
+ * Excludes documents that currently have an unfinished extraction so pilot/trial selection
+ * never collides with the queue's unique unfinished-source constraint and rolls back eligible documents.
+ */
+export function eligiblePilotDocuments(
+  sources: readonly DesktopWorkspaceState['sources'][number][],
+  jobs: readonly DesktopJobSummary[],
+): Array<{ id: string; name: string }> {
+  return sources
+    .filter(s => !jobs.some(j => (j.inputs.sourceRevisionId === s.id || j.documentId === s.documentId) && !jobControls(j).terminal))
+    .map(s => ({ id: s.documentId, name: s.name }))
+}
+
+/**
  * Projects Desktop workspace jobs into Studio's `ProjectGuideInput['latest']` and `batches`,
  * using persisted `job.reviewed` across all project documents and active page finalization for the open run.
+ * When `selectedSchemaId` is set, completed trial/review rounds and latest extractions are strictly scoped
+ * to revisions belonging to that template so template B's review guide never opens template A's trial.
  */
 export function buildDesktopProjectGuide(options: {
   projectId: string
@@ -420,6 +461,7 @@ export function buildDesktopProjectGuide(options: {
   jobs: readonly DesktopJobSummary[]
   schemas: readonly DesktopSchemaRecord[]
   extractionSchemas?: readonly DesktopExtractionSchemaSummary[]
+  selectedSchemaId?: string | null
   currentDocumentId: string
   shownJobId?: string
   activePage?: Pick<Page, 'finalized' | 'revision'>
@@ -433,10 +475,26 @@ export function buildDesktopProjectGuide(options: {
     jobs,
     schemas,
     extractionSchemas = [],
+    selectedSchemaId = null,
     currentDocumentId,
     shownJobId,
     activePage,
   } = options
+
+  const selectedRevisionIds = selectedSchemaId
+    ? new Set([
+        ...schemas
+          .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
+          .map(s => s.id),
+        ...extractionSchemas
+          .filter(s => s.id === selectedSchemaId)
+          .map(s => s.latestRevisionId)
+          .filter((id): id is string => Boolean(id)),
+      ])
+    : null
+  const matchesSelectedSchema = (job: DesktopJobSummary): boolean =>
+    selectedRevisionIds === null || selectedRevisionIds.has(job.inputs.schemaRevisionId)
+  const scopedJobs = selectedRevisionIds ? jobs.filter(matchesSelectedSchema) : jobs
 
   const isJobFinalized = (job: DesktopJobSummary): boolean =>
     Boolean(job.reviewed)
@@ -450,9 +508,9 @@ export function buildDesktopProjectGuide(options: {
   const reviewed: LatestExtraction[] = []
 
   for (const doc of sources) {
-    const newest = jobs.find(j => j.documentId === doc.documentId)
+    const newest = scopedJobs.find(j => j.documentId === doc.documentId)
     if (newest) newestIds.push(newest.id)
-    const completed = jobs.find(j => j.documentId === doc.documentId && j.state === 'complete' && j.version > 0)
+    const completed = scopedJobs.find(j => j.documentId === doc.documentId && j.state === 'complete' && j.version > 0)
     if (!completed) continue
     const finalized = isJobFinalized(completed)
     const entry: LatestExtraction = {
@@ -471,9 +529,13 @@ export function buildDesktopProjectGuide(options: {
 
   // Group pilot (`sample`) and `batch` jobs into synthetic BatchExtraction rounds so RailChat
   // tracks trial progress and offers Stop batch extraction while a batch or pilot is running.
+  // Historical/completed trials are strictly scoped to the selected template; an actively running
+  // batch remains visible so Stop batch extraction stays available while the project queue is busy.
   const grouped = new Map<string, Array<DesktopJobSummary & { documentId: string }>>()
   for (const job of jobs) {
     if ((job.inputs.mode !== 'sample' && job.inputs.mode !== 'batch') || !job.documentId) continue
+    const activelyRunning = job.intent === 'RUN' && (job.state === 'running' || job.state === 'queued')
+    if (!matchesSelectedSchema(job) && !activelyRunning) continue
     const key = job.inputs.batchId
       ? `batch:${job.inputs.batchId}`
       : `job:${job.id}`
@@ -501,7 +563,7 @@ export function buildDesktopProjectGuide(options: {
         sourceRepresentationRevisionId: job.inputs.sourceRevisionId,
         executionStatus: toExecutionStatus(job),
         completed: job.state === 'complete',
-        reviewable: job.version > 0,
+        reviewable: matchesSelectedSchema(job) && job.version > 0,
         missingCount: 0,
         currentReview: finalized
           ? {
@@ -598,6 +660,8 @@ export type InspectorProps = {
   projectId: string
   projectName: string
   source: DesktopWorkspaceState['sources'][number]
+  /** Source revision currently displayed in the PDF viewer (pinned to the inspected extraction in Results). */
+  activeSourceRevisionId?: string
   view: InspectorView
   onView: (view: InspectorView, jobId?: string) => void
   selectedSchemaId: string | null
@@ -620,6 +684,7 @@ export default function Inspector({
   projectId,
   projectName,
   source,
+  activeSourceRevisionId,
   view,
   onView,
   selectedSchemaId,
@@ -657,12 +722,14 @@ export default function Inspector({
   const selectedSchemaIdRef = useRef(selectedSchemaId)
   selectedSchemaIdRef.current = selectedSchemaId
 
+  const effectiveSourceRevisionId = activeSourceRevisionId ?? source.id
+
   const schema = useDesktopSchemaRevision({
     projectId,
     extractionSchemaId: activeExtractionSchemaId,
     allowSchemaSwitch: selectedSchemaId !== null,
     initialRevision,
-    sourceRepresentationId: source.id,
+    sourceRepresentationId: effectiveSourceRevisionId,
     onMutated: (rev) => {
       if (
         shouldSelectMutatedSchema({
@@ -724,7 +791,7 @@ export default function Inspector({
 
   const chat = useSchemaChat({
     schema,
-    sourceRepresentationId: source.id,
+    sourceRepresentationId: effectiveSourceRevisionId,
     scope: chatScope,
     transport: chatTransport,
   })
@@ -1070,6 +1137,7 @@ export default function Inspector({
       jobs: data.jobs,
       schemas: data.schemas,
       extractionSchemas: data.extractionSchemas,
+      selectedSchemaId: activeExtractionSchemaId,
       currentDocumentId: source.documentId,
       shownJobId: shown?.id,
       activePage,
@@ -1077,7 +1145,7 @@ export default function Inspector({
     return {
       guide: {
         summary: { ...effectiveProjectSummary, lastActivityAt: '' },
-        documents: data.sources.map(s => ({ id: s.documentId, name: s.name })),
+        documents: eligiblePilotDocuments(data.sources, data.jobs),
         currentDocumentId: source.documentId,
         batches,
         latest,
@@ -1290,7 +1358,7 @@ export default function Inspector({
             onGenerateInstructions={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
             onClearDraft={handleClearDraft}
             sourceDocumentName={source.name}
-            sourceRepresentationId={source.id}
+            sourceRepresentationId={effectiveSourceRevisionId}
             schemaName={effectiveSchemaName}
             onRenameSchema={handleRenameSchema}
             recordScope={{

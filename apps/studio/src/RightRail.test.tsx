@@ -10,7 +10,7 @@ import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import RightRail from './RightRail'
 import { DurableResults } from './DurableResults'
-import { requestSchemaEdit } from './api'
+import { requestResultCorrections, requestSchemaEdit } from './api'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import type { ExtractionController } from './useExtraction'
 import type { ExtractionInspection, RailView } from './RightRail'
@@ -20,13 +20,14 @@ import type { DurableReader } from './durableReader'
 import type { CurrentResultSchema } from './resultSchema'
 import {
   createSchemaEditorController,
+  durableSchemaPersistence,
   type SchemaEditorController,
 } from './currentSchemaRevision'
 /** The chat's composer: its own hint, or the way past the step whose card carries it. */
 const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
 
 vi.mock('./DurableResults', () => ({ DurableResults: vi.fn(() => <p>Durable results</p>) }))
-vi.mock('./api', async (importOriginal) => ({ ...await importOriginal<typeof import('./api')>(), requestSchemaEdit: vi.fn() }))
+vi.mock('./api', async (importOriginal) => ({ ...await importOriginal<typeof import('./api')>(), requestSchemaEdit: vi.fn(), requestResultCorrections: vi.fn() }))
 // A proposal the chat's corrections hold, set by a test; the hook is otherwise its own.
 const proposal = vi.hoisted(() => ({ pending: null as unknown }))
 vi.mock('./useResultCorrections', async (importOriginal) => {
@@ -42,6 +43,7 @@ afterEach(() => {
   vi.unstubAllEnvs()
   vi.mocked(DurableResults).mockClear()
   vi.mocked(requestSchemaEdit).mockReset()
+  vi.mocked(requestResultCorrections).mockReset()
   proposal.pending = null
 })
 
@@ -98,6 +100,8 @@ function renderRail({
   selection = createSelectionChannel(),
   documentHistory,
   run = null,
+  runUnavailableReason = null,
+  control = null,
   project = null,
   onGenerateInstructions,
 }: {
@@ -112,7 +116,9 @@ function renderRail({
   onSelectEvidence?: (anchor: ParsedEvidenceAnchor) => void
   selection?: SelectionChannel
   documentHistory?: (visible: boolean) => ReactNode
-  run?: { start: () => void; available: boolean } | null
+  run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
+  runUnavailableReason?: string | null
+  control?: ComponentProps<typeof RightRail>['control']
   project?: ComponentProps<typeof RightRail>['project']
   onGenerateInstructions?: (instruction: string) => void
 } = {}) {
@@ -134,7 +140,9 @@ function renderRail({
       selection={selection}
       documentHistory={documentHistory}
       recordScope={{ value: 'document', onChange: vi.fn() }}
+      runUnavailableReason={runUnavailableReason}
       run={run}
+      control={control}
       project={project}
       onGenerateInstructions={onGenerateInstructions}
     />
@@ -804,5 +812,136 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     expect(back).toBeVisible()
     fireEvent.click(back)
     expect(onViewChange).toHaveBeenCalledWith('history')
+  })
+
+  it('keeps Run again with the current template enabled on Web when only the paused extraction blocks a normal run (Round 5 MEDIUM #8)', () => {
+    const command = vi.fn()
+    const start = vi.fn()
+    const earlierAttempt: ExtractionAttempt = { ...attempt, schemaRevisionId: 'earlier-revision' }
+    const rev2 = {
+      schemaRevisionId: 'revision-2',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 2,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-10-05T00:00:00.000Z',
+      recordDescription: 'One record.',
+      recordScope: 'document' as const,
+      schemaNodes: [{ id: 'title', name: 'title', type: 'string' as const }],
+      stabilisedAt: null,
+    }
+    const schema = createSchemaEditorController(
+      durableSchemaPersistence({
+        projectContextId: 'project-1',
+        initial: rev2,
+        debounceMs: 0,
+        append: async () => rev2,
+        initialize: async () => rev2,
+        listRevisions: async () => [],
+        getRevision: async () => rev2,
+      }),
+      {
+        initialDraft: { recordDescription: rev2.recordDescription, schemaNodes: rev2.schemaNodes },
+        initialRevisionNumber: 2,
+        initialExtractableRevisionId: rev2.schemaRevisionId,
+      },
+    )
+    renderRail({
+      view: 'chat',
+      schema,
+      extraction: { ...defaultController, attempt: earlierAttempt, canRun: false },
+      inspection: { ...defaultInspection, attempt: earlierAttempt },
+      run: { start, available: false, restartUnavailableReason: null },
+      runUnavailableReason: 'The latest Extraction can still continue: pause, resume or stop it in the chat.',
+      control: { command, busy: false },
+    })
+    const restartBtn = within(screen.getByRole('region', { name: 'Extraction' }))
+      .getByRole('button', { name: /Run again with the current template/ })
+    expect(restartBtn).not.toBeDisabled()
+    fireEvent.click(restartBtn)
+    expect(command).toHaveBeenCalledWith('stop')
+  })
+
+  it('pins Web correction target to the displayed live snapshotVersion and rejects corrections if live snapshot advances during classification (Round 5 MEDIUM #9)', async () => {
+    const listeners = new Set<() => void>()
+    let snapshotVersion = 1
+    let currentReading = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'RUNNING' as const,
+        snapshotVersion: 1,
+        feedbackVersion: 0,
+        assessmentVersion: 0,
+        totalRecords: 1,
+        completedUnits: 1,
+        totalUnits: 2,
+        pendingInputs: 0,
+        latestFinalization: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 1,
+        feedbackVersion: 0,
+        assessmentVersion: 0,
+        values: [],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+        finalization: null,
+        review: null,
+      },
+      pageError: null,
+      connection: 'connected' as const,
+      error: null,
+    }
+    const reader = {
+      snapshot: () => currentReading,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      refresh: vi.fn(async () => currentReading),
+    } as unknown as DurableReader
+
+    const editDeferred = Promise.withResolvers<Awaited<ReturnType<typeof requestSchemaEdit>>>()
+    vi.mocked(requestSchemaEdit).mockReturnValueOnce(editDeferred.promise)
+
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+
+    renderRail({
+      view: 'chat',
+      schema,
+      extraction: { ...defaultController, attempt },
+      inspection: { ...defaultInspection, attempt, reader },
+      latestReader: reader,
+    })
+
+    // Send a correction request while live snapshot 1 is displayed.
+    const box = chatInput()
+    fireEvent.change(box, { target: { value: 'Fix record 1 title to 1854' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+
+    // Live extraction advances from snapshot 1 -> snapshot 2 while classification is in flight.
+    act(() => {
+      snapshotVersion = 2
+      currentReading = {
+        ...currentReading,
+        state: { ...currentReading.state, snapshotVersion },
+        latestPage: { ...currentReading.latestPage, snapshotVersion },
+      }
+      for (const listener of listeners) listener()
+    })
+
+    // Classification resolves with action: 'correct' -> MUST refuse to propose against snapshot 2.
+    await act(async () => {
+      editDeferred.resolve({ status: 'requested', action: 'correct' })
+    })
+    await waitFor(() => expect(screen.getByText(/results changed while the request was running/i)).toBeVisible())
+    expect(requestResultCorrections).not.toHaveBeenCalled()
   })
 })

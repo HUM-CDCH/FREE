@@ -77,7 +77,7 @@ type RightRailProps = {
   onReviewProgress?:(progress:DurableReviewProgress|null)=>void
   onReviewFinalized?:()=>void
   /** Run extraction from the chat's step, where the workspace offers it. */
-  run?: { start: () => void; available: boolean } | null
+  run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
   /** The latest Extraction's commands, which the chat's step offers while it can go on. */
   control?: { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => void; busy: boolean } | null
   /** The project's workflow, which the chat's steps lead. */
@@ -179,12 +179,17 @@ function RightRail({
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const schemaReady = schemaSnap.view === 'editing'
   const shown = inspection.attempt ?? extraction.attempt
+  const shownReader = inspection.reader
+  const inspectedReading = useDurableReading(shownReader === latestReader ? null : shownReader)
+  const shownReading = shownReader === latestReader ? latestReading : inspectedReading
   // The chat corrects the result Results shows, at the snapshot it shows, unless it is shown read-only (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
-  const shownSnapshot = inspection.cut?.snapshotVersion ?? null
+  const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
+    ? shownReading.latestPage
+    : null
+  const shownSnapshot = inspection.cut?.snapshotVersion ?? shownPage?.snapshotVersion ?? null
   const correctionTarget = useMemo(() => shownExtractionId && !inspection.readOnly
     ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, inspection.readOnly])
-  const shownReader = inspection.reader
   // A request the template cannot hold is proposed as a template change (ADR 0037), with the chat as it is by then.
   const proposeTemplateChange = useRef(chat.proposeTemplateChange)
   useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { SavedSchemaDefinition } from 'extraction/schema'
@@ -23,6 +23,7 @@ const {
   createDesktopSchemaPersistence,
   normalizeSchemaRevision,
   normalizeSchemaRevisionSummary,
+  useDesktopSchemaRevision,
 } = await import('../ui/desktopSchema.ts')
 const {
   bytesToBase64,
@@ -44,6 +45,8 @@ const {
   computeResultsReadOnly,
   computeRunAvailability,
   createPinnedApprovalTarget,
+  eligiblePilotDocuments,
+  executableTemplateBlocker,
   flushDirtySchemaBeforeQuit,
   resolveCorrectionTarget,
   resolveOpenRevision,
@@ -52,7 +55,14 @@ const {
   shouldSelectMutatedSchema,
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
-const { quitWithFlush, pinSelectedTemplateId } = await import('../ui/App.tsx')
+const {
+  quitWithFlush,
+  pinSelectedTemplateId,
+  resolveDisplayedSourceRevisionId,
+  selectHistoricalJob,
+} = await import('../ui/App.tsx')
+const { createArchiveControl } = await import('../ui/Archive.tsx')
+const { nextStep } = await import('../../studio/src/chatGuide')
 const {
   default: Project,
   desktopImportedSchemaName,
@@ -2036,4 +2046,445 @@ test('Round 4 MEDIUM #4, #5, #7, #18: stale fetchedSchemas invalidation, late sa
   assert.equal(projectedB.extractionCount, 0)
   assert.equal(projectedB.extractedSourceDocumentCount, 0)
   assert.equal(projectedB.reviewedSourceDocumentCount, 0)
+})
+
+test('Round 5 HIGH #2, #3, MEDIUM #5, #6, #10, #11, #12: executable restart guard, same-doc template switch guard, open-input flush, update flush, pinned source rev, eligible pilot docs, and template-scoped review guide', async () => {
+  const SCHEMA_A = '44444444-4444-4444-8444-444444444411'
+  const SCHEMA_B = '44444444-4444-4444-8444-444444444422'
+  const REV_A1 = '55555555-5555-4555-8555-555555555511'
+  const REV_B1 = '55555555-5555-4555-8555-555555555522'
+  const TARGET = {
+    id: 'conn-1',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+
+  // HIGH #2: Deleting the template's only field (or having an empty group / duplicate / reserved key)
+  // MUST disable restartUnavailableReason BEFORE stopping a paused extraction.
+  const baseSnap = {
+    view: 'editing' as const,
+    draft: { recordDescription: 'Entry', schemaNodes: [] as SavedSchemaDefinition['schemaNodes'] },
+    draftVersion: 2,
+    replacementVersion: 0,
+    save: {
+      status: 'saved' as const,
+      acknowledged: {
+        schemaRevisionId: REV_A1,
+        extractionSchemaId: SCHEMA_A,
+        revisionNumber: 2,
+        recordDescription: 'Entry',
+        recordScope: 'document' as const,
+        schemaNodes: [],
+        stabilisedAt: null,
+      },
+      draft: { recordDescription: 'Entry', schemaNodes: [] },
+      recordScope: 'document' as const,
+    },
+    history: [],
+    extractionSchemaId: SCHEMA_A,
+    schemaName: 'A',
+    currentRevisionNumber: 2,
+    extractableSchemaRevisionId: REV_A1,
+    creatingFromRevisionId: null,
+    previewingRevisionId: null,
+    historicalPreview: null,
+    sourceCoverage: null,
+    recordScope: 'document' as const,
+    input: null,
+    editingBlockedReason: null,
+    useBlockedReason: null,
+    generating: false,
+    generationError: null,
+    cancellationError: null,
+  }
+  const zeroFieldAvail = computeRunAvailability({
+    schemaSnap: baseSnap,
+    hasPendingProposal: false,
+    hasExtractTarget: true,
+    codexUnavailable: false,
+    openSourceJob: true,
+    savingForRun: false,
+    readOnly: false,
+    latestActive: false,
+  })
+  assert.match(zeroFieldAvail.restartUnavailableReason ?? '', /at least one field/i)
+  const zeroFieldNoOpenAvail = computeRunAvailability({
+    schemaSnap: baseSnap,
+    hasPendingProposal: false,
+    hasExtractTarget: true,
+    codexUnavailable: false,
+    openSourceJob: false,
+    savingForRun: false,
+    readOnly: false,
+    latestActive: false,
+  })
+  assert.match(zeroFieldNoOpenAvail.extractUnavailableReason ?? '', /at least one field/i)
+  assert.match(
+    executableTemplateBlocker({
+      ...baseSnap,
+      draft: {
+        recordDescription: 'Entry',
+        schemaNodes: [
+          { id: 'f1', name: 'title', type: 'string' },
+          { id: 'g1', name: 'group', children: [] },
+        ],
+      },
+    }) ?? '',
+    /each group/i,
+  )
+  assert.match(
+    executableTemplateBlocker({
+      ...baseSnap,
+      draft: {
+        recordDescription: 'Entry',
+        schemaNodes: [
+          { id: 'f1', name: 'title', type: 'string' },
+          { id: 'f2', name: 'title', type: 'string' },
+        ],
+      },
+    }) ?? '',
+    /different name/i,
+  )
+  assert.match(
+    executableTemplateBlocker({
+      ...baseSnap,
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: '__proto__', type: 'string' }] },
+    }) ?? '',
+    /reserved field/i,
+  )
+
+  // MEDIUM #5: Open inline template input (e.g. "What one record is") MUST block navigation/quit flush even when save.status === 'saved'.
+  const openInputSnap = {
+    ...baseSnap,
+    draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+    input: { id: Symbol('input'), kind: 'description' as const, value: 'Edited record description', error: null, stale: false },
+  }
+  await assert.rejects(
+    () => flushDirtySchemaBeforeQuit({
+      snapshot: () => openInputSnap,
+      prepareUse: async () => { throw new Error('should not reach prepareUse') },
+      flush: async () => null,
+    }),
+    /Save or cancel your unfinished template edit first/i,
+  )
+
+  // MEDIUM #6: Archive installUpdate runs beforeInstallUpdate flush guard BEFORE calling invoke('installUpdate').
+  const updateCalls: string[] = []
+  const lockEvents: boolean[] = []
+  const views: Array<{ error?: string; done?: boolean; waiting?: string }> = []
+  const blockedControl = createArchiveControl(
+    async <T,>(method: string) => {
+      updateCalls.push(method)
+      return true as T
+    },
+    locked => lockEvents.push(locked),
+    async () => { throw new Error('Save or cancel your unfinished template edit first.') },
+  )
+  const blockedOk = await blockedControl.update('2.0.0', view => views.push(view))
+  assert.equal(blockedOk, false)
+  assert.deepEqual(updateCalls, [])
+  assert.match(views.at(-1)?.error ?? '', /unfinished template edit/i)
+  assert.equal(blockedControl.locked, false)
+
+  const okControl = createArchiveControl(
+    async <T,>(method: string) => {
+      updateCalls.push(method)
+      return true as T
+    },
+    () => {},
+    async () => { updateCalls.push('flush') },
+  )
+  const allowedOk = await okControl.update('2.0.0', () => {})
+  assert.equal(allowedOk, true)
+  assert.deepEqual(updateCalls, ['flush', 'installUpdate'])
+
+  // HIGH #3 (part 1): selectHistoricalJob routes same-document template switches through guardNavigation BEFORE mutating selection.
+  const historySources: DesktopWorkspaceState['sources'] = [
+    { id: SRC_REV_1, documentId: DOC_ID, name: 'doc.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+  ]
+  const historySchemas: DesktopWorkspaceState['schemas'] = [
+    { id: REV_A1, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: false, definition: {} },
+    { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, definition: {} },
+  ]
+  let guardCalled = 0
+  let committedJob = ''
+  let committedSchema = SCHEMA_A
+  selectHistoricalJob({
+    job: {
+      id: 'job-b-same-doc',
+      documentId: DOC_ID,
+      inputs: { projectId: PROJECT_ID, sourceRevisionId: SRC_REV_1, sourceName: 'doc.pdf', schemaRevisionId: REV_B1, strategy: 'ARTICLE', mode: 'single', target: TARGET },
+    },
+    currentDocumentId: DOC_ID,
+    currentSelectedSchemaId: SCHEMA_A,
+    sources: historySources,
+    schemas: historySchemas,
+    guardNavigation: () => { guardCalled += 1 /* simulate rejected guard */ },
+    commitSelect: (_docId, nextJobId) => { committedJob = nextJobId },
+    onSelectSchema: nextSchemaId => { committedSchema = nextSchemaId },
+  })
+  assert.equal(guardCalled, 1)
+  assert.equal(committedJob, '')
+  assert.equal(committedSchema, SCHEMA_A)
+
+  // Same document + same template bypasses guard and selects immediately.
+  selectHistoricalJob({
+    job: {
+      id: 'job-a-same-doc',
+      documentId: DOC_ID,
+      inputs: { projectId: PROJECT_ID, sourceRevisionId: SRC_REV_1, sourceName: 'doc.pdf', schemaRevisionId: REV_A1, strategy: 'ARTICLE', mode: 'single', target: TARGET },
+    },
+    currentDocumentId: DOC_ID,
+    currentSelectedSchemaId: SCHEMA_A,
+    sources: historySources,
+    schemas: historySchemas,
+    guardNavigation: () => { guardCalled += 1 },
+    commitSelect: (_docId, nextJobId) => { committedJob = nextJobId },
+    onSelectSchema: nextSchemaId => { committedSchema = nextSchemaId },
+  })
+  assert.equal(guardCalled, 1)
+  assert.equal(committedJob, 'job-a-same-doc')
+
+  // MEDIUM #10: resolveDisplayedSourceRevisionId pins Q&A to the inspected extraction's sourceRevisionId on Results.
+  const reprocessedSource = { id: SRC_REV_2 }
+  const historicalJob = {
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'doc.pdf',
+      schemaRevisionId: REV_A1,
+      strategy: 'ARTICLE' as const,
+      mode: 'single' as const,
+      target: TARGET,
+    },
+  }
+  assert.equal(resolveDisplayedSourceRevisionId('results', reprocessedSource, historicalJob), SRC_REV_1)
+  assert.equal(resolveDisplayedSourceRevisionId('chat', reprocessedSource, historicalJob), SRC_REV_2)
+  assert.equal(resolveDisplayedSourceRevisionId('schema', reprocessedSource, historicalJob), SRC_REV_2)
+
+  // MEDIUM #11: eligiblePilotDocuments excludes documents with unfinished extractions (paused/running/failed/interrupted).
+  const docA = { id: 'src-a', documentId: 'doc-a', name: 'a.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' }
+  const docB = { id: 'src-b', documentId: 'doc-b', name: 'b.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' }
+  const docC = { id: 'src-c', documentId: 'doc-c', name: 'c.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' }
+  const pausedJobA = {
+    id: 'job-paused-a',
+    documentId: 'doc-a',
+    state: 'paused' as const,
+    intent: 'PAUSE' as const,
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: { projectId: PROJECT_ID, sourceRevisionId: 'src-a', sourceName: 'a.pdf', schemaRevisionId: REV_A1, strategy: 'CATALOG' as const, mode: 'single' as const, target: TARGET },
+  }
+  const completeJobC = {
+    ...pausedJobA,
+    id: 'job-complete-c',
+    documentId: 'doc-c',
+    state: 'complete' as const,
+    intent: 'RUN' as const,
+    inputs: { ...pausedJobA.inputs, sourceRevisionId: 'src-c', sourceName: 'c.pdf' },
+  }
+  assert.deepEqual(
+    eligiblePilotDocuments([docA, docB, docC], [pausedJobA, completeJobC]),
+    [{ id: 'doc-b', name: 'b.pdf' }, { id: 'doc-c', name: 'c.pdf' }],
+  )
+
+  // MEDIUM #12: buildDesktopProjectGuide scoped to selected template B excludes template A's newer unreviewed trial.
+  const trialJobA = {
+    id: 'job-trial-a',
+    documentId: 'doc-a',
+    state: 'complete' as const,
+    intent: 'RUN' as const,
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: { projectId: PROJECT_ID, sourceRevisionId: 'src-a', sourceName: 'a.pdf', schemaRevisionId: REV_A1, strategy: 'CATALOG' as const, mode: 'sample' as const, batchId: 'batch-a', target: TARGET },
+  }
+  const trialJobB = {
+    id: 'job-trial-b',
+    documentId: 'doc-b',
+    state: 'complete' as const,
+    intent: 'RUN' as const,
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: { projectId: PROJECT_ID, sourceRevisionId: 'src-b', sourceName: 'b.pdf', schemaRevisionId: REV_B1, strategy: 'CATALOG' as const, mode: 'sample' as const, batchId: 'batch-b', target: TARGET },
+  }
+  const guideSchemas: DesktopWorkspaceState['schemas'] = [
+    { id: REV_A1, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: false, createdAt: '2026-12-02T12:00:00.000Z', definition: {} },
+    { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, createdAt: '2026-12-01T12:00:00.000Z', definition: {} },
+  ]
+  const guideB = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources: [docA, docB],
+    jobs: [trialJobA, trialJobB],
+    schemas: guideSchemas,
+    selectedSchemaId: SCHEMA_B,
+    currentDocumentId: 'doc-a',
+  })
+  assert.deepEqual(guideB.batches.map(b => b.schemaRevisionId), [REV_B1])
+  assert.deepEqual(guideB.latest.extractions.map(e => e.extractionId), ['job-trial-b'])
+  const reviewCard = nextStep({
+    view: 'editing',
+    generationError: null,
+    readOnly: false,
+    canGenerate: true,
+    asking: false,
+    instructionCount: 0,
+    sourceDocumentName: 'a.pdf',
+    proposal: null,
+    recordScope: 'records',
+    revision: { id: REV_B1, number: 1, fieldCount: 1 },
+    run: { available: true, unavailableReason: null, restartUnavailableReason: null },
+    control: null,
+    latest: null,
+    resultsShown: false,
+    dismissed: new Set(),
+    project: {
+      summary: {
+        sourceDocumentCount: 2,
+        extractedSourceDocumentCount: 1,
+        reviewedSourceDocumentCount: 0,
+        staleSourceDocumentCount: 0,
+        extractionCount: 1,
+        pendingExtractionSourceDocumentCount: 1,
+        currentSchemaRevisionId: REV_B1,
+        schemaStabilised: false,
+        currentSchemaRevisionReviewed: false,
+        runningBatch: null,
+        phase: 'pilot',
+        lastActivityAt: '',
+      },
+      documents: [{ id: 'doc-a', name: 'a.pdf' }, { id: 'doc-b', name: 'b.pdf' }],
+      currentDocumentId: 'doc-a',
+      batches: guideB.batches,
+      latest: guideB.latest,
+      roundId: null,
+      busy: false,
+      error: null,
+    },
+  })
+  assert.equal(reviewCard?.options[0]?.action, 'open-document')
+  assert.deepEqual(reviewCard?.options[0]?.target, {
+    sourceDocumentId: 'doc-b',
+    extractionId: 'job-trial-b',
+    batchExtractionId: 'job-trial-b',
+  })
+})
+
+test('Round 5 HIGH #3 (part 2): useDesktopSchemaRevision retries a deferred template switch once an in-flight/dirty edit finishes saving', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+
+  const SCHEMA_A = '44444444-4444-4444-8444-444444444411'
+  const SCHEMA_B = '44444444-4444-4444-8444-444444444422'
+  const REV_A1 = {
+    schemaRevisionId: '55555555-5555-4555-8555-555555555511',
+    extractionSchemaId: SCHEMA_A,
+    revisionNumber: 1,
+    recordDescription: 'Template A',
+    recordScope: 'document' as const,
+    schemaNodes: [{ id: 'a1', name: 'alpha', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template A',
+  }
+  const REV_B1 = {
+    schemaRevisionId: '55555555-5555-4555-8555-555555555522',
+    extractionSchemaId: SCHEMA_B,
+    revisionNumber: 1,
+    recordDescription: 'Template B',
+    recordScope: 'records' as const,
+    schemaNodes: [{ id: 'b1', name: 'beta', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template B',
+  }
+
+  let controllerRef: ReturnType<typeof useDesktopSchemaRevision> | null = null
+  const invoke = async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'appendSchemaRevision') {
+      const def = params?.definition as SavedSchemaDefinition
+      return {
+        id: '55555555-5555-4555-8555-555555555512',
+        extractionSchemaId: SCHEMA_A,
+        revisionNumber: 2,
+        definition: def,
+        stabilisedAt: null,
+      } as T
+    }
+    return null as T
+  }
+
+  function Harness({ rev }: { rev: typeof REV_A1 | typeof REV_B1 }) {
+    controllerRef = useDesktopSchemaRevision({
+      projectId: PROJECT_ID,
+      extractionSchemaId: rev.extractionSchemaId,
+      allowSchemaSwitch: true,
+      initialRevision: rev,
+      invoke,
+    })
+    return null
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(Harness, { rev: REV_A1 }))
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+
+    // Make Template A dirty (debounced unsaved edit).
+    await React.act(async () => {
+      controllerRef!.commit(nodes => [...nodes, { id: 'a2', name: 'added', type: 'string' }], 'edit A')
+    })
+    assert.equal(controllerRef!.snapshot().save?.status, 'dirty')
+
+    // Switch prop to Template B while A is still dirty: controller refuses immediate switch (keeps A),
+    // and desktopSchema MUST NOT swallow B as already observed.
+    await React.act(async () => {
+      root.render(React.createElement(Harness, { rev: REV_B1 }))
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+
+    // Once A's save flushes and finishes, the deferred switch to B MUST automatically reconcile.
+    await React.act(async () => {
+      await controllerRef!.flush()
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'beta')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, saved)
+  }
 })

@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react'
+import { useMemo, useRef, type ReactNode } from 'react'
 import { documentSearchPageSize } from '../../studio/shared/projectNames'
 import DocumentTabBar from '../../studio/src/DocumentTabBar'
 import { useDocumentNavigation } from '../../studio/src/useOpenDocumentTabs'
@@ -20,6 +20,7 @@ type Props = {
   /** Stable `document.id` of the currently open PDF, or empty string on Project/Home view. */
   documentId: string
   onProject: (id: string, documentId?: string) => void
+  onBeforeNavigate?: (next: NavigableRoute) => Promise<boolean> | boolean
   onConfigure: () => void
   session: ReactNode
   panels?: ReactNode
@@ -65,7 +66,7 @@ export function buildShellDirectory({ projects, projectSources, sources }: Pick<
   return { rows, branches, search }
 }
 
-export default function Shell({ data, onProject, onConfigure, session, panels, children, projectId, documentId }: Props) {
+export default function Shell({ data, onProject, onBeforeNavigate, onConfigure, session, panels, children, projectId, documentId }: Props) {
   useShiftWheelHorizontalScroll()
   const { rows, branches, search } = useMemo(() => buildShellDirectory(data), [data])
   const list = { ...useProjectPins(rows), branches, listState: { status: 'ready' as const }, createProject }
@@ -73,13 +74,29 @@ export default function Shell({ data, onProject, onConfigure, session, panels, c
     ? { kind: 'document', projectContextId: projectId, sourceDocumentId: documentId }
     : projectId ? { kind: 'project', projectContextId: projectId, tab: 'sources' }
     : { kind: 'root' }
-  function navigate(next: NavigableRoute) {
+  const navSeqRef = useRef(0)
+  function commitNavigate(next: NavigableRoute) {
     if (next.kind === 'root') onProject('')
     else onProject(next.projectContextId, next.kind === 'document' ? next.sourceDocumentId : undefined)
   }
+  function navigate(next: NavigableRoute) {
+    if (!onBeforeNavigate) {
+      commitNavigate(next)
+      return
+    }
+    const seq = ++navSeqRef.current
+    const decision = onBeforeNavigate(next)
+    if (typeof decision === 'boolean') {
+      if (decision) commitNavigate(next)
+      return
+    }
+    void decision.then(allowed => {
+      if (allowed && navSeqRef.current === seq) commitNavigate(next)
+    }, () => {})
+  }
   const sources = branches[projectId]?.detail.sourceDocuments
   const { openSourceDocument, tabBar } = useDocumentNavigation(
-    route, navigate, sources?.find(source => source.sourceDocumentId === documentId)?.name, sources,
+    route, commitNavigate, sources?.find(source => source.sourceDocumentId === documentId)?.name, sources, onBeforeNavigate,
   )
   return (
     <StudioFrame

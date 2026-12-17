@@ -77,3 +77,81 @@ test('retire a replaced source without leaving the project page', () => {
   expect(result.current.tabBar?.tabs).toEqual([fresh])
   expect(onNavigate).not.toHaveBeenCalled()
 })
+
+test('beforeNavigate guards tab activation, active tab close, and opening another document without desynchronizing the tab bar (Round 5 MEDIUM #7)', async () => {
+  const docA = { sourceDocumentId: 'doc-a', name: 'a.pdf' }
+  const docB = { sourceDocumentId: 'doc-b', name: 'b.pdf' }
+  const docC = { sourceDocumentId: 'doc-c', name: 'c.pdf' }
+  let allowNavigation = false
+  const beforeNavigate = vi.fn(async () => allowNavigation)
+  const onNavigate = vi.fn()
+  const routeA: Route = { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-a' }
+
+  const hook = renderHook(
+    ({ route, documents }: { route: Route; documents: (typeof docA)[] }) => {
+      const openedName = documents.find(
+        (tab) => route.kind === 'document' && tab.sourceDocumentId === route.sourceDocumentId,
+      )?.name
+      return useDocumentNavigation(route, onNavigate, openedName, documents, beforeNavigate)
+    },
+    { initialProps: { route: routeA as Route, documents: [docA, docB, docC] } },
+  )
+
+  // Open B first while allowed so both A and B are in the tab bar, then switch back to A.
+  allowNavigation = true
+  await act(async () => {
+    hook.result.current.openSourceDocument('p', 'doc-b', 'b.pdf')
+    await Promise.resolve()
+  })
+  hook.rerender({ route: { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-b' }, documents: [docA, docB, docC] })
+  await act(async () => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+    await Promise.resolve()
+  })
+  hook.rerender({ route: routeA, documents: [docA, docB, docC] })
+  onNavigate.mockClear()
+  beforeNavigate.mockClear()
+
+  // Reject navigation (e.g. unresolved template conflict on doc-a):
+  allowNavigation = false
+  await act(async () => {
+    hook.result.current.tabBar!.onActivate('doc-b')
+    await Promise.resolve()
+  })
+  expect(beforeNavigate).toHaveBeenCalledOnce()
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
+
+  await act(async () => {
+    hook.result.current.tabBar!.onClose('doc-a')
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a', 'doc-b'])
+  expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
+
+  await act(async () => {
+    hook.result.current.openSourceDocument('p', 'doc-c', 'c.pdf')
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a', 'doc-b'])
+
+  // Closing an inactive tab (doc-b) while staying on doc-a does NOT invoke beforeNavigate.
+  beforeNavigate.mockClear()
+  act(() => {
+    hook.result.current.tabBar!.onClose('doc-b')
+  })
+  expect(beforeNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
+
+  // Once allowed again, closing active tab doc-a commits tab removal and navigates to project page.
+  allowNavigation = true
+  await act(async () => {
+    hook.result.current.tabBar!.onClose('doc-a')
+    await Promise.resolve()
+  })
+  expect(beforeNavigate).toHaveBeenCalledOnce()
+  expect(hook.result.current.tabBar).toBeNull()
+  expect(onNavigate).toHaveBeenCalledWith({ kind: 'project', projectContextId: 'p', tab: 'sources' })
+})

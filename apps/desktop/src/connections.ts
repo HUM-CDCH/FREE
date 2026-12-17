@@ -20,6 +20,16 @@ export type ModelConfig = {
   providerId: Spec['provider']; id: string; baseUrl: string
   contextTokens: number; maxTokens: number; apiKey?: string
 }
+export function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
+  return (
+    a.providerId === b.providerId &&
+    a.id === b.id &&
+    a.baseUrl === b.baseUrl &&
+    a.apiKey === b.apiKey &&
+    a.contextTokens === b.contextTokens &&
+    a.maxTokens === b.maxTokens
+  )
+}
 export const pinnedTarget = spec.pick({ provider: true, model: true }).extend({
   id: z.uuid(), baseUrl: z.string().regex(/^(?:codex:\/\/local|https?:\/\/[^\s@?#\\]+)$/),
   contextTokens: z.int().positive(), maxTokens: z.int().positive(),

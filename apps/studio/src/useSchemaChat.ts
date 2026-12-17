@@ -371,8 +371,12 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     },
   })
 
-  const [rerunWorkflow, setRerunWorkflow] = useState<string | null>(null)
-  const [rerunDirect, setRerunDirect] = useState(false)
+  const [rerunOrigin, setRerunOrigin] = useState<{
+    workflowId: string | null
+    direct: boolean
+    sourceDocumentId: string | null
+    sourceRepresentationId: string | null
+  } | null>(null)
 
   const reset = useCallback(
     (clearConversation = false) => {
@@ -380,8 +384,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       abortRef.current = null
       setLoading(false)
       resetProposal()
-      setRerunWorkflow(null)
-      setRerunDirect(false)
+      setRerunOrigin(null)
       setExtractRequest(null)
       setHeard(null)
       setInput('')
@@ -546,8 +549,16 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             originalSchemaRevisionId,
             workflowId,
           )
-          setRerunWorkflow(direct ? workflowId : null)
-          setRerunDirect(Boolean(direct && workflowId === null))
+          setRerunOrigin(
+            direct
+              ? {
+                  workflowId,
+                  direct: workflowId === null,
+                  sourceDocumentId: originalSourceDocumentId,
+                  sourceRepresentationId: originalSourceRepresentationId,
+                }
+              : null,
+          )
           // A pending proposal keeps the drawer open with its Apply / Discard bar, even if it was collapsed meanwhile.
           setDrawerOpen(true)
           reveal(schemaAncestorIds(proposal.reviewNodes, new Set(proposal.changes.map(({ id }) => id))))
@@ -743,6 +754,16 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     }
   }
 
+  const currentSourceDocumentId = scope?.sourceDocumentId ?? null
+  const currentSourceRepresentationId = sourceRepresentationId ?? null
+  const rerunMatchesDocument = rerunOrigin !== null
+    && (rerunOrigin.sourceDocumentId === null || rerunOrigin.sourceDocumentId === currentSourceDocumentId)
+    && (rerunOrigin.sourceRepresentationId === null || rerunOrigin.sourceRepresentationId === currentSourceRepresentationId)
+  const proposalReruns = pending !== null
+    && rerunMatchesDocument
+    && ((pending.workflowId !== null && pending.workflowId === rerunOrigin.workflowId)
+      || (pending.workflowId === null && rerunOrigin.direct))
+
   return {
     instructions,
     messages,
@@ -761,17 +782,17 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null) =>
       send(text, offer, undefined, where, correctionTarget),
     proposeTemplateChange: (instruction, history) => send(instruction, null, { history }),
-    proposalReruns: pending !== null && ((pending.workflowId !== null && pending.workflowId === rerunWorkflow) || (pending.workflowId === null && rerunDirect)),
+    proposalReruns,
     ask,
     stopAsking,
     cancel,
     // A refused or stale Apply keeps the drawer open: its explanation, and a refused proposal's review, stay in view.
     apply: () => {
       const applied = proposalReview.apply()
-      if (applied) { setDrawerOpen(false); setRerunDirect(false) }
+      if (applied) { setDrawerOpen(false); setRerunOrigin(null) }
       return applied
     },
-    discard: () => { proposalReview.discard(); setDrawerOpen(false); setRerunDirect(false) },
+    discard: () => { proposalReview.discard(); setDrawerOpen(false); setRerunOrigin(null) },
     appendMessage,
     appendStep,
     extractRequest,

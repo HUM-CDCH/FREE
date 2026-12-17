@@ -13,10 +13,26 @@ export const HISTORY_CHARACTER_BUDGET = 24_000
 /** …and at most this many messages, well under the server's cap. */
 export const HISTORY_MESSAGE_LIMIT = 200
 const OMITTED: ChatHistory[number] = { role: 'note', text: 'Earlier messages are left out.' }
+const STEP_NOTE_PREFIX = 'The researcher chose '
+const DOCUMENT_NOTE_PREFIX = 'The researcher turned to the Source Document '
+
+function isExplicitDocumentNote(entry: ChatHistory[number] | undefined): boolean {
+  return Boolean(entry && entry.role === 'note' && entry.text.startsWith(DOCUMENT_NOTE_PREFIX))
+}
+
+function isDocumentAttributionNote(entry: ChatHistory[number] | undefined): boolean {
+  return Boolean(
+    entry &&
+    entry.role === 'note' &&
+    entry.text !== OMITTED.text &&
+    !entry.text.startsWith(STEP_NOTE_PREFIX),
+  )
+}
 
 /**
  * The latest messages that fit the budget, oldest first. What is left out is said, and the Source Document the first
- * kept message was about stays named: the last document note before the cut goes first.
+ * kept message was about stays named: the last document-turn note before the cut goes first, even when a workflow step
+ * note sits between the document turn and the cut or starts the kept slice (ADR 0028).
  */
 export function boundedHistory(history: ChatHistory, characters = HISTORY_CHARACTER_BUDGET, messages = HISTORY_MESSAGE_LIMIT): ChatHistory {
   let used = 0
@@ -29,7 +45,12 @@ export function boundedHistory(history: ChatHistory, characters = HISTORY_CHARAC
   }
   if (start === 0) return history
   const kept = history.slice(start)
-  const document = kept[0]?.role === 'note' ? undefined : history.slice(0, start).findLast(({ role, text }) => role === 'note' && text !== OMITTED.text)
+  const before = history.slice(0, start)
+  const hasExplicitDocumentNote =
+    isExplicitDocumentNote(kept[0]) || before.some(isExplicitDocumentNote)
+  const document = hasExplicitDocumentNote
+    ? (isExplicitDocumentNote(kept[0]) ? undefined : before.findLast(isExplicitDocumentNote))
+    : (isDocumentAttributionNote(kept[0]) ? undefined : before.findLast(isDocumentAttributionNote))
   return [OMITTED, ...(document ? [document] : []), ...kept]
 }
 
@@ -114,6 +135,7 @@ export function useProjectChatLog(
   const [loaded, setLoaded] = useState<ProjectChatLog['loaded']>(null)
   const [unsaved, setUnsaved] = useState(false)
   const queue = useRef<{ id: string; entry: ProjectChatEntry }[]>([])
+  const clearAbortedRef = useRef<Map<number, { id: string; entry: ProjectChatEntry }[]>>(new Map())
   const writing = useRef<Promise<void>>(Promise.resolve())
   const clearGenRef = useRef(0)
   const transportRef = useRef(transport)
@@ -154,8 +176,16 @@ export function useProjectChatLog(
             await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
           }
         } catch (error) {
-          // If Clear conversation ran while this write was in flight, discard its entries permanently (ADR 0029).
-          if (flushClearGen !== clearGenRef.current) return
+          // If Clear conversation ran while this write was in flight, hold retryable entries until Clear settles:
+          // a successful Clear discards them (ADR 0029), while a failed Clear restores them (ADR 0028).
+          if (flushClearGen !== clearGenRef.current) {
+            if (!isNonRetryableProjectChatError(error)) {
+              const stashed = clearAbortedRef.current.get(clearGenRef.current) ?? []
+              stashed.push(...batch)
+              clearAbortedRef.current.set(clearGenRef.current, stashed)
+            }
+            return
+          }
           if (isNonRetryableProjectChatError(error)) {
             const rejectedId = typeof error === 'object' && error !== null && 'rejectedId' in error
               ? (error as { rejectedId?: unknown }).rejectedId
@@ -217,10 +247,18 @@ export function useProjectChatLog(
     try {
       await cleared
     } catch (error) {
-      // Still stored: what was dropped goes with the next write (unless superseded by a newer clear).
-      if (clearGen === clearGenRef.current) queue.current.unshift(...dropped)
+      // Still stored: restore both any in-flight batch that failed during Clear and what was queued before Clear
+      // (unless superseded by a newer clear), marking the log unsaved so the next write retries them (ADR 0028).
+      const failedInFlight = clearAbortedRef.current.get(clearGen) ?? []
+      clearAbortedRef.current.delete(clearGen)
+      const restored = [...failedInFlight, ...dropped]
+      if (clearGen === clearGenRef.current && restored.length > 0) {
+        queue.current.unshift(...restored)
+        setUnsaved(true)
+      }
       throw error
     }
+    clearAbortedRef.current.delete(clearGen)
     if (clearGen === clearGenRef.current) setUnsaved(false)
   }, [projectContextId])
 

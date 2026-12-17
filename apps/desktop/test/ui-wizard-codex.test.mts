@@ -2281,3 +2281,128 @@ test('Round 4 LOW #19 & #20: changing API key invalidates in-flight HTTP discove
     }
   }
 })
+
+test('Connections: programmatic clear() on form invalidation cancels in-flight HTTP model discovery (Round 5 LOW #18)', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis & { __TAURI_INTERNALS__?: Record<string, unknown> }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  let resolveListModels!: (models: { id: string }[]) => void
+  const listModelsPromise = new Promise<{ id: string }[]>(resolve => { resolveListModels = resolve })
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return listModelsPromise
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async () => true,
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: '',
+          }),
+        ),
+      )
+    })
+
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, 'sk-cleared-on-invalid') })
+
+    // Start model discovery while required model field is empty.
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => { fetchBtn.click() })
+
+    // Trigger form validation invalid event while discovery is still in flight -> calls clear().
+    await React.act(async () => {
+      modelInput.dispatchEvent(new win.Event('invalid', { bubbles: false }))
+    })
+    assert.equal(keyInput.value, '')
+
+    // In-flight discovery resolves late -> MUST be discarded and never populate models from the cleared key.
+    await React.act(async () => {
+      resolveListModels([{ id: 'secret-key-model' }])
+      await listModelsPromise
+      await Promise.resolve()
+    })
+    assert.equal(container.querySelector('select[name="model"]'), null)
+    const currentModelInput = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(currentModelInput)
+    assert.equal(currentModelInput.value, '')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})

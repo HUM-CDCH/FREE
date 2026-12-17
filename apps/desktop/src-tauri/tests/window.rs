@@ -553,79 +553,155 @@ fn quit_flush_coordinator_resolves_on_ack_times_out_cleanly_and_ignores_stale_id
 
     // 1. Matching ack(ok = true) resolves immediately well before timeout.
     let coord = Arc::new(super::QuitFlushCoordinator::default());
-    let (id1, rx1) = coord.begin();
+    let t0 = Instant::now();
+    let a1 = coord.begin_attempt_at(t0, true);
+    assert_eq!(a1.limit, super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    assert!(!a1.allow_force);
     let start = Instant::now();
-    assert!(coord.ack(&id1, true));
-    let outcome1 = rt.block_on(coord.wait_with_timeout(&id1, rx1, Duration::from_secs(2)));
+    assert!(coord.ack(&a1.id, true));
+    let outcome1 = rt.block_on(coord.wait_with_timeout(&a1.id, a1.rx, Duration::from_secs(2)));
     assert_eq!(outcome1, super::QuitFlushOutcome::Acked(true));
     assert!(start.elapsed() < Duration::from_millis(500));
-    assert!(!coord.ack(&id1, true), "duplicate ack must return false");
+    assert!(!coord.ack(&a1.id, true), "duplicate ack must return false");
 
     // 2. Matching ack(ok = false) signals flush failure/abort cleanly.
-    let (id2, rx2) = coord.begin();
-    assert!(coord.ack(&id2, false));
-    let outcome2 = rt.block_on(coord.wait_with_timeout(&id2, rx2, Duration::from_secs(2)));
+    let a2 = coord.begin_attempt_at(t0, true);
+    assert!(coord.ack(&a2.id, false));
+    let outcome2 = rt.block_on(coord.wait_with_timeout(&a2.id, a2.rx, Duration::from_secs(2)));
     assert_eq!(outcome2, super::QuitFlushOutcome::Acked(false));
 
     // 3. Stale/mismatched ID does not unblock a newer pending flush, which times out cleanly.
-    let (id3, rx3) = coord.begin();
-    assert!(!coord.ack(&id1, true));
+    let a3 = coord.begin_attempt_at(t0, true);
+    assert!(!coord.ack(&a1.id, true));
     assert!(!coord.ack("wrong-id", true));
-    let outcome3 = rt.block_on(coord.wait_with_timeout(&id3, rx3, Duration::from_millis(60)));
+    let outcome3 = rt.block_on(coord.wait_with_timeout(&a3.id, a3.rx, Duration::from_millis(60)));
     assert_eq!(outcome3, super::QuitFlushOutcome::TimedOut);
     assert!(
-        !coord.ack(&id3, true),
+        !coord.ack(&a3.id, true),
         "timed-out waiter must be cleaned up"
     );
 
-    // 4. Fail-safe resolution: first TimedOut or EmitFailed aborts & shows window; second within 15s forces proceed;
-    // explicit Acked(false) always aborts & clears the force window.
-    let t0 = Instant::now();
-    assert_eq!(coord.wait_limit_at(t0), super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    // 4. Fail-safe resolution with initiation-time force snapshot:
+    // First TimedOut aborts & records failure at t0; second initiated at t0 + 14s (<= 15s) gets 2s limit
+    // and allow_force = true, so timing out at t0 + 16s (> 15s) STILL force-proceeds!
     assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, t0),
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, a3.allow_force, true, t0),
         super::QuitFlushDecision::AbortAndShow
     );
-    let t5 = t0 + Duration::from_secs(5);
+    // Non-force flush (used by update install) during an active quit force window must NEVER force-proceed
+    // and must NOT consume the pending quit force window.
+    let t10 = t0 + Duration::from_secs(10);
+    let update_attempt = coord.begin_attempt_at(t10, false);
+    assert!(!update_attempt.allow_force);
+    assert_eq!(update_attempt.limit, super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    coord.cancel(&update_attempt.id);
     assert_eq!(
-        coord.wait_limit_at(t5),
-        super::FLUSH_BEFORE_QUIT_RETRY_TIMEOUT
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, update_attempt.allow_force, false, t10),
+        super::QuitFlushDecision::AbortAndShow
     );
+
+    let t14 = t0 + Duration::from_secs(14);
+    let a4 = coord.begin_attempt_at(t14, true);
+    assert_eq!(a4.limit, super::FLUSH_BEFORE_QUIT_RETRY_TIMEOUT);
+    assert!(a4.allow_force);
+    coord.cancel(&a4.id);
+    let t16 = t14 + Duration::from_secs(2);
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, a4.allow_force, true, t16),
+        super::QuitFlushDecision::Proceed
+    );
+
     // Live webview reporting Acked(false) during the force window MUST still abort and clear force state.
+    let a5 = coord.begin_attempt_at(t16, true);
+    assert!(!a5.allow_force);
+    coord.cancel(&a5.id);
     assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::Acked(false), t5),
+        coord.resolve_outcome(super::QuitFlushOutcome::EmitFailed, a5.allow_force, true, t16),
         super::QuitFlushDecision::AbortAndShow
     );
-    assert_eq!(coord.wait_limit_at(t5), super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    let t20 = t16 + Duration::from_secs(4);
+    let a6 = coord.begin_attempt_at(t20, true);
+    assert!(a6.allow_force);
+    coord.cancel(&a6.id);
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::Acked(false), a6.allow_force, true, t20),
+        super::QuitFlushDecision::AbortAndShow
+    );
+    let a7 = coord.begin_attempt_at(t20, true);
+    assert!(!a7.allow_force);
+    assert_eq!(a7.limit, super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    coord.cancel(&a7.id);
 
-    // First EmitFailed aborts; second EmitFailed within 15s force-proceeds so a hung webview never traps the user.
+    // After >15s without initiating retry, next attempt starts fresh with allow_force = false.
     assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::EmitFailed, t5),
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, a7.allow_force, true, t20),
         super::QuitFlushDecision::AbortAndShow
     );
-    let t10 = t5 + Duration::from_secs(5);
+    let t_expired = t20 + super::FLUSH_FORCE_WINDOW + Duration::from_secs(1);
+    let a8 = coord.begin_attempt_at(t_expired, true);
+    assert!(!a8.allow_force);
+    assert_eq!(a8.limit, super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    coord.cancel(&a8.id);
     assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::EmitFailed, t10),
+        coord.resolve_outcome(super::QuitFlushOutcome::Acked(true), a8.allow_force, true, t_expired),
         super::QuitFlushDecision::Proceed
     );
+}
 
-    // After >15s, a subsequent timeout is treated as a fresh first attempt (fail-safe abort again).
+#[test]
+fn update_install_aborts_before_drain_when_flush_fails() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // 1. Flush returns AbortAndShow -> update install aborts before prepareExit/drain/install and leaves phase OPEN.
+    let mut cmd1 = Command::new("node");
+    cmd1.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("idle");
+    let b1 = Bridge::spawn(cmd1).unwrap();
+    let phase1 = AtomicU8::new(super::OPEN);
+    let mut installed1 = false;
+    let res1 = rt.block_on(super::apply_with_flush(
+        &phase1,
+        &b1,
+        Duration::from_secs(2),
+        async { super::QuitFlushDecision::AbortAndShow },
+        || panic!("aborted flush must not ask to save"),
+        || {
+            installed1 = true;
+            Ok(())
+        },
+    ));
+    assert_eq!(res1, Err("cancelled".into()));
+    assert!(!installed1);
+    assert_eq!(phase1.load(SeqCst), super::OPEN);
+    assert_eq!(rt.block_on(b1.call("history", Value::Null)).unwrap(), json!([]));
+
+    // 2. Flush returns Proceed -> update install drains and installs cleanly.
+    let mut cmd2 = Command::new("node");
+    cmd2.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("idle");
+    let b2 = Bridge::spawn(cmd2).unwrap();
+    let phase2 = AtomicU8::new(super::OPEN);
+    let mut installed2 = false;
+    let res2 = rt.block_on(super::apply_with_flush(
+        &phase2,
+        &b2,
+        Duration::from_secs(2),
+        async { super::QuitFlushDecision::Proceed },
+        || false,
+        || {
+            installed2 = true;
+            Ok(())
+        },
+    ));
+    assert_eq!(res2, Ok(()));
+    assert!(installed2);
+    assert_eq!(phase2.load(SeqCst), super::EXITING);
     assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, t10),
-        super::QuitFlushDecision::AbortAndShow
-    );
-    let t_expired = t10 + super::FLUSH_FORCE_WINDOW + Duration::from_secs(1);
-    assert_eq!(
-        coord.wait_limit_at(t_expired),
-        super::FLUSH_BEFORE_QUIT_TIMEOUT
-    );
-    assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, t_expired),
-        super::QuitFlushDecision::AbortAndShow
-    );
-    // Acked(true) proceeds and clears any failure timestamp.
-    assert_eq!(
-        coord.resolve_outcome(super::QuitFlushOutcome::Acked(true), t_expired),
-        super::QuitFlushDecision::Proceed
+        rt.block_on(b2.call("history", Value::Null)).unwrap(),
+        json!(["prepareExit", "drain"])
     );
 }

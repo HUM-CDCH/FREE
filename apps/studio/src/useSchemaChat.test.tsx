@@ -605,3 +605,69 @@ it('preserves chronological document turns in pre- and post-template history, re
   expect(hook.result.current.messages.some(m => m.role === 'user' && m.text === 'Withdrawn during autosave')).toBe(false)
   expect(JSON.stringify(appended.slice(appendedCountBefore))).not.toContain('Withdrawn during autosave')
 })
+
+it('suppresses proposalReruns when switching to a different PDF after a correction-triggered template proposal (Round 5 HIGH #4)', async () => {
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const editMock = vi.fn(async () => ({
+    status: 'proposed' as const,
+    fields: { sender: { name: 'author', type: 'string' as const, removed: false } },
+    additions: [],
+    issues: [],
+  }))
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'answer' as const, answer: 'ok' })),
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async (_schema, expected, def) => ({
+      ...initial,
+      ...def,
+      schemaRevisionId: `rev-${expected + 1}`,
+      revisionNumber: expected + 1,
+    }),
+    initialize: async def => ({ ...initial, ...def }),
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+
+  // Correction on PDF A triggers a direct template proposal -> proposalReruns is true on PDF A.
+  await act(() => hook.result.current.proposeTemplateChange('Add field "parish" (text).', []))
+  expect(hook.result.current.proposalReview.pending).not.toBeNull()
+  expect(hook.result.current.proposalReruns).toBe(true)
+
+  // Switch to PDF B in the same project -> proposal stays reviewable, but proposalReruns is suppressed so B is never rerun.
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  expect(hook.result.current.proposalReview.pending).not.toBeNull()
+  expect(hook.result.current.proposalReruns).toBe(false)
+
+  // Switching back to PDF A restores proposalReruns.
+  hook.rerender({ repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' })
+  expect(hook.result.current.proposalReruns).toBe(true)
+})

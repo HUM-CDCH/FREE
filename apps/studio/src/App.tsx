@@ -1122,6 +1122,27 @@ export function DocumentWorkspace({
                   : !extraction.canRun
                     ? 'The latest Extraction can still continue: pause, resume or stop it in the chat.'
                     : null
+  const restartUnavailableReason: string | null = running
+    ? null
+    : schemaSnap.useBlockedReason ? schemaSnap.useBlockedReason : !sourceRepresentationCurrent
+      ? 'This view shows an Extraction on an earlier Source Representation. Go back to the current one to run a new Extraction.'
+      : schemaBlocker?.kind === 'save-error'
+        ? 'The template is not saved. Retry the save first.'
+        : schemaBlocker?.kind === 'conflict'
+          ? schemaBlocker.message
+          : indexing
+            ? 'The document is still being indexed'
+            : !schemaReady
+              ? 'Create a template in the chat first'
+              : nextExtractionStrategy === null
+                ? `${CHOOSE_RECORD_SCOPE} in the template header`
+                : !sourceRepresentationId
+                  ? 'Select a document first.'
+                  : extraction.monitorError
+                    ? 'Reconnect to check the original Extraction before starting another.'
+                    : savingForRun
+                      ? 'Saving template…'
+                      : null
   const railColumn = (
     <RightRail
       open={railOpen}
@@ -1206,7 +1227,7 @@ export function DocumentWorkspace({
       schemaName={schemaName}
       recordScope={{ value: schemaSnap.recordScope, onChange: (scope) => schema.setRecordScope(scope), disabled: isActive(latestAttempt) || savingForRun || schemaSnap.editingBlockedReason !== null }}
       // Run, and Pause, Resume, Retry or Stop of the latest run, are the chat's steps alone.
-      run={fromSchemaBuilder ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable }}
+      run={fromSchemaBuilder ? null : { start: () => void runExtraction(), available: !runExtractionUnavailable, restartUnavailableReason }}
       control={fromSchemaBuilder ? null : { command: (action) => void controlExtraction(action), busy: controlling }}
       project={project && sourceDocumentId ? {
         guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,

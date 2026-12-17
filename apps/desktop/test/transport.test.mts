@@ -1207,10 +1207,18 @@ test('422 context-length and unrelated errors echoing chat_template_kwargs and r
   resetTransportCapabilityCaches()
 })
 
-test('HTTP 400/422 schema-validation errors on response_format never trigger prompt-only fallback or poison capability cache', async (t) => {
+test('HTTP 400/422 schema-validation and nested schema-keyword errors never trigger prompt-only fallback or poison capability cache', async (t) => {
   resetTransportCapabilityCaches()
   const bodies: Record<string, unknown>[] = []
-  let mode: 'invalid-json-schema' | 'grammar-fail' | 'pydantic-schema-error' | 'ok' = 'invalid-json-schema'
+  let mode:
+    | 'invalid-json-schema'
+    | 'grammar-fail'
+    | 'pydantic-schema-error'
+    | 'nested-keyword-param'
+    | 'fastapi-nested-loc'
+    | 'fastapi-schema-oneof'
+    | 'quoted-keyword-top-param'
+    | 'ok' = 'invalid-json-schema'
 
   t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
     const body = JSON.parse(options.body)
@@ -1253,6 +1261,58 @@ test('HTTP 400/422 schema-validation errors on response_format never trigger pro
         { status: 422 },
       )
     }
+    if (mode === 'nested-keyword-param') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: 'Unsupported keyword: pattern',
+            type: 'invalid_request_error',
+            param: 'response_format.json_schema.schema.properties.name.pattern',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'fastapi-nested-loc') {
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'value_error',
+              loc: ['body', 'response_format', 'json_schema', 'schema', 'properties', 'name', 'pattern'],
+              msg: 'Unsupported keyword: pattern',
+            },
+          ],
+        }),
+        { status: 422 },
+      )
+    }
+    if (mode === 'fastapi-schema-oneof') {
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'value_error',
+              loc: ['body', 'response_format', 'json_schema', 'schema'],
+              msg: 'oneOf is not supported in strict mode',
+            },
+          ],
+        }),
+        { status: 422 },
+      )
+    }
+    if (mode === 'quoted-keyword-top-param') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "In context=('properties', 'name'), 'anyOf' is not permitted",
+            type: 'invalid_request_error',
+            param: 'response_format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
     return Response.json({
       model: body.model,
       choices: [{ message: { content: text }, finish_reason: 'stop' }],
@@ -1267,7 +1327,15 @@ test('HTTP 400/422 schema-validation errors on response_format never trigger pro
     baseUrl: 'https://api.openai.com/v1',
   }
 
-  for (const nextMode of ['invalid-json-schema', 'grammar-fail', 'pydantic-schema-error'] as const) {
+  for (const nextMode of [
+    'invalid-json-schema',
+    'grammar-fail',
+    'pydantic-schema-error',
+    'nested-keyword-param',
+    'fastapi-nested-loc',
+    'fastapi-schema-oneof',
+    'quoted-keyword-top-param',
+  ] as const) {
     bodies.length = 0
     mode = nextMode
     await assert.rejects(complete(cfg, request), (err: Error) => err.message === 'incompatible_schema')
@@ -1339,5 +1407,31 @@ test('complete invokes beforeRetry before any 400/422 fallback retry and aborts 
     (err: Error) => err.message === 'connection_changed',
   )
   assert.equal(bodies.length, 1, 'revoked connection MUST NOT receive prompt-only fallback retry')
+
+  // Probe also aborts fallback retry when a remembered credential rotates mid-request.
+  bodies.length = 0
+  let currentKey = 'sk-probe-key-v1'
+  const probeCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'before-retry-probe-rotate',
+    baseUrl: 'http://127.0.0.1:18086/v1',
+    apiKey: currentKey,
+  }
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    bodies.push(JSON.parse(options.body))
+    currentKey = 'sk-probe-key-v2'
+    return new Response(
+      JSON.stringify({ error: { message: 'Unknown parameter: chat_template_kwargs' } }),
+      { status: 422 },
+    )
+  })
+  await assert.rejects(
+    probe(probeCfg, undefined, complete, async () => {
+      if (currentKey !== probeCfg.apiKey) throw Error('connection_changed')
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(bodies.length, 1, 'probe MUST NOT retry with obsolete rotated credential')
   resetTransportCapabilityCaches()
 })

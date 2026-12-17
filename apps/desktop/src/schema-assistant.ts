@@ -13,7 +13,6 @@ import {
   type SchemaNode,
 } from 'extraction/schema'
 import { ApiError } from '../../studio/api/_http.ts'
-import { parseJsonObject } from '../../studio/api/_model_output.ts'
 import {
   EXCERPT_THRESHOLD,
   schemaPrompt,
@@ -70,7 +69,7 @@ import type { SchemaEditResponse } from '../../studio/shared/schemaEdit.contract
 import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrection.contract.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import { preserveNodeIdsFromBase, summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
-import { containsAuthUrl, type ModelConfig, type Role, type Target } from './connections.ts'
+import { containsAuthUrl, sameModelConfig, type ModelConfig, type Role, type Target } from './connections.ts'
 import { complete, type BeforeRetry, type Reply, type Request } from './transport.ts'
 
 export type SchemaSourceCoverage = SourceCoverage
@@ -165,6 +164,21 @@ const MAX_INSTRUCTION_CHARS = 12_000
 const MAX_CHAT_HISTORY_CHARS = 24_000
 const MAX_CHAT_HISTORY_MESSAGES = 200
 const OMITTED_HISTORY_NOTE: ChatHistory[number] = { role: 'note', text: 'Earlier messages are left out.' }
+const STEP_NOTE_PREFIX = 'The researcher chose '
+const DOCUMENT_NOTE_PREFIX = 'The researcher turned to the Source Document '
+
+function isExplicitDocumentNote(entry: ChatHistory[number] | undefined): boolean {
+  return Boolean(entry && entry.role === 'note' && entry.text.startsWith(DOCUMENT_NOTE_PREFIX))
+}
+
+function isDocumentAttributionNote(entry: ChatHistory[number] | undefined): boolean {
+  return Boolean(
+    entry &&
+    entry.role === 'note' &&
+    entry.text !== OMITTED_HISTORY_NOTE.text &&
+    !entry.text.startsWith(STEP_NOTE_PREFIX),
+  )
+}
 
 const uuidSchema = z.uuid()
 const whereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
@@ -296,9 +310,12 @@ export function boundChatHistory(
   }
   if (start === 0) return history
   const kept = history.slice(start)
-  const docNote = kept[0]?.role === 'note'
-    ? undefined
-    : history.slice(0, start).findLast(({ role, text }) => role === 'note' && text !== OMITTED_HISTORY_NOTE.text)
+  const before = history.slice(0, start)
+  const hasExplicitDocumentNote =
+    isExplicitDocumentNote(kept[0]) || before.some(isExplicitDocumentNote)
+  const docNote = hasExplicitDocumentNote
+    ? (isExplicitDocumentNote(kept[0]) ? undefined : before.findLast(isExplicitDocumentNote))
+    : (isDocumentAttributionNote(kept[0]) ? undefined : before.findLast(isDocumentAttributionNote))
   return [OMITTED_HISTORY_NOTE, ...(docNote ? [docNote] : []), ...kept]
 }
 
@@ -391,13 +408,30 @@ function maxOutputTokens(config: ModelConfig, cap: number): number {
   return Math.max(1, Math.min(config.maxTokens, config.contextTokens - 1, cap))
 }
 
+const STRICT_JSON_FENCE_RE = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i
+
+function parseStrictJsonObject(response: string): Record<string, unknown> | null {
+  const trimmed = response.trim()
+  if (!trimmed) return null
+  const body = STRICT_JSON_FENCE_RE.exec(trimmed)?.[1]?.trim() ?? trimmed
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  return parsed as Record<string, unknown>
+}
+
 /**
- * Parses a single-window Q&A reply: requires strictly `{"answer":"<text>"}` (ignoring null members).
- * Returns `""` for an explicit `{"answer":""}` ("nothing relevant" per `windowAnswerPrompt`), and
- * returns `null` for malformed JSON or any wrong shape so callers fail with `invalid_model_output`.
+ * Parses a single-window Q&A reply strictly with JSON.parse (no jsonrepair): requires strictly
+ * `{"answer":"<text>"}` (ignoring null members). Returns `""` only for a valid `{"answer":""}`
+ * ("nothing relevant" per `windowAnswerPrompt`), and returns `null` for truncated/malformed JSON
+ * or any wrong shape so callers fail with `invalid_model_output`.
  */
-async function windowAnswerOf(response: string): Promise<string | null> {
-  const parsed = await parseJsonObject(response, 'Model returned invalid JSON.').catch(() => null)
+function windowAnswerOf(response: string): string | null {
+  const parsed = parseStrictJsonObject(response)
   if (!parsed) return null
   const reply = Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== null))
   if (Object.keys(reply).length !== 1 || typeof reply.answer !== 'string') return null
@@ -437,6 +471,20 @@ export class SchemaAssistant {
       throw Error('connection_changed')
     }
     return { target, config }
+  }
+
+  private verifySameConfigForRetry(
+    role: 'schema' | 'chat',
+    expectedTargetId: string,
+    original: ModelConfig,
+    signal?: AbortSignal,
+  ): BeforeRetry {
+    return async () => {
+      const { config: fresh } = await this.loadVerifiedConfig(role, expectedTargetId, signal)
+      if (!sameModelConfig(fresh, original)) {
+        throw Error('connection_changed')
+      }
+    }
   }
 
   private async callJson(
@@ -481,7 +529,10 @@ export class SchemaAssistant {
       `${guidance}\n\nSource document:\n${windowText}`,
       4096,
       signal,
-      async () => { await resolveConfig() },
+      async () => {
+        const fresh = await resolveConfig()
+        if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
+      },
     )
     const output = await parseSchemaEditOutput(raw)
     if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
@@ -517,7 +568,10 @@ export class SchemaAssistant {
     question: SchemaChatQuestion,
     signal?: AbortSignal,
   ): Promise<string | null> {
-    const verifyRetry: BeforeRetry = async () => { await resolveConfig() }
+    const verifyRetry = (original: ModelConfig): BeforeRetry => async () => {
+      const fresh = await resolveConfig()
+      if (!sameModelConfig(fresh, original)) throw Error('connection_changed')
+    }
     if (!source) {
       const config = await resolveConfig()
       const raw = await this.callJson(
@@ -527,7 +581,7 @@ export class SchemaAssistant {
         `${answerPrompt(question)}\n\nSource document:\n${NO_SOURCE}`,
         4096,
         signal,
-        verifyRetry,
+        verifyRetry(config),
       )
       return answerOf(raw)
     }
@@ -541,7 +595,7 @@ export class SchemaAssistant {
         `${answerPrompt(question)}\n\nSource document:\n${source.markdown}`,
         4096,
         signal,
-        verifyRetry,
+        verifyRetry(config),
       )
       return answerOf(raw)
     }
@@ -560,9 +614,9 @@ export class SchemaAssistant {
         `${prompt}\n\nSource document:\n${windows[i]!}`,
         2048,
         signal,
-        verifyRetry,
+        verifyRetry(config),
       )
-      const partial = await windowAnswerOf(raw)
+      const partial = windowAnswerOf(raw)
       if (partial === null) throw Error('invalid_model_output')
       partials.push(partial)
     }
@@ -575,7 +629,7 @@ export class SchemaAssistant {
       `${combineWindowAnswersPrompt(question)}\n\nWindow answers:\n${formatWindowAnswers(partials)}`,
       4096,
       signal,
-      verifyRetry,
+      verifyRetry(combineConfig),
     )
     const combined = await answerOf(combinedRaw)
     if (combined === null) throw Error('invalid_model_output')
@@ -724,7 +778,7 @@ export class SchemaAssistant {
         config,
         { message, history, offer, where },
         signal,
-        async () => { await this.loadVerifiedConfig('chat', target.id, signal) },
+        this.verifySameConfigForRetry('chat', target.id, config, signal),
       )
       if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
         return { kind: 'instruction' }
@@ -825,7 +879,7 @@ export class SchemaAssistant {
           chatConfig,
           question,
           signal,
-          async () => { await this.loadVerifiedConfig('chat', chatTarget.id, signal) },
+          this.verifySameConfigForRetry('chat', chatTarget.id, chatConfig, signal),
         )
         if (intent === 'none') return { status: 'declined' }
         if (intent === 'generate' || intent === 'extract' || intent === 'confirm') {
@@ -874,7 +928,7 @@ export class SchemaAssistant {
           `${guidance}\n\nSource document:\n${sourceText}`,
           4096,
           signal,
-          async () => { await this.loadVerifiedConfig('schema', verifiedSchemaId, signal) },
+          this.verifySameConfigForRetry('schema', verifiedSchemaId, schemaConfig, signal),
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -936,7 +990,7 @@ export class SchemaAssistant {
         `${guidance}\n\nSource document:\n${sourceText}`,
         4096,
         signal,
-        async () => { await this.loadVerifiedConfig('chat', target.id, signal) },
+        this.verifySameConfigForRetry('chat', target.id, config, signal),
       )
       return await correctionProposalOf(raw, loaded, table, instruction)
     } catch (error) {

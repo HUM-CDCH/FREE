@@ -1103,8 +1103,15 @@ test('SchemaAssistant screens template contents (field notes, recordDescription)
 test('multi-window Q&A throws invalid_model_output on malformed window reply while allowing valid empty answer', async () => {
   const longDoc = Array.from({ length: 24 }, (_, i) => `Section ${i}: ${'m'.repeat(2500)}`).join('\n\n')
 
-  // 1. Malformed JSON, wrong shape, or extra properties on any window MUST reject with invalid_model_output (no silent drop).
-  for (const badWindow of ['not-json', '{"wrong":1}', '{"answer":"ok","extra":1}', '{"answer":42}']) {
+  // 1. Malformed/truncated JSON, wrong shape, or extra properties on any window MUST reject with invalid_model_output (no jsonrepair / silent drop).
+  for (const badWindow of [
+    '{"answer":"',
+    '```json\n{"answer":"cut',
+    'not-json',
+    '{"wrong":1}',
+    '{"answer":"ok","extra":1}',
+    '{"answer":42}',
+  ]) {
     const { assistant, seen } = harness({
       docs: { [SOURCE_A]: { markdown: longDoc } },
       replies: [
@@ -1126,12 +1133,12 @@ test('multi-window Q&A throws invalid_model_output on malformed window reply whi
     assert.equal(seen.length, 2, `bad window reply ${badWindow} must abort before window 2 and synthesis`)
   }
 
-  // 2. Explicit {"answer":""} ("nothing relevant" per windowAnswerPrompt) remains valid and formats as (nothing relevant).
+  // 2. Explicit {"answer":""} (raw or cleanly fenced) remains valid and formats as (nothing relevant).
   const okHarness = harness({
     docs: { [SOURCE_A]: { markdown: longDoc } },
     replies: [
       '{"intent":"question","focus":null}',
-      '{"answer":""}',
+      '```json\n{"answer":""}\n```',
       '{"answer":"Part 2 has 5 entries."}',
       '{"answer":"5 entries in total."}',
     ],
@@ -1194,5 +1201,100 @@ test('SchemaAssistant aborts HTTP 400/422 fallback retry immediately if connecti
     (err: Error) => err.message === 'connection_missing' || err.message === 'connection_changed',
   )
   assert.equal(fetchCount, 1, 'transport MUST NOT send a fallback retry after connection is forgotten')
+  resetTransportCapabilityCaches()
+})
+
+test('boundChatHistory restores the last document-turn note across intervening workflow-step notes', () => {
+  const docNote = { role: 'note' as const, text: 'The researcher turned to the Source Document “parish-1850.pdf”.' }
+  const stepNote = { role: 'note' as const, text: 'The researcher chose “Catalog” at the step “Record scope”.' }
+
+  // 1. Step note after doc note before cutoff MUST NOT replace doc note attribution.
+  const h1 = [
+    docNote,
+    stepNote,
+    ...Array.from({ length: 205 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `turn-${i}`,
+    })),
+  ]
+  const b1 = boundChatHistory(h1)
+  assert.match(b1[0]!.text, /Earlier messages are left out/)
+  assert.deepEqual(b1[1], docNote)
+  assert.equal(b1[2]!.text, 'turn-5')
+
+  // 2. When the first retained entry is itself a workflow-step note, doc note MUST still be prepended before it.
+  const h2 = [
+    docNote,
+    stepNote,
+    ...Array.from({ length: 199 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `msg-${i}`,
+    })),
+  ]
+  const b2 = boundChatHistory(h2)
+  assert.match(b2[0]!.text, /Earlier messages are left out/)
+  assert.deepEqual(b2[1], docNote)
+  assert.deepEqual(b2[2], stepNote)
+  assert.equal(b2.length, 202)
+
+  // 3. When the first retained entry is itself a document-turn note, do not duplicate an older document note.
+  const docNote2 = { role: 'note' as const, text: 'The researcher turned to the Source Document “parish-1860.pdf”.' }
+  const h3 = [
+    docNote,
+    stepNote,
+    docNote2,
+    ...Array.from({ length: 199 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `later-${i}`,
+    })),
+  ]
+  const b3 = boundChatHistory(h3)
+  assert.match(b3[0]!.text, /Earlier messages are left out/)
+  assert.deepEqual(b3[1], docNote2)
+  assert.equal(b3.length, 201)
+})
+
+test('SchemaAssistant aborts HTTP 400/422 fallback retry with connection_changed when remembered credential rotates mid-request', async (t) => {
+  const { resetTransportCapabilityCaches } = await import('../src/transport.ts')
+  resetTransportCapabilityCaches()
+
+  const chatTarget: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'mid-retry-rotate-model',
+    baseUrl: 'http://127.0.0.1:18085/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'remembered',
+  }
+  let currentKey = 'sk-original-key-111'
+  let fetchCount = 0
+
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCount++
+    // Rotate credential in OS keychain while attempt 1 is in flight (same connection ID!).
+    currentKey = 'sk-rotated-key-222'
+    return new Response(
+      JSON.stringify({ error: { message: 'Unknown parameter: chat_template_kwargs' } }),
+      { status: 422 },
+    )
+  })
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Confidential' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: () => chatTarget,
+    loadConnection: async (target) => makeConfig(target, currentKey),
+  })
+
+  await assert.rejects(
+    assistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'Hello?',
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(fetchCount, 1, 'transport MUST NOT retry with obsolete rotated credential')
   resetTransportCapabilityCaches()
 })

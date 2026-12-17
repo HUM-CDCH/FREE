@@ -1771,4 +1771,58 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     expect(controller.snapshot().recordScope).toBe('records')
     controller.dispose()
   })
+
+  it('regeneration preserves a later durable recordScope change instead of restoring stale pre-init pendingRecordScope (Round 5 HIGH #1)', async () => {
+    let nextRev = 1
+    const appended: Array<{ definition: SchemaDefinition; recordScope: string | null | undefined }> = []
+    let currentScope: 'document' | 'records' | null = null
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: null,
+      debounceMs: 0,
+      initialize: async (def, _signal, _coverage, recordScope) => {
+        currentScope = recordScope ?? null
+        return {
+          ...revision(nextRev++, 'initial_field'),
+          ...def,
+          recordScope: currentScope,
+        }
+      },
+      append: async (_schema, _expected, def, _coverage, recordScope) => {
+        appended.push({ definition: def, recordScope })
+        if (recordScope !== undefined) currentScope = recordScope
+        return {
+          ...revision(nextRev++, 'updated_field'),
+          ...def,
+          recordScope: currentScope,
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => revision(1, 'initial_field'),
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: null,
+    })
+
+    // 1. Choose Article ('document') before first generation.
+    controller.setRecordScope('document')
+    expect(controller.snapshot().recordScope).toBe('document')
+
+    // 2. Generate the first template -> saved with 'document', pendingRecordScope cleared.
+    await controller.generate(async () => ({ _description: 'Article', title: 'string' }))
+    expect(controller.snapshot().recordScope).toBe('document')
+
+    // 3. Switch to Catalog ('records') and flush save.
+    controller.setRecordScope('records')
+    await controller.flush()
+    expect(controller.snapshot().recordScope).toBe('records')
+    expect(appended.at(-1)?.recordScope).toBe('records')
+
+    // 4. Regenerate the existing template -> MUST keep 'records' (never override with stale 'document').
+    await controller.generate(async () => ({ _description: 'Catalog entries', entry_name: 'string' }))
+    expect(appended.at(-1)?.recordScope).toBeUndefined()
+    expect(controller.snapshot().recordScope).toBe('records')
+    expect(controller.snapshot().draft?.schemaNodes.map((n) => n.name)).toEqual(['entry_name'])
+    controller.dispose()
+  })
 })

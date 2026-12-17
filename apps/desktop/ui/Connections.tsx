@@ -1099,6 +1099,8 @@ export function NewConnection({
     if (password.current) password.current.value = ''
     if (remember.current) remember.current.checked = false
     keyTargetUrlRef.current = ''
+    httpModelsGenRef.current += 1
+    setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))
   }
   function handleBaseUrlChange() {
     resetEndpointCredentialsAndModels({
@@ -1373,11 +1375,11 @@ export function NewConnection({
 
   async function loadHttpModels() {
     if (provider === 'codex-cli') return
-    const generation = ++httpModelsGenRef.current
-    const editGenAtStart = httpModelEditGenRef.current
     const baseUrl = provider === 'openai-compatible' ? baseUrlInput.current?.value.trim() : undefined
     const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
     if (!apiKey && password.current?.value) clear()
+    const generation = ++httpModelsGenRef.current
+    const editGenAtStart = httpModelEditGenRef.current
     setHttpModels({ phase: 'loading' })
     const { state, model } = await fetchHttpModels(
       call,

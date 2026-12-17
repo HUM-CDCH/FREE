@@ -403,25 +403,68 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   })
 
   const prevRevisionRef = useRef(scope.initialRevision)
+  const deferredRevisionRef = useRef<DesktopSchemaScope['initialRevision']>(null)
+  const allowSchemaSwitchRef = useRef(scope.allowSchemaSwitch ?? true)
+  allowSchemaSwitchRef.current = scope.allowSchemaSwitch ?? true
+
   useEffect(() => {
     const prev = prevRevisionRef.current
     const next = scope.initialRevision
-    prevRevisionRef.current = next
+    const allowSwitch = scope.allowSchemaSwitch ?? true
     if (next === null) {
-      if (prev !== null) controller.reconcileServerState(null)
+      deferredRevisionRef.current = null
+      if (prev !== null) {
+        const outcome = controller.reconcileServerState(null)
+        if (outcome !== 'noop' || controller.snapshot().extractionSchemaId === null) {
+          prevRevisionRef.current = null
+        }
+      }
       return
     }
+    const alreadyDeferred = deferredRevisionRef.current?.schemaRevisionId === next.schemaRevisionId
+      && deferredRevisionRef.current?.extractionSchemaId === next.extractionSchemaId
     if (
       prev === null ||
+      alreadyDeferred ||
       prev.extractionSchemaId !== next.extractionSchemaId ||
       prev.schemaRevisionId !== next.schemaRevisionId ||
       prev.revisionNumber !== next.revisionNumber ||
       prev.stabilisedAt !== next.stabilisedAt ||
       prev.name !== next.name
     ) {
-      controller.reconcileServerState(next, { allowSchemaSwitch: scope.allowSchemaSwitch ?? true })
+      const outcome = controller.reconcileServerState(next, { allowSchemaSwitch: allowSwitch })
+      const snap = controller.snapshot()
+      // Never mark a refused/deferred template switch as observed; retry once the active editor finishes saving.
+      if (allowSwitch && outcome === 'noop' && snap.extractionSchemaId !== next.extractionSchemaId) {
+        deferredRevisionRef.current = next
+        return
+      }
+      deferredRevisionRef.current = null
+      prevRevisionRef.current = next
     }
   }, [controller, scope.allowSchemaSwitch, scope.initialRevision])
+
+  useEffect(() => {
+    return controller.subscribe(() => {
+      const deferred = deferredRevisionRef.current
+      if (!deferred || !allowSchemaSwitchRef.current) return
+      const snap = controller.snapshot()
+      if (
+        snap.extractionSchemaId === deferred.extractionSchemaId
+        || snap.input !== null
+        || snap.generating
+        || snap.creatingFromRevisionId !== null
+        || snap.save?.status !== 'saved'
+      ) {
+        return
+      }
+      const outcome = controller.reconcileServerState(deferred, { allowSchemaSwitch: true })
+      if (outcome !== 'noop' || controller.snapshot().extractionSchemaId === deferred.extractionSchemaId) {
+        deferredRevisionRef.current = null
+        prevRevisionRef.current = deferred
+      }
+    })
+  }, [controller])
 
   useEffect(() => {
     if (!scope.extractionSchemaId || scope.initialRevision !== null) return

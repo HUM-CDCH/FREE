@@ -70,13 +70,15 @@ const promptOnlyCache = new Set<string>()
 const CONTEXT_LENGTH_RE =
   /(?:context[_ ]length(?:_exceeded)?|maximum\s+context|max(?:imum)?\s+(?:context|input|prompt|sequence)\s+(?:length|size|tokens?)|too\s+many\s+(?:input\s+|prompt\s+)?tokens|exceeds?\s+(?:the\s+)?(?:model'?s\s+)?(?:max(?:imum)?\s+)?(?:context|token)|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|token\s+limit\s+exceeded)/i
 const SCHEMA_VALIDATION_ERROR_RE =
-  /(?:invalid_json_schema|invalid\s+(?:json\s+)?schema|additionalProperties|required\s+array|grammar\s+compil|schema\s+(?:validation|is\s+invalid|too\s+(?:complex|large|deep))|nesting\s+depth|property\s+count|must\s+have\s+['"]?(?:type|properties|required|additionalProperties)['"]?)/i
+  /(?:invalid_json_schema|invalid\s+(?:json\s+)?schema|unsupported\s+(?:schema\s+)?keyword|keyword\s+['"]?(?:pattern|format|oneOf|anyOf|allOf|not|if|then|else|prefixItems|minItems|maxItems|minimum|maximum|multipleOf|minLength|maxLength|uniqueItems|\$defs|definitions|const|additionalProperties)['"]?\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+allowed|not\s+permitted)|['"](?:pattern|format|oneOf|anyOf|allOf|not|if|then|else|prefixItems|minItems|maxItems|minimum|maximum|multipleOf|minLength|maxLength|uniqueItems|\$defs|definitions|const|additionalProperties|required\s+array)['"]\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+allowed|not\s+permitted|must\s+be)|\b(?:pattern|oneOf|anyOf|allOf|prefixItems|minItems|maxItems|minLength|maxLength|uniqueItems|multipleOf|\$defs|additionalProperties|required\s+array)\b\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+allowed|not\s+permitted|must\s+be)|additionalProperties|required\s+array|grammar\s+compil|schema\s+(?:validation|is\s+invalid|too\s+(?:complex|large|deep))|nesting\s+depth|property\s+count|must\s+have\s+['"]?(?:type|properties|required|additionalProperties)['"]?)/i
+const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
+  /^(?:body\.)?(?:response_format(?:\.(?:type|json_schema))?|guided_json|grammar)$/i
+const NESTED_SCHEMA_PATH_RE =
+  /\bresponse_format\.json_schema\.schema\b|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties)\b|\b(?:properties|items|prefixItems|\$defs|definitions)\./i
 const EXTRA_KWARGS_NAME_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b/i
 const EXTRA_KWARGS_PARAM_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b(?!["']?\s*:)/i
 const EXTRA_KWARGS_REFUSAL_RE =
   /(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted|additional\s+properties|unrecognized|unknown\s+(?:field|parameter|property|argument|key|option)|unsupported\s+(?:field|parameter|property|argument|key|option|value)|not\s+(?:permitted|allowed|supported|recognized)|unexpected\s+(?:field|parameter|keyword|argument)|invalid\s+(?:field|parameter|property|argument))/i
-const STRUCTURED_OUTPUT_NAME_RE =
-  /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b/i
 const STRUCTURED_OUTPUT_PARAM_RE =
   /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
 const STRUCTURED_OUTPUT_REFUSAL_RE =
@@ -114,11 +116,13 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
       }
       if (items.some(i => {
         const meta = `${i.type} ${stripEchoedRequestPayload(i.msg)}`
-        if (SCHEMA_VALIDATION_ERROR_RE.test(meta)) return false
-        return (
-          (STRUCTURED_OUTPUT_NAME_RE.test(i.loc) || STRUCTURED_OUTPUT_PARAM_RE.test(meta)) &&
-          STRUCTURED_OUTPUT_REFUSAL_RE.test(meta)
-        )
+        if (NESTED_SCHEMA_PATH_RE.test(i.loc) || NESTED_SCHEMA_PATH_RE.test(meta) || SCHEMA_VALIDATION_ERROR_RE.test(meta)) {
+          return false
+        }
+        const targetsTopLevel = i.loc
+          ? TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(i.loc)
+          : STRUCTURED_OUTPUT_PARAM_RE.test(meta)
+        return targetsTopLevel && STRUCTURED_OUTPUT_REFUSAL_RE.test(meta)
       })) {
         return 'structured_output'
       }
@@ -126,7 +130,8 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
     }
 
     // Standard JSON error payloads (OpenAI, vLLM, llama.cpp, Ollama, LiteLLM): inspect error metadata only,
-    // never echoed `request` / `input` / `body` / `payload` fields.
+    // never echoed `request` / `input` / `body` / `payload` fields. Keep `param` separate from message text so
+    // nested schema paths like `response_format.json_schema.schema.properties.name.pattern` cannot spoof top-level refusal.
     const parts: string[] = []
     let param = ''
     if (typeof obj.error === 'string') {
@@ -138,7 +143,6 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
       }
       if (typeof err.param === 'string') {
         param = err.param
-        parts.push(err.param)
       }
     }
     if (typeof obj.message === 'string') parts.push(obj.message)
@@ -146,7 +150,7 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
     if (typeof obj.code === 'string') parts.push(obj.code)
 
     const rawText = parts.join(' ')
-    if (!rawText) return null
+    if (!rawText && !param) return null
     if (CONTEXT_LENGTH_RE.test(rawText)) return 'context_exceeded'
     const sanitized = stripEchoedRequestPayload(rawText)
     if (
@@ -156,8 +160,10 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
       return 'extra_kwargs'
     }
     if (
+      !NESTED_SCHEMA_PATH_RE.test(param) &&
+      !NESTED_SCHEMA_PATH_RE.test(sanitized) &&
       !SCHEMA_VALIDATION_ERROR_RE.test(sanitized) &&
-      ((param && STRUCTURED_OUTPUT_NAME_RE.test(param)) || STRUCTURED_OUTPUT_PARAM_RE.test(sanitized)) &&
+      (param ? TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(param) : STRUCTURED_OUTPUT_PARAM_RE.test(sanitized)) &&
       STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)
     ) {
       return 'structured_output'
@@ -173,6 +179,7 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
     return 'extra_kwargs'
   }
   if (
+    !NESTED_SCHEMA_PATH_RE.test(sanitized) &&
     !SCHEMA_VALIDATION_ERROR_RE.test(sanitized) &&
     STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) &&
     STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)

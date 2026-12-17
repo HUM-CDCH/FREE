@@ -209,12 +209,26 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const [ticked, setTicked] = useState<{ key: string; ids: ReadonlySet<string> } | null>(null)
   const picked = step?.picker ? (ticked?.key === step.key ? ticked.ids : new Set(step.picker.initial)) : null
 
+  // Track when a message is sent from a dismissed Change results card so an ordinary non-confirming reply
+  // settles and discards the stranded proposal instead of leaving Clear disabled or stale overlays behind.
+  const [dismissedCorrectionSend, setDismissedCorrectionSend] = useState<string | null>(null)
+  const settleDismissedCorrection = useEffectEvent((key: string) => {
+    setDismissedCorrectionSend(null)
+    if (correcting?.key === key && dismissed.has(key)) {
+      corrections?.discard()
+    }
+  })
+  useEffect(() => {
+    if (!dismissedCorrectionSend) return
+    if (chat.loading || chat.heard !== null || corrections?.busy === 'saving') return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- settles a dismissed correction proposal once the follow-up reply finishes without confirming it
+    settleDismissedCorrection(dismissedCorrectionSend)
+  }, [dismissedCorrectionSend, chat.loading, chat.heard, corrections?.busy])
+
   // Run again with the current template: the halted Extraction is stopped first, and once it has stopped (and a run may
   // start) the current template runs. Anything else becoming of it drops the request.
-  const restartBlockedReason = run?.restartUnavailableReason !== undefined
-    ? run.restartUnavailableReason
-    : (!run?.available && run?.unavailableReason ? run.unavailableReason : null)
-  const restartBlocked = Boolean(restartBlockedReason || blocker !== null)
+  const restartBlockedReason = run?.restartUnavailableReason ?? blocker?.message ?? null
+  const restartBlocked = restartBlockedReason !== null
   const [restartFor, setRestartFor] = useState<string | null>(null)
   if (
     restartFor !== null
@@ -246,6 +260,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     const said = option.action === 'dismiss' ? text.trim() : ''
     if (said) {
       if (!canSay) return
+      if (card.key.startsWith('correct:')) setDismissedCorrectionSend(card.key)
       sentHere()
       void (preSchema ? chat.ask(said, offer(card)) : chat.send(said, offer(card), where, corrections?.target))
     } else {
@@ -317,8 +332,14 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       'more-documents': () => setMore('adding'),
       upload: () => fileInput?.click(),
       'skip-more': () => setMore('ask'),
-      'save-corrections': () => void corrections?.save(),
-      'discard-corrections': () => corrections?.discard(),
+      'save-corrections': () => {
+        setDismissedCorrectionSend(null)
+        void corrections?.save()
+      },
+      'discard-corrections': () => {
+        setDismissedCorrectionSend(null)
+        corrections?.discard()
+      },
       approve: () => project?.approve(),
       'open-document': () => option.target && project?.open(option.target),
       'open-project': () => project?.openProject(),
@@ -386,7 +407,14 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   }
   // The step goes with the message, as it was before sending set it aside.
   const ask = () => { if (!instructions.draft.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.ask(undefined, offered) }
-  const send = () => { if (!chat.input.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.send(chat.input, offered, where, corrections?.target) }
+  const send = () => {
+    if (!chat.input.trim()) return
+    const offered = offer(step)
+    if (sayInCard && step?.key.startsWith('correct:')) setDismissedCorrectionSend(step.key)
+    sentHere()
+    setAside()
+    void chat.send(chat.input, offered, where, corrections?.target)
+  }
 
   const blocked = !!pending || chat.loading || !!corrections?.busy
   // What is typed in place of a step goes where the composer's message would.
@@ -470,7 +498,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // The whole conversation cleared, once confirmed: not while a reply, edit, or proposal is on its way (ADR 0029).
   const [confirmingClear, setConfirmingClear] = useState(false)
   const clearRef = useRef<HTMLButtonElement>(null)
-  const clearBusy = chat.asking !== null || chat.loading || !!pending || corrections?.busy === 'proposing' || corrections?.busy === 'saving'
+  const activeCorrectionProposal = Boolean(corrections?.pending && correcting && !dismissed.has(correcting.key))
+  const clearBusy = chat.asking !== null || chat.loading || !!pending || activeCorrectionProposal || corrections?.busy === 'proposing' || corrections?.busy === 'saving'
   const clear = !readOnly && (chat.messages.length > 0 || instructions.items.length > 0) && (
     <button ref={clearRef} type="button" disabled={clearBusy} onClick={() => setConfirmingClear(true)}
       title={clearBusy ? 'Clear the conversation once the reply or proposal is settled' : 'Clear the conversation'}

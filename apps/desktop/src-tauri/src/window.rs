@@ -37,6 +37,13 @@ pub(crate) enum QuitFlushDecision {
     AbortAndShow,
 }
 
+pub(crate) struct QuitFlushAttempt {
+    pub(crate) id: String,
+    pub(crate) rx: oneshot::Receiver<bool>,
+    pub(crate) limit: Duration,
+    pub(crate) allow_force: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct QuitFlushCoordinator {
     next_id: AtomicU64,
@@ -45,7 +52,18 @@ pub(crate) struct QuitFlushCoordinator {
 }
 
 impl QuitFlushCoordinator {
-    pub(crate) fn begin(&self) -> (String, oneshot::Receiver<bool>) {
+    pub(crate) fn begin_attempt_at(&self, now: Instant, allow_force_retry: bool) -> QuitFlushAttempt {
+        let allow_force = allow_force_retry
+            && self
+                .last_unacked_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|prev| now.saturating_duration_since(prev) <= FLUSH_FORCE_WINDOW);
+        let limit = if allow_force {
+            FLUSH_BEFORE_QUIT_RETRY_TIMEOUT
+        } else {
+            FLUSH_BEFORE_QUIT_TIMEOUT
+        };
         let seq = self.next_id.fetch_add(1, SeqCst).wrapping_add(1);
         let id = format!("quit-flush-{seq}");
         let (tx, rx) = oneshot::channel();
@@ -53,7 +71,12 @@ impl QuitFlushCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), tx);
-        (id, rx)
+        QuitFlushAttempt {
+            id,
+            rx,
+            limit,
+            allow_force,
+        }
     }
 
     pub(crate) fn ack(&self, id: &str, ok: bool) -> bool {
@@ -75,20 +98,13 @@ impl QuitFlushCoordinator {
             .remove(id);
     }
 
-    pub(crate) fn wait_limit_at(&self, now: Instant) -> Duration {
-        let recent = self
-            .last_unacked_failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|prev| now.saturating_duration_since(prev) <= FLUSH_FORCE_WINDOW);
-        if recent {
-            FLUSH_BEFORE_QUIT_RETRY_TIMEOUT
-        } else {
-            FLUSH_BEFORE_QUIT_TIMEOUT
-        }
-    }
-
-    pub(crate) fn resolve_outcome(&self, outcome: QuitFlushOutcome, now: Instant) -> QuitFlushDecision {
+    pub(crate) fn resolve_outcome(
+        &self,
+        outcome: QuitFlushOutcome,
+        allow_force: bool,
+        record_force_window: bool,
+        finished_at: Instant,
+    ) -> QuitFlushDecision {
         let mut last_failure = self
             .last_unacked_failure
             .lock()
@@ -104,13 +120,13 @@ impl QuitFlushCoordinator {
                 QuitFlushDecision::AbortAndShow
             }
             QuitFlushOutcome::TimedOut | QuitFlushOutcome::EmitFailed => {
-                let within_force = last_failure
-                    .is_some_and(|prev| now.saturating_duration_since(prev) <= FLUSH_FORCE_WINDOW);
-                if within_force {
+                if allow_force {
                     *last_failure = None;
                     QuitFlushDecision::Proceed
                 } else {
-                    *last_failure = Some(now);
+                    if record_force_window {
+                        *last_failure = Some(finished_at);
+                    }
                     QuitFlushDecision::AbortAndShow
                 }
             }
@@ -407,6 +423,21 @@ async fn apply_with_timeout(
     }
 }
 
+#[cfg(test)]
+async fn apply_with_flush(
+    phase: &AtomicU8,
+    bridge: &Bridge,
+    limit: Duration,
+    flush: impl std::future::Future<Output = QuitFlushDecision>,
+    confirm: impl FnOnce() -> bool,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if flush.await != QuitFlushDecision::Proceed {
+        return Err("cancelled".into());
+    }
+    apply_with_timeout(phase, bridge, limit, confirm, install).await
+}
+
 pub async fn upgrade(app: &AppHandle, expected: &str) -> Result<(), String> {
     let state = app.state::<WindowState>();
     if state.phase.load(SeqCst) != OPEN {
@@ -419,6 +450,9 @@ pub async fn upgrade(app: &AppHandle, expected: &str) -> Result<(), String> {
         .try_acquire_owned()
         .map_err(|_| "update_busy")?;
     let (release, bytes) = crate::update::download(app, expected).await?;
+    if flush_before_quit(app, false).await != QuitFlushDecision::Proceed {
+        return Err("cancelled".into());
+    }
     let app = app.clone();
     async_runtime::spawn_blocking(move || {
         let _slot = slot;
@@ -461,46 +495,53 @@ impl Drop for FlagReset<'_> {
     }
 }
 
-async fn flush_before_quit(app: &AppHandle) -> bool {
+async fn flush_before_quit(app: &AppHandle, allow_force_retry: bool) -> QuitFlushDecision {
     let state = app.state::<WindowState>();
     if state.phase.load(SeqCst) != OPEN {
-        return true;
+        return QuitFlushDecision::Proceed;
     }
     if state
         .flushing
         .compare_exchange(false, true, SeqCst, SeqCst)
         .is_err()
     {
-        return false;
+        return QuitFlushDecision::AbortAndShow;
     }
     let _reset = FlagReset(&state.flushing);
     let Some(window) = app.get_webview_window("main") else {
-        return true;
+        return QuitFlushDecision::Proceed;
     };
-    let limit = state.quit_flush.wait_limit_at(Instant::now());
-    let (id, rx) = state.quit_flush.begin();
+    let attempt = state
+        .quit_flush
+        .begin_attempt_at(Instant::now(), allow_force_retry);
     let outcome = if window
-        .emit(FLUSH_BEFORE_QUIT_EVENT, serde_json::json!({ "id": id }))
+        .emit(FLUSH_BEFORE_QUIT_EVENT, serde_json::json!({ "id": attempt.id }))
         .is_err()
     {
-        state.quit_flush.cancel(&id);
+        state.quit_flush.cancel(&attempt.id);
         QuitFlushOutcome::EmitFailed
     } else {
-        state.quit_flush.wait_with_timeout(&id, rx, limit).await
+        state
+            .quit_flush
+            .wait_with_timeout(&attempt.id, attempt.rx, attempt.limit)
+            .await
     };
-    match state.quit_flush.resolve_outcome(outcome, Instant::now()) {
-        QuitFlushDecision::Proceed => true,
-        QuitFlushDecision::AbortAndShow => {
-            show(app);
-            false
-        }
+    let decision = state.quit_flush.resolve_outcome(
+        outcome,
+        attempt.allow_force,
+        allow_force_retry,
+        Instant::now(),
+    );
+    if decision == QuitFlushDecision::AbortAndShow {
+        show(app);
     }
+    decision
 }
 
 pub fn request_exit(app: &AppHandle) {
     let app = app.clone();
     async_runtime::spawn(async move {
-        if flush_before_quit(&app).await {
+        if flush_before_quit(&app, true).await == QuitFlushDecision::Proceed {
             let _ = exit(&app).await;
         }
     });
