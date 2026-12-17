@@ -369,9 +369,10 @@ test('preferences, wizardNeeded logic, batch downloadWeights, verifyWeights, del
   const preparation = new Preparation(modelDir, async () => {})
   const { call, file, weightCalls, q } = start(t, undefined, preparation)
 
-  // Granite installed and Surya absent -> default ocrModel is granite_docling_v2_2b, wizardNeeded is true
+  // Granite installed and Surya absent -> default ocrModel is granite_docling_v2_2b, ocrModelChosen is false, wizardNeeded is true
   let st = await call('state')
   assert.equal(st.preferences.ocrModel, 'granite_docling_v2_2b')
+  assert.equal(st.preferences.ocrModelChosen, false)
   assert.equal(st.preferences.wizardNeeded, true)
   assert.equal(st.modelInventory.find((i) => i.kind === 'ocr').installed, true)
   assert.equal(st.modelInventory.find((i) => i.kind === 'surya').installed, false)
@@ -382,11 +383,13 @@ test('preferences, wizardNeeded logic, batch downloadWeights, verifyWeights, del
   assert.deepEqual(updated, {
     setupWizard: { completed: true, skipped: false },
     ocrModel: 'surya',
+    ocrModelChosen: true,
     wizardNeeded: false,
   })
   // Nullish ocrModel preserves saved preference
   const kept = await call('setPreferences', { setupWizard: { skipped: true }, ocrModel: null })
   assert.equal(kept.ocrModel, 'surya')
+  assert.equal(kept.ocrModelChosen, true)
 
   await call('weights', { ocr: true })
   await call('weights', { ocr: true, ocrModel: null })

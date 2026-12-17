@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Button, ModalDialog, Panel, Pill } from '../../studio/src/ui'
 import type { Spec } from '../src/connections.ts'
+import { recommend, type HardwareAdvice } from '../src/hardware.ts'
 import { OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
@@ -56,16 +57,31 @@ export function isKindInstalled(inventory: readonly ComponentInventory[], kind: 
 export function initialWizardSelection(
   inventory: readonly ComponentInventory[],
   preferredOcr?: OcrModel,
+  advice?: HardwareAdvice | null,
 ): WizardSelection {
   const layoutInstalled = isKindInstalled(inventory, 'layout')
   const suryaInstalled = isKindInstalled(inventory, 'surya')
   const ocrInstalled = isKindInstalled(inventory, 'ocr')
+  const cudaOffered = inventory.some(item => item.kind === 'cuda')
+  const cudaInstalled = isKindInstalled(inventory, 'cuda')
   return {
     layout: !layoutInstalled,
     surya: !suryaInstalled && !ocrInstalled,
     ocr: ocrInstalled || preferredOcr === 'granite_docling_v2_2b',
-    cuda: false,
+    cuda: !cudaInstalled && cudaOffered && !!advice?.cuda.preselect,
   }
+}
+
+export function applyLateHardwareAdvice(
+  selected: WizardSelection,
+  touched: Partial<Record<ComponentKind, boolean>>,
+  inventory: readonly ComponentInventory[],
+  advice: HardwareAdvice | null | undefined,
+): WizardSelection {
+  if (!advice?.cuda.preselect || touched.cuda) return selected
+  if (!inventory.some(item => item.kind === 'cuda') || isKindInstalled(inventory, 'cuda')) return selected
+  if (selected.cuda) return selected
+  return { ...selected, cuda: true }
 }
 
 export function showWizardOcrSelector(
@@ -217,9 +233,15 @@ export default function SetupWizard({
   initialModel,
   initialAuth,
 }: SetupWizardProps) {
-  const { data, busy, error, notice, work } = useSession()
+  const { data, busy, error, notice, work, hardware, hardwareLoading } = useSession()
   const { preparation, cuda, preferences, connections } = data
   const inventory = data.modelInventory.length ? data.modelInventory : fallbackInventory(cuda)
+  const advice = recommend(hardware, {
+    cudaOffered: inventory.some(item => item.kind === 'cuda'),
+    inventory,
+    preferences,
+  })
+  const idPrefix = useId()
 
   const [step, setStep] = useState<WizardStep>(
     initialStep ?? (preparation?.state === 'downloading' ? 'progress' : 'account'),
@@ -232,10 +254,16 @@ export default function SetupWizard({
       stepHeadingRef.current?.focus()
     }
   }, [step])
+  const [touched, setTouched] = useState<Partial<Record<ComponentKind, boolean>>>(() => ({
+    ...(initialSelected?.cuda !== undefined ? { cuda: true } : {}),
+  }))
   const [selected, setSelected] = useState<WizardSelection>(() => ({
-    ...initialWizardSelection(inventory, preferences.ocrModel),
+    ...initialWizardSelection(inventory, preferences.ocrModel, advice),
     ...initialSelected,
   }))
+  useEffect(() => {
+    setSelected(prev => applyLateHardwareAdvice(prev, touched, inventory, advice))
+  }, [advice.cuda.preselect, inventory, touched])
   const [ocrChoice, setOcrChoice] = useState<OcrModel>(initialOcrModel ?? preferences.ocrModel)
   const [submittedItems, setSubmittedItems] = useState<DownloadItem[]>([])
   const [pendingRefreshFrom, setPendingRefreshFrom] = useState<WorkspaceState>()
@@ -420,6 +448,18 @@ export default function SetupWizard({
               <p>
                 Choose which local PDF parsing models to download. You can also manage, verify, or remove models later in PDF models.
               </p>
+              {(advice.available || hardwareLoading) && (
+                <div className="space-y-1 rounded-xl border border-line bg-surface-muted p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-ink">This computer</span>
+                    <span className="text-ink-muted">Checked locally only</span>
+                  </div>
+                  <p className="text-ink">
+                    {advice.summaryLine ?? 'Checking local GPU and memory…'}
+                  </p>
+                  {advice.platformNotice && <p>{advice.platformNotice}</p>}
+                </div>
+              )}
               <div className="space-y-2.5">
                 {WIZARD_ORDER.map(kind => {
                   const inv = inventory.find(entry => entry.kind === kind)
@@ -431,31 +471,74 @@ export default function SetupWizard({
                       ? `Partial (${formatBytes(inv.partialBytes)})`
                       : 'Not installed'
                   const statusTone = inv.installed ? 'success' : inv.partialBytes > 0 ? 'stale' : 'neutral'
+                  const fitBadge = kind === 'surya'
+                    ? advice.models.surya.badge
+                    : kind === 'ocr'
+                      ? advice.models.ocr.badge
+                      : kind === 'cuda'
+                        ? advice.cuda.badge
+                        : null
+                  const checkboxId = `${idPrefix}-${kind}`
                   return (
-                    <label
+                    <div
                       key={kind}
-                      className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-3 hover:border-line-strong"
+                      className="rounded-xl border border-line bg-surface p-3 hover:border-line-strong"
                     >
-                      <input
-                        type="checkbox"
-                        className="mt-1 accent-accent"
-                        checked={selected[kind]}
-                        disabled={!!busy}
-                        onChange={event => setSelected(prev => ({ ...prev, [kind]: event.target.checked }))}
-                      />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-secondary font-bold text-ink">{meta.title}</span>
-                          <Pill tone="accent">{meta.role}</Pill>
-                          <Pill>{formatBytes(inv.size)}</Pill>
-                          <Pill tone={statusTone}>{statusLabel}</Pill>
+                      <div className="flex items-start gap-3">
+                        <input
+                          id={checkboxId}
+                          type="checkbox"
+                          className="mt-1 accent-accent"
+                          checked={selected[kind]}
+                          disabled={!!busy}
+                          onChange={event => {
+                            setTouched(prev => ({ ...prev, [kind]: true }))
+                            setSelected(prev => ({ ...prev, [kind]: event.target.checked }))
+                          }}
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <label htmlFor={checkboxId} className="block cursor-pointer space-y-1">
+                            <span className="flex flex-wrap items-center gap-2">
+                              <span className="text-secondary font-bold text-ink">{meta.title}</span>
+                              <Pill tone="accent">{meta.role}</Pill>
+                              <Pill>{formatBytes(inv.size)}</Pill>
+                              <Pill tone={statusTone}>{statusLabel}</Pill>
+                              {fitBadge && <Pill tone={fitBadge.tone}>{fitBadge.label}</Pill>}
+                            </span>
+                            <span className="block">{meta.description}</span>
+                          </label>
+                          {kind === 'cuda' && advice.cuda.note && <p>{advice.cuda.note}</p>}
+                          {inv.expanded && (
+                            <p>Requires {formatBytes(inv.size)} to download and {formatBytes(inv.expanded)} installed.</p>
+                          )}
+                          <details className="pt-1">
+                            <summary className="cursor-pointer font-semibold text-ink hover:text-accent">
+                              Source &amp; version details
+                            </summary>
+                            <dl className="mt-1 space-y-0.5 text-compact">
+                              <div>
+                                <dt className="inline font-semibold text-ink">Repository: </dt>
+                                <dd className="inline font-mono text-ink">{inv.repo}</dd>
+                              </div>
+                              <div>
+                                <dt className="inline font-semibold text-ink">Revision: </dt>
+                                <dd className="inline"><code>{inv.revision}</code></dd>
+                              </div>
+                              <div>
+                                <dt className="inline font-semibold text-ink">Download size: </dt>
+                                <dd className="inline">{formatBytes(inv.size)}</dd>
+                              </div>
+                              {inv.expanded && (
+                                <div>
+                                  <dt className="inline font-semibold text-ink">Installed size: </dt>
+                                  <dd className="inline">{formatBytes(inv.expanded)}</dd>
+                                </div>
+                              )}
+                            </dl>
+                          </details>
                         </div>
-                        <p>{meta.description}</p>
-                        {inv.expanded && (
-                          <p>Requires {formatBytes(inv.size)} to download and {formatBytes(inv.expanded)} installed.</p>
-                        )}
                       </div>
-                    </label>
+                    </div>
                   )
                 })}
               </div>

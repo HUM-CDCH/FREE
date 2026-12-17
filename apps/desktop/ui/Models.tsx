@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { Button, Pill } from '../../studio/src/ui'
-import { OCR_MODEL_LABELS, OCR_MODELS, ocrModelKind, type OcrModel } from '../src/models.ts'
+import { recommend } from '../src/hardware.ts'
+import { OCR_MODEL_LABELS, OCR_MODELS, models, ocrModelKind, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, Status } from '../src/preparation.ts'
+import type { WorkspaceState } from '../src/workspace.ts'
 import { fallbackInventory, formatBytes } from './SetupWizard.tsx'
 import { call } from './native.ts'
 import { useSession } from './session.ts'
@@ -56,6 +58,17 @@ export function ocrEngineOptions(inventory: readonly ComponentInventory[]) {
   })
 }
 
+export function shouldSuggestSuryaFallback(
+  sources: WorkspaceState['sources'],
+  activeOcrModel: OcrModel,
+): boolean {
+  if (activeOcrModel !== 'granite_docling_v2_2b') return false
+  return sources.some(source => {
+    const ocr = source.info.ocr
+    return ocr?.model === models.ocr.repo && (ocr.fallback === 'gpu_oom' || ocr.fallback === 'gpu_low_memory')
+  })
+}
+
 type ModelsProps = {
   onOpenWizard?: () => void
   initialConfirm?: { kind: ComponentKind; revision: string }
@@ -69,9 +82,15 @@ export default function Models({
   initialRemoving,
   initialVerification,
 }: ModelsProps = {}) {
-  const { data, busy, work } = useSession()
+  const { data, busy, work, hardware, hardwareLoading, refreshHardware } = useSession()
   const { preparation, cuda, preferences } = data
   const inventory = data.modelInventory.length ? data.modelInventory : fallbackInventory(cuda)
+  const advice = recommend(hardware, {
+    cudaOffered: inventory.some(item => item.kind === 'cuda'),
+    inventory,
+    preferences,
+  })
+  const suggestSurya = shouldSuggestSuryaFallback(data.sources, preferences.ocrModel)
 
   const [preview, select] = useState<{ kind: ComponentKind; revision: string } | undefined>(initialConfirm)
   const [removing, setRemoving] = useState<ComponentKind | undefined>(initialRemoving)
@@ -98,6 +117,31 @@ export default function Models({
         )}
       </div>
 
+      <section className="space-y-1.5 rounded-xl border border-line bg-surface-muted p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-secondary font-bold text-ink">This computer</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <span>Checked locally only</span>
+            {refreshHardware && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={!!busy || !!hardwareLoading}
+                onClick={() => void refreshHardware()}
+              >
+                Check again
+              </Button>
+            )}
+          </div>
+        </div>
+        <p className="text-ink">
+          {hardwareLoading
+            ? 'Checking local GPU and memory…'
+            : advice.summaryLine ?? 'Hardware details unavailable.'}
+        </p>
+        {advice.platformNotice && <p>{advice.platformNotice}</p>}
+      </section>
+
       <div className="rounded-xl border border-line bg-surface p-3">
         <label className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-semibold text-ink">Active OCR engine</span>
@@ -119,12 +163,37 @@ export default function Models({
             ))}
           </select>
         </label>
+        {suggestSurya && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+            <p className="min-w-0 flex-1">
+              Recent OCR runs fell back to CPU due to limited GPU memory with Granite Docling v2 2B. Surya 2 uses less GPU memory.
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!!busy}
+              onClick={() => void work('Saving OCR engine…', async () => {
+                await call('setPreferences', { ocrModel: 'surya' })
+                return `Active OCR engine set to ${OCR_MODEL_LABELS.surya}.`
+              })}
+            >
+              Switch to Surya 2
+            </Button>
+          </div>
+        )}
       </div>
 
       {ORDER.map(kind => {
         const item = inventory.find(entry => entry.kind === kind)
         if (!item) return null
         const status = componentStatus(item, preparation)
+        const fitBadge = kind === 'surya'
+          ? advice.models.surya.badge
+          : kind === 'ocr'
+            ? advice.models.ocr.badge
+            : kind === 'cuda'
+              ? advice.cuda.badge
+              : null
         const isConfirming = confirm?.kind === kind
         const isRemoving = removing === kind
         const verifyState = verified[kind]
@@ -137,6 +206,7 @@ export default function Models({
               <h3 className="text-secondary font-bold text-ink">{LABELS[kind]}</h3>
               <Pill tone={status.tone}>{status.label}</Pill>
               <Pill>{formatBytes(item.size)}</Pill>
+              {fitBadge && <Pill tone={fitBadge.tone}>{fitBadge.label}</Pill>}
               {!active && !isConfirming && !isRemoving && (
                 <div className="ml-auto flex flex-wrap items-center gap-1.5">
                   {!item.installed && (
@@ -185,6 +255,7 @@ export default function Models({
             </div>
 
             <p>{PURPOSE[kind]}</p>
+            {kind === 'cuda' && advice.cuda.note && <p>{advice.cuda.note}</p>}
             <p className="font-mono text-ink">{item.repo}</p>
             <p>Revision <code>{item.revision}</code></p>
             {item.expanded && (

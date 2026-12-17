@@ -8,6 +8,7 @@ import SetupWizard from './SetupWizard.tsx'
 import Editor from './Editor.tsx'
 import Template from './Template.tsx'
 import type { OcrModel } from '../src/models.ts'
+import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Target } from '../src/connections.ts'
 import { call, onDrop, type Ticket } from './native.ts'
@@ -437,9 +438,42 @@ export default function App() {
   const [wizardDismissed, setWizardDismissed] = useState(false)
   const [column, setColumn] = useState<HTMLDivElement | null>(null)
   const [archive, setArchive] = useState<Status>()
+  const [hardware, setHardware] = useState<HardwareReport | null>(null)
+  const [hardwareLoading, setHardwareLoading] = useState(false)
+  const hardwareFetched = useRef(false)
+  const hardwareMounted = useRef(true)
+  const hardwareSeq = useRef(0)
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
   const lock = useRef(false)
+  useEffect(() => {
+    hardwareMounted.current = true
+    return () => { hardwareMounted.current = false }
+  }, [])
+  const loadHardware = useCallback(async (refresh: boolean) => {
+    const seq = ++hardwareSeq.current
+    setHardwareLoading(true)
+    try {
+      const raw = await call<unknown>('hardware', refresh ? { refresh: true } : {})
+      if (!hardwareMounted.current || hardwareSeq.current !== seq) return
+      const parsed = parseHardwareReport(raw)
+      if (parsed) {
+        setHardware(prev => (!prev || parsed.generation >= prev.generation ? parsed : prev))
+      }
+    } catch {
+      // Hardware probing is advisory only; keep neutral state on failure.
+    } finally {
+      if (hardwareMounted.current && hardwareSeq.current === seq) setHardwareLoading(false)
+    }
+  }, [])
+  const refreshHardware = useCallback(async () => {
+    await loadHardware(true)
+  }, [loadHardware])
+  useEffect(() => {
+    if (!data || hardwareFetched.current) return
+    hardwareFetched.current = true
+    void loadHardware(false)
+  }, [data, loadHardware])
   const work: Work = async (label, operation) => {
     if (lock.current) return false
     lock.current = true
@@ -503,7 +537,7 @@ export default function App() {
       <Button onClick={() => void call('exit').catch(e => setError(explain(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
-  return <Session.Provider value={{ data, busy, error, notice, work, connect }}>
+  return <Session.Provider value={{ data, busy, error, notice, work, connect, hardware, hardwareLoading, refreshHardware }}>
     <div className="contents" inert={!!busy}>
     <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
       data={data} projectId={projectId} sourceId={documentId} onProject={choose} onConfigure={connect}

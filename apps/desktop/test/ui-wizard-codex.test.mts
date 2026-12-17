@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { GIB, recommend, type HardwareReport } from '../src/hardware.ts'
 import { models } from '../src/models.ts'
 import type { ComponentInventory, Status } from '../src/preparation.ts'
 import type { CodexCatalogResult } from '../src/transport.ts'
@@ -40,6 +41,7 @@ const {
 } = await import('../ui/Connections.tsx')
 const {
   default: SetupWizard,
+  applyLateHardwareAdvice,
   fallbackInventory,
   initialWizardSelection,
   isWizardDismissDisabled,
@@ -55,6 +57,7 @@ const {
   componentStatus,
   downloadButtonLabel,
   ocrEngineOptions,
+  shouldSuggestSuryaFallback,
 } = await import('../ui/Models.tsx')
 const { shouldAutoOpenWizard, syncOcrPreference } = await import('../ui/App.tsx')
 const { default: Template } = await import('../ui/Template.tsx')
@@ -97,6 +100,7 @@ function makeWorkspace(overrides: Partial<WorkspaceState> = {}): WorkspaceState 
     preferences: {
       setupWizard: { completed: false, skipped: false },
       ocrModel: 'surya',
+      ocrModelChosen: false,
       wizardNeeded: true,
     },
     roles: { chat: undefined, schema: undefined, extract: undefined },
@@ -106,7 +110,12 @@ function makeWorkspace(overrides: Partial<WorkspaceState> = {}): WorkspaceState 
   }
 }
 
-function renderWithSession(node: React.ReactElement, data: WorkspaceState = makeWorkspace(), busy = '') {
+function renderWithSession(
+  node: React.ReactElement,
+  data: WorkspaceState = makeWorkspace(),
+  busy = '',
+  extra: { hardware?: HardwareReport | null; hardwareLoading?: boolean; refreshHardware?: () => Promise<void> } = {},
+) {
   return renderToStaticMarkup(
     React.createElement(Session.Provider, {
       value: {
@@ -116,6 +125,7 @@ function renderWithSession(node: React.ReactElement, data: WorkspaceState = make
         notice: '',
         work: async () => true,
         connect: () => {},
+        ...extra,
       },
     }, node),
   )
@@ -715,7 +725,7 @@ test('SetupWizard R3: multi-step Easy setup covers Step 1 (Codex, OpenAI, OpenAI
 
   // Reopening wizard when connections already exist shows shared role & saved connections sections and enables Continue.
   const existingWorkspace = makeWorkspace({
-    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', wizardNeeded: false },
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
     connections: [
       {
         id: '11111111-1111-4111-8111-111111111111',
@@ -903,7 +913,7 @@ test('App, Template, and session helpers handle wizard auto-open, OCR preference
   )
   assert.equal(
     shouldAutoOpenWizard(
-      makeWorkspace({ preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', wizardNeeded: false } }),
+      makeWorkspace({ preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false } }),
       { recovery: false, previous: false, restart: false },
       false,
     ),
@@ -944,7 +954,7 @@ test('App, Template, and session helpers handle wizard auto-open, OCR preference
       unavailable: () => false,
     }),
     makeWorkspace({
-      preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', wizardNeeded: false },
+      preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
     }),
   )
   assert.match(templateHtml, /Incomplete pages: 2/)
@@ -953,4 +963,210 @@ test('App, Template, and session helpers handle wizard auto-open, OCR preference
   assert.equal(reprocessArgs.length, 0)
 
   assert.equal(explain(Error('ocr_missing')), 'Download the selected OCR model in PDF models or turn off local OCR.')
+})
+
+test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclosures, AMD/Apple Silicon notices, Models suggestion, and Template fallbacks', () => {
+  const nvidiaReport: HardwareReport = {
+    schema: 1,
+    generation: 1,
+    status: 'ok',
+    platform: 'windows',
+    arch: 'x86_64',
+    memoryBytes: 32 * GIB,
+    unified: false,
+    virtualized: false,
+    adapters: [
+      {
+        vendor: 'nvidia',
+        kind: 'discrete',
+        name: 'NVIDIA GeForce RTX 4070',
+        dedicatedBytes: 12 * GIB,
+        sharedBytes: 16 * GIB,
+        budgetRemainingBytes: 11 * GIB,
+        driver: { name: 'dxgi', version: '32.0.15.7012' },
+        cuda: { driverApiVersion: 13000, computeMajor: 8, computeMinor: 9, driverState: 'available' },
+        rocm: null,
+      },
+    ],
+    issues: [],
+  }
+  const amdReport: HardwareReport = {
+    ...nvidiaReport,
+    adapters: [
+      {
+        vendor: 'amd',
+        kind: 'discrete',
+        name: 'AMD Radeon RX 7800 XT',
+        dedicatedBytes: 16 * GIB,
+        sharedBytes: 16 * GIB,
+        budgetRemainingBytes: 15 * GIB,
+        driver: { name: 'dxgi', version: null },
+        cuda: null,
+        rocm: null,
+      },
+    ],
+  }
+  const macReport: HardwareReport = {
+    schema: 1,
+    generation: 1,
+    status: 'ok',
+    platform: 'macos',
+    arch: 'aarch64',
+    memoryBytes: 24 * GIB,
+    unified: true,
+    virtualized: false,
+    adapters: [
+      {
+        vendor: 'apple',
+        kind: 'unified',
+        name: 'Apple M3 Pro',
+        dedicatedBytes: null,
+        sharedBytes: null,
+        budgetRemainingBytes: null,
+        driver: { name: 'metal', version: null },
+        cuda: null,
+        rocm: null,
+      },
+    ],
+    issues: [],
+  }
+
+  const invWithCuda = makeInventory({ cuda: { installed: false } })
+  const invWithoutCuda = makeInventory()
+  const nvAdvice = recommend(nvidiaReport, { cudaOffered: true })
+  const amdAdvice = recommend(amdReport, { cudaOffered: true })
+
+  // Backward-compatible 2-arg call keeps cuda=false; 3-arg call pre-selects CUDA only when recommended + offered.
+  assert.equal(initialWizardSelection(invWithCuda, 'surya').cuda, false)
+  assert.equal(initialWizardSelection(invWithCuda, 'surya', nvAdvice).cuda, true)
+  assert.equal(initialWizardSelection(invWithCuda, 'surya', nvAdvice).surya, true)
+  assert.equal(initialWizardSelection(invWithCuda, 'surya', nvAdvice).ocr, false)
+  assert.equal(initialWizardSelection(invWithoutCuda, 'surya', nvAdvice).cuda, false)
+  assert.equal(initialWizardSelection(invWithCuda, 'surya', amdAdvice).cuda, false)
+
+  // Installed CUDA or saved Granite preference are never overridden.
+  const installedCuda = makeInventory({ layout: { installed: true }, ocr: { installed: true }, cuda: { installed: true } })
+  const keepInstalled = initialWizardSelection(installedCuda, 'granite_docling_v2_2b', nvAdvice)
+  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, cuda: false })
+
+  // Touched guard: late-arriving hardware pre-selects CUDA ONLY if user did not touch CUDA checkbox.
+  const untouched = applyLateHardwareAdvice({ layout: true, surya: true, ocr: false, cuda: false }, {}, invWithCuda, nvAdvice)
+  assert.equal(untouched.cuda, true)
+  const userUnchecked = applyLateHardwareAdvice(
+    { layout: true, surya: true, ocr: false, cuda: false },
+    { cuda: true },
+    invWithCuda,
+    nvAdvice,
+  )
+  assert.equal(userUnchecked.cuda, false)
+
+  // SetupWizard Step 2 renders This computer, disclosures (repo/revision/expanded), fit badges, and AMD/Apple notices.
+  const wizNvidia = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'select' }),
+    makeWorkspace({
+      modelInventory: invWithCuda,
+      cuda: { repo: 'free/cuda-runtime', revision: 'a'.repeat(40), size: 100_000_000, expanded: 250_000_000, installed: false },
+    }),
+    '',
+    { hardware: nvidiaReport },
+  )
+  assert.match(wizNvidia, /This computer/)
+  assert.match(wizNvidia, /Checked locally only/)
+  assert.match(wizNvidia, /NVIDIA GeForce RTX 4070 \(12 GiB\) · 32 GiB RAM/)
+  assert.match(wizNvidia, /Fits this GPU/)
+  assert.match(wizNvidia, /Source &amp; version details/)
+  assert.match(wizNvidia, /datalab-to\/surya-ocr-2/)
+  assert.match(wizNvidia, new RegExp(models.surya.revision))
+  assert.match(wizNvidia, /free\/cuda-runtime/)
+  assert.match(wizNvidia, /Installed size:/)
+
+  const wizAmd = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'select' }),
+    makeWorkspace({ modelInventory: invWithCuda }),
+    '',
+    { hardware: amdReport },
+  )
+  assert.match(wizAmd, /AMD GPU detected — FREE uses CPU processing on AMD GPUs in this release; Surya 2 is recommended/)
+
+  const wizMac = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'select' }),
+    makeWorkspace({ modelInventory: invWithoutCuda }),
+    '',
+    { hardware: macReport },
+  )
+  assert.match(wizMac, /Apple Silicon GPU acceleration is built in — no download needed/)
+
+  // Models renders This computer + Check again button + non-invasive Surya 2 suggestion after Granite gpu_low_memory/gpu_oom.
+  const graniteOomSources = [
+    {
+      id: 'src-1',
+      documentId: 'doc-1',
+      projectId: 'proj-1',
+      name: 'dense.pdf',
+      generation: 'g1',
+      sha256: 'a'.repeat(64),
+      digest: 'b'.repeat(64),
+      info: {
+        layout: { model: 'heron', device: 'cuda:0' },
+        ocr: { model: models.ocr.repo, device: 'cpu', fallback: 'gpu_low_memory' },
+        incompletePages: [],
+      },
+    },
+  ]
+  assert.equal(shouldSuggestSuryaFallback(graniteOomSources, 'granite_docling_v2_2b'), true)
+  assert.equal(shouldSuggestSuryaFallback(graniteOomSources, 'surya'), false)
+  assert.equal(
+    shouldSuggestSuryaFallback(
+      [{ ...graniteOomSources[0], info: { ...graniteOomSources[0].info, ocr: { model: models.surya.repo, device: 'cpu', fallback: 'gpu_oom' } } }],
+      'granite_docling_v2_2b',
+    ),
+    false,
+  )
+
+  const modelsHtml = renderWithSession(
+    React.createElement(Models),
+    makeWorkspace({
+      modelInventory: invWithCuda,
+      preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'granite_docling_v2_2b', ocrModelChosen: true, wizardNeeded: false },
+      sources: graniteOomSources,
+    }),
+    '',
+    { hardware: nvidiaReport, refreshHardware: async () => {} },
+  )
+  assert.match(modelsHtml, /This computer/)
+  assert.match(modelsHtml, /Check again/)
+  assert.match(modelsHtml, /Switch to Surya 2/)
+  assert.match(modelsHtml, /Fits this GPU/)
+
+  // Template displays updated cpu_only wording and gpu_low_memory explanation.
+  const templateFallbacks = renderWithSession(
+    React.createElement(Template, {
+      source: {
+        id: 'src-2',
+        documentId: 'doc-2',
+        projectId: 'proj-1',
+        name: 'scan.pdf',
+        generation: 'g2',
+        sha256: 'a'.repeat(64),
+        digest: 'b'.repeat(64),
+        info: {
+          layout: { model: 'heron', device: 'cpu', fallback: 'cpu_only' },
+          ocr: { model: models.ocr.repo, device: 'cpu', fallback: 'gpu_low_memory' },
+          incompletePages: [],
+        },
+      },
+      select: () => {},
+      create: () => {},
+      edit: () => {},
+      chat: () => {},
+      approve: () => null,
+      admit: () => {},
+      reprocess: () => {},
+      unavailable: () => false,
+    }),
+    makeWorkspace(),
+  )
+  assert.match(templateFallbacks, /This step ran on the CPU\./)
+  assert.doesNotMatch(templateFallbacks, /No compatible GPU was available/)
+  assert.match(templateFallbacks, /Not enough free GPU memory was available\. This step ran on the CPU\./)
 })

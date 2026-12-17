@@ -417,6 +417,7 @@ test('Preparation & Workspace: batch validation, read-only/junction removal, ver
   assert.deepEqual(corrState.preferences, {
     setupWizard: { completed: false, skipped: false },
     ocrModel: 'surya',
+    ocrModelChosen: false,
     wizardNeeded: true,
   })
   corrVault.close()
@@ -550,7 +551,7 @@ test('UI helpers: already-installed wizard skips downloads, CUDA 100% state, Boa
             },
             cuda: { repo: 'free/cuda', revision: 'a'.repeat(40), size: 100, expanded: 200, installed: false },
             modelInventory: fallbackInventory({ repo: 'free/cuda', revision: 'a'.repeat(40), size: 100, expanded: 200, installed: false }),
-            preferences: { setupWizard: { completed: false, skipped: false }, ocrModel: 'surya', wizardNeeded: true },
+            preferences: { setupWizard: { completed: false, skipped: false }, ocrModel: 'surya', ocrModelChosen: false, wizardNeeded: true },
             roles: { chat: undefined, schema: undefined, extract: undefined },
             sources: [],
             schemas: [],

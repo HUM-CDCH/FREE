@@ -41,6 +41,7 @@ export type WorkspaceState = ReturnType<Workspace['state']>
 export type WorkspacePreferences = {
   setupWizard: { completed: boolean; skipped: boolean }
   ocrModel: OcrModel
+  ocrModelChosen: boolean
   wizardNeeded: boolean
 }
 export const ocrModelSchema = z.enum(OCR_MODELS)
@@ -78,6 +79,7 @@ export class Workspace {
     const rows = this.q.db.prepare("SELECT key, value FROM preference WHERE key IN ('setupWizard', 'ocrModel')").all()
     let setupWizard = { completed: false, skipped: false }
     let ocrModel: OcrModel | undefined
+    let ocrModelChosen = false
     for (const row of rows) {
       if (row.key === 'setupWizard') {
         try {
@@ -87,7 +89,10 @@ export class Workspace {
       } else if (row.key === 'ocrModel') {
         try {
           const parsed = ocrModelSchema.safeParse(JSON.parse(String(row.value)))
-          if (parsed.success) ocrModel = parsed.data
+          if (parsed.success) {
+            ocrModel = parsed.data
+            ocrModelChosen = true
+          }
         } catch { /* ignore malformed */ }
       }
     }
@@ -98,7 +103,7 @@ export class Workspace {
     }
     const hasAnyDocument = !!this.q.db.prepare('SELECT 1 FROM document LIMIT 1').get()
     const wizardNeeded = !setupWizard.completed && !setupWizard.skipped && !hasAnyDocument
-    return { setupWizard, ocrModel, wizardNeeded }
+    return { setupWizard, ocrModel, ocrModelChosen, wizardNeeded }
   }
 
   private savePreferences(patch: z.infer<typeof setPreferencesSchema>): WorkspacePreferences {

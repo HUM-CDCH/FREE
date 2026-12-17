@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { Target } from '../src/connections.ts'
+import type { HardwareReport } from '../src/hardware.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
@@ -48,7 +49,15 @@ const errors: Record<string, string> = {
 export const explain = (reason: unknown) => errors[reason instanceof Error ? reason.message : String(reason)] ?? 'Check the inputs and try again.'
 export type Work = (label: string, operation: () => Promise<void | string>) => Promise<boolean>
 export const Session = createContext<{
-  data: WorkspaceState; work: Work; busy: string; error: string; notice: string; connect: () => void
+  data: WorkspaceState
+  work: Work
+  busy: string
+  error: string
+  notice: string
+  connect: () => void
+  hardware?: HardwareReport | null
+  hardwareLoading?: boolean
+  refreshHardware?: () => Promise<void>
 }>(null!)
 export const useSession = () => useContext(Session)
 

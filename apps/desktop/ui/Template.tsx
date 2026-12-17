@@ -3,6 +3,7 @@ import type { SavedSchemaDefinition } from 'extraction/schema'
 import { ChatStep, StepChoice } from '../../studio/src/ChatStep'
 import SchemaView from '../../studio/src/SchemaView'
 import { Button, EmptyState, Pill } from '../../studio/src/ui'
+import { explainFallback } from '../src/hardware.ts'
 import { OCR_MODEL_LABELS, type OcrModel } from '../src/models.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
 import { destination, providers, useSession } from './session.ts'
@@ -18,12 +19,6 @@ type Props = {
   admit: (mode: 'sample' | 'single' | 'batch') => void
   reprocess: (id: string, ocr: boolean, ocrModel?: OcrModel) => void
   unavailable: (id: string) => boolean
-}
-
-const reasons: Record<string, string> = {
-  cpu_only: 'No compatible GPU was available.',
-  unsupported_device: 'The GPU was unavailable. The CPU was used instead.',
-  gpu_oom: 'The GPU ran out of memory. This step ran again on the CPU.',
 }
 
 export default function Template({ schema, source, select, create, edit, chat, approve, admit, reprocess, unavailable }: Props) {
@@ -76,7 +71,7 @@ export default function Template({ schema, source, select, create, edit, chat, a
                 {phase ? <>
                   <span> · {phase.device} · {phase.model}</span>
                   {phase.version && <p>Version {phase.version}</p>}
-                  {phase.fallback && <p>{Object.hasOwn(reasons, phase.fallback) ? reasons[phase.fallback] : phase.fallback}</p>}
+                  {phase.fallback && <p>{explainFallback(phase.fallback)}</p>}
                 </> : phase === null ? ' · Not used' : ' · Details unavailable'}
               </div>
             })}

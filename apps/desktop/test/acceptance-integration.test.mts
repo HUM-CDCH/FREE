@@ -428,6 +428,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
   assert.deepEqual(prefs, {
     setupWizard: { completed: true, skipped: false },
     ocrModel: 'surya',
+    ocrModelChosen: true,
     wizardNeeded: false,
   })
 
@@ -452,6 +453,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
   assert.deepEqual(reopened.preferences, {
     setupWizard: { completed: true, skipped: false },
     ocrModel: 'surya',
+    ocrModelChosen: true,
     wizardNeeded: false,
   })
   assert.equal(reopened.modelInventory.find((i) => i.kind === 'layout')?.installed, true)
