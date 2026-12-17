@@ -768,4 +768,37 @@ describe('template blocker handling in chatGuide', () => {
       expect(webStep?.options.find(o => o.action === 'restart')?.disabled).toBe(false)
     }
   })
+
+  it('disables guided pilot actions when a saved template has zero fields or an executable blocker (Round 6 LOW #12)', () => {
+    const zeroFieldRev = { id: 'revision-blank', number: 1, fieldCount: 0 }
+    // Project pilot card disables Try on N when fieldCount === 0.
+    const pilotCard = nextStep({
+      ...base,
+      revision: zeroFieldRev,
+      run: { available: false, unavailableReason: 'Add at least one field before running the template.' },
+      project: project({ summary: summary({ phase: 'pilot', currentSchemaRevisionId: 'revision-blank' }) }),
+    })
+    expect(pilotCard?.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
+    expect(pilotCard?.notice).toMatch(/at least one field/i)
+
+    // Chat-triggered Extract step disables pilot when fieldCount === 0.
+    const extractCard = extractStep({
+      ...base,
+      revision: zeroFieldRev,
+      run: { available: false, unavailableReason: 'Add at least one field before running the template.' },
+      project: project({ summary: summary({ phase: 'pilot', currentSchemaRevisionId: 'revision-blank' }) }),
+    }, 1)
+    expect(extractCard.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
+
+    // Approval "try on more documents" step also disables pilot when fieldCount === 0.
+    const moreCard = nextStep({
+      ...base,
+      revision: zeroFieldRev,
+      project: project({
+        summary: summary({ phase: 'approve', currentSchemaRevisionId: 'revision-blank', currentSchemaRevisionReviewed: true }),
+        moreDocuments: 'adding',
+      }),
+    })
+    expect(moreCard?.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
+  })
 })

@@ -1106,7 +1106,9 @@ test('multi-window Q&A throws invalid_model_output on malformed window reply whi
   // 1. Malformed/truncated JSON, wrong shape, or extra properties on any window MUST reject with invalid_model_output (no jsonrepair / silent drop).
   for (const badWindow of [
     '{"answer":"',
+    '<think>checking window</think>\n{"answer":"',
     '```json\n{"answer":"cut',
+    '<think>unclosed reasoning {"answer":"ok"}',
     'not-json',
     '{"wrong":1}',
     '{"answer":"ok","extra":1}',
@@ -1133,13 +1135,13 @@ test('multi-window Q&A throws invalid_model_output on malformed window reply whi
     assert.equal(seen.length, 2, `bad window reply ${badWindow} must abort before window 2 and synthesis`)
   }
 
-  // 2. Explicit {"answer":""} (raw or cleanly fenced) remains valid and formats as (nothing relevant).
+  // 2. Explicit {"answer":""} (raw, cleanly fenced, or with leading <think>...</think> reasoning) remains valid.
   const okHarness = harness({
     docs: { [SOURCE_A]: { markdown: longDoc } },
     replies: [
       '{"intent":"question","focus":null}',
-      '```json\n{"answer":""}\n```',
-      '{"answer":"Part 2 has 5 entries."}',
+      '<think>Checking window 1 for entry counts.</think>\n```json\n{"answer":""}\n```',
+      '<think>Found 5 entries in window 2.</think>\n{"answer":"Part 2 has 5 entries."}',
       '{"answer":"5 entries in total."}',
     ],
   })
@@ -1151,6 +1153,7 @@ test('multi-window Q&A throws invalid_model_output on malformed window reply whi
   })
   assert.deepEqual(okRes, { kind: 'answer', answer: '5 entries in total.' })
   assert.ok(okHarness.seen[3]!.request.user.includes('PART 1:\n(nothing relevant)'))
+  assert.ok(okHarness.seen[3]!.request.user.includes('PART 2:\nPart 2 has 5 entries.'))
 })
 
 test('SchemaAssistant aborts HTTP 400/422 fallback retry immediately if connection is forgotten or reassigned mid-request', async (t) => {
@@ -1297,4 +1300,35 @@ test('SchemaAssistant aborts HTTP 400/422 fallback retry with connection_changed
   )
   assert.equal(fetchCount, 1, 'transport MUST NOT retry with obsolete rotated credential')
   resetTransportCapabilityCaches()
+})
+
+test('generateSchema accepts >12,000-char regeneration instructions from 100-field notes while rejecting >200,000 chars', async () => {
+  const longFieldNotes = Array.from(
+    { length: 100 },
+    (_, i) => `- field_${i}: ${'n'.repeat(140)}`,
+  ).join('\n')
+  assert.ok(longFieldNotes.length > 15_000)
+
+  const { assistant, seen } = harness({
+    docs: { [SOURCE_A]: { markdown: '# Registry\nEntry 1' } },
+    replies: [JSON.stringify({ _description: 'Registry entry', title: 'string' })],
+  })
+  const result = await assistant.generateSchema({
+    projectId: PROJECT_ID,
+    sourceRevisionIds: [SOURCE_A],
+    instructions: longFieldNotes,
+    operationId: randomUUID(),
+  })
+  assert.equal(result.definition.recordDescription, 'Registry entry')
+  assert.ok(seen[0]!.request.user.includes('field_99'))
+
+  await assert.rejects(
+    assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [SOURCE_A],
+      instructions: 'x'.repeat(200_001),
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'invalid_request',
+  )
 })

@@ -1825,4 +1825,67 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     expect(controller.snapshot().draft?.schemaNodes.map((n) => n.name)).toEqual(['entry_name'])
     controller.dispose()
   })
+
+  it('applying a pending proposal queues persistence.edit on schema A before subscribers observe idle state so deferred switches cannot overwrite schema B (Round 6 HIGH #1)', async () => {
+    const revA: SchemaRevision = {
+      ...revision(1, 'alpha'),
+      extractionSchemaId: 'schema-A',
+      schemaRevisionId: 'rev-A1',
+      recordDescription: 'Schema A description',
+    }
+    const revB: SchemaRevision = {
+      ...revision(1, 'beta'),
+      extractionSchemaId: 'schema-B',
+      schemaRevisionId: 'rev-B1',
+      recordDescription: 'Schema B description',
+    }
+    const appendTargets: Array<{ schemaId: string; fieldNames: string[] }> = []
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: revA,
+      debounceMs: 60_000,
+      initialize: async () => revA,
+      append: async (schemaId, expected, def) => {
+        appendTargets.push({ schemaId, fieldNames: def.schemaNodes.map((n) => n.name) })
+        return {
+          ...revA,
+          ...def,
+          extractionSchemaId: schemaId,
+          schemaRevisionId: `${schemaId}-rev-${expected + 1}`,
+          revisionNumber: expected + 1,
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => revA,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: { recordDescription: revA.recordDescription, schemaNodes: revA.schemaNodes },
+      initialRevisionNumber: 1,
+    })
+
+    // Hold a pending proposal on A, then try to reconcile a switch to B (must be refused).
+    const proposal = controller.markProposal()
+    expect(controller.reconcileServerState(revB, { allowSchemaSwitch: true })).toBe('noop')
+    expect(controller.snapshot().extractionSchemaId).toBe('schema-A')
+
+    // Simulate a subscriber that aggressively attempts to adopt B whenever controller looks saved/idle.
+    const unsubscribe = controller.subscribe(() => {
+      const snap = controller.snapshot()
+      if (snap.save?.status === 'saved' && snap.editingBlockedReason === null && snap.extractionSchemaId !== revB.extractionSchemaId) {
+        controller.reconcileServerState(revB, { allowSchemaSwitch: true })
+      }
+    })
+
+    // Apply the proposal on A -> persistence.edit MUST mark A dirty BEFORE any subscriber runs,
+    // so B is NOT adopted mid-apply and flush appends A's definition strictly to schema-A.
+    const applied = proposal.apply((nodes) => [...nodes, node('added_on_a')], 'Apply proposal')
+    expect(applied.ok).toBe(true)
+    expect(controller.snapshot().extractionSchemaId).toBe('schema-A')
+    expect(controller.snapshot().save?.status).toBe('dirty')
+
+    await controller.flush()
+    expect(appendTargets).toEqual([{ schemaId: 'schema-A', fieldNames: ['alpha', 'added_on_a'] }])
+    unsubscribe()
+    controller.dispose()
+  })
 })

@@ -445,12 +445,17 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   }, [controller, scope.allowSchemaSwitch, scope.initialRevision])
 
   useEffect(() => {
-    return controller.subscribe(() => {
+    let alive = true
+    let scheduled = false
+    const tryReconcileDeferred = () => {
+      if (!alive) return
       const deferred = deferredRevisionRef.current
       if (!deferred || !allowSchemaSwitchRef.current) return
       const snap = controller.snapshot()
       if (
         snap.extractionSchemaId === deferred.extractionSchemaId
+        || snap.editingBlockedReason !== null
+        || snap.useBlockedReason !== null
         || snap.input !== null
         || snap.generating
         || snap.creatingFromRevisionId !== null
@@ -463,7 +468,19 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
         deferredRevisionRef.current = null
         prevRevisionRef.current = deferred
       }
+    }
+    const unsubscribe = controller.subscribe(() => {
+      if (!deferredRevisionRef.current || !allowSchemaSwitchRef.current || scheduled) return
+      scheduled = true
+      queueMicrotask(() => {
+        scheduled = false
+        tryReconcileDeferred()
+      })
     })
+    return () => {
+      alive = false
+      unsubscribe()
+    }
   }, [controller])
 
   useEffect(() => {

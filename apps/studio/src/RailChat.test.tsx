@@ -1,14 +1,16 @@
 // @vitest-environment jsdom
+import { useState } from 'react'
 import { testSchemaPersistence } from './test/schemaPersistence'
 
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { WorkflowCard } from './RailLayout'
 import RailChat, { type RailChatProps } from './RailChat'
 import SchemaConversation from './SchemaConversation'
 import { useSchemaChat, type HeardRequest } from './useSchemaChat'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
-import { createSchemaEditorController, type SchemaEditorController } from './currentSchemaRevision'
+import { createSchemaEditorController, durableSchemaPersistence, type SchemaEditorController } from './currentSchemaRevision'
 
 afterEach(cleanup)
 
@@ -1181,6 +1183,157 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     fireEvent.click(within(card).getByRole('button', { name: /Apply changes/i }))
     expect(apply).toHaveBeenCalledOnce()
     expect(startRun).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('settles and discards a dismissed correction proposal sent via pre-template ask() after clearing the template (Round 6 MEDIUM #9)', async () => {
+    const schema = schemaWithFields()
+    await schema.reset()
+    expect(schema.snapshot().view).toBe('empty')
+
+    const discard = vi.fn()
+    const askDeferred = Promise.withResolvers<void>()
+    const mockAsk = vi.fn()
+    const pendingCorrection: ResultCorrections = {
+      pending: {
+        request: 1,
+        proposal: {
+          extractionId: 'ext-1',
+          snapshotVersion: 1,
+          reply: null,
+          dropped: [],
+          corrections: [{
+            valueId: 'v-1',
+            label: 'Record 1 · sender',
+            action: 'EDITED',
+            current: 'Old',
+            value: 'New',
+            expectedRevision: 0,
+            reason: 'fix typo',
+          }],
+        },
+      },
+      busy: null,
+      propose: vi.fn(async () => {}),
+      save: vi.fn(async () => {}),
+      discard,
+      stop: vi.fn(),
+      available: true,
+    }
+
+    function ClearedCorrectionHarness() {
+      const chat = useSchemaChat({ schema })
+      const [askingState, setAskingState] = useState<string | null>(null)
+      const [draftText, setDraftText] = useState('What is on page 2?')
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            asking: askingState,
+            ask: async () => {
+              mockAsk()
+              setAskingState(draftText)
+              await askDeferred.promise
+              setAskingState(null)
+            },
+            instructions: {
+              ...chat.instructions,
+              draft: draftText,
+              setDraft: setDraftText,
+            },
+            messages: [{ role: 'user', text: 'Fix record 1' }],
+          }}
+          sourceDocumentName="letters.pdf"
+          onGenerate={vi.fn()}
+          corrections={pendingCorrection}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ClearedCorrectionHarness />)
+    const step = screen.getByRole('region', { name: 'Change results' })
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Submit an unrelated question through the Change results card while in pre-template (cleared) mode.
+    await act(async () => {
+      fireEvent.click(within(step).getByRole('button', { name: 'Send message' }))
+    })
+    expect(mockAsk).toHaveBeenCalledOnce()
+
+    // While asking is in flight: proposal is not discarded prematurely and Clear stays disabled.
+    expect(discard).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Once ask() finishes without confirming (asking returns to null, heard is null), proposal is discarded cleanly.
+    await act(async () => {
+      askDeferred.resolve()
+      await askDeferred.promise
+    })
+    expect(discard).toHaveBeenCalledOnce()
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).not.toBeDisabled()
+    view.unmount()
+  })
+
+  it('renders RailChat and WorkflowCard without throwing when an IPC-created WIP draft has duplicate sibling names (Round 6 MEDIUM #11)', () => {
+    const dupNodes = [
+      { id: 'f1', name: 'date', type: 'string' as const },
+      { id: 'f2', name: 'date', type: 'string' as const },
+    ]
+    const dupRev = {
+      schemaRevisionId: 'rev-dup',
+      extractionSchemaId: 'schema-dup',
+      revisionNumber: 1,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-10-05T00:00:00.000Z',
+      recordDescription: 'Entries',
+      recordScope: 'records' as const,
+      schemaNodes: dupNodes,
+      stabilisedAt: null,
+    }
+    const dupSchema = createSchemaEditorController(
+      durableSchemaPersistence({
+        projectContextId: 'project-1',
+        initial: dupRev,
+        debounceMs: 0,
+        append: async () => dupRev,
+        initialize: async () => dupRev,
+        listRevisions: async () => [],
+        getRevision: async () => dupRev,
+      }),
+      {
+        initialDraft: { recordDescription: 'Entries', schemaNodes: dupNodes },
+        initialRevisionNumber: 1,
+        initialExtractableRevisionId: 'rev-dup',
+      },
+    )
+
+    function DuplicateDraftHarness() {
+      const chat = useSchemaChat({ schema: dupSchema })
+      return (
+        <>
+          <WorkflowCard
+            template={{ nodes: dupNodes, scope: 'records', approved: false }}
+            sourceDocumentName="letters.pdf"
+            onView={vi.fn()}
+            actions={null}
+          />
+          <RailChat
+            schema={dupSchema}
+            chat={chat}
+            sourceDocumentName="letters.pdf"
+            executableBlocker="Give each field a different name before running the template."
+            latest={null}
+            onShowView={vi.fn()}
+          />
+        </>
+      )
+    }
+
+    const view = render(<DuplicateDraftHarness />)
+    expect(screen.getByRole('button', { name: /Open template: 2 fields/i })).toBeInTheDocument()
     view.unmount()
   })
 })

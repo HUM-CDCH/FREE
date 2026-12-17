@@ -104,6 +104,7 @@ export type SchemaAssistantDeps = {
   resolveTarget(role: Role): Target | undefined
   loadConnection(target: Target): Promise<ModelConfig>
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>
+  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>
   complete?: CompleteFn
 }
 
@@ -161,6 +162,7 @@ export type ProposeCorrectionsInput = {
 
 const MAX_SUGGESTION_SOURCES = 5
 const MAX_INSTRUCTION_CHARS = 12_000
+const MAX_GENERATE_INSTRUCTION_CHARS = 200_000
 const MAX_CHAT_HISTORY_CHARS = 24_000
 const MAX_CHAT_HISTORY_MESSAGES = 200
 const OMITTED_HISTORY_NOTE: ChatHistory[number] = { role: 'note', text: 'Earlier messages are left out.' }
@@ -264,7 +266,7 @@ function normalizeOptionalInstruction(raw: string | readonly string[] | null | u
   } else {
     throw Error('invalid_request')
   }
-  if (text.length > MAX_INSTRUCTION_CHARS) throw Error('invalid_request')
+  if (text.length > MAX_GENERATE_INSTRUCTION_CHARS) throw Error('invalid_request')
   return text
 }
 
@@ -358,74 +360,109 @@ function preserveFromBase(generated: SchemaDefinition, base: SchemaDefinition): 
   }
 }
 
-async function checkNoKeyLeak(
-  text: string,
-  apiKey?: string,
-  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
-) {
-  if (!text) return
-  if (containsAuthUrl(text) || (apiKey && text.includes(apiKey)) || (await containsActiveSecret?.(text))) {
-    throw Error('secret_in_message')
-  }
-}
-
-async function checkHistoryNoKeyLeak(
-  history: ChatHistory,
-  apiKey?: string,
-  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
-) {
-  for (const entry of history) {
-    await checkNoKeyLeak(entry.text, apiKey, containsActiveSecret)
-  }
-}
-
-async function checkValueNoKeyLeak(
-  value: unknown,
-  apiKey?: string,
-  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
-  seen = new Set<object>(),
-): Promise<void> {
+function collectStrings(value: unknown, out: string[], seen = new Set<object>()): void {
   if (typeof value === 'string') {
-    await checkNoKeyLeak(value, apiKey, containsActiveSecret)
+    if (value) out.push(value)
     return
   }
   if (!value || typeof value !== 'object') return
   if (seen.has(value)) return
   seen.add(value)
   if (Array.isArray(value)) {
-    for (const item of value) {
-      await checkValueNoKeyLeak(item, apiKey, containsActiveSecret, seen)
-    }
+    for (const item of value) collectStrings(item, out, seen)
     return
   }
   for (const [k, v] of Object.entries(value)) {
-    await checkNoKeyLeak(k, apiKey, containsActiveSecret)
-    await checkValueNoKeyLeak(v, apiKey, containsActiveSecret, seen)
+    if (k) out.push(k)
+    collectStrings(v, out, seen)
   }
+}
+
+async function checkStringsNoKeyLeak(
+  texts: readonly string[],
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
+) {
+  const nonEmpty = texts.filter(Boolean)
+  if (!nonEmpty.length) return
+  for (const text of nonEmpty) {
+    if (containsAuthUrl(text) || (apiKey && text.includes(apiKey))) {
+      throw Error('secret_in_message')
+    }
+  }
+  if (containsAnySecretIn) {
+    if (await containsAnySecretIn(nonEmpty)) throw Error('secret_in_message')
+    return
+  }
+  if (containsActiveSecret) {
+    for (const text of nonEmpty) {
+      if (await containsActiveSecret(text)) throw Error('secret_in_message')
+    }
+  }
+}
+
+async function checkNoKeyLeak(
+  text: string,
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
+) {
+  if (!text) return
+  await checkStringsNoKeyLeak([text], apiKey, containsActiveSecret, containsAnySecretIn)
+}
+
+async function checkHistoryNoKeyLeak(
+  history: ChatHistory,
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
+) {
+  await checkStringsNoKeyLeak(history.map((e) => e.text), apiKey, containsActiveSecret, containsAnySecretIn)
+}
+
+async function checkValueNoKeyLeak(
+  value: unknown,
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
+): Promise<void> {
+  const strings: string[] = []
+  collectStrings(value, strings)
+  await checkStringsNoKeyLeak(strings, apiKey, containsActiveSecret, containsAnySecretIn)
 }
 
 function maxOutputTokens(config: ModelConfig, cap: number): number {
   return Math.max(1, Math.min(config.maxTokens, config.contextTokens - 1, cap))
 }
 
-const STRICT_JSON_FENCE_RE = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i
+const LEADING_REASONING_RE = /^(?:\s*<think>[\s\S]*?<\/think>\s*)+/i
+const STRICT_JSON_FENCE_RE = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*$/i
 
 function parseStrictJsonObject(response: string): Record<string, unknown> | null {
   const trimmed = response.trim()
   if (!trimmed) return null
-  const body = STRICT_JSON_FENCE_RE.exec(trimmed)?.[1]?.trim() ?? trimmed
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(body)
-  } catch {
-    return null
+  const parseObject = (candidate: string): Record<string, unknown> | null => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(candidate)
+    } catch {
+      return null
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-  return parsed as Record<string, unknown>
+  const direct = parseObject(trimmed)
+  if (direct) return direct
+  const unthought = trimmed.replace(LEADING_REASONING_RE, '').trim()
+  if (!unthought) return null
+  const body = STRICT_JSON_FENCE_RE.exec(unthought)?.[1]?.trim() ?? unthought
+  return parseObject(body)
 }
 
 /**
- * Parses a single-window Q&A reply strictly with JSON.parse (no jsonrepair): requires strictly
+ * Parses a single-window Q&A reply strictly with JSON.parse (no jsonrepair) after stripping only
+ * outer `<think>...</think>` framing and cleanly closed Markdown code fences: requires strictly
  * `{"answer":"<text>"}` (ignoring null members). Returns `""` only for a valid `{"answer":""}`
  * ("nothing relevant" per `windowAnswerPrompt`), and returns `null` for truncated/malformed JSON
  * or any wrong shape so callers fail with `invalid_model_output`.
@@ -673,8 +710,7 @@ export class SchemaAssistant {
       const effectiveRecordScope: RecordScope | null =
         requestedScope !== undefined ? requestedScope : baseRecordScope
 
-      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
-      await checkValueNoKeyLeak(baseDefinition, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak([instruction, baseDefinition], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', undefined, signal)
       await checkNoKeyLeak(instruction, initialConfig.apiKey)
       await checkValueNoKeyLeak(baseDefinition, initialConfig.apiKey)
@@ -763,10 +799,7 @@ export class SchemaAssistant {
           })
         : null
 
-      await checkNoKeyLeak(message, undefined, this.deps.containsActiveSecret)
-      await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
-      if (offer) await checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
-      await checkValueNoKeyLeak(currentSchema, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak([message, history, offer, currentSchema], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       const { target, config } = await this.loadVerifiedConfig('chat', undefined, signal)
       await checkNoKeyLeak(message, config.apiKey)
@@ -841,10 +874,7 @@ export class SchemaAssistant {
         return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
       }
 
-      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
-      await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
-      if (offer) await checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
-      await checkValueNoKeyLeak(definition, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak([instruction, history, offer, definition], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       let sourceLoaded = false
       let source: DocumentMarkdown | null = null
@@ -968,8 +998,7 @@ export class SchemaAssistant {
         view = parsed.data
       }
 
-      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
-      await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
+      await checkValueNoKeyLeak([instruction, history], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       const { target, config: initialConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
       await checkNoKeyLeak(instruction, initialConfig.apiKey)
@@ -982,7 +1011,7 @@ export class SchemaAssistant {
       const sourceText = schemaSourceExcerpts(loaded.markdown).text
 
       const { config } = await this.loadVerifiedConfig('chat', target.id, signal)
-      await checkNoKeyLeak(guidance, config.apiKey, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(guidance, config.apiKey, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const raw = await this.callJson(
         config,
         'result-correction',

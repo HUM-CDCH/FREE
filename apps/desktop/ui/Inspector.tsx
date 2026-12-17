@@ -899,6 +899,7 @@ export default function Inspector({
   const latestActive = latestControls ? ACTIVE_STATUSES.has(latestControls.status) : false
 
   const openSourceJob = hasOpenJob(data.jobs, source.id)
+  const templateExecBlocker = schemaReady ? executableTemplateBlocker(schemaSnap, 'running') : null
   const { extractUnavailableReason, railRunUnavailableReason, restartUnavailableReason, canRunFromChat } = computeRunAvailability({
     schemaSnap,
     hasPendingProposal: chat.proposalReview.pending !== null,
@@ -925,7 +926,7 @@ export default function Inspector({
       const { hadSchema, createdSchemaId } = await runDesktopSchemaGeneration({
         schema,
         projectId,
-        sourceRevisionId: source.id,
+        sourceRevisionId: effectiveSourceRevisionId,
         instruction,
       })
       if (!hadSchema && createdSchemaId) {
@@ -983,6 +984,8 @@ export default function Inspector({
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many before starting extraction.')
       }
+      const execErr = executableTemplateBlocker(schema.snapshot(), 'running')
+      if (execErr) throw new Error(execErr)
       const sourceRevisionIds = documentIds
         .map(docId => data.sources.find(s => s.documentId === docId)?.id)
         .filter((id): id is string => Boolean(id))
@@ -1447,6 +1450,7 @@ export default function Inspector({
           readOnly={readOnly}
           project={projectGuide}
           capabilities={{ correctionsGuideFutureRuns: false, projectWideExport: false }}
+          executableBlocker={templateExecBlocker}
           resultsShown={open && view === 'results'}
           templateShown={open && view === 'schema'}
           onShowView={handleViewChange}

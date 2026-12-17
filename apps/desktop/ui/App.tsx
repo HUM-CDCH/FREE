@@ -212,6 +212,30 @@ export function resolveDisplayedSourceRevisionId(
   return view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
 }
 
+export type NavLocationSnapshot = {
+  projectId: string
+  documentId: string
+  navGen: number
+}
+
+/**
+ * Only auto-select a newly imported PDF if the researcher started the import from a document view
+ * and did not navigate to another document or project while import was running.
+ */
+export function shouldAutoSelectImportedDocument(
+  origin: NavLocationSnapshot,
+  current: NavLocationSnapshot,
+  firstDocId: string,
+): boolean {
+  return Boolean(
+    firstDocId
+    && origin.documentId
+    && current.navGen === origin.navGen
+    && current.projectId === origin.projectId
+    && current.documentId === origin.documentId,
+  )
+}
+
 /**
  * Guards historical extraction selection through `guardNavigation` whenever switching either the
  * open document OR the selected template on the same document, so an unsaved/conflicted/open-input
@@ -385,7 +409,7 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
   </Dialog>
 }
 
-function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, onHome, onOpenWizard, registerBeforeExit, column }: {
+function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, getNavLocation, onHome, onOpenWizard, registerBeforeExit, column }: {
   column: HTMLElement | null
   projectId: string
   activeDocumentId: string | null
@@ -395,6 +419,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   select: (documentId?: string, jobId?: string) => void
   commitSelect?: (documentId?: string, jobId?: string) => void
   guardNavigation?: (navigate: () => void) => void
+  getNavLocation?: () => NavLocationSnapshot
   onHome: () => void
   onOpenWizard?: () => void
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
@@ -491,6 +516,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   }
 
   function importFiles(files?: Ticket[]) {
+    const readLocation = getNavLocation ?? (() => ({ projectId, documentId, navGen: 0 }))
+    const origin = readLocation()
     work('Importing PDFs…', async () => {
       const picked = files ?? await call<Ticket[]>('choosePDF')
       if (!picked.length) return
@@ -503,7 +530,9 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           firstDocId ||= saved.documentId ?? saved.id
         } catch (reason) { failures.push(name + ' · ' + explain(reason)) }
       }
-      if (firstDocId && documentId) select(firstDocId)
+      if (shouldAutoSelectImportedDocument(origin, readLocation(), firstDocId)) {
+        select(firstDocId)
+      }
       if (failures.length) return failures.join(' · ')
       return picked.length === 1 ? 'PDF imported.' : picked.length + ' PDFs imported.'
     })
@@ -731,6 +760,14 @@ export default function App() {
   const [projectId, setProject] = useState('')
   const [documentId, setDocument] = useState('')
   const [jobId, setJob] = useState('')
+  const navGenRef = useRef(0)
+  const currentLocationRef = useRef({ projectId, documentId })
+  currentLocationRef.current = { projectId, documentId }
+  const getNavLocation = useCallback<() => NavLocationSnapshot>(() => ({
+    projectId: currentLocationRef.current.projectId,
+    documentId: currentLocationRef.current.documentId,
+    navGen: navGenRef.current,
+  }), [])
   const [dialog, open] = useState<'connections' | 'archive'>()
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardDismissed, setWizardDismissed] = useState(false)
@@ -843,7 +880,10 @@ export default function App() {
         }
         const next = await call<DesktopWorkspaceState>('state', projectId ? { projectId } : {})
         if (!alive) return
-        if (projectId && !next.projects.some(p => p.id === projectId)) { setProject(''); setDocument(''); setJob('') }
+        if (projectId && !next.projects.some(p => p.id === projectId)) {
+          navGenRef.current += 1
+          setProject(''); setDocument(''); setJob('')
+        }
         setData(next)
         active = next.active || !!next.codexRuntime?.inUse
       } catch (reason) { if (alive) setError(explain(reason)) }
@@ -859,6 +899,7 @@ export default function App() {
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
   const commitSelect = (nextDocumentId = '', nextJobId = '') => {
+    navGenRef.current += 1
     setDocument(nextDocumentId)
     setJob(nextJobId)
   }
@@ -870,6 +911,7 @@ export default function App() {
     commitSelect(nextDocumentId, nextJobId)
   }
   const commitChoose = (id: string, nextDocumentId = '') => {
+    navGenRef.current += 1
     setProject(id)
     setDocument(nextDocumentId)
     setJob('')
@@ -918,7 +960,7 @@ export default function App() {
         {settings}
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
-        projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} onHome={() => choose('')}
+        projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} getNavLocation={getNavLocation} onHome={() => choose('')}
         onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>

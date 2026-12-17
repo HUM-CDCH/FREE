@@ -383,7 +383,7 @@ const sameValue=(a:Value,b:Value)=>a.selectionId===b.selectionId&&JSON.stringify
 /** Durable live review in the results rail: the latest saved values while the run
  * goes on, each record as it is read, and the researcher's decisions on them. An edit is guidance for the model's
  * later calls. Pause, Resume and Stop are the workspace's run button's (App). */
-export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null}:{attempt:ExtractionAttempt|null;
+export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null,onDisplayedCut}:{attempt:ExtractionAttempt|null;
   /** The workspace's reader of `attempt`: its state and latest results; null until the workspace has made it. */
   reader:DurableReader|null;
   /** The rail's banner already reports this reader's connection. */
@@ -418,7 +418,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   nextReview?:{name:string;open:()=>void}|null;
   /** The changes the chat proposes to an Extraction's values, by value id, until saved or discarded (ADR 0035);
    *  `key` is the proposal's own. */
-  proposed?:{key:number;extractionId:string;changes:ReadonlyMap<string,ProposedChange>}|null;
+  proposed?:{key:number;extractionId:string;snapshotVersion?:number;changes:ReadonlyMap<string,ProposedChange>}|null;
+  /** Reports the exact snapshot and read-only state currently displayed in Results (including local History cuts). */
+  onDisplayedCut?:(displayed:{extractionId:string;snapshotVersion:number;feedbackVersion:number;readOnly:boolean}|null)=>void;
 }) {
   const id=attempt?.extractionId
   const article=attempt?.strategy==='ARTICLE'
@@ -470,6 +472,24 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // explicitly opened cut (a finalized review, a saved-correction link, History's "Open") stays put.
   const [results,dispatch]=useReducer(resultsReducer,initialCut,initialResults)
   const {page,historical,pending,settled:observed,blocked,confirmed,review}=useMemo(()=>resultsView(results,latestPage),[results,latestPage])
+  const displayedExtractionId=id??null
+  const displayedSnapshotVersion=page?.snapshotVersion??null
+  const displayedFeedbackVersion=page?.feedbackVersion??null
+  const displayedReadOnly=readOnly||historical
+  useEffect(()=>{
+    if(!onDisplayedCut)return
+    if(!displayedExtractionId||displayedSnapshotVersion===null||displayedFeedbackVersion===null){
+      onDisplayedCut(null)
+      return
+    }
+    onDisplayedCut({
+      extractionId:displayedExtractionId,
+      snapshotVersion:displayedSnapshotVersion,
+      feedbackVersion:displayedFeedbackVersion,
+      readOnly:displayedReadOnly,
+    })
+  },[onDisplayedCut,displayedExtractionId,displayedSnapshotVersion,displayedFeedbackVersion,displayedReadOnly])
+  useEffect(()=>()=>{onDisplayedCut?.(null)},[onDisplayedCut])
   const producingIds=useMemo(()=>page?[...new Set(page.values.map(v=>v.schemaRevisionId))]:[],[page])
   const firstMismatchRevId=currentSchema&&page?(producingIds.find(revId=>revId!==currentSchema.schemaRevisionId)??(page.schemaRevisionId&&page.schemaRevisionId!==currentSchema.schemaRevisionId?page.schemaRevisionId:null)):null
   const matchingProducingRev=firstMismatchRevId&&page?.schemaRevisions?.find(r=>r.schemaRevisionId===firstMismatchRevId)
@@ -861,7 +881,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   },[id,liveCut,awaited])
   // The chat's proposed changes to these values (ADR 0035) show on their rows until saved or discarded. Once per
   // proposal the list shows every value, with each changed value's record open, and the first change is brought into view.
-  const proposedChanges=proposed&&proposed.extractionId===id?proposed.changes:null
+  const proposedChanges=proposed&&!readOnly&&!historical&&proposed.extractionId===id&&(proposed.snapshotVersion===undefined||!page||proposed.snapshotVersion===page.snapshotVersion)?proposed.changes:null
   const proposalKey=proposedChanges?proposed!.key:null
   const [revealedProposal,setRevealedProposal]=useState<number|null>(null)
   if(proposalKey!==null&&revealedProposal!==proposalKey&&model) {

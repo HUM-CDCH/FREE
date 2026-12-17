@@ -2,8 +2,7 @@ import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStor
 import { createPortal } from 'react-dom'
 import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, StopGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
-import { nodesToTemplate } from 'extraction/schema'
-import { countTemplateFields } from '../shared/template'
+import { countSchemaNodes } from '../shared/template'
 import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer, { MessageComposer } from './ChatDrawer'
 import { DeleteDialog } from './ui'
@@ -61,6 +60,8 @@ export type RailChatProps = {
   readOnly?: boolean
   /** Optional host capability flags controlling workflow copy (default to Studio Web capabilities). */
   capabilities?: GuideInput['capabilities']
+  /** Optional host-specific reason the current template draft is not yet executable (e.g. empty groups, duplicate names). */
+  executableBlocker?: string | null
   /** Results is the rail's open view. */
   resultsShown?: boolean
   /** The Template view is the rail's open view. */
@@ -86,7 +87,7 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
@@ -132,11 +133,12 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
 
   const rawBlocker = templateRunBlocker(snap)
   const blocker =
-    rawBlocker &&
+    (rawBlocker &&
     rawBlocker.kind !== 'no-template' &&
     !(rawBlocker.kind === 'no-record-scope' && recordScope?.value !== null)
       ? rawBlocker
-      : null
+      : null)
+    ?? (ready && executableBlocker ? { kind: 'busy' as const, message: executableBlocker } : null)
 
   const guide: GuideInput = {
     view: snap.view,
@@ -159,7 +161,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     revision: {
       id: snap.extractableSchemaRevisionId,
       number: snap.currentRevisionNumber ?? null,
-      fieldCount: ready ? countTemplateFields(nodesToTemplate(snap.draft!.schemaNodes)) : 0,
+      fieldCount: ready ? countSchemaNodes(snap.draft!.schemaNodes) : 0,
     },
     run: run && {
       unavailableReason: run.unavailableReason,
@@ -220,10 +222,10 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   })
   useEffect(() => {
     if (!dismissedCorrectionSend) return
-    if (chat.loading || chat.heard !== null || corrections?.busy === 'saving') return
+    if (chat.loading || chat.asking !== null || chat.heard !== null || corrections?.busy === 'saving') return
     // eslint-disable-next-line react-hooks/set-state-in-effect -- settles a dismissed correction proposal once the follow-up reply finishes without confirming it
     settleDismissedCorrection(dismissedCorrectionSend)
-  }, [dismissedCorrectionSend, chat.loading, chat.heard, corrections?.busy])
+  }, [dismissedCorrectionSend, chat.loading, chat.asking, chat.heard, corrections?.busy])
 
   // Run again with the current template: the halted Extraction is stopped first, and once it has stopped (and a run may
   // start) the current template runs. Anything else becoming of it drops the request.
@@ -406,7 +408,14 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     else setDismissed((current) => new Set(current).add(step.key))
   }
   // The step goes with the message, as it was before sending set it aside.
-  const ask = () => { if (!instructions.draft.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.ask(undefined, offered) }
+  const ask = () => {
+    if (!instructions.draft.trim()) return
+    const offered = offer(step)
+    if (sayInCard && step?.key.startsWith('correct:')) setDismissedCorrectionSend(step.key)
+    sentHere()
+    setAside()
+    void chat.ask(undefined, offered)
+  }
   const send = () => {
     if (!chat.input.trim()) return
     const offered = offer(step)

@@ -944,4 +944,90 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     await waitFor(() => expect(screen.getByText(/results changed while the request was running/i)).toBeVisible())
     expect(requestResultCorrections).not.toHaveBeenCalled()
   })
+
+  it('tracks DurableResults local History cuts via onDisplayedCut so Web corrections target snapshot N and disable on read-only decision cuts (Round 6 HIGH #2)', async () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        totalRecords: 1,
+        completedUnits: 1,
+        totalUnits: 1,
+        pendingInputs: 0,
+        latestFinalization: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        values: [],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+        finalization: null,
+        review: null,
+      },
+      pageError: null,
+      connection: 'connected' as const,
+      error: null,
+    }
+    const reader = {
+      snapshot: () => readingSnapshot,
+      subscribe: () => () => {},
+      refresh: vi.fn(async () => readingSnapshot),
+    } as unknown as DurableReader
+
+    vi.mocked(requestSchemaEdit).mockResolvedValue({ status: 'requested', action: 'correct' })
+    vi.mocked(requestResultCorrections).mockResolvedValue({
+      extractionId: 'extraction-1',
+      snapshotVersion: 1,
+      reply: 'Updated snapshot 1.',
+      dropped: [],
+      corrections: [],
+    })
+
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+
+    renderRail({
+      view: 'results',
+      schema,
+      extraction: { ...defaultController, attempt },
+      inspection: { ...defaultInspection, attempt, reader },
+      latestReader: reader,
+    })
+
+    // DurableResults opens earlier snapshot 1 locally via History while live reader remains at snapshot 2.
+    const onDisplayedCut = results().onDisplayedCut
+    expect(typeof onDisplayedCut).toBe('function')
+    act(() => {
+      onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 0, readOnly: false })
+    })
+
+    // Request a correction -> MUST target snapshotVersion 1 (NOT live snapshot 2).
+    const box = chatInput()
+    fireEvent.change(box, { target: { value: 'Fix record 1 title' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(requestResultCorrections).toHaveBeenCalledOnce())
+    expect(vi.mocked(requestResultCorrections).mock.calls[0]![0]).toEqual({
+      extractionId: 'extraction-1',
+      snapshotVersion: 1,
+    })
+
+    // Opening a finalized decision cut sets readOnly: true -> hides any proposed overlay and disables corrections.
+    const change = { valueId: 'value-1', label: 'Record 1 › title', action: 'EDITED' as const, current: 'A', value: 'B', expectedRevision: 0, reason: null }
+    proposal.pending = { request: 2, proposal: { extractionId: 'extraction-1', snapshotVersion: 2, corrections: [change], reply: null, dropped: [] } }
+    act(() => {
+      onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+    })
+    expect(results().proposed).toBeNull()
+  })
 })

@@ -353,3 +353,33 @@ test('containsAnySecret fails closed with keyring_unavailable when keychain is l
   const localOnly = open()
   assert.equal(await localOnly.containsAnySecret('ordinary text'), false)
 })
+
+test('containsAnySecret detects externally rotated remembered credentials immediately after prior caching and clears deleted ones', async (t) => {
+  const { c, entries, lock, unlock } = store(t)
+  const target = await c.add({ ...spec, remember: true })
+  // Load once so the original secret is cached in memory.
+  assert.equal((await c.load(target)).apiKey, key)
+  assert.equal(c.containsActiveSecret(`old ${key}`), true)
+
+  // Externally rotate the credential in the OS keychain without reloading via Connections.load().
+  const rotatedKey = 'sk-rotated-keychain-secret-999'
+  for (const k of entries.keys()) entries.set(k, rotatedKey)
+
+  // Screening MUST read fresh from keychain and immediately catch the rotated secret.
+  assert.equal(await c.containsAnySecret(`pasted ${rotatedKey}`), true)
+  // Cache is refreshed with the new secret.
+  assert.equal(c.containsActiveSecret(`cached ${rotatedKey}`), true)
+
+  // Locking keychain after caching MUST still fail closed for non-matching text so rotation while locked cannot bypass screening.
+  lock()
+  await assert.rejects(
+    () => c.containsAnySecret('ordinary text'),
+    (e: Error) => e.message === 'keyring_unavailable',
+  )
+  unlock()
+
+  // Externally deleting the keychain entry clears stale cached secret cleanly.
+  entries.clear()
+  assert.equal(await c.containsAnySecret('ordinary text'), false)
+  assert.equal(c.containsActiveSecret(`cached ${rotatedKey}`), false)
+})

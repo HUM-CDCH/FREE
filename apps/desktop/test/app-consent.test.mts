@@ -31,6 +31,7 @@ const {
   quitWithFlush,
   resolveViewSelection,
   sameTarget,
+  shouldAutoSelectImportedDocument,
 } = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
 
@@ -511,4 +512,18 @@ test('Round 4 HIGH #1 & #2: bindTrayQuitFlush surfaces listener registration fai
     /Keychain locked/i,
   )
   assert.equal(leftDocument, false)
+})
+
+test('Round 6 MEDIUM #10: shouldAutoSelectImportedDocument refuses to override navigation to another document or project while PDF import ran', () => {
+  const origin = { projectId: 'proj-A', documentId: 'doc-1', navGen: 3 }
+  // Stayed on the same project & document with unchanged navGen -> auto-select imported PDF.
+  assert.equal(shouldAutoSelectImportedDocument(origin, { projectId: 'proj-A', documentId: 'doc-1', navGen: 3 }, 'doc-imported'), true)
+  // Navigated to doc-2 in same project during import -> MUST NOT override.
+  assert.equal(shouldAutoSelectImportedDocument(origin, { projectId: 'proj-A', documentId: 'doc-2', navGen: 4 }, 'doc-imported'), false)
+  // Navigated to proj-B during import -> MUST NOT pair proj-A's doc with proj-B.
+  assert.equal(shouldAutoSelectImportedDocument(origin, { projectId: 'proj-B', documentId: 'doc-9', navGen: 4 }, 'doc-imported'), false)
+  // Navigated away and back during import (navGen advanced) -> respects user's newer navigation.
+  assert.equal(shouldAutoSelectImportedDocument(origin, { projectId: 'proj-A', documentId: 'doc-1', navGen: 5 }, 'doc-imported'), false)
+  // Started on Project overview (empty documentId) -> stays on overview.
+  assert.equal(shouldAutoSelectImportedDocument({ projectId: 'proj-A', documentId: '', navGen: 1 }, { projectId: 'proj-A', documentId: '', navGen: 1 }, 'doc-imported'), false)
 })

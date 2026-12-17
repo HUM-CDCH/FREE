@@ -386,4 +386,55 @@ describe('useSchemaChat kept with its project', () => {
     expect(persisted.map(item => item.id)).toEqual([id(30), id(31), id(32)])
     expect(result.current.unsaved).toBe(false)
   })
+
+  it('never resurrects a removed instruction when its in-flight append fails transiently (Round 6 MEDIUM #8)', async () => {
+    const firstAppend = Promise.withResolvers<void>()
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    const removedOnServer: string[] = []
+    let appendCalls = 0
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => {
+        appendCalls += 1
+        if (appendCalls === 1) return firstAppend.promise
+        persisted.push(...entries)
+      }),
+      remove: vi.fn(async (_projectId, entryId) => {
+        removedOnServer.push(entryId)
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // Start an append containing instruction 40 (removed mid-flight) and instruction 41 (kept).
+    act(() => {
+      result.current.keep([
+        { id: id(40), entry: { kind: 'instruction', text: 'Removed during flight' } },
+        { id: id(41), entry: { kind: 'instruction', text: 'Kept sibling' } },
+      ])
+    })
+    await waitFor(() => expect(appendCalls).toBe(1))
+
+    // Remove instruction 40 while the append is still in flight, then fail the append transiently.
+    act(() => {
+      result.current.remove(id(40))
+    })
+    await act(async () => {
+      firstAppend.reject(new Error('Temporary disconnect'))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.unsaved).toBe(true))
+
+    // A later message flushes the retry queue -> ONLY kept instruction 41 and new message 42 are persisted;
+    // removed instruction 40 MUST NOT return and must not issue an unnecessary server delete.
+    act(() => {
+      result.current.keep([{ id: id(42), entry: { kind: 'message', role: 'user', text: 'Next message' } }])
+    })
+    await waitFor(() => expect(persisted).toHaveLength(2))
+    expect(persisted.map(item => item.id)).toEqual([id(41), id(42)])
+    expect(removedOnServer).toEqual([])
+    expect(result.current.unsaved).toBe(false)
+  })
 })

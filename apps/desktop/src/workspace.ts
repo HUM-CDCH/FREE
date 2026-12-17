@@ -80,7 +80,7 @@ const appendSchemaRevisionParams = z.strictObject({
 const generateSchemaParams = z.strictObject({
   projectId: uuid,
   sourceRevisionIds: z.array(uuid).min(1).max(5),
-  instructions: z.union([z.string().max(12_000), z.array(z.string().max(12_000))]).nullish(),
+  instructions: z.union([z.string().max(200_000), z.array(z.string().max(200_000)).max(200)]).nullish(),
   extractionSchemaId: uuid.nullish(),
   baseRevisionId: uuid.nullish(),
   recordScope: recordScopeSchema.nullish(),
@@ -212,6 +212,7 @@ export class Workspace {
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
+      containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
       complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
@@ -258,22 +259,35 @@ export class Workspace {
     return this.connections.containsAnySecret(text)
   }
 
-  private async containsSecretInUnknown(value: unknown, seen = new Set<object>()): Promise<boolean> {
-    if (typeof value === 'string') return this.containsSensitiveAsync(value)
-    if (!value || typeof value !== 'object') return false
-    if (seen.has(value)) return false
+  private async containsSensitiveInAsync(texts: readonly string[]): Promise<boolean> {
+    const nonEmpty = texts.filter(Boolean)
+    if (!nonEmpty.length) return false
+    if (nonEmpty.some(text => this.containsSensitiveSync(text))) return true
+    return this.connections.containsAnySecretIn(nonEmpty)
+  }
+
+  private collectStrings(value: unknown, out: string[], seen = new Set<object>()): void {
+    if (typeof value === 'string') {
+      if (value) out.push(value)
+      return
+    }
+    if (!value || typeof value !== 'object') return
+    if (seen.has(value)) return
     seen.add(value)
     if (Array.isArray(value)) {
-      for (const item of value) {
-        if (await this.containsSecretInUnknown(item, seen)) return true
-      }
-      return false
+      for (const item of value) this.collectStrings(item, out, seen)
+      return
     }
     for (const [k, v] of Object.entries(value)) {
-      if (await this.containsSensitiveAsync(k)) return true
-      if (await this.containsSecretInUnknown(v, seen)) return true
+      if (k) out.push(k)
+      this.collectStrings(v, out, seen)
     }
-    return false
+  }
+
+  private async containsSecretInUnknown(value: unknown): Promise<boolean> {
+    const strings: string[] = []
+    this.collectStrings(value, strings)
+    return this.containsSensitiveInAsync(strings)
   }
 
   private assertProject(projectId: string) {

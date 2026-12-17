@@ -136,6 +136,8 @@ export function useProjectChatLog(
   const [unsaved, setUnsaved] = useState(false)
   const queue = useRef<{ id: string; entry: ProjectChatEntry }[]>([])
   const clearAbortedRef = useRef<Map<number, { id: string; entry: ProjectChatEntry }[]>>(new Map())
+  const removedIdsRef = useRef(new Set<string>())
+  const notPersistedIdsRef = useRef(new Set<string>())
   const writing = useRef<Promise<void>>(Promise.resolve())
   const clearGenRef = useRef(0)
   const transportRef = useRef(transport)
@@ -167,7 +169,9 @@ export function useProjectChatLog(
         const flushClearGen = clearGenRef.current
         lastClearGen = flushClearGen
         // Out of the queue while it is sent: a removal meanwhile waits for it, then deletes what it stored.
-        const batch = queue.current.splice(0, PROJECT_CHAT_APPEND_LIMIT)
+        const rawBatch = queue.current.splice(0, PROJECT_CHAT_APPEND_LIMIT)
+        const batch = rawBatch.filter((item) => !removedIdsRef.current.has(item.id))
+        if (batch.length === 0) continue
         try {
           const activeTransport = transportRef.current
           if (activeTransport) {
@@ -176,12 +180,19 @@ export function useProjectChatLog(
             await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
           }
         } catch (error) {
+          const surviving = batch.filter((item) => {
+            if (removedIdsRef.current.has(item.id)) {
+              notPersistedIdsRef.current.add(item.id)
+              return false
+            }
+            return true
+          })
           // If Clear conversation ran while this write was in flight, hold retryable entries until Clear settles:
           // a successful Clear discards them (ADR 0029), while a failed Clear restores them (ADR 0028).
           if (flushClearGen !== clearGenRef.current) {
-            if (!isNonRetryableProjectChatError(error)) {
+            if (!isNonRetryableProjectChatError(error) && surviving.length > 0) {
               const stashed = clearAbortedRef.current.get(clearGenRef.current) ?? []
-              stashed.push(...batch)
+              stashed.push(...surviving)
               clearAbortedRef.current.set(clearGenRef.current, stashed)
             }
             return
@@ -195,15 +206,16 @@ export function useProjectChatLog(
               : -1
             if (rejectedIndex >= 0) {
               const rejected = batch[rejectedIndex]!
-              const remaining = batch.slice(rejectedIndex + 1)
+              const remaining = batch.slice(rejectedIndex + 1).filter((item) => !removedIdsRef.current.has(item.id))
               if (remaining.length > 0) queue.current.unshift(...remaining)
-              onRejectedRef.current?.([rejected], error)
-            } else {
-              onRejectedRef.current?.(batch, error)
+              if (!removedIdsRef.current.has(rejected.id)) onRejectedRef.current?.([rejected], error)
+            } else if (surviving.length > 0) {
+              onRejectedRef.current?.(surviving, error)
             }
             continue
           }
-          queue.current.unshift(...batch)
+          if (surviving.length === 0) continue
+          queue.current.unshift(...surviving)
           setUnsaved(true)
           return
         }
@@ -220,11 +232,14 @@ export function useProjectChatLog(
 
   const remove = useCallback((id: string) => {
     if (!projectContextId) return
+    removedIdsRef.current.add(id)
     // Not yet sent: it never will be. Otherwise after every write before it, so the entry exists to remove.
     const queued = queue.current.length
     queue.current = queue.current.filter((item) => item.id !== id)
     if (queue.current.length !== queued) return
     writing.current = writing.current.then(() => {
+      // If the in-flight append failed and dropped this entry, it was never stored on the server.
+      if (notPersistedIdsRef.current.delete(id)) return Promise.resolve()
       const activeTransport = transportRef.current
       const pending = activeTransport
         ? (activeTransport.remove ? activeTransport.remove(projectContextId, id) : Promise.resolve())
@@ -248,10 +263,10 @@ export function useProjectChatLog(
       await cleared
     } catch (error) {
       // Still stored: restore both any in-flight batch that failed during Clear and what was queued before Clear
-      // (unless superseded by a newer clear), marking the log unsaved so the next write retries them (ADR 0028).
+      // (excluding removed entries, unless superseded by a newer clear), marking unsaved so the next write retries (ADR 0028).
       const failedInFlight = clearAbortedRef.current.get(clearGen) ?? []
       clearAbortedRef.current.delete(clearGen)
-      const restored = [...failedInFlight, ...dropped]
+      const restored = [...failedInFlight, ...dropped].filter((item) => !removedIdsRef.current.has(item.id))
       if (clearGen === clearGenRef.current && restored.length > 0) {
         queue.current.unshift(...restored)
         setUnsaved(true)
@@ -259,7 +274,11 @@ export function useProjectChatLog(
       throw error
     }
     clearAbortedRef.current.delete(clearGen)
-    if (clearGen === clearGenRef.current) setUnsaved(false)
+    if (clearGen === clearGenRef.current) {
+      removedIdsRef.current.clear()
+      notPersistedIdsRef.current.clear()
+      setUnsaved(false)
+    }
   }, [projectContextId])
 
   return { loaded: projectContextId ? loaded : null, unsaved, keep, remove, clear }

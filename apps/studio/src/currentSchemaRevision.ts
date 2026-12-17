@@ -748,13 +748,15 @@ export function createSchemaEditorController(
   function applyDraft(definition: SchemaDefinition, message: string) {
     // The draft has drifted from the acknowledged revision, so the accepted
     // result pin drops until the save engine acknowledges again.
+    // Start persistence.edit BEFORE publishing so subscribers never observe
+    // an updated draft with a stale 'saved' status on the previous revision.
     historicalPreview = null
     draft = definition
     draftVersion += 1
+    persistence.edit(definition)
     publish()
     // An empty label is a caller that shows its own notice (the field-row delete and its Undo).
     if (message) options.onCommitMessage?.(message)
-    persistence.edit(definition)
   }
 
   function definitionProblems(definition: SchemaDefinition): Map<string, string> {
@@ -1186,9 +1188,10 @@ export function createSchemaEditorController(
         apply(mutator, message) {
           const valid = validity()
           if (!valid.ok) return valid
-          proposal = null
+          // Keep proposal ownership held while mutate() runs persistence.edit(), so no subscriber
+          // can treat the controller as idle and switch templates before the edit is queued on this schema.
           const result = mutate(mutator, message)
-          if (!result.ok) proposal = token
+          if (result.ok) proposal = null
           publish()
           return result
         },

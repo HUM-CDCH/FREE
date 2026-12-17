@@ -238,36 +238,42 @@ export class Connections {
   }
 
   /**
-   * Checks `text` against all active session keys, auth URLs, AND lazily loads/caches remembered keychain
-   * secrets so post-restart remembered keys can never leak into chat, templates, or SQLite.
+   * Checks `texts` against all active session keys, auth URLs, AND reads active remembered keychain
+   * secrets fresh from the OS keychain so post-restart or externally rotated remembered credentials
+   * can never leak into chat, templates, or SQLite.
    * Fails CLOSED with `keyring_unavailable` if an active remembered connection exists and the OS keychain
    * cannot be read; skips only externally deleted/missing entries (`null`) and concurrently forgotten targets.
    */
-  async containsAnySecret(text: string): Promise<boolean> {
-    if (!text) return false
-    if (this.containsActiveSecret(text)) return true
-    const missing = this.list().filter(
-      t => t.credential === 'remembered' && !this.#loadedSecrets.has(t.id),
-    )
-    if (!missing.length) return false
+  async containsAnySecretIn(texts: readonly string[]): Promise<boolean> {
+    const nonEmpty = texts.filter(Boolean)
+    if (!nonEmpty.length) return false
+    if (nonEmpty.some(t => this.containsActiveSecret(t))) return true
+    const remembered = this.list().filter(t => t.credential === 'remembered')
+    if (!remembered.length) return false
     return this.serial(async () => {
-      if (this.containsActiveSecret(text)) return true
-      for (const target of missing) {
-        if (this.#loadedSecrets.has(target.id)) continue
+      if (nonEmpty.some(t => this.containsActiveSecret(t))) return true
+      for (const target of remembered) {
         let current: Target
         try { current = this.active(target) }
         catch { continue }
         if (current.credential !== 'remembered') continue
         // Intentionally propagate keyring_unavailable so secret screening fails closed.
         const apiKey = await this.keyring(current, e => e.getPassword())
-        if (!apiKey || !key.safeParse(apiKey).success) continue
         try { this.active(current) }
         catch { continue }
+        if (!apiKey || !key.safeParse(apiKey).success) {
+          this.#loadedSecrets.delete(current.id)
+          continue
+        }
         this.#loadedSecrets.set(current.id, apiKey)
-        if (text.includes(apiKey)) return true
+        if (nonEmpty.some(t => t.includes(apiKey))) return true
       }
-      return this.containsActiveSecret(text)
+      return nonEmpty.some(t => this.containsActiveSecret(t))
     })
+  }
+
+  async containsAnySecret(text: string): Promise<boolean> {
+    return this.containsAnySecretIn([text])
   }
 
   async reauthorize(expected: Target, apiKey: string): Promise<void> {

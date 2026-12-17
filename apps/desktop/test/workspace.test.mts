@@ -1835,3 +1835,107 @@ test('Workspace reports reviewed=true for finalized stopped extractions and retu
   assert.equal(v2.provenance.model, targetB.model)
   assert.equal(v2.provenance.baseUrl, targetB.baseUrl)
 })
+
+test('Workspace catches externally rotated remembered credentials on persistence and accepts >12,000-char regeneration instructions', async (t) => {
+  const initialSecret = 'sk-initial-remembered-secret-111'
+  const rotatedSecret = 'sk-rotated-remembered-secret-222'
+  const keyringStore = new Map<string, string>()
+  let keyringGets = 0
+  const { q, lib, file } = fixture(t)
+  const c = new Connections(q, 'profile', async (service, account) => ({
+    async getPassword() {
+      keyringGets++
+      return keyringStore.get(service + ':' + account) ?? null
+    },
+    async setPassword(value) {
+      keyringStore.set(service + ':' + account, value)
+    },
+    async deleteCredential() {
+      return keyringStore.delete(service + ':' + account)
+    },
+  }))
+  const engine = new Engine(q, lib, async () => {
+    throw Error('unused')
+  })
+  const reviews = new Reviews(q)
+  const app = new Workspace(
+    q,
+    lib,
+    c,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => ({
+      text: JSON.stringify({ _description: 'Catalog entry', title: 'string' }),
+      inputTokens: 10,
+      outputTokens: 5,
+    }),
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+
+  const { id: projectId } = await call('createProject', { name: 'Rotation & Long Notes' })
+  const imported = await call('importPDF', { projectId, path: file, ocr: false })
+  const rememberedTarget = await call('addConnection', {
+    provider: 'openai',
+    model: 'gpt-4o',
+    apiKey: initialSecret,
+    remember: true,
+  })
+  await call('assign', { schema: rememberedTarget.id, chat: rememberedTarget.id, extract: rememberedTarget.id })
+  // Cache initialSecret via load().
+  assert.equal((await c.load(rememberedTarget)).apiKey, initialSecret)
+
+  // Externally rotate the credential in the OS keychain without calling load() again.
+  for (const k of keyringStore.keys()) keyringStore.set(k, rotatedSecret)
+
+  // Both project chat and template persistence MUST reject the rotated credential with secret_in_message,
+  // and multi-field template screening MUST batch into a single fresh keychain read per remembered connection.
+  const getsBeforeSave = keyringGets
+  await assert.rejects(
+    call('initializeSchemaRevision', {
+      projectId,
+      name: 'Rotated secret template',
+      definition: {
+        recordDescription: 'Entries',
+        recordScope: 'document',
+        schemaNodes: [
+          { id: 'f1', name: 'field_a', type: 'string', description: 'Clean note' },
+          { id: 'f2', name: 'field_b', type: 'string', description: `Oops ${rotatedSecret}` },
+          { id: 'f3', name: 'field_c', type: 'string', description: 'Another clean note' },
+        ],
+      },
+    }),
+    /secret_in_message/,
+  )
+  assert.equal(keyringGets - getsBeforeSave, 1, 'template screening must batch into one keychain read per remembered connection')
+
+  await assert.rejects(
+    call('appendProjectChat', {
+      projectId,
+      entry: { kind: 'message', role: 'user', text: `New key ${rotatedSecret}` },
+    }),
+    /secret_in_message/,
+  )
+  assert.deepEqual(await call('listProjectChat', { projectId }), [])
+
+  // Regenerating with >12,000-char field notes (100 fields x 140-char notes) succeeds through Workspace IPC.
+  const longInstructions = Array.from(
+    { length: 100 },
+    (_, i) => `- field_${i}: ${'d'.repeat(140)}`,
+  ).join('\n')
+  assert.ok(longInstructions.length > 15_000)
+  const generated = await call('generateSchema', {
+    projectId,
+    sourceRevisionIds: [imported.id],
+    instructions: longInstructions,
+    operationId: randomUUID(),
+  })
+  assert.equal(generated.definition.recordDescription, 'Catalog entry')
+})

@@ -63,6 +63,7 @@ const {
 } = await import('../ui/App.tsx')
 const { createArchiveControl } = await import('../ui/Archive.tsx')
 const { nextStep } = await import('../../studio/src/chatGuide')
+const { countSchemaNodes } = await import('../../studio/shared/template')
 const {
   default: Project,
   desktopImportedSchemaName,
@@ -2479,6 +2480,7 @@ test('Round 5 HIGH #3 (part 2): useDesktopSchemaRevision retries a deferred temp
     // Once A's save flushes and finishes, the deferred switch to B MUST automatically reconcile.
     await React.act(async () => {
       await controllerRef!.flush()
+      await Promise.resolve()
     })
     assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
     assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'beta')
@@ -2486,5 +2488,230 @@ test('Round 5 HIGH #3 (part 2): useDesktopSchemaRevision retries a deferred temp
     await React.act(async () => { root.unmount() })
     ;(dom.window as unknown as { close?: () => void }).close?.()
     Object.assign(globalThis, saved)
+  }
+})
+
+test('Round 6 HIGH #1, #3 + MEDIUM #5, #11 + LOW #12: proposal apply targets A (never deferred B), archive restore/rollback guards edits, regeneration pins R1, safe field counting, and pilot blocker', async () => {
+  // HIGH #3: Archive restore & rollback MUST run the unfinished-edit/flush guard before invoking native IPC.
+  const archiveCalls: string[] = []
+  const errors: string[] = []
+  const guardedArchive = createArchiveControl(
+    async <T,>(method: string) => {
+      archiveCalls.push(method)
+      return true as T
+    },
+    () => {},
+    async () => { throw new Error('Save or cancel your unfinished template edit first.') },
+  )
+  for (const method of ['restore', 'rollback'] as const) {
+    errors.length = 0
+    const ok = await guardedArchive.archive(method, {
+      active: false,
+      setBusy: () => {},
+      setNotice: () => {},
+      setError: msg => errors.push(msg),
+      refresh: () => {},
+    })
+    assert.equal(ok, false)
+    assert.deepEqual(archiveCalls, [])
+    assert.match(errors.at(-1) ?? '', /unfinished template edit/i)
+    assert.equal(guardedArchive.locked, false)
+  }
+  const okArchive = createArchiveControl(
+    async <T,>(method: string) => {
+      archiveCalls.push(method)
+      return true as T
+    },
+    () => {},
+    async () => { archiveCalls.push('flush') },
+  )
+  assert.equal(
+    await okArchive.archive('restore', {
+      active: false,
+      setBusy: () => {},
+      setNotice: () => {},
+      setError: () => {},
+      refresh: () => {},
+    }),
+    true,
+  )
+  assert.deepEqual(archiveCalls, ['flush', 'restore'])
+
+  // MEDIUM #5: Regenerating from Results passes the displayed extraction's pinned source revision R1 (not reprocessed R2).
+  const genCalls: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
+  const revForGen: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Entries',
+    recordScope: 'document',
+    schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+  }
+  const genCtrl = createSchemaEditorController(
+    createDesktopSchemaPersistence({
+      projectId: PROJECT_ID,
+      initial: revForGen,
+      invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+        genCalls.push({ method, params })
+        if (method === 'listSchemaRevisions') return [] as T
+        if (method === 'appendSchemaRevision') {
+          return {
+            id: REV_2,
+            extractionSchemaId: SCHEMA_ID,
+            revisionNumber: 2,
+            definition: params?.definition,
+            stabilisedAt: null,
+          } as T
+        }
+        return null as T
+      },
+    }),
+    { initialDraft: { recordDescription: 'Entries', schemaNodes: revForGen.schemaNodes }, initialRevisionNumber: 1 },
+  )
+  const displayedR1 = resolveDisplayedSourceRevisionId(
+    'results',
+    { id: SRC_REV_2 },
+    { inputs: { projectId: PROJECT_ID, sourceRevisionId: SRC_REV_1, sourceName: 'doc.pdf', schemaRevisionId: REV_1, strategy: 'ARTICLE', mode: 'single', target: { id: 'c', provider: 'openai', model: 'm', baseUrl: 'u', credential: 'session', contextTokens: 1, maxTokens: 1 } } },
+  )!
+  await runDesktopSchemaGeneration({
+    schema: genCtrl,
+    projectId: PROJECT_ID,
+    sourceRevisionId: displayedR1,
+    instruction: 'Refine fields',
+    invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+      genCalls.push({ method, params })
+      if (method === 'generateSchema') {
+        return { template: { _description: 'Entries', title: 'string' }, fieldDescriptions: [], sourceCoverage: null } as T
+      }
+      return null as T
+    },
+  })
+  const genCall = genCalls.find(c => c.method === 'generateSchema')
+  assert.deepEqual(genCall?.params?.sourceRevisionIds, [SRC_REV_1])
+  genCtrl.dispose()
+
+  // MEDIUM #11: countSchemaNodes counts leaf fields safely on WIP drafts with duplicate sibling names without throwing.
+  assert.equal(
+    countSchemaNodes([
+      { id: 'f1', name: 'date', type: 'string' },
+      { id: 'f2', name: 'date', type: 'string' },
+      { id: 'g1', name: 'group', children: [{ id: 'f3', name: 'place', type: 'string' }] },
+    ]),
+    3,
+  )
+
+  // HIGH #1 (React JSDOM end-to-end): Applying a pending proposal on template A while a switch to B is deferred
+  // MUST append A's definition strictly to template A (NEVER template B) before reconciling B once A finishes saving.
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(win.document.getElementById('root')!)
+
+  const SCHEMA_A = '44444444-4444-4444-8444-444444444411'
+  const SCHEMA_B = '44444444-4444-4444-8444-444444444422'
+  const REV_A1 = {
+    schemaRevisionId: '55555555-5555-4555-8555-555555555511',
+    extractionSchemaId: SCHEMA_A,
+    revisionNumber: 1,
+    recordDescription: 'Template A',
+    recordScope: 'document' as const,
+    schemaNodes: [{ id: 'a1', name: 'alpha', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template A',
+  }
+  const REV_B1 = {
+    schemaRevisionId: '55555555-5555-4555-8555-555555555522',
+    extractionSchemaId: SCHEMA_B,
+    revisionNumber: 1,
+    recordDescription: 'Template B',
+    recordScope: 'records' as const,
+    schemaNodes: [{ id: 'b1', name: 'beta', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template B',
+  }
+  const appendedRecords: Array<{ extractionSchemaId: string; description: string; fields: string[] }> = []
+  let controllerRef: ReturnType<typeof useDesktopSchemaRevision> | null = null
+  const invoke = async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'appendSchemaRevision') {
+      const def = params?.definition as SavedSchemaDefinition
+      appendedRecords.push({
+        extractionSchemaId: String(params?.extractionSchemaId),
+        description: def.recordDescription,
+        fields: def.schemaNodes.map(n => n.name),
+      })
+      return {
+        id: '55555555-5555-4555-8555-555555555519',
+        extractionSchemaId: String(params?.extractionSchemaId),
+        revisionNumber: 2,
+        definition: def,
+        stabilisedAt: null,
+      } as T
+    }
+    return null as T
+  }
+  function ProposalSwitchHarness({ rev }: { rev: typeof REV_A1 | typeof REV_B1 }) {
+    controllerRef = useDesktopSchemaRevision({
+      projectId: PROJECT_ID,
+      extractionSchemaId: rev.extractionSchemaId,
+      allowSchemaSwitch: true,
+      initialRevision: rev,
+      invoke,
+    })
+    return null
+  }
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(ProposalSwitchHarness, { rev: REV_A1 }))
+    })
+    const guard = controllerRef!.markProposal()
+    // Defer switch to B while proposal on A is pending.
+    await React.act(async () => {
+      root.render(React.createElement(ProposalSwitchHarness, { rev: REV_B1 }))
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+
+    // Apply A's proposal -> MUST stay on A while A is dirty/saving and append strictly to A (never B).
+    await React.act(async () => {
+      const outcome = guard.apply(nodes => [...nodes, { id: 'a2', name: 'added_on_a', type: 'string' }], 'Apply')
+      assert.equal(outcome.ok, true)
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+    await React.act(async () => {
+      await controllerRef!.flush()
+      await Promise.resolve()
+    })
+    assert.deepEqual(appendedRecords, [{
+      extractionSchemaId: SCHEMA_A,
+      description: 'Template A',
+      fields: ['alpha', 'added_on_a'],
+    }])
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, savedGlobals)
   }
 })

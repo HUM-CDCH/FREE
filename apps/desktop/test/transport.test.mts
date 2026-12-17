@@ -1218,6 +1218,10 @@ test('HTTP 400/422 schema-validation and nested schema-keyword errors never trig
     | 'fastapi-nested-loc'
     | 'fastapi-schema-oneof'
     | 'quoted-keyword-top-param'
+    | 'in-context-enum'
+    | 'quoted-enum'
+    | 'quoted-nullable'
+    | 'quoted-default'
     | 'ok' = 'invalid-json-schema'
 
   t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
@@ -1313,6 +1317,54 @@ test('HTTP 400/422 schema-validation and nested schema-keyword errors never trig
         { status: 400 },
       )
     }
+    if (mode === 'in-context-enum') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "In context=('properties', 'check'), 'enum' is not permitted",
+            type: 'invalid_request_error',
+            param: 'response_format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'quoted-enum') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "'enum' is not supported",
+            type: 'invalid_request_error',
+            param: 'response_format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'quoted-nullable') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "'nullable' is not allowed",
+            type: 'invalid_request_error',
+            param: 'response_format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'quoted-default') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "'default' is not permitted",
+            type: 'invalid_request_error',
+            param: 'response_format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
     return Response.json({
       model: body.model,
       choices: [{ message: { content: text }, finish_reason: 'stop' }],
@@ -1335,6 +1387,10 @@ test('HTTP 400/422 schema-validation and nested schema-keyword errors never trig
     'fastapi-nested-loc',
     'fastapi-schema-oneof',
     'quoted-keyword-top-param',
+    'in-context-enum',
+    'quoted-enum',
+    'quoted-nullable',
+    'quoted-default',
   ] as const) {
     bodies.length = 0
     mode = nextMode

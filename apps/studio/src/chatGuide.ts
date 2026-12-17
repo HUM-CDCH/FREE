@@ -333,6 +333,9 @@ export function extractStep(input: GuideInput, request: number): StepCard {
     options.push({ action: 'run', label: 'Only this document', hint: input.sourceDocumentName, tone: 'secondary',
       disabled: !run.available || blocker !== null, description: runDescription(input, input.latest !== null) })
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
+  const hasFields = input.revision.fieldCount > 0
+  const schemaExecutable = schemaReady && hasFields
+  const emptyFieldsNotice = schemaReady && !hasFields ? 'Add at least one field before extracting.' : null
   let picker: StepCard['picker']
   if (project && schemaReady) {
     const { summary, documents, currentDocumentId } = project
@@ -358,7 +361,7 @@ export function extractStep(input: GuideInput, request: number): StepCard {
       }
       options.push({ action: 'pilot', label: 'Documents in this project · {n}', tone: 'positive', picks: true,
         hint: `Until the template is approved, try it on at most ${plural(PILOT_BATCH_SELECTION_LIMIT, 'document')}`,
-        disabled: !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0 })
+        disabled: !schemaExecutable || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0 })
     }
   }
   const blocked = options.every(({ disabled }) => disabled)
@@ -367,8 +370,8 @@ export function extractStep(input: GuideInput, request: number): StepCard {
     key: `extract:${request}`,
     title: 'Extract',
     question: 'Which documents should be extracted?',
-    notice: !blocked && blocker === null ? undefined : project?.summary.runningBatch ? 'A batch extraction is running: wait for it to finish.'
-      : blocker?.message ?? run?.unavailableReason ?? 'Nothing can be extracted until the template is ready.',
+    notice: !blocked && blocker === null && emptyFieldsNotice === null ? undefined : project?.summary.runningBatch ? 'A batch extraction is running: wait for it to finish.'
+      : blocker?.message ?? emptyFieldsNotice ?? run?.unavailableReason ?? 'Nothing can be extracted until the template is ready.',
     error: project?.error ?? undefined,
     picker,
     options: [...options, ...recovery, notYet],
@@ -438,6 +441,8 @@ function projectStep(input: GuideInput): StepCard | null {
   }
   const blocker = input.blocker ?? null
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
+  const hasFields = input.revision.fieldCount > 0
+  const schemaExecutable = schemaReady && hasFields
   // A schema saved here moves the phase on before the project's summary is read again.
   const next = workflow.next?.step === 'schema' && schemaReady ? { step: 'pilot' as const, label: 'Try template on a few documents', action: 'pilot' as const } : workflow.next
   const projectWideExport = input.capabilities?.projectWideExport ?? true
@@ -462,13 +467,14 @@ function projectStep(input: GuideInput): StepCard | null {
     if (!schemaReady && blocker === null) return null
     const initial = [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)]
       .filter((id) => documents.some((document) => document.id === id)).slice(0, 3)
-    const pilotDisabled = !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0
+    const pilotDisabled = !schemaExecutable || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0
+    const pilotNotice = blocker?.message ?? (!hasFields ? 'Add at least one field before trying the template.' : undefined)
     return {
       key: `pilot:${input.revision.id ?? 'blocked'}`,
       title: next.label === REVISED_PILOT ? next.label : 'Try template on a few documents',
       question: `Check the results on a few before extracting all ${plural(documents.length, 'document')}?`,
       detail: [['Template', `${input.revision.number !== null ? `revision ${input.revision.number} · ` : ''}${plural(input.revision.fieldCount, 'field')}`]],
-      notice: blocker?.message,
+      notice: pilotNotice,
       error: project.error ?? undefined,
       picker: { documents, initial, limit: PILOT_BATCH_SELECTION_LIMIT },
       options: [
@@ -550,18 +556,19 @@ function untried(project: ProjectGuideInput, revisionId: string | null): string[
 function moreDocumentsStep(input: GuideInput, project: ProjectGuideInput, revisionId: string | null): StepCard | null {
   if (project.moreDocuments !== 'adding' || project.batches === null) return null
   const blocker = input.blocker ?? null
-  const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
+  const schemaExecutable = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null && input.revision.fieldCount > 0
   const left = untried(project, revisionId)
   const skip: StepOption = { action: 'skip-more', label: 'Back to the approval', tone: 'secondary' }
   const upload: StepOption[] = project.canUpload ? [{ action: 'upload', label: 'Upload documents', tone: left.length > 0 ? 'secondary' : 'positive',
     disabled: project.uploading, description: 'Add PDFs to this project' }] : []
   if (left.length > 0) {
-    const pilotDisabled = !schemaReady || project.busy || project.summary.runningBatch !== null || blocker !== null
+    const pilotDisabled = !schemaExecutable || project.busy || project.summary.runningBatch !== null || blocker !== null
+    const pilotNotice = blocker?.message ?? (input.revision.fieldCount === 0 ? 'Add at least one field before trying the template.' : undefined)
     return {
       key: `more-trial:${revisionId}`,
       title: 'Try template on more documents',
       question: 'Which documents should the template be tried on?',
-      notice: blocker?.message ?? (project.uploading ? 'Reading the new documents…' : undefined),
+      notice: pilotNotice ?? (project.uploading ? 'Reading the new documents…' : undefined),
       error: project.error ?? undefined,
       picker: { documents: project.documents.filter(({ id }) => left.includes(id)), initial: left.slice(0, PILOT_BATCH_SELECTION_LIMIT),
         limit: PILOT_BATCH_SELECTION_LIMIT },

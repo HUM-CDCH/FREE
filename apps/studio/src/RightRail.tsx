@@ -182,14 +182,22 @@ function RightRail({
   const shownReader = inspection.reader
   const inspectedReading = useDurableReading(shownReader === latestReader ? null : shownReader)
   const shownReading = shownReader === latestReader ? latestReading : inspectedReading
-  // The chat corrects the result Results shows, at the snapshot it shows, unless it is shown read-only (ADR 0035).
+  // The chat corrects the result Results actually displays (including local History cuts), never read-only cuts (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
+  const [displayedCut, setDisplayedCut] = useState<{
+    extractionId: string
+    snapshotVersion: number
+    feedbackVersion: number
+    readOnly: boolean
+  } | null>(null)
+  const activeDisplayedCut = displayedCut?.extractionId === shownExtractionId ? displayedCut : null
+  const shownReadOnly = inspection.readOnly || Boolean(activeDisplayedCut?.readOnly)
   const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
     ? shownReading.latestPage
     : null
-  const shownSnapshot = inspection.cut?.snapshotVersion ?? shownPage?.snapshotVersion ?? null
-  const correctionTarget = useMemo(() => shownExtractionId && !inspection.readOnly
-    ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, inspection.readOnly])
+  const shownSnapshot = activeDisplayedCut?.snapshotVersion ?? inspection.cut?.snapshotVersion ?? shownPage?.snapshotVersion ?? null
+  const correctionTarget = useMemo(() => shownExtractionId && !shownReadOnly
+    ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, shownReadOnly])
   // A request the template cannot hold is proposed as a template change (ADR 0037), with the chat as it is by then.
   const proposeTemplateChange = useRef(chat.proposeTemplateChange)
   useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })
@@ -306,8 +314,12 @@ function RightRail({
   // The changes the chat proposes show on their values in Results, as a template change shows in the Template view;
   // a new proposal opens Results unless it is already shown.
   const pendingCorrections = corrections.pending
-  const proposed = useMemo(() => pendingCorrections && { key: pendingCorrections.request, extractionId: pendingCorrections.proposal.extractionId,
-    changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)) }, [pendingCorrections])
+  const proposed = useMemo(() => pendingCorrections && {
+    key: pendingCorrections.request,
+    extractionId: pendingCorrections.proposal.extractionId,
+    snapshotVersion: pendingCorrections.proposal.snapshotVersion,
+    changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)),
+  }, [pendingCorrections])
   const proposalRequest = pendingCorrections?.request ?? null
   const showProposal = useEffectEvent(() => { if (activeView !== 'results') handleViewChange('results') })
   useEffect(() => { if (proposalRequest !== null) showProposal() }, [proposalRequest])
@@ -505,7 +517,8 @@ function RightRail({
           onShowResults={() => handleViewChange('results')}
           onShowHistory={() => handleViewChange('history')}
           nextReview={nextReview}
-          proposed={proposed}
+          proposed={shownReadOnly ? null : proposed}
+          onDisplayedCut={setDisplayedCut}
         /> : <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
           <p className="m-0 text-content font-semibold text-ink">No results yet</p>
           <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">

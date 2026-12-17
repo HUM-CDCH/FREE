@@ -88,6 +88,14 @@ export function createArchiveControl(
       setNotice('')
       setError('')
       try {
+        if ((method === 'restore' || method === 'rollback') && beforeInstallUpdate) {
+          try {
+            await beforeInstallUpdate()
+          } catch (reason) {
+            setError(explainDesktopError(reason))
+            return false
+          }
+        }
         const result = await invoke<unknown>(method)
         if (method === 'exit' || result === false) return true
         if (method === 'backup' && typeof result === 'string' && /^FREE-[a-zA-Z0-9-]{1,64}$/.test(result))

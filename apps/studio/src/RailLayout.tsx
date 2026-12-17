@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { nodesToTemplate, type SchemaNode, type RecordScope } from 'extraction/schema'
+import { type SchemaNode, type RecordScope } from 'extraction/schema'
 import type { ExtractionExecutionStatus } from '../shared/extraction.contract'
-import { countTemplateFields } from '../shared/template'
+import { countSchemaNodes } from '../shared/template'
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 import PanelToggleIcon from './PanelToggleIcon'
 import { ApprovedGlyph, PauseGlyph, RejectedGlyph, SpinnerGlyph, StopGlyph } from './ui/icons'
@@ -221,7 +221,7 @@ export function WorkflowCard({
   repeat?: ReactNode
   actions: ReactNode
 }) {
-  const count = template?.nodes && countTemplateFields(nodesToTemplate(template.nodes))
+  const count = template?.nodes && countSchemaNodes(template.nodes)
   const fields = count != null ? `${count} field${count === 1 ? '' : 's'}` : undefined
   const scope = template?.scope && RECORD_SCOPE_WORDS[template.scope].short.toLowerCase()
   const approval = template?.approved == null ? undefined : template.approved ? 'approved' : 'draft'
