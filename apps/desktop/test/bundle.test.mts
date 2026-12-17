@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { buildEnv } from '../bundle.mjs'
 import { notices } from '../notices.mjs'
-import { hasLicenseGap, manifest, portable, stageCrt } from '../build.mjs'
+import { hasLicenseGap, manifest, portable, readOptionalCodexCatalog, stageCrt } from '../build.mjs'
 import {
   extractCodexArchive,
   parseTarGz,
@@ -406,7 +406,7 @@ test('stageCodexPackage stages archive with per-file SHA-256 and rejects missing
   assert.equal(readFileSync(join(root, 'codex/codex-path/rg.exe'), 'utf8'), 'rg-bytes')
 })
 
-test('notices includes Codex and Ripgrep rows and detects missing license files', (t) => {
+test('notices includes Optional Codex and Ripgrep rows and detects missing license files', (t) => {
   const { base } = tree(t)
   const root = join(base, 'staged')
   function file(path: string, text: string) {
@@ -420,7 +420,15 @@ test('notices includes Codex and Ripgrep rows and detects missing license files'
       python: '3.13.18',
       packages: { dummy: '1' },
       npm: { app: { version: '1', license: 'MIT' } },
-      codex: { version: '0.178.0', target: 'x86_64-pc-windows-msvc', entrypoint: 'bin/codex-app-server.exe', files: {} },
+      optionalComponents: {
+        codex: {
+          version: '0.178.0',
+          tag: 'rust-v0.178.0',
+          license: 'Apache-2.0',
+          ripgrepVersion: '16.0.0',
+          ripgrepLicense: 'MIT OR Unlicense',
+        },
+      },
     }),
   )
   file('licenses/app/LICENSE', 'MIT')
@@ -438,13 +446,37 @@ test('notices includes Codex and Ripgrep rows and detects missing license files'
 
   const okReport = notices(root)
   assert.equal(hasLicenseGap(okReport), false)
-  assert.match(okReport, /Runtime \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
-  assert.match(okReport, /Runtime \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
+  assert.match(okReport, /Optional \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
+  assert.match(okReport, /Optional \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
 
   rmSync(join(root, 'licenses/codex/NOTICE'))
   const gapReport = notices(root)
   assert.equal(hasLicenseGap(gapReport), true)
   assert.match(gapReport, /codex-app-server .*GAP/)
+})
+
+test('readOptionalCodexCatalog validates all 6 pinned targets and build.mjs excludes runtime/codex', (t) => {
+  const catalogPath = join(import.meta.dirname, '../src/codex-release-catalog.json')
+  const meta = readOptionalCodexCatalog(catalogPath)
+  assert.equal(meta.version, '0.178.0')
+  assert.equal(meta.tag, 'rust-v0.178.0')
+  assert.equal(meta.license, 'Apache-2.0')
+  assert.equal(meta.ripgrepVersion, '16.0.0')
+  assert.equal(meta.ripgrepLicense, 'MIT OR Unlicense')
+  assert.equal(meta.targets.length, 6)
+
+  const { base } = tree(t)
+  const badCatalogPath = join(base, 'bad-catalog.json')
+  const raw = JSON.parse(readFileSync(catalogPath, 'utf8'))
+  raw.targets['win32:x64'].archive.sha256 = '0'.repeat(64)
+  writeFileSync(badCatalogPath, JSON.stringify(raw))
+  assert.throws(() => readOptionalCodexCatalog(badCatalogPath), /SHA-256 mismatch/)
+
+  const buildSrc = readFileSync(join(import.meta.dirname, '../build.mjs'), 'utf8')
+  assert.doesNotMatch(buildSrc, /stageCodexPackage\(/)
+  assert.match(buildSrc, /runtime\/codex must not be bundled/)
+  const noticesSrc = readFileSync(join(import.meta.dirname, '../notices.mjs'), 'utf8')
+  assert.doesNotMatch(noticesSrc, /ensureCodexPackage/)
 })
 
 test('hasLicenseGap inspects only the inventory index block', () => {

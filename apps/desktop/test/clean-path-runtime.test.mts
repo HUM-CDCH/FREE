@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
@@ -14,7 +14,6 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
@@ -31,8 +30,6 @@ import { Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import {
   createCodexAuthController,
-  listCodexModels,
-  resolveCodexExecutable,
   type CodexAuthController,
 } from '../src/transport.ts'
 import { access } from '../src/vault.ts'
@@ -274,130 +271,18 @@ test('Clean PATH: bundled Python 3.13 imports pdf, reader, docling, torch, and t
   assert.equal(parsed.doclingOrigin.includes('.venv'), false)
 })
 
-test('Clean PATH: bundled Codex 0.178.0 resolves, verifies versions.json SHA-256, honors keyring store, and isolates CODEX_HOME', async (t) => {
-  if (!hasStagedRuntime) {
-    t.skip(`Staged runtime not present at ${runtimeDir}`)
-    return
-  }
-
-  const codexPkgDir = join(runtimeDir, 'codex')
+test('Clean PATH: staged runtime omits bundled runtime/codex and records optional Codex catalog metadata', () => {
+  if (!hasStagedRuntime) return
+  assert.equal(existsSync(join(runtimeDir, 'codex')), false, 'runtime/codex must not be bundled in staged runtime')
   const versions = JSON.parse(readFileSync(join(runtimeDir, 'versions.json'), 'utf8')) as {
-    codex?: { version: string; target: string; entrypoint: string; files: Record<string, string> }
-  }
-  assert.ok(versions.codex, 'versions.json must include codex metadata')
-  assert.equal(versions.codex.version, '0.178.0')
-  const fileEntries = Object.entries(versions.codex.files)
-  assert.ok(fileEntries.length >= 4)
-  for (const [rel, expectedSha] of fileEntries) {
-    const filePath = join(codexPkgDir, ...rel.split('/'))
-    assert.equal(existsSync(filePath), true, `Missing staged Codex file: ${rel}`)
-    assert.equal(sha256(readFileSync(filePath)), expectedSha, `SHA-256 mismatch for ${rel}`)
-  }
-
-  const resolved = resolveCodexExecutable(codexPkgDir, { required: true })
-  assert.ok(resolved)
-  assert.equal(resolved.direct, true)
-  assert.ok(realpathSync.native(resolved.command[0]!).startsWith(realpathSync.native(codexPkgDir)))
-
-  const workDir = mkdtempSync(join(tmpdir(), 'free-clean-codex-'))
-  const archiveSibling = join(workDir, 'archive')
-  const codexHome = join(workDir, 'codex-home')
-  const fakeUserProfile = join(workDir, 'user-profile')
-  const dotCodex = join(fakeUserProfile, '.codex')
-  mkdirSync(archiveSibling, { recursive: true })
-  mkdirSync(codexHome, { recursive: true })
-  mkdirSync(dotCodex, { recursive: true })
-  writeFileSync(join(dotCodex, 'sentinel.txt'), 'untouched')
-
-  const prev = {
-    PATH: process.env.PATH,
-    FREE_CODEX_PACKAGE: process.env.FREE_CODEX_PACKAGE,
-    FREE_CODEX_REQUIRED: process.env.FREE_CODEX_REQUIRED,
-    FREE_CODEX_DEV_FALLBACK: process.env.FREE_CODEX_DEV_FALLBACK,
-    CODEX_HOME: process.env.CODEX_HOME,
-    USERPROFILE: process.env.USERPROFILE,
-    HOME: process.env.HOME,
-  }
-  let authCtrl: CodexAuthController | undefined
-  t.after(async () => {
-    await authCtrl?.dispose()
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
+    codex?: unknown
+    optionalComponents?: {
+      codex?: { version: string; tag: string; license: string; ripgrepVersion: string; ripgrepLicense: string; targets: string[] }
     }
-    rmSync(workDir, { recursive: true, force: true, maxRetries: 3 })
-  })
-
-  process.env.PATH = cleanPath
-  process.env.FREE_CODEX_PACKAGE = codexPkgDir
-  process.env.FREE_CODEX_REQUIRED = '1'
-  delete process.env.FREE_CODEX_DEV_FALLBACK
-  process.env.CODEX_HOME = codexHome
-  process.env.USERPROFILE = fakeUserProfile
-  process.env.HOME = fakeUserProfile
-
-  const resolveFromEnv = () => resolveCodexExecutable(undefined, { required: true })
-  authCtrl = createCodexAuthController(resolveFromEnv)
-  assert.deepEqual(await authCtrl.status(), { state: 'unauthenticated' })
-  assert.deepEqual(await listCodexModels(AbortSignal.timeout(15_000), resolveFromEnv()), {
-    status: 'unauthenticated',
-    models: [],
-  })
-
-  // Directly verify config/read honors cli_auth_credentials_store="keyring" under clean PATH + codex-path.
-  const directRes = resolveFromEnv()!
-  const codexChild = spawn(
-    directRes.command[0]!,
-    [...directRes.command.slice(1), '-c', 'cli_auth_credentials_store="keyring"'],
-    {
-      cwd: workDir,
-      env: buildCleanEnv({
-        PATH: [join(codexPkgDir, 'codex-path'), cleanPath].join(delimiter),
-        CODEX_HOME: codexHome,
-        USERPROFILE: fakeUserProfile,
-        HOME: fakeUserProfile,
-      }),
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    },
-  )
-  const rl = createInterface({ input: codexChild.stdout, crlfDelay: Infinity })
-  const closed = new Promise<void>((resolve) => codexChild.once('close', () => resolve()))
-  try {
-    const send = (method: string, id?: number, params?: unknown) =>
-      codexChild.stdin.write(JSON.stringify({ method, id, params }) + '\n')
-    send('initialize', 1, {
-      clientInfo: { name: 'free-desktop', version: '1' },
-      capabilities: { experimentalApi: true, requestAttestation: false },
-    })
-    let storeValue: unknown
-    let accountValue: unknown = 'unread'
-    for await (const line of rl) {
-      const msg = JSON.parse(line) as { id?: number; result?: Record<string, any> }
-      if (msg.id === 1) {
-        send('initialized')
-        send('config/read', 2, { cwd: workDir, includeLayers: false })
-      } else if (msg.id === 2) {
-        storeValue = msg.result?.config?.cli_auth_credentials_store
-        send('account/read', 3, { refreshToken: false })
-      } else if (msg.id === 3) {
-        accountValue = msg.result?.account
-        break
-      }
-    }
-    assert.equal(storeValue, 'keyring')
-    assert.equal(accountValue, null)
-  } finally {
-    rl.close()
-    codexChild.stdin.destroy()
-    if (codexChild.exitCode === null && !codexChild.killed) codexChild.kill('SIGKILL')
-    await closed
   }
-
-  assert.deepEqual(readdirSync(dotCodex), ['sentinel.txt'])
-  assert.equal(readFileSync(join(dotCodex, 'sentinel.txt'), 'utf8'), 'untouched')
-  assert.deepEqual(readdirSync(archiveSibling), [])
-  assert.ok(readdirSync(codexHome).length > 0)
+  assert.equal(versions.codex, undefined)
+  assert.equal(versions.optionalComponents?.codex?.version, '0.178.0')
+  assert.equal(versions.optionalComponents?.codex?.targets.length, 6)
 })
 
 test('CODEX_HOME and fake tokens are excluded from backup(), restore(), archive.sqlite, and report()', async (t) => {
@@ -560,8 +445,8 @@ test('THIRD-PARTY.txt has zero GAP and license/manifest validation rejects GAP o
     assert.equal(existsSync(reportPath), true, `Missing ${reportPath}`)
     const report = readFileSync(reportPath, 'utf8')
     assert.equal(hasLicenseGap(report), false)
-    assert.match(report, /Runtime \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
-    assert.match(report, /Runtime \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
+    assert.match(report, /Optional \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
+    assert.match(report, /Optional \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
     assert.match(report, /Runtime \| Node\.js \| v24\./)
     assert.match(report, /Runtime \| CPython \| 3\.13\./)
 
@@ -616,7 +501,15 @@ test('THIRD-PARTY.txt has zero GAP and license/manifest validation rejects GAP o
       python: '3.13.18',
       packages: { dummy: '1' },
       npm: { app: { version: '1', license: 'MIT' } },
-      codex: { version: '0.178.0', target: 'x86_64-pc-windows-msvc', entrypoint: 'bin/codex-app-server.exe', files: {} },
+      optionalComponents: {
+        codex: {
+          version: '0.178.0',
+          tag: 'rust-v0.178.0',
+          license: 'Apache-2.0',
+          ripgrepVersion: '16.0.0',
+          ripgrepLicense: 'MIT OR Unlicense',
+        },
+      },
     }),
   )
   writeStaged('licenses/app/LICENSE', 'MIT')

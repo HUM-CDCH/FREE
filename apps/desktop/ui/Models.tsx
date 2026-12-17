@@ -82,7 +82,7 @@ export default function Models({
   initialRemoving,
   initialVerification,
 }: ModelsProps = {}) {
-  const { data, busy, work, hardware, hardwareLoading, refreshHardware } = useSession()
+  const { data, busy, work, connect, hardware, hardwareLoading, refreshHardware } = useSession()
   const { preparation, cuda, preferences } = data
   const inventory = data.modelInventory.length ? data.modelInventory : fallbackInventory(cuda)
   const advice = recommend(hardware, {
@@ -364,6 +364,15 @@ export default function Models({
           </div>
         </div>
       )}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-muted p-3">
+        <p className="min-w-0 flex-1">
+          Optional Codex CLI runtime is managed separately in Configure models.
+        </p>
+        <Button type="button" size="sm" disabled={!!busy} onClick={connect}>
+          Configure models
+        </Button>
+      </div>
 
       <p>To resume an interrupted download, choose the same component again.</p>
     </section>

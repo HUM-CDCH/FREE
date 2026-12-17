@@ -23,12 +23,13 @@ On a fresh archive, the two-step **Easy setup** wizard opens automatically (and
 can be reopened anytime via **Local archive → Setup wizard** or **PDF models →
 Open setup wizard**):
 
-1. **Step 1 of 2 · Account & AI model**: choose **Codex CLI** and click
-   **Sign in with Codex** (guided in-app ChatGPT/OpenAI sign-in, no terminal
-   required), or choose **OpenAI** (API key) or **OpenAI compatible** (Base URL
-   + optional API key). You can add and keep multiple saved connections, assign
-   them to **Chat**, **Template suggestions**, and **Extraction** (or click
-   **Use for all**), and click **Continue**—or click **Skip for now** to
+1. **Step 1 of 2 · Account & AI model**: choose **Codex CLI** (an optional
+   download installed on demand with explicit confirmation, followed by guided
+   in-app **Sign in with Codex**—no terminal required), or choose **OpenAI**
+   (API key) or **OpenAI compatible** (Base URL + optional API key) without
+   downloading Codex CLI. You can add and keep multiple saved connections,
+   assign them to **Chat**, **Template suggestions**, and **Extraction** (or
+   click **Use for all**), and click **Continue**—or click **Skip for now** to
    proceed to Step 2 and configure AI models later.
 2. **Step 2 of 2 · PDF parsing models**: review the local **This computer**
    hardware summary, inspect source/revision/size details, and select and
@@ -44,19 +45,35 @@ Choose **Create your first project** to begin locally, or **Configure Codex**
 and create an Article or Unified Catalog template. Select a connection before
 testing a sample.
 
-For **Codex CLI**, clicking **Sign in with Codex** starts the bundled
-`codex-app-server` OAuth flow and opens the official `https://auth.openai.com`
-sign-in page in your system browser through a restricted native opener
-(`openCodexLoginUrl`), keeping the app webview confined to its local origin.
-While waiting, you can use **Open browser**, copy the **Sign-in link** with
-**Copy link**, or click **Cancel** to abort cleanly. Once signed in, the
-**Model** dropdown refreshes automatically (use **Refresh models** to reload
-on demand), and **Sign out** or **Use another account** clears or replaces the
-session. FREE isolates Codex in a private `CODEX_HOME` (`codex-home`, a
-sibling of `archive/` in release builds, separate from `~/.codex` and excluded
-from backups, archives, exports, SQLite, and logs) and stores Codex session
-credentials in the OS system keychain (`cli_auth_credentials_store="keyring"`,
-with no plaintext `auth.json` fallback).
+For **Codex CLI**, the runtime binaries are **not** bundled in the installer.
+When you choose **Download Codex CLI** (in **Easy setup** Step 1 or **Configure
+models**), FREE shows the exact pinned version, source (**OpenAI · GitHub
+Releases**), compressed download size, installed size, free space requirement,
+and license summary (`Apache-2.0` + `ripgrep MIT OR Unlicense`) before any
+network request starts. After you confirm, FREE downloads the archive over a
+strict HTTPS allowlist, verifies both the archive SHA-256 and every extracted
+file SHA-256 against the compiled release catalog (`src/codex-release-catalog.json`),
+and installs it into a dedicated local-only runtime directory
+(`%LOCALAPPDATA%\org.free.desktop\codex` on Windows; `app_local_data_dir/codex`
+on macOS/Linux, separate from backups and `archive/`). Installing Codex CLI
+does **not** sign you in or send any documents. You can **Verify Codex CLI**,
+**Update** / **Repair**, or **Remove Codex CLI** (optionally with **Sign out
+and remove**) at any time in **Configure models**.
+
+Once Codex CLI is installed and verified, clicking **Sign in with Codex**
+starts the local `codex-app-server` OAuth flow and opens the official
+`https://auth.openai.com` sign-in page in your system browser through a
+restricted native opener (`openCodexLoginUrl`), keeping the app webview
+confined to its local origin. While waiting, you can use **Open browser**, copy
+the **Sign-in link** with **Copy link**, or click **Cancel** to abort cleanly.
+Once signed in, the **Model** dropdown refreshes automatically (use **Refresh
+models** to reload on demand), and **Sign out** or **Use another account**
+clears or replaces the session. FREE isolates Codex in a private `CODEX_HOME`
+(`codex-home`, a sibling of `archive/` in release builds, separate from
+`~/.codex` and excluded from backups, archives, exports, SQLite, and logs) and
+stores Codex session credentials in the OS system keychain
+(`cli_auth_credentials_store="keyring"`, with no plaintext `auth.json`
+fallback).
 
 **Configure models** also accepts **OpenAI** and **OpenAI compatible** Chat
 Completions endpoints with a manual model ID, alongside or instead of Codex.
@@ -272,46 +289,50 @@ pnpm --filter free-desktop run licenses
 pnpm --filter free-desktop bundle
 ```
 
-`pnpm --filter free-desktop run licenses` downloads and SHA-256-verifies:
-- Supplemental third-party notices missing from upstream archives (Node
-  `v24.22.1`, Codex `rust-v0.178.0` `LICENSE`/`NOTICE`, Ripgrep `16.0.0`
-  `LICENSE-MIT`/`UNLICENSE`/`COPYING`, plus pinned Rust and Python notices)
-  into `apps/desktop/.scratch/`.
-- The pinned `codex-app-server-package-<target>.tar.gz` (`0.178.0`) into
-  `apps/desktop/.scratch/codex/0.178.0/<target>/`.
+`pnpm --filter free-desktop run licenses` downloads and SHA-256-verifies
+supplemental third-party notices missing from upstream archives (Node
+`v24.22.1`, Codex `rust-v0.178.0` `LICENSE`/`NOTICE`, Ripgrep `16.0.0`
+`LICENSE-MIT`/`UNLICENSE`/`COPYING`, plus pinned Rust and Python notices) into
+`apps/desktop/.scratch/`. It does **not** download Codex binaries.
 
 `pnpm --filter free-desktop bundle` runs `node build.mjs --bundle` and
 `node bundle.mjs` (Tauri release build with `src-tauri/tauri.release.conf.json`):
+- Validates `src/codex-release-catalog.json` against the pinned version, tag,
+  licenses, and all 6 platform target digests, and verifies that
+  `runtime/codex` is **not** staged into the installer.
 - Stages `runtime/node`, `runtime/python` (Python 3.13 + locked PyTorch,
   Docling, and `transformers` wheels from `uv.lock`: CPU wheels on
   Windows/Linux x64 and built-in MPS support on macOS arm64; Surya 2 and
   Granite Docling v2 2B weights are downloaded separately on confirmation),
-  `runtime/codex`
-  (`codex-app-server`, `codex-exec-server`, `rg`, Windows helpers,
-  `codex-package.json`, and per-file SHA-256 digests in `runtime/versions.json`),
-  `runtime/service`, and `runtime/licenses/`.
+  `runtime/service`, and `runtime/licenses/` (including offline `codex` and
+  `ripgrep` license texts for the optional Codex CLI runtime).
 - Generates `runtime/licenses/THIRD-PARTY.txt` covering Node.js, SQLite, CPython,
-  `codex-app-server`, `ripgrep`, installed wheels, bundled JavaScript, Vite UI
-  assets, and normal Cargo dependencies, and **fails the build** if any `GAP`
-  remains in its inventory index block. Check original terms, embedded native
-  libraries, installer components, optional components, and model downloads
-  separately.
+  optional `codex-app-server` and `ripgrep` components (`Optional | ...`),
+  installed wheels, bundled JavaScript, Vite UI assets, and normal Cargo
+  dependencies, and **fails the build** if any `GAP` remains in its inventory
+  index block. Check original terms, embedded native libraries, installer
+  components, optional components, and model downloads separately.
 - On Windows, produces the self-contained NSIS installer at
   `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
   (for example `FREE_1.0.0_x64-setup.exe`), keeping Tauri 2's default online
   WebView2 bootstrapper (`downloadBootstrapper`) when WebView2 is absent.
+  Upgrading over an earlier bundled Windows install removes the previous
+  bundled `runtime/codex` directory during the NSIS upgrade step; existing
+  saved `codex://local` connections prompt you to download Codex CLI on demand.
 
 The release build stages Node, the SQLite writer, the CPU Python environment,
-the bundled Codex runtime, and required libraries separately from model weights.
+and required libraries separately from optional Codex CLI and model weights.
 Development builds reference the local Python environment (and allow
-`FREE_CODEX_DEV_FALLBACK=1` only when `runtime/codex` is absent) and must not be
-distributed. A successful local build alone does not grant release approval.
+`FREE_CODEX_DEV_FALLBACK=1` only when an on-demand Codex runtime is not
+installed) and must not be distributed. A successful local build alone does not
+grant release approval.
 
 ### Windows Sandbox verification procedure
 
 Test the built installer inside a clean **Windows Sandbox** (no Node, no Python,
 no Codex CLI, and no MSVC toolchain on `PATH`; networking enabled for the WebView2
-bootstrapper if absent and for Hugging Face model downloads):
+bootstrapper if absent, optional Codex CLI download from GitHub Releases, and
+Hugging Face PDF model downloads):
 
 1. Map a folder containing
    `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
@@ -321,17 +342,29 @@ bootstrapper if absent and for Hugging Face model downloads):
    finds nothing and `%USERPROFILE%\.codex` does not exist).
 3. Install `FREE_<version>_x64-setup.exe` via the installer UI or silently
    (`FREE_1.0.0_x64-setup.exe /S`); Tauri's online bootstrapper installs
-   WebView2 automatically if absent.
+   WebView2 automatically if absent. Confirm that the installed app directory
+   does **not** contain `runtime\codex`.
 4. Launch **FREE** and verify **Easy setup** Step 1 (**Account & AI model**):
-   test **Sign in with Codex** (OS browser launch, copyable **Sign-in link**,
-   **Cancel**, **Sign out**, and automatic **Model** dropdown refresh) and/or an
-   **OpenAI** / **OpenAI compatible** API key connection.
+   - Confirm **Codex CLI** starts in the **Not installed** state with zero
+     automatic network traffic.
+   - Verify you can switch to **OpenAI** / **OpenAI compatible** (or click
+     **Skip for now**) without downloading Codex CLI.
+   - Test optional Codex installation: click **Download Codex CLI**, review the
+     confirmation summary (version, GitHub Releases source, download/installed
+     sizes, licenses), confirm, verify SHA-256 completion, and confirm no
+     OAuth browser window opens automatically.
+   - Test **Sign in with Codex** (OS browser launch, copyable **Sign-in link**,
+     **Cancel**, **Sign out**, and automatic **Model** dropdown refresh) plus
+     **Verify Codex CLI** and **Remove Codex CLI**.
 5. Advance to **Easy setup** Step 2 (**PDF parsing models**): confirm and
    download **Layout · Heron-101** and **OCR · Surya 2**, and verify SHA-256
    completion.
-6. Verify `CODEX_HOME` isolation: confirm `%USERPROFILE%\.codex` remains
-   absent/untouched while `%APPDATA%\org.free.desktop\codex-home` is created as
-   a sibling of `%APPDATA%\org.free.desktop\archive` (never inside `archive/`).
+6. Verify path isolation: confirm `%USERPROFILE%\.codex` remains
+   absent/untouched, `%APPDATA%\org.free.desktop\codex-home` is created as a
+   sibling of `%APPDATA%\org.free.desktop\archive` (never inside `archive/`),
+   and installed Codex binaries live under
+   `%LOCALAPPDATA%\org.free.desktop\codex\<version>-<sha12>` (local-only, never
+   inside `archive/` or backups).
 7. Create a project, import a PDF with **Local OCR** enabled (exercising Surya 2),
    verify page rendering/reading, and quit cleanly via **Local archive → Quit FREE**
    (or the tray menu).
@@ -343,13 +376,17 @@ bootstrapper if absent and for Hugging Face model downloads):
 wheels), `hardenedRuntime: true`, and `entitlements: "entitlements.plist"`
 (`apps/desktop/src-tauri/entitlements.plist`, granting JIT, unsigned executable
 memory, disable-library-validation, and outbound network client entitlements for
-bundled Node, Python, and Codex). A candidate minimum version does not certify a
-platform for release, and bundling the macOS runtime must run on a macOS host:
+bundled Node and Python). A candidate minimum version does not certify a
+platform for release, and bundling the macOS runtime must run on a macOS host.
+Before certifying macOS distribution of the optional on-demand Codex CLI
+runtime, validate upstream OpenAI code signatures and notarization under
+macOS Gatekeeper (unsigned downloaded binaries must not be silently launched or
+stripped of quarantine):
 
 1. Run `pnpm --filter free-desktop run licenses` and
    `pnpm --filter free-desktop bundle` on the macOS host.
 2. Sign every nested Mach-O executable and shared library (binaries, `.dylib`,
-   `.so`, and `.node`) inside `FREE.app/Contents/Resources/runtime/{codex,node,python,service}`
+   `.so`, and `.node`) inside `FREE.app/Contents/Resources/runtime/{node,python,service}`
    from the inside out before signing the outer app bundle:
 
 ```sh

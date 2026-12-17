@@ -4,7 +4,15 @@ import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, 
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { build } from 'esbuild'
-import { resolveCodexTarget, sha256Hex, stageCodexPackage } from './codex-package.mjs'
+import {
+  CODEX_LICENSE,
+  CODEX_RELEASE_TAG,
+  CODEX_TARGETS,
+  CODEX_VERSION,
+  RIPGREP_LICENSE,
+  RIPGREP_VERSION,
+  sha256Hex,
+} from './codex-package.mjs'
 import { CODEX_THIRD_PARTY_LICENSES, NODE_LICENSE_PINS, notices } from './notices.mjs'
 
 const windows = process.platform === 'win32'
@@ -234,6 +242,58 @@ async function service(root) {
   return {node:process.version, source:process.release.sourceUrl, npm}
 }
 
+export function readOptionalCodexCatalog(catalogPath = resolve('src/codex-release-catalog.json')) {
+  const info = stat(catalogPath)
+  if (!info || info.isSymbolicLink() || !info.isFile()) {
+    throw Error(`Missing or invalid Codex release catalog: ${catalogPath}`)
+  }
+  const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'))
+  if (catalog?.format !== 'free-codex-runtime-1') throw Error('Unsupported Codex release catalog format.')
+  if (catalog.version !== CODEX_VERSION) throw Error(`Codex catalog version mismatch: expected ${CODEX_VERSION}`)
+  if (catalog.tag !== CODEX_RELEASE_TAG) throw Error(`Codex catalog tag mismatch: expected ${CODEX_RELEASE_TAG}`)
+  if (catalog.variant !== 'codex-app-server') throw Error('Codex catalog variant mismatch.')
+  if (catalog.licenses?.codex !== CODEX_LICENSE) {
+    throw Error(`Codex catalog license mismatch: expected ${CODEX_LICENSE}`)
+  }
+  if (catalog.licenses?.ripgrepVersion !== RIPGREP_VERSION) {
+    throw Error(`Codex catalog ripgrepVersion mismatch: expected ${RIPGREP_VERSION}`)
+  }
+  if (catalog.licenses?.ripgrep !== RIPGREP_LICENSE) {
+    throw Error(`Codex catalog ripgrep license mismatch: expected ${RIPGREP_LICENSE}`)
+  }
+  const targets = catalog.targets
+  if (!targets || typeof targets !== 'object') throw Error('Codex catalog targets missing.')
+  for (const [key, expected] of Object.entries(CODEX_TARGETS)) {
+    const entry = targets[key]
+    if (!entry || entry.target !== expected.target) {
+      throw Error(`Codex catalog missing or mismatched target for ${key}`)
+    }
+    if (entry.archive?.sha256 !== expected.sha256) {
+      throw Error(`Codex catalog archive SHA-256 mismatch for ${key}`)
+    }
+    if (!Number.isSafeInteger(entry.archive?.size) || entry.archive.size <= 0) {
+      throw Error(`Codex catalog invalid archive size for ${key}`)
+    }
+    if (!Number.isSafeInteger(entry.archive?.expandedSize) || entry.archive.expandedSize <= 0) {
+      throw Error(`Codex catalog invalid archive expandedSize for ${key}`)
+    }
+    if (entry.manifest?.layoutVersion !== 1 || typeof entry.manifest?.entrypoint !== 'string' || !entry.manifest.entrypoint) {
+      throw Error(`Codex catalog manifest metadata invalid for ${key}`)
+    }
+    if (!Array.isArray(entry.files) || entry.files.length < 4) {
+      throw Error(`Codex catalog file digest list incomplete for ${key}`)
+    }
+  }
+  return {
+    version: catalog.version,
+    tag: catalog.tag,
+    license: catalog.licenses.codex,
+    ripgrepVersion: catalog.licenses.ripgrepVersion,
+    ripgrepLicense: catalog.licenses.ripgrep,
+    targets: Object.keys(targets).sort(),
+  }
+}
+
 function stageCodexLicenses(root, requirePresent) {
   for (const item of CODEX_THIRD_PARTY_LICENSES) {
     const src = join('.scratch/third-party', item.component + '.txt')
@@ -287,12 +347,15 @@ if (import.meta.main) {
   if (process.versions.node.split('.')[0] !== '24') throw Error('Use Node.js 24 to prepare the desktop runtime.')
   await publish(async (root, target) => {
     copy('../../LICENSE',join(root,'LICENSE'))
-    const codex = stageCodexPackage(root, resolveCodexTarget(), resolve('.scratch/codex'), bundle)
-    if (codex || bundle) stageCodexLicenses(root, bundle)
+    const optionalCodex = readOptionalCodexCatalog()
+    stageCodexLicenses(root, bundle)
     const versions = {
       ...await service(root),
       ...python(root,bundle,target),
-      ...(codex ? { codex } : {}),
+      optionalComponents: { codex: optionalCodex },
+    }
+    if (stat(join(root, 'codex'))) {
+      throw Error('runtime/codex must not be bundled in the desktop installer.')
     }
     if (windows) stageCrt(root, bundle)
     writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))

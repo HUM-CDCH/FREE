@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { CODEX_LICENSE, RIPGREP_LICENSE, RIPGREP_VERSION, ensureCodexPackage } from './codex-package.mjs'
+import { CODEX_LICENSE, RIPGREP_LICENSE, RIPGREP_VERSION } from './codex-package.mjs'
 
 const legal = /^(?:unlicen[cs]e|licen[cs]e|notice|copying|copyright)(?:[._-]|$)/i
 const nameOK = /^(?:@[\w.-]+\/)?[\w-][\w.-]*$/
@@ -111,7 +111,6 @@ if (import.meta.main) {
   const nodeVersion = NODE_LICENSE_PINS[process.version] ? process.version : 'v24.22.1'
   const [nodePath, nodeSha] = NODE_LICENSE_PINS[nodeVersion]
   await fetchPinned('.scratch/node-' + nodeVersion + '-LICENSE', nodePath, nodeSha, 'node-' + nodeVersion)
-  await ensureCodexPackage()
 }
 
 // Paths below a trusted build directory are package data. Never traverse a link.
@@ -180,7 +179,7 @@ function rust(rows) {
 }
 
 export function notices(root) {
-  const { node, python, npm, packages, codex } = JSON.parse(entry(root, 'versions.json'))
+  const { node, python, npm, packages, codex, optionalComponents } = JSON.parse(entry(root, 'versions.json'))
   const nodeRefs = packaged(root, 'licenses/node')
   const rows = [
     ['Runtime', 'Node.js', node, 'MIT', nodeRefs],
@@ -199,7 +198,10 @@ export function notices(root) {
       [...packaged(root, 'python'), ...packaged(root, 'python/lib/python3.13')],
     ],
   ]
-  if (codex !== undefined) {
+  const optionalCodex = optionalComponents?.codex
+  if (optionalCodex !== undefined || codex !== undefined) {
+    const codexKind = optionalCodex !== undefined ? 'Optional' : 'Runtime'
+    const codexMeta = optionalCodex ?? codex
     const codexRefs = packaged(root, 'licenses/codex')
     if (!codexRefs.includes('licenses/codex/LICENSE') || !codexRefs.includes('licenses/codex/NOTICE')) {
       codexRefs.push('GAP missing codex license')
@@ -213,8 +215,8 @@ export function notices(root) {
       ripgrepRefs.push('GAP missing ripgrep license')
     }
     rows.push(
-      ['Runtime', 'codex-app-server', codex?.version, CODEX_LICENSE, codexRefs],
-      ['Runtime', 'ripgrep', RIPGREP_VERSION, RIPGREP_LICENSE, ripgrepRefs],
+      [codexKind, 'codex-app-server', codexMeta?.version, codexMeta?.license ?? CODEX_LICENSE, codexRefs],
+      [codexKind, 'ripgrep', codexMeta?.ripgrepVersion ?? RIPGREP_VERSION, codexMeta?.ripgrepLicense ?? RIPGREP_LICENSE, ripgrepRefs],
     )
   }
   if (!Object.keys(npm ?? {}).length) rows.push(['Server', 'empty-inventory'])
@@ -295,7 +297,7 @@ export function notices(root) {
   return [
     'FREE Desktop — third-party notices',
     'Paths refer to files in the runtime. GAP requires review before release.',
-    'Inventory covers the staged runtime, Vite chunks and normal native Cargo dependencies.',
+    'Inventory covers the staged runtime, optional downloadable runtimes, Vite chunks and normal native Cargo dependencies.',
     'Review bundled native libraries, installer components and separately obtained models independently.',
     'Vite provides a single text per component. License labels include package declarations and classifiers.',
     '',

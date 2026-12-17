@@ -23,6 +23,21 @@ const errors: Record<string, string> = {
   credential_missing: 'The API key is missing. Configure this model again.',
   credential_rejected: 'Access denied. Check the API key or sign in to Codex again.',
   codex_login_failed: 'Could not complete Codex sign-in. Try signing in again.',
+  codex_not_installed: 'Codex CLI is not installed. Download Codex CLI in Configure models or choose another provider.',
+  codex_update_required: 'Your installed Codex CLI version needs an update. Open Configure models to update it.',
+  codex_corrupted: 'The local Codex CLI files failed integrity verification. Open Configure models to repair or reinstall Codex CLI.',
+  codex_unsupported_target: 'Codex CLI is not available for this operating system or architecture. Use an OpenAI or OpenAI-compatible connection instead.',
+  codex_runtime_busy: 'Wait for active Codex tasks, sign-in, or runtime operations to finish and try again.',
+  codex_offer_changed: 'The Codex CLI download offer changed. Review the updated details and confirm again.',
+  codex_download_failed: 'Could not download Codex CLI from GitHub Releases. Check your internet connection and try again.',
+  codex_download_timeout: 'The Codex CLI download timed out. Check your internet connection and try again to resume.',
+  codex_source_rejected: 'The Codex CLI download URL was rejected by the security policy.',
+  codex_integrity_failed: 'The downloaded Codex CLI archive failed SHA-256 verification. Try downloading again.',
+  codex_archive_invalid: 'The downloaded Codex CLI archive is invalid or incomplete. Try downloading again.',
+  codex_disk_full: 'Not enough free disk space to download and install Codex CLI. Free up space and try again.',
+  codex_unsafe_path: 'FREE refused to use an unsafe Codex runtime folder. Check local folder permissions or links.',
+  codex_platform_blocked: 'Your operating system blocked Codex CLI execution. Check security settings or use an API key connection.',
+  codex_remove_failed: 'Could not remove Codex CLI files. Make sure no Codex process is running and try again.',
   keyring_unavailable: 'Unlock the system keychain or use a key for this session.',
   model_not_found: 'This provider does not offer the selected model.',
   connection_changed: 'The connection changed. Check the model and destination.',
@@ -92,6 +107,12 @@ export const hasOpenJob = (jobs: readonly JobSummary[], sourceId: string) =>
 export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
   const target = data.roles[role]
   if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1e6) return bytes.toLocaleString('en-US') + ' bytes'
+  const gb = bytes >= 1e9
+  return (bytes / (gb ? 1e9 : 1e6)).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (gb ? ' GB' : ' MB')
 }
 
 export function sameTarget(current: Target | undefined, target: Target) {

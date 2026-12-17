@@ -9,11 +9,14 @@ import {
   NewConnection,
   RoleAssignmentsSection,
   SavedConnectionsSection,
+  isCodexRuntimeBusy,
   type CodexAuthStatus,
   type CodexCatalogState,
 } from './Connections.tsx'
 import { call } from './native.ts'
-import { useSession } from './session.ts'
+import { formatBytes, useSession } from './session.ts'
+
+export { formatBytes }
 
 export type WizardStep = 'account' | 'select' | 'progress'
 export type WizardSelection = Record<ComponentKind, boolean>
@@ -42,12 +45,6 @@ const CARD_META: Record<ComponentKind, { title: string; role: string; descriptio
     role: 'GPU Accelerator',
     description: 'Optional acceleration for compatible NVIDIA GPUs. CPU parsing works without it.',
   },
-}
-
-export function formatBytes(bytes: number): string {
-  if (bytes < 1e6) return bytes.toLocaleString('en-US') + ' bytes'
-  const gb = bytes >= 1e9
-  return (bytes / (gb ? 1e9 : 1e6)).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (gb ? ' GB' : ' MB')
 }
 
 export function isKindInstalled(inventory: readonly ComponentInventory[], kind: ComponentKind): boolean {
@@ -159,8 +156,13 @@ export function remainingQueueItems(
   return []
 }
 
-export function isWizardDismissDisabled(downloading: boolean, starting: boolean, busy: string): boolean {
-  return downloading || starting || !!busy
+export function isWizardDismissDisabled(
+  downloading: boolean,
+  starting: boolean,
+  busy: string,
+  codexBusy = false,
+): boolean {
+  return downloading || starting || !!busy || codexBusy
 }
 
 export function pendingQueueItems(
@@ -276,7 +278,8 @@ export default function SetupWizard({
 
   const downloading = preparation?.state === 'downloading'
   const starting = initialStarting || (!!pendingRefreshFrom && data === pendingRefreshFrom && !downloading)
-  const dismissDisabled = isWizardDismissDisabled(downloading, starting, busy)
+  const codexBusy = isCodexRuntimeBusy(data.codexRuntime)
+  const dismissDisabled = isWizardDismissDisabled(downloading, starting, busy, codexBusy)
   const itemsToDownload = wizardDownloadItems(selected, inventory)
   const missingBytes = wizardMissingTotalBytes(selected, inventory)
   const showOcrPicker = showWizardOcrSelector(selected, inventory)
@@ -404,7 +407,7 @@ export default function SetupWizard({
           {step === 'account' ? (
             <div className="space-y-4">
               <p>
-                Sign in with Codex (ChatGPT/OpenAI), use an OpenAI API key, or connect an OpenAI-compatible endpoint.
+                Choose Codex CLI (optional download, sign in with ChatGPT/OpenAI), use an OpenAI API key, or connect an OpenAI-compatible endpoint.
                 You can add and keep multiple connections, or skip for now and configure models later in Configure models.
               </p>
 
@@ -430,13 +433,13 @@ export default function SetupWizard({
               )}
 
               <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
-                <Button type="button" disabled={!!busy} onClick={() => setStep('select')}>
+                <Button type="button" disabled={!!busy || codexBusy} onClick={() => setStep('select')}>
                   Skip for now
                 </Button>
                 <Button
                   type="button"
                   variant="positive"
-                  disabled={!!busy || connections.length === 0}
+                  disabled={!!busy || codexBusy || connections.length === 0}
                   onClick={() => setStep('select')}
                 >
                   Continue
