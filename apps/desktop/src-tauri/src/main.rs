@@ -185,6 +185,10 @@ fn forwarded(method: &str) -> bool {
             | "codexLoginStart"
             | "codexLoginCancel"
             | "codexLogout"
+            | "codexRuntimeInstall"
+            | "codexRuntimeCancel"
+            | "codexRuntimeVerify"
+            | "codexRuntimeRemove"
             | "verifyWeights"
             | "deleteWeights"
             | "setPreferences"
@@ -370,7 +374,11 @@ fn non_empty_env(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn prepare_codex_home(path: &Path, archive_root: &Path) -> io::Result<PathBuf> {
+fn prepare_private_codex_dir(
+    path: &Path,
+    archive_root: &Path,
+    other_private: Option<&Path>,
+) -> io::Result<PathBuf> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -385,7 +393,16 @@ fn prepare_codex_home(path: &Path, archive_root: &Path) -> io::Result<PathBuf> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    if let Some(other) = other_private {
+        if canonical.starts_with(other) || other.starts_with(&canonical) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
     Ok(canonical)
+}
+
+fn prepare_codex_home(path: &Path, archive_root: &Path) -> io::Result<PathBuf> {
+    prepare_private_codex_dir(path, archive_root, None)
 }
 
 fn codex_home_dir_with(
@@ -417,7 +434,40 @@ fn codex_home_dir(app_data_dir: &Path, archive_root: &Path) -> io::Result<PathBu
     codex_home_dir_with(app_data_dir, archive_root, debug_override)
 }
 
-fn service_command(profile: &Path, codex_home: &Path, root: &Path) -> Command {
+fn codex_runtime_dir_with(
+    app_local_data_dir: &Path,
+    archive_root: &Path,
+    codex_home: Option<&Path>,
+    debug_override: Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    #[cfg(not(debug_assertions))]
+    let candidate = {
+        let _ = debug_override;
+        app_local_data_dir.join("codex")
+    };
+    #[cfg(debug_assertions)]
+    let candidate = debug_override.unwrap_or_else(|| app_local_data_dir.join("codex"));
+    prepare_private_codex_dir(&candidate, archive_root, codex_home)
+}
+
+fn codex_runtime_dir(
+    app_local_data_dir: &Path,
+    archive_root: &Path,
+    codex_home: Option<&Path>,
+) -> io::Result<PathBuf> {
+    #[cfg(not(debug_assertions))]
+    let debug_override = None;
+    #[cfg(debug_assertions)]
+    let debug_override = non_empty_env("FREE_DESKTOP_CODEX_RUNTIME");
+    codex_runtime_dir_with(app_local_data_dir, archive_root, codex_home, debug_override)
+}
+
+fn service_command(
+    profile: &Path,
+    codex_home: Option<&Path>,
+    codex_runtime: Option<&Path>,
+    root: &Path,
+) -> Command {
     let (node, python) = if cfg!(windows) {
         ("node/node.exe", "python/python.exe")
     } else {
@@ -463,15 +513,22 @@ fn service_command(profile: &Path, codex_home: &Path, root: &Path) -> Command {
             command.env(key, value);
         }
     }
-    let codex_package = root.join("codex");
-    command
-        .env("CODEX_HOME", codex_home)
-        .env("FREE_CODEX_PACKAGE", &codex_package);
+    if let Some(home) = codex_home {
+        command.env("CODEX_HOME", home);
+    }
+    if let Some(runtime_root) = codex_runtime {
+        command.env("FREE_CODEX_RUNTIME_ROOT", runtime_root);
+    }
     #[cfg(not(debug_assertions))]
     command.env("FREE_CODEX_REQUIRED", "1");
     #[cfg(debug_assertions)]
-    if !codex_package.join("codex-package.json").is_file() {
-        command.env("FREE_CODEX_DEV_FALLBACK", "1");
+    {
+        let codex_package = root.join("codex");
+        if codex_package.join("codex-package.json").is_file() {
+            command.env("FREE_CODEX_PACKAGE", &codex_package);
+        } else if env::var_os("FREE_CODEX_DEV_FALLBACK").is_some_and(|v| v == "1") {
+            command.env("FREE_CODEX_DEV_FALLBACK", "1");
+        }
     }
     command
 }
@@ -607,6 +664,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![api, pdf, on_drop])
         .setup(move |app| {
             let app_data = app.path().app_data_dir()?;
+            let app_local_data = app.path().app_local_data_dir().ok();
             let profile = app_data.join("archive");
             #[cfg(debug_assertions)]
             let profile = non_empty_env("FREE_DESKTOP_PROFILE").unwrap_or(profile);
@@ -618,8 +676,17 @@ fn main() {
             #[cfg(not(debug_assertions))]
             let root = app.path().resource_dir()?.join("runtime");
             let archive = Archive::open(profile)?;
-            let codex_home = codex_home_dir(&app_data, &archive.root)?;
-            let mut command = service_command(&archive.root, &codex_home, &root);
+            // Codex is optional: failure to prepare private Codex dirs must never block launching FREE.
+            let codex_home = codex_home_dir(&app_data, &archive.root).ok();
+            let codex_runtime = app_local_data
+                .as_deref()
+                .and_then(|local| codex_runtime_dir(local, &archive.root, codex_home.as_deref()).ok());
+            let mut command = service_command(
+                &archive.root,
+                codex_home.as_deref(),
+                codex_runtime.as_deref(),
+                &root,
+            );
             let updater = app.config().plugins.0.get("updater");
             if let Some(spec) = updater.and_then(|config| {
                 verify::verified(

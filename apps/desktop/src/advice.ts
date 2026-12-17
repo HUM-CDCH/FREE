@@ -61,6 +61,8 @@ function decode({ role, scope }: TurnInput, text: string, key?: string) {
 const failures = new Set([
   'connection_changed', 'connection_missing', 'credential_missing', 'keyring_unavailable', 'credential_rejected',
   'model_not_found', 'incompatible_schema', 'provider_unavailable', 'invalid_request', 'unknown_project', 'cancelled',
+  'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target',
+  'codex_unsafe_path', 'codex_platform_blocked',
 ])
 
 export class Advice {

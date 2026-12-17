@@ -6,10 +6,10 @@ import type { ModelConfig } from './connections.ts'
 import { fingerprint, Queue } from './queue.ts'
 import { complete } from './transport.ts'
 
-export async function probe(config: ModelConfig, signal?: AbortSignal): Promise<void> {
+export async function probe(config: ModelConfig, signal?: AbortSignal, send: typeof complete = complete): Promise<void> {
   const model = config.id
   const check = randomBytes(16).toString('hex')
-  const { text } = await complete(config, {
+  const { text } = await send(config, {
     stage: 'probe', user: 'Title: Atlante',
     system: 'Return one JSON object with two double-quoted string fields. ' +
       'Copy the text after the colon and space exactly into "title", then supply "check" as required by the schema.',

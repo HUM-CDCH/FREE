@@ -252,7 +252,8 @@ fn packaged_service() {
     let root = std::env::temp_dir().join("Ü space");
     let profile = std::env::temp_dir().join("dati è");
     let codex_home = std::env::temp_dir().join("codex home è");
-    let cmd = service_command(&profile, &codex_home, &root);
+    let codex_runtime = std::env::temp_dir().join("codex runtime è");
+    let cmd = service_command(&profile, Some(&codex_home), Some(&codex_runtime), &root);
     let args: Vec<_> = cmd.get_args().map(Path::new).collect();
     assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
     let node = if cfg!(windows) {
@@ -285,15 +286,12 @@ fn packaged_service() {
         Some(codex_home.as_os_str())
     );
     assert_eq!(
-        envs.get("FREE_CODEX_PACKAGE").map(|v| v.as_os_str()),
-        Some(root.join("codex").as_os_str())
+        envs.get("FREE_CODEX_RUNTIME_ROOT").map(|v| v.as_os_str()),
+        Some(codex_runtime.as_os_str())
     );
+    assert_eq!(envs.get("FREE_CODEX_PACKAGE"), None);
     if cfg!(debug_assertions) {
         assert_eq!(envs.get("FREE_CODEX_REQUIRED"), None);
-        assert_eq!(
-            envs.get("FREE_CODEX_DEV_FALLBACK").and_then(|v| v.to_str()),
-            Some("1")
-        );
     } else {
         assert_eq!(
             envs.get("FREE_CODEX_REQUIRED").and_then(|v| v.to_str()),
@@ -311,28 +309,61 @@ fn packaged_service() {
         assert!(!envs.contains_key(key), "unexpected inherited env {key}");
     }
 
+    for method in [
+        "codexRuntimeInstall",
+        "codexRuntimeCancel",
+        "codexRuntimeVerify",
+        "codexRuntimeRemove",
+    ] {
+        assert!(forwarded(method), "expected {method} in forwarded allowlist");
+    }
+
     let staged = tempdir().unwrap();
     let codex_dir = staged.path().join("codex");
     fs::create_dir_all(&codex_dir).unwrap();
     fs::write(codex_dir.join("codex-package.json"), "{}").unwrap();
-    let staged_cmd = service_command(&profile, &codex_home, staged.path());
+    let staged_cmd = service_command(&profile, Some(&codex_home), Some(&codex_runtime), staged.path());
     let staged_envs: BTreeMap<_, _> = staged_cmd
         .get_envs()
         .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_owned())))
         .collect();
     assert_eq!(
-        staged_envs.get("FREE_CODEX_PACKAGE").map(|v| v.as_os_str()),
-        Some(codex_dir.as_os_str())
+        staged_envs.get("FREE_CODEX_RUNTIME_ROOT").map(|v| v.as_os_str()),
+        Some(codex_runtime.as_os_str())
     );
     assert_eq!(staged_envs.get("FREE_CODEX_DEV_FALLBACK"), None);
-    assert_eq!(
-        staged_envs.get("FREE_CODEX_REQUIRED").and_then(|v| v.to_str()),
-        if cfg!(debug_assertions) {
-            None
-        } else {
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            staged_envs.get("FREE_CODEX_PACKAGE").map(|v| v.as_os_str()),
+            Some(codex_dir.as_os_str())
+        );
+        assert_eq!(staged_envs.get("FREE_CODEX_REQUIRED"), None);
+    } else {
+        assert_eq!(staged_envs.get("FREE_CODEX_PACKAGE"), None);
+        assert_eq!(
+            staged_envs.get("FREE_CODEX_REQUIRED").and_then(|v| v.to_str()),
             Some("1")
-        }
-    );
+        );
+    }
+}
+
+#[test]
+fn codex_runtime_dir_is_isolated_local_and_rejects_overlap_and_symlinks() {
+    let dir = tempdir().unwrap();
+    let local = dir.path().join("local");
+    fs::create_dir_all(&local).unwrap();
+    let archive = Archive::open(dir.path().join("archive")).unwrap();
+    let home = codex_home_dir_with(dir.path(), &archive.root, None).unwrap();
+    let runtime = codex_runtime_dir_with(&local, &archive.root, Some(&home), None).unwrap();
+    assert_eq!(runtime, local.join("codex").canonicalize().unwrap());
+    assert!(!runtime.starts_with(&archive.root));
+    assert!(!runtime.starts_with(&home));
+    assert!(!home.starts_with(&runtime));
+
+    // Must reject overlapping archive or codex-home.
+    assert!(prepare_private_codex_dir(&archive.root.join("codex"), &archive.root, Some(&home)).is_err());
+    assert!(prepare_private_codex_dir(&home.join("runtime"), &archive.root, Some(&home)).is_err());
+    assert!(prepare_private_codex_dir(&home, &archive.root, Some(&home)).is_err());
 }
 
 #[test]

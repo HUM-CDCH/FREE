@@ -6,6 +6,7 @@ import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
 import { Advice } from './advice.ts'
 import { preferencesDdl } from './archive.ts'
+import type { CodexRuntimeManager } from './codex-runtime.ts'
 import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
@@ -13,7 +14,7 @@ import { OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import type { CodexAuthController, CodexCatalogResult } from './transport.ts'
+import type { CodexAuthController, CodexCatalogResult, complete } from './transport.ts'
 
 const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
 const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
@@ -70,8 +71,10 @@ export class Workspace {
     private readonly preparation?: Preparation,
     private readonly codexModels?: (signal: AbortSignal) => Promise<CodexCatalogResult>,
     private readonly codexAuth?: CodexAuthController,
+    private readonly codexRuntime?: CodexRuntimeManager,
+    send?: typeof complete,
   ) {
-    this.advice = new Advice(q, connections)
+    this.advice = new Advice(q, connections, send)
     q.write(() => q.db.exec(preferencesDdl))
   }
 
@@ -122,8 +125,19 @@ export class Workspace {
   }
 
   private active() {
-    return this.pending.size > 0 || this.preparation?.read()?.state === 'downloading' ||
+    return this.pending.size > 0 ||
+      this.preparation?.read()?.state === 'downloading' ||
+      this.codexRuntime?.isBusy() === true ||
       !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
+  }
+
+  private hasActiveCodexJob(): boolean {
+    const rows = this.q.db.prepare(`
+      SELECT json_extract(s.inputs, '$.target.provider') AS provider
+      FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
+      WHERE j.state IN ('running', 'queued')
+    `).all()
+    return rows.some(row => row.provider === 'codex-cli')
   }
 
   private state(projectId?: string) {
@@ -143,6 +157,7 @@ export class Workspace {
       ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
       sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
       cuda: this.preparation?.cuda ?? null,
+      codexRuntime: this.codexRuntime?.snapshot() ?? null,
       modelInventory,
       preferences,
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
@@ -173,7 +188,14 @@ export class Workspace {
         empty.parse(params)
         this.closing = true
         this.preparation?.cancel()
-        return this.drain ??= Promise.allSettled([this.engine.drain(), this.preparation?.finish(), this.codexAuth?.dispose(), ...this.pending]).then(results => {
+        this.codexRuntime?.cancel()
+        return this.drain ??= Promise.allSettled([
+          this.engine.drain(),
+          this.preparation?.finish(),
+          this.codexAuth?.dispose(),
+          this.codexRuntime?.drain(),
+          ...this.pending,
+        ]).then(results => {
           if (results.some(r => r.status === 'rejected')) throw Error('save_failed')
           return null
         })
@@ -232,6 +254,26 @@ export class Workspace {
       case 'codexLogout':
         empty.parse(params)
         return this.codexAuth ? this.codexAuth.logout() : { state: 'unauthenticated' }
+      case 'codexRuntimeInstall': {
+        if (!this.codexRuntime) throw Error('codex_unsupported_target')
+        const p = z.strictObject({ offerId: z.string().min(1).max(200), confirmed: z.literal(true) }).parse(params)
+        return this.codexRuntime.install(p)
+      }
+      case 'codexRuntimeCancel':
+        empty.parse(params)
+        return this.codexRuntime ? this.codexRuntime.cancel() : { cancelled: false }
+      case 'codexRuntimeVerify':
+        empty.parse(params)
+        if (!this.codexRuntime) throw Error('codex_unsupported_target')
+        return this.codexRuntime.verify(this.shutdown)
+      case 'codexRuntimeRemove': {
+        if (!this.codexRuntime) throw Error('codex_unsupported_target')
+        const p = z.strictObject({ confirmed: z.literal(true) }).parse(params)
+        if (this.hasActiveCodexJob() || this.codexAuth?.hasActiveLogin()) {
+          throw Error('codex_runtime_busy')
+        }
+        return this.codexRuntime.remove(p)
+      }
       case 'downloadWeights':
         if (!this.preparation) throw Error('invalid_request')
         if (Object.hasOwn(params, 'items')) return this.preparation.startBatch(params)

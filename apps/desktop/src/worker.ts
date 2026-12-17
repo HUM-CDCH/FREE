@@ -10,6 +10,8 @@ const failures = new Set([
   'credential_missing', 'connection_changed', 'connection_missing', 'keyring_unavailable',
   'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
   'invalid_answer', 'invalid_budget', 'context_exceeded', 'stale_source', 'reader_failed',
+  'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target',
+  'codex_unsafe_path', 'codex_platform_blocked',
 ])
 
 function frame(line: Buffer, answers: Packet['answers'], generation: string): Frame {

@@ -4,6 +4,7 @@ import { isAbsolute, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { AcceleratorSlot } from './accelerator-slot.ts'
+import { CodexRuntimeManager } from './codex-runtime.ts'
 import { Connections, pinnedTarget, type ModelConfig } from './connections.ts'
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
@@ -151,8 +152,39 @@ function open(db: DatabaseSync, profile: string) {
   const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel) => pdf({ pdf: pdfPath, run, ocr, ocrModel }, manifest))
   library.reconcile()
   const connections = new Connections(q, profile)
+
+  const hasActiveCodexJob = () => {
+    const rows = q.db.prepare(`
+      SELECT json_extract(s.inputs, '$.target.provider') AS provider
+      FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
+      WHERE j.state IN ('running', 'queued')
+    `).all()
+    return rows.some(row => row.provider === 'codex-cli')
+  }
+  let codexAuthRef: ReturnType<typeof createCodexAuthController> | undefined
+  const runtimeRoot = process.env.FREE_CODEX_RUNTIME_ROOT?.trim() || undefined
+  const codexRuntime = new CodexRuntimeManager({
+    runtimeRoot,
+    shutdown: shutdown.signal,
+    hasActiveCodexJob,
+    hasActiveLogin: () => codexAuthRef?.hasActiveLogin() ?? false,
+  })
+  void codexRuntime.startupInspect()
+
+  const resolveCodexLease = async (signal?: AbortSignal) => {
+    if (runtimeRoot) return codexRuntime.acquireExecutable(signal)
+    // Transitional dev/bundled fallback when FREE_CODEX_RUNTIME_ROOT is not provided.
+    const legacy = resolveCodexExecutable()
+    if (!legacy) return { ok: false as const, code: 'codex_not_installed' as const }
+    return { ok: true as const, lease: { executable: legacy, release: () => {} } }
+  }
+
+  const boundComplete: typeof complete = (config, request, signal) =>
+    complete(config, request, signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal, resolveCodexLease)
+
   const check = (config: ModelConfig, signal = shutdown.signal) =>
-    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]))
+    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete)
+
   const engine = new Engine(q, library, async (job, document, signal) => {
     const target = pinnedTarget.parse(job.inputs.target)
     if (target.model !== job.inputs.model) throw Error('connection_changed')
@@ -162,13 +194,32 @@ function open(db: DatabaseSync, profile: string) {
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async () => {
-      // Recheck the pinned credential before the worker records a possible send.
+      // Recheck the pinned credential & Codex runtime BEFORE worker records a possible remote call.
       const current = await connections.load(target)
-      return (request, abort) => complete(current, request, AbortSignal.any([abort, shutdown.signal]), resolveCodexExecutable())
+      if (current.providerId === 'codex-cli' && runtimeRoot) {
+        await codexRuntime.ensureReady(signal)
+      }
+      return (request, abort) => boundComplete(current, request, abort)
     }, child, validator(document))
   })
-  const codexAuth = createCodexAuthController(() => resolveCodexExecutable(), shutdown.signal)
-  const app = new Workspace(q, library, connections, engine, new Reviews(q), check, render, (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready), shutdown.signal, preparation, signal => listCodexModels(signal, resolveCodexExecutable()), codexAuth)
+  const codexAuth = createCodexAuthController(() => resolveCodexLease(shutdown.signal), shutdown.signal)
+  codexAuthRef = codexAuth
+  const app = new Workspace(
+    q,
+    library,
+    connections,
+    engine,
+    new Reviews(q),
+    check,
+    render,
+    (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready),
+    shutdown.signal,
+    preparation,
+    signal => listCodexModels(signal, resolveCodexLease),
+    codexAuth,
+    codexRuntime,
+    boundComplete,
+  )
   return app.call.bind(app)
 }
 
@@ -177,6 +228,10 @@ const errors = new Set([
   'archive_busy', 'restart_required', 'recovery_required',
   'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'codex_login_failed', 'model_not_found', 'incompatible_schema',
+  'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_runtime_busy',
+  'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',
+  'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',
+  'codex_platform_blocked', 'codex_remove_failed',
   'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',

@@ -7,6 +7,7 @@ import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { format } from './format.ts'
 import { validateConfig, type ModelConfig } from './connections.ts'
+import type { CodexAcquireResult, CodexExecutableLease } from './codex-runtime.ts'
 
 export type Request = { stage: string; system: string; user: string; schema: Record<string, unknown>; max_tokens: number }
 type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
@@ -101,6 +102,8 @@ const inherited = ['PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDA
   'TMP', 'TEMP', 'TMPDIR', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LANG', 'LC_ALL']
 
 export type CodexExecutable = string[] | { command: string[]; direct: boolean; env?: Record<string, string> }
+export type CodexExecutableResolver = (signal?: AbortSignal) => Promise<CodexAcquireResult>
+export type CodexExecutableInput = CodexExecutable | CodexExecutableResolver | null
 export type CodexPackageOptions = { required?: boolean; devFallback?: boolean }
 
 const reservedWindowsName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
@@ -282,18 +285,52 @@ function buildCodexEnv(envOverrides?: Record<string, string>): Record<string, st
   return env
 }
 
-async function codex(model: string, request: Request, cwd: string, executable?: CodexExecutable | null, signal?: AbortSignal): Promise<Reply> {
-  signal?.throwIfAborted()
+async function acquireCodexLaunch(
+  executable?: CodexExecutableInput,
+  signal?: AbortSignal,
+): Promise<
+  | { ok: true; launch: { bin: string; args: string[]; envOverrides?: Record<string, string> }; lease?: CodexExecutableLease }
+  | { ok: false; code: string }
+> {
+  if (typeof executable === 'function') {
+    const acquired = await executable(signal)
+    if (!acquired.ok) return { ok: false, code: acquired.code }
+    const launch = buildCodexLaunch(acquired.lease.executable)
+    if (!launch) {
+      acquired.lease.release()
+      return { ok: false, code: 'provider_unavailable' }
+    }
+    return { ok: true, launch, lease: acquired.lease }
+  }
   const launch = buildCodexLaunch(executable)
-  if (!launch) reject('provider_unavailable', true)
+  if (!launch) return { ok: false, code: 'provider_unavailable' }
+  return { ok: true, launch }
+}
+
+function isPlatformBlockedError(error?: NodeJS.ErrnoException): boolean {
+  return error?.code === 'EACCES' || error?.code === 'ENOEXEC' || error?.code === 'EPERM'
+}
+
+async function codex(model: string, request: Request, cwd: string, executable?: CodexExecutableInput, signal?: AbortSignal): Promise<Reply> {
+  signal?.throwIfAborted()
+  const acquired = await acquireCodexLaunch(executable, signal)
+  if (!acquired.ok) reject(acquired.code, true)
+  const { launch, lease } = acquired
   const env = buildCodexEnv(launch.envOverrides)
-  if (!env) reject('provider_unavailable', true)
+  if (!env) {
+    lease?.release()
+    reject('provider_unavailable', true)
+  }
   const child = spawn(launch.bin, launch.args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+  let spawnError: NodeJS.ErrnoException | undefined
   const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
   signal?.addEventListener('abort', kill, { once: true })
-  child.once('error', () => lines.close())
+  child.once('error', error => {
+    spawnError = error as NodeJS.ErrnoException
+    lines.close()
+  })
   child.stdin.on('error', kill)
   const send = (method: string, id?: number, params?: unknown) =>
     child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
@@ -361,6 +398,7 @@ async function codex(model: string, request: Request, cwd: string, executable?: 
         return { text, inputTokens, outputTokens }
       }
     }
+    if (isPlatformBlockedError(spawnError)) reject('codex_platform_blocked', true)
     return child.pid ? reject('provider_unavailable') : reject('credential_rejected', true)
   } finally {
     signal?.removeEventListener('abort', kill)
@@ -368,6 +406,7 @@ async function codex(model: string, request: Request, cwd: string, executable?: 
     child.stdin.destroy()
     kill()
     await closed
+    lease?.release()
   }
 }
 
@@ -387,6 +426,7 @@ export type CodexAuthErrorCode =
   | 'keyring_unavailable'
   | 'provider_unavailable'
   | 'credential_rejected'
+  | 'codex_platform_blocked'
   | 'cancelled'
 
 export type CodexAuthStatus = {
@@ -406,6 +446,7 @@ export type CodexAuthController = {
   startLogin(): Promise<CodexLoginStartResult>
   cancelLogin(): Promise<{ cancelled: true }>
   logout(): Promise<{ state: 'unauthenticated' }>
+  hasActiveLogin(): boolean
   dispose(): Promise<void>
 }
 
@@ -463,7 +504,7 @@ const AUTH_LOGIN_TIMEOUT_MS = 5 * 60_000
 const AUTH_CANCEL_GRACE_MS = 500
 
 export function createCodexAuthController(
-  resolveExec: () => CodexExecutable | null = () => resolveCodexExecutable(),
+  resolveExec: () => CodexExecutable | null | Promise<CodexAcquireResult> = () => resolveCodexExecutable(),
   shutdown?: AbortSignal,
   options?: { loginTimeoutMs?: number },
 ): CodexAuthController {
@@ -543,11 +584,36 @@ export function createCodexAuthController(
   }
 
   const spawnSession = async () => {
-    const launch = buildCodexLaunch(resolveExec())
-    if (!launch) return { kind: 'not_installed' as const }
+    const raw = await resolveExec()
+    let launch: { bin: string; args: string[]; envOverrides?: Record<string, string> } | null
+    let lease: CodexExecutableLease | undefined
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'ok' in raw) {
+      if (!raw.ok) {
+        return raw.code === 'codex_not_installed'
+          ? { kind: 'not_installed' as const }
+          : { kind: 'env_error' as const, code: raw.code }
+      }
+      lease = raw.lease
+      launch = buildCodexLaunch(lease.executable)
+    } else {
+      launch = buildCodexLaunch(raw)
+    }
+    if (!launch) {
+      lease?.release()
+      return { kind: 'not_installed' as const }
+    }
     const env = buildCodexEnv(launch.envOverrides)
-    if (!env) return { kind: 'env_error' as const }
-    const cwd = await mkdtemp(join(tmpdir(), 'free-codex-auth-'))
+    if (!env) {
+      lease?.release()
+      return { kind: 'env_error' as const, code: 'provider_unavailable' as const }
+    }
+    let cwd: string
+    try {
+      cwd = await mkdtemp(join(tmpdir(), 'free-codex-auth-'))
+    } catch (error) {
+      lease?.release()
+      throw error
+    }
     const child = spawn(launch.bin, launch.args, {
       cwd,
       env,
@@ -566,11 +632,15 @@ export function createCodexAuthController(
     const send = (method: string, id?: number, params?: unknown) =>
       child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
     const cleanup = async () => {
-      lines.close()
-      child.stdin.destroy()
-      kill()
-      await closed
-      await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
+      try {
+        lines.close()
+        child.stdin.destroy()
+        kill()
+        await closed
+        await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
+      } finally {
+        lease?.release()
+      }
     }
     return {
       kind: 'ok' as const,
@@ -947,16 +1017,30 @@ export function createCodexAuthController(
     })
   }
 
-  return { status, startLogin, cancelLogin, logout, dispose }
+  const hasActiveLogin = () => !!activeLogin
+
+  return { status, startLogin, cancelLogin, logout, hasActiveLogin, dispose }
 }
 
-export async function listCodexModels(signal?: AbortSignal, executable?: CodexExecutable | null): Promise<CodexCatalogResult> {
+export async function listCodexModels(signal?: AbortSignal, executable?: CodexExecutableInput): Promise<CodexCatalogResult> {
   if (signal?.aborted) reject('cancelled')
-  const launch = buildCodexLaunch(executable)
-  if (!launch) return { status: 'not_installed', models: [] }
+  const acquired = await acquireCodexLaunch(executable, signal)
+  if (!acquired.ok) {
+    return { status: acquired.code === 'codex_not_installed' || acquired.code === 'provider_unavailable' ? 'not_installed' : 'error', models: [] }
+  }
+  const { launch, lease } = acquired
   const env = buildCodexEnv(launch.envOverrides)
-  if (!env) return { status: 'error', models: [] }
-  const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
+  if (!env) {
+    lease?.release()
+    return { status: 'error', models: [] }
+  }
+  let cwd: string
+  try {
+    cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
+  } catch (error) {
+    lease?.release()
+    throw error
+  }
   try {
     if (signal?.aborted) reject('cancelled')
     const timeout = AbortSignal.timeout(15_000)
@@ -1002,7 +1086,7 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
         const { id, method, result, error } = msg
         if (error) {
           const info = error.codexErrorInfo ?? error.data?.codexErrorInfo
-          if (info === 'unauthorized' || (id === 2 && waiting === 2)) {
+          if (info === 'unauthorized' || (id === 3 && waiting === 3)) {
             return { status: 'unauthenticated', models: [] }
           }
           return { status: 'error', models: [] }
@@ -1014,11 +1098,24 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
         if (method != null || id !== waiting++) return { status: 'error', models: [] }
         if (id === 1) {
           send('initialized')
-          send('account/read', 2, { refreshToken: false })
+          send('config/read', 2, { cwd, includeLayers: false })
         } else if (id === 2) {
+          const c = result?.config
+          if (
+            !c ||
+            (c.model_provider ?? 'openai') !== 'openai' ||
+            c.openai_base_url ||
+            c.model_providers?.openai ||
+            c.cli_auth_credentials_store !== 'keyring' ||
+            (c.chatgpt_base_url && !/^https:\/\/chatgpt\.com\/backend-api\/?$/.test(c.chatgpt_base_url))
+          ) {
+            return { status: 'error', models: [] }
+          }
+          send('account/read', 3, { refreshToken: false })
+        } else if (id === 3) {
           if (result?.account?.type !== 'chatgpt') return { status: 'unauthenticated', models: [] }
           pages = 1
-          send('model/list', 3, { includeHidden: false, limit: 100, cursor: null })
+          send('model/list', 4, { includeHidden: false, limit: 100, cursor: null })
         } else {
           if (!Array.isArray(result?.data)) return { status: 'error', models: [] }
           for (const entry of result.data) {
@@ -1070,10 +1167,11 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
     }
   } finally {
     await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
+    lease?.release()
   }
 }
 
-export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable?: CodexExecutable | null): Promise<Reply> {
+export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable?: CodexExecutableInput): Promise<Reply> {
   config = { ...config }
   validateConfig(config)
   // Keep the exact native constraints in the prompt and the Python validator.
