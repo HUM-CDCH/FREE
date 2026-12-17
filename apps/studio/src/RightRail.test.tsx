@@ -1030,4 +1030,72 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     })
     expect(results().proposed).toBeNull()
   })
+
+  it('disables chat corrections while a linked review cut is still loading or failed to load (Round 7 MEDIUM #4)', async () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        totalRecords: 1,
+        completedUnits: 1,
+        totalUnits: 1,
+        pendingInputs: 0,
+        latestFinalization: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        values: [],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+        finalization: null,
+        review: null,
+      },
+      pageError: null,
+      connection: 'connected' as const,
+      error: null,
+    }
+    const reader = {
+      snapshot: () => readingSnapshot,
+      subscribe: () => () => {},
+      refresh: vi.fn(async () => readingSnapshot),
+    } as unknown as DurableReader
+
+    vi.mocked(requestSchemaEdit).mockResolvedValue({ status: 'requested', action: 'correct' })
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+
+    // Linked finalized review cut on the latest extraction: inspection.readOnly is false,
+    // inspection.cut is non-null, and DurableResults has NOT reported onDisplayedCut yet (loading/failed).
+    renderRail({
+      view: 'results',
+      schema,
+      extraction: { ...defaultController, attempt },
+      inspection: {
+        ...defaultInspection,
+        attempt,
+        cut: { snapshotVersion: 1, feedbackVersion: 1 },
+        readOnly: false,
+        reader,
+      },
+      latestReader: reader,
+    })
+
+    const box = chatInput()
+    fireEvent.change(box, { target: { value: 'Fix record 1 title' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+    await waitFor(() => expect(screen.getByText(/no results to change yet/i)).toBeInTheDocument())
+    expect(requestResultCorrections).not.toHaveBeenCalled()
+  })
 })

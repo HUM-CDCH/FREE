@@ -428,13 +428,67 @@ describe('useSchemaChat kept with its project', () => {
     await waitFor(() => expect(result.current.unsaved).toBe(true))
 
     // A later message flushes the retry queue -> ONLY kept instruction 41 and new message 42 are persisted;
-    // removed instruction 40 MUST NOT return and must not issue an unnecessary server delete.
+    // removed instruction 40 MUST NOT return, AND the idempotent server delete MUST still fire in case
+    // the failed append committed 40 before failing ambiguously (Round 7 MEDIUM #6).
     act(() => {
       result.current.keep([{ id: id(42), entry: { kind: 'message', role: 'user', text: 'Next message' } }])
     })
     await waitFor(() => expect(persisted).toHaveLength(2))
     expect(persisted.map(item => item.id)).toEqual([id(41), id(42)])
-    expect(removedOnServer).toEqual([])
+    expect(removedOnServer).toEqual([id(40)])
     expect(result.current.unsaved).toBe(false)
+  })
+
+  it('flush() drains both in-flight and queued chat writes before shutdown and rejects on retryable failure (Round 7 HIGH #2)', async () => {
+    const firstAppend = Promise.withResolvers<void>()
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    let appendCalls = 0
+    let failNext = false
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => {
+        appendCalls += 1
+        if (appendCalls === 1) {
+          await firstAppend.promise
+          persisted.push(...entries)
+          return
+        }
+        if (failNext) throw new Error('Keyring locked')
+        persisted.push(...entries)
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // Start entry 50 (in flight) and queue entry 51 behind it.
+    act(() => {
+      result.current.keep([{ id: id(50), entry: { kind: 'message', role: 'user', text: 'Question' } }])
+    })
+    await waitFor(() => expect(appendCalls).toBe(1))
+    act(() => {
+      result.current.keep([{ id: id(51), entry: { kind: 'message', role: 'assistant', text: 'Answer' } }])
+    })
+
+    // flush() waits for BOTH the in-flight entry 50 AND queued entry 51 to commit.
+    let flushed = false
+    const flushPromise = result.current.flush().then(() => { flushed = true })
+    await Promise.resolve()
+    expect(flushed).toBe(false)
+
+    await act(async () => {
+      firstAppend.resolve()
+      await flushPromise
+    })
+    expect(flushed).toBe(true)
+    expect(persisted.map(item => item.id)).toEqual([id(50), id(51)])
+
+    // When a retryable write fails, flush() rejects so Quit FREE aborts instead of losing chat turns.
+    failNext = true
+    act(() => {
+      result.current.keep([{ id: id(52), entry: { kind: 'message', role: 'user', text: 'Unsaved turn' } }])
+    })
+    await expect(result.current.flush()).rejects.toThrow('Keyring locked')
   })
 })

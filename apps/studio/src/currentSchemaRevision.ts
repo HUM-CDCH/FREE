@@ -846,17 +846,41 @@ export function createSchemaEditorController(
     signal?: AbortSignal,
   ): Promise<boolean> {
     const epoch = replacementVersion
+    const draftVersionAtStart = draftVersion
     const fromClearedDraft = draft === null
     if ((persistence.extractionSchemaId() ?? null) !== null) {
       // Keep the acknowledged current draft mounted and extractable while the generated candidate joins the revision
       // chain. The save acknowledgement is the only event allowed to replace it.
       // Only consult pendingRecordScope when generating after Clear template (draft === null); regenerating an
       // existing template preserves its saved record scope.
-      const nextScope = fromClearedDraft && pendingRecordScope !== null && pendingRecordScope !== persistence.saveState()?.recordScope
+      const prevSave = persistence.saveState()
+      const prevDraft = draft
+      const nextScope = fromClearedDraft && pendingRecordScope !== null && pendingRecordScope !== prevSave?.recordScope
         ? pendingRecordScope
         : undefined
       persistence.edit(definition, coverage, nextScope)
-      const revision = await flushPersistence()
+      let revision: AcknowledgedSchemaRevision | null
+      try {
+        revision = await flushPersistence()
+      } catch (error) {
+        // On a non-conflict save failure where no newer local edit superseded the visible draft,
+        // discard the hidden failed replacement from the save coordinator so a later blur/navigation/quit
+        // flush never silently retries and commits a canceled import or failed regeneration.
+        if (
+          !(error instanceof SchemaRevisionConflictError) &&
+          !disposed &&
+          epoch === replacementVersion &&
+          draftVersion === draftVersionAtStart &&
+          prevSave !== null
+        ) {
+          if (prevSave.status === 'saved') {
+            persistence.reloadCurrent(prevSave.acknowledged)
+          } else if (prevDraft !== null) {
+            persistence.edit(prevDraft, null, prevSave.recordScope)
+          }
+        }
+        throw error
+      }
       if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
       pendingRecordScope = null

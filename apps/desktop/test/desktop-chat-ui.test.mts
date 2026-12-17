@@ -48,6 +48,7 @@ const {
   eligiblePilotDocuments,
   executableTemplateBlocker,
   flushDirtySchemaBeforeQuit,
+  flushInspectorBeforeExit,
   resolveCorrectionTarget,
   resolveOpenRevision,
   resultsApprovalState,
@@ -2709,6 +2710,113 @@ test('Round 6 HIGH #1, #3 + MEDIUM #5, #11 + LOW #12: proposal apply targets A (
       fields: ['alpha', 'added_on_a'],
     }])
     assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, savedGlobals)
+  }
+})
+
+test('Round 7 HIGH #2 & MEDIUM #3: flushInspectorBeforeExit drains chat writes and returning to active schema A cancels superseded deferred switch to B', async () => {
+  // HIGH #2: flushInspectorBeforeExit flushes both schema edits AND persistent project-chat queue.
+  const order: string[] = []
+  const savedSchema = {
+    snapshot: () => ({
+      view: 'editing' as const,
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+      input: null,
+      useBlockedReason: null,
+      save: { status: 'saved' as const },
+    }) as never,
+    prepareUse: async () => ({} as never),
+    flush: async () => null,
+  }
+  await flushInspectorBeforeExit(savedSchema, {
+    flush: async () => { order.push('chat-flushed') },
+  })
+  assert.deepEqual(order, ['chat-flushed'])
+
+  await assert.rejects(
+    () => flushInspectorBeforeExit(savedSchema, {
+      flush: async () => { throw new Error('Chat write failed') },
+    }),
+    /Chat write failed/,
+  )
+
+  // MEDIUM #3: Pending proposal on A -> select B (deferred) -> select A again -> discard proposal -> stays on A (never adopts B).
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(win.document.getElementById('root')!)
+
+  const SCHEMA_A = '44444444-4444-4444-8444-444444444411'
+  const SCHEMA_B = '44444444-4444-4444-8444-444444444422'
+  const REV_A1 = {
+    schemaRevisionId: '55555555-5555-4555-8555-555555555511',
+    extractionSchemaId: SCHEMA_A,
+    revisionNumber: 1,
+    recordDescription: 'Template A',
+    recordScope: 'document' as const,
+    schemaNodes: [{ id: 'a1', name: 'alpha', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template A',
+  }
+  const REV_B1 = {
+    schemaRevisionId: '55555555-5555-4555-8555-555555555522',
+    extractionSchemaId: SCHEMA_B,
+    revisionNumber: 1,
+    recordDescription: 'Template B',
+    recordScope: 'records' as const,
+    schemaNodes: [{ id: 'b1', name: 'beta', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template B',
+  }
+  let controllerRef: ReturnType<typeof useDesktopSchemaRevision> | null = null
+  const invoke = async <T,>(method: string): Promise<T> => (method === 'listSchemaRevisions' ? [] as T : null as T)
+  function Harness({ rev }: { rev: typeof REV_A1 | typeof REV_B1 }) {
+    controllerRef = useDesktopSchemaRevision({
+      projectId: PROJECT_ID,
+      extractionSchemaId: rev.extractionSchemaId,
+      allowSchemaSwitch: true,
+      initialRevision: rev,
+      invoke,
+    })
+    return null
+  }
+  try {
+    await React.act(async () => { root.render(React.createElement(Harness, { rev: REV_A1 })) })
+    const guard = controllerRef!.markProposal()
+    // Select B while proposal pending on A (deferred).
+    await React.act(async () => { root.render(React.createElement(Harness, { rev: REV_B1 })) })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+    // Select A again BEFORE discarding proposal -> supersedes deferred B.
+    await React.act(async () => { root.render(React.createElement(Harness, { rev: REV_A1 })) })
+    // Discard proposal -> microtask MUST NOT adopt superseded B; editor stays on A.
+    await React.act(async () => {
+      guard.release()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'alpha')
   } finally {
     await React.act(async () => { root.unmount() })
     ;(dom.window as unknown as { close?: () => void }).close?.()

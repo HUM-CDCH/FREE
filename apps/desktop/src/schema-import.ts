@@ -433,7 +433,8 @@ function formatNumericHeader(raw: string, style: CellStyleInfo | undefined, date
       return excelSerialToIso(num, date1904)
     }
     if (style.formatCode && /^0{2,}$/.test(style.formatCode) && Number.isSafeInteger(num)) {
-      return String(num).padStart(style.formatCode.length, '0')
+      const sign = num < 0 ? '-' : ''
+      return sign + String(Math.abs(num)).padStart(style.formatCode.length, '0')
     }
   }
   return raw

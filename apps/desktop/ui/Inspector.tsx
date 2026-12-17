@@ -22,7 +22,7 @@ import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { Button } from '../../studio/src/ui'
 import { PlayGlyph, RegenerateTemplateGlyph, RerunExtractionGlyph, StopGlyph } from '../../studio/src/ui/icons'
 import { useResultCorrections } from '../../studio/src/useResultCorrections'
-import { useSchemaChat } from '../../studio/src/useSchemaChat'
+import { useSchemaChat, type SchemaChat } from '../../studio/src/useSchemaChat'
 import type { Page } from '../src/reviews.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import {
@@ -265,6 +265,18 @@ export async function flushDirtySchemaBeforeQuit(
       : 'Template changes could not be saved.'
     throw new Error(`Could not save your template edits before quitting: ${detail}`)
   }
+}
+
+/**
+ * Flushes both unsaved template edits and any queued/in-flight persistent project-chat writes
+ * before quitting, restoring/switching archives, installing updates, or navigating away.
+ */
+export async function flushInspectorBeforeExit(
+  schema: Pick<SchemaEditorController, 'snapshot' | 'prepareUse' | 'flush'>,
+  chat?: Pick<SchemaChat, 'flush'> | null,
+): Promise<void> {
+  await flushDirtySchemaBeforeQuit(schema)
+  await chat?.flush?.()
 }
 
 /** Returns why the active template cannot be generated/regenerated right now (enforces ADR 0038 scope choice). */
@@ -743,11 +755,6 @@ export default function Inspector({
       refresh?.()
     },
   })
-  useEffect(() => {
-    if (!registerBeforeExit) return
-    registerBeforeExit(() => flushDirtySchemaBeforeQuit(schema))
-    return () => registerBeforeExit(null)
-  }, [registerBeforeExit, schema])
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot, schema.snapshot)
   const schemaReady = schemaSnap.view === 'editing'
 
@@ -795,6 +802,12 @@ export default function Inspector({
     scope: chatScope,
     transport: chatTransport,
   })
+  const chatFlush = chat.flush
+  useEffect(() => {
+    if (!registerBeforeExit) return
+    registerBeforeExit(() => flushInspectorBeforeExit(schema, { flush: chatFlush }))
+    return () => registerBeforeExit(null)
+  }, [registerBeforeExit, schema, chatFlush])
 
   const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
   const [activePage, setActivePage] = useState<Page | undefined>()
@@ -962,7 +975,9 @@ export default function Inspector({
         throw new Error('Choose one record or many in the template header before running.')
       }
       const admittedJobId = await onAdmit('single', prepared.schemaRevisionId, [source.id])
-      handleViewChange('results', admittedJobId)
+      if (admittedJobId && inspectorMountedRef.current) {
+        handleViewChange('results', admittedJobId)
+      }
     } catch (reason) {
       setActionError(explainDesktopError(reason))
     } finally {

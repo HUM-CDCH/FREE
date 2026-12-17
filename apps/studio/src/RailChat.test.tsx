@@ -7,6 +7,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WorkflowCard } from './RailLayout'
 import RailChat, { type RailChatProps } from './RailChat'
+import { SchemaInstructionsDrawer } from './SchemaInstructions'
+import { useSchemaInstructions } from './useSchemaInstructions'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import SchemaConversation from './SchemaConversation'
 import { useSchemaChat, type HeardRequest } from './useSchemaChat'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
@@ -1334,6 +1337,36 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
 
     const view = render(<DuplicateDraftHarness />)
     expect(screen.getByRole('button', { name: /Open template: 2 fields/i })).toBeInTheDocument()
+    view.unmount()
+  })
+
+  it('enforces PROJECT_CHAT_TEXT_LIMIT on SchemaInstructionsDrawer and useSchemaInstructions.send() so instructions are never silently truncated (Round 7 MEDIUM #10)', () => {
+    const added: string[] = []
+    function DrawerHarness() {
+      const instructions = useSchemaInstructions({ onAdd: (item) => added.push(item.text) })
+      return <SchemaInstructionsDrawer instructions={instructions} />
+    }
+    const view = render(<DrawerHarness />)
+    const input = screen.getByPlaceholderText(/Add a generation instruction/i) as HTMLInputElement
+    expect(input.maxLength).toBe(PROJECT_CHAT_TEXT_LIMIT)
+
+    // Entering > 20,000 characters shows an alert, disables submit, and refuses Enter without clearing or truncating.
+    const oversized = 'a'.repeat(PROJECT_CHAT_TEXT_LIMIT + 500)
+    fireEvent.change(input, { target: { value: oversized } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
+    const submitBtn = screen.getByRole('button', { name: '↑' })
+    expect(submitBtn).toBeDisabled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(added).toEqual([])
+    expect(input.value).toBe(oversized)
+
+    // Shortening to exact limit allows clean submission with zero truncation.
+    const exactLimit = 'b'.repeat(PROJECT_CHAT_TEXT_LIMIT)
+    fireEvent.change(input, { target: { value: exactLimit } })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(submitBtn).not.toBeDisabled()
+    fireEvent.click(submitBtn)
+    expect(added).toEqual([exactLimit])
     view.unmount()
   })
 })

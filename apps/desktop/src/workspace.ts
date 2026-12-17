@@ -16,7 +16,7 @@ import type { ComponentInventory, Preparation } from './preparation.ts'
 import { PROJECT_CHAT_READ_LIMIT, ProjectChatStore, proposalStatusSchema } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import { SchemaAssistant, type CorrectableValue } from './schema-assistant.ts'
+import { SchemaAssistant, type CorrectableValue, type LoadedCorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
 import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
@@ -190,7 +190,7 @@ export class Workspace {
         return {
           extractionId: head.id,
           snapshotVersion: page.version,
-          values: page.values.map<CorrectableValue>(value => ({
+          values: page.values.map<LoadedCorrectableValue>(value => ({
             id: value.id,
             path: value.path,
             node: value.node,
@@ -198,6 +198,7 @@ export class Workspace {
             modelValue: value.modelValue,
             evidence: value.evidence,
             editedCells: value.editedCells,
+            hasCellDecisions: Boolean(value.approvedCells?.length || value.editedCells?.length),
             reviewRevision: page.decisionRevisions?.[value.id] ?? 0,
             correction: asSavedCorrection(value.correction),
             historicalCorrection: asSavedCorrection(value.historicalCorrection),

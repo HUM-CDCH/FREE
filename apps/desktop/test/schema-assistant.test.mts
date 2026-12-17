@@ -1332,3 +1332,68 @@ test('generateSchema accepts >12,000-char regeneration instructions from 100-fie
     (err: Error) => err.message === 'invalid_request',
   )
 })
+
+test('proposeCorrections aborts with connection_changed when Chat is reassigned during the final keychain secret scan', async () => {
+  const remoteA = makeTarget('remote-provider-a')
+  const localB: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'local-provider-b',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  let activeChat: Target = remoteA
+  let scanCalls = 0
+  const sentTo: string[] = []
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Register\nYear: 1850' }),
+    loadExtraction: () => ({
+      extractionId: EXTRACTION_ID,
+      snapshotVersion: 1,
+      markdown: '# Register\nYear: 1850',
+      values: [
+        {
+          id: 'v-year',
+          path: ['records', 0, 'year'],
+          node: { id: 'n-year', name: 'year', type: 'number' },
+          processing: 'saved',
+          modelValue: 1850,
+          evidence: [],
+          editedCells: [],
+          reviewRevision: 0,
+          correction: null,
+          historicalCorrection: null,
+        },
+      ],
+    }),
+    resolveTarget: () => activeChat,
+    loadConnection: async (target) => makeConfig(target, target.id === remoteA.id ? 'sk-remote-a' : undefined),
+    containsAnySecretIn: async () => {
+      scanCalls++
+      // During the rendered-guidance scan (2nd scan, after loadExtraction), reassign Chat from remote A to local B!
+      if (scanCalls === 2) {
+        activeChat = localB
+      }
+      return false
+    },
+    complete: async (cfg) => {
+      sentTo.push(cfg.id)
+      return { text: '{"items":[],"reply":"ok"}', inputTokens: 1, outputTokens: 1 }
+    },
+  })
+
+  await assert.rejects(
+    assistant.proposeCorrections({
+      projectId: PROJECT_ID,
+      extractionId: EXTRACTION_ID,
+      instruction: 'Fix the year to 1851',
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(scanCalls, 2)
+  assert.deepEqual(sentTo, [], 'reassigned Chat MUST NOT send correction prompt or document excerpts to previous provider A')
+})

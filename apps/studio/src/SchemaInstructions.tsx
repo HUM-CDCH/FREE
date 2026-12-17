@@ -1,3 +1,4 @@
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import type { SchemaInstructions } from './useSchemaInstructions'
 
 type MessageClass = (role: 'user' | 'assistant') => string
@@ -54,6 +55,8 @@ export function SchemaInstructionsDrawer({
 }: {
   instructions: SchemaInstructions
 }) {
+  const trimmedDraft = instructions.draft.trim()
+  const tooLong = trimmedDraft.length > PROJECT_CHAT_TEXT_LIMIT
   return (
     <div className="flex min-h-0 flex-col border-b border-line bg-canvas">
       <div className="scrollbar-subtle max-h-40 min-h-0 overflow-y-auto px-3.5 py-2">
@@ -80,23 +83,29 @@ export function SchemaInstructionsDrawer({
           </ul>
         )}
       </div>
+      {tooLong && (
+        <p role="alert" className="border-t border-line bg-danger-soft px-3.5 py-1.5 text-compact text-danger">
+          Each instruction can be at most {PROJECT_CHAT_TEXT_LIMIT.toLocaleString('en-US')} characters. Split longer instructions into separate items.
+        </p>
+      )}
       <div className="flex shrink-0 items-center gap-2 border-t border-line px-3.5 py-2">
         <input
           className="min-w-0 flex-1 bg-transparent font-sans text-xs text-ink outline-none placeholder:text-ink-faint"
           placeholder={'Add a generation instruction (e.g. "Focus on names, dates, and locations")…'}
+          maxLength={PROJECT_CHAT_TEXT_LIMIT}
           value={instructions.draft}
           onChange={(event) => instructions.setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault()
-              instructions.send()
+              if (!tooLong) instructions.send()
             }
           }}
         />
         <button
           type="button"
           className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md bg-green text-compact text-white outline-none hover:brightness-108 disabled:opacity-40"
-          disabled={!instructions.draft.trim()}
+          disabled={!trimmedDraft || tooLong}
           onClick={instructions.send}
         >
           ↑

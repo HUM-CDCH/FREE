@@ -1939,3 +1939,141 @@ test('Workspace catches externally rotated remembered credentials on persistence
   })
   assert.equal(generated.definition.recordDescription, 'Catalog entry')
 })
+
+test('Workspace proposeCorrections drops un-saveable whole-table proposals while individual cell decisions exist', async (t) => {
+  let replyJson = ''
+  const { call, q, projectId, id: sourceId, target } = await project(t, {
+    send: async () => ({ text: replyJson, inputTokens: 10, outputTokens: 10 }),
+  })
+
+  const run = reading()
+  const selId = run.inputs.selectionId
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.mode = 'single'
+  run.inputs.target = target
+  run.inputs.model = target.model
+  const baseVal = run.snapshot.values[0]
+  const tableValue = {
+    ...baseVal,
+    id: randomUUID(),
+    selectionId: selId,
+    fieldId: 'rows',
+    node: { id: 'rows', name: 'rows', type: 'array', children: [{ id: 'year', name: 'year', type: 'number' }] },
+    modelValue: [{ year: 1870 }, { year: 1891 }],
+    path: ['records', 0, 'rows'],
+    processing: 'saved',
+    evidence: [],
+  }
+  const titleValue = {
+    ...baseVal,
+    id: randomUUID(),
+    selectionId: selId,
+    fieldId: 'title',
+    node: { id: 'title', name: 'title', type: 'string' },
+    modelValue: 'Old title',
+    path: ['records', 0, 'title'],
+    processing: 'saved',
+    evidence: [],
+  }
+  run.snapshot.records = [{ rows: tableValue.modelValue, title: titleValue.modelValue }]
+  run.snapshot.values = [tableValue, titleValue]
+  run.snapshot.coverage.processingComplete = true
+
+  const { id: jobId } = q.admit('table-cell-correction-test', run.inputs)
+  const claimed = q.claim()!
+  q.publish(claimed, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  // Approve 1 individual cell inside the table.
+  let page = await call('review', { id: jobId })
+  page = await call('decide', {
+    id: jobId,
+    version: page.version,
+    revision: page.revision,
+    valueId: tableValue.id,
+    decision: { action: 'APPROVED', path: ['records', 0, 'rows', 0, 'year'] },
+  })
+
+  // Ask chat to reject the whole table AND edit the unrelated title field.
+  replyJson = JSON.stringify({
+    items: [
+      {
+        about: 'Reject the whole table',
+        value: 'v1',
+        field: 'rows',
+        scope: 'value',
+        remove: true,
+        desired: null,
+        from: null,
+        quote: null,
+        template: null,
+      },
+      {
+        about: 'Fix title',
+        value: 'v2',
+        field: 'title',
+        scope: 'value',
+        remove: false,
+        desired: 'Corrected title',
+        from: 'message',
+        quote: null,
+        template: null,
+      },
+    ],
+    reply: 'I proposed updating title and noted the table.',
+  })
+  const proposedWithCell = await call('proposeCorrections', {
+    projectId,
+    extractionId: jobId,
+    instruction: 'Reject the rows table and change title to Corrected title',
+    operationId: randomUUID(),
+  })
+  assert.equal(proposedWithCell.corrections.length, 1, 'cell-locked table MUST be omitted from saveable corrections')
+  assert.equal(proposedWithCell.corrections[0].valueId, titleValue.id)
+  assert.ok(
+    proposedWithCell.dropped.some((note: string) => note.includes('undo its cell decisions first.')),
+    `expected dropped note explaining cell decisions, got: ${JSON.stringify(proposedWithCell.dropped)}`,
+  )
+
+  // Undo the individual cell decision -> whole-table rejection is now proposed AND saveable!
+  page = await call('decide', {
+    id: jobId,
+    version: page.version,
+    revision: page.revision,
+    valueId: tableValue.id,
+    decision: { action: 'PENDING', path: ['records', 0, 'rows', 0, 'year'] },
+  })
+  replyJson = JSON.stringify({
+    items: [
+      {
+        about: 'Reject the whole table',
+        value: 'v1',
+        field: 'rows',
+        scope: 'value',
+        remove: true,
+        desired: null,
+        from: null,
+        quote: null,
+        template: null,
+      },
+    ],
+    reply: 'Rejecting the rows table.',
+  })
+  const proposedAfterUndo = await call('proposeCorrections', {
+    projectId,
+    extractionId: jobId,
+    instruction: 'Reject the rows table',
+    operationId: randomUUID(),
+  })
+  assert.equal(proposedAfterUndo.corrections.length, 1)
+  assert.equal(proposedAfterUndo.corrections[0].valueId, tableValue.id)
+  assert.equal(proposedAfterUndo.corrections[0].action, 'REJECTED')
+  const saved = await call('decide', {
+    id: jobId,
+    version: page.version,
+    revision: page.revision,
+    valueId: tableValue.id,
+    decision: { action: 'REJECTED' },
+  })
+  assert.equal(saved.values.find((v: any) => v.id === tableValue.id)?.correction?.decision.action, 'REJECTED')
+})

@@ -394,11 +394,12 @@ export function resolveEndpointApiKey(
   keyTargetUrl: string,
   rawApiKey: string | undefined,
 ): string | undefined {
-  if (!rawApiKey || !rawApiKey.trim()) return undefined
+  const trimmed = rawApiKey?.trim()
+  if (!trimmed) return undefined
   if (provider === 'openai-compatible' && (baseUrl?.trim() ?? '') !== keyTargetUrl.trim()) {
     return undefined
   }
-  return rawApiKey
+  return trimmed
 }
 
 export function resolveHttpDropdownModel(
@@ -1711,7 +1712,8 @@ export function SavedConnectionsSection() {
           )}
           {missing && removing !== identity && <form className="flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={event => {
             event.preventDefault()
-            const apiKey = new FormData(event.currentTarget).get('sessionKey')
+            const rawSessionKey = new FormData(event.currentTarget).get('sessionKey')
+            const apiKey = typeof rawSessionKey === 'string' ? rawSessionKey.trim() : ''
             event.currentTarget.reset()
             void work('Restoring session…', async () => {
               await call('reauthorize', { target, apiKey })

@@ -183,6 +183,8 @@ export type SchemaChat = {
   /** Clears the conversation where it is kept, then here: every message, instruction, step and document turn. Rejects,
    *  changing nothing shown, when the stored chat could not be cleared. */
   clearConversation(): Promise<void>
+  /** Drains all queued and in-flight persistent project-chat writes; rejects if a retryable write fails. */
+  flush?: () => Promise<void>
 }
 
 /**
@@ -775,6 +777,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     proposalReview,
     recovery,
     unsaved: log.unsaved,
+    flush: log.flush,
     clearConversation,
     drawerOpen,
     setDrawerOpen,

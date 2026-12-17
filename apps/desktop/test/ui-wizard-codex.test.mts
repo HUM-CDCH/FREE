@@ -2406,3 +2406,141 @@ test('Connections: programmatic clear() on form invalidation cancels in-flight H
     }
   }
 })
+
+test('Connections: pasted API key with surrounding whitespace is trimmed consistently for both Fetch models and Save (Round 7 LOW #11)', async () => {
+  assert.equal(resolveEndpointApiKey('openai', undefined, '', '  sk-pasted-key  '), 'sk-pasted-key')
+  assert.equal(resolveEndpointApiKey('openai-compatible', 'http://localhost:11434/v1', 'http://localhost:11434/v1', 'sk-local \n'), 'sk-local')
+
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis & { __TAURI_INTERNALS__?: Record<string, unknown> }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const submittedKeys: Array<{ method: string; apiKey: unknown }> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') {
+        submittedKeys.push({ method: 'listModels', apiKey: args.params?.apiKey })
+        return [{ id: 'gpt-4o' }]
+      }
+      if (args.method === 'addConnection') {
+        submittedKeys.push({ method: 'addConnection', apiKey: args.params?.apiKey })
+        return {
+          id: 'conn-saved',
+          provider: 'openai',
+          model: 'gpt-4o',
+          baseUrl: 'https://api.openai.com/v1',
+          credential: 'session',
+          contextTokens: 32000,
+          maxTokens: 4096,
+        }
+      }
+      if (args.method === 'assign') return true
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label: string, op: () => Promise<string | void>) => { await op(); return true },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: 'gpt-4o',
+          }),
+        ),
+      )
+    })
+
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, '  sk-trailing-space  ') })
+
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => {
+      fetchBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    assert.deepEqual(submittedKeys, [
+      { method: 'listModels', apiKey: 'sk-trailing-space' },
+      { method: 'addConnection', apiKey: 'sk-trailing-space' },
+    ])
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})

@@ -1222,6 +1222,11 @@ test('HTTP 400/422 schema-validation and nested schema-keyword errors never trig
     | 'quoted-enum'
     | 'quoted-nullable'
     | 'quoted-default'
+    | 'does-not-support-enum'
+    | 'does-not-support-format'
+    | 'not-supported-pattern'
+    | 'unsupported-oneof'
+    | 'does-not-support-default'
     | 'ok' = 'invalid-json-schema'
 
   t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
@@ -1365,6 +1370,61 @@ test('HTTP 400/422 schema-validation and nested schema-keyword errors never trig
         { status: 400 },
       )
     }
+    if (mode === 'does-not-support-enum') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            param: 'response_format',
+            message: 'json_schema does not support enum',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'does-not-support-format') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            param: 'response_format',
+            message: 'json_schema does not support format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'not-supported-pattern') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            param: 'response_format',
+            message: 'response_format schema error: not supported: pattern',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'unsupported-oneof') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            param: 'response_format',
+            message: 'unsupported oneOf in json_schema',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'does-not-support-default') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            param: 'response_format',
+            message: 'json_schema does not support default',
+          },
+        }),
+        { status: 400 },
+      )
+    }
     return Response.json({
       model: body.model,
       choices: [{ message: { content: text }, finish_reason: 'stop' }],
@@ -1391,6 +1451,11 @@ test('HTTP 400/422 schema-validation and nested schema-keyword errors never trig
     'quoted-enum',
     'quoted-nullable',
     'quoted-default',
+    'does-not-support-enum',
+    'does-not-support-format',
+    'not-supported-pattern',
+    'unsupported-oneof',
+    'does-not-support-default',
   ] as const) {
     bodies.length = 0
     mode = nextMode

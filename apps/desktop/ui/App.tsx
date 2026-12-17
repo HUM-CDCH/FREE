@@ -237,6 +237,24 @@ export function shouldAutoSelectImportedDocument(
 }
 
 /**
+ * Only auto-select a newly admitted extraction and open Results if the researcher stayed on the
+ * originating project and document while the admission IPC ran.
+ */
+export function shouldSelectAdmittedExtraction(
+  origin: NavLocationSnapshot,
+  current: NavLocationSnapshot,
+  matchedJobId: string | undefined,
+): boolean {
+  return Boolean(
+    matchedJobId
+    && origin.documentId
+    && current.navGen === origin.navGen
+    && current.projectId === origin.projectId
+    && current.documentId === origin.documentId,
+  )
+}
+
+/**
  * Guards historical extraction selection through `guardNavigation` whenever switching either the
  * open document OR the selected template on the same document, so an unsaved/conflicted/open-input
  * edit on template A cannot be left desynchronized from selected template B.
@@ -549,6 +567,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   ): Promise<string | undefined> {
     const target = destination(data, 'extract')
     if (!target) throw Error('connection_missing')
+    const readLocation = getNavLocation ?? (() => ({ projectId, documentId, navGen: 0 }))
+    const origin = readLocation()
     const request = crypto.randomUUID()
     const ids = await call<string[]>('admit', {
       request,
@@ -559,12 +579,13 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       target,
     })
     const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
-    if (source && matched) {
+    const stillHere = shouldSelectAdmittedExtraction(origin, readLocation(), matched)
+    if (source && matched && stillHere) {
       pendingAdmittedJobRef.current = { documentId: source.documentId, jobId: matched }
-      select(source.documentId, matched)
+      ;(commitSelect ?? select)(source.documentId, matched)
     }
     refresh?.()
-    return matched
+    return stillHere ? matched : undefined
   }
 
   async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {

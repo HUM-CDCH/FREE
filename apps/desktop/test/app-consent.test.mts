@@ -32,6 +32,7 @@ const {
   resolveViewSelection,
   sameTarget,
   shouldAutoSelectImportedDocument,
+  shouldSelectAdmittedExtraction,
 } = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
 
@@ -526,4 +527,11 @@ test('Round 6 MEDIUM #10: shouldAutoSelectImportedDocument refuses to override n
   assert.equal(shouldAutoSelectImportedDocument(origin, { projectId: 'proj-A', documentId: 'doc-1', navGen: 5 }, 'doc-imported'), false)
   // Started on Project overview (empty documentId) -> stays on overview.
   assert.equal(shouldAutoSelectImportedDocument({ projectId: 'proj-A', documentId: '', navGen: 1 }, { projectId: 'proj-A', documentId: '', navGen: 1 }, 'doc-imported'), false)
+
+  // Round 7 MEDIUM #7: shouldSelectAdmittedExtraction refuses to undo navigation to another doc/project during admission.
+  assert.equal(shouldSelectAdmittedExtraction(origin, { projectId: 'proj-A', documentId: 'doc-1', navGen: 3 }, 'job-new'), true)
+  assert.equal(shouldSelectAdmittedExtraction(origin, { projectId: 'proj-A', documentId: 'doc-2', navGen: 4 }, 'job-new'), false)
+  assert.equal(shouldSelectAdmittedExtraction(origin, { projectId: 'proj-B', documentId: 'doc-9', navGen: 4 }, 'job-new'), false)
+  assert.equal(shouldSelectAdmittedExtraction(origin, { projectId: 'proj-A', documentId: 'doc-1', navGen: 5 }, 'job-new'), false)
+  assert.equal(shouldSelectAdmittedExtraction(origin, origin, undefined), false)
 })

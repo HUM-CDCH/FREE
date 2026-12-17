@@ -403,6 +403,8 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   })
 
   const prevRevisionRef = useRef(scope.initialRevision)
+  const desiredRevisionRef = useRef<DesktopSchemaScope['initialRevision']>(scope.initialRevision)
+  desiredRevisionRef.current = scope.initialRevision
   const deferredRevisionRef = useRef<DesktopSchemaScope['initialRevision']>(null)
   const allowSchemaSwitchRef = useRef(scope.allowSchemaSwitch ?? true)
   allowSchemaSwitchRef.current = scope.allowSchemaSwitch ?? true
@@ -420,6 +422,14 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
         }
       }
       return
+    }
+    // If selection changed away from a previously deferred target (e.g. returned to the active schema A
+    // before discarding a pending proposal), cancel the superseded deferred switch immediately.
+    if (
+      deferredRevisionRef.current !== null &&
+      deferredRevisionRef.current.extractionSchemaId !== next.extractionSchemaId
+    ) {
+      deferredRevisionRef.current = null
     }
     const alreadyDeferred = deferredRevisionRef.current?.schemaRevisionId === next.schemaRevisionId
       && deferredRevisionRef.current?.extractionSchemaId === next.extractionSchemaId
@@ -451,6 +461,15 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       if (!alive) return
       const deferred = deferredRevisionRef.current
       if (!deferred || !allowSchemaSwitchRef.current) return
+      const desired = desiredRevisionRef.current
+      if (
+        !desired
+        || desired.extractionSchemaId !== deferred.extractionSchemaId
+        || desired.schemaRevisionId !== deferred.schemaRevisionId
+      ) {
+        deferredRevisionRef.current = null
+        return
+      }
       const snap = controller.snapshot()
       if (
         snap.extractionSchemaId === deferred.extractionSchemaId

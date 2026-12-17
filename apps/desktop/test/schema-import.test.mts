@@ -475,3 +475,42 @@ test('parses timezone-naive OOXML t="d" ISO date headers strictly as UTC indepen
     ],
   )
 })
+
+test('preserves leading minus sign when zero-padding negative integer headers', async () => {
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="0000"/>
+  </numFmts>
+  <cellXfs count="2">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164"/>
+  </cellXfs>
+</styleSheet>`
+
+  const xlsx = buildXlsx({
+    stylesXml,
+    sheets: [
+      {
+        name: 'NegPad',
+        rows: [
+          {
+            r: 1,
+            cells: [
+              { c: 1, v: { num: -7, style: 1 } },
+              { c: 2, v: { num: 7, style: 1 } },
+              { c: 3, v: { num: -12345, style: 1 } },
+              { c: 4, v: { num: 0, style: 1 } },
+            ],
+          },
+        ],
+      },
+    ],
+  })
+
+  const preview = await previewWorkbook(xlsx, 'NegPad', 1)
+  assert.deepEqual(
+    preview.columns.map((c) => c.name),
+    ['-0007', '0007', '-12345', '0000'],
+  )
+})

@@ -1888,4 +1888,50 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     unsubscribe()
     controller.dispose()
   })
+
+  it('rolls back a failed replacement save (Excel import or Regenerate) in the save coordinator so a later flush cannot commit it (Round 7 MEDIUM #8)', async () => {
+    let failNext = true
+    const appends: SchemaDefinition[] = []
+    const rev1 = revision(1, 'original')
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async (_schema, expected, def) => {
+        if (failNext) {
+          failNext = false
+          throw new Error('keyring_unavailable')
+        }
+        appends.push(def)
+        return { ...revision(expected + 1, 'saved'), ...def }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('original'),
+      initialRevisionNumber: 1,
+    })
+
+    // 1. Failed Excel import replacement -> rejects, visible draft stays 'original', coordinator resets to 'saved'.
+    await expect(controller.confirmDefinition(definition('canceled_import'))).rejects.toThrow('keyring_unavailable')
+    expect(controller.snapshot().draft).toEqual(definition('original'))
+    expect(controller.snapshot().save?.status).toBe('saved')
+
+    // Subsequent blur/navigation/quit flush after keychain recovers MUST be a no-op (never commits canceled_import).
+    await controller.flush()
+    expect(appends).toHaveLength(0)
+    expect(controller.snapshot().draft).toEqual(definition('original'))
+
+    // 2. Failed regeneration append -> generationError set, visible draft stays 'original', later flush is a no-op.
+    failNext = true
+    await controller.generate(async () => ({ _description: 'Failed regen', failed_field: 'string' }))
+    expect(controller.snapshot().generationError).toMatch(/keyring_unavailable/)
+    expect(controller.snapshot().draft).toEqual(definition('original'))
+    expect(controller.snapshot().save?.status).toBe('saved')
+    await controller.flush()
+    expect(appends).toHaveLength(0)
+    controller.dispose()
+  })
 })

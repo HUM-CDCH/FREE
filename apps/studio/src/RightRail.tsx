@@ -184,18 +184,32 @@ function RightRail({
   const shownReading = shownReader === latestReader ? latestReading : inspectedReading
   // The chat corrects the result Results actually displays (including local History cuts), never read-only cuts (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
+  const cutKey = `${shownExtractionId ?? ''}:${inspection.cut ? `${inspection.cut.snapshotVersion}:${inspection.cut.feedbackVersion}` : 'live'}`
   const [displayedCut, setDisplayedCut] = useState<{
+    cutKey: string
     extractionId: string
     snapshotVersion: number
     feedbackVersion: number
     readOnly: boolean
   } | null>(null)
-  const activeDisplayedCut = displayedCut?.extractionId === shownExtractionId ? displayedCut : null
-  const shownReadOnly = inspection.readOnly || Boolean(activeDisplayedCut?.readOnly)
+  const handleDisplayedCut = useCallback(
+    (next: { extractionId: string; snapshotVersion: number; feedbackVersion: number; readOnly: boolean } | null) => {
+      setDisplayedCut(next ? { ...next, cutKey } : null)
+    },
+    [cutKey],
+  )
+  const activeDisplayedCut = displayedCut?.cutKey === cutKey && displayedCut.extractionId === shownExtractionId
+    ? displayedCut
+    : null
+  // When a linked historical/finalized review cut was requested (inspection.cut !== null), never allow
+  // chat corrections while it is still loading or if loading failed (activeDisplayedCut === null).
+  const awaitingLinkedCut = inspection.cut !== null && activeDisplayedCut === null
+  const shownReadOnly = inspection.readOnly || Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut
   const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
     ? shownReading.latestPage
     : null
-  const shownSnapshot = activeDisplayedCut?.snapshotVersion ?? inspection.cut?.snapshotVersion ?? shownPage?.snapshotVersion ?? null
+  const shownSnapshot = activeDisplayedCut?.snapshotVersion
+    ?? (inspection.cut === null ? shownPage?.snapshotVersion ?? null : null)
   const correctionTarget = useMemo(() => shownExtractionId && !shownReadOnly
     ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, shownReadOnly])
   // A request the template cannot hold is proposed as a template change (ADR 0037), with the chat as it is by then.
@@ -518,7 +532,7 @@ function RightRail({
           onShowHistory={() => handleViewChange('history')}
           nextReview={nextReview}
           proposed={shownReadOnly ? null : proposed}
-          onDisplayedCut={setDisplayedCut}
+          onDisplayedCut={handleDisplayedCut}
         /> : <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
           <p className="m-0 text-content font-semibold text-ink">No results yet</p>
           <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">
